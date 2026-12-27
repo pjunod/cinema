@@ -206,7 +206,9 @@ class PlaybackPolicyTest {
         val screen = read("PlayerScreen.kt")
         assertEquals("both menus ask", 2,
             Regex("qualityOptions\\(plan\\.ladder, controller\\.originalRefused\\)").findAll(screen).count())
-        assertEquals("and no menu is built without asking", 2, Regex("qualityOptions\\(").findAll(screen).count())
+        // The frame-drop line only asks whether anything lower exists; it offers nothing.
+        assertEquals("and no menu is built without asking", 2,
+            Regex("(?<!lowerQualityOffered\\()qualityOptions\\(").findAll(screen).count())
         assertTrue("the record ends with the title",
             screen.contains("val playbackIntent = remember(itemId, fileId) {"))
         assertEquals("only the transcode rescue records it", 1,

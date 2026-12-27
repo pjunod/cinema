@@ -20,7 +20,9 @@ import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.rememberNavController
 import androidx.test.core.app.ApplicationProvider
@@ -185,6 +187,8 @@ class TabRootBackTest {
         open("live-tv")
         // Not the shell's own tab of the same name.
         fun view(name: String) = hasText(name) and hasClickAction() and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)
+        // The view shown last is saved, and may be another test's.
+        compose.onNode(view("On now")).performSemanticsAction(SemanticsActions.OnClick)
         compose.onNode(view("Recordings")).performSemanticsAction(SemanticsActions.OnClick)
         compose.onNode(view("Recordings") and isSelected()).assertExists()
         systemBack()
@@ -201,5 +205,25 @@ class TabRootBackTest {
     @Test fun aPhonesRecordingsGoBackToTheChannelList() {
         show(ViewerLayout.Standard)
         recordingsGoBackToTheViewTheyWereOpenedFrom()
+    }
+
+    /** Down from the pill went nowhere in Encore, whose page reaches up behind it. */
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun aRemoteGoesDownFromThePillIntoThePage() {
+        for (layout in listOf(ViewerLayout.Encore, ViewerLayout.Marquee)) {
+            if (!::nav.isInitialized) show(layout) else choose(layout)
+            useKeys()
+            for (tab in listOf("search" to "Search", "live-tv" to "Live TV")) {
+                open(tab.first)
+                val pill = hasText(tab.second) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+                compose.onNode(pill).performSemanticsAction(SemanticsActions.RequestFocus)
+                compose.waitForIdle()
+                compose.onNode(pill).assertIsFocused()
+                compose.onNode(pill).performKeyInput { pressKey(androidx.compose.ui.input.key.Key.DirectionDown) }
+                compose.waitForIdle()
+                assertEquals("$layout: Down from ${tab.second} stays in the pill", 0, compose.onAllNodes(isFocused() and pill).fetchSemanticsNodes().size)
+            }
+        }
     }
 }

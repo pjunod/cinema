@@ -80,6 +80,7 @@ import tv.plurx.app.ui.EncoreRow
 import tv.plurx.app.ui.EncoreSettingHeight
 import tv.plurx.app.ui.EncoreSettingScale
 import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.LocalShellStartInset
 import tv.plurx.app.ui.rowSide
 import tv.plurx.app.remote.*
 
@@ -436,6 +437,7 @@ internal fun <T> MediaCardRow(
         // it gave focus back to the list and the list chose a card by position.
         val remembers = LocalTvFocusStyle.current == TvFocusStyle.Marquee
         val lastCard = remember { mutableStateOf<FocusRequester?>(null) }
+        val railBeside = LocalShellStartInset.current > 0.dp
         CompositionLocalProvider(LocalRemoteItemPrefix provides remotePrefix) {
         LazyRow(
             state = remoteRowState,
@@ -445,7 +447,15 @@ internal fun <T> MediaCardRow(
                 // Marquee asks every row to remember its last-focused card
                 // (design reference §3 rule 5); Standard and Meridian keep the
                 // container's own hand-off unchanged.
-                .then(if (remembers) Modifier.focusProperties { onEnter = { if (requestedFocusDirection != FocusDirection.Enter) lastCard.value?.requestFocus() } } else Modifier)
+                .focusProperties {
+                    if (remembers) onEnter = { if (requestedFocusDirection != FocusDirection.Enter) lastCard.value?.requestFocus() }
+                    // The row ends at its last card. Android's search by position
+                    // would go on to whatever is furthest right on the page, in
+                    // another section. Only a rail beside the page is past the first.
+                    onExit = {
+                        if (requestedFocusDirection == FocusDirection.Right || requestedFocusDirection == FocusDirection.Left && !railBeside) cancelFocusChange()
+                    }
+                }
                 .focusGroup(),
             contentPadding = PaddingValues(horizontal = side),
             horizontalArrangement = Arrangement.spacedBy(14.dp),

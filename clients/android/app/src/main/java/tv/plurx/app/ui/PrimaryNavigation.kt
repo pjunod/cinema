@@ -123,6 +123,13 @@ internal class ShellFocus {
     val selected = FocusRequester()
     var focused by mutableStateOf(false)
 
+    /**
+     * Where Down from the chrome goes, when the page lies under it: Encore's
+     * page is one focus group from the top of the screen, which a search for
+     * something below the chrome does not find.
+     */
+    var page by mutableStateOf(FocusRequester.Default)
+
     /** Moves focus into the chrome. False when it is already there, or no chrome is on screen. */
     fun take(): Boolean = !focused && runCatching { selected.requestFocus() }.getOrDefault(false)
 }

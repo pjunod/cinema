@@ -108,12 +108,17 @@ fun LibraryChannelsScreen(
     }
     DisposableEffect(controller) { onDispose { controller.stop() } }
 
-    Column(
+    if (tv.plurx.app.ui.LocalEncoreTv.current) EncoreLibraryChannels(controller, state, onWatchFromStart)
+    else Column(
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
+        val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
+        val touch = tv.plurx.app.ui.LocalEncoreTouch.current && switcher != null
+        if (touch && switcher != null) {
+            tv.plurx.app.livetv.LiveTvViewSwitcher(switcher, tv.plurx.app.ui.LiveTvView.Channels)
+            Button(onClick = { creating = true }) { Text("Make a channel") }
+        } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             if (switcher != null) {
                 // Its own view is where focus arrives, so the page never opens with none.
                 val focus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -139,7 +144,8 @@ fun LibraryChannelsScreen(
                 }
             }
         }
-        Text("Library channels", style = MaterialTheme.typography.headlineMedium)
+        // Encore's switcher already says Channels.
+        if (!touch) Text("Library channels", style = MaterialTheme.typography.headlineMedium)
         Text(state.message, style = MaterialTheme.typography.bodySmall)
         if (television) {
             when (tvLayout) {
@@ -194,19 +200,7 @@ private fun LibraryChannelPlayerPane(
     modifier: Modifier,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black)) {
-            AndroidView(
-                factory = { context ->
-                    PlayerView(context).apply {
-                        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                        useController = false
-                        player = controller.player
-                    }
-                },
-                update = { it.player = controller.player },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
+        Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black)) { LibraryChannelPicture(controller) }
         state.watching?.let { channel ->
             Text(channel.name, style = MaterialTheme.typography.titleLarge)
             Text(state.title ?: "On now", style = MaterialTheme.typography.titleMedium)
@@ -220,6 +214,19 @@ private fun LibraryChannelPlayerPane(
         }
     }
 }
+
+@Composable
+internal fun LibraryChannelPicture(controller: LibraryChannelPlayer) = AndroidView(
+    factory = { context ->
+        PlayerView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            useController = false
+            player = controller.player
+        }
+    },
+    update = { it.player = controller.player },
+    modifier = Modifier.fillMaxSize(),
+)
 
 @Composable
 private fun LibraryChannelList(

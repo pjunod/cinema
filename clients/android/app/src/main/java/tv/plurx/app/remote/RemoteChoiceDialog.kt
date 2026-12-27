@@ -16,6 +16,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogWindowProvider
 import tv.plurx.app.ui.EncorePanel
 import tv.plurx.app.ui.EncorePanelTab
+import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.LocalEncoreTv
 import tv.plurx.app.ui.components.TvTextButton
 import tv.plurx.app.ui.components.RequestInitialFocus
@@ -74,7 +75,7 @@ internal fun rememberRemoteMenu(keys: List<String>, first: String? = keys.firstO
 
 @Composable
 internal fun RemoteChoiceDialog(title: String, choices: List<RemoteChoice>, onClose: () -> Unit) {
-    if (LocalEncoreTv.current) {
+    if (LocalEncoreTv.current || LocalEncoreTouch.current) {
         EncorePanel(title, listOf(EncorePanelTab(title, choices)), onClose)
         return
     }

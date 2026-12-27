@@ -141,8 +141,8 @@ internal fun liveTvViews(features: Features): List<LiveTvView> = buildList {
 
 /**
  * Live TV's views as one switcher across the pages that hold them: Live TV
- * itself for the first three, and the Channels page. Provided on a television
- * in Encore, where Recordings and Channels are not tabs; null elsewhere.
+ * itself for the first three, and the Channels page. Provided in Encore; null
+ * in the other layouts.
  */
 internal class LiveTvSwitcher(val views: List<LiveTvView>, val onView: (LiveTvView) -> Unit)
 

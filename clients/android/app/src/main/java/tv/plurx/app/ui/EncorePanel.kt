@@ -43,11 +43,6 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -66,6 +61,7 @@ import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.remote.rememberRemoteMenu
 import tv.plurx.app.ui.components.MarqueeFocusWhite
 import tv.plurx.app.ui.components.RequestInitialFocus
+import tv.plurx.app.ui.components.inFlight
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
@@ -80,7 +76,8 @@ import tv.plurx.app.ui.theme.SurfaceHi
  * the current choice, which is ticked, and one Back closes it.
  *
  * Every shared picker reaches it through RemoteChoiceDialog, so a screen that
- * uses ChoicePicker already has it. Focus map: ENCORE-TV-FOCUS-MAPS.md §1,
+ * uses ChoicePicker already has it. On a phone or a tablet the same call is a
+ * bottom sheet (EncoreSheet). Focus map: ENCORE-TV-FOCUS-MAPS.md §1,
  * "Side panel".
  */
 
@@ -108,6 +105,7 @@ internal fun EncorePanel(
     onClose: () -> Unit,
     initialTab: Int = 0,
 ) {
+    if (LocalEncoreTouch.current) return EncoreSheet(title, tabs, onClose, initialTab)
     var open by rememberSaveable { mutableIntStateOf(initialTab) }
     val tab = open.coerceIn(tabs.indices)
     val choices = tabs[tab].choices.take(128)
@@ -127,7 +125,11 @@ internal fun EncorePanel(
         val arrival = remember { FocusRequester() }
         val names = remember(tabs.size) { List(tabs.size) { FocusRequester() } }
         var entered by remember { mutableIntStateOf(0) }
-        RequestInitialFocus(arrival, token = entered, reinforce = false)
+        // A new window gives focus to its first control, which is a name; until the
+        // panel has placed focus itself, that does not open the name's list.
+        var arrived by remember { mutableStateOf(false) }
+        val inList = remember { booleanArrayOf(false) }
+        RequestInitialFocus(arrival, token = entered, reinforce = false) { arrived = true }
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f)).padding(vertical = 27.dp, horizontal = EncoreTvEdge), contentAlignment = Alignment.CenterEnd) {
             val shape = MaterialTheme.shapes.large
             Column(
@@ -148,6 +150,12 @@ internal fun EncorePanel(
                                 .focusRequester(names[index])
                                 .then(if (index == tab && choices.isEmpty()) Modifier.focusRequester(arrival) else Modifier)
                                 .then(menu.action("tab:$index", item.label) { open = index; RemoteOutcome.Applied }),
+                            onFocus = {
+                                // Left or Right from a list comes by way of the next
+                                // name: that list opens and takes the focus.
+                                if (arrived) { if (inList[0] && index != tab) entered++; open = index }
+                                inList[0] = false
+                            },
                             onOpen = { open = index },
                         )
                     }
@@ -155,17 +163,7 @@ internal fun EncorePanel(
                 Column(
                     Modifier
                         .weight(1f).fillMaxWidth()
-                        .onPreviewKeyEvent { event ->
-                            val step = when (event.key) { Key.DirectionLeft -> -1; Key.DirectionRight -> 1; else -> 0 }
-                            if (!many || step == 0) return@onPreviewKeyEvent false
-                            if (event.type == KeyEventType.KeyDown && tab + step in tabs.indices) {
-                                // By way of the name, which opens its list: the
-                                // rows in focus are about to go.
-                                names[tab + step].requestFocus()
-                                entered++
-                            }
-                            true
-                        }
+                        .onFocusChanged { if (it.hasFocus) inList[0] = true }
                         .verticalScroll(rememberScrollState())
                         .focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Down && choices.isNotEmpty()) arrival.requestFocus() } }
                         .focusGroup()
@@ -183,6 +181,10 @@ internal fun EncorePanel(
                                 },
                                 modifier = Modifier
                                     .semantics { selected = choice.selected }
+                                    .focusProperties {
+                                        names.getOrNull(tab - 1)?.let { left = it }
+                                        names.getOrNull(tab + 1)?.let { right = it }
+                                    }
                                     .then(if (index == current) Modifier.focusRequester(arrival) else Modifier)
                                     .then(menu.action("$tab:${choice.key}", choice.label) { choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() } }),
                                 trailing = if (choice.selected) Icons.Filled.Check else null,
@@ -210,13 +212,13 @@ internal fun EncoreReadable(modifier: Modifier = Modifier, content: @Composable 
 }
 
 @Composable
-private fun PanelTab(label: String, selected: Boolean, modifier: Modifier, onOpen: () -> Unit) {
+private fun PanelTab(label: String, selected: Boolean, modifier: Modifier, onFocus: () -> Unit, onOpen: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier
             .fillMaxHeight()
             // The list below follows the name in focus; nothing is chosen by it.
-            .onFocusChanged { focused = it.isFocused; if (it.isFocused) onOpen() }
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocus() }
             .encoreFocusFill(focused, CircleShape, rest = if (selected) SurfaceHi else androidx.compose.ui.graphics.Color.Transparent)
             .clickable(role = Role.Tab, onClick = onOpen)
             .semantics { this.selected = selected },
@@ -279,20 +281,27 @@ internal fun EncoreChip(
     icon: ImageVector? = null,
     /** What the chip is called aloud when it is only an [icon]. */
     description: String? = null,
+    /** The view or filter on screen: filled and in the accent, as a tab is. Null for a chip that is neither. */
+    selected: Boolean? = null,
+    /** False keeps the chip in place and in reach while there is nothing for it to do. */
+    enabled: Boolean = true,
 ) {
     var focused by remember { mutableStateOf(false) }
     Row(
         modifier
             .onFocusChanged { focused = it.isFocused }
-            .encoreFocusFill(focused, CircleShape, rest = SurfaceColor, border = Outline)
-            .clickable(role = Role.Button, onClick = onClick)
+            .then(if (selected == null) Modifier else Modifier.semantics { this.selected = selected })
+            .inFlight(!enabled)
+            .encoreFocusFill(focused, CircleShape, rest = if (selected == true) SurfaceHi else SurfaceColor, border = Outline)
+            .clickable(role = Role.Button) { if (enabled) onClick() }
             .height(32.dp)
             .padding(horizontal = if (label == null) 8.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        icon?.let { Icon(it, contentDescription = description, tint = encoreInk(focused), modifier = Modifier.size(16.dp)) }
-        label?.let { Text(it, color = if (value == null) encoreInk(focused) else encoreQuietInk(focused), fontSize = 13.sp, fontWeight = if (value == null) FontWeight.SemiBold else null, maxLines = 1) }
+        val ink = encoreInk(focused, if (selected == true) Accent else OnBg)
+        icon?.let { Icon(it, contentDescription = description, tint = ink, modifier = Modifier.size(16.dp)) }
+        label?.let { Text(it, color = if (value == null) ink else encoreQuietInk(focused), fontSize = 13.sp, fontWeight = if (value == null) FontWeight.SemiBold else null, maxLines = 1) }
         value?.let { Text(it, color = encoreInk(focused), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
     }
 }

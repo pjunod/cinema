@@ -8578,6 +8578,22 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
     return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence)
 }
 
+/** Plays one of the player's own tracks, for a source the server listed none for. */
+internal fun Player.pinTrack(group: androidx.media3.common.Tracks.Group, index: Int) {
+    trackSelectionParameters = trackSelectionParameters.buildUpon()
+        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+        .setTrackTypeDisabled(group.type, false)
+        .build()
+}
+
+/** Shows none of the player's own text tracks. */
+internal fun Player.dropText() {
+    trackSelectionParameters = trackSelectionParameters.buildUpon()
+        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        .build()
+}
+
 // Keep the pending language choice tied to one of the two supported caption tasks.
 private enum class CaptionMenuTask(val wireValue: String, val label: String) {
     TRANSCRIBE("transcribe", "Generate captions (spoken language)"),
@@ -8653,10 +8669,7 @@ internal fun TrackMenu(
                         ) {
                             progressiveCaptions.off()
                             deviceCaptions?.deselect()
-                            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                                .build()
+                            player.pinTrack(group, i)
                             onDismiss()
                         }
                     }
@@ -8685,10 +8698,7 @@ internal fun TrackMenu(
                     modifier = initialFocusModifier(enabled = true),
                 ) {
                     if (!serverOwnsSubtitles) {
-                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                            .build()
+                        player.dropText()
                     }
                     onServerSubtitle(null)
                     onDismiss()
@@ -8714,10 +8724,7 @@ internal fun TrackMenu(
                             ) {
                                 progressiveCaptions.off()
                                 deviceCaptions?.deselect()
-                                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                    .build()
+                                player.pinTrack(group, i)
                                 onDismiss()
                             }
                         }
@@ -8874,7 +8881,7 @@ internal fun serverSubtitleLabel(track: SubTrack): String =
     if (track.isPgsOverlay) "Overlay" else if (!track.isNativeHls) "Burn-in" else null,
 ).distinct().joinToString(" · ").ifBlank { "Subtitle" }
 
-private fun deviceCaptionDetail(support: DeviceSpeechSupport?, language: String?): String = when {
+internal fun deviceCaptionDetail(support: DeviceSpeechSupport?, language: String?): String = when {
     support is DeviceSpeechSupport.Unavailable -> support.reason
     support is DeviceSpeechSupport.Downloadable -> "Downloads a language model first"
     support == null && language == null -> "Choose the spoken language"

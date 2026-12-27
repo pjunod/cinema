@@ -12,6 +12,16 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.clickable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -89,4 +99,18 @@ internal fun EncoreLibraryToolbar(
         )
         choices()
     }
+}
+
+/** One entry of the line that jumps to a group of rows: a way through the page, so never amber. */
+@Composable
+internal fun EncoreJump(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        modifier
+            .onFocusChanged { focused = it.isFocused }
+            .encoreFocusFill(focused, CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 32.dp).widthIn(min = 32.dp).padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) { Text(label, color = encoreInk(focused, Muted), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
 }

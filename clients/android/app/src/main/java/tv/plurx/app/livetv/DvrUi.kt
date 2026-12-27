@@ -18,6 +18,11 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import tv.plurx.app.ui.components.safeDisplayInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
@@ -38,6 +43,27 @@ import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.RequestInitialFocus
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
+import tv.plurx.app.remote.RemoteChoice
+import tv.plurx.app.remote.RemoteOutcome
+import tv.plurx.app.ui.ClearOfEdge
+import tv.plurx.app.ui.EncoreButton
+import tv.plurx.app.ui.EncoreChip
+import tv.plurx.app.ui.EncorePanel
+import tv.plurx.app.ui.EncorePanelTab
+import tv.plurx.app.ui.EncoreReadable
+import tv.plurx.app.ui.EncoreRow
+import tv.plurx.app.ui.EncoreTvBottom
+import tv.plurx.app.ui.EncoreTvEdge
+import tv.plurx.app.ui.LocalEncoreTouch
+import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.encoreCovered
+import tv.plurx.app.ui.tvTextEntry
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 
@@ -257,7 +283,71 @@ fun DvrRecordingsPanel(
     modifier: Modifier = Modifier,
 ) {
     val type = LiveTvTypography.current()
-    Column(modifier) {
+    val encore = LocalEncoreTv.current
+    val firstRow = remember { FocusRequester() }
+    val first = if (encore) Modifier.focusRequester(firstRow) else Modifier
+    val upcoming = dvr.schedule.filter { it.state in setOf("scheduled", "conflict", "withdrawn", "stale") }
+    val attention = dvr.attention.map { it.recording }
+    val skipped = dvr.schedule.filter { it.cancelled }
+    if (encore) Column(modifier) {
+        val chipFocus = remember { FocusRequester() }
+        val rows = when (chip) {
+            DvrChip.Saved -> dvr.library
+            DvrChip.Upcoming -> upcoming
+            DvrChip.Attention -> attention
+            DvrChip.Rules -> dvr.rules
+            DvrChip.Manual -> emptyList()
+            DvrChip.Skipped -> skipped
+            DvrChip.Reminders -> dvr.reminders
+        }
+        // It opens on the first recording, or on its list's name until there is
+        // one; a viewer who has moved on from there is left alone.
+        var movedOn by remember { mutableStateOf(false) }
+        val chipSeen = remember { booleanArrayOf(false) }
+        var arrived by remember { mutableStateOf(false) }
+        RequestInitialFocus(if (rows.isEmpty()) chipFocus else firstRow, enabled = !arrived && !movedOn, token = rows.isEmpty(), reinforce = false) { if (rows.isNotEmpty()) arrived = true }
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 14.dp)
+                .focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Up || requestedFocusDirection == FocusDirection.Down) chipFocus.requestFocus() } }
+                .focusGroup(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            DvrChip.entries.forEach { choice ->
+                EncoreChip(
+                    if (choice == DvrChip.Upcoming && dvr.conflicts > 0) "${choice.label} · ${dvr.conflicts}" else choice.label,
+                    { arrived = true; onChip(choice) }, selected = choice == chip,
+                    modifier = Modifier.onFocusChanged { if (choice == chip) { if (it.isFocused) chipSeen[0] = true else if (chipSeen[0]) movedOn = true } }
+                        .then(if (choice == chip) Modifier.focusRequester(chipFocus) else Modifier),
+                )
+            }
+        }
+        dvr.message.takeIf { it.isNotEmpty() }?.let {
+            Text(it, style = type.secondary, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(bottom = 10.dp))
+        }
+        ClearOfEdge {
+            DvrChipContent(
+                chip, dvr, now, upcoming, attention, skipped, onOpenItem, onOpenRecording, onMoreLibrary, onMoreAttention, onMoreUpcoming,
+                onStop, onRestore, onRuleEnabled, onRuleNewOnly, onRuleDelete, onRuleMove, onForgetReminder, onManual, first, Modifier.weight(1f),
+            )
+        }
+    } else if (LocalEncoreTouch.current) Column(modifier) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            DvrChip.entries.forEach { choice ->
+                EncoreChip(
+                    if (choice == DvrChip.Upcoming && dvr.conflicts > 0) "${choice.label} · ${dvr.conflicts}" else choice.label,
+                    { onChip(choice) }, Modifier.minimumInteractiveComponentSize(), selected = choice == chip,
+                )
+            }
+        }
+        Text(
+            listOf(dvrStatusLine(dvr), dvr.message).filter { it.isNotEmpty() }.joinToString(" · "),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
+        )
+        DvrChipContent(
+            chip, dvr, now, upcoming, attention, skipped, onOpenItem, onOpenRecording, onMoreLibrary, onMoreAttention, onMoreUpcoming,
+            onStop, onRestore, onRuleEnabled, onRuleNewOnly, onRuleDelete, onRuleMove, onForgetReminder, onManual, first, Modifier.weight(1f),
+        )
+    } else Column(modifier) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -299,32 +389,46 @@ fun DvrRecordingsPanel(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        when (chip) {
-            DvrChip.Saved -> DvrLibraryList(
-                dvr, now, onOpenItem, onOpenRecording, onStop, onMoreLibrary, Modifier.weight(1f),
-            )
-            DvrChip.Upcoming -> DvrScheduleList(
-                dvr.schedule.filter { it.state in setOf("scheduled", "conflict", "withdrawn", "stale") }, onOpenRecording,
-                onStop, onRestore, Modifier.weight(1f),
-                hasMore = dvr.scheduleNext != null,
-                onMore = onMoreUpcoming,
-            )
-            DvrChip.Attention -> DvrScheduleList(
-                dvr.attention.map { it.recording }, onOpenRecording,
-                onStop, onRestore, Modifier.weight(1f),
-                hasMore = dvr.attentionNext != null,
-                onMore = onMoreAttention,
-            )
-            DvrChip.Rules -> DvrRulesList(
-                dvr, onRuleEnabled, onRuleNewOnly, onRuleDelete, onRuleMove, Modifier.weight(1f),
-            )
-            DvrChip.Manual -> DvrManualRecording(onManual, Modifier.weight(1f))
-            DvrChip.Skipped -> DvrScheduleList(
-                dvr.schedule.filter { it.cancelled }, onOpenRecording,
-                onStop, onRestore, Modifier.weight(1f),
-            )
-            DvrChip.Reminders -> DvrReminderList(dvr, onForgetReminder, Modifier.weight(1f))
-        }
+        DvrChipContent(
+            chip, dvr, now, upcoming, attention, skipped, onOpenItem, onOpenRecording, onMoreLibrary, onMoreAttention, onMoreUpcoming,
+            onStop, onRestore, onRuleEnabled, onRuleNewOnly, onRuleDelete, onRuleMove, onForgetReminder, onManual, first, Modifier.weight(1f),
+        )
+    }
+}
+
+/** The list one chip names. [first] goes on the control a remote arrives on. */
+@Composable
+private fun DvrChipContent(
+    chip: DvrChip,
+    dvr: DvrScreenState,
+    now: Long,
+    upcoming: List<DvrRecording>,
+    attention: List<DvrRecording>,
+    skipped: List<DvrRecording>,
+    onOpenItem: (Long) -> Unit,
+    onOpenRecording: (String) -> Unit,
+    onMoreLibrary: () -> Unit,
+    onMoreAttention: () -> Unit,
+    onMoreUpcoming: () -> Unit,
+    onStop: (String) -> Unit,
+    onRestore: (String) -> Unit,
+    onRuleEnabled: (String, Boolean) -> Unit,
+    onRuleNewOnly: (String, Boolean) -> Unit,
+    onRuleDelete: (String) -> Unit,
+    onRuleMove: (String, Int) -> Unit,
+    onForgetReminder: (String) -> Unit,
+    onManual: (String, Long, Long, String) -> Unit,
+    first: Modifier,
+    modifier: Modifier,
+) {
+    when (chip) {
+        DvrChip.Saved -> DvrLibraryList(dvr, now, onOpenItem, onOpenRecording, onStop, onMoreLibrary, first, modifier)
+        DvrChip.Upcoming -> DvrScheduleList(upcoming, onOpenRecording, onStop, onRestore, first, modifier, hasMore = dvr.scheduleNext != null, onMore = onMoreUpcoming)
+        DvrChip.Attention -> DvrScheduleList(attention, onOpenRecording, onStop, onRestore, first, modifier, hasMore = dvr.attentionNext != null, onMore = onMoreAttention)
+        DvrChip.Rules -> DvrRulesList(dvr, onRuleEnabled, onRuleNewOnly, onRuleDelete, onRuleMove, first, modifier)
+        DvrChip.Manual -> DvrManualRecording(onManual, modifier)
+        DvrChip.Skipped -> DvrScheduleList(skipped, onOpenRecording, onStop, onRestore, first, modifier)
+        DvrChip.Reminders -> DvrReminderList(dvr, onForgetReminder, first, modifier)
     }
 }
 
@@ -347,6 +451,7 @@ private fun DvrLibraryList(
     onOpenRecording: (String) -> Unit,
     onStop: (String) -> Unit,
     onMore: () -> Unit,
+    first: Modifier,
     modifier: Modifier = Modifier,
 ) {
     val type = LiveTvTypography.current()
@@ -354,7 +459,7 @@ private fun DvrLibraryList(
         DvrEmpty("Nothing recorded yet.", modifier)
         return
     }
-    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(2.dp), contentPadding = dvrListPadding()) {
         items(dvr.library, key = { it.id }) { row ->
             DvrRow(
                 title = row.title,
@@ -363,22 +468,19 @@ private fun DvrLibraryList(
                 // scan has not seen a file that is still being written.
                 detail = dvrRecordingDetail(row, now),
                 onClick = { onOpenRecording(row.id) },
+                modifier = if (row.id == dvr.library.first().id) first else Modifier,
             ) {
                 row.item_id?.takeIf { row.hasMedia }?.let { id ->
-                    TvTextButton(onClick = { onOpenItem(id) }, compact = true) {
-                        Text("Play", style = type.primary)
-                    }
+                    DvrAction("Play") { onOpenItem(id) }
                 }
                 if (row.recording) {
-                    TvTextButton(onClick = { onStop(row.id) }, compact = true) {
-                        Text("Stop", style = type.primary)
-                    }
+                    DvrAction("Stop") { onStop(row.id) }
                 }
             }
         }
         if (dvr.libraryNext != null) {
             item(key = "load-more") {
-                TvTextButton(onClick = onMore) { Text("Load more") }
+                DvrAction("Load more", compact = false, onClick = onMore)
             }
         }
     }
@@ -390,6 +492,7 @@ private fun DvrScheduleList(
     onOpenRecording: (String) -> Unit,
     onStop: (String) -> Unit,
     onRestore: (String) -> Unit,
+    first: Modifier,
     modifier: Modifier = Modifier,
     hasMore: Boolean = false,
     onMore: () -> Unit = {},
@@ -400,7 +503,7 @@ private fun DvrScheduleList(
         DvrEmpty("Nothing scheduled.", modifier)
         return
     }
-    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(2.dp), contentPadding = dvrListPadding()) {
         items(sorted, key = { it.id }) { row ->
             DvrRow(
                 title = row.title,
@@ -413,30 +516,19 @@ private fun DvrScheduleList(
                     row.state_reason.takeIf { row.state != "scheduled" },
                 ).joinToString(" · "),
                 onClick = { onOpenRecording(row.id) },
+                modifier = if (row.id == sorted.first().id) first else Modifier,
             ) {
                 when {
-                    row.cancelled -> TvTextButton(
-                        onClick = { onRestore(row.id) },
-                        compact = true,
-                    ) { Text("Restore", style = type.primary) }
-                    row.conflict -> TvTextButton(
-                        onClick = { onStop(row.id) },
-                        compact = true,
-                    ) { Text("Skip", style = type.primary) }
-                    row.recording -> TvTextButton(
-                        onClick = { onStop(row.id) },
-                        compact = true,
-                    ) { Text("Stop", style = type.primary) }
-                    else -> TvTextButton(
-                        onClick = { onStop(row.id) },
-                        compact = true,
-                    ) { Text("Cancel", style = type.primary) }
+                    row.cancelled -> DvrAction("Restore") { onRestore(row.id) }
+                    row.conflict -> DvrAction("Skip") { onStop(row.id) }
+                    row.recording -> DvrAction("Stop") { onStop(row.id) }
+                    else -> DvrAction("Cancel") { onStop(row.id) }
                 }
             }
         }
         if (hasMore) {
             item(key = "load-more") {
-                TvTextButton(onClick = onMore) { Text("Load more") }
+                DvrAction("Load more", compact = false, onClick = onMore)
             }
         }
     }
@@ -449,6 +541,7 @@ private fun DvrRulesList(
     onNewOnly: (String, Boolean) -> Unit,
     onDelete: (String) -> Unit,
     onMove: (String, Int) -> Unit,
+    first: Modifier,
     modifier: Modifier = Modifier,
 ) {
     val type = LiveTvTypography.current()
@@ -456,9 +549,23 @@ private fun DvrRulesList(
         DvrEmpty("No series rules. Record series on a guide cell makes one.", modifier)
         return
     }
-    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(2.dp), contentPadding = dvrListPadding()) {
         items(dvr.rules, key = { it.id }) { rule ->
             var menuOpen by remember(rule.id) { mutableStateOf(false) }
+            val choices = listOf(
+                (if (rule.enabled) "Disable" else "Enable") to { onEnabled(rule.id, !rule.enabled) },
+                (if (rule.new_only) "Record every episode" else "New episodes only") to { onNewOnly(rule.id, !rule.new_only) },
+                // Priority is a per-server order, so an ordinary viewer sees the
+                // refusal rather than a hidden control: what they cannot do is
+                // worth knowing.
+                "Higher priority" to { onMove(rule.id, -1) },
+                "Lower priority" to { onMove(rule.id, 1) },
+                "Delete rule" to { onDelete(rule.id) },
+            )
+            val encore = LocalEncoreTv.current
+            if (encore && menuOpen) EncorePanel(rule.name, listOf(EncorePanelTab(rule.name, choices.map { (label, act) ->
+                RemoteChoice(label, label) { act(); RemoteOutcome.Applied }
+            })), onClose = { menuOpen = false })
             DvrRow(
                 title = rule.name,
                 detail = listOf(
@@ -466,38 +573,16 @@ private fun DvrRulesList(
                     if (rule.new_only) "New episodes only" else "Every episode",
                     if (rule.enabled) "Enabled" else "Disabled",
                 ).joinToString(" · "),
-                onClick = null,
+                // On a television the rule itself opens its choices.
+                onClick = if (encore) ({ menuOpen = true }) else null,
+                modifier = if (rule.id == dvr.rules.first().id) first else Modifier,
             ) {
-                Box {
-                    TvTextButton(onClick = { menuOpen = true }, compact = true) {
-                        Text("Edit", style = type.primary)
-                    }
+                if (!encore) Box {
+                    DvrAction("Edit") { menuOpen = true }
                     DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                        DropdownMenuItem(
-                            text = { Text(if (rule.enabled) "Disable" else "Enable") },
-                            onClick = { menuOpen = false; onEnabled(rule.id, !rule.enabled) },
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(if (rule.new_only) "Record every episode" else "New episodes only")
-                            },
-                            onClick = { menuOpen = false; onNewOnly(rule.id, !rule.new_only) },
-                        )
-                        // Priority is a per-server order, so an ordinary viewer
-                        // sees the refusal rather than a hidden control: what
-                        // they cannot do is worth knowing.
-                        DropdownMenuItem(
-                            text = { Text("Higher priority") },
-                            onClick = { menuOpen = false; onMove(rule.id, -1) },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Lower priority") },
-                            onClick = { menuOpen = false; onMove(rule.id, 1) },
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Delete rule") },
-                            onClick = { menuOpen = false; onDelete(rule.id) },
-                        )
+                        choices.forEach { (label, act) ->
+                            DropdownMenuItem(text = { Text(label) }, onClick = { menuOpen = false; act() })
+                        }
                     }
                 }
             }
@@ -514,30 +599,38 @@ private fun DvrManualRecording(
     var title by remember { mutableStateOf("") }
     var delayMinutes by remember { mutableStateOf(5) }
     var durationMinutes by remember { mutableStateOf(60) }
-    Column(modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val encore = LocalEncoreTv.current
+    // On a television a field is a stop like any other until Select opens it.
+    val channelEntry = tvTextEntry()
+    val titleEntry = tvTextEntry()
+    Column(modifier.then(if (encore) Modifier.widthIn(max = 520.dp) else Modifier.padding(12.dp)), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Record one channel for an exact time range, even beyond the guide horizon.")
         OutlinedTextField(
             value = channel,
             onValueChange = { channel = it },
             label = { Text("Channel ID") },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = if (encore) KeyboardOptions(showKeyboardOnFocus = channelEntry.showKeyboard) else KeyboardOptions.Default,
+            modifier = Modifier.fillMaxWidth().then(if (encore) channelEntry.modifier else Modifier),
         )
         OutlinedTextField(
             value = title,
             onValueChange = { title = it },
             label = { Text("Title (optional)") },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            keyboardOptions = if (encore) KeyboardOptions(showKeyboardOnFocus = titleEntry.showKeyboard) else KeyboardOptions.Default,
+            modifier = Modifier.fillMaxWidth().then(if (encore) titleEntry.modifier else Modifier),
         )
         ChoicePicker("Starts", delayMinutes, listOf(0, 5, 15),
             { if (it == 0) "Now" else "In $it minutes" }, { delayMinutes = it })
         ChoicePicker("Duration", durationMinutes, listOf(30, 60, 90, 120),
             { "$it minutes" }, { durationMinutes = it })
-        TvTextButton(onClick = {
+        val schedule = {
             val start = System.currentTimeMillis() / 1_000 + delayMinutes * 60
             onSchedule(channel.trim(), start, start + durationMinutes * 60, title.trim())
-        }, enabled = channel.isNotBlank()) { Text("Schedule recording") }
+        }
+        if (encore) EncoreButton("Schedule recording", { if (channel.isNotBlank()) schedule() }, primary = true, busy = channel.isBlank())
+        else TvTextButton(onClick = schedule, enabled = channel.isNotBlank()) { Text("Schedule recording") }
     }
 }
 
@@ -545,20 +638,21 @@ private fun DvrManualRecording(
 private fun DvrReminderList(
     dvr: DvrScreenState,
     onForget: (String) -> Unit,
+    first: Modifier,
     modifier: Modifier = Modifier,
 ) {
     if (dvr.reminders.isEmpty()) {
         DvrEmpty("No reminders. Add one from a guide airing.", modifier)
         return
     }
-    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(2.dp), contentPadding = dvrListPadding()) {
         items(dvr.reminders, key = { it.id }) { reminder ->
             DvrRow(
                 title = reminder.title,
                 detail = "${reminder.guide_number} · ${liveTvTime(reminder.airing_start)} · ${reminder.state}",
                 onClick = null,
             ) {
-                TvTextButton(onClick = { onForget(reminder.id) }, compact = true) { Text("Remove") }
+                DvrAction("Remove", modifier = if (reminder.id == dvr.reminders.first().id) first else Modifier) { onForget(reminder.id) }
             }
         }
     }
@@ -585,7 +679,10 @@ fun DvrRecordingsScreen(
     val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
     val tabRoot = tv.plurx.app.ui.LocalTabRoot.current || switcher != null
     val arrivalFocus = remember { FocusRequester() }
-    RequestInitialFocus(arrivalFocus)
+    val encore = LocalEncoreTv.current
+    val touch = LocalEncoreTouch.current && switcher != null
+    // Encore's panel places focus itself.
+    RequestInitialFocus(arrivalFocus, enabled = !encore)
     DisposableEffect(controller) {
         controller.setHighFrequency("recordings", true)
         onDispose { controller.setHighFrequency("recordings", false) }
@@ -606,16 +703,21 @@ fun DvrRecordingsScreen(
             else -> controller.refreshMarks()
         }
     }
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        switcher?.let { LiveTvViewSwitcher(it, tv.plurx.app.ui.LiveTvView.Recordings) }
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    Column(dvrPage()) {
+        if (encore) EncoreLiveTvHeader(tv.plurx.app.ui.LiveTvView.Recordings, { switcher?.onView?.invoke(it) }, dvrStatusLine(state)) {
+            state.indicatorLabel()?.let { EncoreChip("● $it", onOpenActivity) }
+        }
+        else switcher?.let { LiveTvViewSwitcher(it, tv.plurx.app.ui.LiveTvView.Recordings) }
+        // The switcher already says Recordings.
+        if (touch) state.indicatorLabel()?.let { label -> TvTextButton(onClick = onOpenActivity) { Text("● $label") } }
+        else if (!encore) Row(verticalAlignment = Alignment.CenterVertically) {
             if (!tabRoot) TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(arrivalFocus)) { Text("Back") }
             Text("Recordings", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
             state.indicatorLabel()?.let { label ->
                 TvTextButton(onClick = onOpenActivity) { Text("● $label") }
             }
         }
-        if (state.overviewIsFresh() && state.indicatorLabel() == null) {
+        if (!encore && !touch && state.overviewIsFresh() && state.indicatorLabel() == null) {
             Text("No active recordings", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         state.overviewError?.takeIf { state.overview != null }?.let {
@@ -645,7 +747,7 @@ fun DvrRecordingsScreen(
             onRuleMove = controller::moveRule,
             onForgetReminder = controller::forgetReminder,
             onManual = controller::recordManual,
-            modifier = Modifier.weight(1f).then(if (tabRoot) Modifier.focusRequester(arrivalFocus).focusGroup() else Modifier),
+            modifier = Modifier.weight(1f).then(if (tabRoot && !encore) Modifier.focusRequester(arrivalFocus).focusGroup() else Modifier),
         )
     }
     stopRecordingFor?.let { (id, title) ->
@@ -698,9 +800,10 @@ fun DvrCaptureActivityScreen(
         onDispose { controller.setHighFrequency("recording-activity", false) }
     }
     LaunchedEffect(Unit) { while (true) { delay(5_000); now = System.currentTimeMillis() / 1_000 } }
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    val encore = LocalEncoreTv.current
+    Column(dvrPage()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
+            if (!encore) TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
             Text(state.indicatorLabel() ?: if (state.overviewIsFresh()) "No active recordings" else "Status unavailable",
                 style = MaterialTheme.typography.headlineMedium)
         }
@@ -718,6 +821,7 @@ fun DvrCaptureActivityScreen(
                         row.observation?.last_write_age_ms?.let { add("data written ${it / 1_000} s ago") }
                     }.joinToString(" · "),
                     onClick = { onOpenRecording(row.recording_id) },
+                    modifier = if (encore && row.recording_id == state.overview?.active?.first()?.recording_id) Modifier.focusRequester(backFocus) else Modifier,
                 ) {
                     LinearProgressIndicator(progress = { row.captureProgress(now) }, Modifier.fillMaxWidth(0.22f))
                 }
@@ -738,13 +842,16 @@ fun DvrRecordingDetailScreen(
     val active = state.overview?.active?.any { it.recording_id == recordingId } == true
     var confirmStop by remember(recordingId) { mutableStateOf(false) }
     val backFocus = remember { FocusRequester() }
-    RequestInitialFocus(backFocus)
+    // Encore has no Back control on a television, so it opens on the first
+    // thing to do once the recording is here.
+    RequestInitialFocus(backFocus, token = if (LocalEncoreTv.current) state.selectedRecording?.id else null)
     LaunchedEffect(recordingId) { controller.selectRecording(recordingId) }
     LaunchedEffect(recordingId, active) {
         while (active) { delay(5_000); controller.refreshSelectedEvents() }
     }
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    val encore = LocalEncoreTv.current
+    Column(dvrPage(), verticalArrangement = Arrangement.spacedBy(if (encore) 10.dp else 0.dp)) {
+        if (!encore) Row(verticalAlignment = Alignment.CenterVertically) {
             TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
             Text("Recording details", style = MaterialTheme.typography.headlineMedium)
         }
@@ -758,15 +865,15 @@ fun DvrRecordingDetailScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                row.item_id?.takeIf { row.hasMedia }?.let { id ->
-                    TvTextButton(onClick = { onOpenItem(id) }) { Text("Play") }
+                val actions = buildList {
+                    row.item_id?.takeIf { row.hasMedia }?.let { id -> add("Play" to { onOpenItem(id) }) }
+                    if (row.recording) add("Stop…" to { confirmStop = true })
+                    else if (row.cancelled) add("Restore" to { controller.restore(row.id) })
+                    if (state.attention.any { it.recording.id == row.id }) add("Mark reviewed" to { controller.acknowledgeSelectedAttention() })
                 }
-                when {
-                    row.recording -> TvTextButton(onClick = { confirmStop = true }) { Text("Stop…") }
-                    row.cancelled -> TvTextButton(onClick = { controller.restore(row.id) }) { Text("Restore") }
-                }
-                if (state.attention.any { it.recording.id == row.id }) {
-                    TvTextButton(onClick = controller::acknowledgeSelectedAttention) { Text("Mark reviewed") }
+                actions.forEachIndexed { index, (label, act) ->
+                    if (encore) EncoreButton(label, act, primary = index == 0, modifier = if (index == 0) Modifier.focusRequester(backFocus) else Modifier)
+                    else TvTextButton(onClick = act) { Text(label) }
                 }
             }
             Text("History", style = MaterialTheme.typography.titleMedium)
@@ -780,15 +887,19 @@ fun DvrRecordingDetailScreen(
             }
             LazyColumn(Modifier.weight(1f)) {
                 items(state.selectedEvents, key = { it.event_id }) { event ->
-                    DvrRow(
-                        title = event.kind.replace('_', ' ').replaceFirstChar { it.uppercase() },
-                        detail = listOfNotNull("sequence ${event.sequence}", event.attempt?.let { "attempt $it" },
-                            event.reason_code?.replace('_', ' ')).joinToString(" · "),
-                        onClick = null,
-                    ) {}
+                    val title = event.kind.replace('_', ' ').replaceFirstChar { it.uppercase() }
+                    val detail = listOfNotNull("sequence ${event.sequence}", event.attempt?.let { "attempt $it" },
+                        event.reason_code?.replace('_', ' ')).joinToString(" · ")
+                    // A stop for the remote, so a long history can be read to its end.
+                    if (encore) EncoreReadable {
+                        Column {
+                            Text(title, style = LiveTvTypography.current().primary)
+                            Text(detail, style = LiveTvTypography.current().tertiary, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else DvrRow(title = title, detail = detail, onClick = null) {}
                 }
                 if (state.selectedEventsNext != null) {
-                    item { TvTextButton(onClick = controller::loadOlderSelectedEvents) { Text("Load older history") } }
+                    item { DvrAction("Load older history", compact = false, onClick = controller::loadOlderSelectedEvents) }
                 }
             }
             if (confirmStop) {
@@ -818,10 +929,28 @@ fun DvrRecordingDetailScreen(
 
 @Composable
 private fun DvrUnavailable(onBack: () -> Unit) {
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(dvrPage(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (!tv.plurx.app.ui.LocalTabRoot.current) TvTextButton(onClick = onBack) { Text("Back") }
         Text("Recording status unavailable", style = MaterialTheme.typography.headlineMedium)
         Text("Reconnect this profile and try again.")
+    }
+}
+
+/** A page of recordings: its margins, and Encore's one edge on a television. */
+@Composable
+private fun dvrPage(): Modifier = Modifier.fillMaxSize().then(if (LocalEncoreTv.current) Modifier.padding(horizontal = EncoreTvEdge) else if (LocalEncoreTouch.current) Modifier.windowInsetsPadding(safeDisplayInsets()).padding(start = 16.dp, end = 16.dp, top = 16.dp) else Modifier.padding(16.dp))
+
+/** Room to scroll the last row clear of what a television may cut off, or of Encore's floating bar. */
+@Composable
+private fun dvrListPadding() = PaddingValues(bottom = if (LocalEncoreTv.current) EncoreTvBottom else if (LocalEncoreTouch.current) 16.dp + encoreCovered() else 0.dp)
+
+/** The one thing to do to a row. */
+@Composable
+private fun DvrAction(label: String, modifier: Modifier = Modifier, compact: Boolean = true, onClick: () -> Unit) {
+    if (LocalEncoreTv.current) EncoreChip(label, onClick, modifier)
+    else if (LocalEncoreTouch.current) EncoreChip(label, onClick, modifier.minimumInteractiveComponentSize())
+    else TvTextButton(onClick = onClick, modifier = modifier, compact = compact) {
+        if (compact) Text(label, style = LiveTvTypography.current().primary) else Text(label)
     }
 }
 
@@ -831,13 +960,23 @@ private fun DvrRow(
     title: String,
     detail: String,
     onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier,
     action: @Composable () -> Unit,
 ) {
     val type = LiveTvTypography.current()
+    // On Encore's television page the row and its action are two stops side by
+    // side: a control inside a control cannot be reached with a remote.
+    if (LocalEncoreTv.current && onClick != null) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            EncoreRow(title, detail, onClick, modifier.weight(1f), scale = 1f)
+            action()
+        }
+        return
+    }
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 44.dp)
+            .heightIn(min = if (LocalEncoreTouch.current) 56.dp else 44.dp)
             .then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick))
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
