@@ -34,8 +34,9 @@ MAX_BYTES = 4 * 1024 * 1024
 MAX_TESTS = 20000
 MAX_PAGES = 20
 MAX_REQUESTS = 200
-# One GET may be sent three times, and one API client may spend six retries in
-# all, so a forge that stays down adds under two minutes to a job.
+# One GET may be sent three times, which takes at most 48 s against a silent
+# forge. One API client may also spend only six retries in all, which add under
+# two minutes; qualification.py has no client and makes three GETs per binding.
 GET_TIMEOUT = 15
 GET_ATTEMPTS = 3
 MAX_RETRIES = 6
@@ -136,15 +137,25 @@ def transient(error):
     return isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead))
 
 
-def read_get(opener, request, limit, may_retry=lambda: True):
+def read_get(opener, url, headers, limit, may_retry=lambda: True):
     """Read at most `limit` bytes of one GET, retrying only transient failures."""
     for attempt in range(1, GET_ATTEMPTS + 1):
+        # A proxy handler rewrites the Request it is given, so never reuse one.
+        request = urllib.request.Request(url, headers=headers)
         try:
             with opener.open(request, timeout=GET_TIMEOUT) as response:
-                return response.read(limit)
+                data = response.read(limit)
+                missing = getattr(response, "length", None)
+            if missing and len(data) < limit:
+                # A sized read returns a cut Content-Length body without raising.
+                raise http.client.IncompleteRead(data, missing)
+            return data
         except (OSError, http.client.HTTPException) as error:
             if attempt == GET_ATTEMPTS or not transient(error) or not may_retry():
                 raise
+            # Path only: a query, a reason or a header may carry a secret.
+            print(f"{type(error).__name__} at {urllib.parse.urlsplit(url).path}; "
+                  f"asking again ({attempt + 1} of {GET_ATTEMPTS})", file=sys.stderr)
         time.sleep(attempt)
 
 
@@ -183,12 +194,9 @@ class API:
         url = self.root + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        request = urllib.request.Request(url, headers={
-            "Authorization": "token " + self.token,
-            "Accept": "application/json",
-        })
+        headers = {"Authorization": "token " + self.token, "Accept": "application/json"}
         try:
-            data = read_get(self.opener, request, MAX_BYTES + 1, self.may_retry)
+            data = read_get(self.opener, url, headers, MAX_BYTES + 1, self.may_retry)
         except urllib.error.HTTPError as error:
             # Never include URL query, response body, headers, reason or token.
             raise ReceiptHTTPError(error.code, "/repos/" + self.repository + path) from None

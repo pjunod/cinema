@@ -739,9 +739,41 @@ class Case(unittest.TestCase):
                         ConnectionResetError("reset"), http.client.RemoteDisconnected("closed"),
                         http.client.IncompleteRead(b"partial")):
             api, calls = self.scripted_api(failure, b'{"id":7}')
-            with self.subTest(failure=repr(failure)), patch("time.sleep") as pause:
-                self.assertEqual(api.get(""), {"id": 7})
+            with self.subTest(failure=repr(failure)), patch("time.sleep") as pause, \
+                    patch("sys.stderr", new=io.StringIO()) as log:
+                self.assertEqual(api.get("", {"secret-query": "secret-value"}), {"id": 7})
+                self.assertEqual(log.getvalue(), f"{type(failure).__name__} at /api/v1/repos/owner/repo; "
+                                                 "asking again (2 of 3)\n")
                 self.assertEqual((len(calls), api.requests, pause.call_count), (2, 2, 1))
+
+    def test_a_retry_through_a_proxy_keeps_the_https_scheme(self):
+        import urllib.request
+        schemes = []
+        class Transport(urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                schemes.append(request.type)
+                raise TimeoutError("down")
+            def http_open(self, request):
+                schemes.append(request.type)
+                raise TimeoutError("down")
+        api = receipts.API("https://forge.example.test/api/v1", "owner/repo", "fixture-token")
+        api.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"https": "http://proxy.example.test:8080"}), Transport())
+        with patch("time.sleep"), patch.object(urllib.request, "proxy_bypass", return_value=False), \
+                self.assertRaisesRegex(receipts.ReceiptError, "TimeoutError"):
+            api.get("")
+        self.assertEqual(schemes, ["https"] * 3)
+
+    def test_a_short_body_is_asked_for_again(self):
+        class Short(io.BytesIO):
+            length = 4  # what http.client says is still missing
+        short = Short(b'{"id"')
+        api, _ = self.scripted_api(b"")
+        answers = iter([short, io.BytesIO(b'{"id":7}')])
+        api.opener.open = lambda request, timeout: next(answers)
+        with patch("time.sleep"):
+            self.assertEqual(api.get(""), {"id": 7})
+        self.assertEqual(api.requests, 2)
 
     def test_answers_are_never_retried(self):
         import ssl

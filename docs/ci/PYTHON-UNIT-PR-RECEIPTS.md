@@ -121,7 +121,7 @@ So does a failure to list history, which leaves every test pending.
 
 A forge request that times out, is reset or is cut short is sent again, at
 most three times in all. One client spends at most six such retries, and each
-counts toward its 200 requests. An HTTP status, an oversized body and a
+counts toward its 200 requests. Each retry prints a line to stderr. An HTTP status, an oversized body and a
 validation error are answers and are never retried.
 
 The run step re-checks the retained passes before skipping them. A pass whose
