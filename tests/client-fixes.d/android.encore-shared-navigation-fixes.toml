@@ -1,0 +1,50 @@
+# A tab replaces the pages of the tab before it, so its first page had nothing
+# under it: Back closed the app from every tab, and the arrow each page drew
+# did nothing.
+[[fixes]]
+id = "android.tab-root-back-goes-home"
+commits = ["f7ced4fc20125fadf829632142ab57b88d27b46f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = "internal fun NavController.backToHome(primaries: Collection<String>): Boolean {"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "fun aPhoneTabGoesHomeInEncore()"
+
+# Auto-play pushed each episode's page over the last, so Back walked through
+# every episode watched.
+[[fixes]]
+id = "android.next-episode-replaces-finished"
+commits = ["933073168a091d6b2ffb3291ad9cee87488e4d15"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = 'navigate("detail/$nextItemId") { popUpTo((page ?: player).destination.id) { inclusive = true } }'
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
+test_anchor = "fun theNextEpisodeReplacesTheOneThatFinished()"
+
+# On Small and Medium posters the caption's resolution chip wrapped and hid
+# the year, and one film was 4K in one row and 2160P in another.
+[[fixes]]
+id = "android.poster-caption-whole-beside-resolution"
+commits = ["52ebfacecf27a47b2b908173ed6d8babfa74e20e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "captions == null && captionHoldsResolution(width)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/PosterResolutionBadgeTest.kt"
+test_anchor = "fun theCaptionIsWholeAndTheResolutionIsDrawnOnceAtEverySize()"
+
+# Only the scroll position was saved with a page, so a television came back
+# from a title to Back or the search field, and Search ran its query again.
+[[fixes]]
+id = "android.tv-returns-to-opened-poster"
+commits = ["1ce790af8debb97401947557deec4f3021038bbe"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/ItemFocus.kt"
+source_anchor = "val kept = id?.let(ids::indexOf) ?: 0"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/ItemFocusReturnTest.kt"
+test_anchor = "fun aGridReturnsToTheOpenedPoster()"
+
+# Only full screen handled Back in Live TV, so Back from its Recordings view
+# stopped the channel and left Live TV, or the app.
+[[fixes]]
+id = "android.live-tv-recordings-back"
+commits = ["fd8aad753d50303ac8dde5d42b60bde191b8fb47"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "BackHandler(recordingsOpen && !fullscreen && (television || !wideBrowser)) { recordingsOpen = false }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "fun aTelevisionsRecordingsGoBackToTheChannelList()"

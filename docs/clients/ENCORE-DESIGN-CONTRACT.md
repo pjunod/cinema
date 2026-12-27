@@ -173,6 +173,7 @@ recorded in the delivery ledger. They change no layout's look or structure.
 | Android: after auto-play, Back walks through every earlier episode page | The next episode replaces the current one in the history | AND-03 |
 | Android TV: returning to a library, a `View all` row or search results loses the focused item | Save and restore the focused item with the page's state | GTV-04, GTV-05 |
 | Android: the caption resolution chip wraps onto two lines on Small and Medium posters and hides the year; the same film is `4K` in one row and `2160P` in another | The chip never wraps; where the caption cannot hold it the badge moves onto the artwork; one label function | AND-14, AND-15 |
+| Android: Back from Live TV's Recordings view stops the channel and leaves Live TV | Recordings returns to the view it was opened from | GTV-08 |
 | iPhone: choice panels are 460 pt wide on a 393 pt screen | A panel is never wider than the screen | IOS-01 |
 
 Anything else the builders find that is a defect rather than a design choice

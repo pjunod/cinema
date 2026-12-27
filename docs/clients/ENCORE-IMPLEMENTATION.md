@@ -97,3 +97,34 @@ and captures of every §5 screen the owner can open.
 - 2026-12-26 — Apple TV player: Playback info and Picture in Picture move
   into the `More` panel. This is a design proposal the owner approved in the
   renderings, not an audit finding.
+
+### Android stage 1, 2026-12-26 (merged as `829b988234`)
+
+Layout choice, navigation containers, poster badge and the contract's §7
+Android fixes. 406 focused JVM tests pass
+(`./gradlew --no-daemon :app:testDebugUnitTest --tests <patterns>` from
+`clients/android`); nothing has run on a device or emulator.
+
+- `ViewerLayout.marqueeFamily` is the one predicate for what Encore shares
+  with Marquee. Encore's shell is `ui/EncoreShell.kt`, drawn through
+  `MarqueeChrome`.
+- A fifth shared defect was found and fixed for every layout: Back from Live
+  TV's Recordings view left Live TV (GTV-08). It is in the contract's §7.
+- "Any shared library" means a library actually shared with this profile,
+  asked for on each visit to Home under Encore on TV; the server's feature
+  flag only says the section is switched on. Until libraries load the pill
+  shows `Libraries`, so a cold start can show it briefly before `Movies` and
+  `Shows`.
+- With Live TV off but Recordings or library channels on, the first of those
+  takes Live TV's place in the TV pill; a phone's bar drops the Live TV tab.
+  A server with only one kind of library shows only `Movies` or only `Shows`.
+- Library channels is a page over Live TV, so opening it stops the tuner, as
+  leaving Live TV already did.
+- Marquee and Meridian keep their shared rail icons; distinct icons are
+  Encore's (AND-28).
+- Back to Home lands on Home's own first page, not on a page left open over
+  it.
+- Google TV cannot be emulated with what is installed: the only system image
+  is a phone's. Screens are captured from the production navigation host in
+  Robolectric until a television is used for the final walk.
+
