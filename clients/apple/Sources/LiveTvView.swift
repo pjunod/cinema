@@ -134,7 +134,7 @@ final class LiveTvPlayerController: ObservableObject {
             startGuideRefresh(loading)
             message = lineup.freshness == "stale"
                 ? "Cached lineup (\(lineup.ageSeconds)s old). Starting a channel requires a fresh tuner check."
-                : "\(channels.count) channels. DRM-protected channels cannot be played."
+                : LiveTvView.lineupMessage(channels.count)
             await resumeIfRecent(loading)
         } catch {
             if loadId == loading { message = error.localizedDescription }
@@ -2990,12 +2990,18 @@ struct LiveTvView: View {
         message == "Playing live" || message == "Playing live · no recording or rewind"
     }
 
+    static func lineupMessage(_ count: Int) -> String { "\(count) channels. DRM-protected channels cannot be played." }
+
     /// Both lines when both are true. A recording refusal and an unconfirmed
     /// tuner cleanup are different facts about different things, and hiding
     /// either behind the other is how a viewer ends up acting on neither.
     private var statusText: String? {
         let tuner = live.message
-        let tunerText = tuner.isEmpty || LiveTvView.isSteadyStateMessage(tuner) ? nil : tuner
+        // Encore's header counts the channels and each protected one is
+        // marked, so the loaded line only covered the last row.
+        let said = LiveTvView.isSteadyStateMessage(tuner)
+            || (encoreLayout && tuner == LiveTvView.lineupMessage(live.channels.count))
+        let tunerText = tuner.isEmpty || said ? nil : tuner
         let parts = [dvr.message, tunerText].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

@@ -683,6 +683,14 @@ struct DvrRecordingsPanel: View {
     /// Raised by Live TV when this view should take focus as it opens.
     var focusRequest = 0
     @Environment(\.encoreLayout) private var encore
+    /// Room for the scroll indicator; Encore's rows end on the page edge.
+    private var rowTrailingInset: CGFloat {
+        #if os(tvOS)
+        12
+        #else
+        encore ? 0 : 12
+        #endif
+    }
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @FocusState private var focusedControl: String?
     @State private var nativePanel: DvrNativePanel?
@@ -936,7 +944,7 @@ struct DvrRecordingsPanel: View {
                     manualRecording
                 }
             }
-            .padding(.trailing, 12)
+            .padding(.trailing, rowTrailingInset)
             .padding(.vertical, 8)
         }
         .tvNavigationFocusSection()
