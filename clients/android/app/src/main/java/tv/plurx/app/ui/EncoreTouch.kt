@@ -165,12 +165,12 @@ internal fun EncoreHeading(text: String, modifier: Modifier = Modifier) = Text(
 internal fun EncoreFitRow(modifier: Modifier = Modifier, gap: Dp = 0.dp, shown: Int = 0, content: @Composable () -> Unit) = BoxWithConstraints(modifier) {
     val room = constraints.maxWidth
     val scroll = rememberScrollState()
-    var count by remember { mutableIntStateOf(1) }
-    LaunchedEffect(shown, scroll.maxValue, count) {
-        if (scroll.maxValue in 1 until Int.MAX_VALUE) scroll.scrollTo(scroll.maxValue * shown.coerceAtLeast(0) / (count - 1).coerceAtLeast(1))
+    // Where the middle of the shown one is, from the start of the row.
+    var middle by remember { mutableIntStateOf(0) }
+    LaunchedEffect(middle, room, scroll.maxValue) {
+        if (scroll.maxValue in 1 until Int.MAX_VALUE) scroll.scrollTo((middle - room / 2).coerceIn(0, scroll.maxValue))
     }
     Layout(content, Modifier.horizontalScroll(scroll)) { parts, limits ->
-        count = parts.size
         val space = gap.roundToPx()
         val wanted = parts.map { it.maxIntrinsicWidth(limits.maxHeight) }
         val free = if (room == Constraints.Infinity) (wanted.maxOrNull() ?: 0) * parts.size else room - space * (parts.size - 1).coerceAtLeast(0)
@@ -180,6 +180,7 @@ internal fun EncoreFitRow(modifier: Modifier = Modifier, gap: Dp = 0.dp, shown: 
             val width = if (equal) free / parts.size else wanted[index] + spare
             part.measure(Constraints(width, width, limits.minHeight, limits.maxHeight))
         }
+        middle = placed.getOrNull(shown)?.let { part -> placed.take(shown).sumOf { it.width + space } + part.width / 2 } ?: 0
         layout(placed.sumOf { it.width } + space * (placed.size - 1).coerceAtLeast(0), placed.maxOfOrNull { it.height } ?: 0) {
             var x = 0
             placed.forEach { it.placeRelative(x, 0); x += it.width + space }

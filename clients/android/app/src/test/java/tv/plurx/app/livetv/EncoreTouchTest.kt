@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
@@ -226,6 +227,12 @@ class EncoreTouchTest {
         largeText(2f, 380.dp, shown = 3)
         assertWhole(*VIEWS.toTypedArray())
         assertTrue("${bounds("Channels")}", bounds("Channels").right <= 380.dp && bounds("Channels").width >= 48.dp)
+    }
+
+    @Test fun aViewAmongUnequalOnesIsScrolledToWhereItIs() {
+        largeText(1.6f, 300.dp) { EncoreSegments(listOf("Everything recorded this year", "Guide", "On", "Now"), 1, {}) }
+        val guide = compose.onNode(hasText("Guide") and hasClickAction()).getUnclippedBoundsInRoot()
+        assertTrue("$guide", guide.left >= 0.dp && guide.right <= 300.dp)
     }
 
     @Test fun theLiveControlsKeepTheirWordsWithLargeText() {
