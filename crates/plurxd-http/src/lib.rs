@@ -152,6 +152,7 @@ pub(crate) mod sharing_connection_custody {
 }
 pub(crate) use sharing_connection_custody::SharingConnectionCancellation;
 mod sharing_diagnosis;
+mod sharing_first_viewer;
 mod sharing_handoff;
 mod sharing_host;
 mod sharing_network;
