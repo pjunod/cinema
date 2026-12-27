@@ -1241,12 +1241,9 @@ impl DirectSourceOwner {
                 {
                     return self.retire_unaccepted();
                 }
-                self.runtime
-                    .resolve_preparation(&self.preparation, deadline)
-                    .await?;
                 let mut state = self.inner.state.lock().map_err(|_| invalid())?;
                 if state.spec.is_some() {
-                    self.runtime.queue_source_open(
+                    self.runtime.queue_source_close(
                         &self.preparation,
                         self.role_index,
                         self.member,

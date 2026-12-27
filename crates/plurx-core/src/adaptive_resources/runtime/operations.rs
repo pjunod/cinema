@@ -1233,6 +1233,13 @@ impl NodeResourceRuntime {
             {
                 return Err(error);
             }
+            // A direct source ends through its own retirement, which its
+            // application owner must leave first. A cancel here would also
+            // take the read domain away from the sources reading through it.
+            #[cfg(target_os = "linux")]
+            if bundle.roles.iter().any(direct_source::owns_role) {
+                return Err(error);
+            }
             // A late commit never bypasses current cap epoch/drain. Cancel each
             // intact Prepared member durably; cancellation midway retains the
             // exact pending transition and every unrefunded role.

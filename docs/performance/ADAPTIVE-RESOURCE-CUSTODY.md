@@ -381,6 +381,12 @@ refused prepare also carried the shared read domain, that domain takes no new
 source and leaves with its last member. An uncertain commit is not a refusal
 and stays held for the pass above.
 
+A prepare that was stored but may no longer open (its deadline passed during a
+slow commit, the capacity epoch moved, or the daemon is draining) kept its slot
+the same way. It is no longer cancelled under its living application owner. The
+source is refused, and its retirement records that it never opened and settles
+it. Retiring asks for no new admission.
+
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,
 corrupt, future or mismatched authority refuses without rebuilding an empty DB.
