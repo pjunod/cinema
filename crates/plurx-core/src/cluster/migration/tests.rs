@@ -3112,6 +3112,85 @@ fn readdress_leaves_a_missing_state_machine_after_a_crash_to_hiqlite() {
     );
 }
 
+/// A sole voter keeps its database after a crash, because that image is whole.
+/// One Hiqlite marked as damaged or half-applied is not: the snapshot and the
+/// log repair it, so they must survive and the image must not be adopted.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn readdress_leaves_a_condemned_state_machine_to_hiqlite() {
+    let dir = tempfile::tempdir().expect("port probe dir");
+    let config_probe = membership_test_config(dir.path());
+    let local = ClusterPeer {
+        raft_id: 1,
+        raft_address: format!("127.0.0.1:{}", config_probe.cluster.raft_bind.port()),
+        api_address: format!("127.0.0.1:{}", config_probe.cluster.api_bind.port()),
+    };
+    let membership = LocalMembership {
+        version: 1,
+        cluster_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        node_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+        raft_id: 1,
+        local: local.clone(),
+        bootstrap: vec![local],
+        join_token_digest: None,
+        role: ClusterRole::Voter,
+    };
+    let activated = activated_dir_for_readdress(&membership);
+    let state_machine = activated
+        .path()
+        .join(HIQLITE_ACTIVE_DIRNAME)
+        .join("state_machine");
+    std::fs::create_dir_all(state_machine.join("snapshots")).expect("snapshots dir");
+    std::fs::create_dir_all(state_machine.join("db")).expect("database dir");
+    let database = state_machine.join("db").join(HIQLITE_DATABASE_FILENAME);
+    let connection = Connection::open(&database).expect("database");
+    connection
+        .execute_batch(
+            "CREATE TABLE cluster_nodes (raft_id INTEGER, removed_at INTEGER);
+             CREATE TABLE _metadata (key TEXT, data BLOB);",
+        )
+        .expect("state machine without peers");
+    drop(connection);
+    let telemetry = activated
+        .path()
+        .join(HIQLITE_ACTIVE_DIRNAME)
+        .join("telemetry.db");
+    Connection::open(telemetry)
+        .expect("telemetry")
+        .execute_batch("CREATE TABLE samples (at INTEGER)")
+        .expect("telemetry schema");
+    let snapshot_id = "01a2906f-54c2-7732-9457-698584ae5a45";
+    std::fs::write(state_machine.join("snapshots").join(snapshot_id), b"image")
+        .expect("local snapshot");
+    std::fs::write(state_machine.join("snapshots").join("current"), snapshot_id)
+        .expect("current snapshot pointer");
+    std::fs::write(state_machine.join("lock"), []).expect("lock");
+    std::fs::write(state_machine.join("lock.rebuild"), []).expect("rebuild mark");
+
+    let mut config = membership_test_config(activated.path());
+    config.cluster.advertise_host = "127.0.0.1".to_owned();
+    config.cluster.raft_bind = config_probe.cluster.raft_bind;
+    config.cluster.api_bind = config_probe.cluster.api_bind;
+    readdress_single_voter_if_needed(&config).expect("recovery is left to Hiqlite");
+    for kept in ["lock", "lock.rebuild", "snapshots/current"] {
+        assert!(state_machine.join(kept).exists(), "{kept} was discarded");
+    }
+    assert!(
+        !activated
+            .path()
+            .join(HIQLITE_READDRESS_BACKUP_DIRNAME)
+            .exists()
+            && !activated.path().join(HIQLITE_INCOMING_DIRNAME).exists(),
+        "a condemned image was adopted"
+    );
+
+    config.cluster.advertise_host = "192.0.2.10".to_owned();
+    let message = readdress_single_voter_if_needed(&config)
+        .expect_err("the rebuild comes before an address change")
+        .to_string();
+    assert!(message.contains("must be rebuilt first"), "{message}");
+}
+
 /// Activation data lives only in the state machine, so with neither the
 /// database nor a local snapshot Hiqlite would open an empty store. Startup
 /// must refuse and name the cause instead.

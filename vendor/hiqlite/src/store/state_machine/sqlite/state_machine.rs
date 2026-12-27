@@ -591,11 +591,20 @@ impl StateMachineSqlite {
         }
     }
 
+    /// The mark of an image that must be rebuilt, beside the lock file.
+    pub(crate) fn path_condemned(path_lock_file: &str) -> String {
+        format!("{path_lock_file}.rebuild")
+    }
+
     pub(crate) fn remove_lock_file(path: &str) -> std::io::Result<()> {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
+        // The lock goes last: without it the next start trusts the image.
+        for path in [Self::path_condemned(path).as_str(), path] {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
+        Ok(())
     }
 
     pub async fn connect(
@@ -2681,6 +2690,17 @@ mod held_entry_contracts {
         state
     }
 
+    fn leases_tables(root: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(root.join("state_machine/db/full.db"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='leases'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
     fn full_disk_rows(root: &std::path::Path) -> i64 {
         rusqlite::Connection::open(root.join("state_machine/db/full.db"))
             .unwrap()
@@ -2744,6 +2764,50 @@ mod held_entry_contracts {
         }
     }
 
+    /// FTS5 counts the index rows it wrote and then rolled back, so the first
+    /// statement of a batch can move the change counter and change nothing.
+    #[tokio::test]
+    async fn a_batch_whose_first_statement_fails_is_held() {
+        const FILL: &str = "INSERT INTO words SELECT printf('%0200d w%d x%d', i, i * 7919, i * 104729) FROM \
+            (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 3000) \
+            SELECT i FROM n)";
+        let root = std::env::temp_dir().join(format!("hiqlite-held-fts-{}", Uuid::now_v7()));
+        let mut state = full_disk_state(&root).await;
+        let write_tx = state.write_tx.clone();
+        limit_database_pages(&write_tx, 1_000_000).await;
+        state
+            .apply([full_disk_entry(
+                2,
+                QueryWrite::Batch("CREATE VIRTUAL TABLE words USING fts5(word)".into()),
+            )])
+            .await
+            .unwrap();
+        limit_database_pages(&write_tx, 40).await;
+        let mark = state.applied_mark.handle();
+        let applying = tokio::spawn(async move {
+            (
+                state
+                    .apply([full_disk_entry(3, QueryWrite::Batch(FILL.into()))])
+                    .await,
+                state,
+            )
+        });
+        time::sleep(Duration::from_millis(500)).await;
+        assert!(!applying.is_finished(), "held, not stopped for a rebuild");
+        assert_eq!(mark.applied_index(), 2);
+        limit_database_pages(&write_tx, 1_000_000).await;
+        let (replies, state) = time::timeout(Duration::from_secs(20), applying)
+            .await
+            .expect("the batch applies once there is space")
+            .unwrap();
+        replies.unwrap();
+        assert_eq!(mark.applied_index(), 3);
+        shutdown_state(&state).await;
+        drop(state);
+        assert!(!root.join("state_machine/lock").exists());
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
     /// A failure every node shares belongs to the entry: it is answered once
     /// and the log moves on, or one bad statement would stop the cluster.
     #[tokio::test]
@@ -2794,8 +2858,21 @@ mod held_entry_contracts {
                 .unwrap();
             let raft_db = &client.inner.state.as_ref().unwrap().raft_db;
             limit_database_pages(&raft_db.sql_writer, 1).await;
+            let applied = raft_db
+                .raft
+                .metrics()
+                .borrow()
+                .last_applied
+                .map(|id| id.index);
             let writing = client.clone();
             let write = tokio::spawn(async move { writing.execute(HELD_INSERT, vec![]).await });
+            time::timeout(Duration::from_secs(20), async {
+                while raft_db.raft.metrics().borrow().last_log_index <= applied {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the entry reaches the log");
             time::sleep(Duration::from_millis(300)).await;
             assert!(!write.is_finished(), "the entry is held");
 
@@ -2828,7 +2905,11 @@ mod held_entry_contracts {
     }
 
     async fn held_node(root: &std::path::Path, phase: crate::start::StartupPhase) -> crate::Client {
-        let reserve = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reserve = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener
+        };
         let (raft, api) = (reserve(), reserve());
         let config = crate::NodeConfig {
             node_id: 1,
@@ -2842,9 +2923,9 @@ mod held_entry_contracts {
             listen_addr_raft: "127.0.0.1".into(),
             secret_raft: "held-entry-raft-secret".into(),
             secret_api: "held-entry-api-secret".into(),
+            listeners: Some(crate::NodeListeners { raft, api }),
             ..Default::default()
         };
-        drop((raft, api));
         let client =
             crate::start::start_node_inner::<crate::empty::Empty>(Box::new(config), None, phase)
                 .await
@@ -2909,6 +2990,18 @@ mod held_entry_contracts {
         shutdown_state(&state).await;
         drop(state);
         assert!(root.join("state_machine/lock").exists());
+        assert!(
+            !root.join("state_machine/lock.rebuild").exists(),
+            "the rows are whole: only the index beside them is not"
+        );
+
+        let state = new_test_state(root.to_str().unwrap(), "full.db")
+            .await
+            .unwrap();
+        assert_eq!(leases_tables(&root), 0, "the image was rebuilt");
+        shutdown_state(&state).await;
+        drop(state);
+        assert!(!root.join("state_machine/lock").exists());
         fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -2929,6 +3022,10 @@ mod held_entry_contracts {
             )])
             .await
             .expect_err("a half-applied batch is not skipped");
+        assert!(
+            root.join("state_machine/lock.rebuild").exists(),
+            "marked before the failure is known, so a crash cannot lose it"
+        );
         assert!(error.to_string().contains("full"), "{error}");
         assert_eq!(state.applied_mark.handle().applied_index(), 1);
         state
@@ -2944,17 +3041,14 @@ mod held_entry_contracts {
         let state = new_test_state(root.to_str().unwrap(), "full.db")
             .await
             .unwrap();
-        let leases: i64 = rusqlite::Connection::open(root.join("state_machine/db/full.db"))
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name='leases'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(leases, 0, "the half-applied image is gone");
+        assert_eq!(leases_tables(&root), 0, "the half-applied image is gone");
+        assert!(root.join("state_machine/lock.rebuild").exists());
         shutdown_state(&state).await;
         drop(state);
+        assert!(
+            !root.join("state_machine/lock.rebuild").exists(),
+            "a clean stop ends the rebuild"
+        );
         fs::remove_dir_all(root).await.unwrap();
     }
 }

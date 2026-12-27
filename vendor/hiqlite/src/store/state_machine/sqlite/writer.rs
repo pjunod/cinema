@@ -304,12 +304,18 @@ CREATE TABLE IF NOT EXISTS _metadata
         mark.prime_schema_version(schema_version(&conn));
 
         // Set once this image can no longer be trusted (Plurx patch 41).
-        let mut needs_rebuild = false;
+        let mut needs_rebuild = RebuildFlag::new(&path_lock_file);
 
         'main: loop {
             if !copy_in_flight && let Some(request) = pending_snapshot.take() {
-                copy_in_flight =
-                    start_snapshot_copy(request, &conn, &sm_data, needs_rebuild, &rt, &copy_tx);
+                copy_in_flight = start_snapshot_copy(
+                    request,
+                    &conn,
+                    &sm_data,
+                    needs_rebuild.needed,
+                    &rt,
+                    &copy_tx,
+                );
             }
             let event = flume::Selector::new()
                 .recv(&rx, WriterEvent::Request)
@@ -846,7 +852,11 @@ CREATE TABLE IF NOT EXISTS _metadata
                         }
 
                         let unchanged = before.is_some() && before == image_change_marks(&conn);
-                        let err = err.map(|err| batch_local_failure(err, unchanged));
+                        // A statement is atomic, so a failure of the first one
+                        // changed nothing even when the marks moved, as they do
+                        // for the index writes FTS5 rolls back.
+                        let retryable = unchanged || res.is_empty();
+                        let err = err.map(|err| batch_local_failure(err, retryable));
                         // DDL and table rebuilds travel here; the hook reports
                         // them under a temporary name or not at all.
                         if !unchanged {
@@ -933,8 +943,14 @@ CREATE TABLE IF NOT EXISTS _metadata
                         }
                         continue;
                     }
-                    copy_in_flight =
-                        start_snapshot_copy(request, &conn, &sm_data, needs_rebuild, &rt, &copy_tx);
+                    copy_in_flight = start_snapshot_copy(
+                        request,
+                        &conn,
+                        &sm_data,
+                        needs_rebuild.needed,
+                        &rt,
+                        &copy_tx,
+                    );
                 }
 
                 WriterRequest::SnapshotApply((path, ack)) => {
@@ -981,7 +997,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                             match metadata {
                                 Ok(metadata) => {
                                     sm_data = metadata;
-                                    needs_rebuild = false;
+                                    needs_rebuild.needed = false;
                                     info!(
                                         "Snapshot restore finished after {} ms",
                                         start.elapsed().as_millis()
@@ -1188,27 +1204,35 @@ CREATE TABLE IF NOT EXISTS _metadata
             complete_snapshot_copy(completion, &mut sm_data, &conn);
         }
         if let Some(request) = pending_snapshot
-            && start_snapshot_copy(request, &conn, &sm_data, needs_rebuild, &rt, &copy_tx)
+            && start_snapshot_copy(
+                request,
+                &conn,
+                &sm_data,
+                needs_rebuild.needed,
+                &rt,
+                &copy_tx,
+            )
             && let Ok(completion) = copy_rx.recv()
         {
             complete_snapshot_copy(completion, &mut sm_data, &conn);
         }
 
         // make sure metadata is persisted before shutting down
-        if needs_rebuild {
+        if needs_rebuild.needed {
             error!(
                 "This node's database is damaged or half-applied: keeping the lock file, so \
                  the next start rebuilds it from the snapshot and the log"
             );
         } else if let Err(error) = persist_metadata(&conn, &sm_data) {
             // The rows are ahead of the index recorded beside them, so a start
-            // that trusted this image would apply entries twice.
+            // that trusted this index would apply entries twice. The rows are
+            // whole, so the image is not condemned.
             error!(
                 ?error,
                 "This node's storage refuses the applied index: keeping the lock file, so the \
                  next start rebuilds the database from the snapshot and the log"
             );
-            needs_rebuild = true;
+            needs_rebuild.needed = true;
         }
 
         if let Err(err) = conn.execute("PRAGMA optimize", []) {
@@ -1226,7 +1250,8 @@ CREATE TABLE IF NOT EXISTS _metadata
             drop(conn);
             return;
         }
-        if !needs_rebuild && let Err(error) = StateMachineSqlite::remove_lock_file(&path_lock_file)
+        if !needs_rebuild.needed
+            && let Err(error) = StateMachineSqlite::remove_lock_file(&path_lock_file)
         {
             error!(?error, "SQL writer lock removal failed; no shutdown ACK");
             return;
@@ -1311,13 +1336,51 @@ fn image_change_marks(conn: &rusqlite::Connection) -> Option<(u64, i64)> {
 
 /// A batch commits statement by statement, so it can run again only while
 /// none of its statements has changed the image.
-fn batch_local_failure(error: Error, unchanged: bool) -> Error {
+fn batch_local_failure(error: Error, retryable: bool) -> Error {
     match error {
         Error::LocalStorage { message, rebuild } => Error::LocalStorage {
             message,
-            rebuild: rebuild || !unchanged,
+            rebuild: rebuild || !retryable,
         },
         error => error,
+    }
+}
+
+/// Set once this image must not be trusted, copied or closed as clean.
+///
+/// The lock file alone says "this node crashed", and an embedder may then keep
+/// the image, as Plurx does for a sole voter. A damaged or half-applied image
+/// is condemned with a second file beside the lock, before anyone learns of
+/// the failure. It stays until a clean stop, so a crash during the rebuild
+/// does not make the partial result look whole.
+struct RebuildFlag {
+    needed: bool,
+    path_lock_file: String,
+}
+
+impl RebuildFlag {
+    fn new(path_lock_file: &str) -> Self {
+        Self {
+            needed: false,
+            path_lock_file: path_lock_file.to_owned(),
+        }
+    }
+
+    fn condemn(&mut self) {
+        self.needed = true;
+        let path = StateMachineSqlite::path_condemned(&self.path_lock_file);
+        // A link needs no block of its own, so it works on a full disk.
+        let marked = match std::fs::hard_link(&self.path_lock_file, &path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => std::fs::File::create(&path).map(|_| ()),
+            Ok(()) => Ok(()),
+        };
+        if let Err(error) = marked {
+            error!(
+                ?error,
+                path, "cannot mark this node's database for a rebuild"
+            );
+        }
     }
 }
 
@@ -1328,11 +1391,13 @@ fn note_local_failure(
     error: &Error,
     sm_data: &mut StateMachineData,
     previous: Option<LogId<NodeId>>,
-    needs_rebuild: &mut bool,
+    needs_rebuild: &mut RebuildFlag,
 ) {
     if let Error::LocalStorage { rebuild, .. } = error {
         sm_data.last_applied_log_id = previous;
-        *needs_rebuild |= *rebuild;
+        if *rebuild {
+            needs_rebuild.condemn();
+        }
     }
 }
 
@@ -1343,7 +1408,7 @@ fn hold_entry_on_local_failure<T>(
     conn: &rusqlite::Connection,
     sm_data: &mut StateMachineData,
     previous: Option<LogId<NodeId>>,
-    needs_rebuild: &mut bool,
+    needs_rebuild: &mut RebuildFlag,
 ) -> Result<T, Error> {
     let result = result.map_err(|error| match error {
         Error::LocalStorage { message, rebuild } => Error::LocalStorage {

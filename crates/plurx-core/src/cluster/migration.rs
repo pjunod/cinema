@@ -1834,6 +1834,12 @@ fn install_default_crypto_provider() {
 /// A node with peers is left to Hiqlite, whose catch-up from the leader is the
 /// correct recovery there and does not fork membership.
 ///
+/// **Condemned state machine.** Hiqlite marks a database it found damaged, or
+/// left with half of an entry applied, beside its lock file. Preserving that
+/// image would keep the damage and discard the snapshot and log that repair
+/// it, so with a local snapshot recovery is left to Hiqlite here too. Without
+/// one, the image is the only copy of the activated data and is preserved.
+///
 /// **Missing state machine.** If the database is already gone (auto-heal
 /// deleted it and a crash landed before the rebuild wrote it back), there is
 /// nothing to preserve and the peer count is unknown. With the address
@@ -1875,6 +1881,30 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     };
     if !address_changed && !ungraceful_shutdown {
         return Ok(());
+    }
+
+    if ungraceful_shutdown && path_exists(&active.join("state_machine").join("lock.rebuild"))? {
+        if has_local_state_machine_snapshot(&active)? {
+            if address_changed {
+                return Err(StoreError::Migration(
+                    "cluster.advertise_host changed, but this node's database is damaged or \
+                     half-applied and must be rebuilt first; start once with the previous \
+                     advertise_host (or without one, if none was set), then change the address"
+                        .to_owned(),
+                ));
+            }
+            tracing::warn!(
+                "this node's database is damaged or half-applied; Hiqlite rebuilds it from the \
+                 latest local snapshot and the local Raft log, and catches up from the leader if \
+                 this node has peers"
+            );
+            return Ok(());
+        }
+        tracing::error!(
+            "this node's database is damaged or half-applied and there is no local snapshot to \
+             rebuild it from; a sole voter keeps it as it is, because it is the only copy. \
+             Restore this node from a backup"
+        );
     }
 
     let marker = read_activation_marker(&active)?;
