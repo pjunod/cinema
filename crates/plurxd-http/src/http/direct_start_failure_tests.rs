@@ -737,6 +737,12 @@ impl LocalDirectNode {
             .unwrap_or_else(|error| panic!("local direct open refused: {error:?}"));
         assert_eq!(opened.length, self.file.size as u64);
         drop(opened);
+        self.settled().await;
+    }
+
+    /// Drive the manager's maintenance until every owner slot is back.
+    async fn settled(&self) {
+        let manager = &self.state.transcode;
         tokio::time::timeout(Duration::from_secs(60), async {
             while manager.fixture_local_direct_custody() != (0, 0) {
                 manager.fixture_drive_local_direct();
@@ -751,6 +757,41 @@ impl LocalDirectNode {
             "the settled play leaves no charge behind"
         );
     }
+}
+
+/// The disk refuses to store the charge of a direct play, so the play gets a
+/// 503. Its owner slot used to stay taken until the process ended, and 64 such
+/// failures refused every later direct play.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_play_the_journal_refused_gives_its_owner_slot_back() {
+    let node = LocalDirectNode::open().await;
+    for _ in 0..3 {
+        let journal = rusqlite::Connection::open(node._node.custody_journal())
+            .expect("second journal connection");
+        journal
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("journal write lock");
+        let refused = node
+            .state
+            .transcode
+            .open_local_direct(
+                node.state.resource_runtime.as_ref(),
+                plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding::Local {
+                    authenticated_user_id: 7,
+                    file_id: node.file.id,
+                },
+                &node.file,
+                Instant::now() + Duration::from_secs(25),
+            )
+            .await;
+        assert!(refused.is_err(), "the charge cannot be stored");
+        journal
+            .execute_batch("ROLLBACK")
+            .expect("the disk recovers");
+        drop(journal);
+        node.settled().await;
+    }
+    node.play().await;
 }
 
 /// A viewer's direct play stops a background playback trial and waits for it
