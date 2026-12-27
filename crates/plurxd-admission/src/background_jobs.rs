@@ -4219,8 +4219,15 @@ pub(crate) mod tests {
                 },
             })
         };
-        // The oldest build of all has the disk's one reader.
+        // One of them fails the check itself, on every pass.
+        for n in 1..=DEAD {
+            let digest = if n == 1 { "eeee" } else { "dead" };
+            build(n, now - 5_000, digest).await.expect("dead build");
+        }
+        // The oldest build of all has the disk's one reader. Claimed last, so
+        // its lease does not run out while the others are queued.
         build(0, now - 10_000, "cafe").await.expect("running build");
+        let claimed_at = unix_ms().expect("clock");
         let running = store
             .background_job(&build_id(0))
             .await
@@ -4236,18 +4243,13 @@ pub(crate) mod tests {
                     claim_id: uuid::Uuid::new_v4().to_string(),
                     kind: JobKind::FragmentIndexBuild,
                     payload_version: 1,
-                    now_ms: now,
-                    dispatched_at_ms: now,
+                    now_ms: claimed_at,
+                    dispatched_at_ms: claimed_at,
                 })
                 .await
                 .expect("claim"),
             ClaimOutcome::Claimed { .. }
         ));
-        // One of them fails the check itself, on every pass.
-        for n in 1..=DEAD {
-            let digest = if n == 1 { "eeee" } else { "dead" };
-            build(n, now - 5_000, digest).await.expect("dead build");
-        }
 
         let (worker, search) = (LiveRecipes(Default::default()), ReaderSearch::default());
         let asked = || async {
