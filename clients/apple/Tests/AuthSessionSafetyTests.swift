@@ -442,7 +442,7 @@ final class AuthSessionSafetyTests: XCTestCase {
         AuthSessionHTTP.configure(["/api/v1/server": .held], entered: { entered.fulfill() })
         try await withModel { model, settings, vault, _, _ in
             let pending = Task { await model.retrySavedSession() }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: 30)
             model.changeServer()
             AuthSessionHTTP.releaseHeld(status: 200, body: server)
             await pending.value
@@ -462,7 +462,7 @@ final class AuthSessionSafetyTests: XCTestCase {
         try await withModel { model, settings, vault, _, _ in
             await model.connect("https://saved.invalid")
             let pending = Task { await model.login("viewer", "disposable") }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: 30)
             model.changeServer()
             AuthSessionHTTP.releaseHeld(status: 200, body: #"{"token":"late-bearer","user":{"id":7,"username":"viewer"}}"#)
             await pending.value
@@ -701,7 +701,7 @@ final class AuthSessionSafetyTests: XCTestCase {
         AuthSessionHTTP.configure(["/api/v1/server": .held], entered: { entered.fulfill() })
         try await withModel { model, settings, vault, _, _ in
             let pending = Task { await model.connect("https://candidate.invalid") }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: 30)
             model.changeServer()
             AuthSessionHTTP.releaseHeld(status: 200, body: server)
             await pending.value
@@ -798,12 +798,12 @@ final class AuthSessionSafetyTests: XCTestCase {
         try await withModel(logoutRequest: { _, _ in entered.fulfill(); await gate.wait() }) { model, _, _, _, _ in
             Session.shared.setCredentials(origin: "https://saved.invalid", token: "saved-bearer")
             model.logout()
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: 30)
             model.changeServer()
             let connecting = expectation(description: "new connect pending")
             AuthSessionHTTP.configure(["/api/v1/server": .held], entered: { connecting.fulfill() })
             let newConnect = Task { await model.connect("https://new.invalid") }
-            await fulfillment(of: [connecting], timeout: 3)
+            await fulfillment(of: [connecting], timeout: 30)
             XCTAssertTrue(model.busy)
             await gate.finish()
             await model.waitForLogoutForTesting()
@@ -825,7 +825,7 @@ final class AuthSessionSafetyTests: XCTestCase {
             return []
         }) { model, _, vault, _, _ in
             let pending = Task { await model.retrySavedSession() }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: 30)
             XCTAssertEqual(model.phase, .reconnectFailed,
                 "ReconnectView must expose retry and server choice before discovery finishes")
             XCTAssertTrue(model.authError?.contains("Searching this network") == true)

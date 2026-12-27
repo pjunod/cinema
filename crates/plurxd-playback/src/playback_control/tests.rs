@@ -2971,6 +2971,12 @@ fn assert_same_offer(later: &ControlAction, earlier: &ControlAction) {
     assert!(expires(later) <= expires(earlier));
 }
 
+/// The offer still has its successor. One that lost it says no time is left,
+/// which [`assert_same_offer`] accepts.
+fn still_offered(action: &ControlAction) -> bool {
+    matches!(action, ControlAction::Prepare { expires_in_ms: Some(left), .. } if *left > 0)
+}
+
 fn prepare_action() -> ControlAction {
     let session = uuid::Uuid::new_v4().to_string();
     ControlAction::Prepare {
@@ -3972,6 +3978,7 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
     assert_eq!(replay.0, ControlDisposition::Replay);
     // A missed row read cannot alter a replay.
     assert_same_offer(&replay.2, &accepted.2);
+    assert!(still_offered(&replay.2));
 
     let next = state
         .accept_at(
@@ -3986,6 +3993,7 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
     // A failed authority lookup never called the actor, so recovery on the
     // next accepted sequence must reuse the staging's action id.
     assert_same_offer(&next.2, &accepted.2);
+    assert!(still_offered(&next.2));
 
     let suppressed = state
         .accept_at(
@@ -4013,6 +4021,7 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
     // Skipping the Store read for an undeclared action must preserve its
     // stable identity.
     assert_same_offer(&restored.2, &accepted.2);
+    assert!(still_offered(&restored.2));
 }
 
 #[test]
