@@ -61,8 +61,8 @@ SMOKE_CONFIGS = (
 SMOKE_WALL_BUDGET_SECONDS = 420
 SMOKE_CONFIG_TIMEOUTS = {
     "smoke.cfg": 300,
-    "recovery.cfg": 30,
-    **{name: 30 for name in SMOKE_CONFIGS if name.startswith("witness-")},
+    "recovery.cfg": 60,
+    **{name: 60 for name in SMOKE_CONFIGS if name.startswith("witness-")},
 }
 PURPOSE_VERDICTS = {
     "safety": "pass",

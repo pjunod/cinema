@@ -121,9 +121,9 @@ class FormalWorkflowContracts(unittest.TestCase):
         self.assertEqual(ast.literal_eval(smoke_budget), 300)
 
     def test_the_smoke_budgets_fit_the_job_that_runs_them(self) -> None:
-        # A smoke that uses its whole budget must end as its own named failure,
-        # with a receipt, not as the job's timeout. The three packages may take
-        # at most half of the job; its contract tests need the rest.
+        # A smoke that uses its whole budget should end as its own named
+        # failure, with a receipt, not as the job's timeout. So the three
+        # packages may take at most half of the job; the rest is for its tests.
         loader = importlib.machinery.SourceFileLoader("check_formal_budgets", str(ROOT / "scripts/check-formal"))
         formal = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(formal)
@@ -132,7 +132,9 @@ class FormalWorkflowContracts(unittest.TestCase):
         # config_timeout takes the smaller of the two, so a lower mapping value
         # would silently undo the profile's limit.
         self.assertEqual(configured, durable["smoke_config_timeouts"]["smoke.cfg"])
-        self.assertLess(configured, durable["smoke_wall_budget_seconds"])
+        limits = durable["smoke_config_timeouts"]
+        others = max(limit for name, limit in limits.items() if name != "smoke.cfg")
+        self.assertGreaterEqual(durable["smoke_wall_budget_seconds"], configured + 2 * others)
         budgets = sum(spec["smoke_wall_budget_seconds"] for spec in formal.PACKAGES.values())
         for path in WORKFLOWS:
             with self.subTest(workflow=path):

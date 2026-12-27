@@ -166,9 +166,9 @@ history-check` and `make check` locally, `ci.yml` and `effort-ci.yml`.
 
 `durable-jobs smoke.cfg` explores 3,832,692 states (728,228 distinct) on every
 runner. Its limit was 60 s, inside a 180 s budget for the nine smoke
-configurations (`scripts/check-formal`); it is now 300 s inside 420 s. The
-model, configurations and invariants are unchanged, and a timeout still fails
-the job.
+configurations (`scripts/check-formal`). It is now 300 s inside 420 s, and the
+other eight have 60 s each instead of 30 s. The model, configurations and
+invariants are unchanged, and a timeout still fails the job.
 
 The preflight runs in `ci-fleet-plurx-light-v1` VMs (3 vCPUs) on several
 worker hosts. From the `formal-model-<run>-1` receipts of 2026-12-24 to 27,
@@ -182,17 +182,20 @@ worker hosts. From the `formal-model-<run>-1` receipts of 2026-12-24 to 27,
 - **It is still lab4, by another route.** On 2026-11-22 (run 9048) the job ran
   in an Incus runner VM there and the host was swapping. That runner is
   retired from this job, but the host now runs the Firecracker VMs.
-- **The likely cause is CPU contention.** lab4 is an i5-1240P held at 32 W
-  that also runs plurxd, ffmpeg and nzbd. The fleet controller found a median
-  of 10.3 busy cores during the timeouts against 6.9 in its other preflights.
-  That separates them only partly, and one run timed out at 5 busy cores.
+- **The likely cause is CPU contention.** The CI fleet's controller looked the
+  host up on 2026-12-27: an i5-1240P held at 32 W that also runs plurxd, ffmpeg
+  and nzbd, with a median of 10.3 busy cores during the timeouts against 6.9
+  in its other preflights. That separates them only partly: one run timed out
+  at 5 busy cores.
 - **What the limit leaves.** 60 s was 1.06 times the slowest pass; 300 s is
-  5.3 times. What lab4 needs is an estimate, because ten of its fourteen runs
-  were killed: a log-normal fit gives a median near 80 s, about 8% of its runs
-  over 180 s and about 1% over 300 s.
-- **The totals.** The other eight configurations took at most 32 s together;
-  420 s leaves them 120 s. The three packages' smoke budgets add up to 900 s,
-  half of the job's 30 minutes (`tests/operations/test_formal_ci.py`).
+  5.3 times. What lab4 needs is not known, because ten of its fourteen runs
+  were killed. A log-normal fit puts its median near 80 s and about 1% of its
+  runs over 300 s, but four completed runs leave that very uncertain.
+- **The totals.** The other eight took at most 32 s together, in passing runs
+  only. If a slow host slows them in proportion, the 420 s total is what ends
+  a run, at a `smoke.cfg` time of about 290 s. The three packages' smoke
+  budgets add up to 900 s, half of the job's 30 minutes
+  (`tests/operations/test_formal_ci.py`).
 - **The limit does not repair lab4.** Its VMs stay slow for every other job.
 
 ### Proposed, not done here
