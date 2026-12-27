@@ -365,3 +365,29 @@ four pages only.
 - The title page's download, watchlist and watched logic was pulled out for
   reuse; other layouts are meant to behave as before.
 
+### iPhone and iPad browse screens, 2026-12-26
+
+Encore's Home, library, title and show pages and Settings on iPhone and
+iPad. 183 focused tests pass on each. Nothing was tapped: tests start from
+preset state, so tapping a Settings row or toggle is not yet covered. No
+real server, device or VoiceOver; larger text was captured on iPhone only.
+
+- Home leaves the featured title out of Continue Watching. The library has
+  no Genre or Quality chips: the model has no data for them. Above six
+  seasons, one chip opens the season sheet.
+- The third button on title and show pages is `Mark watched` when Download
+  or Watchlist does not apply; `More` holds the rest, including file details
+  and AI subtitles, and on a phone the show's overview.
+- iPhone's page margin is 20 pt as rendered (the contract's table says 16).
+- Amber: `See all` and watched ticks are neutral; switches that are on, the
+  tick in a choice list and the selected season, filter and category are
+  amber.
+- Settings: Downloads is under Playback; Shared libraries and `Sign in
+  another device` are under Account. Live TV setup, pairings, picture
+  subtitles, Dolby Vision curves and Shared libraries are still the system's
+  forms on Encore's background. Settings stays `restricted`, so a paired
+  remote cannot change it.
+- iPad: Back sits below the top bar on a title page (the sidebar button has
+  the corner); no credits or `More like this`, because the model has
+  neither. Swipe-back is applied under Encore only.
+
