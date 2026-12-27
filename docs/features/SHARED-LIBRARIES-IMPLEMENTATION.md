@@ -1848,6 +1848,14 @@ this forwarding fixture.
 PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test sharing_daemon_restart sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart -- --ignored --exact --nocapture
 ```
 
+Sharing sends a container's egress through its own node, so this test cannot
+pass inside one. On Linux, `scripts/sharing-restart-native` runs the test
+binary unprivileged on the host, mapped to root in a private user and network
+namespace that holds the fixture address. The measured qualification uses it through the
+`sharing-restart-native.yml` VM workflow: dispatch that workflow on `main` at
+the commit being qualified. The Rust coverage report fails until a successful
+run exists at exactly that commit.
+
 ### 16.4 Implementation progress — S3, 2026-10-02
 
 The unpublished S3 worktree starts from local S2 checkpoint `269900c6a`;

@@ -32,6 +32,7 @@
     "core/shared-decision.js",
     "player/measurements.js",
     "player/frame-drop-recorder.js",
+    "player/frame-drop-finding.js",
     "core/auth.js",
     "core/keyboard-reach.js",
     "core/chrome.js",

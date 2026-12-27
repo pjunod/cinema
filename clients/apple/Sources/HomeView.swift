@@ -234,7 +234,7 @@ struct HomeView: View {
         }
         .preferredColorScheme(model.appearance.preferredColorScheme)
         .fontDesign(model.theme.fontDesign)
-        .tint(Palette.accent)
+        .tint(Palette.tint)
     }
 
     private var viewerNavigationFocusRequested: Bool {
@@ -524,7 +524,7 @@ private struct HomeDashboard: View {
         // Next Up on screen but keep their own ids so Coming Soon stays shelf 3.
         let visible = Set(HomeSectionOrder.sections(rows: model.homeRows))
         let all: [(Int, HomeSection, [Item])] = [
-            (0, .continueWatching, HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [])),
+            (0, .continueWatching, HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [], layout: model.layout)),
             (1, .nextUp, model.hubs.nextUp ?? []), (4, .watchlist, model.watchlist), (5, .favorites, model.favorites),
             (2, .recentlyAdded, model.hubs.recentlyAdded ?? [])]
         let shelves: [(Int, [Item])] = all.filter { visible.contains($0.1) }.map { ($0.0, $0.2) }
@@ -680,7 +680,7 @@ private struct HomeDashboard: View {
             model.hubs.continueWatching ?? [], feature: theaterFeature
         )
         #else
-        return HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [])
+        return HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [], layout: model.layout)
         #endif
     }
 }
@@ -698,7 +698,9 @@ private struct HomeDashboard: View {
    title and the focused card stay inside the safe area.
  • Select opens the item; Back from it returns to the same card.
  • The first card claims focus once, when Home first has content; later
-   refreshes never move the viewer's focus.
+   refreshes never move the viewer's focus. Rows drawn by the existing
+   components (custom, Binging, Coming Soon) never claim it: when one is
+   ordered first it is one Up from the default card.
  */
 private struct MarqueeTVHomeRows<Fallback: View>: View {
     @EnvironmentObject private var model: AppModel
@@ -777,8 +779,11 @@ enum HomeLayoutPolicy {
     #endif
     static let showsLibraryShelvesOnHome = false
 
-    static func continueWatchingShelfItems(_ items: [Item]) -> [Item] {
-        usesFeaturedHero ? Array(items.dropFirst()) : items
+    /// The shelf leaves out only what is drawn above it. Marquee's Home starts
+    /// with Continue Watching and has no hero, so there the shelf holds it all.
+    static func continueWatchingShelfItems(_ items: [Item], layout: ViewerLayout) -> [Item] {
+        guard layout != .marquee else { return items }
+        return usesFeaturedHero ? Array(items.dropFirst()) : items
     }
 
     #if os(tvOS)
@@ -814,7 +819,7 @@ private struct LibrariesDashboard: View {
                 }
                 if model.homeLoading && model.libraries.isEmpty {
                     ProgressView()
-                        .tint(Palette.accent)
+                        .tint(Palette.tint)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 80)
                 } else if model.libraries.isEmpty {

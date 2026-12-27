@@ -512,7 +512,8 @@ struct SwiftUIViewerDestinationHost: View {
     private var configuration: SwiftUITabChromeConfiguration {
         SwiftUITabChromeConfiguration(layout: layout,
             hideBar: layout == .meridian || hidesStandardBar || marqueeOwnsBar, expanded: expanded,
-            chromeFocusRequested: layout == .meridian && chromeFocusRequested)
+            chromeFocusRequested: layout == .meridian && chromeFocusRequested,
+            accent: Palette.tint)
     }
     /// Marquee draws its own top tab pill on tvOS; on iPhone and iPad it uses
     /// the native tab container (`.sidebarAdaptable`), so it keeps that bar.
@@ -637,6 +638,8 @@ private struct SwiftUITabChromeConfiguration: Equatable {
     let hideBar: Bool
     let expanded: Bool
     let chromeFocusRequested: Bool
+    /// Marquee paints the native bar itself, so a new theme must reach it.
+    let accent: Color
 }
 
 /// This object does not own any controller or replace SwiftUI's delegate.
@@ -653,8 +656,8 @@ private final class SwiftUITabChromeState: ObservableObject {
     #if os(iOS)
     private var savedSidebarHidden = true
     private var capturedSidebar = false
-    /// The native bar's tint before Marquee set it, restored when leaving it.
-    private var savedTint: (bar: UIColor?, view: UIColor?)?
+    /// The accent last set on the native bar; nil until Marquee sets one.
+    private var appliedTint: Color?
     #endif
 
     #if os(tvOS)
@@ -690,19 +693,13 @@ private final class SwiftUITabChromeState: ObservableObject {
     /// tab bar does not take its colour from SwiftUI's inherited tint in every
     /// appearance (a dark capture showed system blue), so Marquee sets it on
     /// the bar itself. Done here in UIKit so no modifier is added to the tab
-    /// view for any other layout; leaving Marquee restores what was there.
-    private func tintSelectedTab(in tabs: UITabBarController, marquee: Bool) {
-        if marquee {
-            guard savedTint == nil else { return }
-            savedTint = (tabs.tabBar.tintColor, tabs.view.tintColor)
-            let accent = UIColor(Palette.accent)
-            tabs.tabBar.tintColor = accent
-            tabs.view.tintColor = accent
-        } else if let saved = savedTint {
-            tabs.tabBar.tintColor = saved.bar
-            tabs.view.tintColor = saved.view
-            savedTint = nil
-        }
+    /// view for any other layout. The colour stays set after leaving Marquee, so
+    /// from then on it follows the accent, which is what the bar shows anyway.
+    private func tintSelectedTab(in tabs: UITabBarController, marquee: Bool, accent: Color) {
+        guard marquee || appliedTint != nil, appliedTint != accent else { return }
+        appliedTint = accent
+        tabs.tabBar.tintColor = UIColor(accent)
+        tabs.view.tintColor = UIColor(accent)
     }
     #endif
 
@@ -721,7 +718,7 @@ private final class SwiftUITabChromeState: ObservableObject {
                     appliedExpanded = nil
                     appliedFocusRequest = nil
                     #if os(iOS)
-                    savedTint = nil
+                    appliedTint = nil
                     #endif
                 }
                 scheduleUpdate()
@@ -762,7 +759,7 @@ private final class SwiftUITabChromeState: ObservableObject {
         #if os(tvOS)
         cancelReservedTabBarBand(in: tabs, marquee: configuration.layout == .marquee)
         #else
-        tintSelectedTab(in: tabs, marquee: configuration.layout == .marquee)
+        tintSelectedTab(in: tabs, marquee: configuration.layout == .marquee, accent: configuration.accent)
         #endif
         let changedExpansion = appliedExpanded.map { $0 != configuration.expanded } ?? false
         let changedFocusRequest = appliedFocusRequest.map { $0 != configuration.chromeFocusRequested } ?? false

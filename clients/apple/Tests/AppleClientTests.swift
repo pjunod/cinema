@@ -11252,7 +11252,7 @@ final class AppleClientTests: XCTestCase {
 
         XCTAssertTrue(HomeLayoutPolicy.usesFeaturedHero)
         XCTAssertEqual(
-            HomeLayoutPolicy.continueWatchingShelfItems([first, second]).map(\.id),
+            HomeLayoutPolicy.continueWatchingShelfItems([first, second], layout: .standard).map(\.id),
             [2]
         )
         XCTAssertLessThanOrEqual(HomeHeroMetrics.compactHeight, 250)

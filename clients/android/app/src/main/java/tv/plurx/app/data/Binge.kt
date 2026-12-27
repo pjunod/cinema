@@ -162,16 +162,19 @@ data class BingeFromBody(val from: BingeFrom?)
 /**
  * Every string the binge screens show. `tests/contracts/binge/copy.json` is
  * the same table and `BingeTest` holds them equal, so the three clients
- * cannot drift. Provisional until checked against the owner's mockup.
+ * cannot drift. Checked against the owner's mockups on 2026-12-26.
  */
 internal object BingeCopy {
     val table: Map<String, String> = linkedMapOf(
-        "consent" to "Joining shares what you watch of this show with Curator, by name, even if \"Send watch state to Curator\" is off.",
+        "consent" to "Joining shares what you watch of this show with Curator, by name, even if \"Send watch state to Curator\" is off. The binge's members, whoever started it and this server's admins can see which episode you are on.",
         "just_watch_title" to "Just watch, don't join",
         "just_watch_body" to "Episodes you're watching are kept for up to 21 days. Curator is told someone is watching, not who. In a small household it may still be easy to guess.",
         "what_comes_back" to "Episodes from your starting point that were removed will be downloaded again, as space allows.",
         "pause_rule" to "If you stop watching for {pause_days} days while an episode is ready for you, you're paused and stop holding episodes. Play the show to pick up again.",
         "rules.window" to "Keeps {lookahead} ready ahead of each person, and {keep_after} behind.",
+        "rules.removal" to "An episode this binge downloaded is removed once nobody in it is waiting for it. Anyone who is paused or skipped it isn't waited for. It never removes episodes that were already in the library.",
+        "rules.approval" to "{approver} approves a binge before it starts. After that, the first episode can take a while.",
+        "rules.approval_unnamed" to "The server's owner approves a binge before it starts. After that, the first episode can take a while.",
         "state.pending_approval" to "Waiting for {approver} to approve",
         "state.active" to "Binging · keeping {lookahead} ready",
         "state.caught_up" to "Caught up · new episodes arrive as they air",
@@ -219,6 +222,7 @@ internal object BingeCopy {
         "ep.skipped" to "Skipped",
         "act.start" to "Start a binge",
         "act.start_submit" to "Start",
+        "start.title" to "Binge {show}",
         "act.ask" to "Ask {approver}",
         "act.start_at" to "Start at",
         "act.season" to "Season",
@@ -253,6 +257,7 @@ internal object BingeCopy {
         "invite.open_plan" to "Open binge · join {show}",
         "rail.title" to "Binging",
         "rail.next" to "Next S{s} E{e}",
+        "rail.with" to "With {names}",
         "rail.open" to "Open to join",
         "upnext.kicker" to "Up next",
         "upnext.ready" to "Up next in {n}",
@@ -260,10 +265,13 @@ internal object BingeCopy {
         "upnext.cancel" to "Cancel",
         "upnext.almost" to "Almost ready · {pct}%",
         "upnext.almost_plain" to "Almost ready",
+        "upnext.almost_auto" to "Plays by itself once it's ready.",
+        "upnext.almost_manual" to "You can play it once it's ready.",
         "upnext.unavailable" to "Not available yet",
         "upnext.missing" to "The file for this episode is missing.",
         "upnext.group" to "Waiting for {names} to catch up",
         "upnext.group_unknown" to "Waiting for others to catch up",
+        "upnext.group_body" to "The binge is out of space until they catch up, pause or leave.",
         "err.upgrading" to "The server is being upgraded. Try again in a few minutes.",
         "err.unsupported" to "This Curator doesn't support binge plans.",
         "err.no_curator" to "Binge plans need Curator to be connected.",
@@ -643,6 +651,8 @@ internal fun bingeUpNextState(
     next: UpNextFacts,
     viewer: BingeViewer,
     people: List<BingePerson> = emptyList(),
+    /** Whether the card counts down once it is Ready. */
+    autoplay: Boolean = false,
 ): UpNextView {
     val usable = status?.takeIf { it.supported }
     val canSkip = usable != null && next.season > 0 && !next.missing && bingeCanSkip(usable, viewer)
@@ -655,14 +665,17 @@ internal fun bingeUpNextState(
     if (inPlan && usable?.waiting == "group" && !here) {
         val who = bingeNameText(bingeNames(usable, usable.waiting_for, people))
         val line = if (who != null) BingeCopy.text("upnext.group", "names" to who) else BingeCopy.text("upnext.group_unknown")
-        return UpNextView(UpNextState.Group, line, null, null, canSkip = false, countdown = false)
+        // The person waited for has nobody else to wait on.
+        val held = bingeMe(usable, viewer)?.let { it in usable.waiting_for } ?: false
+        return UpNextView(UpNextState.Group, line, if (held) null else BingeCopy.text("upnext.group_body"), null, canSkip = false, countdown = false)
     }
+    val then = BingeCopy.text(if (autoplay) "upnext.almost_auto" else "upnext.almost_manual")
     if (entry?.state == "downloading") {
         val pct = bingePercent(entry.progress)
-        return UpNextView(UpNextState.Almost, BingeCopy.text("upnext.almost", "pct" to pct), null, pct, canSkip, countdown = false)
+        return UpNextView(UpNextState.Almost, BingeCopy.text("upnext.almost", "pct" to pct), then, pct, canSkip, countdown = false)
     }
     // Curator has it; the library has not caught up yet.
-    if (here) return UpNextView(UpNextState.Almost, BingeCopy.text("upnext.almost_plain"), null, null, canSkip, countdown = false)
+    if (here) return UpNextView(UpNextState.Almost, BingeCopy.text("upnext.almost_plain"), then, null, canSkip, countdown = false)
     val badge = if (entry != null) bingeBadge(usable, next.season, next.episode, null, people) else null
     val reason = badge?.text ?: if (next.offloaded) BingeCopy.text("ep.offloaded") else BingeCopy.text("upnext.missing")
     return UpNextView(UpNextState.Unavailable, BingeCopy.text("upnext.unavailable"), reason, null, canSkip, countdown = false)
@@ -854,6 +867,27 @@ internal fun bingeRailCards(overview: BingeOverview?): List<BingeRailCard> {
     }.distinctBy { it.id }
 }
 
+/**
+ * The rail's line for a plan: what it is waiting for, else its state. A plan
+ * nobody approved keeps its state line, which names the approver.
+ */
+internal fun bingeRailLine(plan: BingeStatus, people: List<BingePerson> = emptyList()): String? {
+    val line = bingeStatusLine(plan, people)
+    return if (plan.state == "pending_approval" || plan.state == "declined") line.state else line.waiting ?: line.state
+}
+
+/**
+ * "With Sam and Mia": the other people watching along, or null when there are
+ * none. Someone paused holds nothing, so they are not named.
+ */
+internal fun bingeRailWith(plan: BingeStatus, me: Long?): String? {
+    val names = plan.members
+        .filter { it.state == "active" && (it.user_id == null || it.user_id != me) }
+        .mapNotNull { member -> member.user?.takeIf { it.isNotEmpty() } }
+        .distinct()
+    return if (names.isEmpty()) null else BingeCopy.text("rail.with", "names" to bingeJoinNames(names))
+}
+
 /** The lines under a rail card's title. */
 internal fun bingeRailLines(
     card: BingeRailCard,
@@ -866,13 +900,14 @@ internal fun bingeRailLines(
     is BingeRailCard.Plan -> {
         val own = card.plan.members.firstOrNull { it.user_id != null && it.user_id == me }
         listOfNotNull(
-            bingeStatusLine(card.plan, people).state,
+            bingeRailLine(card.plan, people),
             when {
                 own == null -> null
                 own.state == "paused" -> BingeCopy.text("member.paused", "name" to BingeCopy.text("member.you"))
                 own.next != null -> BingeCopy.text("rail.next", "s" to own.next.season, "e" to own.next.episode)
                 else -> null
             },
+            bingeRailWith(card.plan, me),
         )
     }
 }
