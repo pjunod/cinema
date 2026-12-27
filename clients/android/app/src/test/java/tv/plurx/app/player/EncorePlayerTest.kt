@@ -74,11 +74,12 @@ class EncorePlayerTest {
     private fun panel(opener: PlayerControlId) = rig.host {
         var open by remember { mutableStateOf(true) }
         var quality by remember { mutableStateOf(PlaybackQuality.Original) }
+        var offset by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
         fun tracks(vararg names: String) = names.map { RemoteChoice(it, it, it == "French") { RemoteOutcome.Applied } }
         if (open) EncorePlayerPanel(
             opener, tracks("English", "French"), tracks("Off", "French"),
             encorePlayerQuality(qualityOptions(listOf(Rung(1080, 10_000)), false), quality, null, { quality = it }, {}, {}),
-            encorePlayerMore(true, {}, false, {}, true, { _, _ -> }, 0, null, {}, { opened += "info" }, null, null, {}, {}),
+            encorePlayerMore(true, {}, false, {}, true, { _, _ -> }, offset, null, { offset = it }, { opened += "info" }, null, null, {}, {}),
         ) { open = false; opened += "closed" }
     }
 
@@ -99,6 +100,20 @@ class EncorePlayerTest {
         panel(PlayerControlId.Settings)
         assertEquals("Playback info", rig.focused)
         assertTrue(rig.shows("Skip intros and credits"))
+    }
+
+    /** "Reset the sound" is there only while there is something to reset, so choosing it takes it away. */
+    @Test fun aRowThatGoesAwayWhenChosenGivesFocusToTheOneInItsPlace() {
+        panel(PlayerControlId.Settings)
+        rig.focus("Sound 50 ms later"); rig.press(Key.DirectionCenter)
+        assertTrue(rig.focused, "Now +50 ms" in rig.focused)
+        rig.press(Key.DirectionDown, 4)
+        assertEquals("Reset the sound to 0 ms", rig.focused)
+        rig.press(Key.DirectionCenter)
+        assertFalse(rig.shows("Reset the sound"))
+        assertEquals("Report a problem", rig.focused)
+        rig.press(Key.DirectionUp)
+        assertTrue(rig.focused, "250 ms earlier" in rig.focused && "In sync" in rig.focused)
     }
 
     @Test fun aFilmIsHeadedByItsYearAndLength() {

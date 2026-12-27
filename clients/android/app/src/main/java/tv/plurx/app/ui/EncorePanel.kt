@@ -34,6 +34,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -133,6 +134,14 @@ internal fun EncorePanel(
         var arrived by remember { mutableStateOf(false) }
         val inList = remember { booleanArrayOf(false) }
         RequestInitialFocus(arrival, token = entered, reinforce = false) { arrived = true }
+        // A choice that takes its own row away hands focus to the row in its place.
+        var held by remember { mutableStateOf<HeldRow?>(null) }
+        val gone = held?.takeIf { row -> inList[0] && row.tab == tab && choices.none { it.key == row.key } }
+        val heir = gone?.let { minOf(it.index, choices.lastIndex) }
+        val inItsPlace = remember { FocusRequester() }
+        // Meanwhile the system gives focus to a name, which must not open its list.
+        val passing by rememberUpdatedState(heir != null)
+        RequestInitialFocus(inItsPlace, enabled = heir != null, token = gone, reinforce = false)
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f)).padding(vertical = 27.dp, horizontal = EncoreTvEdge), contentAlignment = Alignment.CenterEnd) {
             val shape = MaterialTheme.shapes.large
             Column(
@@ -156,6 +165,7 @@ internal fun EncorePanel(
                             onFocus = {
                                 // Left or Right from a list comes by way of the next
                                 // name: that list opens and takes the focus.
+                                if (passing) return@PanelTab
                                 if (arrived) { if (inList[0] && index != tab) entered++; open = index }
                                 inList[0] = false
                             },
@@ -188,6 +198,8 @@ internal fun EncorePanel(
                                         names.getOrNull(tab - 1)?.let { left = it }
                                         names.getOrNull(tab + 1)?.let { right = it }
                                     }
+                                    .onFocusChanged { if (it.isFocused) held = HeldRow(tab, choice.key, index) }
+                                    .then(if (index == heir) Modifier.focusRequester(inItsPlace) else Modifier)
                                     .then(if (index == current) Modifier.focusRequester(arrival) else Modifier)
                                     .then(menu.action("$tab:${choice.key}", choice.label) { choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() } }),
                                 trailing = if (choice.selected) Icons.Filled.Check else null,
@@ -201,6 +213,9 @@ internal fun EncorePanel(
         }
     }
 }
+
+/** The panel's row last in focus. */
+private data class HeldRow(val tab: Int, val key: String, val index: Int)
 
 /** Text in a panel that the remote can stop on, so a long page of facts scrolls. */
 @Composable
