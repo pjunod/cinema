@@ -139,7 +139,6 @@ async fn caption_segment(
 async fn sharing_source_a_resumed_copys_captions_play_with_its_picture() {
     let mut fixture =
         real_source_start_fixture_with(SourceFixtureMode::RangeNativeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
     // The fixture's 4-thread pool fits exactly one copy, the running one. Its
     // caption windows ride on that session and need no slot of their own,
     // so they are served on this node too.
