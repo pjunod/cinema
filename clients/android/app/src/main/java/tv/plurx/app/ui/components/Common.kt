@@ -45,7 +45,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -67,7 +66,9 @@ import tv.plurx.app.ui.theme.SurfaceHi
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import kotlinx.coroutines.launch
@@ -411,6 +412,11 @@ internal fun <T> MediaCardRow(
                 nextRowFocusRequester?.let { down = it }
             }
         }
+        // The row holds its last card itself. `focusRestorer` keeps only this
+        // group's direct child, which is the lazy list's own focus target, so
+        // it gave focus back to the list and the list chose a card by position.
+        val remembers = LocalTvFocusStyle.current == TvFocusStyle.Marquee
+        val lastCard = remember { mutableStateOf<FocusRequester?>(null) }
         CompositionLocalProvider(LocalRemoteItemPrefix provides remotePrefix) {
         LazyRow(
             state = remoteRowState,
@@ -420,7 +426,7 @@ internal fun <T> MediaCardRow(
                 // Marquee asks every row to remember its last-focused card
                 // (design reference §3 rule 5); Standard and Meridian keep the
                 // container's own hand-off unchanged.
-                .then(if (LocalTvFocusStyle.current == TvFocusStyle.Marquee) Modifier.focusRestorer() else Modifier)
+                .then(if (remembers) Modifier.focusProperties { onEnter = { lastCard.value?.requestFocus() } } else Modifier)
                 .focusGroup(),
             contentPadding = PaddingValues(horizontal = side),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -428,7 +434,7 @@ internal fun <T> MediaCardRow(
             items(cards, key = key) { card ->
                 PosterCard(
                     item(card),
-                    modifier = cardModifier(card).then(cardFocusOrder),
+                    modifier = cardModifier(card).then(if (remembers) heldAsLast(lastCard) else Modifier).then(cardFocusOrder),
                     captions = captions?.invoke(card),
                     remoteId = key(card),
                     width = posterWidth,
@@ -439,6 +445,14 @@ internal fun <T> MediaCardRow(
         }
         }
     }
+}
+
+/** Makes [last] this card while it was the row's last with focus, until it scrolls out of the row. */
+@Composable
+private fun heldAsLast(last: MutableState<FocusRequester?>): Modifier {
+    val own = remember { FocusRequester() }
+    DisposableEffect(own) { onDispose { if (last.value === own) last.value = null } }
+    return Modifier.focusRequester(own).onFocusChanged { if (it.isFocused) last.value = own }
 }
 
 /** Stable handle on a shelf's scrolling row, for the D-pad focus tests. */
