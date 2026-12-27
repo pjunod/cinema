@@ -171,7 +171,7 @@ final class EncoreTouchScreensTests: XCTestCase {
 
     private func snapshot(_ screen: Screen, _ name: String) throws {
         guard let directory = ProcessInfo.processInfo.environment["ENCORE_SNAPSHOT_DIR"], !directory.isEmpty else { return }
-        let window = screen.window.rootViewController?.presentedViewController == nil ? screen.window : screen.window
+        let window = screen.window
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
             window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
@@ -188,6 +188,9 @@ final class EncoreTouchScreensTests: XCTestCase {
     func testHome() throws {
         let screen = try show(model: fixtureModel(), size: isPad ? Self.landscape : nil)
         try snapshot(screen, "home")
+        wait("The featured title can be played") { self.controls(screen)["home-feature:play"] != nil }
+        press("home-feature:details", on: screen)
+        XCTAssertEqual(screen.navigation.paths[.home], [.item(Self.feature.id)], "Details opens the featured title")
         if isPad {
             try snapshot(try show(model: fixtureModel(), size: Self.portrait), "home-portrait")
             try snapshot(try show(model: fixtureModel(), size: CGSize(width: 390, height: 834)), "home-narrow")
@@ -215,6 +218,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         serveLibrary()
         let model = fixtureModel()
         let screen = try show(.libraries, model: model, path: [.collection(Self.library)], size: isPad ? Self.landscape : nil)
+        wait("The first titles are on the page") { Self.titles(self.controls(screen)).contains("Afterglow") }
         settle(1.5)
         try snapshot(screen, "library")
         if isPad {
@@ -275,6 +279,11 @@ final class EncoreTouchScreensTests: XCTestCase {
 
     func testTitle() throws {
         serveTitles()
+        let film = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(91)])
+        wait("A film resumes where it was left") { self.controls(film)["detail:play"]?.label.hasPrefix("Resume") == true }
+        XCTAssertNotNil(controls(film)["detail:selection"])
+        XCTAssertNotNil(controls(film)["detail:more"])
+        film.window.isHidden = true
         if isPad {
             try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(91)], size: Self.landscape), "detail")
             try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(70)], size: Self.portrait), "detail-portrait")
@@ -287,6 +296,10 @@ final class EncoreTouchScreensTests: XCTestCase {
 
     func testShow() throws {
         serveTitles()
+        let page = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(300)])
+        wait("The show opens on the season being watched") { self.controls(page)["detail:children:item:70"] != nil }
+        XCTAssertNil(controls(page)["detail:children:item:61"], "One season at a time")
+        page.window.isHidden = true
         if isPad {
             try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(300)], size: Self.landscape), "show")
             try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(300)], size: Self.portrait), "show-portrait")
@@ -296,6 +309,8 @@ final class EncoreTouchScreensTests: XCTestCase {
             try snapshot(try show(model: fixtureModel(), path: [.item(300)], text: .xxLarge), "show-large-text")
         }
     }
+
+    private static func titles(_ controls: [String: RemoteNavigationCoordinator.Entry]) -> Set<String> { Set(controls.values.map(\.label)) }
 
     private func controls(_ screen: Screen) -> [String: RemoteNavigationCoordinator.Entry] {
         typealias Entries = [String: [String: RemoteNavigationCoordinator.Entry]]
@@ -347,6 +362,39 @@ final class EncoreTouchScreensTests: XCTestCase {
         wait("Season 1's episode is listed") { self.controls(screen)["detail:children:item:61"] != nil }
         XCTAssertNil(controls(screen)["detail:children:item:70"])
         XCTAssertEqual(screen.navigation.paths[.home], [.item(302)])
+    }
+
+    /// Another season that cannot be read says so, and can be asked for again.
+    func testASeasonThatCannotBeReadCanBeAskedForAgain() throws {
+        serveTitles()
+        let screen = try show(model: fixtureModel(), path: [.item(302)])
+        wait("Season 2 is listed") { self.controls(screen)["detail:children:item:70"] != nil }
+        let answer = EncoreTouchHTTP.routes.removeValue(forKey: "/items/301")
+        press("detail:season:301", on: screen)
+        wait("The page offers another try") { self.controls(screen)["message:action"] != nil }
+        EncoreTouchHTTP.routes["/items/301"] = answer
+        press("message:action", on: screen)
+        wait("Season 1's episode is listed") { self.controls(screen)["detail:children:item:61"] != nil }
+        XCTAssertNil(controls(screen)["message:action"])
+    }
+
+    /// Marking the next episode watched moves the show's button to the one
+    /// after it, and leaves the season that is open where it is.
+    func testMarkingAnEpisodeWatchedMovesTheShowsPlayButton() throws {
+        serveTitles()
+        for episode in Self.episodes {
+            serve(ItemDetail(item: episode, files: [Self.file(episode.id + 1000)], ancestors: [Self.show, Self.season(2, episodes: 8, watched: 3)]),
+                  at: "/items/\(episode.id)")
+        }
+        serve(ItemDetail(item: Self.pilot, files: [Self.file(1061)]), at: "/items/61")
+        let screen = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(300)])
+        wait("The button names the episode being watched") { self.controls(screen)["detail:play"]?.label.contains("E4") == true }
+        var episodes = Self.episodes
+        episodes[3].watch = Watch(positionMs: 0, durationMs: 3_120_000, watched: true)
+        serve(ItemDetail(item: Self.season(2, episodes: 8, watched: 4), children: episodes, ancestors: [Self.show]), at: "/items/302")
+        screen.model.publishTitleChange(episodes[3])
+        wait("The button names the next episode") { self.controls(screen)["detail:play"]?.label.contains("E5") == true }
+        wait("The season stays open") { self.controls(screen)["detail:children:item:71"] != nil }
     }
 
     func testAShowOpensOnTheSeasonWithTheNextEpisode() {
@@ -506,6 +554,24 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertEqual(gesture.flatMap { $0.delegate?.gestureRecognizerShouldBegin?($0) }, true)
     }
 
+    /// The other layouts keep the system's own gesture on a library.
+    func testOnlyEncoreTakesTheSwipeOnALibrary() throws {
+        serveLibrary()
+        for layout in ViewerLayout.allCases where layout != .encore {
+            let model = fixtureModel()
+            model.layout = layout
+            let screen = try show(.libraries, model: model, path: [.collection(Self.library)])
+            var stack: UINavigationController?
+            wait("The library is open under \(layout)") {
+                stack = Self.navigation(under: screen.window.rootViewController, depth: 2)
+                return stack != nil
+            }
+            settle(1)
+            XCTAssertFalse(stack?.interactivePopGestureRecognizer?.delegate is SwipeBack.Controller, "\(layout)")
+            screen.window.isHidden = true
+        }
+    }
+
     private static func navigation(under controller: UIViewController?, depth: Int) -> UINavigationController? {
         guard let controller else { return nil }
         if let navigation = controller as? UINavigationController, navigation.viewControllers.count >= depth { return navigation }
@@ -537,6 +603,15 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertEqual(EncoreLetterScrubber.group(for: "Z", in: groups)?.items.first?.id, 3)
         XCTAssertEqual(EncoreLetterScrubber.letter(at: 0, height: 270), "#")
         XCTAssertEqual(EncoreLetterScrubber.letter(at: 400, height: 270), "Z")
+    }
+
+    func testTheLetterTouchedLastCanBeTouchedAgain() {
+        var touch = EncoreLetterScrubber.Touch()
+        XCTAssertTrue(touch.moves(to: "M"))
+        XCTAssertFalse(touch.moves(to: "M"), "Resting on a letter goes there once")
+        XCTAssertTrue(touch.moves(to: "N"))
+        touch.end()
+        XCTAssertTrue(touch.moves(to: "N"))
     }
 
     func testARowKeepsQualityOnTheArtworkAndProgressInTheLine() {

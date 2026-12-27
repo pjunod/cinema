@@ -161,7 +161,7 @@ struct LibraryView: View {
             .toolbar { if !encoreLayout { libraryToolbar } }
             // Encore draws the title, count and Back itself.
             .toolbar(encoreLayout ? .hidden : .automatic, for: .navigationBar)
-            .swipeBack()
+            .swipeBack(encoreLayout)
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pageWidth = $0 }
             #endif
             .remoteChoicePresentation(isPresented: Binding(get: { choiceMenu != nil }, set: { if !$0 { choiceMenu = nil } }), scope: remoteScope + ":" + (choiceMenu ?? "view")) {

@@ -62,7 +62,7 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         let onNow = app.buttons["live-view-on-now"], guide = app.buttons["live-view-guide"]
         let recordings = app.buttons["live-view-recordings"], channels = app.buttons["live-view-channels"]
         assertFocus(row, in: app, context: "Encore Live TV arrives on a channel", timeout: 15)
-        XCTAssertFalse(app.staticTexts["Live TV"].firstMatch.exists && app.navigationBars["Live TV"].exists, "No second heading")
+        XCTAssertFalse(app.navigationBars["Live TV"].exists, "The tab says where the viewer is; the page has no title of its own")
         press(.up, reaches: onNow, "Encore Up from the first channel", in: app)
         press(.right, reaches: guide, "Encore Guide segment", in: app)
         press(.right, reaches: recordings, "Encore Recordings segment", in: app)
@@ -130,6 +130,13 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         press(.right, reaches: more, "Encore full-screen More", in: app)
         remote.press(.select)
         assertFocus(app.buttons["choice:captions"], in: app, context: "Encore full-screen More panel", timeout: 10)
+        // Captions is a panel of its own. It takes the remote as More gives it up.
+        remote.press(.select)
+        assertFocus(app.buttons["choice:auto"], in: app, context: "Encore full-screen Captions from More", timeout: 10)
+        press(.down, reaches: app.buttons["choice:off"], "Encore full-screen Captions choices", in: app)
+        press(.menu, reaches: more, "Encore full-screen Back closes Captions", in: app)
+        remote.press(.select)
+        assertFocus(app.buttons["choice:captions"], in: app, context: "Encore full-screen More opens again", timeout: 10)
         press(.menu, reaches: more, "Encore full-screen Back restores More", in: app)
         for _ in 0..<3 { remote.press(.left) }
         assertFocus(app.buttons["live-player-guide"], in: app, context: "Encore back to full-screen Guide")
@@ -141,6 +148,17 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         waitUntil("Back hides the controls", app: app, timeout: 5) { !pause.exists }
         press(.menu, reaches: row, "Encore Back returns to the channel", in: app)
         XCTAssertTrue(app.buttons["live-view-on-now"].isSelected)
+
+        // The page's More hands over to Captions the same way.
+        let pageMore = app.buttons["live-more"], captions = app.buttons["choice:captions"]
+        press(.up, reaches: app.buttons["live-view-on-now"], "Encore toolbar with the picture playing", in: app)
+        reachForSetup(pageMore, in: app, limit: 8)
+        remote.press(.select)
+        XCTAssertTrue(captions.waitForExistence(timeout: 5), app.debugDescription)
+        reachForSetup(captions, in: app, limit: 8)
+        remote.press(.select)
+        assertFocus(app.buttons["choice:auto"], in: app, context: "Encore Captions from the page's More", timeout: 10)
+        press(.menu, reaches: pageMore, "Encore Back closes Captions on the page", in: app)
     }
 
     private func capture(_ name: String, in app: XCUIApplication) {

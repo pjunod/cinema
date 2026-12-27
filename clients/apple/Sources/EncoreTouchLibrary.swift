@@ -129,6 +129,18 @@ struct EncoreLetterScrubber: View {
     let letters: [String]
     let jump: (String) -> Void
     @State private var current: String?
+    @State private var touch = Touch()
+
+    /// Which letters one touch goes to: each it moves onto, and the first even
+    /// when that is where the last touch ended.
+    struct Touch {
+        private var letter: String?
+        mutating func moves(to next: String) -> Bool {
+            defer { letter = next }
+            return letter != next
+        }
+        mutating func end() { letter = nil }
+    }
 
     static func rank(_ label: String) -> Int { all.firstIndex(of: label.uppercased()) ?? 0 }
 
@@ -157,12 +169,12 @@ struct EncoreLetterScrubber: View {
                 }
             }
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).onChanged { touch in
-                let letter = Self.letter(at: touch.location.y, height: height)
-                guard letter != current else { return }
+            .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                let letter = Self.letter(at: drag.location.y, height: height)
+                guard touch.moves(to: letter) else { return }
                 current = letter
                 jump(letter)
-            })
+            }.onEnded { _ in touch.end() })
             .sensoryFeedback(.selection, trigger: current)
         }
         .frame(width: Self.width)
@@ -193,6 +205,7 @@ struct EncoreTouchMessage: View {
             Text(title).font(.title3.bold()).foregroundStyle(Palette.onBg)
             if let detail { Text(detail).font(.subheadline).foregroundStyle(Palette.muted) }
             Button(button, action: action).buttonStyle(EncoreButtonStyle(fills: false)).padding(.top, 8)
+                .remoteControl("message:action", label: button, activate: action)
         }
         .multilineTextAlignment(.center)
         .frame(maxWidth: 420)

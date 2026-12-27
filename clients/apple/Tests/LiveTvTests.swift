@@ -1678,7 +1678,7 @@ final class LiveTvTests: XCTestCase {
         //    view it switched away from; closing it returns to the Guide pill
         //    through a deferred write.
         XCTAssertTrue(source.contains("restoreBrowseFocusAfterCover()"))
-        XCTAssertTrue(source.contains("Button { browse = .list; fullscreen = false } label: {"))
+        XCTAssertTrue(source.contains("Button { showView(.list); fullscreen = false } label: {"))
         XCTAssertFalse(source.contains("Button { requestChannelFocus(); fullscreen = false }"))
         XCTAssertTrue(source.contains("if browseBeforeTemporaryGuide == nil { browseBeforeTemporaryGuide = browse }"))
         XCTAssertTrue(source.contains("coverControl = overlayVisible ? .pillGuide : .reveal"))

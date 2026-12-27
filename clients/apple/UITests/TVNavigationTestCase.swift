@@ -7,8 +7,8 @@ import UIKit
 class TVNavigationTestCase: XCTestCase {
     let remote = XCUIRemote.shared
 
-    func openLibrary(origin: String, presentation: String = "grid", collectionID: String = "movie", layout: ViewerLayoutChoice = .standard, posterSize: String? = nil) -> XCUIApplication {
-        let app = openSignIn(origin: origin, layout: layout, posterSize: posterSize)
+    func openLibrary(origin: String, presentation: String = "grid", collectionID: String = "movie", layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, liveTvView: String? = nil) -> XCUIApplication {
+        let app = openSignIn(origin: origin, layout: layout, posterSize: posterSize, liveTvView: liveTvView)
         signInToFixture(in: app)
         let libraries = app.viewerTab("Libraries")
         XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
@@ -26,10 +26,11 @@ class TVNavigationTestCase: XCTestCase {
         return app
     }
 
-    /// Live TV remembers the view last opened, so one journey's Guide would be
-    /// the next one's arrival. `liveTvView` fixes it; nil opens the saved one.
+    /// Live TV remembers the view last opened, on the simulator too, so one
+    /// journey's Guide would be the next one's arrival. A journey that starts
+    /// from On now says so with `liveTvView`; without it the saved view opens.
     func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, theme: String? = nil,
-                    liveTvView: String? = "list", defaults: [String: String] = [:]) -> XCUIApplication {
+                    liveTvView: String? = nil, defaults: [String: String] = [:]) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments += ["-plurx.layout", layout.rawValue]

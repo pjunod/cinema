@@ -6,9 +6,10 @@ import SwiftUI
 #if os(tvOS)
 enum EncorePlayerMetrics {
     static let controlHeight: CGFloat = 68
-    /// While a panel is open the controls end before it: the panel, its margin
-    /// at the screen edge and a gap, less the page edge they already keep.
-    static let panelInset = RemoteChoicePanelMetrics.width + RemoteChoicePanelMetrics.edgeInset * 2 - 80
+    /// While a panel is open the controls end a gap before it. Both keep the
+    /// same page edge.
+    static let panelInset = EncoreSidePanelMetrics.width + panelGap
+    static let panelGap: CGFloat = 32
 }
 
 /// A capsule over the picture: solid white when focused, raised while the

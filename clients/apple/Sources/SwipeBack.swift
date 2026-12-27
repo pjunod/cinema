@@ -36,7 +36,10 @@ struct SwipeBack: UIViewControllerRepresentable {
 }
 
 extension View {
-    /// Keeps swipe-to-go-back on a page without a navigation bar.
-    func swipeBack() -> some View { background(SwipeBack().frame(width: 0, height: 0).accessibilityHidden(true)) }
+    /// Keeps swipe-to-go-back on a page that hides its navigation bar. Where
+    /// `active` is false the system's own gesture is left alone.
+    func swipeBack(_ active: Bool) -> some View {
+        background { if active { SwipeBack().frame(width: 0, height: 0).accessibilityHidden(true) } }
+    }
 }
 #endif

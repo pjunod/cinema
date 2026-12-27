@@ -14,6 +14,10 @@ final class ViewerDestinationController: UIViewController {
     var expanded = false
     var chromeFocusRequested = false
     var accessibilityNavigation = false
+    /// The open tab is showing a page it was sent to.
+    var navigationIsPushed = false
+    /// Encore's sidebar on a tablet. The pages move over for it.
+    var encoreSidebarOpen = false
     var makeRoot: ((HomeTab) -> AnyView)?
 
     override func loadView() {
@@ -104,7 +108,7 @@ final class ViewerDestinationController: UIViewController {
         if layout == .encore {
             let encore = EncoreShellGeometry(phone: HomeTab.usesPhoneBar,
                                              compact: traitCollection.horizontalSizeClass == .compact, width: bounds.width,
-                                             sidebarOpen: UserDefaults.standard.bool(forKey: EncoreShellMetrics.sidebarKey))
+                                             sidebarOpen: encoreSidebarOpen)
             encoreGeometry = encore
             header?.view.isHidden = true
             chrome?.view.frame = bounds
@@ -116,6 +120,19 @@ final class ViewerDestinationController: UIViewController {
         if owner?.additionalSafeAreaInsets != .zero { owner?.additionalSafeAreaInsets = .zero }
         #endif
         #if os(tvOS)
+        chrome?.view.isHidden = layout == .encore && navigationIsPushed
+        if layout == .encore {
+            // The page has the whole screen, for its artwork and its rows, and
+            // keeps its own content below the bar. Home's artwork is behind
+            // the bar, and a page above a tab's first has no bar.
+            header?.view.isHidden = true
+            chrome?.view.frame = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: MarqueeTVMetrics.barHeight)
+            let covered = navigationIsPushed || activeTab == .home ? 0 : MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap
+            activeHost?.additionalSafeAreaInsets = UIEdgeInsets(top: covered, left: 0, bottom: 0, right: 0)
+            activeHost?.view.frame = view.bounds
+            return
+        }
+        if activeHost?.additionalSafeAreaInsets != .zero { activeHost?.additionalSafeAreaInsets = .zero }
         let rail = layout == .meridian
         let railWidth: CGFloat = expanded ? 232 : 88
         let barHeight: CGFloat = layout.isMarqueeFamily ? MarqueeTVMetrics.barHeight : 80
@@ -135,8 +152,7 @@ final class ViewerDestinationController: UIViewController {
         } else {
             #if os(tvOS)
             chrome?.view.frame = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: barHeight)
-            let top = layout == .encore && activeTab == .home ? 0 : barHeight
-            activeHost?.view.frame = CGRect(x: bounds.minX, y: bounds.minY + top, width: bounds.width, height: bounds.height - top)
+            activeHost?.view.frame = CGRect(x: bounds.minX, y: bounds.minY + barHeight, width: bounds.width, height: bounds.height - barHeight)
             #else
             chrome?.view.frame = CGRect(x: bounds.minX, y: bounds.maxY - barHeight, width: bounds.width, height: barHeight)
             activeHost?.view.frame = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height - barHeight)
@@ -156,10 +172,15 @@ struct LegacyViewerDestinationHost: UIViewControllerRepresentable {
     let expanded: Bool
     let chromeFocusRequested: Bool
     let accessibilityNavigation: Bool
+    let navigationIsPushed: Bool
     let panelDismissed: () -> Void
     let root: (HomeTab) -> AnyView
     let chrome: AnyView
     let header: AnyView
+    #if os(iOS)
+    // Read here, so that opening the sidebar lays the pages out again.
+    @AppStorage(EncoreShellMetrics.sidebarKey) private var encoreSidebarOpen = false
+    #endif
     func makeUIViewController(context: Context) -> ViewerDestinationController {
         let controller = ViewerDestinationController()
         controller.makeRoot = root
@@ -168,6 +189,10 @@ struct LegacyViewerDestinationHost: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: ViewerDestinationController, context: Context) {
         controller.layout = layout
         controller.accessibilityNavigation = accessibilityNavigation
+        controller.navigationIsPushed = navigationIsPushed
+        #if os(iOS)
+        controller.encoreSidebarOpen = encoreSidebarOpen
+        #endif
         let changedExpansion = controller.expanded != expanded
         controller.expanded = expanded
         let changedFocusRequest = controller.chromeFocusRequested != chromeFocusRequested
@@ -489,6 +514,10 @@ struct RecordingAttentionBadge: UIViewRepresentable {
 
 /// Native SwiftUI tabs own destination and presentation identity. Older systems
 /// retain the existing custom container.
+///
+/// That container puts each root and the bar in a hosting controller of its
+/// own, which takes none of the environment set around this host: whatever
+/// they read must be set on them here or by the caller.
 struct ViewerDestinationHost: View {
     let selection: HomeTab
     let layout: ViewerLayout
@@ -503,9 +532,25 @@ struct ViewerDestinationHost: View {
     let root: (HomeTab) -> AnyView
     let chrome: AnyView
     let header: AnyView
+    #if os(tvOS)
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    #endif
+
+    #if DEBUG
+    /// Draws a current system in the older systems' container, for the tests:
+    /// no simulator of those systems need be installed.
+    static let olderContainerKey = "plurx.testOlderDestinationHost"
+    #endif
+    private var usesOlderContainer: Bool {
+        #if DEBUG
+        UserDefaults.standard.bool(forKey: Self.olderContainerKey)
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
-        if #available(iOS 18.0, tvOS 18.0, *) {
+        if #available(iOS 18.0, tvOS 18.0, *), !usesOlderContainer {
             SwiftUIViewerDestinationHost(selection: selection, layout: layout,
                 expanded: expanded, chromeFocusRequested: chromeFocusRequested,
                 accessibilityNavigation: accessibilityNavigation,
@@ -515,9 +560,35 @@ struct ViewerDestinationHost: View {
         } else {
             LegacyViewerDestinationHost(selection: selection, layout: layout,
                 expanded: expanded, chromeFocusRequested: chromeFocusRequested,
-                accessibilityNavigation: accessibilityNavigation,
-                panelDismissed: panelDismissed, root: root, chrome: chrome, header: header)
+                accessibilityNavigation: accessibilityNavigation, navigationIsPushed: standardNavigationIsPushed,
+                panelDismissed: panelDismissed, root: olderRoot,
+                chrome: AnyView(chrome.encoreEnvironment(layout == .encore)), header: header)
+                .ignoresSafeArea(edges: fillsScreen ? .all : [])
         }
+    }
+
+    #if os(tvOS)
+    private func focusTopBar() { navigation.focusTabs() }
+    #endif
+
+    /// Encore's television pages reach the edges of the screen; the container
+    /// keeps its bar and their content inside the safe area.
+    private var fillsScreen: Bool {
+        #if os(tvOS)
+        layout == .encore
+        #else
+        false
+        #endif
+    }
+
+    private func olderRoot(_ tab: HomeTab) -> AnyView {
+        #if os(tvOS)
+        AnyView(root(tab)
+            .environment(\.marqueeTV, layout.isMarqueeFamily)
+            .environment(\.leaveRootPage, layout.isMarqueeFamily && !standardNavigationIsPushed ? focusTopBar : nil))
+        #else
+        root(tab)
+        #endif
     }
 }
 

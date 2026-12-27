@@ -3307,11 +3307,11 @@ struct LiveTvView: View {
                 segment("On now", active: browse == .list) { openView(.list) }
                     .focused($focusedControl, equals: .channels)
                 .modifier(toolbarInput(from: .channels))
-                    .remoteControl("live:channels", label: "Channels", managesFocus: false) { browse = .list }
+                    .remoteControl("live:channels", label: "Channels", managesFocus: false) { showView(.list) }
                 segment("Guide", active: browse == .guide) { openView(.guide) }
                     .focused($focusedControl, equals: .guide)
                 .modifier(toolbarInput(from: .guide))
-                    .remoteControl("live:guide", label: "Guide", managesFocus: false) { browse = .guide }
+                    .remoteControl("live:guide", label: "Guide", managesFocus: false) { showView(.guide) }
                 segment(recordingsLabel, active: browse == .recordings) { showRecordings() }
                     .focused($focusedControl, equals: .recordings)
                 .modifier(toolbarInput(from: .recordings))
@@ -3353,10 +3353,10 @@ struct LiveTvView: View {
         HStack(spacing: 16) {
             EncoreLiveSwitcher {
                 encoreSegment("On now", .list, target: .channels) { openView(.list) }
-                    .remoteControl("live:channels", label: "On now", managesFocus: false) { browse = .list }
+                    .remoteControl("live:channels", label: "On now", managesFocus: false) { showView(.list) }
                     .accessibilityIdentifier("live-view-on-now")
                 encoreSegment("Guide", .guide, target: .guide) { openView(.guide) }
-                    .remoteControl("live:guide", label: "Guide", managesFocus: false) { browse = .guide }
+                    .remoteControl("live:guide", label: "Guide", managesFocus: false) { showView(.guide) }
                     .accessibilityIdentifier("live-view-guide")
                 if model.features.recordings {
                     encoreSegment(recordingsLabel, .recordings, target: .recordings) { lastToolbarFocus = .recordings; showRecordings() }
@@ -5218,8 +5218,12 @@ struct LiveTvView: View {
     private func openView(_ view: LiveTvBrowseView) {
         lastToolbarFocus = view == .guide ? .guide : .channels
         if view == .guide { requestGuideFocus() } else { requestChannelFocus() }
-        browse.persist()
+        showView(view)
     }
+
+    /// The one way to change to On now or Guide by choice, from this remote or
+    /// a paired one: Live TV opens there next time.
+    private func showView(_ view: LiveTvBrowseView) { browse = view; view.persist() }
 
     // Neither request clears `focusedControl`. Resigning the toolbar's focus
     // first handed the engine a moment to pick some other keyed control, and
@@ -5801,13 +5805,13 @@ struct LiveTvView: View {
             .remoteControl("live:guide", label: "Guide", managesFocus: false) { openTemporaryGuide() }
             // Focus on the list is requested when the cover has gone
             // (`restoreBrowseFocusAfterCover`), not here while it is still up.
-            Button { browse = .list; fullscreen = false } label: {
+            Button { showView(.list); fullscreen = false } label: {
                 Label("Channels", systemImage: "list.bullet")
             }
             .focused(focus, equals: .pillChannels)
             .accessibilityIdentifier("live-player-channels")
             .modifier(coverControlInput(from: .pillChannels, focus: focus))
-            .remoteControl("live:channels", label: "Channels", managesFocus: false) { browse = .list; fullscreen = false }
+            .remoteControl("live:channels", label: "Channels", managesFocus: false) { showView(.list); fullscreen = false }
             Button { coverSheetOpener = .pillInfo; showStreamInfo() } label: {
                 Label("Info", systemImage: "info.circle")
             }
@@ -6029,7 +6033,7 @@ struct LiveTvView: View {
                         .padding(.horizontal, encoreLayout ? 0 : 20)
                         .frame(height: encoreLayout ? EncoreLiveMetrics.guideOverPictureHeight(rows: LiveTvView.miniGuideRows)
                                : LiveTvView.miniGuideHeight)
-                        .background(Palette.bg.opacity(0.86), ignoresSafeAreaEdges: encoreLayout ? .all : [])
+                        .background(Palette.bg.opacity(0.86))
                     }
                 }
                 .transition(.move(edge: .bottom))
@@ -6081,7 +6085,7 @@ struct LiveTvView: View {
             if await PlaybackControlAutoHide.afterDelay(while: {
                 overlayVisible && !temporaryGuide && !showingInfo && !showingMore
                     && !showingLayout && !showingDvrActivity && detail == nil
-                    && remoteMenu == nil && live.playing && !live.paused
+                    && (remoteMenu == nil || !encoreLayout) && live.playing && !live.paused
             }) { overlayVisible = false }
         }
         #if os(tvOS)
@@ -6141,7 +6145,7 @@ struct LiveTvView: View {
             }
         }
         .onChange(of: showingMore) { _, _ in overlayGeneration &+= 1 }
-        .onChange(of: remoteMenu) { _, _ in overlayGeneration &+= 1 }
+        .onChange(of: remoteMenu) { _, _ in if encoreLayout { overlayGeneration &+= 1 } }
         .onChange(of: showingLayout) { _, _ in overlayGeneration &+= 1 }
         .onChange(of: showingDvrActivity) { _, _ in overlayGeneration &+= 1 }
         .onChange(of: live.paused) { _, _ in overlayGeneration &+= 1 }
