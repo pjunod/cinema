@@ -404,6 +404,7 @@ internal fun MainNav(
         // Encore's bar and pill float over the pages, so each page steps
         // around them itself (ViewerPage); only the rail takes room here.
         tv.plurx.app.ui.LocalShellInsets provides if (encore) marqueeInsets.copy(start = 0.dp) else MarqueeInsets(),
+        tv.plurx.app.ui.LocalShellTabs provides primaryShell,
         tv.plurx.app.ui.LocalLiveTvSwitcher provides liveTvSwitcher,
         tv.plurx.app.ui.LocalEncoreTv provides (encore && television),
         tv.plurx.app.ui.LocalEncoreTouch provides (encore && !television),
@@ -830,7 +831,9 @@ private fun ViewerPage(
     content: @Composable () -> Unit,
 ) {
     // Held for the page's life: on its way out it is no longer on the stack to ask.
-    val root = remember(entry.id) { nav.isTabRoot(entry) }
+    // Only a layout with tabs has tab roots: a page left at the bottom by a
+    // change to Standard needs its Back control, which goes Home.
+    val root = remember(entry.id) { nav.isTabRoot(entry) } && tv.plurx.app.ui.LocalShellTabs.current
     val covered = tv.plurx.app.ui.LocalShellInsets.current
     val top = if (behindPill) 0.dp else covered.top
     val bottom = if (behindBar) 0.dp else covered.bottom

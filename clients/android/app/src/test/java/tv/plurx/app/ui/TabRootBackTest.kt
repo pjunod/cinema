@@ -19,6 +19,7 @@ import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performSemanticsAction
@@ -120,7 +121,7 @@ class TabRootBackTest {
         show(layout)
         listOf("search", "settings", "downloads").forEach { tab ->
             open(tab)
-            compose.onAllNodesWithContentDescription("Back").fetchSemanticsNodes().let { assertTrue("$tab draws a dead Back", it.isEmpty()) }
+            assertEquals("$tab: a tab's first page draws no Back", 0, compose.onAllNodesWithContentDescription("Back").fetchSemanticsNodes().size)
             systemBack()
             assertEquals(tab, "home", route)
             assertFalse(tab, compose.activity.isFinishing)
@@ -132,7 +133,38 @@ class TabRootBackTest {
     @Test fun aPhoneTabGoesHomeInMarquee() = backGoesHomeFromEveryTab(ViewerLayout.Marquee)
     @Test fun aPhoneTabGoesHomeInMeridian() = backGoesHomeFromEveryTab(ViewerLayout.Meridian)
     @Test fun aPhoneTabGoesHomeInEncore() = backGoesHomeFromEveryTab(ViewerLayout.Encore)
-    @Test fun aRootLeftBehindByALayoutChangeGoesHomeInStandard() = backGoesHomeFromEveryTab(ViewerLayout.Standard)
+
+    /**
+     * Standard has no tabs, so a tab's first page left by a change of layout
+     * has nothing else on screen to leave it by. Changing back takes the
+     * control away again.
+     */
+    private fun aRootLeftBehindByALayoutChangeHasItsBackControl() {
+        show(ViewerLayout.Encore)
+        open("settings")
+        fun backs() = compose.onAllNodesWithContentDescription("Back").fetchSemanticsNodes().size
+        assertEquals(0, backs())
+        choose(ViewerLayout.Standard)
+        assertEquals("settings", route)
+        assertEquals(1, backs())
+        choose(ViewerLayout.Marquee)
+        assertEquals(0, backs())
+        choose(ViewerLayout.Standard)
+        compose.onAllNodesWithContentDescription("Back").onFirst().performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertEquals("home", route)
+        assertFalse(compose.activity.isFinishing)
+        compose.runOnIdle { nav.navigate("settings") }
+        compose.waitForIdle()
+        systemBack()
+        assertEquals("home", route)
+        systemBack()
+        assertTrue("Back on Home leaves the app", compose.activity.isFinishing)
+    }
+
+    @Test fun aRootLeftBehindOnAPhoneHasItsBackControlInStandard() = aRootLeftBehindByALayoutChangeHasItsBackControl()
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun aRootLeftBehindOnATelevisionHasItsBackControlInStandard() = aRootLeftBehindByALayoutChangeHasItsBackControl()
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
     fun aTabletTabGoesHomeInEncore() = backGoesHomeFromEveryTab(ViewerLayout.Encore)

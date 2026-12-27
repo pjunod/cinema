@@ -106,9 +106,12 @@ internal fun NavController.playNextFrom(player: NavBackStackEntry, nextItemId: L
 internal const val DETAIL_ROUTE = "detail/{id}"
 internal const val HOME_ROUTE = "home"
 
+/** Whether the layout draws navigation of its own; Standard opens everything from Home. */
+internal val LocalShellTabs = staticCompositionLocalOf { false }
+
 /**
  * True for a page with nothing under it: one opened from the shell's own
- * navigation. It draws no Back control, and its arrival focus goes to its
+ * navigation ([LocalShellTabs]). It draws no Back control, and its arrival focus goes to its
  * first real control. Back itself still works there (see [backToHome]).
  */
 internal val LocalTabRoot = staticCompositionLocalOf { false }
