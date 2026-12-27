@@ -1186,7 +1186,15 @@ pub(super) fn execute(
     // Errors before COMMIT are a rollback (Transaction's drop performs it).
     // COMMIT errors are deliberately Unknown, even SQLite errors that usually
     // mean rollback. The exact operation is retained for positive reread/retry.
-    if let Err(_error) = tx.commit() {
+    #[cfg(test)]
+    let committed = if std::mem::take(&mut storage.fail_commit_once) {
+        tx.rollback().and(Err(rusqlite::Error::InvalidQuery))
+    } else {
+        tx.commit()
+    };
+    #[cfg(not(test))]
+    let committed = tx.commit();
+    if committed.is_err() {
         let mut error = CustodyError::new(ErrorKind::Storage, "custody commit result uncertain");
         error.certainty = CommitCertainty::Unknown;
         return Err(error);

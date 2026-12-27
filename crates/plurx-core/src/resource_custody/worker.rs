@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 mod tests;
 
 #[cfg(all(target_os = "linux", test))]
-mod fixtures;
+pub(crate) mod fixtures;
 
 const MAX_OWNED_OPERATIONS: usize = 2048;
 
@@ -159,6 +159,12 @@ impl CustodyJournal {
                 "fixture settlement reply gate already installed",
             )
         })
+    }
+
+    /// The next operation this worker runs gets one uncertain COMMIT.
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) fn fail_next_commit_for_test(&self, fault: fixtures::CommitFault) {
+        fixtures::fail_next_commit(self.owner_id, fault);
     }
 
     /// Blocking startup only. Keep the returned reconstruction authoritative and
@@ -340,6 +346,8 @@ impl CustodyJournal {
                 // Lock lifetime includes every admitted queue operation and proof.
                 let _daemon_lock = daemon_lock;
                 while let Ok(work) = receiver.recv() {
+                    #[cfg(all(target_os = "linux", test))]
+                    fixtures::before_run(owner_id, &mut storage);
                     let result = run(&mut storage, owner_id, &worker_book, &work.operation);
                     // Exact fixture-only delayed acknowledgment, after actual
                     // COMMIT/result storage and after every run() guard drops.

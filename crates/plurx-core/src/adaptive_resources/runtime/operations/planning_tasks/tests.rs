@@ -534,6 +534,92 @@ async fn an_uncertain_planning_prepare_keeps_its_whole_charge() {
     assert!(bundle.roles.iter().all(|role| !role.refunded));
 }
 
+/// Prepare one planning producer while its COMMIT is uncertain, then drop its
+/// caller: only the existing maintenance pass is left to finish it.
+async fn planning_after_uncertain_commit(
+    root: &std::path::Path,
+    fault: crate::resource_custody::CommitFault,
+) -> Arc<NodeResourceRuntime> {
+    let runtime = fixture_runtime(root);
+    let request = || {
+        fixture_request(
+            root,
+            "/never-entered/ffprobe".into(),
+            "/never-entered/ffmpeg".into(),
+        )
+    };
+    runtime.journal.fail_next_commit_for_test(fault);
+    let mut uncertain = plan::prepare(&runtime, request(), deadline()).unwrap();
+    let charged = runtime.accounting().unwrap().used;
+    let error = uncertain
+        .prepare_inputs(deadline())
+        .await
+        .expect_err("the commit outcome is unknown");
+    assert!(
+        matches!(&error, OperationError::Custody(error)
+            if error.certainty == CommitCertainty::Unknown),
+        "{error}"
+    );
+    drop(uncertain);
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        charged,
+        "an unknown outcome keeps the whole charge"
+    );
+
+    runtime.maintain_planning_cleanup(deadline()).await;
+    let after = runtime.accounting().unwrap();
+    assert_eq!(
+        after.used,
+        ResourceVector::default(),
+        "the pass settles the resolved prepare and refunds it once"
+    );
+    assert_eq!(after.unknown_peak_producers, 0);
+
+    // The journal itself accepts the next producer.
+    let next = plan::prepare(&runtime, request(), deadline())
+        .expect("the ledger has its producer slot back");
+    let preparation = plan::original_preparation_for_test(&next);
+    runtime
+        .resolve_preparation(&preparation, deadline())
+        .await
+        .expect("no uncertain operation is left in front of it");
+    drop(preparation);
+    drop(next);
+    runtime.maintain_planning_cleanup(deadline()).await;
+    assert_eq!(
+        runtime.accounting().unwrap().used,
+        ResourceVector::default()
+    );
+    runtime
+}
+
+/// The prepare is durable and only its acknowledgement was lost. It used to
+/// hold the node's one producer slot, and refuse every later prepare, until
+/// the process ended.
+#[tokio::test]
+async fn maintenance_resolves_a_planning_prepare_whose_acknowledgement_was_lost() {
+    let root = crate::test_tempdir().unwrap();
+    let runtime = planning_after_uncertain_commit(
+        root.path(),
+        crate::resource_custody::CommitFault::LostAcknowledgement,
+    )
+    .await;
+    Arc::try_unwrap(runtime).ok().unwrap().drain().unwrap();
+}
+
+/// COMMIT failed and stored nothing; the same operation then commits once.
+#[tokio::test]
+async fn maintenance_resolves_a_planning_prepare_whose_commit_stored_nothing() {
+    let root = crate::test_tempdir().unwrap();
+    let runtime = planning_after_uncertain_commit(
+        root.path(),
+        crate::resource_custody::CommitFault::NothingStored,
+    )
+    .await;
+    Arc::try_unwrap(runtime).ok().unwrap().drain().unwrap();
+}
+
 mod joined;
 mod partial;
 mod resumption;
