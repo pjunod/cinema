@@ -3909,8 +3909,9 @@ impl FenceObserver {
 /// that recovers within [`crate::serving_fence::SERVING_FENCE_SESSION_GRACE`]
 /// (summed over one outage, the policy the rolling registry and the
 /// progressive remux owner use), and it hands a client nothing unless
-/// [`Self::is_ready`]: every playlist and segment request answers a retryable
-/// `serving_fenced` while authority is lost. Before this, every check compared
+/// [`Self::is_ready`]: a request on a session waits, serving nothing, in
+/// [`Self::hold_for_outage_resolution`] while a loss may still recover, and
+/// answers a retryable refusal once it has not. Before this, every check compared
 /// the admission generation with the current one, and generations only rise,
 /// so the second or two of lost quorum a leader restart costs every voter
 /// ended every Live TV session, transport and recording on the owner.
@@ -3932,6 +3933,9 @@ pub struct LiveTvAuthority {
     serving: crate::serving_fence::ServingAuthority,
     /// The lowest admission generation whose running work may continue.
     running_floor: Arc<AtomicU64>,
+    /// How [`Self::serving_fence_loop`] stands on the current outage. Only
+    /// that loop writes it; a held request only reads it.
+    outage: Arc<tokio::sync::watch::Sender<crate::serving_fence::OutageResolution>>,
 }
 
 impl LiveTvAuthority {
@@ -3939,6 +3943,9 @@ impl LiveTvAuthority {
         Self {
             serving,
             running_floor: Arc::new(AtomicU64::new(0)),
+            outage: Arc::new(tokio::sync::watch::Sender::new(
+                crate::serving_fence::OutageResolution::initial(),
+            )),
         }
     }
 
@@ -3973,6 +3980,48 @@ impl LiveTvAuthority {
         self.running_floor.fetch_max(generation, Ordering::AcqRel) < generation
     }
 
+    /// Hold a request on an existing session that arrived while this node is
+    /// fenced until [`Self::serving_fence_loop`] resolves the outage.
+    ///
+    /// Live TV's counterpart of the `/hls/{session}` hold
+    /// (docs/cluster/PLAYBACK-QUORUM-GAPS-RCA.md §4.2), against Live TV's own
+    /// outage budget. The caller runs its request only after this returns, so
+    /// nothing is served while authority is lost: on a recovery the request is
+    /// a fresh arrival, and otherwise the node is still fenced and the
+    /// request's own readiness check refuses it.
+    ///
+    /// The hold is read-only. It never spends or resets the outage budget, and
+    /// it ends at the outage's own expiry or one grace after arrival,
+    /// whichever is first.
+    pub(crate) async fn hold_for_outage_resolution(&self) {
+        let deadline =
+            tokio::time::Instant::now() + crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+        while let Some(baseline) = self.serving.outage_baseline() {
+            match crate::serving_fence::wait_for_outage_resolution(
+                &mut self.outage.subscribe(),
+                baseline,
+                deadline,
+            )
+            .await
+            {
+                // Authority came back; check again, since it may already have
+                // been lost again, which is a new outage after a newer
+                // baseline.
+                crate::serving_fence::OutageWait::Recovered => {}
+                crate::serving_fence::OutageWait::Expired
+                | crate::serving_fence::OutageWait::TimedOut => return,
+            }
+        }
+    }
+
+    fn publish_outage(&self, loss_generation: u64, state: crate::serving_fence::OutageState) {
+        self.outage
+            .send_replace(crate::serving_fence::OutageResolution {
+                loss_generation,
+                state,
+            });
+    }
+
     /// Resolve every loss of serving authority through the shared session
     /// grace, and end running Live TV work only when a loss outlasts it.
     pub async fn serving_fence_loop(
@@ -3984,13 +4033,35 @@ impl LiveTvAuthority {
         loop {
             let state = *serving.borrow_and_update();
             if state.authority_lost_since(resolved) {
-                match grace.resolve_loss(&mut serving).await {
+                let lost_at = tokio::time::Instant::now();
+                // An outage that has already expired stays expired until
+                // authority returns: its sessions are gone, so a request held
+                // against another grace would only wait for its refusal.
+                let published = *self.outage.borrow();
+                if published.state != crate::serving_fence::OutageState::Expired
+                    || published.loss_generation != state.loss_generation
+                {
+                    self.publish_outage(
+                        state.loss_generation,
+                        crate::serving_fence::OutageState::Pending {
+                            expires_at: grace.deadline_for_loss(lost_at),
+                        },
+                    );
+                }
+                match grace.resolve_loss_from(&mut serving, lost_at).await {
                     crate::serving_fence::LossOutcome::Recovered {
                         outage,
                         budget_spent,
-                        ..
+                        generation,
                     } => {
-                        resolved = serving.borrow_and_update().loss_generation;
+                        // Under the generation authority came back with: a
+                        // loss published since is a new outage, which the next
+                        // turn of this loop resolves and publishes.
+                        self.publish_outage(
+                            generation,
+                            crate::serving_fence::OutageState::Recovered,
+                        );
+                        resolved = generation;
                         tracing::info!(
                             outage_ms = u64::try_from(outage.as_millis()).unwrap_or(u64::MAX),
                             outage_budget_spent_ms =
@@ -4011,6 +4082,9 @@ impl LiveTvAuthority {
                                 "serving authority not regained within the session grace; running Live TV ended"
                             );
                         }
+                        // After the floor is raised, so a request released by
+                        // this can never find its session still running.
+                        self.publish_outage(generation, crate::serving_fence::OutageState::Expired);
                         // `resolved` stays where it was. Until authority is
                         // seen back, every observation goes through
                         // `resolve_loss` again with a fresh budget, so work
@@ -4020,6 +4094,10 @@ impl LiveTvAuthority {
                     }
                     crate::serving_fence::LossOutcome::Closed => {
                         self.end_running_before(u64::MAX);
+                        self.publish_outage(
+                            serving.borrow().loss_generation,
+                            crate::serving_fence::OutageState::Expired,
+                        );
                         return;
                     }
                 }
@@ -4144,6 +4222,27 @@ impl LiveTvManager {
             Arc::new(LocalDvrTrialAuthority(Arc::clone(self)))
                 as Arc<dyn crate::admission::LocalTrialAuthority>
         })
+    }
+
+    /// Hold a request on an existing session through a loss of this node's
+    /// serving authority ([`LiveTvAuthority::hold_for_outage_resolution`]).
+    /// The capability is the request's whole credential, so one that names
+    /// nothing worth waiting for (malformed, or this node's and not running
+    /// here) is not held, and meets the fenced refusal at once.
+    pub async fn hold_session_request(&self, capability: &str) {
+        let Ok(owner) = capability_owner(capability) else {
+            return;
+        };
+        let running = owner != self.node_id
+            || self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sessions
+                .contains_key(capability);
+        if running {
+            self.serving.hold_for_outage_resolution().await;
+        }
     }
 
     /// Live TV's serving authority, for the loop that resolves its losses.
@@ -11697,5 +11796,7 @@ mod atsc_audio_tests;
 
 mod caption_probe;
 
+#[cfg(any(test, feature = "test-support"))]
+mod fixture;
 #[cfg(test)]
 mod tests;

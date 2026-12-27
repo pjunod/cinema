@@ -106,6 +106,17 @@ class NativeRestartCase(unittest.TestCase):
         test = (ROOT / "crates/plurxd/tests/sharing_daemon_restart.rs").read_text(encoding="utf-8")
         self.assertIn(f"async fn {name}()", test)
 
+    def test_the_vm_job_installs_rust_only_from_the_allowed_host(self):
+        workflow = (ROOT / ".forgejo/workflows/sharing-restart-native.yml").read_text(encoding="utf-8")
+        steps = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith("#"))
+        # The fleet's proxy answers 403 for sh.rustup.rs, which this action needs in a guest without rustup.
+        self.assertNotIn("sh.rustup.rs", steps)
+        self.assertNotIn("rust-toolchain@", steps)
+        self.assertRegex(steps, r"https://static\.rust-lang\.org/rustup/archive/[\d.]+/x86_64-unknown-linux-gnu/rustup-init\n")
+        self.assertRegex(steps, r"RUSTUP_SHA256: [0-9a-f]{64}\n")
+        self.assertLess(steps.index("sha256sum -c -"), steps.index('"$installer" -y'))
+        self.assertLess(steps.index("toolchain install"), steps.index("cargo test"))
+
 
 if __name__ == "__main__":
     unittest.main()

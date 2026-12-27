@@ -68,6 +68,8 @@ pub(crate) struct SourceProducerAuthority {
     preparation_scope: plurx_core::sharing_source_sessions::SourcePreparationScope,
     /// The latest Source session lease the Store confirmed for this owner.
     lease: LeaseBound,
+    #[cfg(any(test, feature = "test-support"))]
+    adopted_renewals: std::sync::atomic::AtomicUsize,
     /// Renewal ticks begun, for a test that waits on the tick itself.
     #[cfg(any(test, feature = "test-support"))]
     ticks: tokio::sync::watch::Sender<u64>,
@@ -183,6 +185,8 @@ impl SourceProducerAuthority {
             ingress,
             preparation_scope,
             lease: LeaseBound::from(crate::fragment_index_cluster::unix_ms()),
+            #[cfg(any(test, feature = "test-support"))]
+            adopted_renewals: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             ticks: tokio::sync::watch::Sender::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -1342,6 +1346,23 @@ impl SourceViewerActor {
         ),
         LiveRefusal,
     > {
+        self.open_start_response_with_route(deadline)
+            .await
+            .map(|(response, guard, _)| (response, guard))
+    }
+    /// The same opening, with the durable route its own lease renewal
+    /// returned, so a caller that needs the route does not renew again.
+    pub(super) async fn open_start_response_with_route(
+        &self,
+        deadline: Instant,
+    ) -> Result<
+        (
+            crate::transcode::start_response::StartResponse,
+            SourceResponseGuard,
+            MediaSessionRoute,
+        ),
+        LiveRefusal,
+    > {
         let opened = self.open_start_response_classified(deadline).await;
         self.retire_on_terminal(opened.as_ref().err());
         opened
@@ -1513,6 +1534,7 @@ impl SourceViewerActor {
         (
             crate::transcode::start_response::StartResponse,
             SourceResponseGuard,
+            MediaSessionRoute,
         ),
         LiveRefusal,
     > {
@@ -1631,7 +1653,7 @@ impl SourceViewerActor {
             if let Some(check) = check {
                 return Err(refused(check, terminal));
             }
-            return Ok((response, guard));
+            return Ok((response, guard, route));
         }
         // A frozen VOD's facts or owner gone, or an object that cannot be
         // re-proven, is its end.
@@ -1689,7 +1711,7 @@ impl SourceViewerActor {
         if let Some(check) = check {
             return Err(refused(check, terminal));
         }
-        Ok((response, guard))
+        Ok((response, guard, route))
     }
     /// Actual selected-caption work shares the control's counted physical
     /// guard. Its HTTP observer may leave; this factory retains custody until
@@ -2334,8 +2356,9 @@ impl SourceProducerAuthority {
     /// proof observed. Status, resources, control and the actor heartbeat all
     /// renew the same session, so one renewal can lose the race to another by
     /// this same owner. A healthy heartbeat may also commit after the clock
-    /// was sampled for the SQL guard. Re-observe the exact route and retry
-    /// only with proof of a newer lease or a heartbeat on the same floor.
+    /// was sampled for the SQL guard. Re-observe the exact route: use a newer
+    /// lease of this same owner as it is, and retry the write only after a
+    /// heartbeat on the same floor.
     async fn renew_with(
         &self,
         assignment: &SourceDispatchAssignment,
@@ -2362,9 +2385,11 @@ impl SourceProducerAuthority {
                 return Ok(route);
             }
             let current = self.current_owned(assignment).await?;
-            if !observed.renewed_by_same_owner(&current)
-                && !observed.same_lease_after_heartbeat(&current)
-            {
+            if observed.renewed_by_same_owner(&current) {
+                if let Some(route) = self.adopt_renewed(assignment, &current).await? {
+                    return Ok(route);
+                }
+            } else if !observed.same_lease_after_heartbeat(&current) {
                 tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew", error_class = "authority_changed_or_unchanged_refusal", "Source admission refused");
                 return Err(LiveRefusal::terminal(SourceWorkerError::Unavailable));
             }
@@ -2374,6 +2399,40 @@ impl SourceProducerAuthority {
         // renewals: contention, not a loss of authority.
         tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew", error_class = "revision_attempts_exhausted", "Source admission refused");
         Err(LiveRefusal::transient(SourceWorkerError::Unavailable))
+    }
+    /// The route whose lease another renewal by this same owner extended after
+    /// this caller's observation. `current` is a consistent read of every
+    /// condition the guarded write asserts, so writing again would prove
+    /// nothing more: it would cost a commit and defeat the next renewal in
+    /// turn. `None`, and so another guarded write, when the lease has moved on
+    /// again, is older than an observation may be, or the proof aged out while
+    /// the route was read.
+    async fn adopt_renewed(
+        &self,
+        assignment: &SourceDispatchAssignment,
+        current: &plurx_core::sharing_source_sessions::SourceOwnedRouteAuthority,
+    ) -> Result<Option<MediaSessionRoute>, LiveRefusal> {
+        let route = self
+            .store
+            .media_session_route_by_incarnation(&assignment.binding().incarnation_id().to_string())
+            .await
+            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew_adopt", error_class = "store", "Source admission refused"); LiveRefusal::transient(SourceWorkerError::Unresolved) })?
+            .filter(|route| {
+                let now = crate::fragment_index_cluster::unix_ms();
+                let oldest_ms = now
+                    .saturating_sub(plurx_core::cluster::timing::membership::SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS);
+                current.observed_route(route)
+                    && route.lease_expires_at_ms
+                        >= oldest_ms.saturating_add(SOURCE_SESSION_LEASE_MS)
+                    && current.validate_observation_freshness(now).is_ok()
+            });
+        if let Some(route) = &route {
+            #[cfg(any(test, feature = "test-support"))]
+            self.adopted_renewals
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.lease.confirmed(route.lease_expires_at_ms);
+        }
+        Ok(route)
     }
     /// A store that failed to read or write can pass; a route row that is
     /// gone is the session's end.
@@ -3217,14 +3276,19 @@ impl TranscodeManager {
             .await;
         self.source_workers.probe_hooks.before_fixed_inputs().await;
 
-        drop(owner.gate.current_preparation(&owner.assignment).await?);
+        let current = owner.gate.current_preparation(&owner.assignment).await?;
         operation
-            .prepare_fixed_inputs(deadline)
+            .prepare_fixed_inputs(current.assignment(), deadline)
             .await
             .map_err(refused)?;
+        drop(current);
         self.source_workers.probe_hooks.before_fixed_collect().await;
-        drop(owner.gate.current_preparation(&owner.assignment).await?);
-        let report = operation.fixed_report(deadline).await.map_err(refused)?;
+        let current = owner.gate.current_preparation(&owner.assignment).await?;
+        let report = operation
+            .fixed_report(current.assignment(), deadline)
+            .await
+            .map_err(refused)?;
+        drop(current);
         // Pure refinement consumes only immutable facts from this SAME M.
         // It neither exports the SourceCell File nor repeats native discovery.
         let refinement = self.resolve_adaptive_encoding_from_probe(
