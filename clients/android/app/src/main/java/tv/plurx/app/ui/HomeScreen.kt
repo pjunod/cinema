@@ -73,6 +73,7 @@ import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFactChip
 import tv.plurx.app.ui.components.MediaRow
 import tv.plurx.app.ui.components.NetworkImage
+import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.ui.components.PosterResolutionPlacement
 import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.safeDisplayInsets
@@ -153,6 +154,7 @@ fun HomeScreen(
     //   Left/Right → within a shelf; each shelf restores its last card
     //   Back     → the NavHost (Home is a root, so Back leaves the app)
     val marquee = preferences.layout.marqueeFamily
+    val resolutionPlacement = homeResolutionPlacement(preferences.layout)
     val formFactor = currentFormFactor()
     val side = formFactor.horizontalPadding()
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
@@ -341,7 +343,7 @@ fun HomeScreen(
                         "Continue watching",
                         continueShelfItems,
                         posterWidth,
-                        resolutionPlacement = PosterResolutionPlacement.BelowArtwork,
+                        resolutionPlacement = resolutionPlacement,
                         rowFocusRequester = shelfFocus["continue"],
                         previousRowFocusRequester = previousShelf("continue"),
                         nextRowFocusRequester = nextShelf("continue"),
@@ -397,7 +399,7 @@ fun HomeScreen(
                         "Recently added",
                         state.hubs.recently_added,
                         posterWidth,
-                        resolutionPlacement = PosterResolutionPlacement.BelowArtwork,
+                        resolutionPlacement = resolutionPlacement,
                         rowFocusRequester = shelfFocus["recent"],
                         previousRowFocusRequester = previousShelf("recent"),
                         nextRowFocusRequester = nextShelf("recent"),
@@ -711,3 +713,10 @@ private fun libraryKindOrder(kind: String): Int = when (kind) {
     "home" -> 3
     else -> Int.MAX_VALUE
 }
+
+/**
+ * Where Home's own rows put a poster's resolution. Encore has one place for it
+ * on every screen, the artwork's corner (ENCORE-DESIGN-CONTRACT.md §3).
+ */
+internal fun homeResolutionPlacement(layout: ViewerLayout): PosterResolutionPlacement =
+    if (layout == ViewerLayout.Encore) PosterResolutionPlacement.ArtworkOverlay else PosterResolutionPlacement.BelowArtwork

@@ -9,6 +9,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
@@ -32,7 +33,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import tv.plurx.app.MainNav
+import tv.plurx.app.data.Hubs
+import tv.plurx.app.data.Item
 import tv.plurx.app.data.Library
+import tv.plurx.app.data.PosterSize
 import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.ui.theme.PlurxTheme
 
@@ -164,5 +168,17 @@ class EncoreNavigationTest {
         press("Channels", Role.Tab)
         assertTrue(route.startsWith("library-channels"))
         compose.onNode(control("Channels", Role.Tab)).assertIsSelected()
+    }
+
+    @Test @Config(qualifiers = "sw360dp-w408dp-h900dp-port-xhdpi")
+    fun aHomePosterWearsItsResolutionOnTheArtworkAtEverySize() {
+        home(HomeState(loading = false, hubs = Hubs(recently_added = listOf(Item(id = 1, kind = "movie", title = "Alpha", year = 2024, resolution = 2160)))))
+        PosterSize.entries.forEach { size ->
+            compose.runOnIdle { vm.setPosterSize(size) }
+            settled { vm.preferences.value.posterSize == size }
+            compose.waitForIdle()
+            compose.onNodeWithTag("poster-resolution-overlay", useUnmergedTree = true).assertTextEquals("4K")
+            compose.onNodeWithTag("poster-resolution-metadata", useUnmergedTree = true).assertDoesNotExist()
+        }
     }
 }
