@@ -1367,6 +1367,14 @@ impl NodeResourceRuntime {
                         bundle.prepare.acknowledge(&self.journal)?;
                         return Err(error.into());
                     }
+                    // A direct source's daemon owner, response budget and
+                    // read-domain members outlive the refusal too. Its own
+                    // retirement refunds each role once they have closed.
+                    #[cfg(target_os = "linux")]
+                    if bundle.roles.iter().any(direct_source::owns_role) {
+                        bundle.prepare.acknowledge(&self.journal)?;
+                        return Err(error.into());
+                    }
                     let id = bundle.id;
                     for role in &mut bundle.roles {
                         self.affected_owners

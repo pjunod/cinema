@@ -1234,6 +1234,13 @@ impl DirectSourceOwner {
                 .is_some()
             {
                 self.inner.application.validate_entry()?;
+                if !self
+                    .runtime
+                    .acknowledge_direct_preparation_for_cleanup(&self.preparation)
+                    .await?
+                {
+                    return self.retire_unaccepted();
+                }
                 self.runtime
                     .resolve_preparation(&self.preparation, deadline)
                     .await?;
@@ -1313,7 +1320,11 @@ impl DirectSourceOwner {
                 gate.file_closed.store(true, Ordering::Release);
             }
         }
-        Ok(DirectSourceRetirementTicket {
+        Ok(self.retirement_ticket())
+    }
+
+    fn retirement_ticket(&self) -> DirectSourceRetirementTicket {
+        DirectSourceRetirementTicket {
             runtime: Arc::clone(&self.runtime),
             preparation: Some(self.preparation.clone()),
             domain_finalizer: None,
@@ -1321,7 +1332,39 @@ impl DirectSourceOwner {
             role_index: self.role_index,
             domain: Arc::clone(&self.domain),
             inner: Arc::clone(&self.inner),
-        })
+        }
+    }
+
+    /// The journal definitely refused this source's prepare. The open spec is
+    /// still here, so no descriptor, body or read job ever existed: that is
+    /// the native closure. The ticket refunds the charge once the application
+    /// owner has closed.
+    fn retire_unaccepted(&self) -> Result<DirectSourceRetirementTicket, DirectSourceError> {
+        if self.role_index != 0 {
+            // The same prepare carried the shared read domain. A source that
+            // joined it now could only be refused and keep it alive, so new
+            // ones wait for the next domain instead. A joining source holds the
+            // registry from its check of `closing` until it is a member.
+            let _registry = self
+                .runtime
+                .direct_read_domain
+                .lock()
+                .map_err(|_| invalid())?;
+            self.domain.state.lock().map_err(|_| invalid())?.closing = true;
+        }
+        self.inner.budget.begin_close_if_empty()?;
+        let mut state = self.inner.state.lock().map_err(|_| invalid())?;
+        if state.spec.is_none()
+            || state.lease.is_some()
+            || state.bodies != 0
+            || state.read_jobs.iter().any(Option::is_some)
+        {
+            return Err(invalid());
+        }
+        state.spec = None;
+        state.native_closed = true;
+        drop(state);
+        Ok(self.retirement_ticket())
     }
 }
 
