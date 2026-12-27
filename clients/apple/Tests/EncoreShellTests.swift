@@ -10,12 +10,16 @@ import UIKit
 final class EncoreShellTests: XCTestCase {
     private var windows: [UIWindow] = []
 
+    private let savedLiveView = UserDefaults.standard.string(forKey: "plurx.liveTvView")
+
     override func tearDown() {
         windows.forEach { $0.isHidden = true }
         windows = []
         #if os(iOS)
         UserDefaults.standard.removeObject(forKey: EncoreShellMetrics.sidebarKey)
         #endif
+        // Opening Recordings saves it as the Live TV view for the next launch.
+        UserDefaults.standard.set(savedLiveView, forKey: "plurx.liveTvView")
     }
 
     private struct Shell {
