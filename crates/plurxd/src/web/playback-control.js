@@ -35,10 +35,10 @@
   // that renders either to a viewer as a codec is wrong.
   const DELIVERY_CODECS = Object.freeze(["source", "server_selected"]);
   const DYNAMIC_RANGES = Object.freeze(["dolby_vision", "hdr10", "hlg", "sdr"]);
-  // Exactly five. A sixth is a serde error on the server, which answers 400
+  // Exactly six. A seventh is a serde error on the server, which answers 400
   // with no `invalid_field` at all, so the client gets no help identifying it.
   const ACKNOWLEDGEMENT_STATES = Object.freeze([
-    "metadata_ready", "buffer_ready", "committed", "failed", "aborted",
+    "metadata_ready", "buffer_ready", "committed", "switched", "failed", "aborted",
   ]);
 
   // The actions this client will accept from the server, and the only ones the
@@ -133,8 +133,8 @@
   }
 
   // The four rules a careless client hits as 400s, and one that is a design
-  // rule rather than a field check: a `committed` may not share an exchange
-  // with `demand: "end"`. Switching and then closing is two exchanges — the
+  // rule rather than a field check: a `committed` or `switched` may not share an
+  // exchange with `demand: "end"`. Switching and then closing is two exchanges — the
   // commit, then the end — in that order.
   //
   // `committed_media_origin_ms` is the one a client will get wrong by omission
@@ -159,9 +159,9 @@
       && (value.committed_media_origin_ms == null
         || boundedInteger(value.committed_media_origin_ms, -MAX_MEDIA_MS, MAX_MEDIA_MS))
       && (value.state !== "buffer_ready" || value.buffered_through_ms != null)
-      && (value.state !== "committed" || value.first_frame_unix_ms != null)
+      && (!["committed", "switched"].includes(value.state) || value.first_frame_unix_ms != null)
       && (value.state !== "committed" || value.committed_media_origin_ms != null)
-      && (value.state !== "committed" || demand !== "end");
+      && (!["committed", "switched"].includes(value.state) || demand !== "end");
   }
 
   function validBootstrap(value) {

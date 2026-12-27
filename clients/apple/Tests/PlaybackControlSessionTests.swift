@@ -1004,6 +1004,56 @@ final class PlaybackControlSessionTests: XCTestCase {
         session.end()
     }
 
+    /// The server keeps a committed predecessor draining, and its successor's
+    /// control closed, until the predecessor ends. The player hands over the
+    /// way this does: `begin` for the successor when the commit is accepted.
+    /// Its `end` on the predecessor is what releases the drain, so this client
+    /// owes no separate `switched`.
+    func testAnAcceptedCommitEndsThePredecessorOnceWhenTheSuccessorBegins() async throws {
+        controlExchanges.reset()
+        let player = PlayerStub()
+        let (transport, urlSession) = makeTransport()
+        let session = PlaybackControlSession()
+        tearDownTransport(session, urlSession)
+        let predecessor = sessionBootstrap()
+        var successor = predecessor
+        successor.url = "/api/v1/hls/session-2/control"
+        successor.generation = "22222222-2222-4222-8222-222222222222"
+        var owed: ActionAcknowledgement? = ActionAcknowledgement(
+            actionId: "33333333-3333-4333-8333-333333333333", state: .committed,
+            committedMediaOriginMs: 0, firstFrameUnixMs: 1_788_000_000_000
+        )
+        session.begin(
+            bootstrap: predecessor,
+            transport: transport,
+            observe: {
+                var observation = player.observation()
+                observation?.acknowledgement = owed
+                return observation
+            },
+            onAcknowledgementDelivered: { [successor] delivered in
+                guard delivered.state == .committed, owed != nil else { return }
+                owed = nil
+                session.begin(
+                    bootstrap: successor, transport: transport, observe: { player.observation() }
+                )
+            }
+        )
+        _ = try await waitForExchange { $0.generation == successor.generation }
+        _ = try await waitForExchange {
+            $0.generation == predecessor.generation && $0.demand == .end
+        }
+        // Several cadences: a predecessor still reporting would show up here.
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let old = controlExchanges.all().filter { $0.generation == predecessor.generation }
+        XCTAssertEqual(old.last?.demand, .end)
+        XCTAssertEqual(old.filter { $0.demand == .end }.count, 1)
+        XCTAssertNil(old.last?.acknowledgement, "the server refuses a commit beside end")
+        let new = controlExchanges.all().filter { $0.generation == successor.generation }
+        XCTAssertTrue(new.allSatisfy { $0.demand == .active })
+        session.end()
+    }
+
     func testTheNextExchangeCarriesWhereThePlayerMovedTo() async throws {
         controlExchanges.reset()
         let player = PlayerStub()
