@@ -7734,13 +7734,20 @@ class Controller internal constructor(
             }
             if (!handoff.receiptAccepted(value, response.delivery?.preparation,
                     response.action.type, sessionId)) return
+            // Read while the handoff still names the predecessor's selection.
+            val switched = playbackControlObservation()
+                ?.let(PlaybackControlMapping::snapshot)
+                ?.let { switchedSnapshot(it, value) }
             pendingAcknowledgement = null
             optionalAutoAttempt = null
             pendingPreparedControlHandoff = null
             pendingPreparedControlPlayer = null
-            // The server has retired the predecessor. Stop its reporter without
-            // sending End, then claim the successor that actually rendered.
-            playbackControl.end()
+            // The server keeps the predecessor for a drain, and the successor's
+            // control closed with it, until it hears that the viewer moved. Say
+            // so on the predecessor's reporter and stop it, without sending
+            // End, then claim the successor that actually rendered.
+            if (switched != null) playbackControl.endAfterFinalExchange(vm.viewModelScope, switched) {}
+            else playbackControl.end()
             playbackControlBootstrapFence.invalidate()
             effectiveProcessing = null
             effectiveProcessingGeneration = null
