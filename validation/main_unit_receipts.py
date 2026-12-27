@@ -450,7 +450,8 @@ def execute(journal, path, suites=None, *, reviewed=None, failed=None):
         ids = {test.id() for test in tests}
         require(tests and len(ids) == len(tests), 'Empty/duplicate current discovery')
         pending = [test for test in tests if name + ':' + test.id() not in journal['passes']]
-        print(f'{name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}')
+        print(f'{name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}',
+              flush=True)  # a killed job keeps it
         if pending:
             result = unittest.TextTestRunner(verbosity=2, resultclass=lambda *a, **kw:
                 MainResult(*a, **kw, journal=journal, path=path, suite=name,

@@ -898,7 +898,8 @@ def execute(journal, path, suites=None):
         ids = [test.id() for test in tests]
         require(len(ids) == len(set(ids)), "Duplicate discovered test IDs")
         pending = [test for test in tests if suite_name + ":" + test.id() not in journal["passes"]]
-        print(f"{suite_name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}")
+        print(f"{suite_name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}",
+              flush=True)  # a killed job keeps it
         if pending:
             if isolated_case is not None and suite_name == "operations":
                 pending = [isolated_case if test.id() == isolated_case.id() else test for test in pending]
