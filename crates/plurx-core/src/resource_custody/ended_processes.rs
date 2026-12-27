@@ -10,7 +10,8 @@
 //! No ordinary settlement fits a planning graph that a reboot ended, so its rows
 //! stay unsettled. For those this is a projection, like the extinct rolling
 //! copy's: every open derives the answer again from the recorded owners. The
-//! same holds for a direct read that the journal refused to settle.
+//! same holds for a direct read that the journal refused to settle. The
+//! journal's producer check counts none of these rows either.
 //!
 //! The caller proves which instances ended
 //! (`recovery::exited_previous_instances`): the daemon was PID 1 of a PID

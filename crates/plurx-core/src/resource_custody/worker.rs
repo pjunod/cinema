@@ -322,6 +322,9 @@ impl CustodyJournal {
         #[cfg(target_os = "linux")]
         let ended_obligations =
             ended_processes::select(&snapshot, &options.owner, &exited_instances);
+        // The ledger charges none of these, so a prepare must not count them.
+        #[cfg(target_os = "linux")]
+        storage.ended_obligations.clone_from(&ended_obligations);
         #[cfg(not(target_os = "linux"))]
         transaction::register_owner(&mut storage.connection, &options.owner)?;
         storage.verify()?;

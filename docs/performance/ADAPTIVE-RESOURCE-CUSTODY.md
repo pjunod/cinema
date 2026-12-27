@@ -70,7 +70,8 @@ those owner rows and their registration order and checks the request
 fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
-held. A changed boot is not used. Native cgroup leaves are not P members; the
+held. A changed boot is not used to settle them; it only stops them from being
+charged or counted ([amendment of 2026-12-23](#current-refusal-and-platform-behavior)). Native cgroup leaves are not P members; the
 native factory's clean-parent check fences them. A start removes only the empty
 ones. The startup gate is unchanged.
 
@@ -236,7 +237,11 @@ in the same PID namespace proves its exit.
 No ordinary settlement fits a planning graph that a reboot ended. The journal
 keeps its rows unsettled, every start derives the answer again, and they still
 count toward the limit. At that limit the journal refuses new work; it always
-opens. Startup warns with the count and the limit, and
+opens. The journal's own producer check skips these rows: a planning graph that
+a reboot ended holds no producer slot, so it cannot refuse a producer that the
+ledger admits. (Until 2026-12-26 only the ledger skipped them. One leftover
+planning graph of unknown peak then made the journal refuse every new process
+producer, on every start.) Startup warns with the count and the limit, and
 `resource_ownership.ended_custody` in the system report shows both, because
 `unreconciled_custody` leaves these rows out. A reboot leaves two rows for each
 analysis that was running.
