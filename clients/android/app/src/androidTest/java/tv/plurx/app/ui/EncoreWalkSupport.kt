@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.inspector.WindowInspector
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.node.RootForTest
@@ -17,6 +18,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getAllSemanticsNodes
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.emptyPreferences
@@ -45,7 +47,11 @@ internal data class WalkNode(
     val frame: Rect,
     /** The part of it on screen. */
     val visible: Rect,
+    /** Answers a tap, unlike a scrolling list, which only takes focus. */
+    val tappable: Boolean = false,
+    val heading: Boolean = false,
 ) {
+    val inRail get() = "marquee-rail" in tags
     val inPill get() = "marquee-tv-tabs" in tags || "marquee-tv-settings" in tags
     val inPhoneBar get() = "marquee-tabbar" in tags
     val onScreen get() = visible.width > 1f && visible.height > 1f
@@ -104,10 +110,51 @@ internal class WalkScreen(val nodes: List<WalkNode>, private val focusedView: St
                 SemanticsProperties.Focused in config || SemanticsActions.OnClick in config, SemanticsProperties.EditableText in config,
                 Rect(origin.x + dx, origin.y + dy, origin.x + dx + node.size.width, origin.y + dy + node.size.height),
                 node.boundsInRoot.translate(dx, dy),
+                SemanticsActions.OnClick in config && SemanticsProperties.Disabled !in config, SemanticsProperties.Heading in config,
             )
+        }
+
+        /** Every text of the front window that does not say all of its words, or whose last line does not fit its box. */
+        fun cutTexts(): List<String> {
+            val cut = mutableListOf<String>()
+            instrumentation.runOnMainSync {
+                val front = frontWindow() ?: return@runOnMainSync
+                roots(front).forEach { (owner, _) ->
+                    owner.semanticsOwner.getAllSemanticsNodes(mergingEnabled = false).filter { it.boundsInRoot.width > 1f && it.boundsInRoot.height > 1f }.forEach { node ->
+                        val layouts = mutableListOf<TextLayoutResult>()
+                        node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(layouts)
+                        layouts.filter { it.isLineEllipsized(it.lineCount - 1) || it.getLineEnd(it.lineCount - 1, visibleEnd = true) < it.layoutInput.text.text.trimEnd().length || it.multiParagraph.height > it.size.height + 2 }.forEach { cut += it.layoutInput.text.text.take(60) }
+                    }
+                }
+            }
+            return cut
+        }
+
+        /** What the system draws over [activity]'s window, in screen pixels: the page's safe part, and the keyboard's top edge if it is open. */
+        fun safeArea(activity: Activity): SafeArea {
+            var area: SafeArea? = null
+            instrumentation.runOnMainSync {
+                val view = activity.window.decorView
+                val at = IntArray(2).also(view::getLocationOnScreen)
+                val insets = view.rootWindowInsets
+                val bars = insets.getInsets(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+                val ime = frontWindow()?.rootWindowInsets?.takeIf { it.isVisible(WindowInsets.Type.ime()) }?.getInsets(WindowInsets.Type.ime())?.bottom ?: 0
+                val window = Rect(at[0].toFloat(), at[1].toFloat(), (at[0] + view.width).toFloat(), (at[1] + view.height).toFloat())
+                area = SafeArea(
+                    window,
+                    Rect(window.left + maxOf(bars.left, cutout.left), window.top + maxOf(bars.top, cutout.top), window.right - maxOf(bars.right, cutout.right), window.bottom - maxOf(bars.bottom, cutout.bottom)),
+                    if (ime > 0) window.bottom - ime else null, view.resources.displayMetrics.density,
+                    "status bar ${insets.getInsets(WindowInsets.Type.statusBars())}, navigation bar ${insets.getInsets(WindowInsets.Type.navigationBars())}, " +
+                        "cutout $cutout, gestures ${insets.getInsets(WindowInsets.Type.mandatorySystemGestures())}",
+                )
+            }
+            return area!!
         }
     }
 }
+
+internal class SafeArea(val window: Rect, val safe: Rect, val keyboardTop: Float?, val density: Float, val description: String)
 
 /**
  * Everything the installed app keeps as preferences: its DataStore and every

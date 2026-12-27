@@ -228,6 +228,7 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
             path == "/server" -> ok(json.encodeToString(Server(name = "Walk fixture", version = "0.0.0-walk", instance_id = INSTANCE_ID)))
             path == "/server/node" -> ok(json.encodeToString(ServerNode("walk-fixture", "Walk fixture")))
             path == "/me" -> ok(json.encodeToString(User(USER_ID, USERNAME)))
+            path == "/ai-subtitles/preferences" -> ok(json.encodeToString(AISubtitlePreferences("eng", "auto")))
             path == "/features" -> ok(json.encodeToString(Features(live_tv = true, recordings = true, shared_libraries = false, library_channels = true)))
             path == "/libraries" -> ok(json.encodeToString(listOf(Library(MOVIE_LIBRARY, "Walk films", "movie"), Library(SHOW_LIBRARY, "Walk series", "show"))))
             path == "/libraries/$MOVIE_LIBRARY/items" -> ok(page(movies, uri))
