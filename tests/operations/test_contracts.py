@@ -4028,7 +4028,8 @@ assert.equal(context.ACT_TIMER, null);
     def test_the_gate_and_the_publisher_verify_the_workspace_receipt(self):
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         for job, condition, before in (
-                ("pr_gate", "needs.scope.outputs.rust_fanout == 'true' && needs.rust_units.result == 'success'",
+                # Not on the caller's own result: Forgejo calls a skipped reusable workflow a success.
+                ("pr_gate", "needs.scope.outputs.rust_fanout == 'true' && needs.check.result == 'success'",
                  "Write the exact-tree effort qualification record"),
                 ("publish_main", "inputs.measure_coverage != true", "Build once and publish the verified fleet image")):
             with self.subTest(job=job):
@@ -4046,7 +4047,9 @@ assert.equal(context.ACT_TIMER, null);
                 order = list(steps)
                 self.assertLess(order.index("Require every workspace Rust unit test"), order.index(before))
 
-    def test_the_gate_requires_the_fan_out_exactly_when_the_rust_job_ran_beside_it(self):
+    def test_the_gate_requires_the_fan_out_when_the_rust_job_ran_beside_it(self):
+        # Forgejo reports a skipped reusable workflow as success (runs 21663 and 21664),
+        # so a run without the fan-out shows either result and must pass with both.
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         gate = workflow_step_blocks(jobs["pr_gate"])["Require every selected job to pass"]
         script = "\n".join(workflow_step_literal(gate, "run"))
@@ -4056,7 +4059,8 @@ assert.equal(context.ACT_TIMER, null);
                 ("true", "success", "success", True), ("true", "skipped", "skipped", True),
                 ("false", "success", "skipped", True), ("true", "success", "skipped", False),
                 ("true", "success", "failure", False), ("true", "success", "cancelled", False),
-                ("false", "success", "success", False), ("true", "skipped", "success", False),
+                ("false", "success", "success", True), ("true", "skipped", "success", True),
+                ("false", "skipped", "success", True), ("true", "skipped", "failure", False),
                 ("true", "failure", "failure", False)):
             with self.subTest(fanout=fanout, check=check, units=units):
                 result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env={

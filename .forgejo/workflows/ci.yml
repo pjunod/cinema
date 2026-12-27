@@ -2885,12 +2885,13 @@ jobs:
             echo "Enrolled Rust qualification did not finish: checks=$CHECK_RESULT coverage=$COVERAGE_RESULT" >&2
             exit 1
           fi
-          # The fan-out and `check` share one selection, so neither may be
-          # missing when the other ran.
-          wanted=skipped
-          if [ "$RUST_FANOUT" = true ]; then wanted="$CHECK_RESULT"; fi
-          if [ "$RUST_UNITS_RESULT" != "$wanted" ]; then
-            echo "Rust unit fan-out ended with $RUST_UNITS_RESULT, expected $wanted" >&2
+          # The fan-out and `check` share one selection, so it may not be
+          # missing when `check` ran. Forgejo reports a skipped reusable
+          # workflow as success, so its result cannot prove that a test ran;
+          # the workspace receipt below does.
+          if [ "$RUST_FANOUT" = true ] && [ "$CHECK_RESULT" = success ] &&
+             [ "$RUST_UNITS_RESULT" != success ]; then
+            echo "Rust unit fan-out ended with $RUST_UNITS_RESULT beside a passed Rust job" >&2
             exit 1
           fi
           for result in \
@@ -2915,13 +2916,13 @@ jobs:
       # A green fan-out alone does not prove that every test ran; require its
       # receipt to account for every unit crate at this commit.
       - name: Download this run's workspace Rust unit receipt
-        if: needs.scope.outputs.rust_fanout == 'true' && needs.rust_units.result == 'success'
+        if: needs.scope.outputs.rust_fanout == 'true' && needs.check.result == 'success'
         uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: rust-units-workspace-${{ github.run_id }}
           path: target/validation/promotion-rust
       - name: Require every workspace Rust unit test
-        if: needs.scope.outputs.rust_fanout == 'true' && needs.rust_units.result == 'success'
+        if: needs.scope.outputs.rust_fanout == 'true' && needs.check.result == 'success'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: >-

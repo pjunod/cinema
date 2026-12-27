@@ -165,7 +165,7 @@ def surface_jobs(jobs, surface, name, run, repository, owner, status='success', 
     names = sorted(job['name'] for job in found)
     r.require(names == [name] or (rust_fanned_out and names == sorted(legs)),
               'Missing or ambiguous required source-gate surface: ' + name)
-    # A skipped fan-out lists no verdict of its own.
+    # A skipped fan-out's verdict is skipped or absent, and proves nothing either way.
     if rust_fanned_out and names == [name] and status != 'skipped':
         names.append(RUST_FANOUT_VERDICT)
     return [one_job(jobs, job_name, run, repository, owner) for job_name in names]
