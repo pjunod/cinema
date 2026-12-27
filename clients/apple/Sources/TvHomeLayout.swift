@@ -66,7 +66,11 @@ final class HomeFeaturePresentation: ObservableObject {
 
     var requestedItemID: Int? { request?.itemID }
 
-    func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?, fromStart: Bool = false) {
+    func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?) {
+        requestPlay(itemID, capabilities: capabilities, fromStart: false)
+    }
+
+    func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?, fromStart: Bool) {
         guard !startsPlayback else { return }
         request = PlayRequest(itemID: itemID, capabilities: capabilities, fromStart: fromStart)
     }

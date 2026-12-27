@@ -150,6 +150,9 @@ final class EncoreShellTests: XCTestCase {
                 }
                 let artwork = try XCTUnwrap(frames["home:artwork"])
                 XCTAssertEqual(artwork, CGRect(x: 0, y: 0, width: 1920, height: EncoreTVHomeMetrics.fullArtwork))
+            } else if let part = ["search": "search:line", "settings": "settings:categories"][name] {
+                // Focus is on the control at the edge, and grows past it.
+                XCTAssertEqual(try XCTUnwrap(shell.probe.frames()[part], part).minX, 80, accuracy: 1, part)
             } else {
                 XCTAssertEqual(try leftEdge(of: shell.window, rows: 172..<960), 80, accuracy: 3, name)
             }

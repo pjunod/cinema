@@ -99,6 +99,7 @@ struct EncoreTVSettingsView: View {
             }
         }
         .frame(width: EncoreTVSettingsMetrics.categories)
+        .marqueeProbe("settings:categories")
         .focusSection()
         .defaultFocus($focus, .category(category), priority: .userInitiated)
     }

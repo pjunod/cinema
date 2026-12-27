@@ -54,6 +54,7 @@ struct EncoreTVSearchLine: View {
             Spacer(minLength: 0)
         }
         .frame(height: 88)
+        .marqueeProbe("search:line")
         .encoreTVKeyboard(isPresented: $typing, text: $query, prompt: prompt)
         .padding(.bottom, 8)
         .focusSection()
