@@ -146,7 +146,7 @@ internal fun MarqueeChrome(
     focus: ShellFocus = remember { ShellFocus() },
     tabs: MarqueeTabs = marqueeTabs(marqueeDestinations(destinations), formFactor),
     icon: (String) -> ImageVector = ::meridianIcon,
-    /** Fades what runs behind the phone's bar into the page (Encore, whose pages do). */
+    /** Encore's phone bar: its pages run behind it and fade into it, and it stays, no wider than a thumb reaches, on a phone on its side. */
     fade: Boolean = false,
 ) {
     if (!enabled) return
@@ -172,8 +172,7 @@ private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, icon: (String) 
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
-                // A phone on its side: the tabs stay within a thumb's reach of each other.
-                .widthIn(max = 560.dp)
+                .then(if (fade) Modifier.widthIn(max = 560.dp) else Modifier)
                 .fillMaxWidth()
                 .shadow(12.dp, CircleShape)
                 .background(SurfaceColor, CircleShape)
