@@ -660,7 +660,7 @@ impl VodServe {
 
     /// Leave this ask to a later exchange; whether this engine owns the session.
     pub(crate) async fn defer_preparation_ask(&self, session_id: &str, digest: &str) -> bool {
-        let mut sessions = self.shared.sessions.lock().await;
+        let sessions = self.shared.sessions.lock().await;
         let Some(session) = sessions.get(session_id) else {
             return false;
         };
