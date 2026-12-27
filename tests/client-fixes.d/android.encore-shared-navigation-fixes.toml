@@ -69,7 +69,9 @@ source_anchor = "if (television) runCatching { searchFieldFocus.requestFocus() }
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/SearchFocusTest.kt"
 test_anchor = "fun clearingASearchGivesFocusToTheField()"
 
-# Live TV's guide opened with focus on nothing a remote could use.
+# Live TV's guide opened with focus on nothing a remote could use, and
+# Favorites lost focus to the channel list it had just filtered (one commit;
+# LiveTvRemoteFocusTest covers both).
 [[fixes]]
 id = "android.live-tv-guide-opens-with-focus"
 commits = ["950744417c2d0db976e89ee4034e731bc848b57d"]
@@ -77,15 +79,6 @@ source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt
 source_anchor = "val target = LiveTvGuideReducer.guideArrival(layout, navigationTarget, navigationAnchorTime, playingChannelId)"
 test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvRemoteFocusTest.kt"
 test_anchor = "fun theGuideOpensOnTheProgrammeBeingWatched()"
-
-# Favorites lost focus to the channel list it had just filtered.
-[[fixes]]
-id = "android.live-tv-favorites-keeps-focus"
-commits = ["950744417c2d0db976e89ee4034e731bc848b57d"]
-source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
-source_anchor = "if (arrived && !heldFocus && !listHoldsFocus[0]) return@LaunchedEffect"
-test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvRemoteFocusTest.kt"
-test_anchor = "fun favoritesKeepsFocusOnFavorites()"
 
 # Down from Encore's tab pill did nothing.
 [[fixes]]
