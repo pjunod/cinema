@@ -57,9 +57,9 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 | Client | direct | remux | transcode |
 |---|---|---|---|
 | Chrome / Firefox / Edge | range request; with 2+ soundtracks and no proven default, the remux route instead | copy HLS through hls.js; progressive `/stream.mp4` if the server does not prefer segments, MSE refuses the codec pair, the viewer chose one stream, or the index is pending | HLS through hls.js |
-| Safari (web) | range request | HEVC: copy HLS, native player. H.264: copy HLS through hls.js | HLS through hls.js |
+| Safari (web) | range request; with 2+ soundtracks and no proven default, copy HLS instead | HEVC: copy HLS, native player. H.264: copy HLS through hls.js | HLS through hls.js |
 | Apple app (iOS, tvOS, macOS) | AVPlayer on the file, only with one audio track, no subtitle session | copy HLS, native | HLS, native |
-| Android / Android TV | Media3 on the file | progressive `/stream.mp4`, or copy HLS when the server says `requires_hls` or a subtitle needs a native session (that also moves a direct title to copy HLS) | HLS; a burned subtitle always lands here |
+| Android / Android TV | Media3 on the file | progressive `/stream.mp4`, or copy HLS when the server says `requires_hls` or a text subtitle needs a native session. A direct title keeps its embedded text tracks and stays direct | HLS; a burned subtitle always lands here |
 | Linux player (mpv) | claims HEVC, H.264 and AV1 video, so direct for most titles | copy HLS | HLS |
 | Jellyfin clients | same direct handler | copy HLS, index only, no rolling fallback | same |
 
@@ -79,8 +79,8 @@ A copy index is keyed by the source and the video recipe only. Rows that need an
 
 | Variation | Effect on start |
 |---|---|
-| Audio the client cannot take (TrueHD, DTS; AC-3 on some browsers) | the video is still copied and uses the same index as the plain copy; only the soundtrack is encoded, and the produced segments are cached separately. The codec follows what the client declares: FLAC or ALAC, E-AC-3, AC-3, else AAC (always AAC for a client that sends no audio capability claim) |
-| Split audio and video | hls.js asks for it on H.264 copies with 2+ soundtracks; the Apple, Android and Linux players advertise it for any title. Each soundtrack is probed at start and normally encoded; only a continuous-quality session can copy one |
+| Audio the client cannot take (TrueHD, DTS; AC-3 on some browsers) | the video is still copied and uses the same index as the plain copy; only the soundtrack is encoded, and the produced segments are cached separately. The codec follows what the client declares: 7.1.4 PCM for TrueHD Atmos, FLAC for a 5.1 or 7.1 lossless track (both only on the muxed remux Apple sessions take), then E-AC-3, AC-3, else AAC (always AAC for a client that sends no audio capability claim) |
+| Split audio and video | the web, Apple, Android and Linux players all advertise it for any title, but an indexed split carries H.264 video only. Each soundtrack is probed at start: a 48 kHz AAC-LC, AC-3 or E-AC-3 track the client accepts is copied once a packet scan proves it, a TrueHD track prepared earlier is served as it is, and the rest are encoded. A client that would lose its original soundtrack this way keeps the muxed copy |
 | Continuous quality (SDR transcode on web and Android) | extra serial calls before the player attaches: see section 4, item 9 |
 | DV Profile 7 for a Profile 8 client | conversion runs in the copy pipe; its own index identity |
 | DV Profile 5 off Apple | transcode with a per-source pixel proof, up to 2 x 30 s, repaid after every daemon restart |
@@ -90,8 +90,8 @@ A copy index is keyed by the source and the video recipe only. Rows that need an
 | Which subtitles burn | picture formats (PGS, VobSub, DVB) in browsers and, off direct play, on the Linux player. The Apple and Android apps draw PGS themselves when the server's overlay is on, and burn the other picture formats. ASS burns on Apple and on Android off direct play; browsers and the Linux player fetch it as text |
 | Resume (start mid-file) | same engine, but slower: see 3.2 |
 | Explicit live request | not a start path. A client that asks for `presentation: "live"` is refused with 410 `live_presentation_removed`. The server asks for it itself in two cases, both for a session already playing on the rolling engine: a prepared quality or track change, and a takeover after the owner node is lost. Both need live recovery to be on |
-| Audio offset (the viewer's A/V sync correction) | never part of a first start: each playback begins at 0. Setting one in the web or Android player reopens the title at the same position, so the viewer pays a second start. A direct title moves to remux, or to transcode if the client cannot take that codec repackaged. Copied video keeps the same index, with its segments cached separately; the soundtrack is normally encoded to apply the shift. The native FEL and browser HDR10 split routes are not used. The Apple app and Linux player have no such control |
-| Shared-library title, direct play | the original file, with no playlist, index or conversion. The viewer's server asks the owner for a decision, then for a start in which the owner repeats that decision and refuses anything but direct play. Every byte range is relayed through the viewer's server, so the link between the two servers is part of the start. Used by web, Apple and Android for a title with at most one soundtrack, no chosen subtitle and no offset; the Apple app also excludes Dolby Vision. Otherwise the title takes the next row. The Linux player does not play shared titles. Not measured |
+| Audio offset (the viewer's A/V sync correction) | never part of a first start: each playback begins at 0. Setting one in the web or Android player reopens the title at the same position, so the viewer pays a second start. A direct title moves to remux, or to transcode if the client cannot take that codec repackaged. Copied video keeps the same index, with its segments cached separately; the soundtrack is normally encoded to apply the shift. The native FEL and browser HDR10 split routes are not used. The Apple app has no such control. The Linux player's Audio sync is applied inside mpv, so it reopens nothing and the server never sees it |
+| Shared-library title, direct play | the original file, with no playlist, index or conversion. The viewer's server asks the owner for a decision, then for a start in which the owner repeats that decision and refuses anything but direct play. Every byte range is relayed through the viewer's server, so the link between the two servers is part of the start. Used by web, Apple and Android for a title with at most one soundtrack, no offset and no chosen subtitle (the web player rules out only a subtitle that has to be burned); the Apple app also excludes Dolby Vision. Otherwise the title takes the next row, or an encoded HLS session on the owner for a transcode verdict or a burn. The Linux player does not play shared titles. Not measured |
 | Shared-library title, copy HLS | owner node builds a growing copy with the same 16 s / 48 s rule, or scans a whole-title index inside the start |
 | Downloaded title (iPhone and iPad; Apple TV has no downloads) | played from the Downloads screen, from storage, with no decision, session or server request. The app checks that the package is complete, attaches it and seeks to the saved position; an incomplete one fails with "Download incomplete". The package is an H.264/AAC SDR encode of at most 1080p, made before the download, so none of that work is in the start. Android plays its own downloads the same way, from a cache-only player. The Apple app does not report first-frame times for these starts, so they are not measured |
 | Live TV, library channels | separate short-segment engine; not measured here |
@@ -256,7 +256,7 @@ Ordered by measured cost.
    the code; too few SDR transcodes in the window to measure.
 10. **Safari + H.264 with no index and no rolling fallback** drops to progressive
     `/stream.mp4`, which Safari cannot play from MKV sources. From the code; reachable only
-    on index-only starts.
+    on index-only starts or on a server with live recovery off.
 
 ## 5. What the reading can and cannot see
 
