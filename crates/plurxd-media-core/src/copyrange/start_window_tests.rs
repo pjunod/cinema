@@ -736,8 +736,9 @@ impl Served {
         while let Some(unit) = reader.next_unit().expect("served units") {
             if let Unit::Fragment(fragment) = unit {
                 found.push(
-                    plurx_core::fmp4::compare_in_band_parameter_sets(&init, &fragment)
-                        .expect("readable samples"),
+                    plurx_core::fmp4::sampled_parameter_sets(&init, &fragment)
+                        .expect("readable samples")
+                        .against_entry,
                 );
             }
         }
@@ -926,6 +927,7 @@ async fn generate(
             landing_clock: None,
             encoded_audio_anchor: None,
             source_audio: None,
+            copied_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             identity,
@@ -996,8 +998,10 @@ async fn a_vod_copy_plays_through_and_seeks_where_keyframes_lack_the_sets_in_for
                 "segment {at} from {start} s"
             );
         }
-        let from = (start * 24.0).round() as usize;
-        assert_eq!(seeked.pictures(0..seeked.segments.len()), source[from..]);
+        // Counted, not timed: each joined part's sound outlasts its pictures,
+        // so film time runs ahead of the picture count.
+        let before = whole.pictures(0..entry).len();
+        assert_eq!(seeked.pictures(0..seeked.segments.len()), source[before..]);
     }
 }
 
