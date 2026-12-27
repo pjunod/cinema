@@ -76,7 +76,8 @@ import tv.plurx.app.ui.theme.SurfaceHi
  * the current choice, which is ticked, and one Back closes it.
  *
  * Every shared picker reaches it through RemoteChoiceDialog, so a screen that
- * uses ChoicePicker already has it. Focus map: ENCORE-TV-FOCUS-MAPS.md §1,
+ * uses ChoicePicker already has it. On a phone or a tablet the same call is a
+ * bottom sheet (EncoreSheet). Focus map: ENCORE-TV-FOCUS-MAPS.md §1,
  * "Side panel".
  */
 
@@ -104,6 +105,7 @@ internal fun EncorePanel(
     onClose: () -> Unit,
     initialTab: Int = 0,
 ) {
+    if (LocalEncoreTouch.current) return EncoreSheet(title, tabs, onClose, initialTab)
     var open by rememberSaveable { mutableIntStateOf(initialTab) }
     val tab = open.coerceIn(tabs.indices)
     val choices = tabs[tab].choices.take(128)

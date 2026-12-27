@@ -75,6 +75,7 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.clipPath
 import tv.plurx.app.ui.components.tvFocusRing
+import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.LocalEncoreTv
 import tv.plurx.app.ui.currentFormFactor
 import java.text.SimpleDateFormat
@@ -419,8 +420,9 @@ fun LiveTvGuideGrid(
             if (cell != null) scroll.scrollTo((cell.left * density).toInt().coerceIn(0, scroll.maxValue))
         } else if (key.startsWith("live-guide-page:") || key in extraRemoteKeys) remoteScope.launch { rows.scrollToItem(0) }
     }
-    // Encore's television guide: its own line for the paging, its own tiles, the same movement.
-    val encore = LocalEncoreTv.current
+    // Encore's guide on a television or a tablet: its own line for the paging, its own tiles, the same movement.
+    val television = LocalEncoreTv.current
+    val encore = television || LocalEncoreTouch.current && paging != null
     val pagingFocus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(navigationTarget) }
     var pending by remember { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
@@ -558,7 +560,7 @@ fun LiveTvGuideGrid(
         // viewer no way to tell where the present was in a four-hour window.
         Box(Modifier.weight(1f)) {
         val list: @Composable () -> Unit = {
-        LazyColumn(state = rows, contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = if (encore) tv.plurx.app.ui.EncoreTvBottom else 0.dp), modifier = Modifier.onFocusChanged { rowsHoldFocus[0] = it.hasFocus }) {
+        LazyColumn(state = rows, contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = if (television) tv.plurx.app.ui.EncoreTvBottom else if (encore) 16.dp + tv.plurx.app.ui.encoreCovered() else 0.dp), modifier = Modifier.onFocusChanged { rowsHoldFocus[0] = it.hasFocus }) {
             items(layout.rows, key = { it.channel.id }) { row ->
                 Row(Modifier.height(dimensions.rowHeight)) {
                     val channelTarget = LiveTvGuideFocusTarget(row.channel.id, channelHeader = true)
@@ -674,7 +676,7 @@ fun LiveTvGuideGrid(
             }
         }
         }
-        if (encore) tv.plurx.app.ui.ClearOfEdge(list) else list()
+        if (television) tv.plurx.app.ui.ClearOfEdge(list) else list()
         layout.nowX?.let { x ->
             val offset = dimensions.channelColumnWidth + x.dp - scroll.value.dp
             if (offset >= dimensions.channelColumnWidth) {

@@ -7,6 +7,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
@@ -167,7 +169,9 @@ class EncoreNavigationTest {
         compose.onNodeWithTag("marquee-rail").assertExists()
         press("Channels", Role.Tab)
         assertTrue(route.startsWith("library-channels"))
-        compose.onNode(control("Channels", Role.Tab)).assertIsSelected()
+        // The rail's own, and the page's switcher under it.
+        compose.onNode(control("Channels", Role.Tab) and hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
+        compose.onNode(control("Channels", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
     }
 
     @Test @Config(qualifiers = "sw360dp-w408dp-h900dp-port-xhdpi")

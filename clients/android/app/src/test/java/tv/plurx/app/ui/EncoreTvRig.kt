@@ -14,6 +14,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -76,17 +77,17 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
         (AppViewModel::class.java.getDeclaredField("_home").apply { isAccessible = true }.get(vm) as MutableStateFlow<HomeState>).value = state
     }
 
-    /** [page] as a tab's first page, under a "detail" page it can open. */
-    fun host(encore: Boolean = true, page: @Composable () -> Unit) {
+    /** [page] as a tab's first page, under a "detail" page it can open. [touch] is a phone or a tablet instead of a television. */
+    fun host(encore: Boolean = true, touch: Boolean = false, page: @Composable () -> Unit) {
         // A television is never in touch mode, in any of its windows.
-        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(touch)
         compose.setContent {
             input = LocalInputModeManager.current
-            SideEffect { input.requestInputMode(InputMode.Keyboard) }
+            if (!touch) SideEffect { input.requestInputMode(InputMode.Keyboard) }
             nav = rememberNavController()
             PlurxTheme {
                 CompositionLocalProvider(
-                    LocalTvFocusStyle provides TvFocusStyle.Marquee, LocalEncoreTv provides encore,
+                    LocalTvFocusStyle provides TvFocusStyle.Marquee, LocalEncoreTv provides (encore && !touch), LocalEncoreTouch provides (encore && touch),
                     LocalPageEdge provides EncoreTvEdge, LocalTabRoot provides true,
                 ) {
                     NavHost(nav, "page", encorePageFocus()) {
@@ -103,6 +104,12 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
         ShadowLooper.idleMainLooper()
         compose.mainClock.advanceTimeBy(500)
         compose.waitForIdle()
+    }
+
+    /** What a touch on [text] does; the front window's, when there are two. */
+    fun tap(text: String) {
+        compose.onAllNodes((hasText(text) or hasContentDescription(text)) and hasClickAction()).onLast().performSemanticsAction(SemanticsActions.OnClick)
+        settle()
     }
 
     fun press(key: Key, times: Int = 1) = repeat(times) {

@@ -113,8 +113,12 @@ fun LibraryChannelsScreen(
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
+        val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
+        val touch = tv.plurx.app.ui.LocalEncoreTouch.current && switcher != null
+        if (touch && switcher != null) {
+            tv.plurx.app.livetv.LiveTvViewSwitcher(switcher, tv.plurx.app.ui.LiveTvView.Channels)
+            Button(onClick = { creating = true }) { Text("Make a channel") }
+        } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             if (switcher != null) {
                 // Its own view is where focus arrives, so the page never opens with none.
                 val focus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -140,7 +144,8 @@ fun LibraryChannelsScreen(
                 }
             }
         }
-        Text("Library channels", style = MaterialTheme.typography.headlineMedium)
+        // Encore's switcher already says Channels.
+        if (!touch) Text("Library channels", style = MaterialTheme.typography.headlineMedium)
         Text(state.message, style = MaterialTheme.typography.bodySmall)
         if (television) {
             when (tvLayout) {

@@ -18,6 +18,11 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import tv.plurx.app.ui.components.safeDisplayInsets
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
@@ -55,7 +60,9 @@ import tv.plurx.app.ui.EncoreReadable
 import tv.plurx.app.ui.EncoreRow
 import tv.plurx.app.ui.EncoreTvBottom
 import tv.plurx.app.ui.EncoreTvEdge
+import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.encoreCovered
 import tv.plurx.app.ui.tvTextEntry
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
@@ -323,6 +330,23 @@ fun DvrRecordingsPanel(
                 onStop, onRestore, onRuleEnabled, onRuleNewOnly, onRuleDelete, onRuleMove, onForgetReminder, onManual, first, Modifier.weight(1f),
             )
         }
+    } else if (LocalEncoreTouch.current) Column(modifier) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            DvrChip.entries.forEach { choice ->
+                EncoreChip(
+                    if (choice == DvrChip.Upcoming && dvr.conflicts > 0) "${choice.label} · ${dvr.conflicts}" else choice.label,
+                    { onChip(choice) }, Modifier.minimumInteractiveComponentSize(), selected = choice == chip,
+                )
+            }
+        }
+        Text(
+            listOf(dvrStatusLine(dvr), dvr.message).filter { it.isNotEmpty() }.joinToString(" · "),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
+        )
+        DvrChipContent(
+            chip, dvr, now, upcoming, attention, skipped, onOpenItem, onOpenRecording, onMoreLibrary, onMoreAttention, onMoreUpcoming,
+            onStop, onRestore, onRuleEnabled, onRuleNewOnly, onRuleDelete, onRuleMove, onForgetReminder, onManual, first, Modifier.weight(1f),
+        )
     } else Column(modifier) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = 36.dp).padding(horizontal = 12.dp),
@@ -656,6 +680,7 @@ fun DvrRecordingsScreen(
     val tabRoot = tv.plurx.app.ui.LocalTabRoot.current || switcher != null
     val arrivalFocus = remember { FocusRequester() }
     val encore = LocalEncoreTv.current
+    val touch = LocalEncoreTouch.current && switcher != null
     // Encore's panel places focus itself.
     RequestInitialFocus(arrivalFocus, enabled = !encore)
     DisposableEffect(controller) {
@@ -683,14 +708,16 @@ fun DvrRecordingsScreen(
             state.indicatorLabel()?.let { EncoreChip("● $it", onOpenActivity) }
         }
         else switcher?.let { LiveTvViewSwitcher(it, tv.plurx.app.ui.LiveTvView.Recordings) }
-        if (!encore) Row(verticalAlignment = Alignment.CenterVertically) {
+        // The switcher already says Recordings.
+        if (touch) state.indicatorLabel()?.let { label -> TvTextButton(onClick = onOpenActivity) { Text("● $label") } }
+        else if (!encore) Row(verticalAlignment = Alignment.CenterVertically) {
             if (!tabRoot) TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(arrivalFocus)) { Text("Back") }
             Text("Recordings", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
             state.indicatorLabel()?.let { label ->
                 TvTextButton(onClick = onOpenActivity) { Text("● $label") }
             }
         }
-        if (!encore && state.overviewIsFresh() && state.indicatorLabel() == null) {
+        if (!encore && !touch && state.overviewIsFresh() && state.indicatorLabel() == null) {
             Text("No active recordings", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         state.overviewError?.takeIf { state.overview != null }?.let {
@@ -911,16 +938,17 @@ private fun DvrUnavailable(onBack: () -> Unit) {
 
 /** A page of recordings: its margins, and Encore's one edge on a television. */
 @Composable
-private fun dvrPage(): Modifier = Modifier.fillMaxSize().then(if (LocalEncoreTv.current) Modifier.padding(horizontal = EncoreTvEdge) else Modifier.padding(16.dp))
+private fun dvrPage(): Modifier = Modifier.fillMaxSize().then(if (LocalEncoreTv.current) Modifier.padding(horizontal = EncoreTvEdge) else if (LocalEncoreTouch.current) Modifier.windowInsetsPadding(safeDisplayInsets()).padding(start = 16.dp, end = 16.dp, top = 16.dp) else Modifier.padding(16.dp))
 
-/** Room to scroll the last row clear of what a television may cut off. */
+/** Room to scroll the last row clear of what a television may cut off, or of Encore's floating bar. */
 @Composable
-private fun dvrListPadding() = PaddingValues(bottom = if (LocalEncoreTv.current) EncoreTvBottom else 0.dp)
+private fun dvrListPadding() = PaddingValues(bottom = if (LocalEncoreTv.current) EncoreTvBottom else if (LocalEncoreTouch.current) 16.dp + encoreCovered() else 0.dp)
 
 /** The one thing to do to a row. */
 @Composable
 private fun DvrAction(label: String, modifier: Modifier = Modifier, compact: Boolean = true, onClick: () -> Unit) {
     if (LocalEncoreTv.current) EncoreChip(label, onClick, modifier)
+    else if (LocalEncoreTouch.current) EncoreChip(label, onClick, modifier.minimumInteractiveComponentSize())
     else TvTextButton(onClick = onClick, modifier = modifier, compact = compact) {
         if (compact) Text(label, style = LiveTvTypography.current().primary) else Text(label)
     }
@@ -948,7 +976,7 @@ private fun DvrRow(
     Row(
         Modifier
             .fillMaxWidth()
-            .heightIn(min = 44.dp)
+            .heightIn(min = if (LocalEncoreTouch.current) 56.dp else 44.dp)
             .then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick))
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

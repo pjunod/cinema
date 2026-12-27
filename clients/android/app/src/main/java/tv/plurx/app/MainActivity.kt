@@ -338,7 +338,7 @@ internal fun MainNav(
     }
     // Live TV's switcher asks for one of its views from the Channels page.
     var requestedLiveView by remember { mutableStateOf<tv.plurx.app.ui.LiveTvView?>(null) }
-    val liveTvSwitcher = if (encore && television) tv.plurx.app.ui.LiveTvSwitcher(tv.plurx.app.ui.liveTvViews(features)) { view ->
+    val liveTvSwitcher = if (encore) tv.plurx.app.ui.LiveTvSwitcher(tv.plurx.app.ui.liveTvViews(features)) { view ->
         when {
             view == tv.plurx.app.ui.LiveTvView.Channels -> nav.openView("library-channels")
             view == tv.plurx.app.ui.LiveTvView.Recordings && !features.live_tv -> nav.openView("recordings")
@@ -401,6 +401,7 @@ internal fun MainNav(
         tv.plurx.app.ui.LocalShellInsets provides if (encore) marqueeInsets.copy(start = 0.dp) else MarqueeInsets(),
         tv.plurx.app.ui.LocalLiveTvSwitcher provides liveTvSwitcher,
         tv.plurx.app.ui.LocalEncoreTv provides (encore && television),
+        tv.plurx.app.ui.LocalEncoreTouch provides (encore && !television),
         tv.plurx.app.ui.LocalPageEdge provides if (encore && television) tv.plurx.app.ui.EncoreTvEdge else null,
     ) {
     // Always this wrapper, so changing layout does not rebuild the pages under it.
@@ -617,7 +618,7 @@ internal fun MainNav(
                 },
             ),
         ) { entry ->
-            ViewerPage(nav, entry) {
+            ViewerPage(nav, entry, behindBar = true) {
             // Its player keeps what it tuned for one origin. A later change of
             // node is followed by the client, not by loading the page again.
             val liveOrigin = remember(vm.identityOrigin, token) { vm.origin }
@@ -635,7 +636,7 @@ internal fun MainNav(
             }
         }
         composable("recordings") { entry ->
-            ViewerPage(nav, entry) {
+            ViewerPage(nav, entry, behindBar = true) {
             DvrRecordingsScreen(
                 controller = dvr,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
