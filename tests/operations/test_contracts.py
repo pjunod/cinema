@@ -538,6 +538,25 @@ class OperationsContractCase(unittest.TestCase):
             },
         )
 
+    def test_ui_baseline_records_a_device_sign_in_the_same_way_on_every_visit(self):
+        contract = runpy.run_path(
+            str(ROOT / "scripts/ui-baseline"), run_name="ui_baseline_request_contract"
+        )
+        path, counted = contract["api_path"], contract["counted_api_calls"]
+        begin = "POST " + path("/api/v1/auth/device-sign-ins")
+        near = "GET " + path("/api/v1/auth/device-sign-ins/nearby")
+        # A new request ID each time, and as many polls as the host had time for.
+        seen = [
+            counted("auth", {}, [begin] + ["POST " + path(f"/api/v1/auth/device-sign-ins/{job}/poll")] * polls
+                    + [near] * polls)
+            for job, polls in (("c6bccfd0-4bf9-41c5-a0e3-ca9b9b05178c", 1),
+                               ("c89b4174-7820-4237-8c93-378f77fed29c", 3))
+        ]
+        self.assertEqual(seen[0], seen[1])
+        self.assertEqual(seen[0], {begin: 1, near: 1, "POST /api/v1/auth/device-sign-ins/<id>/poll": 1})
+        # Only a whole UUID segment is an ID; a word in the same place is a route.
+        self.assertEqual(path("/api/v1/auth/device-sign-ins/claim"), "/api/v1/auth/device-sign-ins/claim")
+
     def test_ui_baseline_pins_vod_index_status_before_seeding_libraries(self):
         script = read("scripts/ui-baseline")
         seed = script.index("    def seed(self):")
