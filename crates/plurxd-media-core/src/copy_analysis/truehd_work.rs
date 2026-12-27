@@ -143,7 +143,10 @@ pub(crate) async fn soundtrack_ready(
             reserve.commit(requests.child_metadata(&key).await?.identity.size);
         }
     }
-    let now = crate::clock::clock_ms();
+    // The latest row speaks for the title, so a retry must follow the one it
+    // replaces also when the clock has stepped back.
+    let now = prior.as_ref().map_or(0, |job| job.created_at_ms + 1);
+    let now = crate::clock::clock_ms().max(now);
     store
         .enqueue_job(EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),

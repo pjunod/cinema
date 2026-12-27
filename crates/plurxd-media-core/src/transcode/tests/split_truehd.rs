@@ -37,9 +37,35 @@ fn access_units(path: &Path) -> Vec<u8> {
     ])
 }
 
+/// The presentation times of a file's first stream of one kind, in seconds.
+fn times(path: &Path, stream: &str) -> Vec<f64> {
+    let path = path.to_str().expect("path");
+    let records = tool(&[
+        "-copyts", "-i", path, "-map", stream, "-c", "copy", "-f", "framecrc", "pipe:1",
+    ]);
+    let records = String::from_utf8(records).expect("framecrc");
+    let (num, den) = records
+        .lines()
+        .find_map(|line| line.strip_prefix("#tb 0: ")?.split_once('/'))
+        .expect("time base");
+    let tick = num.parse::<f64>().expect("tick") / den.parse::<f64>().expect("tick");
+    records
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let pts = line.split(',').nth(2).expect("pts").trim();
+            pts.parse::<f64>().expect("pts") * tick
+        })
+        .collect()
+}
+
+/// ffmpeg's encoder writes a major sync, the only place a segment may start,
+/// every 16 access units of 1/1200 s.
+const SYNC_SECONDS: f64 = 16.0 / 1200.0;
+
 /// Matroska rounds a time to a millisecond, so neighbouring TrueHD access
 /// units (1/1200 s) often share one. The preparation must take them as they
-/// are and serve every one, and a title an older server refused over them must
+/// are and serve every one at its place beside the video, and a title an older server refused over them must
 /// get another try.
 #[tokio::test]
 async fn split_truehd_of_a_matroska_source_serves_every_access_unit() {
@@ -51,6 +77,10 @@ async fn split_truehd_of_a_matroska_source_serves_every_access_unit() {
         "lavfi",
         "-i",
         "testsrc2=size=320x180:rate=24:duration=12",
+        // The soundtrack starts later than the picture, and the pictures are
+        // reordered, so neither head is at zero in the served clock.
+        "-itsoffset",
+        "0.7",
         "-f",
         "lavfi",
         "-i",
@@ -62,7 +92,9 @@ async fn split_truehd_of_a_matroska_source_serves_every_access_unit() {
         "-c:v",
         "libx264",
         "-preset",
-        "ultrafast",
+        "veryfast",
+        "-bf",
+        "2",
         "-g",
         "48",
         "-pix_fmt",
@@ -219,6 +251,18 @@ async fn split_truehd_of_a_matroska_source_serves_every_access_unit() {
     // The cuts follow the video's, and together they are the whole soundtrack.
     let plan = reader.plan_on_unshifted_video(&video).expect("split plan");
     assert_eq!(plan.entries.len(), video.entries.len());
+    let first_picture = times(&source, "0:v:0")
+        .into_iter()
+        .fold(f64::INFINITY, f64::min);
+    let sound = times(&source, "0:a:0");
+    let scale = f64::from(index.timescale);
+    let shown = |row: &plurx_core::segplan::IndexRow| {
+        (row.dts as f64 + row.first_cto.expect("composition offset") as f64) / scale
+    };
+    let shift = shown(&index.rows[0]) - first_picture;
+    assert!(shift > 0.04, "the fixture must reorder its pictures");
+    assert!(sound[0] > 0.6, "the fixture must delay its sound");
+    let near = |a: f64, b: f64| (a - b).abs() <= 0.0011;
     let mut served = reader.init().bytes.clone();
     let reader = Arc::new(reader);
     for entry in 0..plan.entries.len() as u32 {
@@ -226,10 +270,35 @@ async fn split_truehd_of_a_matroska_source_serves_every_access_unit() {
             .materialize(entry, 0, 64 * 1024 * 1024)
             .await
             .expect("segment");
+        // Every segment starts with the first major sync at or after the
+        // picture its video segment starts with.
+        let alone = base.path().join("segment.mp4");
+        std::fs::write(&alone, [&reader.init().bytes[..], &segment.bytes].concat())
+            .expect("segment media");
+        let start = times(&alone, "0:a:0")[0];
+        let row = index
+            .rows
+            .iter()
+            .find(|row| row.dts == video.entries[entry as usize].start_ticks)
+            .expect("indexed cut");
+        let cut = if entry == 0 {
+            sound[0] + shift
+        } else {
+            shown(row)
+        };
+        assert!(
+            start > cut - 0.0011 && start < cut + SYNC_SECONDS + 0.0011,
+            "segment {entry} starts at {start}, its picture at {cut}"
+        );
         served.extend_from_slice(&segment.bytes);
     }
     let delivered = base.path().join("served.mp4");
     std::fs::write(&delivered, served).expect("served media");
+    let placed = times(&delivered, "0:a:0");
+    assert_eq!(placed.len(), sound.len());
+    for (at, from) in placed.iter().zip(&sound) {
+        assert!(near(*at, from + shift), "{from} is served at {at}");
+    }
     let actual = access_units(&delivered);
     assert!(
         actual == expected,
