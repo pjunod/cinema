@@ -70,9 +70,11 @@ const REMINDER_RETENTION_S: i64 = 7 * 24 * 3600;
 /// the scanner. Past this, a row that still has no item is one the scan cannot
 /// place, and repeating the request cannot change that.
 const UNLINKED_SCAN_WINDOW_S: i64 = 24 * 3600;
-/// How often each node looks for finished recordings the library lacks, and
-/// how often the cluster as a whole asks for one of them again.
-pub const RECORDINGS_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often each node looks for finished recordings the library lacks.
+const RECORDINGS_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
+/// The longest the cluster waits before asking again for a recording that has
+/// not linked, and so the longest a late fix to its file goes unnoticed.
+const UNLINKED_SCAN_MAX_INTERVAL_S: i64 = 3600;
 const DVR_WRITE_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 pub const DVR_OBSERVATIONS_MAX: usize = 64;
 /// About 3.3 seconds of a 19.4 Mbit/s ATSC 1.0 multiplex. One stalled disk
@@ -4747,12 +4749,12 @@ async fn reminder_tick_at(
 /// Every node runs it, so a recording still reaches the shelf when the node
 /// that captured it is gone. Nothing is indexed here: `queue_scan` offers the
 /// path to the replicated library queue, which admits one request per path in
-/// each [`RECORDINGS_SWEEP`] across the cluster and runs it under the library's
-/// scan fence.
+/// each [`unlinked_scan_interval`] across the cluster and runs it under the
+/// library's scan fence.
 pub async fn dvr_library_loop<ScanFuture>(
     store: Arc<dyn Store>,
     applied: AppliedView,
-    queue_scan: impl Fn(i64, PathBuf) -> ScanFuture,
+    queue_scan: impl Fn(i64, PathBuf, std::time::Duration) -> ScanFuture,
     shutdown: CancellationToken,
 ) where
     ScanFuture: Future<Output = Result<(), TargetError>>,
@@ -4780,10 +4782,21 @@ pub(super) async fn recordings_library_viewed_on(applied: &AppliedView) -> bool 
     }
 }
 
+/// How long the cluster leaves a recording alone after asking for it, given
+/// how long ago it finished. A new file links on its first scan or soon after;
+/// one that has not is ever less likely to, and each request is a scan pass and
+/// a retained receipt. The age comes from the replicated row, so nodes agree to
+/// within their clocks' difference and a restart forgets nothing.
+fn unlinked_scan_interval(age_s: i64) -> std::time::Duration {
+    let sweep_s = i64::try_from(RECORDINGS_SWEEP.as_secs()).unwrap_or(i64::MAX);
+    let interval_s = (age_s / 4).clamp(sweep_s, UNLINKED_SCAN_MAX_INTERVAL_S);
+    std::time::Duration::from_secs(interval_s.unsigned_abs())
+}
+
 async fn sweep_recordings_library<ScanFuture>(
     store: &dyn Store,
     applied: &AppliedView,
-    queue_scan: &impl Fn(i64, PathBuf) -> ScanFuture,
+    queue_scan: &impl Fn(i64, PathBuf, std::time::Duration) -> ScanFuture,
 ) -> Result<(), plurx_core::error::StoreError>
 where
     ScanFuture: Future<Output = Result<(), TargetError>>,
@@ -4803,20 +4816,21 @@ where
         Some(library) => library,
         None => return Ok(()),
     };
-    // Recent finishes only. A recording whose sidecar could not be written —
-    // a full disk, a permission change — will never link, and asking the
-    // scanner about it every sixty seconds for the life of the server is a
-    // load with no possible outcome.
+    // Recent finishes only. A recording whose sidecar is missing, unreadable or
+    // names another file will never link, and asking the scanner about it for
+    // the life of the server is a load with no possible outcome.
     let now = crate::live_tv::unix_seconds();
     let unlinked = store
         .list_dvr_recordings_in(&[DvrState::Done, DvrState::Partial])
         .await?
         .into_iter()
         .filter(|row| row.item_id.is_none())
-        .filter(|row| now - row.finished_at_ms.unwrap_or(0) / 1000 < UNLINKED_SCAN_WINDOW_S)
-        .filter_map(|row| row.path.clone())
+        .filter_map(|row| {
+            let age_s = now - row.finished_at_ms.unwrap_or(0) / 1000;
+            (age_s < UNLINKED_SCAN_WINDOW_S).then_some((row.path?, age_s))
+        })
         .collect::<Vec<_>>();
-    for path in unlinked {
+    for (path, age_s) in unlinked {
         let path = std::path::PathBuf::from(path);
         if tokio::fs::metadata(&path).await.is_err() {
             continue;
@@ -4824,7 +4838,7 @@ where
         // Queued rather than dropped when a scan is already running, which is
         // what makes a burst of finishes all reach the shelf. A peer's offer of
         // the same path answers for this one.
-        if let Err(error) = queue_scan(library.id, path).await {
+        if let Err(error) = queue_scan(library.id, path, unlinked_scan_interval(age_s)).await {
             tracing::warn!(%error, "could not ask for a scan of a finished recording");
             break;
         }
