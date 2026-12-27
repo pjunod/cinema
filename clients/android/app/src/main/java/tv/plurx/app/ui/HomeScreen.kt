@@ -393,6 +393,8 @@ fun HomeScreen(
                         // Encore names the show first, then which episode of it.
                         shown = { if (stills) it.copy(title = it.show_title ?: it.title) else it },
                         captions = if (stills) ({ encoreNextCaptions(it, lines = if (touch) 2 else 1) }) else null,
+                        // The one line a television has for it, so a long name does not make the row taller.
+                        captionLines = if (stills && !touch) 1 else 2,
                         cardModifier = held("next", "Next up", state.hubs.next_up),
                         revealItem = theater?.reveal("next"),
                         rowFocusRequester = shelfFocus["next"],

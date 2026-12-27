@@ -140,6 +140,8 @@ internal fun PosterCard(
     remoteActivate: (() -> RemoteOutcome)? = null,
     /** Lines in place of the year or episode number under the title (the Binging rail's state lines). */
     captions: List<String>? = null,
+    /** How many lines each of [captions] may take. */
+    captionLines: Int = 2,
     /** The card's companion-remote id after the row's prefix; the item id unless one item has two cards. */
     remoteId: String = item.id.toString(),
     onClick: () -> Unit,
@@ -277,7 +279,7 @@ internal fun PosterCard(
         )
         if (captions != null) {
             captions.forEach { caption ->
-                Text(caption, style = MaterialTheme.typography.labelMedium, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(caption, style = MaterialTheme.typography.labelMedium, color = Muted, maxLines = captionLines, overflow = TextOverflow.Ellipsis)
             }
             return@Column
         }
@@ -325,6 +327,7 @@ fun MediaRow(
     enterItem: Long? = null,
     /** Lines under each card's title instead of its year; null keeps the year. */
     captions: ((Item) -> List<String>)? = null,
+    captionLines: Int = 2,
     /** The item as its card draws it, when that differs from what it opens. */
     shown: (Item) -> Item = { it },
     onOpen: (Item) -> Unit,
@@ -334,6 +337,7 @@ fun MediaRow(
     item = shown,
     key = { it.id.toString() },
     captions = captions,
+    captionLines = captionLines,
     posterWidth = posterWidth,
     resolutionPlacement = resolutionPlacement,
     onViewAll = onViewAll,
@@ -372,6 +376,7 @@ internal fun <T> MediaCardRow(
     remoteKey: String = title,
     /** Lines under each card's title instead of its year; null keeps the year. */
     captions: ((T) -> List<String>)? = null,
+    captionLines: Int = 2,
     cardModifier: @Composable (T) -> Modifier = { Modifier },
     /** A card to scroll to when it is named, by its [key]. */
     revealKey: String? = null,
@@ -491,6 +496,7 @@ internal fun <T> MediaCardRow(
                     item(card),
                     modifier = cardModifier(card).then(if (remembers) heldAsLast(lastCard, first = key(card) == enterKey) else Modifier).then(cardFocusOrder),
                     captions = captions?.invoke(card),
+                    captionLines = captionLines,
                     remoteId = key(card),
                     width = posterWidth,
                     resolutionPlacement = resolutionPlacement,

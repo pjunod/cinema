@@ -4,9 +4,14 @@ import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.pressKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -77,6 +82,20 @@ class EncoreHomeTest {
         rig.press(Key.DirectionRight)
         assertEquals("Start over", rig.focused)
         assertEquals(listOf("play 1", "start over 1"), played)
+    }
+
+    @Test fun aLongEpisodeNameKeepsNextUpToOneLine() {
+        home(Hubs(continue_watching = inProgress, next_up = listOf(Item(
+            id = 30, kind = "episode", title = "The Long Way Round the Harbor Wall in Winter", show_title = "Low Water", season_number = 2, episode_number = 4,
+        ))))
+        rig.press(Key.DirectionDown, times = 2)
+        val laid = mutableListOf<TextLayoutResult>()
+        // The band says it too, above the shelves.
+        val said = compose.onAllNodes(hasText("S2 · E4 · The Long Way", substring = true) and !hasClickAction(), useUnmergedTree = true)
+        val card = said.fetchSemanticsNodes().let { nodes -> nodes.indexOf(nodes.maxBy { it.boundsInRoot.top }) }
+        said[card].performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(laid) }
+        assertEquals(1, laid.single().lineCount)
+        assertTrue(laid.single().isLineEllipsized(0))
     }
 
     @Test fun theBandFollowsFocusAndUpFromTheFirstShelfReturnsToResume() {
