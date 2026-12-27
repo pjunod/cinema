@@ -44,9 +44,34 @@ final class PictureLagTests: XCTestCase {
 
     func testStayingBehindReportsOnceAMinuteAndCatchingUpEndsIt() {
         var monitor = attached()
-        let reports = feed(&monitor, Array(repeating: 2_000, count: 62) + [400, 100])
+        let reports = feed(&monitor, Array(repeating: 2_000, count: 62) + [400, 100, 100])
         XCTAssertEqual(reports.map(\.phase), [.behind, .still_behind, .still_behind, .caught_up])
         XCTAssertFalse(monitor.isBehind)
+    }
+
+    func testOneEarlyReadingDoesNotEndASpellAndAModerateLagDoes() {
+        var monitor = attached()
+        XCTAssertEqual(feed(&monitor, [900, 900, 100, 900]).map(\.phase), [.behind])
+        XCTAssertTrue(monitor.isBehind)
+        XCTAssertEqual(feed(&monitor, [400, 400], from: 8_000).map(\.phase), [.caught_up])
+    }
+
+    func testAPictureCrossingTheThresholdDoesNotFloodTheLog() {
+        var monitor = attached()
+        let crossing = (0..<300).map { $0 % 4 < 2 ? 900 : 100 }
+        // 75 spells in ten minutes: at most one logged pair a minute.
+        let reports = feed(&monitor, crossing)
+        XCTAssertLessThanOrEqual(reports.filter { $0.phase == .behind }.count, 10)
+        XCTAssertGreaterThan(reports.count, 0)
+        XCTAssertEqual(reports.filter { $0.phase == .behind }.count, reports.filter { $0.phase == .caught_up }.count)
+        XCTAssertEqual(monitor.finish()?.spells, 75)
+    }
+
+    func testLagIsRealTimeAtAnySpeed() {
+        XCTAssertEqual(PictureLagSample.lagMs(clockSeconds: 10.6, shownSeconds: 10, rate: 2), 300)
+        XCTAssertEqual(PictureLagSample.lagMs(clockSeconds: 10.45, shownSeconds: 10, rate: 0.5), 900)
+        XCTAssertNil(PictureLagSample.lagMs(clockSeconds: .nan, shownSeconds: 10, rate: 1))
+        XCTAssertNil(PictureLagSample.lagMs(clockSeconds: 10, shownSeconds: 9, rate: 0))
     }
 
     func testAnOutputWithNoFrameIsUnreadAndNeverZeroLag() {
@@ -92,7 +117,7 @@ final class PictureLagTests: XCTestCase {
         let sample = PictureLagSample(lagMs: 604_800_000, framesPerSecond: 119.88, expectedFramesPerSecond: 119.88,
                                       droppedFrames: 1_000_000, rate: 1.25)
         let report = PictureLagMonitor.Report(phase: .still_behind, last: sample, maxLagMs: 604_800_000,
-                                              samples: 100_000, unread: 100_000)
+                                              samples: 100_000, unread: 100_000, spells: 1_000)
         XCTAssertLessThanOrEqual(report.detail.count, 200)
         let log = ApplePictureLagLog(report, context: PictureLagContext(method: "direct", fileId: 7, vcodec: "hevc",
             encoder: nil, sessionId: "s", attempt: "a"))
@@ -101,5 +126,11 @@ final class PictureLagTests: XCTestCase {
         XCTAssertEqual(json["reason"] as? String, "still_behind")
         XCTAssertEqual(json["file_id"] as? Int, 7)
         XCTAssertNil(json["title"])
+        XCTAssertEqual(json["message"] as? String, "Picture behind the playback clock")
+        var healthy = attached()
+        _ = feed(&healthy, Array(repeating: 0, count: 5))
+        let summary = ApplePictureLagLog(try XCTUnwrap(healthy.finish()), context: PictureLagContext(method: "direct",
+            fileId: 7, vcodec: nil, encoder: nil, sessionId: nil, attempt: "a"))
+        XCTAssertEqual(summary.message, "Picture lag summary")
     }
 }

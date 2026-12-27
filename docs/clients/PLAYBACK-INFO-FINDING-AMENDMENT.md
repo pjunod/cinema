@@ -220,11 +220,19 @@ video it encodes, and a copied or directly played original is where a device is
 most likely to be overloaded.
 
 **First, log only.** `PictureLagMonitor` takes a reading every 2 seconds, after 4
-seconds of undisturbed playback, and never during a seek, resume, stream change
-or external playback. It posts a `picture_lag` client log when two readings in a
-row are 0.5 seconds late, once a minute while that lasts, when the picture has
-caught up, and once at the end. A reading with no new frame counts as unread, not
-as no lag. These numbers are starting points; the device checks settle them.
+seconds of undisturbed playback, and never during a seek, resume, stream change,
+external playback, picture in picture or the background. The lag is in real time
+at any playback speed. It posts a `picture_lag` client log:
+
+- when two readings in a row are at least 0.5 seconds late, at most once a
+  minute;
+- once a minute while that lasts;
+- when two readings in a row are under 0.5 seconds again;
+- as a summary when the item is replaced or stopped, if it had at least 5
+  readings.
+
+A reading with no new frame counts as unread, not as no lag. These numbers are
+starting points; the device checks settle them.
 
 **Before the sentence is drawn,** on an iPhone and an Apple TV:
 
@@ -233,9 +241,12 @@ as no lag. These numbers are starting points; the device checks settle them.
 - 30 minutes each of normal 23.976, 25, 29.97, 50 and 59.94 fps titles, with no
   `behind` line;
 - variable frame rate, interlaced sources and a speed of 1.5;
-- seeking, pausing, the background, picture in picture and AirPlay;
+- seeking, pausing, and coming back from the background, picture in picture and
+  AirPlay;
 - HDR and Dolby Vision, where the output may give no frame to read, and Apple
-  TV's frame-rate matching.
+  TV's frame-rate matching;
+- memory, in the app and in the system's display process, with and without the
+  readings.
 
 Auto's trigger on Apple still waits for dropped frames, so it does not see this
 either. The server also refuses decode evidence that names no dropped frames.

@@ -3,7 +3,7 @@ import Foundation
 /// One reading of how far the picture runs behind the playback clock.
 struct PictureLagSample: Equatable {
     /// Clock time minus the display time of the newest frame the player's
-    /// video output holds. Nil when it had no new frame to give.
+    /// video output holds, in real time. Nil when it had no new frame to give.
     var lagMs: Int?
     /// `AVPlayerItemTrack.currentVideoFrameRate`.
     var framesPerSecond: Double?
@@ -12,6 +12,14 @@ struct PictureLagSample: Equatable {
     /// The access log's running total.
     var droppedFrames: Int?
     var rate: Double = 1
+
+    /// Both times are positions in the film, which pass `rate` times faster
+    /// than the viewer's own clock.
+    static func lagMs(clockSeconds: Double, shownSeconds: Double, rate: Double) -> Int? {
+        let lag = (clockSeconds - shownSeconds) / rate * 1_000
+        guard rate > 0, lag.isFinite, abs(lag) < 604_800_000 else { return nil }
+        return Int(lag.rounded())
+    }
 }
 
 /// Follows the lag of one attached item and decides which readings are worth a
@@ -26,10 +34,12 @@ struct PictureLagMonitor {
     /// would not see.
     static let settleMs = 4_000
     static let behindMs = 500
-    static let caughtUpMs = 250
     /// While the picture stays behind, one line a minute shows whether the lag
     /// keeps growing.
     static let repeatEverySamples = 30
+    /// A picture that keeps crossing the threshold is one finding. Later spells
+    /// inside this time are counted in the summary and not logged.
+    static let betweenSpellsMs = 60_000
 
     enum Phase: String { case behind, still_behind, caught_up, summary }
 
@@ -41,6 +51,8 @@ struct PictureLagMonitor {
         /// Readings for which the output had no new frame. A summary with only
         /// these means the lag could not be measured, not that it was zero.
         let unread: Int
+        /// How many separate times the picture fell behind.
+        let spells: Int
 
         /// The server keeps the first 200 characters.
         var detail: String {
@@ -49,7 +61,7 @@ struct PictureLagMonitor {
                 value.flatMap { $0.isFinite && $0 > 0 ? String(format: "%.2f", $0) : nil } ?? "none"
             }
             return "phase=\(phase.rawValue) lag_ms=\(text(last.lagMs)) max_lag_ms=\(text(maxLagMs))"
-                + " samples=\(samples) unread=\(unread) fps=\(text(last.framesPerSecond))"
+                + " spells=\(spells) samples=\(samples) unread=\(unread) fps=\(text(last.framesPerSecond))"
                 + " expected_fps=\(text(last.expectedFramesPerSecond)) dropped=\(text(last.droppedFrames))"
                 + " rate=\(text(last.rate))"
         }
@@ -63,7 +75,11 @@ struct PictureLagMonitor {
     private var samples = 0
     private var unread = 0
     private var overThreshold = 0
+    private var underThreshold = 0
     private var samplesBehind = 0
+    private var spells = 0
+    private var spellLoggedMs: Int?
+    private var spellIsLogged = false
     private(set) var isBehind = false
 
     /// Whether a reading is due now. `eligible` is false while paused, seeking,
@@ -72,6 +88,7 @@ struct PictureLagMonitor {
         guard eligible else {
             eligibleSinceMs = nil
             overThreshold = 0
+            underThreshold = 0
             return false
         }
         guard let since = eligibleSinceMs, nowMs >= since else {
@@ -100,19 +117,27 @@ struct PictureLagMonitor {
             return nil
         }
         maxLagMs = max(maxLagMs ?? lag, lag)
-        overThreshold = lag >= Self.behindMs ? overThreshold + 1 : 0
+        // One reading either way is a hiccup. Two in a row change the state.
+        let late = lag >= Self.behindMs
+        overThreshold = late ? overThreshold + 1 : 0
+        underThreshold = late ? 0 : underThreshold + 1
         if isBehind {
-            if lag <= Self.caughtUpMs {
+            if underThreshold >= 2 {
                 isBehind = false
-                return report(.caught_up)
+                return spellIsLogged ? report(.caught_up) : nil
             }
             samplesBehind += 1
-            return samplesBehind % Self.repeatEverySamples == 0 ? report(.still_behind) : nil
+            guard samplesBehind % Self.repeatEverySamples == 0 else { return nil }
+            spellIsLogged = true
+            return report(.still_behind)
         }
-        // One late reading is a hiccup. Two in a row is a picture running late.
         guard overThreshold >= 2 else { return nil }
         isBehind = true
         samplesBehind = 0
+        spells += 1
+        spellIsLogged = spellLoggedMs.map { nowMs - $0 >= Self.betweenSpellsMs } ?? true
+        guard spellIsLogged else { return nil }
+        spellLoggedMs = nowMs
         return report(.behind)
     }
 
@@ -123,7 +148,7 @@ struct PictureLagMonitor {
     }
 
     private func report(_ phase: Phase) -> Report? {
-        last.map { Report(phase: phase, last: $0, maxLagMs: maxLagMs, samples: samples, unread: unread) }
+        last.map { Report(phase: phase, last: $0, maxLagMs: maxLagMs, samples: samples, unread: unread, spells: spells) }
     }
 }
 
@@ -141,7 +166,7 @@ struct PictureLagContext {
 struct ApplePictureLagLog: Encodable {
     let level = "info"
     let event = "picture_lag"
-    let message = "Picture behind the playback clock"
+    let message: String
     let ua = "Apple AVPlayer"
     let method: String
     let fileId: Int
@@ -160,6 +185,13 @@ struct ApplePictureLagLog: Encodable {
         encoder = context.encoder
         sessionId = context.sessionId
         attempt = context.attempt
+        // The server logs every client report as a warning, so a summary of
+        // healthy playback must not read like a fault.
+        switch report.phase {
+        case .behind, .still_behind: message = "Picture behind the playback clock"
+        case .caught_up: message = "Picture caught up with the playback clock"
+        case .summary: message = "Picture lag summary"
+        }
         reason = report.phase.rawValue
         detail = report.detail
         ms = report.maxLagMs.map { max(0, $0) }
