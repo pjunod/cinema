@@ -9862,6 +9862,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/control.rs" = 6
 "crates/plurxd-media-core/src/transcode/manager/produce.rs" = 8
+"crates/plurxd-media-core/src/transcode/manager/start.rs" = 1
 "crates/plurxd-media-core/src/transcode/producer/attempt_child.rs" = 4
 "crates/plurxd-media-core/src/transcode/producer/prepublication_executor.rs" = 1
 "crates/plurxd-media-core/src/transcode/response.rs" = 1
