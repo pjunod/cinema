@@ -167,7 +167,7 @@ not a live store query; [the next run retries](ci/MOBILE-SIGNING.md#which-platfo
 a platform that has none.
 
 Use Forgejo's **Run workflow** action on **mobile beta channels**, from
-`main`, or CI Fleet's Releases page, to publish now. Empty inputs
+`main`, or CI Fleet's Releases page, to publish now. No inputs
 publish what changed since the last upload. To replace a bad build,
 [name its platforms and set `rebuild`](ci/MOBILE-SIGNING.md#which-platforms-publish).
 Runs from other branches are skipped.

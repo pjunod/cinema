@@ -300,8 +300,10 @@ def main() -> int:
         if os.environ["GITHUB_EVENT_NAME"] == "schedule" and automatic_builds_paused():
             print("Automatic Cinema builds are paused in the CI Fleet console; nothing was built.")
             return 0
-        release(args.base, args.head, tuple(os.environ.get("MOBILE_PLATFORMS", "").split()),
-                os.environ.get("MOBILE_REBUILD", "") == "true")
+        rebuild = os.environ.get("MOBILE_REBUILD", "")
+        if rebuild not in ("", "true", "false"):
+            raise ValueError("rebuild is true, false or empty")
+        release(args.base, args.head, tuple(os.environ.get("MOBILE_PLATFORMS", "").split()), rebuild == "true")
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"mobile channels: {exc}", file=sys.stderr)
         return 1

@@ -300,6 +300,15 @@ class MobileChannelsCase(unittest.TestCase):
             release("", self.base, ("watch",))
         self.assertFalse((self.root / "command.json").exists())
 
+    def test_a_mistyped_rebuild_is_refused_instead_of_ignored(self) -> None:
+        with patch.dict(os.environ, {
+            "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch", "MOBILE_BASE": "",
+            "MOBILE_SHA": self.base, "MOBILE_PLATFORMS": "ios", "MOBILE_REBUILD": "yes",
+        }), patch("sys.argv", ["mobile_channels", "release"]), patch(
+            "validation.mobile_channels.release") as run, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(), 1)
+            run.assert_not_called()
+
     def test_a_pause_stops_scheduled_runs_and_not_requested_ones(self) -> None:
         state = self.root / "state"
         state.mkdir()
