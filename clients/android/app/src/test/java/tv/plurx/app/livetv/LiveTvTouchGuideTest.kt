@@ -6,6 +6,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onFirst
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -45,5 +46,11 @@ class LiveTvTouchGuideTest {
             assertTrue("$name: $finger", finger.height >= 48 * density - 1)
             assertTrue("$name: $finger reaches into $programme", finger.bottom <= programme.top)
         }
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletsGuideDoesNotSpeakOfFocus() {
+        guide()
+        assertTrue(rig.shows("2.1 Bay News · "))
+        assertFalse(rig.shows("FOCUSED"))
     }
 }

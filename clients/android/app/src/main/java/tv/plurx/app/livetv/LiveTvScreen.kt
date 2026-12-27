@@ -2786,7 +2786,8 @@ private fun LiveTvFocusedProgramme(
     val type = LiveTvTypography.current()
     if (eyebrow && channel != null) {
         Text(
-            "FOCUSED · ${channel.guide_number} ${channel.guide_name}" +
+            // Only a remote has a focus to name; a finger chose this one.
+            (if (currentFormFactor() == FormFactor.Television) "FOCUSED · " else "") + "${channel.guide_number} ${channel.guide_name}" +
                 (selectedProgramme?.let { " · ${liveTvTime(it.start)}–${liveTvTime(it.end)}" } ?: ""),
             style = type.eyebrow,
             color = MaterialTheme.colorScheme.primary,
