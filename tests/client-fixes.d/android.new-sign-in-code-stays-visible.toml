@@ -1,0 +1,8 @@
+# On a phone, "Get a new code" focused the password field and opened the keyboard over the new code.
+[[fixes]]
+id = "android.new-sign-in-code-stays-visible"
+commits = ["71c47b1f134212e67ed1d1634e95828b97035a68"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AuthScreens.kt"
+source_anchor = "if (television || input.inputMode == InputMode.Keyboard) focus.moveFocus(FocusDirection.Up)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/NewSignInCodeButtonTest.kt"
+test_anchor = "fun aTapLeavesTheFormUnfocusedSoNoKeyboardCoversTheNewCode()"

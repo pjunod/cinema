@@ -1,0 +1,18 @@
+# Android refused a clean saved image of a dense (four-node) invitation when data
+# modules looked like a finder pattern, and the web page drew such a code with
+# uneven modules on a 1x monitor.
+[[fixes]]
+id = "android.sharing-invitation-qr-upload"
+commits = ["342f591f97015c5789eaf597986fb2554616f54f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedSharingInvitationQR.kt"
+source_anchor = "source to mapOf(DecodeHintType.PURE_BARCODE to true)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharingInvitationQRTest.kt"
+test_anchor = "fun savedFourNodeInvitationsDecodeWhenDataLooksLikeAFinderPattern()"
+
+[[fixes]]
+id = "web.sharing-invitation-qr-whole-pixels"
+commits = ["07a87d61050d8b6d3fa0a4a3f074ab537fd52796"]
+source = "crates/plurxd/src/web/pages/sharing-qr.js"
+source_anchor = 'canvas.style.width=(qr.size+8)*4+"px";'
+test = "tests/web/sharing-management.test.js"
+test_anchor = 'test("a large invitation shows its dense QR code at four whole pixels a module"'

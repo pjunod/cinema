@@ -14,3 +14,10 @@ _to_delete/
 # rather than silently shipping an unattributed one.
 !THIRD-PARTY-NOTICES.md
 .swarm/
+# Host settings and an operator's copies of them. They can hold credentials and
+# are not inputs of the image, which is named by its commit alone.
+deploy/.env
+deploy/.env.*
+!deploy/.env.example
+deploy/docker-compose.override.yml
+deploy/docker-compose.override.yml.*

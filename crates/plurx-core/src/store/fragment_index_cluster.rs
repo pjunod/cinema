@@ -2514,18 +2514,24 @@ pub(crate) fn release_terminal_coordinator_sql() -> [String; 3] {
               AND {actionable}"
         )
     };
-    // The named request, still as it was: the statements that use this run
-    // before the one that releases it, and change no row it reads.
+    // The other requests for the named request's source. The named request is
+    // still as it was: the statements that use this run before the one that
+    // releases it, and change no row it reads. Every node runs this inside the
+    // replicated write, so it starts at the one request and seeks its source;
+    // asked per row, it read every failed and cancelled request.
+    // `+state` keeps the planner off the state index, which it otherwise picks
+    // on a database without statistics and reads every such request again.
     let same_source = format!(
-        "EXISTS (SELECT 1 FROM analysis_requests original WHERE {} \
-          AND original.request_id <> analysis_requests.request_id \
-          AND original.file_id = analysis_requests.file_id \
-          AND original.source_size = analysis_requests.source_size \
-          AND original.source_mtime = analysis_requests.source_mtime \
-          AND original.component = analysis_requests.component \
-          AND original.pipeline_version = analysis_requests.pipeline_version \
-          AND original.video_identity = analysis_requests.video_identity \
-          AND original.target_node_id = analysis_requests.target_node_id)",
+        "request_id IN (SELECT sibling.request_id FROM analysis_requests original \
+          CROSS JOIN analysis_requests sibling WHERE {} \
+          AND sibling.request_id <> original.request_id \
+          AND sibling.file_id = original.file_id \
+          AND sibling.source_size = original.source_size \
+          AND sibling.source_mtime = original.source_mtime \
+          AND sibling.component = original.component \
+          AND sibling.pipeline_version = original.pipeline_version \
+          AND sibling.video_identity = original.video_identity \
+          AND sibling.target_node_id = original.target_node_id)",
         releasable("original")
     );
     let release = format!(
@@ -2536,11 +2542,11 @@ pub(crate) fn release_terminal_coordinator_sql() -> [String; 3] {
     [
         format!(
             "UPDATE analysis_requests SET attempts = 0 \
-              WHERE $1 >= 0 AND state = 'cancelled' AND last_error_code = '{stranded}' \
+              WHERE $1 >= 0 AND +state = 'cancelled' AND last_error_code = '{stranded}' \
                 AND attempts <> 0 AND {same_source}"
         ),
         format!(
-            "{release} WHERE state = 'failed' \
+            "{release} WHERE +state = 'failed' \
                 AND NOT EXISTS (SELECT 1 FROM analysis_coordination_roles role \
                   WHERE role.request_id = analysis_requests.request_id \
                     AND role.active_custody_id IS NOT NULL) \
@@ -4247,6 +4253,46 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An administrator's retry runs on every node inside the replicated
+    /// write, once per request of a bulk retry. Each statement reaches
+    /// `analysis_requests` by request id or by one source, never by state.
+    #[test]
+    fn releasing_a_coordinator_reads_one_source_not_every_failure() {
+        let directory = tempfile::tempdir().expect("plan fixture");
+        let path = directory.path().join("store.db");
+        drop(crate::store::SqliteStore::open(&path).expect("current schema"));
+        let conn = rusqlite::Connection::open(&path).expect("plan connection");
+        for sql in release_terminal_coordinator_sql() {
+            let sql = sql.replace('$', "?");
+            let mut statement = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("plan");
+            let plan = statement
+                .query_map(
+                    rusqlite::params![1_i64, "request", rusqlite::types::Null],
+                    |row| row.get::<_, String>(3),
+                )
+                .expect("plan rows")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("plan details");
+            let requests: Vec<_> = plan
+                .iter()
+                .filter(|line| {
+                    ["analysis_requests", "original", "sibling"]
+                        .iter()
+                        .any(|table| line.split_whitespace().nth(1) == Some(*table))
+                })
+                .collect();
+            assert!(!requests.is_empty(), "{plan:?}");
+            for line in requests {
+                assert!(
+                    line.contains("(request_id=?") || line.contains("(file_id=?"),
+                    "reads requests outside the named one's source: {line} in {plan:?}"
+                );
+            }
+        }
+    }
 
     fn digest(byte: char) -> String {
         std::iter::repeat_n(byte, 64).collect()

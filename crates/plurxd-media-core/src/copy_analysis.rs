@@ -146,6 +146,8 @@ impl CopyRecipe {
 /// they carry no manifest, range identity or rendered milestone; the exact
 /// physical phase that read them is their authority.
 pub(crate) struct AnalysisCopyRows {
+    /// The muxer's init before promotion; see [`CopyObservationSet::raw_init`].
+    pub(crate) raw_init: Arc<Init>,
     pub(crate) init: Arc<Init>,
     pub(crate) source_origin: SourceTimestamp,
     pub(crate) canonical_title_start: u64,
@@ -343,6 +345,8 @@ pub(crate) struct CompletedCopyRange {
     pub(crate) authority: CopyObservationAuthority,
     pub(crate) range_id: uuid::Uuid,
     pub(crate) range_epoch: u64,
+    /// The muxer's init before promotion; see [`CopyObservationSet::raw_init`].
+    pub(crate) raw_init: Arc<Init>,
     pub(crate) init: Arc<Init>,
     pub(crate) checkpoint: Arc<CopyRangeCheckpoint>,
     pub(crate) recipe: CopyRecipe,
@@ -542,6 +546,14 @@ pub(crate) enum CopyObservationError {
     Hdr10,
 }
 
+/// One canonical copy output's init, named so the two are never swapped.
+struct ObservedInits<'a> {
+    /// As the muxer wrote it: what the seal promotes.
+    raw: &'a Arc<Init>,
+    /// After the head's promotion: what the copy served.
+    served: &'a Arc<Init>,
+}
+
 /// Metadata-only accumulation. Overlap equality and complete begin/EOF/gap-free
 /// coverage are enforced independently of media, reader and Source permissions.
 pub(crate) struct CopyObservationSet {
@@ -551,6 +563,10 @@ pub(crate) struct CopyObservationSet {
     /// The source every playback observation of this set is built with.
     observed_source: AnalysisCoordinationSource,
     catalog_namespace: String,
+    /// The canonical output's init as the muxer wrote it. The seal promotes
+    /// this one, as a generation planned from the index promotes its own
+    /// muxer's: `init` already carries the head's promotion.
+    raw_init: Arc<Init>,
     init: Arc<Init>,
     init_contract_sha256: String,
     source_origin: SourceTimestamp,
@@ -636,7 +652,10 @@ impl CopyObservationSet {
         let mut value = Self::empty(
             &message.catalog_namespace,
             &message.source,
-            &message.init,
+            ObservedInits {
+                raw: &message.raw_init,
+                served: &message.init,
+            },
             message.checkpoint.timescale,
             message.checkpoint.source_origin,
             message.checkpoint.canonical_title_start,
@@ -651,13 +670,14 @@ impl CopyObservationSet {
     fn empty(
         catalog_namespace: &str,
         source: &AnalysisCoordinationSource,
-        init: &Arc<Init>,
+        inits: ObservedInits<'_>,
         timescale: u32,
         source_origin: SourceTimestamp,
         canonical_title_start: u64,
         promotion: &PromotionInputs,
     ) -> Result<Self, CopyObservationError> {
         use plurx_core::segplan::ranges::{RangeBinding, SparseIndexRows};
+        let init = inits.served;
         let init_contract_sha256 = plurx_core::fmp4::copy_video_init_contract_sha256(init)
             .map_err(|_| CopyObservationError::Init)?;
         let key = plurx_core::store::copy_index_v3_source_key(catalog_namespace, source)
@@ -680,6 +700,7 @@ impl CopyObservationSet {
             source: source.clone(),
             observed_source: source.clone(),
             catalog_namespace: catalog_namespace.to_owned(),
+            raw_init: Arc::clone(inits.raw),
             init: Arc::clone(init),
             init_contract_sha256,
             source_origin,
@@ -756,7 +777,10 @@ impl CopyObservationSet {
         let mut value = Self::empty(
             catalog_namespace,
             source,
-            &observed.init,
+            ObservedInits {
+                raw: &observed.raw_init,
+                served: &observed.init,
+            },
             timescale,
             observed.source_origin,
             observed.canonical_title_start,
@@ -882,6 +906,18 @@ impl CopyObservationSet {
         Ok(())
     }
 
+    /// The contract an index with this promotion promises: the init a
+    /// generation planned from it serves, which is its muxer's own init
+    /// promoted once. Not the head-frozen init the observing copies served,
+    /// and not that init promoted a second time.
+    fn sealed_init_contract(
+        &self,
+        promotion: &PromotionInputs,
+    ) -> Result<String, CopyObservationError> {
+        crate::copy_normalization::served_init_contract_sha256(&self.raw_init, promotion)
+            .map_err(|_| CopyObservationError::Hdr10)
+    }
+
     /// The typed receipt must have been loaded/recorded through the fenced
     /// full-source phase API and revalidated against this exact held witness.
     /// A seeked suffix, sampled digest or aggregate trace cannot seal an index.
@@ -940,11 +976,7 @@ impl CopyObservationSet {
         index.promotion.hdr10_sei = self.hdr10.promotion_nals();
         index.promotion.indexed_hdr10_metadata = true;
         index.parameter_sets_constant = true;
-        // The contract this index promises is the init its own promotion
-        // serves, not the head-frozen init the observing copies served.
-        let init_contract_sha256 =
-            crate::copy_normalization::served_init_contract_sha256(&self.init, &index.promotion)
-                .map_err(|_| CopyObservationError::Hdr10)?;
+        let init_contract_sha256 = self.sealed_init_contract(&index.promotion)?;
         Ok(SealedCopyIndex {
             index,
             init_contract_sha256,
