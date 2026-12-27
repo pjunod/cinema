@@ -1,0 +1,8 @@
+# Atmos and DTS:X marks came from the track title, not the probed stream.
+[[fixes]]
+id = "clients.object-audio-from-the-probe"
+commits = ["e9da1b705f4b4782a6573dda31dfc9aaee30d7ec"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
+source_anchor = "internal fun objectAudioMark(objectAudio: String?)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/MediaFactsTest.kt"
+test_anchor = "fun objectAudioIsTheServersProbeFactAndNeverTheTitle()"
