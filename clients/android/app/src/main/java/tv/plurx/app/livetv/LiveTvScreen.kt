@@ -110,6 +110,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -127,6 +129,9 @@ import tv.plurx.app.data.SettingsStore
 import tv.plurx.app.reminders.ReminderAlarms
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.FormFactor
+import tv.plurx.app.ui.LiveTvSwitcher
+import tv.plurx.app.ui.LiveTvView
+import tv.plurx.app.ui.LocalLiveTvSwitcher
 import tv.plurx.app.ui.currentFormFactor
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -139,6 +144,9 @@ fun LiveTvScreen(
     dvrController: DvrController? = null,
     /** A channel a reminder notification asked for; tuned once, when it arrives. */
     initialChannelId: String? = null,
+    /** A view the shell's switcher asked for from another page; shown once. */
+    requestedView: LiveTvView? = null,
+    onRequestedViewShown: () -> Unit = {},
     onOpenItem: (Long) -> Unit = {},
     onOpenRecording: (String) -> Unit = {},
     onOpenRecordingActivity: () -> Unit = {},
@@ -239,6 +247,17 @@ fun LiveTvScreen(
         dvr?.state ?: MutableStateFlow(DvrScreenState()).asStateFlow()
     }.collectAsStateWithLifecycle()
     var recordingsOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(requestedView) {
+        val wanted = requestedView ?: return@LaunchedEffect
+        recordingsOpen = wanted == LiveTvView.Recordings
+        val view = when (wanted) {
+            LiveTvView.OnNow -> LiveTvBrowseView.List
+            LiveTvView.Guide -> LiveTvBrowseView.Guide
+            else -> null
+        }
+        if (view != null) { browse = view; settings.saveLiveTvView(view.storage) }
+        onRequestedViewShown()
+    }
     var dvrChip by remember { mutableStateOf(DvrChip.Upcoming) }
     var stopRecordingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
     var deleteFileFor by remember { mutableStateOf<String?>(null) }
@@ -371,6 +390,11 @@ fun LiveTvScreen(
             else -> fullscreen = false
         }
     }
+
+    // Recordings is a view over the one it was opened from, so Back returns
+    // there; it used to stop the channel and leave Live TV. A tablet shows it
+    // in a sheet, which closes itself.
+    BackHandler(recordingsOpen && !fullscreen && (television || !wideBrowser)) { recordingsOpen = false }
 
     DisposableEffect(componentActivity, canUsePip) {
         val target = componentActivity
@@ -1241,10 +1265,12 @@ private fun LiveTvPhoneTopBar(
         Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
-        Text("Live TV", style = MaterialTheme.typography.titleMedium)
+        // A tab's first page has nowhere to go back to; its first control is Search.
+        val tabRoot = tv.plurx.app.ui.LocalTabRoot.current
+        if (!tabRoot) TextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
+        Text("Live TV", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = if (tabRoot) 12.dp else 0.dp))
         Spacer(Modifier.weight(1f))
-        TvIconButton(onClick = onSearch) {
+        TvIconButton(onClick = onSearch, modifier = if (tabRoot) Modifier.focusRequester(backFocus) else Modifier) {
             Icon(Icons.Filled.Search, contentDescription = "Search channels")
         }
         Box {
@@ -1455,6 +1481,18 @@ private fun LiveTvPhoneToolbar(
     }
 }
 
+/** Live TV's view switcher on a page that holds one of its views; that page's Back control where there is none. */
+@Composable
+internal fun LiveTvViewSwitcher(switcher: LiveTvSwitcher, shown: LiveTvView, focus: FocusRequester = remember { FocusRequester() }) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        switcher.views.forEach { view ->
+            LiveTvSegment(view.label, view == shown, if (view == shown) Modifier.focusRequester(focus) else Modifier) {
+                if (view != shown) switcher.onView(view)
+            }
+        }
+    }
+}
+
 @Composable
 private fun LiveTvSegment(
     label: String,
@@ -1463,7 +1501,7 @@ private fun LiveTvSegment(
     onClick: () -> Unit,
 ) {
     val television = currentFormFactor() == FormFactor.Television
-    TextButton(onClick = onClick, compact = true, modifier = modifier) {
+    TextButton(onClick = onClick, compact = true, modifier = modifier.semantics { selected = active }) {
         Text(
             label,
             // 13 sp is the phone's segmented-control size; a television row is
@@ -1692,8 +1730,9 @@ private fun WideLiveTvBrowser(
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         // Leaving and stopping are basic controls, so they lead the row
-        // rather than closing out the More menu.
-        TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
+        // rather than closing out the More menu. Opened from the shell's
+        // navigation there is no page to leave to: Stop still leads.
+        if (!tv.plurx.app.ui.LocalTabRoot.current) TextButton(onClick = onLeave, compact = true, modifier = Modifier.testTag("live-tv-leave")) {
             Text("‹ Leave", style = type.primary)
         }
         if (state.playing) {
@@ -1714,6 +1753,9 @@ private fun WideLiveTvBrowser(
             onBrowse(LiveTvBrowseView.Guide)
         }
         LiveTvSegment("Recordings", recordingsOpen) { onRecordings(true) }
+        LocalLiveTvSwitcher.current?.takeIf { LiveTvView.Channels in it.views }?.let { switcher ->
+            LiveTvSegment(LiveTvView.Channels.label, false) { switcher.onView(LiveTvView.Channels) }
+        }
         // Tabletop drops the status line so the toolbar keeps to one row.
         if (tabletopPicture == null) Text(
             buildString {

@@ -1,0 +1,205 @@
+package tv.plurx.app.ui
+
+import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isFocused
+import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.rememberNavController
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import tv.plurx.app.MainNav
+import tv.plurx.app.data.ViewerLayout
+import tv.plurx.app.ui.theme.PlurxTheme
+
+/**
+ * Back on the production navigation host, in every layout: a tab's first page
+ * goes to the shell's navigation on a television and to Home everywhere, the
+ * app closes only from Home, and a first page draws no Back control.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], application = Application::class, qualifiers = "w408dp-h900dp-port-xhdpi")
+class TabRootBackTest {
+    @get:Rule
+    val compose = createAndroidComposeRule<ComponentActivity>()
+
+    private lateinit var vm: AppViewModel
+    private lateinit var nav: NavHostController
+    private lateinit var input: InputModeManager
+    private lateinit var layout: ViewerLayout
+
+    @Before
+    fun setUp() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        tv.plurx.app.data.offline.OfflineDownloads.initialize(app)
+        tv.plurx.app.data.offline.OfflineBooks.initialize(app)
+        vm = AppViewModel(app)
+    }
+
+    private fun show(layout: ViewerLayout) {
+        choose(layout)
+        compose.setContent {
+            input = LocalInputModeManager.current
+            nav = rememberNavController()
+            PlurxTheme {
+                Surface(color = MaterialTheme.colorScheme.background) {
+                    MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = nav)
+                }
+            }
+        }
+        compose.waitForIdle()
+    }
+
+    /** The view model's own work runs on the main looper, which the Compose rule does not drive. */
+    private fun settled(condition: () -> Boolean) = compose.waitUntil(10_000) {
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        condition()
+    }
+
+    /** Through the setting itself, after the saved preferences have loaded over the defaults. */
+    private fun choose(layout: ViewerLayout) {
+        this.layout = layout
+        settled { vm.phase.value != Phase.Loading }
+        compose.runOnIdle { vm.setLayout(layout) }
+        settled { vm.preferences.value.layout == layout }
+        compose.waitForIdle()
+    }
+
+    private val primaries = listOf("home", "libraries", "search", "live-tv", "recordings", "library-channels", "downloads", "settings")
+    private fun open(tab: String) {
+        assertEquals(layout, vm.preferences.value.layout)
+        compose.runOnIdle { nav.navigatePrimary(tab, primaries) }
+        compose.waitForIdle()
+        assertEquals(tab, primaryOf(nav.currentDestination?.route, primaries))
+    }
+
+    private fun systemBack() {
+        compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
+        compose.waitForIdle()
+    }
+
+    private val route get() = nav.currentDestination?.route
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    private fun useKeys() {
+        compose.runOnIdle { input.requestInputMode(InputMode.Keyboard) }
+        compose.waitForIdle()
+    }
+
+    private fun backGoesHomeFromEveryTab(layout: ViewerLayout) {
+        show(layout)
+        listOf("search", "settings", "downloads").forEach { tab ->
+            open(tab)
+            compose.onAllNodesWithContentDescription("Back").fetchSemanticsNodes().let { assertTrue("$tab draws a dead Back", it.isEmpty()) }
+            systemBack()
+            assertEquals(tab, "home", route)
+            assertFalse(tab, compose.activity.isFinishing)
+        }
+        systemBack()
+        assertTrue("Back on Home leaves the app", compose.activity.isFinishing)
+    }
+
+    @Test fun aPhoneTabGoesHomeInMarquee() = backGoesHomeFromEveryTab(ViewerLayout.Marquee)
+    @Test fun aPhoneTabGoesHomeInMeridian() = backGoesHomeFromEveryTab(ViewerLayout.Meridian)
+    @Test fun aPhoneTabGoesHomeInEncore() = backGoesHomeFromEveryTab(ViewerLayout.Encore)
+    @Test fun aRootLeftBehindByALayoutChangeGoesHomeInStandard() = backGoesHomeFromEveryTab(ViewerLayout.Standard)
+
+    @Test fun aPageOpenedOverHomeKeepsItsBackControl() {
+        show(ViewerLayout.Standard)
+        compose.runOnIdle { nav.navigate("settings") }
+        compose.waitForIdle()
+        assertEquals(1, compose.onAllNodesWithContentDescription("Back").fetchSemanticsNodes().size)
+        systemBack()
+        assertEquals("home", route)
+    }
+
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun aTelevisionTabStopsAtThePillAndThenGoesHome() {
+        for (layout in listOf(ViewerLayout.Marquee, ViewerLayout.Encore)) {
+            if (!::nav.isInitialized) show(layout) else choose(layout)
+            useKeys()
+            open("search")
+            systemBack()
+            assertEquals("search", route)
+            compose.onNode(hasText("Search") and isSelected()).assertIsFocused()
+            systemBack()
+            assertEquals("home", route)
+        }
+    }
+
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun aTelevisionSettingsPageStopsAtTheSettingsControl() {
+        show(ViewerLayout.Marquee)
+        useKeys()
+        open("settings")
+        compose.mainClock.advanceTimeBy(200)
+        compose.waitForIdle()
+        assertEquals("the first setting has focus on arrival", 1, compose.onAllNodes(isFocused()).fetchSemanticsNodes().size)
+        systemBack()
+        compose.onNodeWithTag("marquee-tv-settings").assertIsFocused()
+        systemBack()
+        assertEquals("home", route)
+    }
+
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun aTelevisionTabStopsAtMeridiansRail() {
+        show(ViewerLayout.Meridian)
+        useKeys()
+        open("search")
+        systemBack()
+        assertEquals("search", route)
+        systemBack()
+        assertEquals("home", route)
+    }
+
+    /** GTV-08: Back from Recordings stopped the channel and left Live TV. */
+    private fun recordingsGoBackToTheViewTheyWereOpenedFrom() {
+        open("live-tv")
+        // Not the shell's own tab of the same name.
+        fun view(name: String) = hasText(name) and hasClickAction() and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button)
+        compose.onNode(view("Recordings")).performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNode(view("Recordings") and isSelected()).assertExists()
+        systemBack()
+        assertEquals("live-tv", primaryOf(route, primaries))
+        compose.onNode(view("On now") and isSelected()).assertExists()
+    }
+
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun aTelevisionsRecordingsGoBackToTheChannelList() {
+        show(ViewerLayout.Marquee)
+        recordingsGoBackToTheViewTheyWereOpenedFrom()
+    }
+
+    @Test fun aPhonesRecordingsGoBackToTheChannelList() {
+        show(ViewerLayout.Standard)
+        recordingsGoBackToTheViewTheyWereOpenedFrom()
+    }
+}

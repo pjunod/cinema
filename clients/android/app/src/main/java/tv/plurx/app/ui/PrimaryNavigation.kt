@@ -1,6 +1,12 @@
 package tv.plurx.app.ui
 
 import android.annotation.SuppressLint
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.focus.FocusRequester
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
 import androidx.navigation.NavGraph
@@ -24,15 +30,8 @@ internal fun primaryOf(route: String?, primaries: Collection<String>): String? =
  * - Pressing any other tab restores that tab's saved pages, but never leaves
  *   another primary on top of the tab's own root.
  */
-// currentBackStack is the only public read of the whole stack and is marked
-// @RestrictTo(LIBRARY_GROUP) in navigation 2.9.8; there is no unrestricted equivalent.
-@SuppressLint("RestrictedApi")
 internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>) {
     val viewer = graph.startDestinationId
-    fun pages(): List<NavBackStackEntry> = currentBackStack.value
-        .dropWhile { it.destination.id != viewer }
-        .drop(1)
-        .filter { it.destination !is NavGraph }
 
     pages().lastOrNull { primaryOf(it.destination.route, primaries) == target }?.let { shown ->
         if (pages().last() !== shown) popBackStack(shown.destination.id, inclusive = false)
@@ -46,4 +45,84 @@ internal fun NavController.navigatePrimary(target: String, primaries: Collection
     val root = pages().firstOrNull() ?: return
     val above = pages().drop(1).any { primaryOf(it.destination.route, primaries) != null }
     if (above) popBackStack(root.destination.id, inclusive = false)
+}
+
+/** The viewer's pages, bottom first. */
+// currentBackStack is the only public read of the whole stack and is marked
+// @RestrictTo(LIBRARY_GROUP) in navigation 2.9.8; there is no unrestricted equivalent.
+@SuppressLint("RestrictedApi")
+private fun NavController.pages(): List<NavBackStackEntry> = currentBackStack.value
+    .dropWhile { it.destination.id != graph.startDestinationId }
+    .drop(1)
+    .filter { it.destination !is NavGraph }
+
+/**
+ * Shows a view that is a page of its own, such as Live TV's Channels: returns
+ * to it if it is already under the current page, else opens it over that page,
+ * so that Back goes to the view before it.
+ */
+internal fun NavController.openView(route: String) {
+    val shown = pages().lastOrNull { primaryOf(it.destination.route, listOf(route)) != null }
+    if (shown == null) navigate(route) else if (shown !== pages().last()) popBackStack(shown.destination.id, inclusive = false)
+}
+
+/** Whether nothing lies under [entry], so popping it would leave the app. */
+internal fun NavController.isTabRoot(entry: NavBackStackEntry): Boolean = pages().firstOrNull()?.id == entry.id
+
+/**
+ * Back from a tab root, once it has left the page: to Home's own first page,
+ * whatever was open over it when the viewer left. False on Home itself, the
+ * one page Back leaves the app from (ENCORE-DESIGN-CONTRACT.md §4.2).
+ *
+ * A tab press replaces the pages of the tab before it, so a root has nothing
+ * under it. Leaving Back to the controller there closed the app from every
+ * tab, and made the arrow each page drew a control that did nothing.
+ */
+internal fun NavController.backToHome(primaries: Collection<String>): Boolean {
+    if (currentDestination?.route == HOME_ROUTE) return false
+    navigatePrimary(HOME_ROUTE, primaries)
+    popBackStack(HOME_ROUTE, inclusive = false)
+    return true
+}
+
+/**
+ * Auto-play and "next episode": [playerRoute] takes the place of [player],
+ * and [nextItemId]'s page the place of the finished episode's page if the
+ * player was opened from it. Pushing them instead left one page per episode
+ * for Back to walk through, because the old "pop to Home" found no Home under
+ * any other tab.
+ */
+internal fun NavController.playNextFrom(player: NavBackStackEntry, nextItemId: Long, playerRoute: String) {
+    // A finished player still on its way out must not move the page over it.
+    if (currentBackStackEntry?.id != player.id) return
+    val finished = player.arguments?.getLong("itemId")
+    val page = previousBackStackEntry?.takeIf {
+        it.destination.route == DETAIL_ROUTE && it.arguments?.getLong("id") == finished
+    }
+    navigate("detail/$nextItemId") { popUpTo((page ?: player).destination.id) { inclusive = true } }
+    navigate(playerRoute)
+}
+
+internal const val DETAIL_ROUTE = "detail/{id}"
+internal const val HOME_ROUTE = "home"
+
+/**
+ * True for a page with nothing under it: one opened from the shell's own
+ * navigation. It draws no Back control, and its arrival focus goes to its
+ * first real control. Back itself still works there (see [backToHome]).
+ */
+internal val LocalTabRoot = staticCompositionLocalOf { false }
+
+/**
+ * The shell's navigation as a television's Back reaches it. The chrome
+ * attaches [selected] to the current destination and reports [focused]; Back
+ * from a tab root stops there once before it goes Home.
+ */
+@Stable
+internal class ShellFocus {
+    val selected = FocusRequester()
+    var focused by mutableStateOf(false)
+
+    /** Moves focus into the chrome. False when it is already there, or no chrome is on screen. */
+    fun take(): Boolean = !focused && runCatching { selected.requestFocus() }.getOrDefault(false)
 }

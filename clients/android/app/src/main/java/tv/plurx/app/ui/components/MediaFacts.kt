@@ -80,7 +80,7 @@ internal data class MediaFact(
  * dark rooms, and take their deep variants on a light page.
  */
 @Composable
-internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = Modifier) {
+internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = Modifier, maxLines: Int = Int.MAX_VALUE) {
     // A downgraded chip keeps its border and dims its content — the same "off"
     // treatment as the web player's `.vbadge.off`, so the row reads at a glance
     // as "these are lit, that one isn't".
@@ -114,6 +114,7 @@ internal fun MediaFactChip(fact: MediaFact, ground: Color, modifier: Modifier = 
             color = color,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
+            maxLines = maxLines,
         )
     }
 }
@@ -284,16 +285,19 @@ private fun MediaFact.brandColor(lightGround: Boolean): Color = when (kind) {
 
 private fun resolutionFact(file: MediaFileDto?): MediaFact? {
     val label = resolutionLabel(file?.width, file?.height) ?: return null
-    return MediaFact(MediaFactKind.Resolution, label, label.lowercase())
+    return MediaFact(MediaFactKind.Resolution, label)
 }
 
 /** A lightweight resolution badge for an item before its full media file is loaded. */
 internal fun itemResolutionFact(height: Long?): MediaFact? {
     val label = resolutionLabel(null, height) ?: return null
-    return MediaFact(MediaFactKind.Resolution, label, label.lowercase())
+    return MediaFact(MediaFactKind.Resolution, label)
 }
 
-/** Uses both edges so 1080×1920 stays 1080p and cropped 3840-wide video stays 4K. */
+/**
+ * What every badge, pill and line calls a picture's size: "4K", "1080p".
+ * Uses both edges so 1080×1920 stays 1080p and cropped 3840-wide video stays 4K.
+ */
 internal fun resolutionLabel(width: Long?, height: Long?): String? {
     val w = width?.takeIf { it > 0 }
     val h = height?.takeIf { it > 0 }
@@ -304,12 +308,12 @@ internal fun resolutionLabel(width: Long?, height: Long?): String? {
     } ?: return null
     val longEdge = if (w != null && h != null) maxOf(w, h) else shortEdge
     return when {
-        longEdge >= 3_200 || shortEdge >= 1_700 -> "2160P"
-        longEdge >= 2_300 || shortEdge >= 1_300 -> "1440P"
-        longEdge >= 1_600 || shortEdge >= 900 -> "1080P"
-        longEdge >= 1_100 || shortEdge >= 650 -> "720P"
-        longEdge >= 700 || shortEdge >= 400 -> "480P"
-        else -> "${shortEdge}P"
+        longEdge >= 3_200 || shortEdge >= 1_700 -> "4K"
+        longEdge >= 2_300 || shortEdge >= 1_300 -> "1440p"
+        longEdge >= 1_600 || shortEdge >= 900 -> "1080p"
+        longEdge >= 1_100 || shortEdge >= 650 -> "720p"
+        longEdge >= 700 || shortEdge >= 400 -> "480p"
+        else -> "${shortEdge}p"
     }
 }
 

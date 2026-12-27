@@ -11,7 +11,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
@@ -66,6 +66,11 @@ fun SearchScreen(
     var results by rememberEntryPresentation("search:results") { mutableStateOf<List<Item>>(emptyList()) }
     var loading by rememberEntryPresentation("search:loading") { mutableStateOf(false) }
     var error by rememberEntryPresentation("search:error") { mutableStateOf<String?>(null) }
+    // The query [results] answers. Coming back to an answered search shows it
+    // as it was left, and the card that was opened keeps its place.
+    var answered by rememberEntryPresentation("search:answered") { mutableStateOf<String?>(null) }
+    val itemFocus = rememberItemFocus()
+    val tabRoot = LocalTabRoot.current
     val remoteNavigation = LocalRemoteNavigation.current
     val remoteScope = LocalRemoteScope.current
     val textNonce = remember(remoteScope) { UUID.randomUUID().toString() }
@@ -75,7 +80,7 @@ fun SearchScreen(
         remoteNavigation?.search(remoteScope, textNonce) { query = it }
         onDispose { remoteNavigation?.clearSearch(remoteScope, textNonce) }
     }
-    RemoteOrder((listOf("search:back", "search:field", "search:clear") + results.map { "item:" + it.id }).take(16384)) { key ->
+    RemoteOrder((listOfNotNull("search:back".takeUnless { tabRoot }, "search:field", "search:clear") + results.map { "item:" + it.id }).take(16384)) { key ->
         val index = results.indexOfFirst { "item:" + it.id == key }
         if (index >= 0) coroutineScope.launch { remoteGrid.scrollToItem(index) }
     }
@@ -85,13 +90,24 @@ fun SearchScreen(
             results = emptyList()
             loading = false
             error = null
+            answered = null
+            itemFocus.forget()
             return@LaunchedEffect
         }
+        if (query == answered) {
+            // What was watched since shows on the cards; a refusal leaves them as they were.
+            try { results = vm.search(query) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
+            return@LaunchedEffect
+        }
+        // A restored query with no results in memory is the same search, not a new one.
+        if (answered != null) itemFocus.forget()
         delay(300)
         loading = true
         error = null
+        answered = null
         try {
             results = vm.search(query)
+            answered = query
         } catch (cancelled: CancellationException) {
             // The next keystroke superseding this query, not a failed search.
             // Reporting it flashed "StandaloneCoroutine was cancelled" under
@@ -109,16 +125,18 @@ fun SearchScreen(
     // on a television: on a phone the field opens the soft keyboard on focus,
     // and taking over the screen on arrival is not this change's business.
     val searchFieldFocus = remember { FocusRequester() }
-    RequestInitialFocus(
-        searchFieldFocus,
-        enabled = formFactor == FormFactor.Television,
-    )
+    val television = formFactor == FormFactor.Television
+    val direct = remember { television && itemFocus.returning && answered == query && results.isNotEmpty() }
+    RequestInitialFocus(searchFieldFocus, enabled = television && !direct)
+    itemFocus.Arrive(results.map { it.id }, enabled = direct) { index ->
+        if (remoteGrid.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteGrid.scrollToItem(index)
+    }
 
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
         SafeTopRow(
-            Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side, top = 8.dp),
+            Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = 8.dp),
         ) {
-            TvIconButton(onClick = onBack, modifier = Modifier.remoteAction("search:back", "Back") { onBack(); RemoteOutcome.Applied }) {
+            if (!tabRoot) TvIconButton(onClick = onBack, modifier = Modifier.remoteAction("search:back", "Back") { onBack(); RemoteOutcome.Applied }) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             // The TV field, not a bare OutlinedTextField: on a television a
@@ -159,12 +177,12 @@ fun SearchScreen(
             else -> LazyVerticalGrid(
                 state = remoteGrid,
                 columns = GridCells.Adaptive(posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = 20.dp, bottom = 32.dp),
+                contentPadding = PaddingValues(start = side, end = side, top = 20.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
-                items(results, key = { it.id }) { item ->
-                    PosterCard(item, width = posterWidth) { onOpenItem(item.id) }
+                itemsIndexed(results, key = { _, item -> item.id }) { index, item ->
+                    PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth) { onOpenItem(item.id) }
                 }
             }
         }

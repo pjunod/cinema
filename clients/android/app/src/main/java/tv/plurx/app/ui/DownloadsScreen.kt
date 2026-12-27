@@ -75,6 +75,7 @@ fun DownloadsScreen(
         otherVideos[profile].orEmpty() to otherBooks[profile].orEmpty()
     }
     val side = currentFormFactor().horizontalPadding()
+    val tabRoot = LocalTabRoot.current
     var profileToDelete by remember { mutableStateOf<Pair<String, Long>?>(null) }
 
     LaunchedEffect(vm.serverInstanceId, vm.currentUserId) {
@@ -109,9 +110,9 @@ fun DownloadsScreen(
 
     Column(Modifier.fillMaxSize().navigationBarsPadding()) {
         SafeTopRow(
-            Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side, top = 8.dp),
+            Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = 8.dp),
         ) {
-            TvIconButton(onClick = onBack) {
+            if (!tabRoot) TvIconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             Text("Downloads", style = MaterialTheme.typography.titleLarge)
@@ -141,8 +142,10 @@ fun DownloadsScreen(
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                horizontal = side,
-                vertical = 20.dp,
+                start = side,
+                end = side,
+                top = 20.dp,
+                bottom = 20.dp + LocalShellInsets.current.bottom,
             ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {

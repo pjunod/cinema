@@ -89,9 +89,9 @@ import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.remote.*
 
 /**
- * Whether a television moves focus from Back to the first poster now: once,
- * when there is a poster, and only while the viewer is still on Back where
- * arrival put them.
+ * Whether a television moves focus from the toolbar to a poster now: once,
+ * when there is a poster, and only while the viewer is still on the control
+ * where arrival put them (Back, or Find a title on a tab's first page).
  */
 internal fun libraryArrivalFocusOnPoster(television: Boolean, arrivalDone: Boolean, backFocused: Boolean, hasTitles: Boolean): Boolean =
     television && !arrivalDone && backFocused && hasTitles
@@ -168,13 +168,21 @@ internal fun LibraryScreen(
     val landscape = kind == "home"
     LaunchedEffect(preferences.libraryPresentation) { presentation = preferences.libraryPresentation }
     var shown by remember(pager) { mutableStateOf<List<Item>>(emptyList()) }
-    RemoteOrder((listOf("library:back", "choice:Sort", "choice:Show", "choice:View") + if (rows) groups.flatMap { group -> listOf("row:library-group:" + group.key + ":all") + group.items.map { "row:library-group:" + group.key + ":item:" + it.id } } else shown.map { "item:" + it.id }).distinct().take(16384)) { key ->
+    // In Rows a card's place is its place in the groups, read top to bottom.
+    val shownIds = remember(shown, groups, rows) { if (rows) groups.flatMap { group -> group.items.map { it.id } } else shown.map { it.id } }
+    val shownAt = remember(shownIds) { shownIds.withIndex().associate { (index, id) -> id to index } }
+    // Whether [shown] is an answer yet, and not the empty list it starts as.
+    var filtered by remember(pager) { mutableStateOf(false) }
+    RemoteOrder((listOfNotNull("library:back".takeUnless { LocalTabRoot.current }, "choice:Sort", "choice:Show", "choice:View") + if (rows) groups.flatMap { group -> listOf("row:library-group:" + group.key + ":all") + group.items.map { "row:library-group:" + group.key + ":item:" + it.id } } else shown.map { "item:" + it.id }).distinct().take(16384)) { key ->
         if (!rows) {
             val index = shown.indexOfFirst { "item:" + it.id == key }
             if (index >= 0) scope.launch { gridState.scrollToItem(index) }
         }
     }
-    LaunchedEffect(pager) { pager.ensure(40) }
+    // Back to the card that was left, when another library's titles have
+    // replaced these in memory meanwhile.
+    val itemFocus = rememberItemFocus(libraryIds)
+    LaunchedEffect(pager) { pager.ensure(maxOf(40, itemFocus.index + 1)) }
     LaunchedEffect(pager, gridState, rows) {
         if (rows) return@LaunchedEffect
         snapshotFlow {
@@ -187,41 +195,52 @@ internal fun LibraryScreen(
     }
     DisposableEffect(pager) { onDispose { pager.setDriveToCompletion(false) } }
     LaunchedEffect(pager, filter, query) {
-        combine(pager.state, snapshotFlow { filter to query }.debounce(150)) { state, selected -> state.decided to selected }
+        // The wait is for typing. A page that opens, or comes back, has nothing to wait for.
+        combine(pager.state, snapshotFlow { filter to query }.debounce { if (filtered) 150L else 0L }) { state, selected -> state.decided to selected }
             .mapLatest { (snapshot, selected) ->
                 withContext(Dispatchers.Default) {
-                    val filtered = snapshot.filter { matchesFilter(it, selected.first) && it.title.contains(selected.second, ignoreCase = true) }
-                    filtered to libraryGroups(filtered, sort)
+                    val titles = snapshot.filter { matchesFilter(it, selected.first) && it.title.contains(selected.second, ignoreCase = true) }
+                    titles to libraryGroups(titles, sort)
                 }
-            }.collectLatest { (filtered, grouped) -> shown = filtered; groups = grouped }
+            }.collectLatest { (titles, grouped) -> shown = titles; groups = grouped; filtered = true }
     }
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
     val rowWidth = if (landscape) posterWidth * 1.6f else posterWidth
     val retry: () -> Unit = { scope.launch { pager.ensure(if (rows || filter != WatchFilter.Everything || query.isNotBlank()) Int.MAX_VALUE else shown.size + 40) } }
 
     // This screen arrived with focus nowhere, so a television's first D-pad
-    // press was spent finding a stop instead of moving between them. Back is
-    // the one control that is always composed here.
-    val backFocus = remember { FocusRequester() }
-    // Back's request settles after its 80 ms reinforce; asking for the poster
-    // before then let that reinforce pull focus back to Back.
-    var backSettled by remember { mutableStateOf(false) }
-    RequestInitialFocus(backFocus, onFocusRequested = { backSettled = true })
-    // Back is only the stop focus waits on while titles load. Once there is a
-    // poster, a television starts on it (UI design reference §3, focus rule 1:
-    // "the first item of the first row"), unless the viewer has already moved
-    // off Back. In Rows that is the first row, which hands focus to its card.
+    // press was spent finding a stop instead of moving between them. The stop
+    // is the toolbar's first control, which is always composed: Back, or Find
+    // a title on a tab's first page, which draws no Back.
+    val tabRoot = LocalTabRoot.current
+    val stopFocus = remember { FocusRequester() }
+    // Its request settles after its 80 ms reinforce; asking for the poster
+    // before then let that reinforce pull focus back to the toolbar.
+    var stopSettled by remember { mutableStateOf(false) }
+    // It is only where focus waits while titles load. Coming back to titles
+    // that are still here, a television goes straight to the one it left.
     val television = formFactor == FormFactor.Television
-    val firstPosterFocus = remember { FocusRequester() }
-    val firstRowFocus = remember { FocusRequester() }
-    var backFocused by remember { mutableStateOf(false) }
-    var arrivalDone by rememberSaveable(libraryIds) { mutableStateOf(false) }
-    RequestInitialFocus(
-        if (rows) firstRowFocus else firstPosterFocus,
-        enabled = libraryArrivalFocusOnPoster(television, arrivalDone, backFocused && backSettled, if (rows) groups.isNotEmpty() else shown.isNotEmpty()),
-        reinforce = false,
-        onFocusRequested = { arrivalDone = true },
-    )
+    val direct = television && itemFocus.returning && load.decided.isNotEmpty() && !(filtered && shown.isEmpty())
+    RequestInitialFocus(stopFocus, enabled = !direct && !itemFocus.settled, onFocusRequested = { stopSettled = true })
+    // Once there is a poster, a television starts on it (UI design reference
+    // §3, focus rule 1: "the first item of the first row"), or on the one it
+    // left, unless the viewer has already moved off the stop.
+    var stopFocused by remember { mutableStateOf(false) }
+    // Leaving the stop ends the arrival: coming back to it later is the viewer's choice.
+    val arrivalStop = Modifier.focusRequester(stopFocus).onFocusChanged {
+        if (stopFocused && stopSettled && !it.isFocused) itemFocus.settled = true
+        stopFocused = it.isFocused
+    }
+    itemFocus.Arrive(
+        ids = shownIds,
+        enabled = libraryArrivalFocusOnPoster(television, itemFocus.settled, direct || (stopFocused && stopSettled), if (rows) groups.isNotEmpty() else shown.isNotEmpty()),
+        complete = load.complete,
+    ) { index ->
+        if (rows) {
+            val row = groups.indexOfFirst { group -> group.items.any { it.id == shownIds[index] } }
+            if (row >= 0 && rowsState.layoutInfo.visibleItemsInfo.none { it.index == row }) rowsState.scrollToItem(row)
+        } else if (gridState.layoutInfo.visibleItemsInfo.none { it.index == index }) gridState.scrollToItem(index)
+    }
     var searching by rememberSaveable(libraryIds) { mutableStateOf(query.isNotBlank()) }
     val searchFocus = remember { FocusRequester() }
     RequestInitialFocus(searchFocus, enabled = searching, reinforce = false)
@@ -303,20 +322,13 @@ internal fun LibraryScreen(
         CollapsingLibraryToolbar(collapse, hold = !scrollsAway || searching || shown.isEmpty() || load.error != null) {
         Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
-                Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side),
+                Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                TvIconButton(
+                if (!tabRoot) TvIconButton(
                     onClick = onBack,
-                    modifier = Modifier
-                        .remoteAction("library:back", "Back") { onBack(); RemoteOutcome.Applied }
-                        .focusRequester(backFocus)
-                        .onFocusChanged {
-                            // Leaving Back ends the arrival: coming back to it later is the viewer's choice.
-                            if (backFocused && backSettled && !it.isFocused) arrivalDone = true
-                            backFocused = it.isFocused
-                        },
+                    modifier = Modifier.remoteAction("library:back", "Back") { onBack(); RemoteOutcome.Applied }.then(arrivalStop),
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
@@ -339,7 +351,7 @@ internal fun LibraryScreen(
                             Text("${load.loadedCount} of ${load.total} loaded · ${shown.size} match", color = Muted, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                         }
                     }
-                    TvIconButton(onClick = { searching = true }) {
+                    TvIconButton(onClick = { searching = true }, modifier = if (tabRoot) arrivalStop else Modifier) {
                         Icon(Icons.Filled.Search, contentDescription = "Find a title")
                     }
                     if (!compact) chipRow(Modifier.weight(1f))
@@ -376,14 +388,14 @@ internal fun LibraryScreen(
                     Text(if (!load.complete) "Still loading — ${load.loadedCount} of ${load.total} titles checked" else if (filter == WatchFilter.Everything) "This library is empty." else "No titles match this filter.", color = Muted)
                 }
             }
-            rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = 32.dp)) {
+            rows -> LazyColumn(state = rowsState, contentPadding = PaddingValues(bottom = 32.dp + LocalShellInsets.current.bottom)) {
                 rowItems(groups, key = { it.key }) { group ->
-                    val first = group.key == groups.firstOrNull()?.key
                     MediaRow(
                         title = "${group.label} · ${group.items.size}${if (load.complete) "" else " loaded"}",
                         remoteKey = "library-group:" + group.key,
                         items = group.items, posterWidth = rowWidth, landscape = landscape,
-                        arrivalFocusRequester = if (first) firstRowFocus else null,
+                        cardModifier = { itemFocus.card(it.id, shownAt[it.id] ?: 0) },
+                        revealItem = itemFocus.pending?.takeIf { id -> group.items.any { it.id == id } },
                         onViewAll = { expandedGroup = group.key }, onOpen = { onOpenItem(it.id) },
                     )
                 }
@@ -391,12 +403,12 @@ internal fun LibraryScreen(
             else -> LazyVerticalGrid(
                 state = gridState,
                 columns = GridCells.Adaptive(minSize = posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp),
+                contentPadding = PaddingValues(start = side, end = side, top = 8.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
                 itemsIndexed(shown, key = { _, item -> item.id }) { index, item ->
-                    PosterCard(item, modifier = if (index == 0) Modifier.focusRequester(firstPosterFocus) else Modifier, width = posterWidth) { onOpenItem(item.id) }
+                    PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth) { onOpenItem(item.id) }
                 }
             }
         }
@@ -459,8 +471,8 @@ internal fun LibraryScreen(
                             remoteEnabled = owned && item.id in semanticIds,
                             remoteActivate = {
                                 if (navigation?.menuOwned(token) != true || item.id !in semanticIds) RemoteOutcome.StaleContext
-                                else { closeExpanded(); currentOpen(item.id); RemoteOutcome.Applied }
-                            }) { closeExpanded(); currentOpen(item.id) }
+                                else { itemFocus.keep(item.id, shownAt[item.id] ?: 0); closeExpanded(); currentOpen(item.id); RemoteOutcome.Applied }
+                            }) { itemFocus.keep(item.id, shownAt[item.id] ?: 0); closeExpanded(); currentOpen(item.id) }
                         }
                     }
                 }

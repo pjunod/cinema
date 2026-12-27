@@ -211,7 +211,7 @@ internal fun DetailContent(
     onBack: () -> Unit,
 ) {
     val meridian = layout == tv.plurx.app.data.ViewerLayout.Meridian
-    val marquee = layout == tv.plurx.app.data.ViewerLayout.Marquee
+    val marquee = layout.marqueeFamily
     val formFactor = currentFormFactor()
     val side = formFactor.horizontalPadding()
     val item = detail.item
@@ -580,7 +580,7 @@ internal fun DetailContent(
                 if (tabletop != null && synopsisClipped) item.overview?.takeIf { it.isNotBlank() }?.let { overview ->
                     item(key = "detail:synopsis") { DetailTabletopSynopsis(overview, side) }
                 }
-                item { Spacer(Modifier.height(32.dp)) }
+                item { Spacer(Modifier.height(32.dp + LocalShellInsets.current.bottom)) }
             }
             tabletop?.let { arrangement ->
                 DetailTabletopTop(
@@ -600,14 +600,14 @@ internal fun DetailContent(
                     headerSection()
                     mediaSection()
                     editionsSection()
-                    item { Spacer(Modifier.height(32.dp)) }
+                    item { Spacer(Modifier.height(32.dp + LocalShellInsets.current.bottom)) }
                 }
                 Spacer(Modifier.width(split.gap))
                 LazyColumn(Modifier.weight(1f).fillMaxHeight().navigationBarsPadding(), state = childList) {
                     // Level with the details: clear the status bar as they do.
                     item { Spacer(Modifier.padding(bottom = 24.dp).windowInsetsTopHeight(WindowInsets.statusBars)) }
                     childrenSection()
-                    item { Spacer(Modifier.height(32.dp)) }
+                    item { Spacer(Modifier.height(32.dp + LocalShellInsets.current.bottom)) }
                 }
             }
         }

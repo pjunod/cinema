@@ -1,6 +1,7 @@
 package tv.plurx.app.livetv
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -581,8 +582,10 @@ fun DvrRecordingsScreen(
     var stopRecordingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
     var deleteFileFor by remember { mutableStateOf<String?>(null) }
     var now by remember { mutableStateOf(System.currentTimeMillis() / 1_000) }
-    val backFocus = remember { FocusRequester() }
-    RequestInitialFocus(backFocus)
+    val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
+    val tabRoot = tv.plurx.app.ui.LocalTabRoot.current || switcher != null
+    val arrivalFocus = remember { FocusRequester() }
+    RequestInitialFocus(arrivalFocus)
     DisposableEffect(controller) {
         controller.setHighFrequency("recordings", true)
         onDispose { controller.setHighFrequency("recordings", false) }
@@ -604,8 +607,9 @@ fun DvrRecordingsScreen(
         }
     }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
+        switcher?.let { LiveTvViewSwitcher(it, tv.plurx.app.ui.LiveTvView.Recordings) }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
+            if (!tabRoot) TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(arrivalFocus)) { Text("Back") }
             Text("Recordings", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
             state.indicatorLabel()?.let { label ->
                 TvTextButton(onClick = onOpenActivity) { Text("● $label") }
@@ -641,7 +645,7 @@ fun DvrRecordingsScreen(
             onRuleMove = controller::moveRule,
             onForgetReminder = controller::forgetReminder,
             onManual = controller::recordManual,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.weight(1f).then(if (tabRoot) Modifier.focusRequester(arrivalFocus).focusGroup() else Modifier),
         )
     }
     stopRecordingFor?.let { (id, title) ->
@@ -815,7 +819,7 @@ fun DvrRecordingDetailScreen(
 @Composable
 private fun DvrUnavailable(onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        TvTextButton(onClick = onBack) { Text("Back") }
+        if (!tv.plurx.app.ui.LocalTabRoot.current) TvTextButton(onClick = onBack) { Text("Back") }
         Text("Recording status unavailable", style = MaterialTheme.typography.headlineMedium)
         Text("Reconnect this profile and try again.")
     }

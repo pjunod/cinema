@@ -159,6 +159,8 @@ internal fun MeridianLibraries(
     lastOpened: Set<Long> = emptySet(),
     onOpenItem: (Long) -> Unit = {},
     error: String? = null,
+    /** The way to libraries other Cinemas share, where the shell has no destination for them. */
+    onSharedLibraries: (() -> Unit)? = null,
 ) {
     val now = System.currentTimeMillis() / 1000
     val cards = libraries.map { library ->
@@ -176,6 +178,7 @@ internal fun MeridianLibraries(
             Text("Libraries", style = MaterialTheme.typography.headlineMedium)
             if (libraries.isNotEmpty()) Text(librariesHeaderLine(libraries, totals), color = Muted, style = MaterialTheme.typography.bodyMedium)
             notice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            onSharedLibraries?.let { SharedLibrariesEntry(it) }
         }
     }
     val formFactor = currentFormFactor()
@@ -198,7 +201,7 @@ internal fun MeridianLibraries(
                 columns = if (formFactor == FormFactor.Compact) GridCells.Fixed(1) else GridCells.Adaptive(360.dp),
                 state = rememberLazyGridState(),
                 modifier = screen,
-                contentPadding = PaddingValues(start = side, end = side, top = 16.dp, bottom = 24.dp),
+                contentPadding = PaddingValues(start = side, end = side, top = 16.dp, bottom = 24.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -298,7 +301,8 @@ private fun LibraryCard(card: LibraryCardModel, onLibrary: (Library) -> Unit) {
  *   left from).
  * - Up from a poster returns to the card the row belongs to, never a diagonal
  *   neighbour. The row has no View all: its card opens the library.
- * - Up from a card reaches the shell's tab pill.
+ * - Up from a card reaches Shared libraries under the title when the page has
+ *   it (Encore), then the shell's tab pill.
  * - Select opens; focus alone only changes which library the Latest row shows.
  * - Back is never consumed here: it goes to the NavHost.
  */
