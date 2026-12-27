@@ -269,7 +269,8 @@ struct ViewerNavigationChrome: View {
         #if os(tvOS)
         if model.layout.isMarqueeFamily {
             MarqueeTVTopBar(tabs: model.layout == .encore ? model.encoreTelevisionTabs : tabs,
-                            selected: navigation.selectedTab, attention: attention, select: select)
+                            selected: navigation.selectedTab, attention: attention, select: select,
+                            focusRequest: navigation.tabFocusRevision, goHome: { navigation.selectedTab = .home })
                 .environment(\.remoteNavigationScope, navigation.rootScope)
         } else { railOrBar }
         #else

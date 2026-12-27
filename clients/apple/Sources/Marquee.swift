@@ -418,6 +418,10 @@ struct MarqueeTVTopBar: View {
     let selected: HomeTab
     let attention: Int
     let select: (HomeTab) -> Void
+    /// Encore's Back (contract §4.2): a page's root hands focus here, and from
+    /// here Back opens Home. Only Home lets it leave the app.
+    var focusRequest = 0
+    var goHome: () -> Void = {}
     @Environment(\.encoreLayout) private var encore
     @FocusState private var focused: HomeTab?
 
@@ -428,7 +432,11 @@ struct MarqueeTVTopBar: View {
     @ViewBuilder var body: some View {
         // Up from the content lands on the tab the viewer is on (ATV-09).
         // Marquee still takes the tab nearest above.
-        if encore { bar.defaultFocus($focused, selected, priority: .userInitiated) } else { bar }
+        if encore {
+            bar.defaultFocus($focused, selected, priority: .userInitiated)
+                .onChange(of: focusRequest) { _, _ in focused = selected }
+                .onExitCommand(perform: selected == .home ? nil : { goHome(); focused = .home })
+        } else { bar }
     }
 
     private var bar: some View {
