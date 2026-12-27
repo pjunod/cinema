@@ -38,6 +38,8 @@ const UNAUTHORIZED: &str = "sharing_network_authorization_required";
 const AUTHORITY: &str = "sharing_authority_unavailable";
 const STORAGE: &str = "sharing_network_storage_unavailable";
 const UNAVAILABLE: &str = "sharing_network_unavailable";
+const INVALID_RESPONSE: &str = "sharing_network_invalid_response";
+const UNANSWERED: &str = "sharing_network_outcome_unknown";
 /// The designated key holder did not answer; the cluster does have one.
 pub(crate) const HOLDER_UNREACHABLE: &str = "sharing_network_holder_unreachable";
 /// When an issue stops asking for further shares. A share already asked for
@@ -81,6 +83,15 @@ pub(crate) struct Refused {
     status: Option<u16>,
     /// The method and path with every ID replaced.
     route: String,
+    /// Tailscale's own explanation, bounded and with every ID replaced.
+    message: Option<String>,
+}
+/// What the last pass over the share records failed on, as a page shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Problem {
+    pub code: &'static str,
+    pub status: Option<u16>,
+    pub message: Option<String>,
 }
 /// A failed pass over the share records, with the provider refusal behind it.
 #[derive(Debug)]
@@ -139,6 +150,41 @@ impl Account {
             refused: refused.filter(|refused| refused.code == code),
         }
     }
+    /// Whether `code`, just returned, concerns the account or this server
+    /// rather than the one share asked about: nothing else would go better.
+    fn stops(&self, code: &'static str) -> bool {
+        code != INVALID_RESPONSE
+            && matches!(
+                self.failed(code).refused.and_then(|refused| refused.status),
+                None | Some(401 | 429)
+            )
+    }
+}
+/// The provider's `message`, fit for the page: one bounded line
+/// without the key, the IDs in `path`, or any other long number.
+fn explanation(body: &[u8], account: &Account, path: &str) -> Option<String> {
+    let body: Value = serde_json::from_slice(body).ok()?;
+    let mut message = body.get("message")?.as_str()?.trim().to_owned();
+    let ids = path.split('/').filter(|part| {
+        // The collection names have no digit; every ID does.
+        part.bytes().any(|b| b.is_ascii_digit())
+    });
+    for secret in ids.chain([account.token.expose()]) {
+        message = message.replace(secret, "#");
+    }
+    let mut text = String::new();
+    let mut digits = 0;
+    for c in message.chars().take(200) {
+        digits = if c.is_ascii_digit() { digits + 1 } else { 0 };
+        text.push(if c.is_control() { ' ' } else { c });
+        if digits == 5 {
+            text.truncate(text.len() - 5);
+            text.push('#');
+        } else if digits > 5 {
+            text.pop();
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 /// The path with its IDs replaced, for logs.
 fn route_template(path: &str) -> String {
@@ -160,11 +206,12 @@ async fn request(
     let route = format!("{method} {}", route_template(path));
     exchange(account, method, path, body)
         .await
-        .map_err(|(code, status)| {
+        .map_err(|(code, status, message)| {
             *account.refused.lock().expect("refusal") = Some(Refused {
                 code,
                 status,
                 route,
+                message,
             });
             code
         })
@@ -174,9 +221,9 @@ async fn exchange(
     method: reqwest::Method,
     path: &str,
     body: Option<Value>,
-) -> std::result::Result<Value, (&'static str, Option<u16>)> {
+) -> std::result::Result<Value, (&'static str, Option<u16>, Option<String>)> {
     let mut req = client()
-        .map_err(|code| (code, None))?
+        .map_err(|code| (code, None, None))?
         .request(method, format!("{}{path}", account.api))
         .bearer_auth(account.token.expose());
     if let Some(body) = body {
@@ -185,9 +232,16 @@ async fn exchange(
     let mut reply = req
         .send()
         .await
-        .map_err(|_| ("sharing_network_outcome_unknown", None))?;
+        .map_err(|_| ("sharing_network_outcome_unknown", None, None))?;
     let status = Some(reply.status().as_u16());
     if !reply.status().is_success() {
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = reply.chunk().await {
+            if body.len() + chunk.len() > 8 * 1024 {
+                break;
+            }
+            body.extend_from_slice(&chunk);
+        }
         return Err((
             match reply.status().as_u16() {
                 401 | 403 => UNAUTHORIZED,
@@ -196,23 +250,25 @@ async fn exchange(
                 _ => "sharing_network_unavailable",
             },
             status,
+            explanation(&body, account, path),
         ));
     }
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
     while let Some(chunk) = reply
         .chunk()
         .await
-        .map_err(|_| ("sharing_network_outcome_unknown", status))?
+        .map_err(|_| ("sharing_network_outcome_unknown", status, None))?
     {
         if bytes.len().saturating_add(chunk.len()) > LIMIT {
-            return Err(("sharing_network_invalid_response", status));
+            return Err((INVALID_RESPONSE, status, None));
         }
         bytes.extend_from_slice(&chunk);
     }
     if bytes.is_empty() {
-        return Ok(Value::Null);
+        // Not `null`, which an API may use for an empty list.
+        return Ok(json!({}));
     }
-    serde_json::from_slice(&bytes).map_err(|_| ("sharing_network_invalid_response", status))
+    serde_json::from_slice(&bytes).map_err(|_| (INVALID_RESPONSE, status, None))
 }
 fn authorization_path(state: &AppState) -> Result<PathBuf> {
     Ok(directory(state)?.join("authorization.json"))
@@ -497,13 +553,9 @@ pub(crate) async fn authorization(state: &AppState, value: Secret) -> Result<()>
             if find_device(&owned, &share.device).is_none() {
                 continue;
             }
-            let record = request(
-                &account,
-                reqwest::Method::GET,
-                &format!("device-invites/{}", share.id),
-                None,
-            )
-            .await?;
+            let Some(record) = invite_record(&account, share).await? else {
+                continue;
+            };
             if record.get("id").and_then(Value::as_str) != Some(share.id.as_str()) {
                 return Err("sharing_network_account_mismatch");
             }
@@ -579,6 +631,9 @@ pub(crate) struct AccountStatus {
     pub pending_cleanup: Option<usize>,
     pub unknown_outcomes: Option<usize>,
     pub last_error: Option<String>,
+    /// The HTTP status and explanation Tailscale gave with `last_error`.
+    pub last_error_status: Option<u16>,
+    pub last_error_message: Option<String>,
     pub tailnet: Option<String>,
     pub observed_at_ms: Option<i64>,
     pub observation_error: Option<String>,
@@ -632,11 +687,13 @@ pub(crate) async fn account_status(state: &AppState) -> AccountStatus {
         .expect("network share observation")
         .clone();
     let swept = swept(state);
-    let cleanup_error = *state
+    let cleanup_error = state
         .sharing
         .network_invite_error
         .lock()
-        .expect("network cleanup observation");
+        .expect("network cleanup observation")
+        .clone()
+        .filter(|_| records.is_ok());
     let known = records.as_ref().ok().map(|records| &records.jobs);
     let mut stranded: Vec<Stranded> = known
         .into_iter()
@@ -674,8 +731,10 @@ pub(crate) async fn account_status(state: &AppState) -> AccountStatus {
             .as_ref()
             .err()
             .copied()
-            .or(cleanup_error)
+            .or(cleanup_error.as_ref().map(|problem| problem.code))
             .map(str::to_owned),
+        last_error_status: cleanup_error.as_ref().and_then(|problem| problem.status),
+        last_error_message: cleanup_error.and_then(|problem| problem.message),
         tailnet: configured
             .then(|| observation.tailnet.or_else(|| authorized_tailnet(state)))
             .flatten(),
@@ -1673,6 +1732,9 @@ async fn finish(
             reachable.push((job, ended));
         }
     }
+    // One share Tailscale will not end never keeps the others.
+    let mut failure = None;
+    let mut unanswered = false;
     for (mut job, ended) in reachable {
         let learned = job.tailnet.is_none() && tailnet.is_some();
         if learned {
@@ -1691,24 +1753,21 @@ async fn finish(
         }
         let mut index = 0;
         while index < job.shares.len() {
-            let share = &job.shares[index];
-            if retain_other_authority(state, account, share).await? {
-                index += 1;
-                continue;
-            }
-            match request(
-                account,
-                reqwest::Method::DELETE,
-                &format!("device-invites/{}", share.id),
-                None,
-            )
-            .await
-            {
-                Ok(_) | Err("sharing_network_not_found") => {
+            match end_share(state, account, &job.shares[index]).await {
+                Ok(true) => {
                     job.shares.remove(index);
                     save(state, &mut job).await?;
                 }
-                Err(error) => return Err(error),
+                Ok(false) => index += 1,
+                // One lost answer may be this share's; a second is the network.
+                Err(code) if account.stops(code) && (unanswered || code != UNANSWERED) => {
+                    return Err(code);
+                }
+                Err(code) => {
+                    unanswered |= code == UNANSWERED;
+                    failure = Some((code, account.failed(code).refused));
+                    index += 1;
+                }
             }
         }
         if job.finished() {
@@ -1717,7 +1776,66 @@ async fn finish(
             left.insert(job.invitation, (reason, job.names_in(rows)));
         }
     }
-    Ok(())
+    match failure {
+        Some((code, refused)) => {
+            *account.refused.lock().expect("refusal") = refused;
+            Err(code)
+        }
+        None => Ok(()),
+    }
+}
+/// End one share at Tailscale. `false` keeps it: something else relies on it.
+async fn end_share(state: &AppState, account: &Account, share: &Share) -> Result<bool> {
+    let Some(record) = invite_record(account, share).await? else {
+        return Ok(true);
+    };
+    if retain_other_authority(state, account, share, &record).await? {
+        return Ok(false);
+    }
+    let path = format!("device-invites/{}", share.id);
+    match request(account, reqwest::Method::DELETE, &path, None).await {
+        Ok(_) | Err("sharing_network_not_found") => Ok(true),
+        Err(code) => Err(code),
+    }
+}
+/// The invites of one device. Tailscale lists all of them, unpaged.
+async fn device_invites(account: &Account, device: &str) -> Result<Vec<(String, Value)>> {
+    let path = format!("device/{device}/device-invites");
+    let raw = request(account, reqwest::Method::GET, &path, None).await?;
+    let none = Vec::new();
+    let rows = match &raw {
+        Value::Null => &none,
+        raw => raw.as_array().ok_or(INVALID_RESPONSE)?,
+    };
+    rows.iter()
+        .map(|row| {
+            let id = row.get("id").and_then(Value::as_str);
+            let id = id.filter(|id| good_id(id)).ok_or(INVALID_RESPONSE)?;
+            Ok((id.to_owned(), row.clone()))
+        })
+        .collect()
+}
+/// What Tailscale has on a share, or `None` once it no longer exists. Its API
+/// answers some ended invites with an undocumented 400 instead of 404, which
+/// alone proves nothing: the device's own list then decides.
+async fn invite_record(account: &Account, share: &Share) -> Result<Option<Value>> {
+    let path = format!("device-invites/{}", share.id);
+    match request(account, reqwest::Method::GET, &path, None).await {
+        Ok(record) => Ok(Some(record)),
+        Err("sharing_network_not_found") => Ok(None),
+        Err(code) => {
+            let refused = account.failed(code).refused;
+            if refused.and_then(|refused| refused.status) != Some(400) {
+                return Err(code);
+            }
+            let rows = device_invites(account, &share.device).await?;
+            let found = rows.into_iter().find(|(id, _)| *id == share.id);
+            if found.is_none() {
+                tracing::info!("a Tailscale share is no longer among its device's shares");
+            }
+            Ok(found.map(|(_, record)| record))
+        }
+    }
 }
 async fn remove(state: &AppState, job: &Job) -> Result<()> {
     state
@@ -1780,16 +1898,22 @@ pub(crate) async fn discard_here(state: &AppState, invitation: Uuid) -> Result<(
 /// Record what a pass ended with, and log it once when it changes.
 fn record_outcome(state: &AppState, result: std::result::Result<(), Failed>) {
     let failed = result.err();
-    let error = failed.as_ref().map(|failed| failed.code);
+    let error = failed.as_ref().map(|failed| Problem {
+        code: failed.code,
+        status: failed.refused.as_ref().and_then(|r| r.status),
+        message: failed.refused.as_ref().and_then(|r| r.message.clone()),
+    });
     let previous = std::mem::replace(
         &mut *state
             .sharing
             .network_invite_error
             .lock()
             .expect("network cleanup observation"),
-        error,
+        error.clone(),
     );
-    if previous == error {
+    // The message may name a device or an account, so only the page gets it.
+    let logged = |problem: &Option<Problem>| problem.as_ref().map(|p| (p.code, p.status));
+    if logged(&previous) == logged(&error) {
         return;
     }
     match failed {
@@ -1800,7 +1924,7 @@ fn record_outcome(state: &AppState, result: std::result::Result<(), Failed>) {
             "Tailscale share cleanup failed; retrying every 30 s"
         ),
         None => tracing::info!(
-            previous = previous.unwrap_or(""),
+            previous = previous.map_or("", |problem| problem.code),
             "Tailscale share cleanup recovered"
         ),
     }
@@ -1942,39 +2066,13 @@ async fn retain_other_authority(
     state: &AppState,
     account: &Account,
     share: &Share,
+    record: &Value,
 ) -> Result<bool> {
-    let record = match request(
-        account,
-        reqwest::Method::GET,
-        &format!("device-invites/{}", share.id),
-        None,
-    )
-    .await
-    {
-        Ok(value) => value,
-        Err("sharing_network_not_found") => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let Some(user) = accepted_user(&record) else {
+    let Some(user) = accepted_user(record) else {
         return Ok(false);
     };
-    let raw = request(
-        account,
-        reqwest::Method::GET,
-        &format!("device/{}/device-invites", share.device),
-        None,
-    )
-    .await?;
-    let rows = raw.as_array().ok_or("sharing_network_invalid_response")?;
-    for other in rows {
-        let Some(id) = other
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| good_id(id))
-        else {
-            return Err("sharing_network_invalid_response");
-        };
-        if id == share.id || accepted_user(other).as_ref() != Some(&user) {
+    for (id, other) in &device_invites(account, &share.device).await? {
+        if *id == share.id || accepted_user(other).as_ref() != Some(&user) {
             continue;
         }
         let owner = state

@@ -186,7 +186,7 @@ impl<T: Backend> SharingReceiverIngressStore for T {
                 return Ok(CustodyMutation::Refused);
             };
             values.extend([roster.into(), cutoff.into(), observed.into()]);
-            format!("({guard}) AND EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id=$21 AND n.removed_at IS NULL AND n.last_seen_at BETWEEN $24 AND $25 AND c.capability=$22)")
+            format!("({guard}) AND {}", members.boot_guard(21, 22, 24, 25))
         } else {
             if registration.node_id != attachment.owner.owner_node_id
                 || registration.boot_id != actual_local_boot

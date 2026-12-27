@@ -772,7 +772,15 @@ pub(super) async fn receiver_control(
                 )
             } else if let Ok(body) = serde_json::to_vec(&*response) {
                 if request.acknowledgement.is_some() {
-                    actor.retain_acknowledgement_reply(&request, &body);
+                    // The kept body is served unchanged on replay, without
+                    // recomposing the offer, so it must not carry the time
+                    // left: replayed later, that number would be stale. A
+                    // missing value never lengthens a client's deadline.
+                    let mut retained = (*response).clone();
+                    retained.action = retained.action.without_advisory_deadline();
+                    if let Ok(retained) = serde_json::to_vec(&retained) {
+                        actor.retain_acknowledgement_reply(&request, &retained);
+                    }
                 }
                 json_body(body)
             } else {
