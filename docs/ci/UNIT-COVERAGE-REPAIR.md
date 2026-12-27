@@ -219,6 +219,12 @@ suite. The eight affected integration targets run completely. Optional `--native
 adds twelve named software-media/storage tests, never hardware qualification.
 No corpus phase stops early based on the measured percentage.
 
+A qualification leaves `sharing_daemon_restart` out of the sharing phase,
+because sharing changes its egress inside a container. The campaign receipt
+names it under `left_to_native_workflow`, and the merged coverage receipt
+records the VM run that passed it under `native_restart`. The standalone
+command still runs the test in the container.
+
 The core execution boundary was re-reviewed for `4805cb6cf` against the prior
 `2b3730f8` pin. Both archive computations cover all 525 inputs and reproduce the
 old digest; 524 inputs and every path/mode are unchanged. Only the ungated

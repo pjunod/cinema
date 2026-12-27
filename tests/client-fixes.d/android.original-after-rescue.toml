@@ -1,0 +1,8 @@
+# After a title fell back to a re-encode because the device refused its own bytes, a quality change forgot the refusal and failed again, and the menu still offered Original; the refusal now lasts for the title.
+[[fixes]]
+id = "android.original-after-rescue"
+commits = ["859b9d584da8ed7ad539649d25ca27f8f4da0c59", "5ba6aaacb83733a1382e82af75e701adfe39fafd"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackIntent.kt"
+source_anchor = "fun noteOriginalRefused() {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackPolicyTest.kt"
+test_anchor = "fun aTitleWhoseOwnBytesTheDeviceRefusedNoLongerOffersOriginal()"

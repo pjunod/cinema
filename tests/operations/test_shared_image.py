@@ -5,10 +5,15 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -158,6 +163,19 @@ class SharedImageCase(unittest.TestCase):
                         # Operators who never set it see nothing at all.
                         self.assertEqual(result.stderr, "")
 
+    def test_unconfigured_hosts_take_no_turn_and_wait_for_nothing(self):
+        for action in (("turn", "--pid", "1"), ("settle",)):
+            with self.subTest(action=action):
+                result, calls = self.run_script(*action, unset=("PLURX_IMAGE_REPOSITORY",))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertEqual(calls, [])
+
+    def test_a_malformed_turn_delay_never_fails_the_deploy(self):
+        result, calls = self.run_script("turn", "--pid", "1", PLURX_DEPLOY_TURN_DELAY="soon")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("without taking turns", result.stderr)
+        self.assertEqual(calls, [])
+
     def test_push_shares_the_built_image_under_its_commit(self):
         result, calls = self.run_script("push", "--expect", SHA)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -212,6 +230,442 @@ class SharedImageCase(unittest.TestCase):
             )
             self.assertEqual(module.env_file_value("PLURX_IMAGE_REPOSITORY", env_file), REPOSITORY)
             self.assertEqual(module.env_file_value("MISSING", env_file), "")
+
+
+def load_script():
+    loader = importlib.machinery.SourceFileLoader("shared_image_script", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    with mock.patch.object(sys, "dont_write_bytecode", True):
+        loader.exec_module(module)
+    return module
+
+
+class Hosts:
+    """Hosts as threads on one virtual clock: one runs at a time, sleeping costs nothing."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.wakes: dict[str, float] = {}
+        self.running: str | None = None
+        self.condition = threading.Condition()
+        self.errors: list[BaseException] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def _next(self) -> None:
+        self.running = min(self.wakes, key=lambda name: (self.wakes[name], name), default=None)
+        if self.running is not None:
+            self.now = max(self.now, self.wakes[self.running])
+        self.condition.notify_all()
+
+    def sleep(self, seconds: float) -> None:
+        name = threading.current_thread().name
+        with self.condition:
+            self.wakes[name] = self.now + seconds
+            self._next()
+            self.condition.wait_for(lambda: self.running == name)
+
+    def run(self, **hosts) -> None:
+        def body(name, work):
+            with self.condition:
+                self.condition.wait_for(lambda: self.running == name)
+            try:
+                work()
+            except BaseException as error:  # noqa: BLE001 - reported by the test
+                self.errors.append(error)
+            finally:
+                with self.condition:
+                    del self.wakes[name]
+                    self._next()
+        self.wakes = {name: 0.0 for name in hosts}
+        threads = [threading.Thread(target=body, args=item, name=item[0], daemon=True)
+                   for item in hosts.items()]
+        for thread in threads:
+            thread.start()
+        with self.condition:
+            self._next()
+        for thread in threads:
+            thread.join(20)
+        if self.errors:
+            raise self.errors[0]
+        if any(thread.is_alive() for thread in threads):
+            raise AssertionError("a host never finished")
+
+
+class FakeRegistry:
+    """A tag that takes a moment to write and read, as a real registry does."""
+
+    def __init__(self, hosts: Hosts, value: str = "") -> None:
+        self.hosts, self.value, self.down, self.writes = hosts, value, None, 0
+        self.slow: dict[str, float] = {}  # a host's first write takes this long
+        self.slow_reads: dict[str, list[float]] = {}  # and its first reads these
+        self.unreported: dict[str, float] = {}  # a first write that lands, then reports a timeout
+
+    def _check(self) -> None:
+        if self.down is not None:
+            raise self.down
+
+    def read(self) -> str:
+        value = self.value
+        times = self.slow_reads.get(threading.current_thread().name)
+        self.hosts.sleep(times.pop(0) if times else 0.5)
+        self._check()
+        return value
+
+    def write(self, value: str) -> None:
+        host = value.split()[0]
+        lands = self.unreported.pop(host, None)
+        self.hosts.sleep(self.slow.pop(host, 2) if lands is None else lands)
+        self._check()
+        self.value = value
+        self.writes += 1
+        if lands is not None:
+            self.hosts.sleep(30 - lands)
+            raise subprocess.TimeoutExpired("docker push", 30)
+
+
+class DeployTurnCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.script = load_script()
+        self.hosts = Hosts()
+        self.registry = FakeRegistry(self.hosts)
+        self.notes: list[str] = []
+        patcher = mock.patch.object(self.script, "note", self.notes.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.image = False
+        self.events: list[tuple[str, str, float]] = []
+
+    def deploy(self, name: str, *, build: float = 1200, delay: float = 0, dies: bool = False):
+        """One host's docker-up: turn, then build and share or pull, then healthy."""
+        def work() -> None:
+            age = self.script.take_turn(self.registry, name, name, delay,
+                                  self.hosts.sleep, self.hosts.clock)
+            self.events.append((name, "start", self.hosts.now))
+            found = self.image
+            seconds = 60 if found else build
+            self.events.append((name, "pull" if found else "build", self.hosts.now))
+            if dies:
+                return  # the host lost power: nothing refreshes or frees the turn
+            end = self.hosts.now + seconds
+            def running(_pid: int) -> bool:
+                if self.hosts.now >= end and not self.image:
+                    self.image = True
+                return self.hosts.now < end
+            self.script.hold_turn(self.registry, name, name, 1,
+                                  self.hosts.sleep, self.hosts.clock, running, age)
+            self.events.append((name, "end", self.hosts.now))
+        return work
+
+    def kinds(self, kind: str) -> list[str]:
+        return [name for name, what, _ in self.events if what == kind]
+
+    def assertSerial(self, names) -> None:
+        spans = sorted(
+            (next(at for n, w, at in self.events if (n, w) == (name, "start")),
+             next(at for n, w, at in self.events if (n, w) == (name, "end")))
+            for name in names)
+        for (_, ended), (started, _) in zip(spans, spans[1:]):
+            self.assertGreaterEqual(started, ended - 5)
+
+    def test_a_slow_claim_does_not_make_a_second_holder(self):
+        for write, reads in ((6, []), (14, []), (29, []), (80, []), (2, [0.5, 15]), (2, [0.5, 40]),
+                             (17, [0.5, 17])):
+            with self.subTest(write=write, reads=reads):
+                self.setUp()
+                self.registry.slow = {"b": write}
+                self.registry.slow_reads = {"b": list(reads)}
+                self.hosts.run(a=self.deploy("a"), b=self.deploy("b"))
+                self.assertEqual(len(self.kinds("build")), 1)
+                self.assertSerial("ab")
+
+    def test_a_claim_that_landed_but_reported_a_timeout_does_not_make_a_second_holder(self):
+        for lands in (0.5, 10, 24, 26, 27.5, 28.5, 29.5, 29.9):
+            with self.subTest(lands=lands):
+                self.setUp()
+                self.registry.unreported = {"b": lands}
+                self.hosts.run(a=self.deploy("a"), b=self.deploy("b"))
+                self.assertEqual(len(self.kinds("build")), 1)
+                self.assertSerial("ab")
+
+    def test_an_abandoned_claim_that_lands_much_later_does_not_make_a_second_holder(self):
+        script, registry, hosts, write = self.script, self.registry, self.hosts, self.registry.write
+        claims: list[str] = []
+        def abandoned(value: str) -> None:
+            if value.split()[0] != "b" or claims:
+                return write(value)
+            claims.append(value)
+            hosts.sleep(30)
+            raise subprocess.TimeoutExpired("docker push", 30)
+        def lands() -> None:
+            hosts.sleep(150)
+            registry.value = claims[0]
+        for delay in (46, 47, 48, 49, 50):
+            with self.subTest(delay=delay), mock.patch.object(script.random, "uniform", return_value=0):
+                self.events.clear()
+                claims.clear()
+                registry.value, registry.write, self.image = "", abandoned, False
+                hosts.now = 0.0
+                hosts.run(a=self.deploy("a", delay=delay), b=self.deploy("b"), late=lands)
+                self.assertEqual(len(self.kinds("build")), 1)
+                self.assertSerial("ab")
+
+    def test_a_blip_after_the_long_wait_does_not_send_a_host_off_alone(self):
+        script, registry, hosts, read = self.script, self.registry, self.hosts, self.registry.read
+        registry.unreported = {"a": 29}
+        failures = []
+        def blip() -> str:
+            if hosts.now > script.TURN_SLOW_SETTLE and len(failures) < 2:
+                failures.append(hosts.now)
+                raise script.Skip("refused")
+            return read()
+        registry.read = blip
+        hosts.run(a=self.deploy("a"))
+        self.assertEqual((len(failures), self.kinds("build")), (2, ["a"]))
+
+    def test_a_holder_with_an_old_claim_refreshes_it_at_once(self):
+        script, registry, hosts = self.script, self.registry, self.hosts
+        registry.value = "a 0 a"
+        seen: list[str] = []
+        def running(_pid: int) -> bool:
+            seen.append(registry.value)
+            return hosts.now < 10
+        hosts.run(a=lambda: script.hold_turn(registry, "a", "a", 1, hosts.sleep, hosts.clock,
+                                             running, script.TURN_SLOW_SETTLE))
+        self.assertIn("a 1 a", seen)
+
+    def test_one_failed_read_back_does_not_cost_a_settled_claim_another_wait(self):
+        registry, read, reads = self.registry, self.registry.read, []
+        def flaky() -> str:
+            reads.append(self.hosts.now)
+            value = read()
+            if len(reads) == 3:  # two looks, then the read back
+                raise self.script.Skip("refused")
+            return value
+        registry.read = flaky
+        self.hosts.run(a=self.deploy("a"))
+        self.assertLess(self.events[0][2], 60)
+
+    def test_a_slow_local_cleanup_does_not_hide_what_the_registry_said(self):
+        script = self.script
+        def docker(*args, **_kwargs):
+            if args[:3] == ("docker", "image", "rm"):
+                raise subprocess.TimeoutExpired("docker image rm", 30)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        made = subprocess.CompletedProcess([], 0, b"", b"")
+        with mock.patch.object(script, "run", docker), \
+             mock.patch.object(script, "inspect", return_value="a 0 a"), \
+             mock.patch.object(script.subprocess, "run", return_value=made):
+            registry = script.Registry("registry.invalid/plurxd")
+            self.assertEqual(registry.read(), "a 0 a")
+            registry.write("a 1 a")
+
+    def test_an_ordinary_slow_registry_costs_a_lone_host_under_a_minute(self):
+        self.registry.slow = {"a": 12}
+        self.hosts.run(a=self.deploy("a"))
+        self.assertLess(self.events[0][2], 60)
+        self.assertGreater(self.script.TURN_SETTLE, self.script.TURN_SLOW)
+
+    def test_a_claim_counts_as_old_as_it_is_when_the_holder_starts(self):
+        script, registry, hosts = self.script, self.registry, self.hosts
+        registry.value = "b 0 b"  # passed over a, whose claim is already stale
+        hosts.run(a=lambda: script.hold_turn(
+            registry, "a", "a", 1, hosts.sleep, hosts.clock, lambda _pid: hosts.now < 200,
+            script.TURN_STALE))
+        self.assertEqual(registry.value, "b 0 b")
+        self.registry.slow = {"c": 100}
+        registry.value = "free"
+        ages: list[float] = []
+        hosts.run(c=lambda: ages.append(script.take_turn(
+            registry, "c", "c", 0, hosts.sleep, hosts.clock)))
+        self.assertGreater(ages[0], 100 + script.TURN_SLOW_SETTLE)
+
+    def test_a_holder_that_was_passed_over_leaves_its_successor_alone(self):
+        script, registry, hosts = self.script, self.registry, self.hosts
+        registry.value = "a 0 a"
+        def holder() -> None:
+            script.hold_turn(registry, "a", "a", 1, hosts.sleep, hosts.clock,
+                             lambda _pid: hosts.now < 3000)
+            self.events.append(("a", "end", hosts.now))
+        def outage() -> None:
+            hosts.sleep(70)
+            registry.down = script.Skip("refused")
+            hosts.sleep(script.TURN_STALE + 60)
+            registry.down, registry.value = None, "b 0 b"
+        hosts.run(a=holder, outage=outage)
+        self.assertEqual(registry.value, "b 0 b")
+
+    def test_hosts_started_together_build_once_and_never_overlap(self):
+        self.hosts.run(a=self.deploy("a"), b=self.deploy("b"), c=self.deploy("c"))
+        self.assertEqual(len(self.kinds("build")), 1)
+        self.assertEqual(len(self.kinds("pull")), 2)
+        self.assertLess(self.hosts.now, 1200 + 2 * 60 + 300)
+        self.assertSerial("abc")
+        self.assertEqual(self.registry.value, "free")
+
+    def test_a_preferred_builder_goes_first(self):
+        self.hosts.run(slow=self.deploy("slow", build=4800, delay=30), fast=self.deploy("fast"))
+        self.assertEqual(self.kinds("build"), ["fast"])
+
+    def test_a_host_deploying_alone_starts_within_seconds(self):
+        self.hosts.run(a=self.deploy("a"))
+        self.assertLess(self.events[0][2], 40)
+
+    def test_a_dead_holder_is_passed_over(self):
+        self.hosts.run(a=self.deploy("a", dies=True), b=self.deploy("b", delay=30))
+        start = next(at for name, what, at in self.events if (name, what) == ("b", "start"))
+        self.assertLess(start, self.script.TURN_STALE + 180)
+        self.assertEqual(self.kinds("build"), ["a", "b"])
+
+    def test_a_registry_that_cannot_carry_turns_leaves_hosts_on_their_own(self):
+        self.registry.down = self.script.Skip("refused")
+        with self.assertRaisesRegex(self.script.Skip, "refused"):
+            self.hosts.run(a=self.deploy("a"))
+        self.assertLess(self.hosts.now, 60)
+
+    def test_a_registry_lost_while_waiting_ends_the_wait(self):
+        self.registry.value = "other 0 other"
+        def outage() -> None:
+            self.hosts.sleep(40)
+            self.registry.down = subprocess.TimeoutExpired("docker", 60)
+        with self.assertRaises(self.script.Skip):
+            self.hosts.run(a=self.deploy("a"), outage=outage)
+        self.assertLess(self.hosts.now, 180)
+
+    def test_a_holder_that_never_finishes_is_not_waited_for_forever(self):
+        def stuck() -> None:
+            for beat in range(500):
+                self.registry.value = f"other {beat} other"
+                self.hosts.sleep(30)
+        with self.assertRaisesRegex(self.script.Skip, "not waiting"):
+            self.hosts.run(a=self.deploy("a"), other=stuck)
+
+    def test_a_turn_taken_over_by_another_host_is_left_alone(self):
+        self.registry.value = "other 4 other"
+        self.hosts.run(a=lambda: self.script.hold_turn(
+            self.registry, "a", "a", 1, self.hosts.sleep, self.hosts.clock, lambda _pid: False))
+        self.assertEqual(self.registry.value, "other 4 other")
+
+    def test_the_holder_outlives_nothing_but_the_deploy_shell(self):
+        shell = subprocess.Popen(["sleep", "60"])
+        self.assertTrue(self.script.alive(shell.pid))
+        shell.kill()
+        shell.wait()
+        self.assertFalse(self.script.alive(shell.pid))
+
+    def test_settle_waits_for_a_cluster_member_only(self):
+        minutes = 43
+        states = iter(["starting", "busy", "healthy"])
+        def docker(*args, **_kwargs):
+            out = "container" if "ps" in args else next(states)
+            if out == "busy":
+                raise subprocess.TimeoutExpired("docker", 60)
+            if out != "container":
+                out += f" {minutes * 60 * 10 ** 9}"
+            return subprocess.CompletedProcess(args, 0, out + "\n", "")
+        naps: list[float] = []
+        with mock.patch.dict(os.environ, PLURX_IMAGE_REPOSITORY=REPOSITORY, PLURXD_VARIANT="cluster"), \
+                mock.patch.object(self.script, "run", docker):
+            self.script.settle(naps.append)
+            self.assertEqual(len(naps), 2)
+            states = iter(["unhealthy"])
+            with self.assertRaisesRegex(self.script.Skip, "unhealthy"):
+                self.script.settle(naps.append)
+            # A voter still starting inside its own start period keeps the turn.
+            now = [0.0]
+            states = iter(["starting"] * 100000)
+            with self.assertRaisesRegex(self.script.Skip, "not healthy after"):
+                self.script.settle(lambda seconds: now.__setitem__(0, now[0] + seconds), lambda: now[0])
+            self.assertGreater(now[0], minutes * 60)
+            os.environ["PLURXD_VARIANT"] = "standalone"
+            self.script.settle(naps.append)
+        self.assertEqual(len(naps), 2)
+
+    def test_turn_refreshes_through_docker_until_the_deploy_shell_ends(self):
+        """The real script, its holder process and Docker's commands, on a file registry."""
+        docker = """#!/bin/sh
+case "$1" in
+  pull) [ -f "$STUB_TAG" ] || { echo "manifest unknown" >&2; exit 1; } ;;
+  import) cat >/dev/null; printf '%s\\n' "$5" | sed 's/^LABEL tv.plurx.deploy-turn="//; s/"$//' > "$STUB_TAG.local" ;;
+  push) cp "$STUB_TAG.local" "$STUB_TAG"; cat "$STUB_TAG" >> "$STUB_TAG.log" ;;
+  image) case "$2 $4" in *tv.plurx.deploy-turn*) cat "$STUB_TAG" ;; "rm "*) ;; *) exit 97 ;; esac ;;
+  *) exit 98 ;;
+esac
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "scripts").mkdir()
+            (directory / "deploy").mkdir()
+            source = SCRIPT.read_text(encoding="utf-8")
+            for name, value in (("TURN_SETTLE", 0), ("TURN_JITTER", 0), ("TURN_REFRESH", 1)):
+                source, count = re.subn(rf"(?m)^{name} = [0-9]+", f"{name} = {value}", source)
+                self.assertEqual(count, 1)
+            script = directory / "scripts" / "shared-image"
+            script.write_text(source, encoding="utf-8")
+            stub = directory / "docker"
+            stub.write_text(docker, encoding="utf-8")
+            stub.chmod(0o755)
+            tag = directory / "tag"
+            environment = dict(
+                os.environ, PATH=f"{directory}:{os.environ['PATH']}", STUB_TAG=str(tag),
+                PLURX_IMAGE_REPOSITORY=REPOSITORY, PLURXD_VARIANT="cluster")
+            environment.pop("PLURX_DEPLOY_TURN_DELAY", None)
+            shell = subprocess.Popen(["sleep", "60"])
+            try:
+                result = subprocess.run(
+                    [sys.executable, str(script), "turn", "--pid", str(shell.pid)],
+                    env=environment, capture_output=True, text=True, timeout=30)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(len(tag.read_text().split()), 3)
+                log = directory / "tag.log"
+                def wait_for(ready) -> None:
+                    deadline = time.monotonic() + 20
+                    while not ready():
+                        self.assertLess(time.monotonic(), deadline, log.read_text())
+                        time.sleep(0.05)
+                wait_for(lambda: any(line.split()[1:2] == ["1"] for line in log.read_text().splitlines()))
+                self.assertNotIn("free", log.read_text())
+            finally:
+                shell.kill()
+                shell.wait()
+            wait_for(lambda: tag.read_text().strip() == "free")
+
+
+class HostSettingsCase(unittest.TestCase):
+    """An operator's copies of a host's settings are neither source nor image inputs."""
+
+    COPIES = (
+        "deploy/.env", "deploy/.env.bak", "deploy/.env.before-change",
+        "deploy/docker-compose.override.yml", "deploy/docker-compose.override.yml.bak",
+    )
+    SOURCE = (
+        "deploy/.env.example", "deploy/docker-compose.yml",
+        "deploy/docker-compose.override.example.yml",
+    )
+
+    def test_copies_of_host_settings_leave_the_checkout_clean(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            tree = Path(temporary)
+            (tree / "deploy").mkdir()
+            shutil.copy2(ROOT / ".gitignore", tree / ".gitignore")
+            for name in self.COPIES + self.SOURCE:
+                (tree / name).write_text("x\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=tree, check=True)
+            status = subprocess.run(
+                ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+                cwd=tree, check=True, capture_output=True, text=True).stdout
+        self.assertEqual(
+            sorted(line[3:] for line in status.splitlines()),
+            sorted((".gitignore",) + self.SOURCE))
+
+    def test_host_settings_stay_out_of_the_build_context(self):
+        rules = (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        for rule in ("deploy/.env", "deploy/.env.*", "deploy/docker-compose.override.yml",
+                     "deploy/docker-compose.override.yml.*"):
+            self.assertIn(rule, rules)
+        self.assertGreater(rules.index("!deploy/.env.example"), rules.index("deploy/.env.*"))
 
 
 if __name__ == "__main__":

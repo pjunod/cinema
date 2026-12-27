@@ -2844,6 +2844,7 @@ async fn check_encoded_companion(codec: &str, rate: u32, entry: &str, sibling: b
             }
         }
     }
+    assert_private_runway_fills(&manager, &start.session_id).await;
     manager.stop_session(&start.session_id, "test").await;
     let original = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
         .args(["-v", "error", "-nostdin", "-i"])
@@ -3344,7 +3345,44 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
         assert_eq!(fragment.tracks.len(), 1);
         assert_eq!(fragment.tracks[0].track_id, init.tracks[0].id);
     }
+    assert_private_runway_fills(&manager, &start.session_id).await;
     manager.stop_session(&start.session_id, "test").await;
+}
+
+/// Drive a really published attachment as a staged successor and prove that
+/// its private runway can become ready.
+async fn assert_private_runway_fills(manager: &TranscodeManager, session_id: &str) {
+    let incarnation = "private-runway-test";
+    let owner = manager
+        .vod
+        .hls_facts(session_id)
+        .await
+        .expect("published attachment")
+        .response_owner;
+    assert!(!owner.is_scalar_playlist(), "the soundtrack is separate");
+    assert!(
+        manager
+            .vod
+            .mark_prepared_incarnation_for_owner(session_id, &owner, incarnation, false)
+            .await
+    );
+    let runway = crate::vodserve::PreparedVodRunway {
+        serve: &manager.vod,
+        session_id,
+        incarnation,
+        owner,
+    };
+    let filled = tokio::time::timeout(Duration::from_secs(30), async {
+        while !runway.prepare(0..500).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        filled.is_ok(),
+        "a published {} layout never became ready",
+        runway.layout_name().await
+    );
 }
 
 /// A catalog row that reports the derived E-AC-3 Atmos profile, read on a node

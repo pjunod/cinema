@@ -3075,7 +3075,8 @@ Rules a reader can rely on:
 
 Vocabularies: `packaging` `file | progressive | hls`; `container`
 `fmp4 | mpegts`; `action` `copy | encode`; codecs are ffmpeg names (`h264`,
-`hevc`, `aac`, `eac3`); `dynamic_range` `sdr | hdr10 | hlg | dolby_vision`
+`hevc`, `aac`, `eac3`); `profile` is the server's encoder profile name (`main10`,
+`high`, `constrainedbaseline`); `dynamic_range` `sdr | hdr10 | hlg | dolby_vision`
 (HDR10+ reads `hdr10`, as in the decision); `dolby_vision_profile` is the
 profile number the sent bytes carry; `bitrate_bps` is a target average in bits
 per second, the encoder's target rather than a measurement (under QVBR or CRF
@@ -3091,7 +3092,7 @@ What each producer fills today:
 | Rolling HLS encode | video codec (the sample-entry family the master's CODECS name), width and height (the master's planned output size), dynamic range (the delivered grade, as Start reports it); audio from the typed delivery, else `encode` AAC when the producer runs the legacy AAC arguments | planned |
 | Rolling HLS copy | container `fmp4`; video `copy` with dynamic range and Dolby Vision profile (the served copy flags, as Start's badge); audio from the typed delivery, else `copy` or `encode` AAC | planned |
 | Progressive remux | video `copy` with the decision's dynamic range and Dolby Vision profile; audio from the typed delivery, the AAC 2.0 256 kb/s fallback, or `copy`; no `audio` when the requested track does not exist | planned |
-| Live TV | container; encoded video codec, plus width and height when the plan scales; encoded audio codec | planned |
+| Live TV | container; encoded video codec, plus the profile when the encoder command pins it (`high` on the software encoder, `constrainedbaseline` for a decoder that needs it), and width and height when the plan scales; encoded audio codec | planned |
 | Direct play | `packaging: file` | planned |
 
 A rolling encode omits the video bitrate and profile (the session does not
@@ -3100,8 +3101,9 @@ contract that normalizes geometry may change the output's) and the container
 (a retry may change the muxer). Its audio
 is absent when the session records neither a typed delivery nor the legacy
 AAC encode. Live TV omits an encoded track's channel count (the plan holds a ceiling the
-encoder may lower), an encode's dynamic range, the frame rate (no filter fixes
-it) and an unscaled encode's frame size (the tuner's, only probed). The older
+encoder may lower), a hardware encode's profile (the encoder's own default),
+an encode's dynamic range, the frame rate (no filter fixes it) and an unscaled
+encode's frame size (the tuner's, only probed). The older
 `stream_format` object on the VOD status stays unchanged for existing
 clients.
 
@@ -5347,7 +5349,7 @@ including errors, carries `Cache-Control: no-store`.
 | DELETE | `/api/v1/sharing/network-authorization/stranded/{invitation}` | Admin. Discard Cinema's record of a share it cannot finish (`reason` `other_account`, `unknown_outcome` or `unreadable`); nothing is changed at Tailscale. `404 sharing_not_found`; `409 sharing_network_not_stranded` when Cinema can act on the record again; `503 sharing_network_holder_unreachable` when the server that keeps the key does not answer. |
 | GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name`, `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
 | POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`. With `accept: true`, sent only when an administrator chooses to import the invitation, also accept its Tailscale device shares with the saved API key. |
-| POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. |
+| POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. The reply has `id`, `invitation`, `expires_at_ms` and, when it restores the same invitation exactly, `invitation_qr`: the packed text to draw as the QR code. |
 | GET | `/api/v1/sharing/invitations` | List this Source's open, unexpired invitations that nobody has used yet: `id`, `library_ids`, `created_at_ms`, `expires_at_ms`. Never returns the secret. |
 | DELETE | `/api/v1/sharing/invitations/{id}` | Cancel the invitation. |
 | GET | `/api/v1/sharing/exports` | List pending and active source grants. Ended grants are never rows; the first page also returns `ended`: grants the recipient ended, kept as notices until dismissed with DELETE. |
