@@ -9,6 +9,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -61,4 +63,14 @@ class LiveTvFoldTest {
 
     @Test fun thePictureReachesTheHingeInStandard() = thePictureReachesTheHinge(encore = false)
     @Test fun thePictureReachesTheHingeInEncore() = thePictureReachesTheHinge(encore = true)
+
+    /** Full screen is remembered on the table and not drawn, so it does not answer for the views that are. */
+    @Test fun backFromRecordingsOnTheTableReturnsToTheChannels() {
+        foldFromFullScreen(encore = false)
+        rig.tap("Recordings")
+        compose.onNode(hasText("Recordings") and isSelected()).assertExists()
+        rig.pressBack()
+        compose.onNode(hasText("On now") and isSelected()).assertExists()
+        assertTrue("the channel plays on", LiveTvSeed.shown.playing)
+    }
 }

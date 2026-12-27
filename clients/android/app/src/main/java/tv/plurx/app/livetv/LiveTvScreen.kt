@@ -426,10 +426,9 @@ fun LiveTvScreen(
 
     // Recordings is a view over the one it was opened from, so Back returns
     // there; it used to stop the channel and leave Live TV. A tablet shows it
-    // in a sheet, which closes itself.
-    BackHandler(recordingsOpen && !fullscreen && (television || !wideBrowser)) { recordingsOpen = false }
-    // Encore's tablet shows it in the page, as the other two do.
-    BackHandler(encoreTouch && wideBrowser && recordingsOpen && !fullscreen) { recordingsOpen = false }
+    // in a sheet, which closes itself; Encore's tablet shows it in the page.
+    // Half folded, a remembered full screen is not drawn and the views are.
+    BackHandler(recordingsOpen && (!fullscreen || tabletop) && (television || encoreTouch || !wideBrowser)) { recordingsOpen = false }
 
     DisposableEffect(componentActivity, canUsePip) {
         val target = componentActivity
