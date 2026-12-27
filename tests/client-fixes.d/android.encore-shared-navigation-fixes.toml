@@ -48,3 +48,23 @@ source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
 source_anchor = "BackHandler(recordingsOpen && !fullscreen && (television || !wideBrowser)) { recordingsOpen = false }"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
 test_anchor = "fun aTelevisionsRecordingsGoBackToTheChannelList()"
+
+# Marquee's and Encore's television rows remembered the lazy list, not a card,
+# so moving back to a row landed on the nearest poster.
+[[fixes]]
+id = "android.shelf-returns-to-last-card"
+commits = ["99141a653ebdaa0f90b33534f373e15989af7474"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "onEnter = { if (requestedFocusDirection != FocusDirection.Enter) lastCard.value?.requestFocus() }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfFocusMemoryTest.kt"
+test_anchor = "fun aShelfReturnsToTheCardItWasLeftOn()"
+
+# Clear goes away with the query it clears, and on a television focus went to
+# the layout's first tab.
+[[fixes]]
+id = "android.search-clear-keeps-focus"
+commits = ["a8cce8a91395e707177088d0d3bb79ae55c1b4f1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SearchScreen.kt"
+source_anchor = "if (television) runCatching { searchFieldFocus.requestFocus() }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SearchFocusTest.kt"
+test_anchor = "fun clearingASearchGivesFocusToTheField()"

@@ -159,3 +159,37 @@ device.
   navigation bar, so swipe-back may not work (IOS-09, for the iPhone stage);
   other layouts' choice panels never report dismissal on iOS.
 
+### Google TV screens, 2026-12-26
+
+Home (arrival and browsing), library, title page, track panel, search and
+Settings under Encore on television. 415 focused JVM tests pass; captures
+from the production navigation host match the renderings, with placeholder
+art. Nothing has run on a television yet; the owner asked for that check on
+the Hisense.
+
+- Shared pieces: `ui/EncorePanel.kt` (the trailing side panel every Encore
+  television picker uses, opening on the current value), `ui/EncoreTv.kt`
+  (edge, focus, buttons, type floor), `ui/EncoreDetail.kt` (track choices and
+  names). `remote/RemoteChoiceDialog.kt` opens the panel under Encore on
+  television, so existing menus use it without change.
+- Two more shared defects were fixed for every layout: a row returns to the
+  card it was left on, and clearing a search keeps focus on the field. Both
+  are in the contract's §7.
+- Title page: on an episode or season, Watchlist and Favorite act on the
+  whole show, because the lists hold films and shows. Go to season, Go to
+  show, Favorite, tags and file details sit under `More`. Choosing the track
+  the server would pick anyway clears the choice instead of pinning it.
+- Panel: no Close button; Back closes it. A panel with several lists stays
+  open after a choice, and Left and Right switch lists.
+- Home: Continue Watching is left out when only one title is in progress,
+  since the band already shows it.
+- Search: a failed search leaves focus in the field; the count reads
+  `First 200 results` at the server's limit.
+- Settings: arrives on the Playback category and the pane follows focus;
+  Diagnostics is its own page, opened from Help. The row is `Home layout`,
+  not the drawn `Home: Theater`, which is not a setting. The report dialog
+  and the Live TV, Sharing and Remotes settings pages keep their current
+  look (GTV-26 remains there).
+- Differences from the renderings on every screen: no clock in the shell, a
+  gear for Settings, and a badge on 1080p titles as well as 4K.
+
