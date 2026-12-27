@@ -156,46 +156,41 @@ replays that provider mutation. Its unused provider URL was never published;
 review such observations in Private network rather than claiming cleanup proof.
 
 An invitation carries every published serving node, up to four, so its size
-grows with the cluster. One QR code holds 2331 bytes at medium error correction
-and 2953 at low; web, iOS and Android use low correction only for an invitation
-that does not fit at medium. Long node names can still exceed 2953 bytes, and
-then only the invitation text is offered.
+grows with the cluster. Its QR code carries the packed form below. For the v1
+text, one QR code holds 2331 bytes at medium error correction and 2953 at low;
+web, iOS and Android use low correction only for an invitation that does not
+fit at medium. Without a packed form, an invitation over 2953 bytes is offered
+as text only.
 
-### Compact QR payload — readers first, drawn in a later release
+### Compact QR payload — what an invitation's QR code carries
 
-The v1 text wraps base64 in base64, which costs most of that room. A second
-form exists only inside a QR code:
+The v1 text wraps base64 in base64 and spells every address, pin and consent
+link out: 2,777 bytes for a real four-node invitation, so its QR code is 181
+modules wide with its border. The values themselves are about 500 bytes.
 
-```
-cinema-connect-qr1:<invitation JSON>
-<network JSON>
-```
+**Packed form (`CINEMA2:`), drawn since 2026-12-26.** Creating an invitation
+also returns `invitation_qr`: those values as bytes, in base32, which a QR code
+stores in its compact character mode. A four-node code is 101 modules wide at
+medium correction. `crates/plurx-core/src/sharing_invitation_pack.rs` is the
+only writer and documents the layout.
 
-It is the raw JSON of the `cinema-connect-v1` text on two lines. A synthetic
-four-node invitation with 50-character Tailscale codes takes 1,731 bytes
-instead of 2,854, so it fits at medium correction (`invitation_qr` in
-`tests/sharing/protocol-cases.json`; no real invitation was measured).
+- **Exact or absent.** The server unpacks what it packed and sends
+  `invitation_qr` only if that restores the same invitation. A client draws it
+  only if its own scanner reads it. Otherwise the v1 text is drawn as before.
+- **Requests stay v1.** Web, iOS and Android expand a scan to the
+  `cinema-connect-v1` text before anything else sees it, so a newer app still
+  works with an older server. Copied and pasted text is always v1.
+- **Icon.** The Cinema icon covers a square a fifth of the code wide, which
+  medium correction restores. Only packed codes carry it.
+- **Older recipients.** A Cinema from before this form refuses the small code.
+  **Show the larger code** under it draws the v1 text instead.
 
-**Built 2026-12-24: every scanner reads it.** Web, iOS and Android camera
-scans and image uploads refuse more than 2,953 bytes (the most one QR code
-holds), restore the v1 text and hand that to the existing v1 checks. The
-draft, the copied text and every API request stay v1, and pasted text must be
-v1. Only printable ASCII is accepted, because QR decoders guess differently
-at the encoding of anything else. **Nothing draws the form yet.**
+The rows in `invitation_qr.packed` of `tests/sharing/protocol-cases.json` tie
+the Rust writer to all three scanners.
 
-**Later release: draw it.** An app from before this reader refuses the compact
-form, so switch only once the web, iOS and Android releases that read it are
-the ones recipients run. Then, on each of the three clients:
-
-1. Derive the QR text from the `cinema-connect-v1` text on the screen; never
-   build the two separately. A `cinema-share-v1` text stays as it is.
-2. Escape every character outside printable ASCII in the invitation JSON as
-   `\uXXXX`. The server reads that as the same name.
-3. Read the result back with the scanner's own function before drawing it.
-   With nothing escaped, it must equal the v1 text exactly. With escapes, the
-   two texts differ, so the JSON inside them must parse to equal values. If
-   the check fails, draw the v1 text.
-4. Keep the correction rule above, medium first, and keep copying v1.
+**`cinema-connect-qr1:`** is an earlier, read-only form: the two JSON documents
+without base64. Scanners still accept it, but nothing draws it, because a
+four-node code would still take about 1,700 bytes.
 
 The legacy `cinema-share-v1` format remains readable. Callers explicitly using
 `include_network: false` retain the already-connected private-network path.
