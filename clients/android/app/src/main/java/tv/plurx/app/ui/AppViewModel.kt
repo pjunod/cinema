@@ -135,6 +135,12 @@ data class HomeState(
     val binging: BingeHome? = null,
     val loading: Boolean = true,
     val error: String? = null,
+    /**
+     * Whether what is in progress and newly added has been answered once.
+     * Libraries land first and end [loading]; a page led by the title in
+     * progress has to know it does not have its subject yet.
+     */
+    val hubsLanded: Boolean = false,
 ) {
     /** Anything worth painting. A spinner over real content is a regression. */
     val hasContent: Boolean
@@ -781,7 +787,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }.getOrNull()
                         }
                     }
-                    _home.value = _home.value.copy(hubs = hubs.await(), watchlist = watchlist.await(), favorites = favorites.await(), loading = false)
+                    _home.value = _home.value.copy(hubs = hubs.await(), hubsLanded = true, watchlist = watchlist.await(), favorites = favorites.await(), loading = false)
                     previews.forEach { (id, preview) ->
                         val page = preview.await()
                         _home.value = _home.value.copy(
@@ -1610,12 +1616,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun episodePlayback(episode: Item): EpisodePlaybackTarget? = playableEpisode(listOf(episode))
 
     /** Home delegates to the same series/file/resume selectors as the detail screen. */
-    internal suspend fun homePlayback(itemId: Long): PlaybackTarget? {
+    /** [startOver] plays from the beginning whatever the watch position is. */
+    internal suspend fun homePlayback(itemId: Long, startOver: Boolean = false): PlaybackTarget? {
         val detail = itemDetail(itemId)
         seriesPlayback(detail)?.let { return it.playback }
         val item = detail.item
         if (!item.isPlayable) return null
-        val position = item.watch?.position_ms ?: 0L
+        val position = if (startOver) 0L else item.watch?.position_ms ?: 0L
         val file = playbackFile(item, detail.files, position) ?: return null
         val start = resumableStartMs(position, file.duration_ms ?: item.runtime_ms)
         return PlaybackTarget(item.id, file.id, if (item.isAudiobook) audiobookLocalPosition(start, file.part_offset_ms) else start)

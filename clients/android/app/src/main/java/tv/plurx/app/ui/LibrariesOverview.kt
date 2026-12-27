@@ -188,7 +188,7 @@ internal fun MeridianLibraries(
         if (television) Modifier
         else Modifier.windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).navigationBarsPadding(),
     )
-    val side = if (television) mediaRowSide(formFactor, LocalShellStartInset.current) else formFactor.horizontalPadding()
+    val side = if (television) rowSide() else pageSide()
     when {
         cards.isEmpty() -> Column(screen.padding(horizontal = side, vertical = 16.dp)) {
             header(Modifier)
@@ -314,7 +314,7 @@ private fun TvLibraries(
     onOpenItem: (Long) -> Unit,
     lastOpened: Set<Long>,
 ) {
-    val side = mediaRowSide(FormFactor.Television, LocalShellStartInset.current)
+    val side = rowSide()
     val libraries = cards.map { it.library }
     val start = defaultLibraryIndex(libraries, lastOpened)
     var focusedId by rememberSaveable { mutableStateOf<Long?>(null) }

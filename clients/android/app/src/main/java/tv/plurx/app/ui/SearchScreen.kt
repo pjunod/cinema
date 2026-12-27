@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -50,6 +52,15 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+/** The server answers with at most this many. */
+private const val SEARCH_LIMIT = 200
+
+internal fun searchCount(found: Int): String = when {
+    found >= SEARCH_LIMIT -> "First $found results"
+    found == 1 -> "1 result"
+    else -> "$found results"
+}
+
 @Composable
 fun SearchScreen(
     vm: AppViewModel,
@@ -58,7 +69,7 @@ fun SearchScreen(
 ) {
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
-    val side = formFactor.horizontalPadding()
+    val side = pageSide()
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
     // Retained across rotation and process death: retyping a query on a TV
     // remote because the app was backgrounded is the whole reason this exists.
@@ -85,7 +96,9 @@ fun SearchScreen(
         if (index >= 0) coroutineScope.launch { remoteGrid.scrollToItem(index) }
     }
 
-    LaunchedEffect(query) {
+    // Counts retries of a search that failed.
+    var attempt by remember { mutableStateOf(0) }
+    LaunchedEffect(query, attempt) {
         if (query.isBlank()) {
             results = emptyList()
             loading = false
@@ -126,14 +139,32 @@ fun SearchScreen(
     // and taking over the screen on arrival is not this change's business.
     val searchFieldFocus = remember { FocusRequester() }
     val television = formFactor == FormFactor.Television
+    // Clear goes away with the query. On a television focus moves first, or the
+    // system hands it to whatever is nearest. A phone's field would open the keyboard.
+    val clear = {
+        if (television) runCatching { searchFieldFocus.requestFocus() }
+        query = ""
+    }
     val direct = remember { television && itemFocus.returning && answered == query && results.isNotEmpty() }
     RequestInitialFocus(searchFieldFocus, enabled = television && !direct)
     itemFocus.Arrive(results.map { it.id }, enabled = direct) { index ->
         if (remoteGrid.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteGrid.scrollToItem(index)
     }
 
+    val encoreTv = LocalEncoreTv.current
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
-        SafeTopRow(
+        if (encoreTv) Row(
+            Modifier.fillMaxWidth().padding(start = side, end = side, top = 4.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            if (!tabRoot) EncoreChip(null, onBack, Modifier.remoteAction("search:back", "Back") { onBack(); RemoteOutcome.Applied }, icon = Icons.AutoMirrored.Filled.ArrowBack, description = "Back")
+            EncoreField(
+                query, { remoteNavigation?.physicalInput(); query = it }, "Search movies, shows, episodes, tags…",
+                Modifier.width(450.dp).remoteAction("search:field", "Search") { RemoteOutcome.Unsupported }.focusRequester(searchFieldFocus),
+            )
+            if (query.isNotEmpty()) EncoreChip("Clear", clear, Modifier.remoteAction("search:clear", "Clear search") { clear(); RemoteOutcome.Applied }, icon = Icons.Filled.Close)
+            if (answered != null && results.isNotEmpty()) Text(searchCount(results.size), color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+        } else SafeTopRow(
             Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = 8.dp),
         ) {
             if (!tabRoot) TvIconButton(onClick = onBack, modifier = Modifier.remoteAction("search:back", "Back") { onBack(); RemoteOutcome.Applied }) {
@@ -157,7 +188,7 @@ fun SearchScreen(
             // takes Select to begin editing, so a button nested under that
             // preview handler needs two presses to answer one.
             if (query.isNotEmpty()) {
-                TvIconButton(onClick = { query = "" }, modifier = Modifier.remoteAction("search:clear", "Clear search") { query = ""; RemoteOutcome.Applied }) {
+                TvIconButton(onClick = clear, modifier = Modifier.remoteAction("search:clear", "Clear search") { clear(); RemoteOutcome.Applied }) {
                     Icon(Icons.Filled.Close, contentDescription = "Clear")
                 }
             }
@@ -165,6 +196,8 @@ fun SearchScreen(
 
         when {
             loading -> LoadingBox()
+            // The viewer may still be typing, so this does not take focus; Down reaches it.
+            error != null && encoreTv -> EncoreMessage(error.orEmpty(), "Try again", { runCatching { searchFieldFocus.requestFocus() }; attempt++ }, arrives = false)
             error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
             }
@@ -177,12 +210,16 @@ fun SearchScreen(
             else -> LazyVerticalGrid(
                 state = remoteGrid,
                 columns = GridCells.Adaptive(posterWidth),
-                contentPadding = PaddingValues(start = side, end = side, top = 20.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
+                contentPadding = PaddingValues(start = side, end = side, top = if (encoreTv) 16.dp else 20.dp, bottom = 32.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
                 itemsIndexed(results, key = { _, item -> item.id }) { index, item ->
-                    PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth) { onOpenItem(item.id) }
+                    PosterCard(
+                        item, modifier = itemFocus.card(item.id, index), width = posterWidth,
+                        // Among films and shows, an episode needs its show to mean anything.
+                        captions = if (encoreTv && item.kind == "episode") listOfNotNull(encoreEpisodeNumber(item), item.show_title).joinToString(" · ").takeIf { it.isNotEmpty() }?.let(::listOf) else null,
+                    ) { onOpenItem(item.id) }
                 }
             }
         }

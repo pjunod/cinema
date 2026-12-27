@@ -176,6 +176,23 @@ internal fun detailMediaFacts(file: MediaFileDto): List<MediaFact> = buildList {
 }
 
 /**
+ * What Encore calls a title's quality, one fact per pill: resolution, HDR
+ * format, audio format, channels (ENCORE-DESIGN-CONTRACT.md §3, "Full facts").
+ * The codec, the container and an SDR picture are technical detail and stay
+ * with it.
+ */
+internal fun qualityFacts(file: MediaFileDto): List<MediaFact> = buildList {
+    resolutionFact(file)?.let(::add)
+    dynamicRangeFact(file)?.takeIf { it.label != "SDR" }?.let(::add)
+    val stream = preferredAudioStream(file.audio_streams) ?: return@buildList
+    audioMark(stream.codec, stream.title)?.let { (mark, spoken) -> add(MediaFact(MediaFactKind.Audio, audioPill(mark), spoken)) }
+    channelLabel(stream.channels)?.let { add(MediaFact(MediaFactKind.Audio, it, "$it channels")) }
+}
+
+/** An [audioMark] as a pill names it. */
+internal fun audioPill(mark: String): String = when (mark) { "ATMOS" -> "Atmos"; "TRUEHD" -> "TrueHD"; else -> mark }
+
+/**
  * One compact pill per active enhancement, right after the dynamic-range
  * chip. Inactive enhancements get nothing here — their reasons live only in
  * the info panel's "Enhancement" row ([enhancementLines]).
@@ -470,17 +487,18 @@ internal fun dynamicRangeLabel(range: String?): String = when (range) {
     else -> range?.replace('_', ' ')?.uppercase().orEmpty().ifBlank { "Unknown" }
 }
 
-private fun preferredAudioFact(streams: List<AudioStream>): MediaFact? {
-    val stream = streams.firstOrNull { it.title?.contains("atmos", ignoreCase = true) == true }
+private fun preferredAudioFact(streams: List<AudioStream>): MediaFact? =
+    preferredAudioStream(streams)?.let { audioFact(it.codec, it.channels, it.title) }
+
+private fun preferredAudioStream(streams: List<AudioStream>): AudioStream? =
+    streams.firstOrNull { it.title?.contains("atmos", ignoreCase = true) == true }
         ?: streams.firstOrNull { it.default }
         ?: streams.firstOrNull()
-        ?: return null
-    return audioFact(stream.codec, stream.channels, stream.title)
-}
 
-private fun audioFact(codec: String?, channels: Int?, title: String?): MediaFact? {
+/** An audio format's short mark and how it is said aloud. */
+internal fun audioMark(codec: String?, title: String?): Pair<String, String>? {
     val normalized = codec?.lowercase().orEmpty()
-    val (mark, spoken) = when {
+    return when {
         title?.contains("atmos", ignoreCase = true) == true -> "ATMOS" to "Dolby Atmos"
         normalized in setOf("eac3", "e-ac-3") -> "DD+" to "Dolby Digital Plus"
         normalized in setOf("ac3", "ac-3") -> "DD" to "Dolby Digital"
@@ -490,8 +508,12 @@ private fun audioFact(codec: String?, channels: Int?, title: String?): MediaFact
         normalized == "flac" -> "FLAC" to "FLAC"
         normalized == "opus" -> "OPUS" to "Opus"
         normalized.isNotBlank() -> normalized.uppercase() to normalized.uppercase()
-        else -> return null
+        else -> null
     }
+}
+
+private fun audioFact(codec: String?, channels: Int?, title: String?): MediaFact? {
+    val (mark, spoken) = audioMark(codec, title) ?: return null
     val channelMark = channelLabel(channels)
     val label = listOfNotNull(mark, channelMark).joinToString(" ")
     val accessibility = listOfNotNull(spoken, channelMark).joinToString(" ")

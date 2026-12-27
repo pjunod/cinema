@@ -36,16 +36,118 @@ are built.
   Home. A page that is not a tab of its own, such as Recordings, belongs to
   the tab that holds it.
 
-### Library, `View all` rows and Search (`LibraryScreen.kt`, `RowScreen.kt`, `SearchScreen.kt`)
+### Home (`EncoreHome.kt`, `HomeScreen.kt`)
 
-- **Arrival:** the first poster. While titles load, a library waits on Back,
-  or on Find a title when it is a tab's first page; a `View all` page waits on
-  Back. Moving off that control first ends the arrival. Search arrives on its
-  field.
+- **Arrival:** `Resume` on the title in progress, or `Play` on the newest
+  addition when nothing is. With neither, the first card of the first shelf.
+  Home waits for its shelves before choosing, so focus does not move later.
+- **Band actions:** Resume · Details · Start over. Left / Right walk them;
+  Right stops at the last. Down goes to the first shelf. Up goes to the tab
+  pill (System), and Down from the pill returns to the action last used.
+- **Shelves:** Left / Right walk the cards. Up / Down go to the next shelf, on
+  the card it was left on, or the first card on screen if that one has
+  scrolled away. Up from the first shelf goes to `Resume` and the full band.
+  `View all` is reached with Up from its own shelf, and Down returns to the
+  shelf. `Group by` sits between the shelves it groups and the one above.
+- **Band while browsing:** its words follow focus at once. Artwork and the
+  file's facts wait 250 ms; nothing plays.
+- **Select:** a card opens its title page. Resume and Start over play.
+- **Return:** the card, or the band action, that opened the page.
+
+### Library (`EncoreLibrary.kt`, `LibraryScreen.kt`)
+
+- **Arrival:** the first poster. While titles load, focus waits on Find a
+  title, or on Back when the library is not a tab. Moving off that control
+  first ends the arrival. A library that cannot load arrives on `Try again`.
+- **Toolbar:** Find a title · Sort · Show · Files · View. Left / Right walk
+  it and stop at both ends. Down enters the posters (System). Up goes to the
+  tab pill (System).
+- **Find a title:** opens a field in the title's place and takes focus to it.
+  Select types; until then Left and Right leave the field. The same control,
+  now Close search, closes it and keeps focus.
+- **Posters:** System. Up from the top row reaches the toolbar.
 - **Return:** the poster that was opened, scrolled into view. If it has gone,
-  the one now in its place. Search keeps its results; a new query forgets the
-  poster.
+  the one now in its place.
+
+### Title page (`EncoreDetail.kt`, `DetailScreen.kt`)
+
+- **Arrival:** `Resume` or `Play`, in the page's first frame. A show or season
+  shows `Play` while the server is asked which episode is next; the label
+  changes and focus does not. A title with nothing to play arrives on More. A
+  page that cannot load arrives on `Try again`.
+- **Actions:** Resume or Play · Start over · Watchlist · More, with Skip
+  episode before More while a binge plan is active. Left / Right walk them and
+  stop at both ends. Up goes to the tab pill (System). Entering the line from
+  above or below returns to the action last used.
+- **Audio, subtitles and version line:** Down from the actions. Select opens
+  the side panel with the three lists.
+- **Season's episodes, or a show's seasons:** Down from the line. The row is
+  entered on this episode, or on the one Play means, and afterwards on the
+  card it was left on. Up returns to the line. Other editions are the next row
+  down. The header stays unless a row below needs the room.
+- **Select:** a card opens its own title page. The episode whose page this is
+  returns focus to Resume or Play.
+- **More:** Mark watched · Favorite · Go to the season or show · File details,
+  as a side panel; tags follow on a film or show. Marking watched returns
+  focus to More. File details is a second panel, and Back from it returns to
+  More.
+- **Return:** the card that opened another page.
+
+### Side panel (`EncorePanel.kt`)
+
+Every Encore picker on a television: Sort, Show, Files, View, Group by, a
+setting's value, and the title page's tracks.
+
+- **Arrival:** the ticked current choice.
+- **Moves:** Up / Down walk the choices.
+- **Panels with several lists** (`Audio · Subtitles · Version`): Left / Right
+  move to the next list, on its ticked choice, and stop at both ends. Up from
+  the first choice reaches the current list's name; Left / Right there change
+  the list, and Down returns to its ticked choice. A list with nothing in it
+  says so and holds focus on its name.
+- **Select:** makes the choice. A plain list then closes; a panel with several
+  lists stays open.
+- **Back:** closes the panel, once, from anywhere in it.
+- **Return:** the control that opened it.
+
+### Search (`SearchScreen.kt`)
+
+- **Arrival:** the field. Coming back to an answered search arrives on the
+  poster that was opened.
+- **Line:** the field, then Clear while there is a query, then the count. Select types
+  in the field; until then every direction leaves it. Right goes to Clear,
+  Down to the results (System), Up to the tab pill (System).
+- **Clear:** empties the field and moves focus to it.
+- **Results:** System. Up from the top row reaches the line.
+- **A search that failed:** focus stays on the field, because the viewer may be
+  typing. Down reaches `Try again`, which returns focus to the field.
+- **Return:** the poster that was opened, with its results. A new query
+  forgets it.
+
+### `View all` rows (`RowScreen.kt`)
+
+- **Arrival:** the first poster, waiting on Back while the page loads.
+- **Return:** the poster that was opened.
 - **Moves:** System.
+
+### Settings (`EncoreSettings.kt`, `SettingsScreen.kt`)
+
+- **Arrival:** the first category, Playback.
+- **Categories:** Up / Down walk them and the pane follows focus. Right or
+  Select enters the pane, on the row last used there or its first. Right from
+  a category with nothing to set, such as About, does nothing. Up from the
+  first goes to the tab pill (System).
+- **Pane:** Up / Down walk the rows. Left goes to the category on screen,
+  whichever is nearest. Entering from the tabs does the same.
+- **Select:** a switch changes in place. A value opens the side panel. A row
+  with only an arrow opens a page or asks a question in the side panel.
+- **Return:** the row that opened the panel or the page.
+
+### Diagnostics (`EncoreSettings.kt`)
+
+- **Arrival:** the first block of facts. Up / Down walk the blocks, and the
+  page scrolls with them. The one action, timing on-device captions, comes last.
+- **Return:** Back goes to Help, on Diagnostics.
 
 ### Live TV's views (`LiveTvScreen.kt`, `LibraryChannelsScreen.kt`, `DvrUi.kt`)
 

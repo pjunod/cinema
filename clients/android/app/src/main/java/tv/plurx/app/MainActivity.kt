@@ -1,5 +1,6 @@
 package tv.plurx.app
 
+import tv.plurx.app.ui.EncoreDiagnostics
 import tv.plurx.app.ui.navigatePrimary
 import tv.plurx.app.ui.openView
 import tv.plurx.app.ui.encoreIcon
@@ -399,8 +400,12 @@ internal fun MainNav(
         // around them itself (ViewerPage); only the rail takes room here.
         tv.plurx.app.ui.LocalShellInsets provides if (encore) marqueeInsets.copy(start = 0.dp) else MarqueeInsets(),
         tv.plurx.app.ui.LocalLiveTvSwitcher provides liveTvSwitcher,
+        tv.plurx.app.ui.LocalEncoreTv provides (encore && television),
+        tv.plurx.app.ui.LocalPageEdge provides if (encore && television) tv.plurx.app.ui.EncoreTvEdge else null,
     ) {
-    NavHost(navController = nav, startDestination = "viewer", modifier = if (encore) Modifier.padding(start = shellStart) else if (marquee) Modifier.padding(
+    // Always this wrapper, so changing layout does not rebuild the pages under it.
+    MaterialTheme(MaterialTheme.colorScheme, if (encore && television) tv.plurx.app.ui.encoreShapes(MaterialTheme.shapes) else MaterialTheme.shapes, if (encore && television) tv.plurx.app.ui.encoreType(MaterialTheme.typography) else MaterialTheme.typography) {
+    NavHost(navController = nav, startDestination = "viewer", modifier = if (encore) Modifier.padding(start = shellStart).then(if (television) tv.plurx.app.ui.EncorePageFocus else Modifier) else if (marquee) Modifier.padding(
         start = shellStart, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
     ).then(if (chromeVisible && formFactor == FormFactor.Compact) Modifier.navigationBarsPadding() else Modifier) else Modifier.padding(
         start = shellStart,
@@ -438,7 +443,19 @@ internal fun MainNav(
             }
         }
         composable("home") { entry ->
-            ViewerPage(nav, entry, behindBar = true) {
+            // Plays the featured title from where it was left, or from its start.
+            fun playFeatured(id: Long, startOver: Boolean) {
+                val owner = entry.id
+                val authorization = Session.playbackAuthorization()
+                dvrScope.launch {
+                    val target = try { vm.homePlayback(id, startOver) } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled } catch (_: Exception) { null }
+                    if (nav.currentBackStackEntry?.id == owner && Session.playbackAuthorization() == authorization) {
+                        if (target != null) nav.navigate("player/${target.itemId}/${target.fileId}/${target.startMs}")
+                        else nav.navigate("detail/$id")
+                    }
+                }
+            }
+            ViewerPage(nav, entry, behindBar = true, behindPill = true) {
             HomeScreen(
                 vm = vm,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
@@ -450,17 +467,8 @@ internal fun MainNav(
                 },
                 onOpenRow = { id, title -> nav.navigate("row/$id/${Uri.encode(title)}") },
                 onSearch = { nav.navigate("search") },
-                onPlayFeatured = { id ->
-                    val owner = entry.id
-                    val authorization = Session.playbackAuthorization()
-                    dvrScope.launch {
-                        val target = try { vm.homePlayback(id) } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled } catch (_: Exception) { null }
-                        if (nav.currentBackStackEntry?.id == owner && Session.playbackAuthorization() == authorization) {
-                            if (target != null) nav.navigate("player/${target.itemId}/${target.fileId}/${target.startMs}")
-                            else nav.navigate("detail/$id")
-                        }
-                    }
-                },
+                onPlayFeatured = { id -> playFeatured(id, startOver = false) },
+                onStartOverFeatured = { id -> playFeatured(id, startOver = true) },
                 onOpenDownloads = { nav.navigate("downloads") },
                 onOpenSettings = { nav.navigate("settings") },
                 onOpenLiveTv = { nav.navigate("live-tv") },
@@ -517,7 +525,7 @@ internal fun MainNav(
             tv.plurx.app.ui.DETAIL_ROUTE,
             arguments = listOf(navArgument("id") { type = NavType.LongType }),
         ) { entry ->
-            ViewerPage(nav, entry, behindBar = true) {
+            ViewerPage(nav, entry, behindBar = true, behindPill = encore && television) {
             DetailScreen(
                 vm = vm,
                 itemId = entry.arguments!!.getLong("id"),
@@ -595,6 +603,7 @@ internal fun MainNav(
                 onOpenLiveTvSettings = { nav.navigate("live-tv-settings") },
                 onOpenSharing = { nav.navigate("sharing-settings") },
                 onOpenRemotes = { nav.navigate("remote-devices") },
+                onOpenDiagnostics = { nav.navigate("settings-diagnostics") },
             )
             }
         }
@@ -680,6 +689,7 @@ internal fun MainNav(
             }
         }
         composable("remote-devices") { entry -> ViewerPage(nav, entry) { RemoteDeviceSettings(remote) { back(entry) } } }
+        composable("settings-diagnostics") { entry -> ViewerPage(nav, entry, behindBar = true) { EncoreDiagnostics(vm.origin) } }
         composable("live-tv-settings") { entry ->
             ViewerPage(nav, entry) {
             LiveTvSettingsScreen(origin = vm.origin, onBack = { back(entry) })
@@ -776,6 +786,7 @@ internal fun MainNav(
             )
             }
         }
+    }
     }
     }
     MeridianChrome(chromeVisible && meridian, formFactor, selectedPrimary, destinations, home.libraries,
