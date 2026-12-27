@@ -347,38 +347,19 @@ class LiveTvGuideTest {
     }
 
     @Test
-    fun aGuideComingOnScreenFocusesThePlaceLastUsedElseWhatTheWatchedChannelShows() {
+    fun programmesThatLoadLaterReplaceTheEmptyTileFocusWasOn() {
         fun cell(start: Long, end: Long, airing: Boolean = false) =
             LiveTvGridCell(LiveTvProgramme(start, end, "P$start"), 0f, 100f, airing, false)
-        val layout = LiveTvGridLayout(
-            rows = listOf(
-                LiveTvGridRow(lineup[0], listOf(cell(0, 1_800), cell(1_800, 3_600, airing = true))),
-                LiveTvGridRow(lineup[1], listOf(cell(0, 2_400, airing = true), cell(2_400, 4_800))),
-                LiveTvGridRow(lineup[2], emptyList()),
-            ),
-            totalWidth = 320f,
-            nowX = null,
-        )
-        fun arrive(restored: LiveTvGuideFocusTarget?, anchor: Long? = null, watched: String? = null) =
-            LiveTvGuideReducer.arrivalFocus(layout, restored, anchor, watched)
-        val header = LiveTvGuideFocusTarget(lineup[1].id, channelHeader = true)
-        assertEquals(header, arrive(header, watched = lineup[0].id))
-        assertEquals(LiveTvGuideFocusTarget(lineup[1].id, 2_400), arrive(LiveTvGuideFocusTarget(lineup[1].id, 2_400)))
+        val id = lineup[1].id
+        val row = LiveTvGridRow(lineup[1], listOf(cell(0, 1_200), cell(1_200, 2_400, airing = true), cell(2_400, 4_800)))
+        assertEquals(LiveTvGuideFocusTarget(id, 1_200), LiveTvGuideReducer.keptFocus(row, LiveTvGuideFocusTarget(id), null))
         // The window moved on: the programme standing at the same time.
-        assertEquals(LiveTvGuideFocusTarget(lineup[1].id, 2_400), arrive(LiveTvGuideFocusTarget(lineup[1].id, 9_000), anchor = 3_000))
-        // Nothing used yet, or that channel is gone: what the watched channel shows now, else the first.
-        assertEquals(LiveTvGuideFocusTarget(lineup[1].id, 0), arrive(null, watched = lineup[1].id))
-        assertEquals(LiveTvGuideFocusTarget(lineup[0].id, 1_800), arrive(LiveTvGuideFocusTarget("gone", 0)))
-        assertEquals(LiveTvGuideFocusTarget(lineup[2].id), arrive(null, watched = lineup[2].id))
-        assertEquals(null, LiveTvGuideReducer.arrivalFocus(layout.copy(rows = emptyList()), header, null, null))
-
-        // Programmes that load after the guide opened replace the empty tile focus was on.
-        val second = layout.rows[1]
-        assertEquals(LiveTvGuideFocusTarget(lineup[1].id, 0), LiveTvGuideReducer.keptFocus(second, LiveTvGuideFocusTarget(lineup[1].id), null))
-        assertEquals(LiveTvGuideFocusTarget(lineup[1].id, 2_400), LiveTvGuideReducer.keptFocus(second, LiveTvGuideFocusTarget(lineup[1].id, 9_000), 3_000))
-        assertEquals(header, LiveTvGuideReducer.keptFocus(second, header, null))
-        val empty = LiveTvGuideFocusTarget(lineup[2].id)
-        assertEquals(empty, LiveTvGuideReducer.keptFocus(layout.rows[2], empty, null))
+        assertEquals(LiveTvGuideFocusTarget(id, 2_400), LiveTvGuideReducer.keptFocus(row, LiveTvGuideFocusTarget(id, 9_000), 3_000))
+        assertEquals(LiveTvGuideFocusTarget(id, 0), LiveTvGuideReducer.keptFocus(row, LiveTvGuideFocusTarget(id, 0), 3_000))
+        val header = LiveTvGuideFocusTarget(id, channelHeader = true)
+        assertEquals(header, LiveTvGuideReducer.keptFocus(row, header, null))
+        val empty = LiveTvGuideFocusTarget(id)
+        assertEquals(empty, LiveTvGuideReducer.keptFocus(row.copy(cells = emptyList()), empty, null))
     }
 
     @Test

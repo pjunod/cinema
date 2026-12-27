@@ -43,6 +43,9 @@ final class RemoteNavigationCoordinator: ObservableObject {
         didSet { refreshViewerNavigationFocusRequest() }
     }
     @Published private(set) var viewerNavigationFocusRequested = false
+    /// Back on a tab's first page where the app draws its own tabs: they take focus.
+    @Published private(set) var tabFocusRevision = 0
+    func focusTabs() { tabFocusRevision += 1 }
     let activity = RemoteNavigationActivity()
     @Published private(set) var focusRequestRevision: UInt64 = 1
     @Published private(set) var contextRevision: UInt64 = 1
@@ -124,6 +127,8 @@ final class RemoteNavigationCoordinator: ObservableObject {
         case .sharedLibraries: return "library:shared"
         case .sharedLibrary(let library, let parent, _): return "library:shared:" + library.id + ":" + (parent?.itemId ?? "root")
         case .sharedItem(let reference, _): return "item:shared:" + [reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId].joined(separator: "|")
+        // The same surfaces are restricted when they are a tab's own root.
+        case .page: return "restricted"
         }
     }
     var rootScope: String {
@@ -133,10 +138,21 @@ final class RemoteNavigationCoordinator: ObservableObject {
         case .libraries: return "libraries"
         case .search: return "search"
         case .liveTv: return "live-tv"
+        case .movies, .shows: return EncoreNavigation.libraryScope(selectedTab)
         default: return "restricted"
         }
     }
+    /// A Live TV view asked for from outside the page (Encore on television
+    /// keeps Recordings and Channels there). The page takes it when it appears.
+    @Published var requestedLiveView: LiveTvBrowseView?
     var hasOwnedModal: Bool { modal != nil }
+    /// Where the control that opened the current modal was drawn, for a panel
+    /// that attaches itself to it.
+    var modalOpenerFrame: CGRect? {
+        guard let modal, let opener = modal.returnFocus,
+              let frame = entries[modal.parent]?[opener]?.frame, !frame.isEmpty else { return nil }
+        return frame
+    }
     var ownedModalIdentity: UUID? { modal?.id }
     @Published private(set) var requestedPlaybackItem: Int?
     /// Open a title and play it. The phone remote checks for a restricted
@@ -295,6 +311,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         restoredFocus.removeAll()
         liveScopes.removeAll()
         requestedPlaybackItem = nil
+        requestedLiveView = nil
         destinations.removeAll()
         paths.removeAll()
         presentations.removeAll()

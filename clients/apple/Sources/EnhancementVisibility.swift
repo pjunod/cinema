@@ -132,13 +132,15 @@ struct FactRowView: View {
 
 struct RowHeading: View {
     @Environment(\.marqueeTV) private var marqueeTV
+    @Environment(\.encoreLayout) private var encoreLayout
     let text: String
 
     var body: some View {
         Text(text.uppercased())
             .font(.system(size: MarqueeTVType.size(FactMetrics.labelSize, marquee: marqueeTV), weight: .bold, design: .rounded))
             .tracking(1.2)
-            .foregroundStyle(Palette.accent.opacity(0.9))
+            // Encore keeps amber for progress and the selected tab.
+            .foregroundStyle(marqueeTV && encoreLayout ? Palette.muted : Palette.accent.opacity(0.9))
             .accessibilityAddTraits(.isHeader)
     }
 }

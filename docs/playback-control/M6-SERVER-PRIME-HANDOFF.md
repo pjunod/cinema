@@ -177,6 +177,16 @@ current playback pointer still names the same owner, epoch, session and user.
 That is a media capability, not a second control authority: status, delete and
 control continue to honor the publication fence.
 
+**Correction, 2026-12-26.** Control exchanges no longer wait for the
+fence on a committed successor. The predecessor drains for ten seconds after
+every commit, and longer when its end cannot be projected; the viewer watches
+the successor throughout, and refusing its control left a pause, a seek or the
+end of playback unheard. The same marker-and-pointer proof now admits the
+exchange (`authorize_control_exchange`). Everything else keeps the fence:
+takeover, delete, the quality-intent and quality-schedule endpoints, and the
+next preparation, which the control exchange neither offers nor starts until
+the handoff has settled. It answers `staging` for one it is holding.
+
 `renew_media_sessions` and `owned_media_sessions` now use the live preparation
 ledger predicate rather than the sentinel as their definition of staged. That
 keeps a committed successor renewable and discoverable by the publication

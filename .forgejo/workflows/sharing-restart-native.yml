@@ -57,21 +57,40 @@ jobs:
           # The launcher makes the same private network the test will use.
           scripts/sharing-restart-native "$HOME/cc-probe"
           rm -- "$HOME/cc-probe"
-      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # The guest has no rustup, and the fleet's proxy refuses sh.rustup.rs, which
+      # the usual toolchain action downloads from. static.rust-lang.org is allowed.
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        env:
+          RUSTUP_SHA256: 20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c
+        run: |
+          set -euo pipefail
+          installer="$HOME/rustup-init"
+          curl -fsSL --retry 3 --max-time 300 -o "$installer" \
+            https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+          printf '%s  %s\n' "$RUSTUP_SHA256" "$installer" | sha256sum -c -
+          chmod 0755 "$installer"
+          "$installer" -y --no-modify-path --profile minimal --default-toolchain none
+          rm -- "$installer"
+          cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
+          # Installs exactly what rust-toolchain.toml names.
+          "$cargo_bin/rustup" toolchain install --no-self-update
+          "$cargo_bin/cargo" --version
       - name: Unpack the pinned FFmpeg the daemon needs to start
         shell: bash
         env:
           FFMPEG_SHA256: b86dc023c64a5a9a410e6e3a938a970460214fae78f31c1553c9f88f1c289b6a
         run: |
           set -euo pipefail
-          tools="$HOME/ffmpeg"
-          mkdir -- "$tools"
-          curl -fsSL --retry 3 --max-time 300 -o "$tools/ffmpeg.tar.xz" \
+          ffmpeg_dir="$HOME/ffmpeg"
+          mkdir -- "$ffmpeg_dir"
+          curl -fsSL --retry 3 --max-time 300 -o "$ffmpeg_dir/ffmpeg.tar.xz" \
             https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-1/jellyfin-ffmpeg_8.1.3-1_portable_linux64-gpl.tar.xz
-          printf '%s  %s\n' "$FFMPEG_SHA256" "$tools/ffmpeg.tar.xz" | sha256sum -c -
-          tar -xJf "$tools/ffmpeg.tar.xz" -C "$tools" ffmpeg ffprobe
-          "$tools/ffmpeg" -hide_banner -version > /dev/null
-          printf 'PLURX_FFMPEG=%s\nPLURX_FFPROBE=%s\n' "$tools/ffmpeg" "$tools/ffprobe" >> "$GITHUB_ENV"
+          printf '%s  %s\n' "$FFMPEG_SHA256" "$ffmpeg_dir/ffmpeg.tar.xz" | sha256sum -c -
+          tar -xJf "$ffmpeg_dir/ffmpeg.tar.xz" -C "$ffmpeg_dir" ffmpeg ffprobe
+          "$ffmpeg_dir/ffmpeg" -hide_banner -version > /dev/null
+          printf 'PLURX_FFMPEG=%s\nPLURX_FFPROBE=%s\n' "$ffmpeg_dir/ffmpeg" "$ffmpeg_dir/ffprobe" >> "$GITHUB_ENV"
       - name: Prove pairing and rotation survive separate daemon restarts
         shell: bash
         run: |

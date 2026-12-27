@@ -655,10 +655,9 @@ pub struct NetworkShare {
     pub ts_fqdn: String,
     pub invite_url: String,
 }
+pub(crate) const INVITE_URL_PREFIX: &str = "https://login.tailscale.com/admin/invite/";
 pub fn validate_network_invite_url(value: &str) -> Result<(), StoreError> {
-    let code = value
-        .strip_prefix("https://login.tailscale.com/admin/invite/")
-        .ok_or_else(invalid)?;
+    let code = value.strip_prefix(INVITE_URL_PREFIX).ok_or_else(invalid)?;
     if code.is_empty()
         || code.len() > 256
         || !code

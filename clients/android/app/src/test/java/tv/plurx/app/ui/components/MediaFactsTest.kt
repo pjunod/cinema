@@ -21,7 +21,7 @@ class MediaFactsTest {
         assertEquals(
             listOf(
                 LabelledFact("HEVC", "codec"),
-                LabelledFact("3840×2160", "2160P"),
+                LabelledFact("3840×2160", "4K"),
                 LabelledFact("HDR10", "dynamic range"),
                 LabelledFact("10-bit", "depth"),
                 LabelledFact("58.4 Mbps", "bitrate"),
@@ -210,7 +210,7 @@ class MediaFactsTest {
 
         val facts = playerMediaFacts(file, audio)
 
-        assertEquals(listOf("1080P", "Dolby Vision P8", "ATMOS 7.1"), facts.map { it.label })
+        assertEquals(listOf("1080p", "Dolby Vision P8", "ATMOS 7.1"), facts.map { it.label })
         assertEquals(
             listOf(MediaFactKind.Resolution, MediaFactKind.DynamicRange, MediaFactKind.Audio),
             facts.map { it.kind },
@@ -228,14 +228,14 @@ class MediaFactsTest {
         )
 
         assertEquals(
-            listOf("2160P", "HEVC", "SDR"),
+            listOf("4K", "HEVC", "SDR"),
             detailMediaFacts(file).map { it.label },
         )
     }
 
     @Test
     fun lightweightItemResolutionUsesTheSameTechnicalBadgeVocabulary() {
-        assertEquals("2160P", itemResolutionFact(2_160)?.label)
+        assertEquals("4K", itemResolutionFact(2_160)?.label)
         assertEquals(MediaFactKind.Resolution, itemResolutionFact(2_160)?.kind)
     }
 

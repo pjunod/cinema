@@ -17,7 +17,7 @@ map per TV screen. Marquee's own screens carry theirs beside the code:
 | Library grid, player, Live TV | below | below |
 
 The screens below are shared with Standard and Meridian, so their focus is the
-same in every layout. "System" means the code sets nothing and the platform's
+same in those three. Encore has [its own maps](ENCORE-TV-FOCUS-MAPS.md). "System" means the code sets nothing and the platform's
 focus engine decides; those moves need a remote to confirm.
 
 ## 1. tvOS
@@ -101,8 +101,8 @@ focus engine decides; those moves need a remote to confirm.
 
 ### Live TV (`livetv/LiveTvScreen.kt`, `livetv/LiveTvGuideUi.kt`)
 
-- **Arrival:** the first or last-used channel in On now; System in Guide,
-  except when full screen closes: the programme last used.
+- **Arrival:** the first or last-used channel in On now; in Guide, the
+  programme last used, else what the watched channel shows now.
 - **Toolbar:** Leave · Stop · On now · Guide · Recordings · Recording activity
   · Favorites · Search · Layout · More.
 - **Guide:** the app routes the arrows; Up from the first row goes to the Guide
@@ -118,15 +118,17 @@ a focus rule in the [design reference](UI-DESIGN-REFERENCE.md) §3. Each was
 then walked with a remote on 2026-12-26, on `main` at `d2c1d4fc7`: Android TV
 on an emulator (a phone image in television mode, 1920×1080), Apple TV on a
 simulator, both against fixture servers. No television hardware was used. All
-of it is code every layout shares, so the fixes apply to every layout.
+of it is code Standard, Meridian and Marquee share, so the fixes apply to all
+three. Encore reached `main` meanwhile with its own fix for three of these; its
+fix was kept, and the same remote tests were run on the merged code.
 
 | Screen | What the code suggested | Rule | Result |
 |---|---|---|---|
-| Android library | Coming back from a title lands on Back, not on that title | 5 | Reproduced in the grid and in Rows; **fixed** |
+| Android library | Coming back from a title lands on Back, not on that title | 5 | Reproduced in the grid and in Rows; **fixed** by the Encore change |
 | Android player | The pending-enhancement chip cannot be reached with the arrows | 2 | Reproduced; **fixed** |
-| Android guide | Coming back from full screen requests no focus | 5 | Reproduced, nothing had focus; **fixed** |
+| Android guide | Coming back from full screen requests no focus | 5 | Reproduced, nothing had focus; **fixed** by the Encore change |
 | Android full screen | Closing More lands on Guide, not More | 5 | Reproduced; **fixed** |
-| Android full screen | Opening straight into the guide requests no focus | 1 | Reproduced, nothing had focus; **fixed** |
+| Android full screen | Opening straight into the guide requests no focus | 1 | Reproduced, nothing had focus; **fixed** by the Encore change |
 | Android full-screen guide | Its Close and paging chips look unreachable from the grid | 2 | **Not reproduced**: Up from the first row reaches Guide, Left from there the paging chips, and Up or Right from those Close. A test now holds this |
 | tvOS Libraries, grid, Live TV | No default focus is set, so the start is System | 1 | Reproduced on Libraries (Shared with you or Group by), on Live TV (the On now button) and in a library in Rows (View); **fixed**. **Not reproduced** in the grid, which starts on the first title |
 | tvOS library | Back on Clear filters or Retry leaves the library in one press | 3 | Reproduced for both; **fixed** |

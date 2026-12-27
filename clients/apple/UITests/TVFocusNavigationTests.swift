@@ -12,7 +12,7 @@ final class TVFocusNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(includeShows: true, homeTitles: true, guideChannelCount: 12)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin, layout: layout)
+        let app = openSignIn(origin: origin, layout: layout, liveTvView: "list")
         defer { app.terminate() }
         signInToFixture(in: app)
         let name = layout.rawValue
