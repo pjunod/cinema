@@ -159,6 +159,47 @@ def changed_platforms(root: Path, base: str, head: str, *, initial_push: bool = 
     return platforms_for_paths(tuple(paths.rstrip("\0").split("\0")))
 
 
+def last_uploaded_commit(source: Path, state: Path, platform: str, head: str) -> str | None:
+    """The newest commit on ``head``'s history whose build of ``platform`` a store accepted.
+
+    The controller writes one receipt per accepted upload. A receipt for a
+    commit that is not in ``head``'s history (an off-main or rewritten build)
+    says nothing about what main has published, so it is passed over.
+    """
+    uploads = []
+    for path in state.glob(f"cinema-*-{platform}-*.json"):
+        receipt = json.loads(path.read_text())
+        if (receipt.get("app"), receipt.get("platform"), receipt.get("outcome")) == ("cinema", platform, "uploaded"):
+            uploads.append((int(receipt["build"]), receipt["commit"]))
+    for _, commit in sorted(uploads, reverse=True):
+        if subprocess.run(["git", "-C", str(source), "merge-base", "--is-ancestor", commit, head],
+                          stderr=subprocess.DEVNULL).returncode == 0:
+            # Some receipts recorded an abbreviated commit.
+            return git(source, "rev-parse", "--verify", f"{commit}^{{commit}}")
+    return None
+
+
+def unpublished_platforms(source: Path, state: Path, base: str, head: str, *, initial_push: bool) -> list[str]:
+    """Platforms whose release inputs at ``head`` differ from their last upload.
+
+    Runs queue, and each one publishes the main it finds when it starts, not
+    the push that queued it. Comparing that main with the run's own push would
+    find a change again in every run queued before it was uploaded, and submit
+    the same app once per run. The push range decides only for a platform with
+    no upload yet.
+    """
+    pushed = changed_platforms(source, base, head, initial_push=initial_push)
+    platforms = []
+    for platform in ("ios", "tvos", "android"):
+        uploaded = last_uploaded_commit(source, state, platform, head)
+        changed = pushed if uploaded is None else changed_platforms(source, uploaded, head)
+        if platform in changed:
+            platforms.append(platform)
+        elif platform in pushed:
+            print(f"Cinema {platform}: already uploaded from {uploaded}; nothing changed since.", flush=True)
+    return platforms
+
+
 def scope_platforms(root: Path, base: str, head: str) -> list[str]:
     """Platforms whose release inputs changed in the push and that can publish."""
     platforms = changed_platforms(root, base, head, initial_push=os.environ.get("GITHUB_EVENT_NAME") == "push")
@@ -188,9 +229,15 @@ def release(base: str, head: str) -> None:
         # A queued event can publish newer main, but cannot publish an unrelated
         # repository or a history which no longer contains the triggering push.
         subprocess.run(["git", "-C", str(source), "merge-base", "--is-ancestor", head, current], check=True)
-        platforms = changed_platforms(source, base, current, initial_push=os.environ.get("GITHUB_EVENT_NAME") == "push")
+        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+            # Manual recovery names its own baseline, uploaded since or not. The
+            # controller still skips a build number it already submitted.
+            platforms = changed_platforms(source, base, current)
+        else:
+            platforms = unpublished_platforms(source, state, base, current,
+                                              initial_push=os.environ.get("GITHUB_EVENT_NAME") == "push")
         if not platforms:
-            print("No mobile release inputs changed.")
+            print("No mobile release inputs changed since the last upload.")
             return
         platforms = releasable_platforms(source, current, platforms)
         if not platforms:
