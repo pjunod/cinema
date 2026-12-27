@@ -134,6 +134,7 @@ final class PlayerController: ObservableObject {
     /// property with a leaked transcode on the other side of it, and a test
     /// that cannot see the release cannot pin it.
     private let releaseHlsSession: @MainActor (AppModel, String) async -> Void
+    private let displayHDR: DisplayHDRSource
 
     init(
         player: AVPlayer = AVPlayer(),
@@ -179,9 +180,11 @@ final class PlayerController: ObservableObject {
         waitResumeSample: @escaping @MainActor () async -> Void = {
             try? await Task.sleep(for: PlayerController.resumeSampleDelay)
         },
-        displayWakeOwner: DisplayWakeOwner? = nil
+        displayWakeOwner: DisplayWakeOwner? = nil,
+        displayHDR: DisplayHDRSource = DisplayHDRSource()
     ) {
         self.player = player
+        self.displayHDR = displayHDR
         self.makePlayerItem = makePlayerItem
         displayWake = PlaybackDisplayWake(owner: displayWakeOwner)
         self.requestPlaybackDecision = { model, context, selection, quality, initialCapabilities in
@@ -1455,6 +1458,9 @@ final class PlayerController: ObservableObject {
     /// runs. Scoped to one attached item, exactly like `attachmentRecovery`.
     private var blackFrameWatchdog = BlackFrameWatchdog()
     private var establishedHDRRetryAttempted = false
+    private var displayHDRUpgrade = DisplayHDRUpgradeState()
+    private var displayHDRUpgradeTask: Task<Void, Never>?
+    private var displayHDRObservation: [AnyCancellable] = []
     #if os(tvOS)
     private var displaySwitchFailureOwner: ObjectIdentifier?
     #endif
@@ -2047,6 +2053,7 @@ final class PlayerController: ObservableObject {
         attachmentRecovery.opened(at: startMs)
         blackFrameWatchdog.opened()
         establishedHDRRetryAttempted = false
+        startDisplayHDRObservation()
         stallObservation.reset()
         lastUncorroboratedEndMs = nil
         sameDeliveryStallRecovery.reset()
@@ -3972,6 +3979,156 @@ final class PlayerController: ObservableObject {
         deliveredAudioIndex = nil
     }
 
+    // MARK: - Display HDR upgrade
+
+    /// An Apple TV that has just woken can report no HDR for a while, and a
+    /// title opened then is tone-mapped to SDR. Follow the display's answer so
+    /// that title gets its HDR picture once the television is ready.
+    private func startDisplayHDRObservation() {
+        stopDisplayHDRObservation()
+        guard displayHDR.enabled else { return }
+        displayHDRObservation = [
+            AVPlayer.eligibleForHDRPlaybackDidChangeNotification,
+            .AVPlayerAvailableHDRModesDidChange,
+        ].map { name in
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.considerDisplayHDRUpgrade() }
+                }
+        }
+    }
+
+    private func stopDisplayHDRObservation() {
+        displayHDRObservation.removeAll()
+        displayHDRUpgradeTask?.cancel()
+        displayHDRUpgradeTask = nil
+        displayHDRUpgrade = DisplayHDRUpgradeState()
+    }
+
+    /// The choices a fresh decision has to be asked with.
+    private func displayHDRUpgradeRequest() -> DisplayHDRUpgradeState.Request {
+        .init(
+            selection: PrePlaySelection(audioIndex: selectedAudio,
+                                        subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff),
+            quality: selectedHeight.map(Self.initialQuality(height:))
+                ?? (selectedQualityIsOriginal ? .original : .auto)
+        )
+    }
+
+    /// Only ever from an SDR picture of an HDR source, and only when the SDR
+    /// came from the display's answer: a compatibility fallback stays put.
+    private func canUpgradeToDisplayHDR() -> Bool {
+        displayHDR.enabled && started && !displayHDRUpgrade.attempted
+            && DynamicRange.source(hdr: decision?.source?.hdr, hdrFormat: decision?.source?.hdrFormat) != nil
+            && !Self.isHDRDelivery(deliveredRange)
+            && decisionCaps?.display.hdr == false
+            && !forceCompatibilityTranscode && !forceCompatibleHDRBase
+            && player.currentItem != nil && !player.isExternalPlaybackActive && !isPlaybackBlocked
+            && displayHDR.claim().hdr
+    }
+
+    /// Asked when the display's answer changes and whenever a stream change
+    /// settles, so an answer that arrived during an open is not lost.
+    private func considerDisplayHDRUpgrade() {
+        guard displayHDRUpgradeTask == nil, !isChangingStream, canUpgradeToDisplayHDR(),
+              displayHDRUpgrade.mayAsk(displayHDRUpgradeRequest(), claim: displayHDR.claim()),
+              let model, let context = fileContext else { return }
+        let lifecycle = lifecycleGeneration
+        displayHDRUpgradeTask = Task { @MainActor [weak self] in
+            await self?.upgradeToDisplayHDR(model: model, context: context, lifecycle: lifecycle)
+            guard let self, self.isCurrentLifecycle(lifecycle), !Task.isCancelled else { return }
+            self.displayHDRUpgradeTask = nil
+            // A choice, a stream change or a further display answer may have
+            // overtaken that decision, or the request may have failed.
+            self.considerDisplayHDRUpgrade()
+        }
+    }
+
+    /// Ask again with the display's present answer and, only if that delivers
+    /// HDR, replace the stream once at the viewer's position. A refused
+    /// replacement leaves the SDR picture playing.
+    private func upgradeToDisplayHDR(model: AppModel, context: PlaybackFileContext, lifecycle: Int) async {
+        // HDR and Dolby Vision are announced separately. Ask for both at once,
+        // and wait longer each time so a server fault cannot spend every ask.
+        do { try await Task.sleep(for: displayHDR.quiet * (1 << displayHDRUpgrade.asks)) } catch { return }
+        guard isCurrentLifecycle(lifecycle), !isChangingStream, canUpgradeToDisplayHDR() else { return }
+        let principal = Session.shared.playbackAuthorization.generation
+        let asked = displayHDRUpgradeRequest(), attempt = snapshotAttempt()
+        let target = presentationTarget
+        displayHDRUpgrade.asks += 1
+        guard let fresh = try? await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display, operation: {
+            try await Caps.PresentationContext.$target.withValue(target) {
+                try await requestPlaybackDecision(model, context, asked.selection, asked.quality, nil)
+            }
+        }) else { return }
+        await waitForDisplaySwitch()
+        guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
+              Session.shared.playbackAuthorization.generation == principal,
+              !isChangingStream, canUpgradeToDisplayHDR(), asked == displayHDRUpgradeRequest(),
+              attemptStillCurrent(attempt, fence: .displayHDRDecision),
+              fresh.decision.fileId == fileId else { return }
+        guard fresh.caps.display.hdr, Self.isHDRDelivery(fresh.decision.deliveredDynamicRange),
+              !Self.subtitleBurnWouldDiscardHDR(
+                  selectedSubtitle, tracks: fresh.decision.subtitles ?? [],
+                  deliveredRange: fresh.decision.deliveredDynamicRange
+              ) else {
+            displayHDRUpgrade.answered = .init(
+                request: asked,
+                claim: .init(hdr: fresh.caps.display.hdr, dolbyVision: fresh.caps.display.dolbyVision)
+            )
+            return
+        }
+        // Its own task: `stop()` cancels this one, and a half-made replacement
+        // must still settle through the open's own ownership checks.
+        await Task { @MainActor in
+            await installDisplayHDRDecision(fresh, asked: asked, model: model, lifecycle: lifecycle)
+        }.value
+    }
+
+    private func installDisplayHDRDecision(
+        _ fresh: (decision: Decision, caps: DeviceCaps), asked: DisplayHDRUpgradeState.Request,
+        model: AppModel, lifecycle: Int
+    ) async {
+        guard isCurrentLifecycle(lifecycle), !isChangingStream, canUpgradeToDisplayHDR(),
+              asked == displayHDRUpgradeRequest(), let incumbent = player.currentItem else { return }
+        displayHDRUpgrade.attempted = true
+        noteSurfaceLogOnly("display_hdr_upgrade")
+        let previous = decision, previousCaps = decisionCaps
+        let candidate = autoDesiredCandidate, active = autoActiveCandidateId, policy = autoRouteProtocol
+        decision = fresh.decision
+        decisionCaps = fresh.caps
+        autoActiveCandidateId = fresh.decision.qualityCandidateId
+        autoRouteProtocol = fresh.decision.displayAwareAutoProtocol
+        autoDesiredCandidate = asked.quality == .auto && model.displayAwareAuto &&
+            model.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
+            ? Self.initialAutoCandidate(fresh.decision, compatibilityTranscode: forceCompatibilityTranscode) : nil
+        await reopen(at: positionForPlaybackIntent(), captionIncumbent: incumbent, provisionalDecision: true)
+        guard isCurrentLifecycle(lifecycle), player.currentItem === incumbent, !isChangingStream else { return }
+        decision = previous
+        decisionCaps = previousCaps
+        autoDesiredCandidate = standingAutoCandidate(candidate, compatibilityTranscode: forceCompatibilityTranscode)
+        autoActiveCandidateId = active
+        autoRouteProtocol = policy
+        // A seek or quality change queued during the refused create still owns
+        // its turn, against the decision the picture was opened with.
+        if let next = reopenQueue.takePending() {
+            await reopen(at: next.positionMs, intent: next.intent)
+        }
+    }
+
+    /// An item attached during a Match Content switch fails like one the
+    /// television cannot show. Bounded like `PlaybackDisplayCriteria.match`.
+    private func waitForDisplaySwitch() async {
+        #if os(tvOS)
+        let deadline = ContinuousClock.now + .seconds(6)
+        while PlaybackDisplayCriteria.activeManager()?.isDisplayModeSwitchInProgress == true,
+              ContinuousClock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+        #endif
+    }
+
     /// A system hold is over and the transport is still paused: make the
     /// visible intent agree, so the next Play is one ordinary resume — through
     /// the paused-retirement latch and the bounded resume like any other.
@@ -4029,6 +4186,7 @@ final class PlayerController: ObservableObject {
         diagnosticAuthorizationGeneration = nil
         cancelAutoCostCatalogRefresh()
         resetAudioRouteReopen()
+        stopDisplayHDRObservation()
         accessLogSampler.invalidate()
         lastPreparedAccessLogSequence = nil
         effectiveProcessing = nil
@@ -4531,7 +4689,8 @@ final class PlayerController: ObservableObject {
     }
 
     private func reopen(at position: Int, intent: PlayerOpenIntent = .normal,
-                        captionIncumbent: AVPlayerItem? = nil, applied: ((Bool) -> Void)? = nil) async {
+                        captionIncumbent: AVPlayerItem? = nil, provisionalDecision: Bool = false,
+                        applied: ((Bool) -> Void)? = nil) async {
         var attached = false
         defer { applied?(attached) }
         #if os(iOS)
@@ -4569,8 +4728,9 @@ final class PlayerController: ObservableObject {
                sessionId == incumbentSession, !isChangingStream,
                Self.refusalSurfaceOutcome(for: error)?.source != "auth_401_403",
                Self.refusalSurfaceOutcome(for: error)?.source != "media_owner_lost_410" {
-                // A direct route's provisional catalogue must be rolled back
-                // before the viewer's queued request can consult it.
+                // A provisional decision must be rolled back before the
+                // viewer's queued request can consult it.
+                if provisionalDecision { return }
                 if case .routeReopen(let ticket) = intent, ticket.previousSessionId == nil { return }
                 // The failed caption refresh restored the playable incumbent. A
                 // seek or quality change queued during create still owns its turn.
@@ -4622,6 +4782,7 @@ final class PlayerController: ObservableObject {
                 if seekState.markExecuted(generation: seekGeneration, targetMs: next) {
                     beginSeekPresentationMonitor(generation: seekGeneration, targetMs: next)
                 }
+                considerDisplayHDRUpgrade()
                 return
             }
             request = trailing

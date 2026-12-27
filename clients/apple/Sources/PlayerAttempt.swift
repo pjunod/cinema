@@ -244,6 +244,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case directAudioDecision = "direct_audio_decision"
     case directAudioRefusal = "direct_audio_refusal"
     case directAudioCreate = "direct_audio_create"
+    /// The decision asked for because the display gained HDR.
+    case displayHDRDecision = "display_hdr_decision"
 
     /// The epochs this fence depends on — exactly the fields its old
     /// conjunction compared.
@@ -295,6 +297,7 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .directAudioDecision: return [.open, .viewerAction]
         case .directAudioRefusal: return [.viewerAction]
         case .directAudioCreate: return [.viewerAction]
+        case .displayHDRDecision: return [.open]
         }
     }
 
