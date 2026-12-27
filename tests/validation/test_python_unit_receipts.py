@@ -718,6 +718,88 @@ class Case(unittest.TestCase):
                 api.get(unsafe)
         self.assertEqual(len(calls), 1)
 
+    def scripted_api(self, *answers):
+        """A real client whose opener gives these answers, then repeats the last."""
+        api = receipts.API("https://forge.example.test/api/v1", "owner/repo", "fixture-token")
+        calls = []
+        class FakeOpener:
+            def open(self, request, timeout):
+                answer = answers[min(len(calls), len(answers) - 1)]
+                calls.append((request.full_url, timeout))
+                if isinstance(answer, Exception):
+                    raise answer
+                return io.BytesIO(answer)
+        api.opener = FakeOpener()
+        return api, calls
+
+    def test_one_slow_or_dropped_answer_does_not_refuse_the_job(self):
+        import http.client
+        import urllib.error
+        for failure in (TimeoutError("read timed out"), urllib.error.URLError(TimeoutError("connect timed out")),
+                        ConnectionResetError("reset"), http.client.RemoteDisconnected("closed"),
+                        http.client.IncompleteRead(b"partial")):
+            api, calls = self.scripted_api(failure, b'{"id":7}')
+            with self.subTest(failure=repr(failure)), patch("time.sleep") as pause:
+                self.assertEqual(api.get(""), {"id": 7})
+                self.assertEqual((len(calls), api.requests, pause.call_count), (2, 2, 1))
+
+    def test_answers_are_never_retried(self):
+        import ssl
+        import urllib.error
+        def status(code):
+            return urllib.error.HTTPError("https://forge.example.test", code, "reason", {}, io.BytesIO())
+        for answer in (status(403), status(404), status(429), status(500),
+                       urllib.error.URLError(ssl.SSLCertVerificationError("untrusted")),
+                       receipts.ReceiptError("Receipt API redirect refused"),
+                       b"x" * (receipts.MAX_BYTES + 1), b"not json"):
+            api, calls = self.scripted_api(answer, b"{}")
+            with self.subTest(answer=repr(answer)[:60]), patch("time.sleep") as pause:
+                with self.assertRaises((receipts.ReceiptError, ValueError)):
+                    api.get("")
+                self.assertEqual((len(calls), pause.call_count), (1, 0))
+
+    def test_retries_are_bounded_per_request_per_client_and_by_the_request_budget(self):
+        api, calls = self.scripted_api(TimeoutError("down"))
+        sent = []
+        with patch("time.sleep"):
+            for _ in range(5):
+                before = len(calls)
+                with self.assertRaisesRegex(receipts.ReceiptError, "TimeoutError at /repos/owner/repo"):
+                    api.get("")
+                sent.append(len(calls) - before)
+            self.assertEqual(sent, [3, 3, 3, 1, 1])
+            self.assertEqual(api.requests, len(calls))
+            api, calls = self.scripted_api(TimeoutError("down"))
+            api.requests = receipts.MAX_REQUESTS - 1
+            with self.assertRaisesRegex(receipts.ReceiptError, "TimeoutError"):
+                api.get("")
+            with self.assertRaisesRegex(receipts.ReceiptError, "budget exhausted"):
+                api.get("")
+        self.assertEqual(len(calls), 1)
+
+    def test_branch_tip_reads_one_encoded_branch(self):
+        api, calls = self.scripted_api(json.dumps({"name": "codex/a+b", "commit": {"id": OLD}}).encode())
+        self.assertEqual(receipts.branch_tip(api, "codex/a+b"), OLD)
+        self.assertEqual([url for url, _ in calls],
+                         ["https://forge.example.test/api/v1/repos/owner/repo/branches/codex%2Fa%2Bb"])
+        with self.assertRaisesRegex(receipts.ReceiptError, "another branch"):
+            receipts.branch_tip(api, "codex/other")
+        for unsafe in ("/branches/%2E%2E%2Fescape", "/branches/.%2E", "/branches/%2", "/branches/%zz", "/a?b"):
+            with self.subTest(path=unsafe), self.assertRaisesRegex(receipts.ReceiptError, "Unsafe API path"):
+                api.get(unsafe)
+        self.assertEqual(len(calls), 2)
+
+    def test_branch_tip_is_none_only_when_the_forge_says_it_is_missing(self):
+        class FakeAPI:
+            def __init__(self, status):
+                self.status = status
+            def get(self, path):
+                raise receipts.ReceiptHTTPError(self.status, path)
+        self.assertIsNone(receipts.branch_tip(FakeAPI(404), "codex/gone"))
+        for status in (401, 403, 500):
+            with self.subTest(status=status), self.assertRaises(receipts.ReceiptHTTPError):
+                receipts.branch_tip(FakeAPI(status), "codex/gone")
+
     def test_post_success_class_fixture_skip_is_not_silently_green(self):
         events, state = [], journal()
         class Fixture(unittest.TestCase):
@@ -1011,7 +1093,7 @@ class ReceiptHistoryCase(unittest.TestCase):
                     return io.BytesIO(json.dumps(body).encode())
             api = receipts.API("https://forge.example.test/api/v1", "owner/repo", "fixture-token")
             api.opener = Opener()
-            with self.subTest(failure=type(failure).__name__):
+            with self.subTest(failure=type(failure).__name__), patch("time.sleep"):
                 restored, log = self.restore(api)
                 self.assertEqual(restored, ok("test_b", 71, NEW))
                 self.assertIn(f"Run 70: journal not adopted — {type(failure).__name__} at "

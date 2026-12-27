@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 import urllib.parse
@@ -32,6 +33,12 @@ VERSION = 1
 MAX_BYTES = 4 * 1024 * 1024
 MAX_TESTS = 20000
 MAX_PAGES = 20
+MAX_REQUESTS = 200
+# One GET may be sent three times, and one API client may spend six retries in
+# all, so a forge that stays down adds under two minutes to a job.
+GET_TIMEOUT = 15
+GET_ATTEMPTS = 3
+MAX_RETRIES = 6
 SUITES = {"validation": "tests/validation", "operations": "tests/operations"}
 REVIEWED_SKIPS = Path(__file__).resolve().parents[1] / "tests/ci-image-skips.toml"
 JOB_PREFIX = "Python unit receipts"
@@ -118,6 +125,29 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ReceiptError("Receipt API redirect refused")
 
 
+def transient(error):
+    """Whether a GET got no usable answer, so that asking again may get one.
+
+    An HTTP status is an answer, and so is a refused certificate or redirect.
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead))
+
+
+def read_get(opener, request, limit, may_retry=lambda: True):
+    """Read at most `limit` bytes of one GET, retrying only transient failures."""
+    for attempt in range(1, GET_ATTEMPTS + 1):
+        try:
+            with opener.open(request, timeout=GET_TIMEOUT) as response:
+                return response.read(limit)
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == GET_ATTEMPTS or not transient(error) or not may_retry():
+                raise
+        time.sleep(attempt)
+
+
 class API:
     def __init__(self, root, repository, token):
         parsed = urllib.parse.urlsplit(root)
@@ -133,12 +163,22 @@ class API:
         self.token = token
         self.opener = urllib.request.build_opener(NoRedirect())
         self.requests = 0
+        self.retries = 0
+
+    def may_retry(self):
+        """Spend one retry, which is also one request of the budget."""
+        if self.retries >= MAX_RETRIES or self.requests >= MAX_REQUESTS:
+            return False
+        self.retries += 1
+        self.requests += 1
+        return True
 
     def bytes(self, path, query=None):
         self.requests += 1
-        require(self.requests <= 200, "Receipt request budget exhausted")
-        require((path == "" or path.startswith("/")) and ".." not in path
-                and len(path) <= 1024 and re.fullmatch(r"[A-Za-z0-9_./-]*", path),
+        require(self.requests <= MAX_REQUESTS, "Receipt request budget exhausted")
+        require((path == "" or path.startswith("/"))
+                and ".." not in urllib.parse.unquote(path) and len(path) <= 1024
+                and re.fullmatch(r"(?:[A-Za-z0-9_./-]|%[0-9A-F]{2})*", path),
                 "Unsafe API path")
         url = self.root + path
         if query:
@@ -148,8 +188,7 @@ class API:
             "Accept": "application/json",
         })
         try:
-            with self.opener.open(request, timeout=15) as response:
-                data = response.read(MAX_BYTES + 1)
+            data = read_get(self.opener, request, MAX_BYTES + 1, self.may_retry)
         except urllib.error.HTTPError as error:
             # Never include URL query, response body, headers, reason or token.
             raise ReceiptHTTPError(error.code, "/repos/" + self.repository + path) from None
@@ -204,6 +243,18 @@ class API:
             if len(batch) < 50:
                 return items
         raise ReceiptError("Evidence pagination limit reached")
+
+
+def branch_tip(api, branch):
+    """The live commit of one branch, or None when the forge has no such branch."""
+    try:
+        row = api.get("/branches/" + urllib.parse.quote(branch, safe=""))
+    except ReceiptHTTPError as error:
+        if error.status == 404:
+            return None
+        raise
+    require(row["name"] == branch, "Forge answered for another branch")
+    return sha(row["commit"]["id"])
 
 
 def artifact_json(data):
