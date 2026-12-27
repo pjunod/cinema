@@ -10,7 +10,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
@@ -54,8 +55,9 @@ fun RowScreen(
     val formFactor = currentFormFactor()
     val side = formFactor.horizontalPadding()
     val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
-    var shown by remember(rowId) { mutableStateOf<List<Item>>(emptyList()) }
-    var total by remember(rowId) { mutableStateOf(0) }
+    // Kept with the page, so coming back from a title shows the same cards at once.
+    var shown by rememberEntryPresentation("row:shown", rowId) { mutableStateOf<List<Item>>(emptyList()) }
+    var total by rememberEntryPresentation("row:total", rowId) { mutableStateOf(0) }
     var error by remember(rowId) { mutableStateOf<String?>(null) }
     var loading by remember(rowId) { mutableStateOf(true) }
     var retry by remember(rowId) { mutableStateOf(0) }
@@ -74,7 +76,26 @@ fun RowScreen(
             error = e.message ?: "Failed to load"
         }
     }
-    LaunchedEffect(rowId, retry) { loading = true; loadMore(); loading = false }
+    // What was watched since shows on the cards; a refusal leaves them as they were.
+    suspend fun refresh() {
+        try {
+            for (offset in shown.indices step ROW_PAGE) {
+                val fresh = vm.rowItems(rowId, offset, ROW_PAGE).items.associateBy { it.id }
+                shown = shown.map { fresh[it.id] ?: it }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+    // Back to the card that was left, when only the page itself was saved.
+    val itemFocus = rememberItemFocus(rowId)
+    LaunchedEffect(rowId, retry) {
+        if (shown.isNotEmpty() && retry == 0) { loading = false; refresh(); return@LaunchedEffect }
+        loading = true
+        do loadMore() while (error == null && shown.size <= itemFocus.index && shown.size < total)
+        loading = false
+    }
     LaunchedEffect(rowId, grid) {
         snapshotFlow { grid.layoutInfo.visibleItemsInfo.maxOfOrNull { it.index } ?: -1 }.collect { last ->
             if (!loading && error == null && shown.size < total && last >= shown.size - 12) {
@@ -82,11 +103,23 @@ fun RowScreen(
             }
         }
     }
+    // Back is where focus waits while titles load; then a television goes to
+    // the title it left, or the first, unless the viewer has moved.
+    val television = formFactor == FormFactor.Television
+    val direct = television && itemFocus.returning && shown.isNotEmpty()
     val backFocus = remember { FocusRequester() }
-    RequestInitialFocus(backFocus)
+    var backSettled by remember { mutableStateOf(false) }
+    var backFocused by remember { mutableStateOf(false) }
+    RequestInitialFocus(backFocus, enabled = !direct && !itemFocus.settled, onFocusRequested = { backSettled = true })
+    itemFocus.Arrive(shown.map { it.id }, enabled = television && (direct || (backFocused && backSettled)), complete = !loading) { index ->
+        if (grid.layoutInfo.visibleItemsInfo.none { it.index == index }) grid.scrollToItem(index)
+    }
     Column(Modifier.fillMaxSize().navigationBarsPadding()) {
         SafeTopRow(Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side, top = 8.dp)) {
-            TvIconButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) {
+            TvIconButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus).onFocusChanged {
+                if (backFocused && backSettled && !it.isFocused) itemFocus.settled = true
+                backFocused = it.isFocused
+            }) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             Column(Modifier.weight(1f)) {
@@ -111,7 +144,7 @@ fun RowScreen(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
-                items(shown, key = { it.id }) { item -> PosterCard(item, width = posterWidth) { onOpenItem(item.id) } }
+                itemsIndexed(shown, key = { _, item -> item.id }) { index, item -> PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth) { onOpenItem(item.id) } }
             }
         }
     }

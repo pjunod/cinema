@@ -67,6 +67,7 @@ import tv.plurx.app.ui.theme.SurfaceHi
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.foundation.lazy.rememberLazyListState
 import kotlinx.coroutines.launch
@@ -288,11 +289,12 @@ fun MediaRow(
     onViewAll: (() -> Unit)? = null,
     landscape: Boolean = false,
     rowFocusRequester: FocusRequester? = null,
-    /** Where the screen puts focus on arrival. Unlike [rowFocusRequester] it redirects no key press. */
-    arrivalFocusRequester: FocusRequester? = null,
     previousRowFocusRequester: FocusRequester? = null,
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
+    cardModifier: @Composable (Item) -> Modifier = { Modifier },
+    /** A card to scroll to when the row is first drawn, by item id. */
+    revealItem: Long? = null,
     onOpen: (Item) -> Unit,
 ) = MediaCardRow(
     title = title,
@@ -304,10 +306,11 @@ fun MediaRow(
     onViewAll = onViewAll,
     landscape = landscape,
     rowFocusRequester = rowFocusRequester,
-    arrivalFocusRequester = arrivalFocusRequester,
     previousRowFocusRequester = previousRowFocusRequester,
     nextRowFocusRequester = nextRowFocusRequester,
     remoteKey = remoteKey,
+    cardModifier = cardModifier,
+    revealKey = revealItem?.toString(),
     onOpen = onOpen,
 )
 
@@ -329,14 +332,14 @@ internal fun <T> MediaCardRow(
     onViewAll: (() -> Unit)? = null,
     landscape: Boolean = false,
     rowFocusRequester: FocusRequester? = null,
-    /** Where the screen puts focus on arrival. Unlike [rowFocusRequester] it redirects no key press. */
-    arrivalFocusRequester: FocusRequester? = null,
     previousRowFocusRequester: FocusRequester? = null,
     nextRowFocusRequester: FocusRequester? = null,
     remoteKey: String = title,
     /** Lines under each card's title instead of its year; null keeps the year. */
     captions: ((T) -> List<String>)? = null,
-    cardModifier: (T) -> Modifier = { Modifier },
+    cardModifier: @Composable (T) -> Modifier = { Modifier },
+    /** A card to scroll to when it is named, by its [key]. */
+    revealKey: String? = null,
     onOpen: (T) -> Unit,
 ) {
     if (cards.isEmpty()) return
@@ -345,6 +348,10 @@ internal fun <T> MediaCardRow(
     val remotePrefix = "row:" + remoteKey + ":item"
     val remoteRowState = rememberLazyListState()
     val remoteScope = rememberCoroutineScope()
+    LaunchedEffect(revealKey) {
+        val index = if (revealKey == null) -1 else cards.indexOfFirst { key(it) == revealKey }
+        if (index >= 0 && remoteRowState.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteRowState.scrollToItem(index)
+    }
     RemoteRealizer { wanted ->
         val index = cards.indexOfFirst { remotePrefix + ":" + key(it) == wanted }
         if (index >= 0) remoteScope.launch { remoteRowState.scrollToItem(index) }
@@ -410,7 +417,6 @@ internal fun <T> MediaCardRow(
             modifier = Modifier
                 .testTag(shelfTestTag(title))
                 .then(rowFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
-                .then(arrivalFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
                 // Marquee asks every row to remember its last-focused card
                 // (design reference §3 rule 5); Standard and Meridian keep the
                 // container's own hand-off unchanged.
