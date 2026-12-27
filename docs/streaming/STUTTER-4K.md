@@ -709,8 +709,9 @@ whole path exists to prevent, on the exact browser it exists for, reported by
 Paul within an hour of the deploy. A `stream_rejected` beacon is what it
 leaves in the log.
 
-Both divergences are closed. (Since 2026-12-26 a muxed copy's video has a second
-`trun`, with both `sidx` boxes kept: `PayloadOrder` in `fmp4.rs`.) Each track's
+Both divergences are closed. (Since 2026-12-26 a muxed copy alternates pictures
+and sound at each keyframe, with a `trun` for each piece and both `sidx` boxes
+kept: `PayloadOrder` in `fmp4.rs`.) Each track's
 slices go into the merged `mdat`
 consecutively, so its whole contribution is contiguous and one `trun` with one
 data offset covers it; the `sidx` boxes are ffmpeg's shape byte for byte,

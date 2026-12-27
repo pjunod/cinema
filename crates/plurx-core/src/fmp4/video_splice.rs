@@ -762,7 +762,6 @@ pub(super) fn author_video_fragment(
     }
 
     let mut plan = Plan {
-        second_run_at: None,
         track_id: output.id,
         base_decode_time: decode_start,
         samples: Vec::new(),
@@ -1154,7 +1153,6 @@ mod tests {
         let payload = types.map(|kind| [0, 0, 0, 3, kind << 1, 1, 0x80]);
         let slices = payload.each_ref().map(|nal| &nal[..]);
         let plan = Plan {
-            second_run_at: None,
             track_id: track.id,
             base_decode_time: 1_000,
             samples: [40, 40, 1, 40, 40]
@@ -1267,7 +1265,6 @@ mod tests {
 
     fn fragment(video: &Track) -> Fragment {
         let plan = Plan {
-            second_run_at: None,
             track_id: video.id,
             base_decode_time: 48_000,
             samples: [2_002, 4_004, 1_001]

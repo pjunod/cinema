@@ -134,12 +134,45 @@ pub(super) fn resumes(sealed: &Option<LogicalOutput>, requested: &Option<Logical
     }
 }
 
+/// Whether sealed output has the playlist a request expects. A muxed copy with
+/// an older layout rounded its durations differently, so there the cuts must
+/// agree to within that rounding.
+pub(super) fn same_playlist(
+    sealed: (&Option<LogicalOutput>, &[u8]),
+    requested: (&Option<LogicalOutput>, &[u8]),
+) -> bool {
+    let layout = |logical: &Option<LogicalOutput>| logical.as_ref().and_then(|l| l.copy_layout);
+    if sealed.1 == requested.1 {
+        return true;
+    }
+    if layout(requested.0).is_none() || layout(sealed.0) == layout(requested.0) {
+        return false;
+    }
+    let (Ok(sealed), Ok(requested)) = (
+        std::str::from_utf8(sealed.1),
+        std::str::from_utf8(requested.1),
+    ) else {
+        return false;
+    };
+    let micros = |line: &str| {
+        let value = line.strip_prefix("#EXTINF:")?.strip_suffix(',')?;
+        Some((value.parse::<f64>().ok()? * 1e6).round() as i64)
+    };
+    sealed.lines().count() == requested.lines().count()
+        && sealed.lines().zip(requested.lines()).all(|(old, new)| {
+            old == new
+                || micros(old)
+                    .zip(micros(new))
+                    .is_some_and(|(old, new)| old.abs_diff(new) <= 3)
+        })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum CopyLayout {
     /// Sealed by older servers. mpv lost a segment's sound after a seek.
     AudioFirstV1,
-    SoundAfterFirstPictureV1,
+    SoundAtKeyframesV1,
 }
 
 impl PartialEq for LogicalOutput {
@@ -428,9 +461,7 @@ impl LogicalOutput {
                 .candidate_context
                 .as_ref()
                 .and_then(|c| c.owner_node_id.clone()),
-            copy_layout: encoding
-                .is_none()
-                .then_some(CopyLayout::SoundAfterFirstPictureV1),
+            copy_layout: encoding.is_none().then_some(CopyLayout::SoundAtKeyframesV1),
             production: encoding.map(|e| LogicalProduction {
                 dv_processing: match &e.dv_processing {
                     plurx_core::transcode::dv_processing::DvSelection::Selected(plan) => {
@@ -648,7 +679,10 @@ impl ArtifactManifest {
             && rendition.source.as_ref().is_some_and(|s| {
                 s.unchanged_in_place() && s.object_version() == self.origin.source_version
             })
-            && rendition.playlist.as_slice() == self.origin.playlist.as_slice()
+            && same_playlist(
+                (incoming_logical, &self.origin.playlist),
+                (&rendition.recipe.retained_logical, &rendition.playlist),
+            )
     }
     #[cfg(test)]
     pub(super) fn matches(&self, rendition: &Rendition) -> bool {

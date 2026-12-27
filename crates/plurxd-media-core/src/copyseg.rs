@@ -3443,6 +3443,35 @@ async fn blocking_reserved_write<T: Send + 'static>(
         .map_err(std::io::Error::other)
 }
 
+/// Assert that a muxed copy's fragment sends its sound in groups, each right
+/// behind a keyframe, and count the groups.
+#[cfg(test)]
+pub(crate) fn sound_groups_at_keyframes(
+    fragment: &plurx_core::fmp4::Fragment,
+    video: u32,
+    audio: u32,
+) -> usize {
+    let mut runs: Vec<_> = fragment
+        .tracks
+        .iter()
+        .flat_map(|track| track.runs.iter().map(move |run| (track.track_id, run)))
+        .collect();
+    runs.sort_by_key(|(_, run)| run.data_offset);
+    assert_eq!(runs[0].0, video, "a picture opens the payload");
+    assert_eq!(runs[0].1.data_offset, fragment.mdat_payload.start);
+    let mut groups = 0;
+    for pair in runs.windows(2) {
+        if pair[1].0 == audio {
+            let (track, keyframe) = pair[0];
+            assert_eq!(track, video, "sound follows a picture");
+            assert_eq!(keyframe.samples.len(), 1, "sound follows one picture");
+            assert!(keyframe.samples[0].is_sync(), "that picture is a keyframe");
+            groups += 1;
+        }
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3799,7 +3828,7 @@ mod tests {
     /// The rolling session asks for the copy's sample order itself, so this
     /// reads the order off the segments it published.
     #[tokio::test]
-    async fn a_rolling_copy_publishes_its_sound_after_its_first_picture() {
+    async fn a_rolling_copy_publishes_its_sound_at_each_keyframe() {
         let limits = Limits {
             floor_seconds: 3,
             first_floor_seconds: 1,
@@ -3813,7 +3842,7 @@ mod tests {
             panic!("{outcome:?}");
         };
         let init = std::fs::read(dir.path().join("init.mp4")).expect("init");
-        let mut both = 0;
+        let (mut both, mut groups) = (0, 0);
         for index in 0..counts.segments {
             let mut reader = FragmentReader::new();
             reader.push(&init);
@@ -3835,14 +3864,11 @@ mod tests {
                 panic!("fragment");
             };
             if let (Some(audio), Some(video)) = (fragment.track(audio), fragment.track(video)) {
-                let sound = audio.runs[0].data_offset;
-                assert_eq!(video.runs[0].data_offset, fragment.mdat_payload.start);
-                assert_eq!(video.runs[0].samples.len(), 1);
-                assert!(video.runs[0].data_offset < sound && sound < video.runs[1].data_offset);
                 both += 1;
+                groups += sound_groups_at_keyframes(&fragment, video.track_id, audio.track_id);
             }
         }
-        assert!(both >= 2, "{counts:?}");
+        assert!(both >= 2 && groups > both, "{counts:?} {groups} groups");
     }
 
     #[test]

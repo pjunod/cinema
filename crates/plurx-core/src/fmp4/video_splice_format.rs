@@ -1434,7 +1434,6 @@ mod hdr10_sei_tests {
         let samples = [framed(&irap), framed(&TRAIL.map(hex))];
         let track = init.video().expect("video track");
         let plan = Plan {
-            second_run_at: None,
             track_id: track.id,
             base_decode_time: 0,
             samples: samples

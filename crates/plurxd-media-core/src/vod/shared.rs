@@ -2548,6 +2548,7 @@ impl Shared {
             .map_or(0, |producer| producer.generation_epoch());
         #[cfg(not(target_os = "linux"))]
         let generation_epoch = 0;
+        let playlist = super::plan::recipe_playlist(&recipe, &plan).into_bytes();
         Arc::new(Rendition {
             ephemeral_processing,
             _processed_instance_allowance: processed_instance_allowance,
@@ -2555,7 +2556,7 @@ impl Shared {
             dir,
             recipe,
             source,
-            playlist: plan.playlist().into_bytes(),
+            playlist,
             plan,
             timescale,
             seconds_per_segment,

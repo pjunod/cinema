@@ -1606,7 +1606,10 @@ impl RetainedArtifactRegistry {
                         .get()
                         .is_some_and(|origin| origin.artifact_id == artifact.id))
                     && artifact.logical.is_some()
-                    && artifact.observation.preimage.playlist.as_slice() == probe.playlist))
+                    && super::retained_manifest::same_playlist(
+                        (&artifact.logical, &artifact.observation.preimage.playlist),
+                        (incoming_logical, probe.playlist),
+                    )))
             && probe.attaches_under_source_version(&artifact.source_version))
         .then_some(artifact)
     }
@@ -1887,7 +1890,10 @@ impl RetainedArtifactRegistry {
             || !artifact.durable
             || artifact.logical.is_none()
             || !super::retained_manifest::resumes(&artifact.logical, incoming_logical)
-            || artifact.observation.preimage.playlist.as_slice() != rendition.playlist.as_slice()
+            || !super::retained_manifest::same_playlist(
+                (&artifact.logical, &artifact.observation.preimage.playlist),
+                (incoming_logical, &rendition.playlist),
+            )
             // The collector and validation locks are held here: check in
             // place, so they are never held while queued for a media slot.
             || !rendition.source.as_ref().is_some_and(|source| {
@@ -3803,6 +3809,11 @@ mod tests {
         if let Some(older) = older {
             logical.insert("copy_layout".into(), older.into());
         }
+        // The older build rounded each duration on its own.
+        let older_playlist = rendition.plan.playlist().into_bytes();
+        assert_ne!(older_playlist, rendition.playlist);
+        manifest["origin"]["playlist"] =
+            serde_json::to_value(&older_playlist).expect("older playlist");
         std::fs::write(&path, serde_json::to_vec(&manifest).expect("encode"))
             .expect("manifest of the older build");
         // The older build issued the identity of the manifest it sealed.
@@ -3830,6 +3841,18 @@ mod tests {
             .await
             .expect("the issued session resumes");
         assert!(artifact.logical != requested, "a new viewer needs equality");
+        let same = |requested: &_, playlist: &[u8]| {
+            super::super::retained_manifest::same_playlist(
+                (&artifact.logical, &older_playlist),
+                (requested, playlist),
+            )
+        };
+        assert!(same(&requested, &rendition.playlist));
+        assert!(!same(&artifact.logical, &rendition.playlist));
+        let moved = String::from_utf8(rendition.playlist.clone())
+            .expect("playlist")
+            .replacen("#EXTINF:", "#EXTINF:1", 1);
+        assert!(!same(&requested, moved.as_bytes()), "a moved cut refuses");
         // The shared video of a split copy never had an order to record.
         let split =
             requested.map(super::super::retained_manifest::LogicalOutput::without_soundtrack);

@@ -1582,7 +1582,7 @@ mod tests {
     }
 
     /// The film's video bytes in a materialized segment, in decode order. A
-    /// muxed copy holds its sound between the first picture and the rest.
+    /// muxed copy holds its sound between them, at each keyframe.
     fn video_payload(film: &Film, segment: &[u8]) -> Vec<u8> {
         let fragment = read_segment(film, segment);
         let video = fragment.track(film.video_id).expect("a video track");
@@ -1702,7 +1702,7 @@ mod tests {
         };
         let writes = sink.taken();
         assert_eq!(writes.len(), film.plan.len(), "an entry per plan entry");
-        let mut muxed = 0;
+        let (mut muxed, mut groups) = (0, 0);
         for (offset, (entry, bytes)) in writes.iter().enumerate() {
             assert_eq!(*entry as usize, offset, "entries must arrive in order");
             let fragment = read_segment(&film, bytes);
@@ -1714,16 +1714,18 @@ mod tests {
                 .iter()
                 .find(|track| track.track_id != film.video_id)
                 .expect("the fixture is muxed");
-            let sound = audio.runs[0].data_offset;
-            assert_eq!(video.runs[0].data_offset, fragment.mdat_payload.start);
-            assert_eq!(video.runs[0].samples.len(), 1);
-            assert!(
-                video.runs[0].data_offset < sound && sound < video.runs[1].data_offset,
-                "entry {entry} must send its sound after its first picture"
+            groups += crate::copyseg::sound_groups_at_keyframes(
+                &fragment,
+                video.track_id,
+                audio.track_id,
             );
             muxed += 1;
         }
         assert!(muxed >= 4, "regular and final publication must both run");
+        assert!(
+            groups > muxed,
+            "an entry of several GOPs has several groups"
+        );
         assert_eq!(produced_through, Some(film.plan.len() as u32 - 1));
     }
 

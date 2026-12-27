@@ -848,7 +848,7 @@ mod tests {
                 let video = merged
                     .track(init.video().expect("video").id)
                     .expect("the first cut has pictures");
-                let [picture, rest] = &video.runs[..] else {
+                let [picture, rest, ..] = &video.runs[..] else {
                     panic!("a shared copy's sound splits its pictures");
                 };
                 assert_eq!(picture.data_offset, merged.mdat_payload.start);

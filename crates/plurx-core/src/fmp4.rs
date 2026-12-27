@@ -6045,30 +6045,11 @@ struct Plan {
     base_decode_time: u64,
     samples: Vec<Sample>,
     slices: Vec<Slice>,
-    /// The sample that starts a second `trun`, when [`PayloadOrder`] writes
-    /// another track's samples in between. `None` is one run.
-    second_run_at: Option<usize>,
 }
 
 impl Plan {
     fn byte_len(&self) -> usize {
         self.slices.iter().map(|s| s.output_len).sum()
-    }
-
-    fn is_audio(&self, init: &Init) -> bool {
-        init.track(self.track_id)
-            .is_some_and(|track| track.kind == TrackKind::Audio)
-    }
-
-    /// Samples in the first `trun`.
-    fn opening(&self) -> usize {
-        self.second_run_at.unwrap_or(self.samples.len())
-    }
-
-    /// The samples of each `trun`, in order.
-    fn runs(&self) -> impl Iterator<Item = &[Sample]> {
-        let (opening, rest) = self.samples.split_at(self.opening());
-        std::iter::once(opening).chain((!rest.is_empty()).then_some(rest))
     }
 }
 
@@ -6078,72 +6059,139 @@ impl Plan {
 enum PayloadOrder {
     /// The `moof`'s own order, which puts video first.
     TrackOrder,
-    /// The first picture, then the audio, then the remaining video.
+    /// Each keyframe, then the audio up to the next keyframe, then the other
+    /// pictures up to it.
     ///
     /// A copied segment can hold tens of megabytes of video, and a player
     /// reading it in byte order has no sound for any of it until that video
     /// has arrived, so the audio cannot come last. It cannot come first
-    /// either: after a start position or a seek, FFmpeg's HLS reader discards
-    /// every packet ahead of the first video keyframe, and mpv then played the
-    /// whole first segment without sound.
-    ///
-    /// The reader also discards a first keyframe that decodes before the summed
-    /// `EXTINF` of the segments in front of it, and FFmpeg 8.1 then loses this
-    /// sound too. `SegmentPlan::playlist` rounds each `EXTINF`, so a source
-    /// whose cuts are not on whole microseconds can still meet that.
-    SoundAfterFirstPicture,
+    /// either: after a seek, FFmpeg's HLS reader discards every packet until a
+    /// video keyframe at or past the seek's target, and mpv then played the
+    /// rest of the segment without sound. Any keyframe can be the one it stops
+    /// at, so each one is followed by its own sound.
+    SoundAtKeyframes,
 }
 
-impl PayloadOrder {
-    /// Whether the audio divides the video into two runs. A segment missing
-    /// either track, or holding a single picture, needs no second run.
-    fn splits_video(self, video_samples: usize, audio_samples: usize) -> bool {
-        self == PayloadOrder::SoundAfterFirstPicture && video_samples > 1 && audio_samples > 0
-    }
+/// One `trun`: consecutive samples of one track, contiguous in the `mdat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PayloadRun {
+    track_id: u32,
+    samples: std::ops::Range<usize>,
+    /// Where the `moof` holds this run's data offset, once it is written.
+    offset_slot: usize,
+}
 
-    /// Give the video plan its second run when this order needs one.
-    fn split(self, plans: &mut [Plan], init: &Init) {
-        let audio_samples = plans
-            .iter()
-            .filter(|plan| plan.is_audio(init))
-            .map(|plan| plan.samples.len())
-            .sum();
-        let Some(video) = init.video() else { return };
-        if let Some(plan) = plans.iter_mut().find(|plan| plan.track_id == video.id) {
-            if self.splits_video(plan.samples.len(), audio_samples) {
-                plan.second_run_at = Some(1);
-            }
+impl PayloadRun {
+    fn new(track_id: u32, samples: std::ops::Range<usize>) -> Self {
+        Self {
+            track_id,
+            samples,
+            offset_slot: 0,
         }
     }
+}
 
-    /// Each run as a plan index and its sample range, in the order their
-    /// payloads are written.
-    fn runs<'a>(
-        self,
-        plans: &'a [Plan],
-        init: &'a Init,
-    ) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> + 'a {
-        let picture = init
-            .video()
-            .filter(|_| self == PayloadOrder::SoundAfterFirstPicture)
-            .and_then(|video| plans.iter().position(|plan| plan.track_id == video.id));
-        let whole = move |index: usize| (index, 0..plans[index].samples.len());
-        let sound = move |index: &usize| picture.is_some() && plans[*index].is_audio(init);
-        picture
-            .map(|index| (index, 0..plans[index].opening()))
-            .into_iter()
-            .chain((0..plans.len()).filter(sound).map(whole))
-            .chain(
-                (0..plans.len())
-                    .filter(move |index| Some(*index) != picture && !sound(index))
-                    .map(whole),
-            )
-            .chain(
-                picture
-                    .map(|index| (index, plans[index].opening()..plans[index].samples.len()))
-                    .filter(|(_, range)| !range.is_empty()),
-            )
+/// A track's samples as decode time and whether each is a keyframe.
+fn decode_times<'a>(
+    fragments: impl Iterator<Item = &'a Fragment> + 'a,
+    track_id: u32,
+) -> impl Iterator<Item = (u64, bool)> + 'a {
+    fragments
+        .filter_map(move |fragment| fragment.track(track_id))
+        .flat_map(|track| {
+            track.samples().scan(track.base_decode_time, |at, sample| {
+                let decode = *at;
+                *at = at.saturating_add(u64::from(sample.duration));
+                Some((decode, sample.is_sync()))
+            })
+        })
+}
+
+/// Emit the runs of [`PayloadOrder::SoundAtKeyframes`] in payload order. The
+/// size budget counts them with this same walk. Returns false, emitting
+/// nothing, for a segment without both a picture and sound.
+///
+/// A keyframe within half a second of both its group's start and the next
+/// keyframe joins that group, so all-intra video does not get a `trun` per
+/// picture. A reader that stops there still finds sound within a second.
+fn interleave_at_keyframes<'a>(
+    fragments: impl Iterator<Item = &'a Fragment> + Clone + 'a,
+    init: &Init,
+    mut emit: impl FnMut(PayloadRun) -> Result<(), Fmp4Error>,
+) -> Result<bool, Fmp4Error> {
+    let Some(video) = init.video() else {
+        return Ok(false);
+    };
+    let times = |id| decode_times(fragments.clone(), id);
+    let pictures = times(video.id).count();
+    let mut sound: Vec<_> = init
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Audio)
+        .map(|track| (track, times(track.id).peekable(), 0usize))
+        .filter_map(|(track, mut samples, at)| {
+            samples.peek().is_some().then_some((track, samples, at))
+        })
+        .collect();
+    let Some((mut opened, _)) = times(video.id).next().filter(|_| !sound.is_empty()) else {
+        return Ok(false);
+    };
+    let mut keyframes = times(video.id)
+        .enumerate()
+        .skip(1)
+        .filter(|(_, (_, sync))| *sync)
+        .peekable();
+    let half_second = u64::from(video.timescale / 2);
+    let mut first = 0;
+    loop {
+        let next = loop {
+            let Some((index, (at, _))) = keyframes.next() else {
+                break None;
+            };
+            let far = |later: u64, earlier| later.saturating_sub(earlier) >= half_second;
+            if far(at, opened) || keyframes.peek().is_none_or(|(_, (then, _))| far(*then, at)) {
+                break Some((index, at));
+            }
+        };
+        emit(PayloadRun::new(video.id, first..first + 1))?;
+        for (track, samples, at) in &mut sound {
+            let from = *at;
+            while samples
+                .next_if(|(decode, _)| {
+                    next.is_none_or(|(_, end)| {
+                        u128::from(*decode) * u128::from(video.timescale)
+                            < u128::from(end) * u128::from(track.timescale)
+                    })
+                })
+                .is_some()
+            {
+                *at += 1;
+            }
+            if *at > from {
+                emit(PayloadRun::new(track.id, from..*at))?;
+            }
+        }
+        let end = next.map_or(pictures, |(index, _)| index);
+        if end > first + 1 {
+            emit(PayloadRun::new(video.id, first + 1..end))?;
+        }
+        let Some((index, at)) = next else { break };
+        (first, opened) = (index, at);
     }
+    for track in &init.tracks {
+        let samples = times(track.id).count();
+        if track.id != video.id && track.kind != TrackKind::Audio && samples > 0 {
+            emit(PayloadRun::new(track.id, 0..samples))?;
+        }
+    }
+    Ok(true)
+}
+
+/// One run per plan, in plan order.
+fn whole_runs(plans: &[Plan]) -> impl Iterator<Item = PayloadRun> + '_ {
+    plans
+        .iter()
+        .map(|plan| PayloadRun::new(plan.track_id, 0..plan.samples.len()))
 }
 
 pub(crate) fn visit_length_prefixed_hevc_nals(
@@ -6375,7 +6423,7 @@ fn write_hevc_sample_without_parameter_sets(
 ///
 /// **The shape is ffmpeg's HLS muxer's shape, deliberately** — `styp`, one
 /// `sidx` per track, `moof` with one `traf` and one `trun` per track, `mdat`.
-/// A muxed copy's video has two `trun`s; see below.
+/// A muxed copy has more `trun`s; see below.
 ///
 /// The first cut of this diverged twice: it omitted the `sidx` boxes (optional
 /// in HLS fMP4, and hls.js's passthrough ignores them) and it wrote one `trun`
@@ -6388,8 +6436,8 @@ fn write_hevc_sample_without_parameter_sets(
 /// So the structural divergence is gone. Each track's samples are written into
 /// the merged `mdat` consecutively, which makes its whole contribution
 /// contiguous and one data offset enough for it. A muxed copy differs in one
-/// place: its video has a second `trun`, because the audio sits between the
-/// first picture and the rest ([`PayloadOrder`]). The `sidx` boxes are
+/// place: its audio and video alternate at each keyframe, with a `trun` for
+/// each piece ([`PayloadOrder`]). The `sidx` boxes are
 /// byte-for-byte the shape ffmpeg writes, `earliest_presentation_time`
 /// included. One sample-level normalization is deliberate: after promotion
 /// puts VPS/SPS/PPS in hvcC, `hvc1`/`dvh1` samples shed those NALs so the
@@ -6483,8 +6531,8 @@ pub(crate) enum MeasuredMergeError {
 }
 
 /// [`merge_retaining`] for a shared library's copy, which also reports how long
-/// the segment presents. Like every copy segmented here, its audio follows the
-/// first picture.
+/// the segment presents. Like every copy segmented here, its audio alternates
+/// with the pictures at each keyframe.
 pub(crate) fn merge_retaining_measured(
     fragments: &[Fragment],
     init: &Init,
@@ -6499,7 +6547,7 @@ pub(crate) fn merge_retaining_measured(
         retain_parameter_sets,
         None,
         Some(&mut duration),
-        PayloadOrder::SoundAfterFirstPicture,
+        PayloadOrder::SoundAtKeyframes,
     )
     .map_err(MeasuredMergeError::Media)?;
     Ok((segment, duration.map_err(MeasuredMergeError::Presentation)?))
@@ -6755,14 +6803,35 @@ fn merge_retaining_inner(
                 base_decode_time: base,
                 samples,
                 slices,
-                second_run_at: None,
             });
         }
     }
     if plans.is_empty() {
         return malformed("no track survived the merge");
     }
-    order.split(&mut plans, init);
+    let mut runs: Vec<PayloadRun> = if let Some(preflight) = &bounded {
+        merge_budget::reserve(preflight.run_count)?
+    } else {
+        Vec::new()
+    };
+    let mut keep = |run| {
+        if bounded.is_some() && runs.len() >= runs.capacity() {
+            return malformed("bounded AVC run inventory exceeds reservation");
+        }
+        runs.push(run);
+        Ok(())
+    };
+    if order == PayloadOrder::TrackOrder
+        || !interleave_at_keyframes(fragments.iter(), init, &mut keep)?
+    {
+        whole_runs(&plans).try_for_each(keep)?;
+    } else {
+        // A track the init does not name is not walked above. The bounded
+        // writer refuses one; elsewhere it is carried as it always was.
+        whole_runs(&plans)
+            .filter(|run| init.track(run.track_id).is_none())
+            .try_for_each(keep)?;
+    }
 
     if let Some(measured) = measured {
         *measured = merged_plan_presentation(&plans, init);
@@ -6777,9 +6846,9 @@ fn merge_retaining_inner(
         Vec::new()
     };
     let mut moof = if let Some(preflight) = &bounded {
-        merge_budget::build_moof_bounded(&plans, sequence, preflight, &mut offset_slots)?
+        merge_budget::build_moof_bounded(&plans, &runs, sequence, preflight, &mut offset_slots)?
     } else {
-        build_moof(&plans, sequence, &mut offset_slots)
+        build_moof_runs(&plans, &runs, sequence, &mut offset_slots)
     };
     let moof_size = moof.len();
 
@@ -6795,18 +6864,36 @@ fn merge_retaining_inner(
 
     // Each run's data is contiguous in the merged mdat, so one data offset
     // addresses all of it. Offset slots follow the moof: by plan, then by run.
+    let run_slices = |run: &PayloadRun| {
+        plans
+            .iter()
+            .find(|plan| plan.track_id == run.track_id)
+            .and_then(|plan| plan.slices.get(run.samples.clone()))
+            .ok_or_else(|| Fmp4Error::Malformed("a payload run names no samples".into()))
+    };
+    let placed: usize = runs.iter().map(|run| run.samples.len()).sum();
+    if placed != plans.iter().map(|plan| plan.samples.len()).sum::<usize>() {
+        return malformed("the payload runs do not cover the segment's samples");
+    }
+    let mut slots = offset_slots.iter();
+    for plan in &plans {
+        for run in runs.iter_mut().filter(|run| run.track_id == plan.track_id) {
+            run.offset_slot = *slots
+                .next()
+                .ok_or_else(|| Fmp4Error::Malformed("a payload run has no data offset".into()))?;
+        }
+    }
     let mut base = 0usize;
-    for (i, range) in order.runs(&plans, init) {
+    for run in &runs {
         let offset = moof_size + 8 + base;
         if offset > i32::MAX as usize {
             return Err(Fmp4Error::Unsupported(
                 "merged segment exceeds a 32-bit trun data offset".into(),
             ));
         }
-        let earlier: usize = plans[..i].iter().map(|plan| plan.runs().count()).sum();
-        let pos = offset_slots[earlier + usize::from(range.start > 0)];
+        let pos = run.offset_slot;
         moof[pos..pos + 4].copy_from_slice(&(offset as u32).to_be_bytes());
-        base += plans[i].slices[range]
+        base += run_slices(run)?
             .iter()
             .map(|slice| slice.output_len)
             .sum::<usize>();
@@ -6862,8 +6949,8 @@ fn merge_retaining_inner(
     out.extend_from_slice(&moof);
     out.extend_from_slice(&(mdat_size as u32).to_be_bytes());
     out.extend_from_slice(b"mdat");
-    for (i, range) in order.runs(&plans, init) {
-        for slice in &plans[i].slices[range] {
+    for run in &runs {
+        for slice in run_slices(run)? {
             let frag = &fragments[slice.fragment];
             let end = slice.start.saturating_add(slice.source_len);
             if end > frag.bytes.len() {
@@ -6989,6 +7076,17 @@ const TRUN_HEADER_BYTES: usize = 20;
 /// Serialize the `moof`, recording where each `trun`'s data offset field
 /// landed so the caller can patch it once the total size is known.
 fn build_moof(plans: &[Plan], sequence: u32, offset_slots: &mut Vec<usize>) -> Vec<u8> {
+    let runs: Vec<_> = whole_runs(plans).collect();
+    build_moof_runs(plans, &runs, sequence, offset_slots)
+}
+
+/// [`build_moof`] with each track's samples divided into the given runs.
+fn build_moof_runs(
+    plans: &[Plan],
+    runs: &[PayloadRun],
+    sequence: u32,
+    offset_slots: &mut Vec<usize>,
+) -> Vec<u8> {
     let mut moof: Vec<u8> = Vec::new();
     moof.extend_from_slice(&[0, 0, 0, 0]); // size, patched at the end
     moof.extend_from_slice(b"moof");
@@ -7014,7 +7112,7 @@ fn build_moof(plans: &[Plan], sequence: u32, offset_slots: &mut Vec<usize>) -> V
         moof.extend_from_slice(&0x0100_0000u32.to_be_bytes());
         moof.extend_from_slice(&plan.base_decode_time.to_be_bytes());
 
-        // ONE trun per traf, or two for a muxed copy's video. Not a style
+        // ONE trun per traf, or one per piece of a muxed copy. Not a style
         // choice: ffmpeg's HLS muxer writes exactly one, and Safari refused
         // segments that had one per source fragment and also no `sidx`. The
         // runs share the whole track's flags and version.
@@ -7022,7 +7120,8 @@ fn build_moof(plans: &[Plan], sequence: u32, offset_slots: &mut Vec<usize>) -> V
         let version = trun_version(&plan.samples);
         let has_cto = flags & 0x0000_0800 != 0;
         let per = if has_cto { 16 } else { 12 };
-        for run in plan.runs() {
+        for run in runs.iter().filter(|run| run.track_id == plan.track_id) {
+            let run = &plan.samples[run.samples.clone()];
             let size = TRUN_HEADER_BYTES + run.len() * per;
             moof.extend_from_slice(&(size as u32).to_be_bytes());
             moof.extend_from_slice(b"trun");
@@ -7879,13 +7978,13 @@ impl Segmenter {
         self
     }
 
-    /// Write each segment's audio straight after its first picture, ahead of
-    /// the remaining video. Every muxed copy that this segmenter cuts does;
+    /// Write each segment's audio beside the pictures it plays with, just after
+    /// each keyframe. Every muxed copy that this segmenter cuts does;
     /// FFmpeg's own HLS muxer keeps its own order. Encoded output keeps track
     /// order, so its bytes and cache keys stand.
-    pub fn sound_after_first_picture(mut self, early: bool) -> Segmenter {
-        self.payload_order = if early {
-            PayloadOrder::SoundAfterFirstPicture
+    pub fn sound_at_keyframes(mut self, interleave: bool) -> Segmenter {
+        self.payload_order = if interleave {
+            PayloadOrder::SoundAtKeyframes
         } else {
             PayloadOrder::TrackOrder
         };

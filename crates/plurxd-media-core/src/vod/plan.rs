@@ -27,7 +27,7 @@ pub(super) fn rendition_key(recipe: &Recipe, identity: &SourceIdentity) -> Strin
     if recipe.encoding.is_none() {
         // The copy pipe maps the first audio stream even when the probe did
         // not record one, so every copy here can hold the reordered payload.
-        hasher.update(b"muxed-copy-sound-after-first-picture-v1\0");
+        hasher.update(b"muxed-copy-sound-at-keyframes-v1\0");
         if copy_has_audio(recipe) {
             // The final muxed segment may now contain audio packets that
             // an older producer discarded after the last video sample.
@@ -156,6 +156,16 @@ pub(super) fn track_durations(
         video_ms,
         audio_ms,
         audio_bits_per_second,
+    }
+}
+
+/// The playlist a rendition of this recipe is served with. Encoded output and
+/// the shared video of a split copy keep theirs, so their sealed bytes match.
+pub(super) fn recipe_playlist(recipe: &Recipe, plan: &SegmentPlan) -> String {
+    if recipe.encoding.is_none() && !recipe.audio_excluded {
+        plan.muxed_copy_playlist()
+    } else {
+        plan.playlist()
     }
 }
 

@@ -104,7 +104,7 @@ pub(super) fn copy_output_bytes(
 }
 
 fn project<'a>(
-    fragments: impl Iterator<Item = &'a Fragment> + Clone,
+    fragments: impl Iterator<Item = &'a Fragment> + Clone + 'a,
     init: &Init,
     limits: MergeMemoryLimits,
     order: PayloadOrder,
@@ -123,8 +123,6 @@ fn project<'a>(
     let mut track_slots = 0;
     let mut plan_count = 0;
     let mut samples = 0usize;
-    let mut video_samples = 0usize;
-    let mut audio_samples = 0usize;
     let mut payload = 0usize;
     let mut moof_bytes = 24usize; // moof header plus mfhd
     for track in &init.tracks {
@@ -178,11 +176,6 @@ fn project<'a>(
                 return Err(exceeded("track count"));
             }
         }
-        if track.kind == TrackKind::Audio {
-            audio_samples = add(audio_samples, track_samples)?;
-        } else if init.video().is_some_and(|video| video.id == track.id) {
-            video_samples = track_samples;
-        }
         if track_samples > 0 {
             plan_count = add(plan_count, 1)?;
             let per = if composition_offsets { 16 } else { 12 };
@@ -197,9 +190,17 @@ fn project<'a>(
         return malformed("no track survived the merge");
     }
     let mut run_count = plan_count;
-    if order.splits_video(video_samples, audio_samples) {
-        run_count = add(run_count, 1)?;
-        moof_bytes = add(moof_bytes, TRUN_HEADER_BYTES)?;
+    if order == PayloadOrder::SoundAtKeyframes {
+        let mut interleaved = 0usize;
+        let split = interleave_at_keyframes(fragments, init, |_| {
+            interleaved = add(interleaved, 1)?;
+            Ok(())
+        })?;
+        if split {
+            let extra = interleaved.checked_sub(plan_count).ok_or_else(overflow)?;
+            run_count = interleaved;
+            moof_bytes = add(moof_bytes, mul(extra, TRUN_HEADER_BYTES)?)?;
+        }
     }
     if moof_bytes > u32::MAX as usize {
         return Err(exceeded("moof size"));
@@ -223,7 +224,10 @@ fn project<'a>(
         )?,
         add(
             mul(samples, add(size_of::<Sample>(), size_of::<Slice>())?)?,
-            add(mul(run_count, size_of::<usize>())?, moof_bytes)?,
+            add(
+                mul(run_count, add(size_of::<usize>(), size_of::<PayloadRun>())?)?,
+                moof_bytes,
+            )?,
         )?,
     )?;
     if workspace > limits.workspace_bytes {
@@ -271,6 +275,7 @@ fn put(out: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), Fmp4Error> {
 /// writes so the builder cannot silently grow its Vec.
 pub(super) fn build_moof_bounded(
     plans: &[Plan],
+    runs: &[PayloadRun],
     sequence: u32,
     preflight: &Preflight,
     offset_slots: &mut Vec<usize>,
@@ -299,7 +304,11 @@ pub(super) fn build_moof_bounded(
         let version = trun_version(&plan.samples);
         let has_cto = flags & 0x0000_0800 != 0;
         let per = if has_cto { 16 } else { 12 };
-        for run in plan.runs() {
+        for run in runs.iter().filter(|run| run.track_id == plan.track_id) {
+            let run = plan
+                .samples
+                .get(run.samples.clone())
+                .ok_or_else(|| exceeded("payload run"))?;
             let size = add(TRUN_HEADER_BYTES, mul(run.len(), per)?)?;
             put(&mut moof, &(size as u32).to_be_bytes(), limit)?;
             put(&mut moof, b"trun", limit)?;
