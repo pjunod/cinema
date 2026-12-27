@@ -2775,14 +2775,16 @@ impl VodServe {
                 });
                 // Encoding a stereo AAC source to AAC keeps its codec and
                 // layout, so a title with several soundtracks keeps the split
-                // and its in-place switching. Any other copy is worth more.
+                // and its in-place switching. Any other copy is worth more,
+                // a proven same-program sibling's included: the split would
+                // play the selected soundtrack's own encode instead.
                 let copy_matters = match &delivery.action {
                     AudioAction::Copy { codec, channels } => {
                         prepared.split_soundtracks.len() == 1 || codec != "aac" || *channels > 2
                     }
                     _ => false,
                 };
-                default.filter(|_| copy_matters && delivery.delivered_index(default) == default)
+                default.filter(|_| copy_matters)
             })
         } else {
             None

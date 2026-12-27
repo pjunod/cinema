@@ -15,6 +15,14 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-11-11 · Scan removed paths:** Owner Claude (Opus 5.5 build, Sonnet 5.5 review fixes). Cinema side of the contract amendment `removed_paths` on branch `claude/scan-removed-paths`: probe-only `POST /api/v1/scan` reports each removed path `gone`/`unknown`/`present`/`retained`, deletes an item whose last file went, never `path_unreadable` for absence, and the connection test advertises `features`. [Wire](../INTEGRATION.md). plurx-core focused tests pass. plurxd (including its HTTP tests) could not be compiled on the 4 GB host (rustc is killed in type-check), so its changes still need a build and test run on a larger host. Not pushed; no PR yet.
 
+## 2026-10-26 · Subtitle completion
+
+- **2026-10-26 · Subtitle completion:** [live status](SUBTITLE-COMPLETION-STATUS.md). Owner Codex /root; [PR #1292](http://forge.lan:3000/noirr/plurx/pulls/1292) batches all caption operations and native delivery. Review and moving-runtime qualification pass; useful captions at 13.3/14.6s on two CPUs. Final gate and landing are tracked on the PR. Paul deploys.
+
+## 2026-10-25 · Progressive subtitle setup repair
+
+- **2026-10-25 · Progressive subtitle setup repair:** [live status](SUBTITLE-SETUP-REPAIR-STATUS.md). Owner Codex /root; [#1283](http://forge.lan:3000/noirr/plurx/pulls/1283) batches `codex/subtitle-setup-repair` to `main`. Install response and setup UX fixes are built locally; FIFO model-test admission is built locally. Adversarial review found no actionable issues; qualification and landing are tracked on the PR.
+
 ## 2026-10-19 · Desktop Compose host controls
 
 - **2026-10-19 · desktop Compose host controls:** native installer correction is

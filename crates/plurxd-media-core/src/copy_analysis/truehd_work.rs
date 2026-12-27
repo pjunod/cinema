@@ -199,7 +199,13 @@ pub(crate) async fn want_soundtrack_reader(
             continue;
         }
         for wait in store
-            .jobs_waiting_for_reader(kind, node, crate::clock::clock_ms())
+            .jobs_waiting_for_reader(
+                kind,
+                node,
+                crate::clock::clock_ms(),
+                // The oldest supported check will do, so no place is kept.
+                &std::collections::BTreeMap::new(),
+            )
             .await?
         {
             if wait.job.supported_payload().is_ok() {

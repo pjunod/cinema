@@ -308,10 +308,10 @@ function activitySetGroupState(group,target){
 function activityRetryCause(group,code,node=null){
   const epoch=ACTIVITY_EPOCH;
   return activityAct(`cause:${group}:${code}`,"Retry requested",async()=>{
-    let retried=0,released=0,existing=0,skipped=0,last=null,calls=0,cursor=null;
+    let retried=0,released=0,superseded=0,existing=0,skipped=0,last=null,calls=0,cursor=null;
     for(;calls<40&&epoch===ACTIVITY_EPOCH;calls++){
       last=await api("/cluster/jobs/retry-cause",{method:"POST",body:{group,code,...(node?{node_id:node}:{}),...(cursor?{cursor}:{})}});
-      retried+=Number(last&&last.retried)||0;released+=Number(last&&last.released)||0;existing+=Number(last&&last.existing)||0;skipped+=Number(last&&last.skipped)||0;
+      retried+=Number(last&&last.retried)||0;released+=Number(last&&last.released)||0;superseded+=Number(last&&last.superseded)||0;existing+=Number(last&&last.existing)||0;skipped+=Number(last&&last.skipped)||0;
       cursor=last&&last.cursor||null;
       if(!last||!last.more||!cursor){calls++;break;}
     }
@@ -319,7 +319,9 @@ function activityRetryCause(group,code,node=null){
     if(!last||calls<=1)return last;
     // A released copy index request is not running again: nothing is queued
     // for it until its title is next played as a copy.
-    const did=[retried||!released?`Retried ${actPlural(retried,"failed job")}`:"",released?`${retried?"released":"Released"} ${actPlural(released,"failed copy index request")}, rebuilt when the title is next played as a copy`:""].filter(Boolean).join("; ");
+    // Nor is a request for an indexing engine no node runs any more: it is
+    // settled as superseded.
+    const did=[retried||!(released||superseded)?`Retried ${actPlural(retried,"failed job")}`:"",released?`${retried?"released":"Released"} ${actPlural(released,"failed copy index request")}, rebuilt when the title is next played as a copy`:"",superseded?`${retried||released?"settled":"Settled"} ${actPlural(superseded,"request")} for a retired indexing engine as superseded`:""].filter(Boolean).join("; ");
     return {note:`${did}${existing?`; ${existing} already had a retry`:""}${skipped?`; ${skipped} skipped`:""}${last.more?"; more remain":""}.`};
   });
 }

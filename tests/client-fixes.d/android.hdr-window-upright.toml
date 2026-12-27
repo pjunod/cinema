@@ -1,9 +1,0 @@
-# An HDR picture on an upright phone was held to SDR brightness where the
-# maker boosts HDR only above a share of the screen (Razr Ultra: half).
-[[fixes]]
-id = "android.hdr-window-upright"
-commits = ["8e461e7f9639197466c8f7e07ee8a7944d948793"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/HdrWindow.kt"
-source_anchor = "internal fun HdrWindowHost("
-test = "clients/android/app/src/test/java/tv/plurx/app/player/HdrWindowTest.kt"
-test_anchor = "fun theWindowIsHdrOnlyWhileAnHdrPictureShows()"

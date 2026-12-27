@@ -1834,6 +1834,41 @@ enum PlayerOpenIntent: Equatable {
     }
 }
 
+/// One title's chance to move from SDR to HDR after its display gains HDR.
+struct DisplayHDRUpgradeState: Equatable {
+    struct Request: Equatable {
+        let selection: PrePlaySelection
+        let quality: PlaybackQuality
+    }
+    struct Answer: Equatable {
+        let request: Request
+        let claim: DisplayHDRSource.Claim
+    }
+    /// Bounds a display or a server that never settles on one answer.
+    static let askLimit = 6
+    /// A replacement was started. There is one per title, whatever became of it.
+    var attempted = false
+    var asks = 0
+    /// What the server last answered with SDR. The same choices are worth
+    /// asking again once the display claims more, such as Dolby Vision.
+    var answered: Answer?
+
+    func mayAsk(_ request: Request, claim: DisplayHDRSource.Claim) -> Bool {
+        asks < Self.askLimit && answered != Answer(request: request, claim: claim)
+    }
+}
+
+/// Where the player reads the display's HDR answer, so a test can change it.
+struct DisplayHDRSource {
+    struct Claim: Equatable {
+        let hdr: Bool
+        let dolbyVision: Bool
+    }
+    var claim: @MainActor () -> Claim = { Caps.displayHDRClaim }
+    var enabled = Caps.isTVOS
+    var quiet: Duration = .milliseconds(AudioRouteReopenState.quietMs)
+}
+
 /// The bound half of a same-session stall reopen: the exact predecessor the
 /// server reads the resolved rung from, plus the request identity that makes a
 /// transport replay of this one recovery idempotent. A ticket is meant to be

@@ -159,6 +159,18 @@ fn x265_params(kind: &str) -> &'static str {
             "keyint=42:min-keyint=1:open-gop=0:bframes=0:scenecut=0:\
              repeat-headers=1:log-level=none"
         }
+        // The open GOPs of a UHD remux: one picture of reorder and leading
+        // pictures at every keyframe.
+        "remux-gop" => {
+            "keyint=42:min-keyint=42:open-gop=1:bframes=3:b-pyramid=0:\
+             scenecut=0:repeat-headers=1:log-level=none"
+        }
+        // The same with a GOP of two pictures: frame 86 is forced to a
+        // keyframe after the one at 84.
+        "short-remux-gop" => {
+            "keyint=42:min-keyint=1:open-gop=1:bframes=3:b-pyramid=0:\
+             scenecut=0:repeat-headers=1:log-level=none"
+        }
         // Different reference structure produces a second encoder-authored,
         // syntactically valid PPS for the multi-description fixture.
         "alternate-pps" => {
@@ -166,6 +178,16 @@ fn x265_params(kind: &str) -> &'static str {
              repeat-headers=1:log-level=none"
         }
         other => panic!("no x265 params for fixture {other}"),
+    }
+}
+
+/// How long the video fixture `kind` runs. Open GOPs with leading pictures
+/// give no clean cut, so a plan over `remux-gop` cuts only at its 15 s
+/// ceiling and needs more than that to have a second entry.
+fn source_seconds(kind: &str) -> u32 {
+    match kind {
+        "remux-gop" => 40,
+        _ => 12,
     }
 }
 
@@ -228,21 +250,16 @@ pub fn source(kind: &str) -> PathBuf {
     let dir = fixture_dir();
     let path = dir.join(format!("{kind}.mkv"));
     let stem = format!("{kind}.mkv");
+    let seconds = source_seconds(kind);
     publish_fixture_if_absent(&path, &stem, |temporary| {
         let mut cmd = Command::new(ffmpeg());
         cmd.args(["-y", "-v", "error"])
-            .args([
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=640x360:rate=24:duration=12",
-            ])
-            .args([
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=12",
-            ]);
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=640x360:rate=24:duration={seconds}"))
+            .args(["-f", "lavfi", "-i"])
+            .arg(format!(
+                "sine=frequency=440:sample_rate=48000:duration={seconds}"
+            ));
         match kind {
             "h264" => {
                 cmd.args(["-c:v", "libx264", "-preset", "ultrafast"])
@@ -266,6 +283,9 @@ pub fn source(kind: &str) -> PathBuf {
                 if kind == "short-gop" {
                     cmd.args(["-forced-idr", "1"])
                         .args(["-force_key_frames", "expr:eq(n,85)"]);
+                }
+                if kind == "short-remux-gop" {
+                    cmd.args(["-force_key_frames", "expr:eq(n,86)"]);
                 }
                 cmd.args(["-c:a", "aac"]);
             }
@@ -309,22 +329,51 @@ pub fn source_with_truehd() -> PathBuf {
 
 /// [`source_with_truehd`] at another rate of the 48 kHz family.
 pub fn source_with_truehd_at(rate: u32) -> PathBuf {
-    let src = source("closed-gop");
     let name = match rate {
         48_000 => "truehd.mkv".to_owned(),
         _ => format!("truehd-{}k.mkv", rate / 1000),
     };
+    truehd_beside("closed-gop", rate, 0, name)
+}
+
+/// 48 kHz TrueHD laid out as on a disc remux: every video keyframe has
+/// leading pictures, and the audio stored after it trails its decode time by
+/// an eighth of a second. Matroska keeps no decode times, so after a seek
+/// ffmpeg guesses the landing keyframe's, and guesses late.
+pub fn source_with_remux_truehd() -> PathBuf {
+    truehd_beside("remux-gop", 48_000, 6000, "truehd-remux.mkv".to_owned())
+}
+
+/// [`source_with_remux_truehd`] with one GOP shorter than the time ffmpeg's
+/// late guess takes to be caught up.
+pub fn source_with_short_gop_remux_truehd() -> PathBuf {
+    let name = "truehd-short-remux.mkv".to_owned();
+    truehd_beside("short-remux-gop", 48_000, 6000, name)
+}
+
+/// The video fixture `video` with a TrueHD track, each unit stored `trail`
+/// samples later than its time would place it. The muxer interleaves by
+/// decode time and stores the presentation time, so moving only the former
+/// changes the order and nothing else.
+fn truehd_beside(video: &str, rate: u32, trail: u32, name: String) -> PathBuf {
+    let src = source(video);
     let path = fixture_dir().join(&name);
     publish_fixture_if_absent(&path, &name, |temporary| {
-        run(Command::new(ffmpeg())
+        let mut command = Command::new(ffmpeg());
+        command
             .args(["-y", "-v", "error", "-i"])
             .arg(&src)
             .args(["-f", "lavfi", "-i"])
-            .arg(format!("sine=frequency=440:sample_rate={rate}:duration=12"))
+            .arg(format!(
+                "sine=frequency=440:sample_rate={rate}:duration={}",
+                source_seconds(video)
+            ))
             .args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy"])
-            .args(["-c:a", "truehd", "-strict", "experimental", "-ac", "2"])
-            .args(["-shortest", "-f", "matroska"])
-            .arg(temporary));
+            .args(["-c:a", "truehd", "-strict", "experimental", "-ac", "2"]);
+        if trail > 0 {
+            command.args(["-bsf:a", &format!("setts=dts=max(0\\,DTS-{trail})")]);
+        }
+        run(command.args(["-shortest", "-f", "matroska"]).arg(temporary));
     });
     path
 }
