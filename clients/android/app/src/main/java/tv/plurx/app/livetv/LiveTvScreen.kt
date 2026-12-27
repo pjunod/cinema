@@ -2784,15 +2784,78 @@ private fun LiveTvOverlay(
         info?.let { LiveTvPlaybackInformation(it, onClosePanel, stripPinned, onToggleStrip, onPin) }
         return
     }
+    val encore = LocalEncoreTv.current
+    val guideFocus = remember { FocusRequester() }
+    val guideGrid: @Composable (Modifier) -> Unit = { at ->
+        BoxWithConstraints(at) {
+            val dimensions = if (encore) encoreGuideDimensions(maxWidth) else LiveTvGridMetrics.forTelevision(maxWidth)
+            val window = remember(guideWindowStart) {
+                LiveTvGuideWindow(
+                    guideWindowStart,
+                    guideWindowStart +
+                        LiveTvGridMetrics.TELEVISION_VISIBLE_SLOTS *
+                        LiveTvGuideReducer.SLOT_SECONDS,
+                )
+            }
+            val grid = remember(guide, neighbours, window, now, dimensions) {
+                LiveTvGuideReducer.gridLayout(
+                    guide = guide,
+                    channels = neighbours,
+                    window = window,
+                    now = now,
+                    pxPerSlot = dimensions.slotWidth.value,
+                )
+            }
+            LiveTvGuideGrid(
+                extraRemoteKeys = if (encore) emptyList() else listOf("live-guide:close"),
+                layout = grid,
+                slots = remember(window) { LiveTvGuideReducer.gridSlots(window) },
+                playingChannelId = channel?.id,
+                dimensions = dimensions,
+                marks = dvr.marks,
+                now = now,
+                paging = LiveTvGuidePaging(
+                    canEarlier = canGuideEarlier,
+                    canLater = canGuideLater,
+                    onEarlier = onGuideEarlier,
+                    onNow = onGuideNow,
+                    onLater = onGuideLater,
+                ),
+                onAiring = onSelect,
+                onFuture = onFuture,
+                dpadNavigation = true,
+                navigationTarget = guideFocusTarget,
+                navigationAnchorTime = guideAnchorTime,
+                onNavigationState = onGuideNavigation,
+                onToolbarBoundary = { if (!encore) guideFocus.requestFocus() },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
     val remoteTune = LocalRemoteLiveTune.current
     val previousChannel = LiveTvGuideReducer.adjacent(neighbours.filter { it.watchable }.map { it.id }, channel?.id, -1)?.let { id -> neighbours.firstOrNull { it.id == id } }
     val nextChannel = LiveTvGuideReducer.adjacent(neighbours.filter { it.watchable }.map { it.id }, channel?.id, 1)?.let { id -> neighbours.firstOrNull { it.id == id } }
+    if (encore) return EncoreLiveTvOverlay(
+        channel = channel, airing = airing, now = now, paused = paused,
+        recording = channel?.let { dvrRecordingContext(dvr, it, airing.now, now) },
+        panel = when { temporaryGuide -> EncoreOverlayPanel.Guide; moreOpen -> EncoreOverlayPanel.More; else -> null },
+        fromInfo = returnToInfo, guide = guideGrid,
+        onTogglePause = onTogglePause, onStop = onStop, onGuide = onGuide, onChannels = onChannels,
+        onInfo = { returnToInfo = false; onInfo() }, onMore = onMore, onDismissMore = onDismissMore,
+        more = buildList {
+            fun choice(key: String, label: String, detail: String? = null, act: () -> Unit) = add(RemoteChoice(key, label, false, detail) { act(); RemoteOutcome.Applied })
+            choice("captions", "Captions", act = onCaptions)
+            previousChannel?.let { choice("previous", "Previous channel", it.title) { onSelect(it) } }
+            nextChannel?.let { choice("next", "Next channel", it.title) { onSelect(it) } }
+            choice("report", "Report a problem") { tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }
+            choice("leave", "Leave Live TV", "Stops the channel", onLeave)
+        },
+    )
     if (!temporaryGuide && !moreOpen) RemoteOrder(buildList {
         add("live-overlay:guide"); add("live-overlay:channels"); add("live-overlay:playing"); add("live-overlay:captions")
         if (previousChannel != null) add("live-overlay:previous")
         if (nextChannel != null) add("live-overlay:next")
     })
-    val guideFocus = remember { FocusRequester() }
     val type = LiveTvTypography.current()
     RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
     Column(
@@ -2876,50 +2939,7 @@ private fun LiveTvOverlay(
                             Text("Close", style = type.primary)
                         }
                     }
-                    BoxWithConstraints(Modifier.weight(1f)) {
-                        val dimensions = if (LocalEncoreTv.current) encoreGuideDimensions(maxWidth) else LiveTvGridMetrics.forTelevision(maxWidth)
-                        val window = remember(guideWindowStart) {
-                            LiveTvGuideWindow(
-                                guideWindowStart,
-                                guideWindowStart +
-                                    LiveTvGridMetrics.TELEVISION_VISIBLE_SLOTS *
-                                    LiveTvGuideReducer.SLOT_SECONDS,
-                            )
-                        }
-                        val grid = remember(guide, neighbours, window, now, dimensions) {
-                            LiveTvGuideReducer.gridLayout(
-                                guide = guide,
-                                channels = neighbours,
-                                window = window,
-                                now = now,
-                                pxPerSlot = dimensions.slotWidth.value,
-                            )
-                        }
-                        LiveTvGuideGrid(
-                            extraRemoteKeys = listOf("live-guide:close"),
-                            layout = grid,
-                            slots = remember(window) { LiveTvGuideReducer.gridSlots(window) },
-                            playingChannelId = channel?.id,
-                            dimensions = dimensions,
-                            marks = dvr.marks,
-                            now = now,
-                            paging = LiveTvGuidePaging(
-                                canEarlier = canGuideEarlier,
-                                canLater = canGuideLater,
-                                onEarlier = onGuideEarlier,
-                                onNow = onGuideNow,
-                                onLater = onGuideLater,
-                            ),
-                            onAiring = onSelect,
-                            onFuture = onFuture,
-                            dpadNavigation = true,
-                            navigationTarget = guideFocusTarget,
-                            navigationAnchorTime = guideAnchorTime,
-                            onNavigationState = onGuideNavigation,
-                            onToolbarBoundary = { guideFocus.requestFocus() },
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                    }
+                    guideGrid(Modifier.weight(1f))
                 }
             }
             LinearProgressIndicator(

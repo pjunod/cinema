@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -21,12 +22,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreHoriz
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.RadioButtonChecked
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +51,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.semantics.Role
@@ -54,17 +63,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import tv.plurx.app.ui.EncoreButton
 import tv.plurx.app.remote.RemoteChoice
+import tv.plurx.app.remote.RemoteOrder
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
+import tv.plurx.app.ui.EncoreButton
 import tv.plurx.app.ui.EncoreChip
 import tv.plurx.app.ui.EncorePanel
 import tv.plurx.app.ui.EncorePanelTab
 import tv.plurx.app.ui.EncoreReadable
+import tv.plurx.app.ui.EncoreTvBottom
+import tv.plurx.app.ui.EncoreTvEdge
 import tv.plurx.app.ui.LiveTvView
 import tv.plurx.app.ui.LocalLiveTvSwitcher
 import tv.plurx.app.ui.components.MarqueeFocusEdge
+import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.encoreDuration
 import tv.plurx.app.ui.encoreFocusFill
 import tv.plurx.app.ui.encoreInk
@@ -479,3 +492,104 @@ internal fun EncoreGuideTile(
         LiveTvCellMarks(mark)
     }
 }
+
+/** What is open over the picture in full screen. */
+internal enum class EncoreOverlayPanel { Guide, More }
+
+/**
+ * The controls over the picture in full screen (rendering atv-live-full):
+ * what is on, how far through, and one line of actions. The shading runs to
+ * the screen's edges and the controls keep to its margins. It opens on Pause;
+ * whatever a control opened gives focus back to that control.
+ */
+@Composable
+internal fun EncoreLiveTvOverlay(
+    channel: LiveTvChannel?,
+    airing: LiveTvAiring,
+    now: Long,
+    paused: Boolean,
+    recording: String?,
+    panel: EncoreOverlayPanel?,
+    /** Playback information has just closed. */
+    fromInfo: Boolean,
+    guide: @Composable (Modifier) -> Unit,
+    more: List<RemoteChoice>,
+    onTogglePause: () -> Unit,
+    onStop: () -> Unit,
+    onGuide: () -> Unit,
+    onChannels: () -> Unit,
+    onInfo: () -> Unit,
+    onMore: () -> Unit,
+    onDismissMore: () -> Unit,
+) {
+    val controls = remember { List(4) { FocusRequester() } }
+    val (pauseFocus, guideFocus, infoFocus, moreFocus) = controls
+    val opened = remember { mutableStateOf<EncoreOverlayPanel?>(null) }
+    LaunchedEffect(panel) { if (panel != null) opened.value = panel }
+    RequestInitialFocus(
+        when { opened.value == EncoreOverlayPanel.Guide -> guideFocus; opened.value == EncoreOverlayPanel.More -> moreFocus; fromInfo -> infoFocus; else -> pauseFocus },
+        enabled = panel == null,
+    )
+    val scrim = MaterialTheme.colorScheme.scrim
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier.fillMaxWidth().fillMaxHeight(if (panel == EncoreOverlayPanel.Guide) 0.9f else 0.6f).align(Alignment.BottomCenter)
+                .background(Brush.verticalGradient(0f to scrim.copy(alpha = 0f), 0.45f to scrim.copy(alpha = 0.66f), 1f to scrim.copy(alpha = 0.92f))),
+        )
+        if (panel == EncoreOverlayPanel.Guide) {
+            guide(Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.62f).padding(horizontal = EncoreTvEdge).padding(bottom = EncoreTvBottom))
+            return@Box
+        }
+        RemoteOrder(if (panel == null) listOf("live-overlay:playing", "live-overlay:stop", "live-overlay:guide", "live-overlay:channels") else emptyList())
+        Column(
+            Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = EncoreTvEdge).padding(bottom = EncoreTvBottom),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Box(Modifier.size(7.dp).background(MaterialTheme.colorScheme.error, CircleShape))
+                Text(if (paused) "Paused" else "Live", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    listOfNotNull(channel?.let { "${it.guide_number} · ${it.guide_name}" }, recording).joinToString(" · "),
+                    color = EncoreOverPicture, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text(
+                    airing.now?.title ?: channel?.guide_name ?: "Live TV",
+                    color = Color.White, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                channel?.sourceFormatDescription?.let { Text(it, color = EncoreOverPicture, fontSize = 13.sp, maxLines = 1) }
+            }
+            airing.now?.let { programme ->
+                Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(liveTvTime(programme.start), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Box(Modifier.weight(1f).height(4.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.28f))) {
+                        Box(Modifier.fillMaxWidth((airing.progress ?: 0f).coerceIn(0f, 1f)).fillMaxHeight().background(Accent, CircleShape))
+                    }
+                    Text(liveTvTime(programme.end), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                fun act(key: String, label: String, run: () -> Unit) = Modifier.remoteAction("live-overlay:$key", label) { run(); RemoteOutcome.Applied }
+                val play = if (paused) "Play live" else "Pause"
+                EncoreButton(play, onTogglePause, act("playing", play, onTogglePause).focusRequester(pauseFocus), icon = if (paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, compact = true)
+                EncoreButton("Stop", onStop, act("stop", "Stop", onStop), icon = Icons.Filled.Stop, compact = true)
+                EncoreButton("Guide", onGuide, act("guide", "Guide", onGuide).focusRequester(guideFocus), icon = Icons.Filled.CalendarMonth, compact = true)
+                EncoreButton("Channels", onChannels, act("channels", "Channels", onChannels), icon = Icons.Filled.Tv, compact = true)
+                EncoreButton("Info", { opened.value = null; onInfo() }, Modifier.focusRequester(infoFocus), icon = Icons.Filled.Info, compact = true)
+                EncoreButton("More", onMore, Modifier.focusRequester(moreFocus), icon = Icons.Filled.MoreHoriz, compact = true)
+                airing.next?.let { next ->
+                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.End)) {
+                        Text("Next at ${liveTvTime(next.start)}", color = EncoreOverPicture, fontSize = 13.sp, maxLines = 1)
+                        Text(next.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    }
+                }
+            }
+        }
+    }
+    if (panel == EncoreOverlayPanel.More) EncorePanel("More", listOf(EncorePanelTab("More", more)), onDismissMore)
+}
+
+/** The quieter text over a moving picture, which is dark under the shading whatever the theme. */
+internal val EncoreOverPicture = Color.White.copy(alpha = 0.72f)

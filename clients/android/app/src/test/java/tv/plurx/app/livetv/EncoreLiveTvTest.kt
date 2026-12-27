@@ -108,6 +108,25 @@ class EncoreLiveTvTest {
         assertTrue(rig.shows("Remind me at"))
     }
 
+    /** Paused, so the controls do not hide while the test reads them. */
+    @Test fun fullScreenOpensOnPauseAndWhatAControlOpenedGivesFocusBackToIt() {
+        open(LiveTvView.OnNow) { it.copy(paused = true) }
+        rig.press(Key.DirectionDown); assertFocus("Kestrel TV")
+        rig.press(Key.DirectionLeft); assertFocus("Full screen")
+        rig.press(Key.DirectionCenter); assertFocus("Play live")
+        rig.press(Key.DirectionRight, 2); assertFocus("Guide")
+        rig.press(Key.DirectionCenter); assertFocus("The Long Tide")
+        rig.pressBack(); assertFocus("Guide")
+        rig.press(Key.DirectionRight, 3); assertFocus("More")
+        rig.press(Key.DirectionCenter); assertFocus("Captions")
+        assertTrue(rig.shows("Leave Live TV"))
+        rig.pressBack(); assertFocus("More")
+        rig.pressBack(); assertFalse(rig.shows("More"))
+        // The channel that was playing, not the one focus was on when it was entered.
+        rig.pressBack(); assertFocus("Harbor 7")
+        compose.onNode(hasText("On now") and isSelected()).assertExists()
+    }
+
     @Test fun timesAreSaidOnceWhenBothAreInTheSameHalfOfTheDay() {
         val zone = java.util.TimeZone.getDefault()
         val midnight = LiveTvSeed.now - LiveTvSeed.now.mod(86_400L) - zone.getOffset(LiveTvSeed.now * 1000) / 1000
