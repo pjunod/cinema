@@ -1,5 +1,6 @@
 package tv.plurx.app
 
+import tv.plurx.app.ui.EncoreDiagnostics
 import tv.plurx.app.ui.navigatePrimary
 import tv.plurx.app.ui.openView
 import tv.plurx.app.ui.encoreIcon
@@ -602,6 +603,7 @@ internal fun MainNav(
                 onOpenLiveTvSettings = { nav.navigate("live-tv-settings") },
                 onOpenSharing = { nav.navigate("sharing-settings") },
                 onOpenRemotes = { nav.navigate("remote-devices") },
+                onOpenDiagnostics = { nav.navigate("settings-diagnostics") },
             )
             }
         }
@@ -687,6 +689,7 @@ internal fun MainNav(
             }
         }
         composable("remote-devices") { entry -> ViewerPage(nav, entry) { RemoteDeviceSettings(remote) { back(entry) } } }
+        composable("settings-diagnostics") { entry -> ViewerPage(nav, entry, behindBar = true) { EncoreDiagnostics(vm.origin) } }
         composable("live-tv-settings") { entry ->
             ViewerPage(nav, entry) {
             LiveTvSettingsScreen(origin = vm.origin, onBack = { back(entry) })

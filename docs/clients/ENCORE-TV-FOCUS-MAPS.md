@@ -130,6 +130,25 @@ setting's value, and the title page's tracks.
 - **Return:** the poster that was opened.
 - **Moves:** System.
 
+### Settings (`EncoreSettings.kt`, `SettingsScreen.kt`)
+
+- **Arrival:** the first category, Playback.
+- **Categories:** Up / Down walk them and the pane follows focus. Right or
+  Select enters the pane, on the row last used there or its first. Right from
+  a category with nothing to set, such as About, does nothing. Up from the
+  first goes to the tab pill (System).
+- **Pane:** Up / Down walk the rows. Left goes to the category on screen,
+  whichever is nearest. Entering from the tabs does the same.
+- **Select:** a switch changes in place. A value opens the side panel. A row
+  with only an arrow opens a page or asks a question in the side panel.
+- **Return:** the row that opened the panel or the page.
+
+### Diagnostics (`EncoreSettings.kt`)
+
+- **Arrival:** the first block of facts. Up / Down walk the blocks, and the
+  page scrolls with them. The one action, timing on-device captions, comes last.
+- **Return:** Back goes to Help, on Diagnostics.
+
 ### Live TV's views (`LiveTvScreen.kt`, `LibraryChannelsScreen.kt`, `DvrUi.kt`)
 
 - **Switcher:** On now · Guide · Recordings · Channels, on every page that

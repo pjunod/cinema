@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -240,6 +241,8 @@ internal fun EncoreRow(
     chevron: Boolean = false,
     enabled: Boolean = true,
     minHeight: androidx.compose.ui.unit.Dp = 52.dp,
+    /** How far the row grows in focus; a row inside a card stays within it. */
+    scale: Float = 1.03f,
     end: (@Composable (focused: Boolean) -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -247,7 +250,7 @@ internal fun EncoreRow(
         modifier
             .fillMaxWidth()
             .onFocusChanged { focused = it.isFocused }
-            .encoreFocusFill(focused, MaterialTheme.shapes.medium, scale = 1.03f)
+            .encoreFocusFill(focused, MaterialTheme.shapes.medium, scale = scale)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = minHeight)
             .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -258,7 +261,7 @@ internal fun EncoreRow(
             Text(label, color = encoreInk(focused, if (enabled) OnBg else Muted), fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
             detail?.let { Text(it, color = encoreQuietInk(focused), fontSize = 13.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
         }
-        value?.let { Text(it, color = encoreInk(focused), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(0.6f, fill = false)) }
+        value?.let { Text(it, color = encoreInk(focused), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 220.dp)) }
         end?.invoke(focused)
         (trailing ?: Icons.AutoMirrored.Filled.KeyboardArrowRight.takeIf { chevron })?.let {
             Icon(it, contentDescription = null, tint = encoreInk(focused, if (chevron) Muted else OnBg), modifier = Modifier.size(20.dp))

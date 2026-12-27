@@ -77,6 +77,8 @@ import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.currentFormFactor
 import tv.plurx.app.ui.EncoreChip
 import tv.plurx.app.ui.EncoreRow
+import tv.plurx.app.ui.EncoreSettingHeight
+import tv.plurx.app.ui.EncoreSettingScale
 import tv.plurx.app.ui.LocalEncoreTv
 import tv.plurx.app.ui.rowSide
 import tv.plurx.app.remote.*
@@ -494,7 +496,7 @@ fun <T> ChoicePicker(
      * remote key, the picker it opens and the choice it makes are the same.
      */
     compact: Boolean = false,
-    /** The value as the chip names it, where the list's own words are longer. */
+    /** The value as the chip, or Encore's television row, names it, where the list's own words are longer. */
     chipLabel: (T) -> String = optionLabel,
     /** One line saying what the setting does, where the layout has room for it (Encore's television rows). */
     help: String? = null,
@@ -504,7 +506,7 @@ fun <T> ChoicePicker(
     if (LocalEncoreTv.current) {
         val control = modifier.remoteAction("choice:" + label, label) { open = true; RemoteOutcome.Applied }
         if (compact) EncoreChip(label, { open = true }, control, value = chipLabel(value))
-        else EncoreRow(label, help, { open = true }, control, value = optionLabel(value), chevron = true)
+        else EncoreRow(label, help, { open = true }, control, value = chipLabel(value), chevron = true, minHeight = EncoreSettingHeight, scale = EncoreSettingScale)
         if (open) RemoteChoiceDialog(label, options.mapIndexed { index, option ->
             RemoteChoice(index.toString(), optionLabel(option), option == value, optionDetail(option)) { onSelect(option); RemoteOutcome.Applied }
         }) { open = false }
