@@ -137,15 +137,30 @@ pub(super) async fn enqueue<T: QueueSql>(
     store: &T,
     input: NewLibraryWork,
 ) -> Result<EnqueueOutcome, StoreError> {
-    enqueue_with(store, input, None).await
+    enqueue_with(store, input, None, None).await
+}
+
+pub(super) async fn offer<T: QueueSql>(
+    store: &T,
+    input: NewLibraryWork,
+    interval_ms: i64,
+) -> Result<EnqueueOutcome, StoreError> {
+    if interval_ms <= 0 || !matches!(input.input, LibraryWorkInput::Targeted { .. }) {
+        return Err(StoreError::Task(
+            "only targeted library work is offered, at a positive interval".into(),
+        ));
+    }
+    enqueue_with(store, input, None, Some(interval_ms)).await
 }
 
 /// `seed` carries the contract v2 sidecar into the admission transaction
 /// (`scan_request_v2.sql`); it is refused for anything but targeted work.
+/// `offer_interval_ms` lets an equivalent recent offer answer for this one.
 pub(super) async fn enqueue_with<T: QueueSql>(
     store: &T,
     input: NewLibraryWork,
     seed: Option<super::scan_request_v2::ScanRequestV2Seed>,
+    offer_interval_ms: Option<i64>,
 ) -> Result<EnqueueOutcome, StoreError> {
     if let Some(seed) = seed.as_ref() {
         seed.validate()?;
@@ -233,6 +248,9 @@ pub(super) async fn enqueue_with<T: QueueSql>(
         serde_json::from_str(&input_json).map_err(|error| StoreError::Task(error.to_string()))?;
     if let Some(seed) = seed {
         body["scan_request_v2"] = seed.admission_value()?;
+    }
+    if let Some(interval_ms) = offer_interval_ms {
+        body["library_offer_interval_ms"] = interval_ms.into();
     }
     let rows = store
         .queue_sql(ENQUEUE_SQL.into(), encode(&body)?, true, true)

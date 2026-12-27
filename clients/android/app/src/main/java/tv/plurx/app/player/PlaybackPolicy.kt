@@ -411,13 +411,17 @@ internal data class QualityOption(val quality: PlaybackQuality, val label: Strin
  * source — never an upscale, and never a rung the ladder dropped. An empty
  * ladder means an older server, so the stored enum is the fallback menu.
  */
-internal fun qualityOptions(ladder: List<Rung>): List<QualityOption> {
-    val head = listOf(
+internal fun qualityOptions(ladder: List<Rung>, originalRefused: Boolean = false): List<QualityOption> {
+    // A title whose own bytes the device refused does not offer them again:
+    // picking Original reopened the refused stream and failed a second time.
+    val head = listOfNotNull(
         QualityOption(PlaybackQuality.Auto, PlaybackQuality.Auto.label),
-        QualityOption(PlaybackQuality.Original, PlaybackQuality.Original.label),
+        QualityOption(PlaybackQuality.Original, PlaybackQuality.Original.label).takeUnless { originalRefused },
     )
     if (ladder.isEmpty()) {
-        return PlaybackQuality.entries.map { QualityOption(it, it.label) }
+        return PlaybackQuality.entries
+            .filterNot { originalRefused && it == PlaybackQuality.Original }
+            .map { QualityOption(it, it.label) }
     }
     val rungs = ladder
         .sortedByDescending { it.height }
@@ -542,6 +546,44 @@ internal fun parksPausedPlaybackError(
     rollingSession: Boolean,
     compatibilityFailure: Boolean,
 ): Boolean = !playbackRequested && rollingSession && !compatibilityFailure
+
+/**
+ * Whether a seek may move the attached player, or has to open a session.
+ *
+ * A cached session holds the whole stream, so the player seeks inside it. A
+ * rolling one cannot be range-sought. Neither can a session this client ended:
+ * at the end of a title the control exchange says `demand: end`, the server
+ * releases the session, and every object behind it answers 410 from then on.
+ */
+internal fun seeksInsideSession(sessionIsVod: Boolean, endedByClient: Boolean): Boolean =
+    sessionIsVod && !endedByClient
+
+/**
+ * The end of a finished title, or null when the player has not ended or its
+ * bytes ran out early (the protocol's own slack decides which).
+ */
+internal fun finishedTitleEndMs(playerEnded: Boolean, positionMs: Long, durationMs: Long): Long? = when {
+    !playerEnded -> null
+    durationMs <= 0 -> positionMs
+    positionMs < durationMs - PlaybackControlMapping.ENDED_SLACK_MS -> null
+    else -> minOf(positionMs, durationMs)
+}
+
+/**
+ * Whether a seek on a finished title goes nowhere, so that Forward does not
+ * open a session with nothing to play. A seek back already on its way has left
+ * the end; one that itself went to the end has not.
+ */
+internal fun seekStaysAtEnd(endMs: Long?, pendingSeekMs: Long?, targetMs: Long): Boolean =
+    endMs != null && targetMs >= endMs && (pendingSeekMs == null || pendingSeekMs >= endMs)
+
+/**
+ * Whether a load failure is only the session this client ended being gone. A
+ * headset, the notification or the Assistant can move the player without
+ * passing the seek above. A compatibility rejection is about the media.
+ */
+internal fun reopensEndedSession(endedByClient: Boolean, compatibilityFailure: Boolean): Boolean =
+    endedByClient && !compatibilityFailure
 
 /** The reporter's rendering of the server's pause-grace refusal. */
 internal fun isPauseGraceExpiry(failure: String): Boolean =
