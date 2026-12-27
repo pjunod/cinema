@@ -1,4 +1,4 @@
-"""Exercise post-merge selection and the real controller command without stores."""
+"""Exercise release selection and the real controller command without stores."""
 
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ from validation.mobile_channels import (
     main,
     pinned_source,
     platforms_for_paths,
+    releasable_platforms,
     release,
-    scope_platforms,
 )
 
 
@@ -82,7 +82,7 @@ class MobileChannelsCase(unittest.TestCase):
     def scope(self, base: str, head: str) -> tuple[list[str], str]:
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            platforms = scope_platforms(self.source, base, head)
+            platforms = releasable_platforms(self.source, head, changed_platforms(self.source, base, head))
         return platforms, err.getvalue()
 
     def test_scope_uses_complete_push_range_and_ignores_tests_and_docs(self) -> None:
@@ -134,12 +134,12 @@ class MobileChannelsCase(unittest.TestCase):
             "app": "cinema", "platform": platform, "build": str(build), "commit": commit, "outcome": "uploaded",
         }))
 
-    def published(self, base: str, head: str) -> list[str]:
-        """Release a push and record its uploads as the controller would."""
+    def published(self, head: str) -> list[str]:
+        """Run a scheduled release and record its uploads as the controller would."""
         capture = self.root / "command.json"
         capture.unlink(missing_ok=True)
-        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "push"}), contextlib.redirect_stdout(io.StringIO()):
-            release(base, head)
+        with contextlib.redirect_stdout(io.StringIO()):
+            release("", head)
         if not capture.exists():
             return []
         variables = json.loads(json.loads(capture.read_text())[-1])
@@ -152,12 +152,12 @@ class MobileChannelsCase(unittest.TestCase):
         start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
         android = self.commit("clients/android/app/src/main/One.kt")
         apple = self.commit("clients/apple/Sources/Player.swift")
-        # The Android push ran late, so it already published the Apple change.
-        self.assertEqual(self.published(start, android), ["ios", "tvos", "android"])
+        # The run was queued before the Apple change and publishes it too.
+        self.assertEqual(self.published(android), ["ios", "tvos", "android"])
         self.commit("crates/server.rs")
-        self.assertEqual(self.published(android, apple), [])
+        self.assertEqual(self.published(apple), [])
         later = self.commit("clients/android/app/src/main/Two.kt")
-        self.assertEqual(self.published(start, later), ["android"])
+        self.assertEqual(self.published(later), ["android"])
 
     def test_a_failed_upload_goes_out_with_the_next_mobile_release(self) -> None:
         start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
@@ -165,11 +165,11 @@ class MobileChannelsCase(unittest.TestCase):
             self.receipt(platform, 2, start)
         apple = self.commit("clients/apple/Sources/Player.swift")
         with patch.dict(os.environ, {"PLAY_EXIT": "9"}), self.assertRaises(subprocess.CalledProcessError):
-            self.published(start, apple)
+            self.published(apple)
         # iOS got through before the failure; tvOS did not.
         self.receipt("ios", 3, apple[:10])
         android = self.commit("clients/android/app/src/main/One.kt")
-        self.assertEqual(self.published(apple, android), ["tvos", "android"])
+        self.assertEqual(self.published(android), ["tvos", "android"])
 
     def test_an_upload_from_outside_main_does_not_count_as_published(self) -> None:
         start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
@@ -177,15 +177,14 @@ class MobileChannelsCase(unittest.TestCase):
         self.receipt("ios", 99, self.commit("clients/apple/Sources/Player.swift"))
         self.run_git("switch", "-q", "main")
         apple = self.commit("clients/apple/Sources/Player.swift", "main's own")
-        self.assertEqual(self.published(start, apple), ["ios", "tvos"])
+        self.assertEqual(self.published(apple), ["ios", "tvos"])
 
     def test_manual_recovery_uses_its_own_baseline_despite_a_receipt(self) -> None:
         start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
         apple = self.commit("clients/apple/Sources/Player.swift")
-        self.assertEqual(self.published(start, apple), ["ios", "tvos"])
+        self.assertEqual(self.published(apple), ["ios", "tvos"])
         (self.root / "command.json").unlink()
-        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
-            release(start, apple)
+        release(start, apple)
         command = json.loads((self.root / "command.json").read_text())
         self.assertEqual(json.loads(command[-1])["mobile_release_channels_platforms"], ["ios", "tvos"])
 
@@ -211,17 +210,33 @@ class MobileChannelsCase(unittest.TestCase):
 
     def test_manual_retry_requires_a_real_change_baseline(self) -> None:
         with self.assertRaisesRegex(ValueError, "full commit SHAs"):
-            release("", self.base)
-        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
-            with self.assertRaisesRegex(ValueError, "real ancestor commit"):
-                release("0" * 40, self.base)
+            release("main", self.base)
+        with self.assertRaisesRegex(ValueError, "real ancestor commit"):
+            release("0" * 40, self.base)
         self.assertFalse((self.root / "command.json").exists())
 
-    def test_manual_scope_rejects_the_initial_push_zero_sha(self) -> None:
-        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}), patch(
-            "sys.argv", ["mobile_channels", "scope", "--base", "0" * 40, "--head", self.base]
-        ), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(main(), 1)
+    def test_merges_between_runs_go_out_together_once(self) -> None:
+        self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
+        self.commit("clients/apple/Sources/Player.swift")
+        first = self.commit("clients/android/app/src/main/One.kt")
+        self.assertEqual(self.published(first), ["ios", "tvos", "android"])
+        self.assertEqual(self.published(first), [])
+        self.commit("clients/apple/Sources/A.swift")
+        self.commit("crates/server.rs")
+        self.commit("clients/apple/Sources/B.swift")
+        second = self.commit("docs/PUBLISHING.md")
+        self.assertEqual(self.published(second), ["ios", "tvos"])
+        self.assertEqual(self.published(second), [])
+
+    def test_scheduled_and_manual_runs_reach_the_release_without_a_baseline(self) -> None:
+        head = self.commit("docs/PUBLISHING.md")
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event), patch.dict(os.environ, {
+                "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": event, "MOBILE_BASE": "", "MOBILE_SHA": head,
+            }), patch("sys.argv", ["mobile_channels", "release"]), patch(
+                "validation.mobile_channels.release") as run:
+                self.assertEqual(main(), 0)
+                run.assert_called_once_with("", head)
 
     def test_non_ancestor_baseline_never_invokes_the_publisher(self) -> None:
         other = self.commit("clients/apple/project.yml")
@@ -231,8 +246,8 @@ class MobileChannelsCase(unittest.TestCase):
             release(other, head)
         self.assertFalse((self.root / "command.json").exists())
 
-    def test_release_cli_refuses_non_main_and_pull_request_events(self) -> None:
-        for ref, event in (("refs/heads/topic", "workflow_dispatch"), ("refs/heads/main", "pull_request")):
+    def test_release_cli_refuses_non_main_push_and_pull_request_events(self) -> None:
+        for ref, event in (("refs/heads/topic", "workflow_dispatch"), ("refs/heads/main", "pull_request"), ("refs/heads/main", "push")):
             with self.subTest(ref=ref, event=event), patch.dict(os.environ, {
                 "GITHUB_REF": ref, "GITHUB_EVENT_NAME": event,
             }), patch("sys.argv", ["mobile_channels", "release", "--head", self.base]), contextlib.redirect_stderr(io.StringIO()):

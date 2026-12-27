@@ -1,4 +1,4 @@
-"""Select post-merge mobile releases and invoke the private signing controller."""
+"""Select changed Cinema platforms and invoke the private signing controller."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from validation.mobile_versions import (
 
 # The signing controller's release guard (noirr_mobile_release_guard, kind
 # "plurx") refuses a platform whose client paths changed after its last
-# build-number update. Mirror its layout here so the workflow skips such a
+# build-number update. Mirror its layout here so the run skips such a
 # platform with a warning instead of starting a build the guard will refuse.
 # Keep this table in step with the controller's LAYOUTS["plurx"].
 #
@@ -179,34 +179,24 @@ def last_uploaded_commit(source: Path, state: Path, platform: str, head: str) ->
     return None
 
 
-def unpublished_platforms(source: Path, state: Path, base: str, head: str, *, initial_push: bool) -> list[str]:
+def unpublished_platforms(source: Path, state: Path, head: str) -> list[str]:
     """Platforms whose release inputs at ``head`` differ from their last upload.
 
-    Runs queue, and each one publishes the main it finds when it starts, not
-    the push that queued it. Comparing that main with the run's own push would
-    find a change again in every run queued before it was uploaded, and submit
-    the same app once per run. The push range decides only for a platform with
-    no upload yet.
+    A platform with no upload on main's history yet is selected when its
+    sources exist.
     """
-    pushed = changed_platforms(source, base, head, initial_push=initial_push)
     platforms = []
     for platform in ("ios", "tvos", "android"):
         uploaded = last_uploaded_commit(source, state, platform, head)
-        changed = pushed if uploaded is None else changed_platforms(source, uploaded, head)
-        if platform in changed:
+        if platform in changed_platforms(source, uploaded or "0" * 40, head, initial_push=uploaded is None):
             platforms.append(platform)
-        elif platform in pushed:
-            print(f"Cinema {platform}: already uploaded from {uploaded}; nothing changed since.", flush=True)
+        elif uploaded:
+            print(f"Cinema {platform}: nothing changed since the upload of {uploaded}.", flush=True)
     return platforms
 
 
-def scope_platforms(root: Path, base: str, head: str) -> list[str]:
-    """Platforms whose release inputs changed in the push and that can publish."""
-    platforms = changed_platforms(root, base, head, initial_push=os.environ.get("GITHUB_EVENT_NAME") == "push")
-    return releasable_platforms(root, head, platforms)
-
-
 def release(base: str, head: str) -> None:
+    """Publish what changed since each platform's last upload, or since ``base`` when given."""
     source = Path(os.environ.get("PLURX_MOBILE_SOURCE_REPO", "~/code/plurx")).expanduser().resolve()
     ansible = Path(os.environ.get("PLURX_ANSIBLE_DIR", "~/code/ansible/media")).expanduser().resolve()
     inventory = Path(os.environ.get("PLURX_ANSIBLE_INVENTORY", str(ansible / "inventory.yml"))).expanduser()
@@ -226,16 +216,15 @@ def release(base: str, head: str) -> None:
         subprocess.run(["git", "-C", str(source), "fetch", "origin",
                         "+refs/heads/main:refs/remotes/origin/main"], check=True)
         current = git(source, "rev-parse", "origin/main")
-        # A queued event can publish newer main, but cannot publish an unrelated
-        # repository or a history which no longer contains the triggering push.
+        # A queued run can publish newer main, but cannot publish an unrelated
+        # repository or a history which no longer contains the run's commit.
         subprocess.run(["git", "-C", str(source), "merge-base", "--is-ancestor", head, current], check=True)
-        if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        if base:
             # Manual recovery names its own baseline, uploaded since or not. The
             # controller still skips a build number it already submitted.
             platforms = changed_platforms(source, base, current)
         else:
-            platforms = unpublished_platforms(source, state, base, current,
-                                              initial_push=os.environ.get("GITHUB_EVENT_NAME") == "push")
+            platforms = unpublished_platforms(source, state, current)
         if not platforms:
             print("No mobile release inputs changed since the last upload.")
             return
@@ -266,24 +255,18 @@ def release(base: str, head: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("scope", "release"))
-    parser.add_argument("--base", default=os.environ.get("MOBILE_BEFORE", ""))
+    parser.add_argument("mode", choices=("release",))
+    parser.add_argument("--base", default=os.environ.get("MOBILE_BASE", ""))
     parser.add_argument("--head", default=os.environ.get("MOBILE_SHA", ""))
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
     try:
-        if args.mode == "scope":
-            platforms = scope_platforms(root, args.base, args.head)
-            print(f"publish={'true' if platforms else 'false'}")
-            print("platforms=" + ",".join(platforms))
-        else:
-            if os.environ.get("GITHUB_REF") != "refs/heads/main":
-                raise ValueError("mobile channel publishing must run from refs/heads/main")
-            if os.environ.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch"):
-                raise ValueError("mobile channel publishing accepts main pushes or manual recovery only")
-            if not re.fullmatch(r"[0-9a-f]{40}", args.head):
-                raise ValueError("publishing requires the full triggering commit SHA")
-            release(args.base, args.head)
+        if os.environ.get("GITHUB_REF") != "refs/heads/main":
+            raise ValueError("mobile channel publishing must run from refs/heads/main")
+        if os.environ.get("GITHUB_EVENT_NAME") not in ("schedule", "workflow_dispatch"):
+            raise ValueError("mobile channel publishing accepts scheduled or manual runs only")
+        if not re.fullmatch(r"[0-9a-f]{40}", args.head):
+            raise ValueError("publishing requires the full commit SHA of the run")
+        release(args.base, args.head)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f"mobile channels: {exc}", file=sys.stderr)
         return 1
