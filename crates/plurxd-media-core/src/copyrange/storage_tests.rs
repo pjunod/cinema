@@ -556,7 +556,13 @@ mod engine {
     ) -> Result<(), String> {
         for event in events {
             match event {
-                CopyMuxEvent::Init { canonical, av } => files.set_init(canonical, av, stop).await?,
+                CopyMuxEvent::Init {
+                    raw_canonical,
+                    canonical,
+                    av,
+                } => {
+                    files.set_init(raw_canonical, canonical, av, stop).await?;
+                }
                 CopyMuxEvent::Origin {
                     first_packet,
                     canonical_dts,
