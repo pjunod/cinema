@@ -292,3 +292,17 @@ black in JVM captures.
 - The library's jump letters are drawn in the quiet text colour on
   television.
 
+Second sitting, at head `3455ab5ee6` (Live TV, guide and player merged): the
+walk passed with 129 steps, and again with the player step (146 steps), none
+failed or skipped. Held on the television: Right at the end of a Home row
+stays on the card; Live TV opens on the 48 dp edge with focus on the first
+channel; the switcher reaches On now, Guide, Recordings and Channels; the
+guide opens on the programme on now; the player plays the silent clip, `More`
+opens the panel on its first row, one Back closes it onto `More`, Back hides
+the controls and a second Back leaves, and nothing plays afterwards. The
+Back rule from the five tab roots held again.
+
+Not shown by the stand-in server: a live channel's picture, a recording in
+the list, real artwork. While a title loads the player shows the shared
+loading line with client and server timings; Encore does not change it.
+
