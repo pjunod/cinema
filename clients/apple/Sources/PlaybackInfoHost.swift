@@ -112,10 +112,14 @@ struct PlaybackInfoHost: View {
     let onClose: () -> Void
 
     var body: some View {
-        panel
-            .frame(width: layout.panel.width, height: layout.panel.height)
-            .offset(x: layout.panel.minX, y: layout.panel.minY)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        // An overlay, so a panel as tall as the screen cannot make the page
+        // behind it taller than its safe area and push its controls off.
+        Color.clear
+            .overlay(alignment: .topLeading) {
+                panel
+                    .frame(width: layout.panel.width, height: layout.panel.height)
+                    .offset(x: layout.panel.minX, y: layout.panel.minY)
+            }
             .ignoresSafeArea()
     }
 

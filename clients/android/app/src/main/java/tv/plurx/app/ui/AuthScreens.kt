@@ -404,10 +404,7 @@ internal fun AuthTextField(
     trailingIcon: (@Composable () -> Unit)? = null,
     downFocus: FocusRequester? = null,
 ) {
-    val television = currentFormFactor() == FormFactor.Television
-    var editing by remember { mutableStateOf(false) }
-    var activationInProgress by remember { mutableStateOf(false) }
-
+    val entry = tvTextEntry(downFocus)
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -417,8 +414,28 @@ internal fun AuthTextField(
         leadingIcon = leadingIcon,
         trailingIcon = trailingIcon,
         visualTransformation = visualTransformation,
-        keyboardOptions = keyboardOptions.copy(showKeyboardOnFocus = !television || editing),
-        modifier = modifier
+        keyboardOptions = keyboardOptions.copy(showKeyboardOnFocus = entry.showKeyboard),
+        modifier = modifier.then(entry.modifier),
+    )
+}
+
+/** [showKeyboard] is false on a television until Select; [modifier] goes on the field. */
+internal class TvTextEntry(val showKeyboard: Boolean, val modifier: Modifier)
+
+/**
+ * How a television types: a field with focus is a stop like any other, Select
+ * enters editing and opens the keyboard, and Select again belongs to the field.
+ * With [arrowsLeave] the field is one stop until then: arrows leave it rather
+ * than move a cursor nobody sees. Physical keys for text fields are decoded
+ * here only.
+ */
+@Composable
+internal fun tvTextEntry(downFocus: FocusRequester? = null, arrowsLeave: Boolean = false): TvTextEntry {
+    val focusManager = LocalFocusManager.current
+    val television = currentFormFactor() == FormFactor.Television
+    var editing by remember { mutableStateOf(false) }
+    var activationInProgress by remember { mutableStateOf(false) }
+    return TvTextEntry(!television || editing, Modifier
             .semantics { authTextEditing = editing }
             .onFocusChanged { focus ->
                 if (!focus.isFocused) {
@@ -431,6 +448,17 @@ internal fun AuthTextField(
                 // physical key decoding in this shared form adapter.
                 if (television && downFocus != null && event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN && event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                     downFocus.requestFocus(); return@onPreviewKeyEvent true
+                }
+                val way = if (!television || !arrowsLeave || editing) null else when (event.nativeKeyEvent.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT -> FocusDirection.Left
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> FocusDirection.Right
+                    KeyEvent.KEYCODE_DPAD_UP -> FocusDirection.Up
+                    KeyEvent.KEYCODE_DPAD_DOWN -> FocusDirection.Down
+                    else -> null
+                }
+                if (way != null) {
+                    if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) focusManager.moveFocus(way)
+                    return@onPreviewKeyEvent true
                 }
                 if (!television || !event.nativeKeyEvent.isTvSelectKey()) {
                     return@onPreviewKeyEvent false
@@ -455,8 +483,7 @@ internal fun AuthTextField(
                     }
                     else -> false
                 }
-            },
-    )
+            })
 }
 
 private fun KeyEvent.isTvSelectKey(): Boolean =
