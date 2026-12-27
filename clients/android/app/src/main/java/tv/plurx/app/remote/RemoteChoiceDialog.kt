@@ -78,7 +78,11 @@ internal fun RemoteChoiceDialog(title: String, choices: List<RemoteChoice>, onCl
         EncorePanel(title, listOf(EncorePanelTab(title, choices)), onClose)
         return
     }
-    val menu = rememberRemoteMenu(choices.take(128).map { it.key } + "close", onClose = onClose)
+    val choiceKeys = choices.take(128).map { it.key }
+    val closeKey = "close"
+    // Close is the remote's too, or a choice list has no way out for it.
+    val keys = choiceKeys + closeKey
+    val menu = rememberRemoteMenu(keys, onClose = onClose)
     Dialog(onDismissRequest = menu::close) {
         menu.Window()
         val first = remember { FocusRequester() }
@@ -97,7 +101,7 @@ internal fun RemoteChoiceDialog(title: String, choices: List<RemoteChoice>, onCl
                         }
                     }
                 }
-                TextButton(modifier = menu.action("close", "Close") { menu.close(); RemoteOutcome.Applied }, onClick = { menu.physicalInput(); menu.close() }) { Text("Close") }
+                TextButton(modifier = menu.action(closeKey, "Close") { menu.close(); RemoteOutcome.Applied }, onClick = { menu.physicalInput(); menu.close() }) { Text("Close") }
             }
         }
     }

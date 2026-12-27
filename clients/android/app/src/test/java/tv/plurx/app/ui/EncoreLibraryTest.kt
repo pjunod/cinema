@@ -36,6 +36,7 @@ class EncoreLibraryTest {
                 onOpenItem = {}, onBack = {}, onPresenceChange = {},
             )
         }
+        rig.await(if (refuse) "The server is away" else "Film 000")
     }
 
     @Test fun itArrivesOnTheFirstPosterWithEveryChoiceNamed() {
@@ -71,7 +72,7 @@ class EncoreLibraryTest {
         assertEquals("Try again", rig.focused)
         refuse = false
         rig.press(Key.DirectionCenter)
-        assertTrue(rig.shows("Film 000"))
+        rig.await("Film 000")
     }
 
     @Test fun countsAreInWords() {

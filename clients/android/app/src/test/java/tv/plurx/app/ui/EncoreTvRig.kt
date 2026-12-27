@@ -121,6 +121,9 @@ internal class EncoreTvRig(private val compose: AndroidComposeTestRule<ActivityS
     fun shows(text: String): Boolean =
         compose.onAllNodes(hasText(text, substring = true) or hasContentDescription(text, substring = true)).fetchSemanticsNodes().isNotEmpty()
 
+    /** Waits for [text], for a page whose data is put together off the main thread. */
+    fun await(text: String) { compose.waitUntil(10_000) { ShadowLooper.idleMainLooper(); shows(text) }; settle() }
+
     /** Puts [text] in the page's text field, as a keyboard would. */
     fun type(text: String) { compose.onNode(hasSetTextAction()).performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString(text)) }; settle() }
 
