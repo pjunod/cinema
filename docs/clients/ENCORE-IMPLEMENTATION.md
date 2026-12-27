@@ -576,6 +576,27 @@ was drawn on the current system through a debug switch. There, Live TV in
 full screen fails its journey in Standard as it does on main (controls
 that do not hide, focus lost after a panel); that is not fixed here.
 
+Apple suites on these fixes, at `b1650cf93b`, on simulators: the iPhone
+unit suite, 1,754 tests, none failed; the iPhone tap-through test, 6 of 6;
+the 58 journeys, 57 passed unsigned. The one that stores the television's
+registration in the keychain fails unsigned, before these fixes too, and
+passed three times signed as the lane signs it. The 58 took 77 minutes
+with the build on a busy Mac. More, then Captions, in Live TV was reported
+as a race; it passed every run and is left.
+
+The Apple TV unit suite is 1,731 tests. One of them,
+`AuthSessionSafetyTests.testOldHome401CannotSignOutANewLoginOrBlockItsHomeLoad`,
+ran out of its 3-second wait for the first Home request in three of four
+runs overnight, with this Mac's load above 300, and in one of two runs at
+normal load, a run in which the classes before it also took twice as
+long. Main passed three of three, but there too the test takes 2.6 to 2.9
+seconds inside the suite against 0.8 alone, so the wait had no room. This
+change does not touch the sign-in path it waits on. Its two waits are now
+10 seconds (`1af7c241f0`); it proves an order of events, which a longer
+wait does not change. Unit suites need an erased simulator after
+journeys: one still signed in to the journeys' stand-in server fails
+unrelated tests.
+
 The device walk gained three television steps the review asked for: Next
 up cards stay equally tall under a long episode name; a playing channel
 does not take focus back from a viewer who moved to another row; after
@@ -585,8 +606,8 @@ the silent clip as a live channel for them. Rehearsed on an emulator: 169
 steps with the player, 130 without, none failed, and each new step was
 seen to fail with its condition broken. Leaving the app stops the channel,
 so full screen ends by itself and the list says so on return. The run on
-the Hisense follows this commit; its result is in the pull request's
-description. The touch walk was not rerun on the changed seed data.
+the Hisense is queued: the TV has refused wireless adb since 05:50 on
+12-27. Its result goes in the pull request's description. The touch walk was not rerun on the changed seed data.
 
 Seen on the emulator and left: with its screen forced to 1920×1080 the
 live picture in full screen was drawn at 82% (the forced size over the
