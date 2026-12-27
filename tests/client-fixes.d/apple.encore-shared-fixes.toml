@@ -52,3 +52,12 @@ source = "clients/apple/Sources/PlaybackInfoHost.swift"
 source_anchor = "// An overlay, so a panel as tall as the screen cannot make the page"
 test = "clients/apple/UITests/TVEncorePlayerNavigationTests.swift"
 test_anchor = "func testMoreOpensOnTheCurrentChoiceAndBackRestoresIt() throws {"
+
+# A launch into an empty Home left nothing focused where the system's tab bar is hidden.
+[[fixes]]
+id = "apple.tv-empty-home-focuses-top-bar"
+commits = ["1ca05c71ca99e85d62e6a3b78946a810c8de571d"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = ".task(id: leavesEmptyHome) { if leavesEmptyHome { leaveRootPage?() } }"
+test = "clients/apple/UITests/TVEmptyHomeNavigationTests.swift"
+test_anchor = "func testMarqueeLaunchOnAnEmptyHomeFocusesTheTopBar() throws { try launchOnEmptyHome(.marquee) }"
