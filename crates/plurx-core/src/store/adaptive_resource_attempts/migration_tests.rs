@@ -240,6 +240,10 @@ async fn deleting_an_account_keeps_closed_adaptive_history_and_every_fence() {
         !store.delete_user(user).await.expect("refuse, not fail"),
         "an open attempt keeps its account in the legacy session layout too"
     );
+    assert!(store
+        .user_has_open_adaptive_playback(user)
+        .await
+        .expect("the refusal's reason"));
     let before = store
         .with_conn(|conn| {
             // A terminal audit row needs no worker in this disposable database.
@@ -267,6 +271,10 @@ async fn deleting_an_account_keeps_closed_adaptive_history_and_every_fence() {
         })
         .await
         .expect("closed history");
+    assert!(!store
+        .user_has_open_adaptive_playback(user)
+        .await
+        .expect("nothing open"));
     assert!(store
         .delete_user_preserving_admin(user, None)
         .await

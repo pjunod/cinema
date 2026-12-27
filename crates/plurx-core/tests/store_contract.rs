@@ -24425,7 +24425,12 @@ fn contract_inventory_matches_every_store_method() {
     // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
     // case in store_contract/dv_refit_jobs.rs.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 721, "review the Store method count");
+    // 721 -> 722: `user_has_open_adaptive_playback` says why an account's
+    // deletion was refused. Named in USER_METHODS, covered on both backends by
+    // account_retirement_rejects_active_adaptive_work_and_keeps_closed_receipts
+    // and deleting_an_account_keeps_closed_adaptive_history_and_every_fence.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 722, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

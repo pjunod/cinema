@@ -990,12 +990,20 @@ async fn account_retirement_rejects_active_adaptive_work_and_keeps_closed_receip
                 !store.delete_user(user).await.expect("refuse, not fail"),
                 "an ended playback keeps its account until the worker released it"
             );
+            assert!(store
+                .user_has_open_adaptive_playback(user)
+                .await
+                .expect("the refusal's reason"));
             let closed = applied(
                 store
                     .close_adopted_adaptive_attempt(&close)
                     .await
                     .expect("close worker"),
             );
+            assert!(!store
+                .user_has_open_adaptive_playback(user)
+                .await
+                .expect("nothing open"));
             assert!(
                 cluster
                     .client()
