@@ -2392,23 +2392,15 @@ impl EncodedEngine {
                 enumeration.stat_elapsed,
             );
             let fonts = &enumeration.engine;
-            let attested = if fonts.usable {
-                let (current, elapsed) =
-                    engine_objects_are_current_batch(None, Arc::clone(&fonts.objects)).await;
-                charges.add(
-                    EngineAttestationKind::Font,
-                    EngineAttestationPhase::Stat,
-                    elapsed,
-                );
-                current
-            } else {
-                false
-            };
-            if !attested {
+            let (changed, elapsed) = changed_engine_object(Arc::clone(&fonts.objects)).await;
+            charges.add(
+                EngineAttestationKind::Font,
+                EngineAttestationPhase::Stat,
+                elapsed,
+            );
+            if let Some(changed) = changed {
                 charges.flush();
-                return Err(
-                    "Fontconfig rules and resolved font files could not be attested".to_owned(),
-                );
+                return Err(font_attestation_refused(&changed));
             }
             let versions: std::collections::HashMap<_, _> = fonts.objects.iter().cloned().collect();
             let (frozen, cost) = crate::fontenv::freeze(
@@ -2795,6 +2787,33 @@ fn engine_objects_are_current(objects: &[(std::path::PathBuf, String)]) -> bool 
         .all(|(path, expected)| engine_object_is_current(path, expected))
 }
 
+/// [`engine_objects_are_current`] for a caller that must say what changed:
+/// the first object that is no longer the captured one, with the reason.
+async fn changed_engine_object(
+    objects: Arc<[(std::path::PathBuf, String)]>,
+) -> (Option<String>, Duration) {
+    let started = Instant::now();
+    let changed = tokio::task::spawn_blocking(move || {
+        objects
+            .iter()
+            .find(|(path, expected)| !engine_object_is_current(path, expected))
+            .map(|(path, _)| match engine_path_version(path) {
+                Ok(_) => format!("{} changed while it was being attested", path.display()),
+                Err(error) => error,
+            })
+    })
+    .await
+    .unwrap_or_else(|error| Some(format!("font object recheck task failed: {error}")));
+    (changed, started.elapsed())
+}
+
+/// Every refusal of a text burn's live font closure names the step that
+/// failed and why, so the log can tell a tool that never ran from a file that
+/// changed. The caller refuses the burn; unattested fonts are never used.
+fn font_attestation_refused(cause: &str) -> String {
+    format!("Fontconfig rules and resolved font files could not be attested: {cause}")
+}
+
 /// Run the same fail-closed identity comparison away from runtime workers.
 /// A cold or remote dependency can make `metadata` block, and this check is
 /// paid before every encoded segment is published.
@@ -3022,11 +3041,8 @@ async fn font_render_engine_inner(
     let probe_started = Instant::now();
     let mut digest = Sha256::new();
     digest.update(b"plurx/font-render/engine-v1\0");
-    let mut usable = true;
     let mut paths = Vec::new();
-    let mut fonts = Vec::new();
     let mut rules: Vec<std::path::PathBuf> = Vec::new();
-    let mut listing = String::new();
 
     let live = crate::fontenv::live_config(source_config)?;
     let list_bin = crate::fontenv::tool_bin("fc-list");
@@ -3047,67 +3063,54 @@ async fn font_render_engine_inner(
             }
         }
     }
-    match font_probe_output(font_list, execution).await {
-        Ok(stdout) => {
-            digest.update((stdout.len() as u64).to_be_bytes());
-            digest.update(&stdout);
-            listing = String::from_utf8_lossy(&stdout).into_owned();
-            fonts.extend(
-                listing
-                    .lines()
-                    .filter_map(|line| line.split('\t').next())
-                    .filter(|path| path.starts_with('/'))
-                    .map(std::path::PathBuf::from),
-            );
-            fonts.sort();
-            fonts.dedup();
-            paths.extend(fonts.iter().cloned());
-        }
-        Err(error) => {
-            usable = false;
-            digest.update(error.as_bytes());
-        }
-    }
+    let stdout = font_probe_output(font_list, execution)
+        .await
+        .map_err(|error| font_attestation_refused(&format!("fc-list: {error}")))?;
+    digest.update((stdout.len() as u64).to_be_bytes());
+    digest.update(&stdout);
+    let listing = String::from_utf8_lossy(&stdout).into_owned();
+    let mut fonts: Vec<std::path::PathBuf> = listing
+        .lines()
+        .filter_map(|line| line.split('\t').next())
+        .filter(|path| path.starts_with('/'))
+        .map(std::path::PathBuf::from)
+        .collect();
+    fonts.sort();
+    fonts.dedup();
+    paths.extend(fonts.iter().cloned());
 
-    match font_probe_output(configuration, execution).await {
-        Ok(stdout) => {
-            // fc-conflist also reports available but inactive rules. Those
-            // files are not consumed by this authority and may appear when a
-            // build prefix or system inventory changes. Bind only the ordered
-            // active rows; their paths and versions remain attested below.
-            hash_active_font_configuration(&mut digest, &stdout);
-            for rule in String::from_utf8_lossy(&stdout)
-                .lines()
-                .filter_map(|line| line.strip_prefix("+ "))
-                .filter_map(|line| line.split_once(": ").map(|(path, _)| path))
-                .filter(|path| path.starts_with('/'))
-                .map(std::path::PathBuf::from)
-            {
-                if !rules.contains(&rule) {
-                    rules.push(rule);
-                }
-            }
-            paths.extend(rules.iter().cloned());
-        }
-        Err(error) => {
-            usable = false;
-            digest.update(error.as_bytes());
+    let stdout = font_probe_output(configuration, execution)
+        .await
+        .map_err(|error| font_attestation_refused(&format!("fc-conflist: {error}")))?;
+    // fc-conflist also reports available but inactive rules. Those files are
+    // not consumed by this authority and may appear when a build prefix or
+    // system inventory changes. Bind only the ordered active rows; their paths
+    // and versions remain attested below.
+    hash_active_font_configuration(&mut digest, &stdout);
+    for rule in String::from_utf8_lossy(&stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("+ "))
+        .filter_map(|line| line.split_once(": ").map(|(path, _)| path))
+        .filter(|path| path.starts_with('/'))
+        .map(std::path::PathBuf::from)
+    {
+        if !rules.contains(&rule) {
+            rules.push(rule);
         }
     }
+    paths.extend(rules.iter().cloned());
     let spawn_elapsed = probe_started.elapsed();
 
     paths.sort();
     paths.dedup();
     if paths.is_empty() {
-        usable = false;
-        digest.update(b"no font inputs discovered");
+        return Err(font_attestation_refused("no font inputs discovered"));
     }
     let (versions, stat_elapsed) = font_object_versions(paths).await;
     let objects = versions.objects;
     let mut object_digests = versions.object_digests;
-    for error in versions.errors {
-        usable = false;
-        digest.update(error.as_bytes());
+    if let Some(error) = versions.errors.first() {
+        return Err(font_attestation_refused(error));
     }
     object_digests.sort();
     for object_digest in object_digests {
@@ -3119,7 +3122,7 @@ async fn font_render_engine_inner(
         engine: FragmentIndexEngine {
             digest: hex::encode(digest.finalize()),
             objects: objects.into(),
-            usable,
+            usable: true,
         },
         spawn_elapsed,
         stat_elapsed,

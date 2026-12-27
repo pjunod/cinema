@@ -1406,6 +1406,66 @@ async fn sharing_source_http_burned_text_h1_h2_and_confirmed_end() {
     }
     Box::pin(actual_source_resource_delivery(SourceFixtureMode::BurnText)).await;
 }
+/// A probe's children run in turn and together can outlive the five-second
+/// member observation the probe began with: a loaded node, or a title whose
+/// subtitles take seconds to extract. The burn must still start, on an
+/// observation made for the child being spawned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_burned_text_start_outlives_one_member_observation() {
+    use std::time::Duration;
+    if !ffmpeg_can_burn_text().await {
+        eprintln!(
+            "skipping: `{}` cannot burn text",
+            crate::ffmpeg::ffmpeg_bin()
+        );
+        return;
+    }
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::BurnText, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let hooks = std::sync::Arc::clone(&fixture.state.transcode);
+    let hooks = hooks.source_probe_hooks_for_test();
+    let mut pause = hooks.pause_before_spawn();
+    let state = (*fixture.state).clone();
+    let headers = fixture.headers.clone();
+    let reference = fixture.reference.clone();
+    let request = fixture.request.clone();
+    let starting = tokio::spawn(async move {
+        fixture_start(
+            axum::extract::State(state),
+            headers,
+            axum::extract::Path((
+                reference.item_id.as_str().to_owned(),
+                reference.file_id.as_str().to_owned(),
+            )),
+            axum::body::Body::from(request),
+        )
+        .await
+    });
+    // The reporter, the held read, the filter listing, the sidecar, and the
+    // encoder's version and dependencies come first; hold the font listing.
+    for _ in 0..6 {
+        let held = pause.reached().await;
+        let next = hooks.pause_before_spawn();
+        held.release();
+        pause = next;
+    }
+    let held = pause.reached().await;
+    // The probe's proof precedes this rendezvous. The Store judges its age by
+    // the wall clock, so only real time past the 5,000 ms limit expires it.
+    let expired_after_ms = crate::state::clock_ms() + 5_000;
+    while crate::state::clock_ms() <= expired_after_ms {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(held.is_held(), "the child waited out the observation");
+    held.release();
+    let response = starting
+        .await
+        .expect("actual burned Start task")
+        .expect("each probe child spawns under a current member observation");
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    fixture.shutdown().await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_burned_bitmap_h1_h2_and_confirmed_end() {
     Box::pin(actual_source_resource_delivery(
