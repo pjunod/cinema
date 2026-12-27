@@ -3029,7 +3029,7 @@ not repair such a replica; rebuild it from a voter.
 #### Daily cluster check
 
 1. Open **Settings → Cluster**, press **Refresh**, and read the server
-   verdict before reading individual ready badges.
+   verdict before the ready badges.
 2. Confirm the committed voter count and quorum, one leader and term, maximum
    apply lag of zero, and a fresh oldest sample.
 3. Confirm every voter reports an open, locked, error-free WAL whose durable
@@ -3039,12 +3039,12 @@ not repair such a replica; rebuild it from a voter.
 4. Confirm recent snapshot build/install outcomes are successful when present.
    "None observed" is not by itself corruption; pair it with Raft/WAL state and
    the snapshot counters in `/metrics`.
-5. Check [**Database comparison**](cluster/REPLICA-CONTENT-CHECK.md#reports)
-   is recent and equal; zero lag is no proof.
+5. See [**Database comparison**](cluster/REPLICA-CONTENT-CHECK.md#reports)
+   is recent and equal; lag is no proof.
 6. Confirm active owned media sessions and the proxy's direct-play connection
    count are understood before maintenance.
 
-Raw checks remain useful when the admin page cannot load:
+When the admin page cannot load:
 
 ```bash
 curl -fsS "$PLURX_NODE/healthz"
