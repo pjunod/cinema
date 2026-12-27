@@ -36,6 +36,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import tv.plurx.app.ui.components.TvTextButton
@@ -793,25 +794,35 @@ fun DvrCaptureActivityScreen(
     if (controller == null) { DvrUnavailable(onBack); return }
     val state by controller.state.collectAsStateWithLifecycle()
     var now by remember { mutableStateOf(System.currentTimeMillis() / 1_000) }
+    val encore = LocalEncoreTv.current
     val backFocus = remember { FocusRequester() }
-    RequestInitialFocus(backFocus)
+    // Encore's television page has no Back control. Focus starts on the first
+    // recording, on the heading when there is none, and goes there again when
+    // the recording it was on has ended.
+    val active = state.overview?.active.orEmpty()
+    var held by remember { mutableStateOf<String?>(null) }
+    val holds = held != null && active.any { it.recording_id == held }
+    val arrival = if (encore) active.firstOrNull()?.recording_id else null
+    RequestInitialFocus(backFocus, enabled = !encore || !holds, token = arrival)
     DisposableEffect(controller) {
         controller.setHighFrequency("recording-activity", true)
         onDispose { controller.setHighFrequency("recording-activity", false) }
     }
     LaunchedEffect(Unit) { while (true) { delay(5_000); now = System.currentTimeMillis() / 1_000 } }
-    val encore = LocalEncoreTv.current
     Column(dvrPage()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             if (!encore) TvTextButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) { Text("Back") }
-            Text(state.indicatorLabel() ?: if (state.overviewIsFresh()) "No active recordings" else "Status unavailable",
-                style = MaterialTheme.typography.headlineMedium)
+            val heading = @Composable {
+                Text(state.indicatorLabel() ?: if (state.overviewIsFresh()) "No active recordings" else "Status unavailable",
+                    style = MaterialTheme.typography.headlineMedium)
+            }
+            if (encore && active.isEmpty()) EncoreReadable(Modifier.focusRequester(backFocus).semantics(mergeDescendants = true) {}) { heading() } else heading()
         }
         state.overview?.observation_age_ms?.let {
             Text("DVR observed ${it / 1_000} seconds ago", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(state.overview?.active.orEmpty(), key = { it.recording_id }) { row ->
+            items(active, key = { it.recording_id }) { row ->
                 DvrRow(
                     title = row.title,
                     detail = buildList {
@@ -821,7 +832,8 @@ fun DvrCaptureActivityScreen(
                         row.observation?.last_write_age_ms?.let { add("data written ${it / 1_000} s ago") }
                     }.joinToString(" · "),
                     onClick = { onOpenRecording(row.recording_id) },
-                    modifier = if (encore && row.recording_id == state.overview?.active?.first()?.recording_id) Modifier.focusRequester(backFocus) else Modifier,
+                    modifier = if (!encore) Modifier else Modifier.onFocusChanged { if (it.isFocused) held = row.recording_id }
+                        .then(if (row.recording_id == arrival) Modifier.focusRequester(backFocus) else Modifier),
                 ) {
                     LinearProgressIndicator(progress = { row.captureProgress(now) }, Modifier.fillMaxWidth(0.22f))
                 }

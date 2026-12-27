@@ -169,6 +169,33 @@ class EncoreLiveTvTest {
         rig.press(Key.DirectionCenter); assertTrue(rig.shows("The title page"))
     }
 
+    /** What is being recorded arrives after the page does, and ends while it is open. */
+    @Test fun recordingActivityAlwaysHasFocus() = DvrSeed().use { server ->
+        val scope = kotlinx.coroutines.MainScope()
+        try {
+            val dvr = DvrController(DvrApi(server.origin, "viewer"), scope)
+            @Suppress("UNCHECKED_CAST")
+            val state = DvrController::class.java.getDeclaredField("mutableState").apply { isAccessible = true }.get(dvr) as kotlinx.coroutines.flow.MutableStateFlow<DvrScreenState>
+            fun recording(vararg titles: String) {
+                val now = LiveTvSeed.now
+                compose.runOnIdle {
+                    state.value = state.value.copy(overviewReceivedAtNanos = System.nanoTime(), overview = DvrOverview(server_now_ms = now * 1000, availability = "complete", active = titles.map {
+                        DvrActiveRecording(it, "c1", now, it, durable_state = "recording", airing_end = now + 3600, capture_start = now, capture_end = now + 3600, display_state = "Recording")
+                    }))
+                }
+                rig.settle()
+            }
+            rig.viewModel { name, _ -> error(name) }
+            rig.host { DvrCaptureActivityScreen(dvr, onOpenRecording = {}, onBack = {}) }
+            assertFocus("Status unavailable")
+            recording("Low Water", "Night Ferry", "Glasshouse"); assertFocus("Low Water")
+            rig.press(Key.DirectionDown); assertFocus("Night Ferry")
+            recording("Low Water", "Night Ferry"); assertFocus("Night Ferry")
+            recording("Low Water"); assertFocus("Low Water")
+            recording(); assertFocus("No active recordings")
+        } finally { scope.cancel() }
+    }
+
     @Test fun aSeriesRuleOpensItsChoicesAndBackReturnsToIt() = recordings {
         rig.await("Evening Report")
         rig.press(Key.DirectionUp); rig.press(Key.DirectionRight, 2); assertFocus("Series rules")
