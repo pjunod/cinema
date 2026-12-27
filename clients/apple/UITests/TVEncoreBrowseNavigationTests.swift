@@ -30,7 +30,7 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         let resume = app.buttons["theater-play"]
         XCTAssertTrue(resume.waitForExistence(timeout: 20), app.debugDescription)
         assertFocus(resume, in: app, context: "Encore Home arrival")
-        XCTAssertEqual(server.requestCount("/api/v1/files/701/decision"), 0, "Nothing autoplays")
+        XCTAssertEqual(server.requestCount("/api/v1/files/704/decision"), 0, "Nothing autoplays")
         remote.press(.right)
         assertFocus(app.buttons["theater-details"], in: app, context: "Encore Home Details", captureOnSuccess: false)
         remote.press(.right)
@@ -82,7 +82,7 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         let opened = app.buttons.matching(NSPredicate(format: "hasFocus == true")).firstMatch.identifier
         XCTAssertTrue(opened.hasPrefix("item:"), opened)
         assertFocus(app.buttons[opened], in: app, context: "Encore Library scrolled")
-        XCTAssertTrue(app.staticTexts["library-loaded-summary"].isHittable || app.buttons["library:sort"].exists)
+        XCTAssertTrue(app.buttons["library:sort"].exists, "The toolbar stays while the titles scroll")
         remote.press(.select)
         waitUntil("The title opens", app: app, timeout: 10) { !app.buttons["library:sort"].exists }
         remote.press(.menu)

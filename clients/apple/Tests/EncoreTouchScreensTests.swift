@@ -171,7 +171,7 @@ final class EncoreTouchScreensTests: XCTestCase {
 
     private func snapshot(_ screen: Screen, _ name: String) throws {
         guard let directory = ProcessInfo.processInfo.environment["ENCORE_SNAPSHOT_DIR"], !directory.isEmpty else { return }
-        let window = screen.window.rootViewController?.presentedViewController == nil ? screen.window : screen.window
+        let window = screen.window
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
             window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
@@ -188,6 +188,9 @@ final class EncoreTouchScreensTests: XCTestCase {
     func testHome() throws {
         let screen = try show(model: fixtureModel(), size: isPad ? Self.landscape : nil)
         try snapshot(screen, "home")
+        wait("The featured title can be played") { self.controls(screen)["home-feature:play"] != nil }
+        press("home-feature:details", on: screen)
+        XCTAssertEqual(screen.navigation.paths[.home], [.item(Self.feature.id)], "Details opens the featured title")
         if isPad {
             try snapshot(try show(model: fixtureModel(), size: Self.portrait), "home-portrait")
             try snapshot(try show(model: fixtureModel(), size: CGSize(width: 390, height: 834)), "home-narrow")
@@ -215,6 +218,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         serveLibrary()
         let model = fixtureModel()
         let screen = try show(.libraries, model: model, path: [.collection(Self.library)], size: isPad ? Self.landscape : nil)
+        wait("The first titles are on the page") { Self.titles(self.controls(screen)).contains("Afterglow") }
         settle(1.5)
         try snapshot(screen, "library")
         if isPad {
@@ -275,6 +279,11 @@ final class EncoreTouchScreensTests: XCTestCase {
 
     func testTitle() throws {
         serveTitles()
+        let film = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(91)])
+        wait("A film resumes where it was left") { self.controls(film)["detail:play"]?.label.hasPrefix("Resume") == true }
+        XCTAssertNotNil(controls(film)["detail:selection"])
+        XCTAssertNotNil(controls(film)["detail:more"])
+        film.window.isHidden = true
         if isPad {
             try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(91)], size: Self.landscape), "detail")
             try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(70)], size: Self.portrait), "detail-portrait")
@@ -287,6 +296,10 @@ final class EncoreTouchScreensTests: XCTestCase {
 
     func testShow() throws {
         serveTitles()
+        let page = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(300)])
+        wait("The show opens on the season being watched") { self.controls(page)["detail:children:item:70"] != nil }
+        XCTAssertNil(controls(page)["detail:children:item:61"], "One season at a time")
+        page.window.isHidden = true
         if isPad {
             try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(300)], size: Self.landscape), "show")
             try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(300)], size: Self.portrait), "show-portrait")
@@ -296,6 +309,8 @@ final class EncoreTouchScreensTests: XCTestCase {
             try snapshot(try show(model: fixtureModel(), path: [.item(300)], text: .xxLarge), "show-large-text")
         }
     }
+
+    private static func titles(_ controls: [String: RemoteNavigationCoordinator.Entry]) -> Set<String> { Set(controls.values.map(\.label)) }
 
     private func controls(_ screen: Screen) -> [String: RemoteNavigationCoordinator.Entry] {
         typealias Entries = [String: [String: RemoteNavigationCoordinator.Entry]]

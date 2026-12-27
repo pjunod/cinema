@@ -8,7 +8,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openLibrary(origin: origin)
+        let app = openLibrary(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         remote.press(.menu)
         let tab = app.viewerTab("Live TV")
@@ -65,7 +65,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openLibrary(origin: origin)
+        let app = openLibrary(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         remote.press(.menu)
         let tab = app.viewerTab("Live TV")
@@ -114,7 +114,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer()
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin)
+        let app = openSignIn(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         signInToFixture(in: app)
         let tab = app.viewerTab("Live TV")
@@ -166,7 +166,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(activeDvrRecording: true)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin)
+        let app = openSignIn(origin: origin, liveTvView: "list")
         defer { app.terminate() }
         signInToFixture(in: app)
         let tab = app.viewerTab("Live TV")
@@ -272,7 +272,7 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(homeTitles: true)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin, layout: .marquee)
+        let app = openSignIn(origin: origin, layout: .marquee, liveTvView: "list")
         defer { app.terminate() }
         signInToFixture(in: app)
         let tab = app.viewerTab("Live TV")
@@ -287,6 +287,39 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         XCTAssertTrue(bar.waitForExistence(timeout: 5), "Back must land on the top bar: \(app.debugDescription)")
         remote.press(.menu)
         waitUntil("Back from the top bar opens Home", app: app, timeout: 5) { app.viewerTab("Home").isSelected && bar.exists }
+    }
+
+    /// Recordings used to be the only view television remembered, in every
+    /// layout. No view is fixed here: this is what the app itself saved.
+    func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {
+        let server = try TVNavigationServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = openSignIn(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        let page = app.otherElements["root-screen-Live TV"]
+        let onNow = page.buttons["On now"], recordings = page.buttons["Recordings"]
+        let channel = app.buttons["live-tv-channel-12.1"], rules = app.buttons["chip:rules"]
+        func enterLiveTv() {
+            let tab = app.viewerTab("Live TV")
+            XCTAssertTrue(tab.waitForExistence(timeout: 45), app.debugDescription)
+            reachForSetup(tab, in: app, limit: 8)
+            remote.press(.select)
+            XCTAssertTrue(onNow.waitForExistence(timeout: 15), app.debugDescription)
+        }
+        enterLiveTv()
+        reachForSetup(recordings, in: app, limit: 16)
+        remote.press(.select)
+        waitUntil("Recordings opens", app: app, timeout: 10) { rules.exists && !channel.exists }
+        reachForSetup(onNow, in: app, limit: 8)
+        remote.press(.select)
+        waitUntil("On now opens", app: app, timeout: 10) { channel.exists && !rules.exists }
+        app.terminate()
+        app.launch()
+        enterLiveTv()
+        waitUntil("Live TV opens on On now after a restart", app: app, timeout: 10) { channel.exists }
+        XCTAssertFalse(rules.exists)
     }
 }
 #endif
