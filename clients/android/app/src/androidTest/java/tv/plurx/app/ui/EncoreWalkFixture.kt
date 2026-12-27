@@ -356,6 +356,8 @@ internal class EncoreWalkFixture(private val playable: Boolean) : AutoCloseable 
         const val TOKEN = "encore-walk-fixture-token"
         const val PLAYER_TITLE = "Quiet Signal"
         const val SEARCH = "north"
+        /** What the one Next up card says. */
+        const val NEXT_UP = "Deep Field · S1 · E1 · Low Water"
         private const val MOVIE_LIBRARY = 7L
         private const val SHOW_LIBRARY = 8L
         private const val FILE_BASE = 500_000_000L

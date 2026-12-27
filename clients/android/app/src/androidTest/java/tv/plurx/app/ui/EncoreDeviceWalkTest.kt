@@ -305,6 +305,7 @@ class EncoreDeviceWalkTest {
             step("home-arrival", "none")
             checkPage()
             expect("Home leads with a feature card and its Resume button") { screen().nodes.any { "encore-feature" in it.tags && it.label == "Resume" && it.tappable } }
+            expect("a Next up card names its show, then the episode") { screen().nodes.any { EncoreWalkFixture.NEXT_UP in it.label } }
             toEnd("home-end")
         }
         section("title") {
@@ -313,8 +314,14 @@ class EncoreDeviceWalkTest {
             val page = scope()
             checkPage()
             checkActions(expected = 3)
-            selectionSheet(page)
-            if (tapOn("title-more") { it.label == "More" && it.role == Role.Button && !it.inPhoneBar }) sheet("title-more", page)
+            selectionSheet(page, dragged = true)
+            if (tapOn("title-more") { it.label == "More" && it.role == Role.Button && !it.inPhoneBar }) {
+                expect("Tags is one of the sheet's lines") {
+                    val lines = screen().nodes.filter { it.role == Role.Button && it.tappable && it.label.isNotEmpty() }
+                    lines.firstOrNull { it.label == "Tags…" }?.let { tags -> tags.frame.height >= 56 * density - 1 && lines.count { it.frame.left == tags.frame.left && it.frame.width == tags.frame.width } > 1 } == true
+                }
+                sheet("title-more", page)
+            }
             endOfTitle("title-end")
             backTo("title-back", homeScope ?: return@section)
         }
@@ -419,6 +426,10 @@ class EncoreDeviceWalkTest {
                 if (view != LiveTvView.OnNow && !tapOn("live-${view.name.lowercase()}") { it.label == view.label && it.role == Role.Tab && !it.inPhoneBar && !it.inRail }) return@forEach
                 expect("${view.label} is the chosen view") { screen().nodes.any { it.label == view.label && it.selected && !it.inPhoneBar && !it.inRail } }
                 checkPage()
+                expect("${view.label} is inside Live TV") { screen().nodes.any { it.label == "Live TV" && it.selected && (it.inPhoneBar || it.inRail) } }
+                if (!tablet) expect("${view.label} has Live TV's heading") { screen().nodes.any { it.label == "Live TV" && !it.inPhoneBar && it.visible.height > 24 * density } }
+                expect("no words about focus under a finger") { screen().nodes.none { "FOCUSED" in it.label } }
+                if (view == LiveTvView.Channels) expect("one channel is counted as one") { screen().nodes.any { it.label.startsWith("1 scheduled channel ·") } }
                 if (view == LiveTvView.Guide && tapOn("live-programme") { "The Tide Report" in it.label && it.tappable }) sheet("live-programme", scope(), ticked = false)
                 if (tablet && view == LiveTvView.OnNow) {
                     toEnd("live-onnow-picture-end", .3f, to = .6f)
@@ -440,6 +451,7 @@ class EncoreDeviceWalkTest {
             listOf("Recordings", "Channels", "Downloads").forEach { name ->
                 goTo(name) ?: return@forEach
                 checkPage()
+                if (name == "Downloads") expect("Downloads has a page's title") { screen().nodes.any { it.label == name && it.heading } }
             }
         }
         section("settings") {
@@ -473,6 +485,7 @@ class EncoreDeviceWalkTest {
             search(EncoreWalkFixture.PLAYER_TITLE, EncoreWalkFixture.PLAYER_TITLE)
             if (!tap("player-title") { EncoreWalkFixture.PLAYER_TITLE in it.label && !it.editable }) return@section
             val page = scope()
+            expect("a file without sound does not offer None") { screen().nodes.none { it.label.startsWith("None") || "Audio None" in it.label } }
             if (!tap("player-open", playing = true) { it.label.trim().startsWith("Play") && it.role == Role.Button }) return@section
             waitFor(15_000) { playing() }
             note("the silent clip is playing: ${playing()}")
@@ -732,7 +745,7 @@ class EncoreDeviceWalkTest {
         targets.filter { it.frame.left < area.safe.left - 1 && it.frame.left >= area.window.left || it.visible.right > area.safe.right + 1 && it.frame.right <= area.window.right }.forEach { fail("under the cutout or bar at the side: $it, safe ${area.safe}") }
         targets.filter { (it.inPhoneBar || it.inRail) && it.visible.bottom > area.safe.bottom + 1 }.forEach { fail("under the gesture bar: $it, safe to ${area.safe.bottom}") }
         checkSizes(targets)
-        note("cut texts: ${WalkScreen.cutTexts().distinct().joinToString(" | ").ifEmpty { "none" }}")
+        checkTexts()
     }
 
     /**
@@ -760,6 +773,13 @@ class EncoreDeviceWalkTest {
         }
     }
     private val noted = mutableSetOf<String>()
+
+    /** A long title may end in dots. The words on a control may not, at any text size. */
+    private fun checkTexts() {
+        val cut = WalkScreen.cutTexts().distinct()
+        note("cut texts: ${cut.joinToString(" | ").ifEmpty { "none" }}")
+        cut.filter { it in CONTROLS }.forEach { fail("a control's words are cut: $it") }
+    }
 
     /** Both columns of a title page where it has two, or its one. */
     private fun endOfTitle(name: String) {
@@ -802,7 +822,7 @@ class EncoreDeviceWalkTest {
         val targets = screen().nodes.targets(area)
         targets.filter { it.visible.top < area.safe.top - 1 || it.visible.bottom > area.safe.bottom + 1 && it.visible.bottom >= it.frame.bottom - 1 }.forEach { fail("a choice under a system bar: $it, safe ${area.safe}") }
         checkSizes(targets)
-        note("cut texts: ${WalkScreen.cutTexts().distinct().joinToString(" | ").ifEmpty { "none" }}")
+        checkTexts()
     }
 
     /** The open sheet: its current choice is ticked, it clears the bars, and one Back closes it onto [page]. */
@@ -815,7 +835,7 @@ class EncoreDeviceWalkTest {
     }
     private fun MainActivity.hasWindowFocusNow() = onMain { hasWindowFocus() }
 
-    private fun selectionSheet(page: String) {
+    private fun selectionSheet(page: String, dragged: Boolean = false) {
         if (!tapOn("tracks-open") { it.label.startsWith("Audio ") && it.role == Role.Button }) return
         listOf("Subtitles", "Version").forEach { tab ->
             expect("the list before $tab has its choice ticked") { screen().nodes.any { it.selected && it.role != Role.Tab } }
@@ -823,6 +843,13 @@ class EncoreDeviceWalkTest {
             tap("tracks-${tab.lowercase()}") { it.label == tab && it.role == Role.Tab }
         }
         sheet("tracks", page)
+        // The bar at its top is only drawn, so the sheet itself has to follow a finger.
+        if (dragged && tapOn("tracks-again") { it.label.startsWith("Audio ") && it.role == Role.Button }) {
+            val tab = screen().find { it.label == "Audio" && it.role == Role.Tab } ?: return skip("tracks-drag", "no sheet to drag")
+            touch(WalkScreen.safeArea(activity).window.width / 2, tab.frame.top - 14 * density, WalkScreen.safeArea(activity).window.height * .97f)
+            step("tracks-drag", "drag down from the bar")
+            expect("a drag closes the sheet and keeps the page") { activity.hasWindowFocusNow() && scope() == page }
+        }
     }
 
     /** One wide primary button over [expected] equal ones. */
@@ -886,7 +913,12 @@ class EncoreDeviceWalkTest {
             goTo("Libraries")
             if (tapOn("sideways-library") { it.label.startsWith("Walk films") }) {
                 checkPage()
-                if (tapOn("sideways-title") { "City of Lanterns" in it.label && it.tappable }) { checkPage(); endOfTitle("sideways-title-end") }
+                if (tapOn("sideways-title") { "City of Lanterns" in it.label && it.tappable }) {
+                    checkPage()
+                    val foot = floor(screen().nodes)
+                    expect("a sideways title page opens with Play clear of the bar at $foot") { screen().nodes.any { it.role == Role.Button && (it.label.startsWith("Play") || it.label.startsWith("Resume")) && it.frame.width > 200 * density && it.frame.bottom <= foot } }
+                    endOfTitle("sideways-title-end")
+                }
             }
         } finally {
             onMain { activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
@@ -975,6 +1007,8 @@ class EncoreDeviceWalkTest {
             RegexOption.IGNORE_CASE)
         /** The start of every movie and show the search finds. */
         const val NORTH = "North"
+        /** Words that stand side by side with others, where large text runs out of room first. */
+        val CONTROLS = LiveTvView.entries.map { it.label } + listOf("Audio", "Subtitles", "Version", "Pause", "Play live", "Mute", "Unmute", "Full screen", "More", "Resume", "Details", "Make a channel")
         val PICKERS = listOf("Appearance", "Theme", "Poster size", "Dark", "Marquee")
     }
 }
