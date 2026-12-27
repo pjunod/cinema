@@ -2020,7 +2020,8 @@ async fn staging_a_processing_delivery_registers_an_upgrade_successor() {
 async fn a_draining_predecessors_last_exchange_starts_no_upgrade() {
     let dir = crate::test_tempdir().expect("state dir");
     let playback = unique_playback_id("upgrade-draining");
-    let (fixture, session_id, mut route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (fixture, session_id, mut route) =
+        staging_fixture_for_playback(dir.path(), &playback).await;
     let recipe: RemoteStartRequest =
         serde_json::from_str(&route.recipe_json).expect("the route's recipe");
     super::processed_upgrade::register(super::processed_upgrade::UpgradeIntent {
