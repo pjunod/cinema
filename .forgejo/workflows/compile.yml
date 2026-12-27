@@ -403,15 +403,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
-      - name: Publish the plurx-plex receipt
-        if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_plex != '' }}
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: rust-units-plurx-plex-${{ steps.units.outputs.key_plurx_plex }}
-          path: target/rust-units/receipts/plurx-plex/receipt.json
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 14
       - name: Publish the plurx-support receipt
         if: ${{ inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_support != '' }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -547,16 +538,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
-      - name: Require every named test to pass
-        if: ${{ inputs.units != '' && steps.units.outcome == 'success' }}
-        env:
-          FAILURES: ${{ steps.units.outputs.failures }}
-          COMPLETE: ${{ steps.units.outputs.complete }}
-        run: |
-          [ "$FAILURES" = false ] && [ "$COMPLETE" = true ] || {
-            echo "::error::The development check has failures or unrun tests"
-            exit 1
-          }
       - name: Collect the artifacts
         if: ${{ success() && inputs.artifacts != '' }}
         env:
@@ -580,12 +561,29 @@ jobs:
             mkdir -p -- "$out/$(dirname -- "$path")"
             cp -a -- "$from" "$out/$path"
           done
-      - if: ${{ success() && inputs.artifacts != '' }}
+      # The runner keeps one copy of an action for every step that uses it, on a
+      # small disk: a 24th upload step fails every compile. A request is either a
+      # command or a units check, so a command's artifacts and one crate's receipt
+      # never both exist and share this step.
+      - name: Publish the plurx-plex receipt or the command's artifacts
+        if: ${{ inputs.artifacts != '' || (inputs.units_scope == 'workspace' && steps.units.outputs.key_plurx_plex != '') }}
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
-          name: compile-${{ inputs.id }}
-          path: ${{ runner.temp }}/compile-out
-          retention-days: 3
+          name: ${{ inputs.artifacts != '' && format('compile-{0}', inputs.id) || format('rust-units-plurx-plex-{0}', steps.units.outputs.key_plurx_plex) }}
+          path: ${{ inputs.artifacts != '' && format('{0}/compile-out', runner.temp) || 'target/rust-units/receipts/plurx-plex/receipt.json' }}
+          if-no-files-found: ${{ inputs.artifacts != '' && 'warn' || 'error' }}
+          overwrite: ${{ inputs.artifacts == '' }}
+          retention-days: ${{ inputs.artifacts != '' && 3 || 14 }}
+      - name: Require every named test to pass
+        if: ${{ inputs.units != '' && steps.units.outcome == 'success' }}
+        env:
+          FAILURES: ${{ steps.units.outputs.failures }}
+          COMPLETE: ${{ steps.units.outputs.complete }}
+        run: |
+          [ "$FAILURES" = false ] && [ "$COMPLETE" = true ] || {
+            echo "::error::The development check has failures or unrun tests"
+            exit 1
+          }
       - name: Report and close the compiler cache
         if: always() && steps.compiler-cache.outputs.tool != ''
         continue-on-error: true

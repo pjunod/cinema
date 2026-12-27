@@ -1214,7 +1214,19 @@ class CompileWorkflowContractTests(unittest.TestCase):
 
     def test_the_check_publishes_a_receipt_for_every_unit_crate_under_the_lanes_name(self):
         published = re.findall(r"name: rust-units-([a-z0-9-]+)-\$\{\{ steps\.units\.outputs\.key_", self.compile)
+        # One receipt shares its step with a command's artifacts (compile.yml says why).
+        shared = re.findall(r"name: \$\{\{ inputs\.artifacts != '' && format\('compile-\{0\}', inputs\.id\) \|\| "
+                            r"format\('rust-units-([a-z0-9-]+)-\{0\}', steps\.units\.outputs\.key_([a-z0-9_]+)\) \}\}",
+                            self.compile)
+        self.assertEqual([crate.replace("-", "_") for crate, _ in shared], [key for _, key in shared])
+        self.assertEqual(len(shared), 1)
+        published += [crate for crate, _ in shared]
         self.assertEqual(sorted(published), self.keys.units)
+        # That is safe only while a request cannot be both, and only before the
+        # step that fails a check, so a failing check still publishes every receipt.
+        self.assertIn('[ -z "$COMMAND" ] && [ -z "$ARTIFACTS" ]', self.compile)
+        self.assertLess(self.compile.rindex("/upload-artifact@"),
+                        self.compile.index("- name: Require every named test to pass"))
         self.assertEqual(self.compile.count("inputs.units_scope == 'workspace' && steps.units.outputs.key_"),
                          len(published))
         # Upload only after the run step finished: a cancelled or killed check publishes nothing.
