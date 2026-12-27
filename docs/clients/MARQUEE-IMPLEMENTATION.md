@@ -204,8 +204,9 @@ hosts on the TV surface, and Marquee residue after leaving it on the web.
   iPad, no Android device or emulator. tvOS evidence is the simulator on the
   lab M5; Android evidence is JVM tests and lint.
 - **TV focus maps for the shared screens** are in
-  [MARQUEE-TV-FOCUS-MAPS.md](MARQUEE-TV-FOCUS-MAPS.md), with eight possible
-  focus faults that every layout shares and nobody has reproduced.
+  [MARQUEE-TV-FOCUS-MAPS.md](MARQUEE-TV-FOCUS-MAPS.md). The eight possible
+  focus faults found there were walked on an emulator and a simulator on
+  2026-12-26; what reproduced is fixed in every layout.
 - **Live TV mini-guide is not built on Apple or Android.** Every press in
   that overlay is decided by the shared Live TV input table, which the
   non-goals put out of reach. On the web it was first rendered on 2026-12-21

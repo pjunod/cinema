@@ -1,0 +1,8 @@
+# Libraries, Live TV and a library in Rows started on a toolbar control.
+[[fixes]]
+id = "apple.tv-pages-start-on-their-content"
+commits = ["7b95af3f4f9f56280295e16bd28aaf9c09443110"]
+source = "clients/apple/Sources/RemoteNavigationViews.swift"
+source_anchor = 'struct ArrivalFocus<Control: Hashable>: ViewModifier {'
+test = "clients/apple/Tests/ArrivalFocusTests.swift"
+test_anchor = 'func testAnArrivalAboveTheContentIsMovedOnce() {'

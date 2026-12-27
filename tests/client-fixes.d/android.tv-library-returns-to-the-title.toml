@@ -1,0 +1,8 @@
+# Coming back from a title on a television landed on the library's Back button.
+[[fixes]]
+id = "android.tv-library-returns-to-the-title"
+commits = ["f29f5a1553290a4df789cb133bc9f6cc552dc5f1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryScreen.kt"
+source_anchor = 'internal fun libraryReturnTitle('
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/LibraryToolbarTest.kt"
+test_anchor = 'fun aReturnGoesToTheOpenedTitleOrTheOneInItsPlace() {'

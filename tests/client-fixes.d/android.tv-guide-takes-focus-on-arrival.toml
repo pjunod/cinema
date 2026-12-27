@@ -1,0 +1,8 @@
+# The guide had nothing focused after full screen, and closing More landed on Guide.
+[[fixes]]
+id = "android.tv-guide-takes-focus-on-arrival"
+commits = ["a7eb5d0f607ae08c17cc6a12011ffe7f1ea9f909"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuide.kt"
+source_anchor = 'fun arrivalFocus('
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvGuideTest.kt"
+test_anchor = 'fun aGuideComingOnScreenFocusesThePlaceLastUsedElseWhatTheWatchedChannelShows() {'

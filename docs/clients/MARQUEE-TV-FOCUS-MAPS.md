@@ -1,7 +1,8 @@
 # Marquee on a television — focus maps for the shared screens
 
 **Status:** describes `main` at `0cbeb243c` plus the 2026-12-26 Marquee fixes;
-read from source, not yet walked with a remote · **Effort:** `E-81F3ED3D82`
+read from source; the arrivals, returns and exits in section 3 were walked on
+an emulator and a simulator · **Effort:** `E-81F3ED3D82`
 
 The [design contract](MARQUEE-DESIGN-CONTRACT.md) §8 asks for a written focus
 map per TV screen. Marquee's own screens carry theirs beside the code:
@@ -38,7 +39,9 @@ focus engine decides; those moves need a remote to confirm.
 
 ### Libraries (`HomeView.swift`) and library grid (`LibraryView.swift`)
 
-- **Arrival:** System, on both.
+- **Libraries arrival:** See All of the first library, or of the library last
+  used when coming back from another tab.
+- **Grid arrival:** the first title, in the grid and in Rows.
 - **Libraries regions:** top pill → Shared with you → Group by → one row per
   library, each with See All. Each row is a focus section. Back closes the
   Group by panel onto its button.
@@ -46,12 +49,14 @@ focus engine decides; those moves need a remote to confirm.
   Clear filters or Retry, when shown → titles.
 - **Grid moves:** Down from the toolbar goes to the title last left, else the
   first. Jump to moves focus to that group's first title.
-- **Grid Back:** from the titles, the toolbar's View button; from the toolbar,
-  out of the library.
+- **Grid Back:** from the titles, Clear filters or Retry, the toolbar's View
+  button; from the toolbar, out of the library.
 
 ### Live TV (`LiveTvView.swift`, `LiveTvGuide.swift`, `LiveTvInputRouting.swift`)
 
-- **Arrival:** System.
+- **Arrival:** the first or last-used channel in On now; in Guide, the
+  programme last used, else what the first channel shows now; in Recordings,
+  the Recordings button.
 - **Toolbar:** On now · Guide · Recordings · picture sizes (while a picture
   shows) · Search · Guide time · More.
 - **On now:** channel list on the left, picture and its actions on the right.
@@ -78,41 +83,52 @@ focus engine decides; those moves need a remote to confirm.
 - **Rows:** Up from a card goes to that row's View all; a Marquee row remembers
   its last card. Grid moves are System.
 - **Back:** closes an open group; else leaves the library.
+- **Return:** from a title, that title; if it is no longer listed, the one now
+  in its place.
 
 ### Player (`player/PlayerScreen.kt`, `player/PlayerInputPolicy.kt`)
 
 - **Arrival:** Play/Pause. A failure takes its first action.
-- **Regions:** skip marker → timeline → skip and play buttons, then Subtitles,
+- **Regions:** pending-enhancement chip → skip marker → timeline → skip and play buttons, then Subtitles,
   Settings, Info, picture in picture and Report.
-- **Moves:** Up from the buttons goes to the timeline, then the marker; Down
-  from the timeline returns to the last button used.
+- **Moves:** Up from the buttons goes to the timeline, then the marker, then
+  the pending-enhancement chip, each when shown; Down reverses it. Down from
+  the timeline returns to the last button used.
 - **Hidden controls, Back and return:** as on tvOS. Panels hold focus until
   closed. Back on Up next closes its card.
 
 ### Live TV (`livetv/LiveTvScreen.kt`, `livetv/LiveTvGuideUi.kt`)
 
-- **Arrival:** the first or last-used channel in On now; System in Guide.
+- **Arrival:** the first or last-used channel in On now; System in Guide,
+  except when full screen closes: the programme last used.
 - **Toolbar:** Leave · Stop · On now · Guide · Recordings · Recording activity
   · Favorites · Search · Layout · More.
 - **Guide:** the app routes the arrows; Up from the first row goes to the Guide
   button. A future programme's details open on Close.
-- **Full screen:** arrives on Guide. Back closes a panel, then hides the
+- **Full screen:** arrives on Guide; opened straight into the guide, on what
+  the watched channel shows now. More returns to More. Back closes a panel, then hides the
   overlay, then returns to the page.
 
-## 3. Leads to check with a remote
+## 3. Leads checked with a remote
 
-Reading the code for these maps turned up places that look as if they break a
-focus rule in the [design reference](UI-DESIGN-REFERENCE.md) §3. None has been
-reproduced. All are in code every layout shares, which the Marquee effort may
-not change, so they are listed here and not fixed.
+Reading the code for these maps turned up places that looked as if they broke
+a focus rule in the [design reference](UI-DESIGN-REFERENCE.md) §3. Each was
+then walked with a remote on 2026-12-26, on `main` at `d2c1d4fc7`: Android TV
+on an emulator (a phone image in television mode, 1920×1080), Apple TV on a
+simulator, both against fixture servers. No television hardware was used. All
+of it is code every layout shares, so the fixes apply to every layout.
 
-| Screen | What the code suggests | Rule |
-|---|---|---|
-| Android library | Coming back from a title lands on Back, not on that title | 5 |
-| Android player | The pending-enhancement chip cannot be reached with the arrows | 2 |
-| Android guide | Coming back from full screen requests no focus | 5 |
-| Android full screen | Closing More lands on Guide, not More | 5 |
-| Android full screen | Opening straight into the guide requests no focus | 1 |
-| Android full-screen guide | Its Close and paging chips look unreachable from the grid | 2 |
-| tvOS Libraries, grid, Live TV | No default focus is set, so the start is System | 1 |
-| tvOS library | Back on Clear filters or Retry leaves the library in one press | 3 |
+| Screen | What the code suggested | Rule | Result |
+|---|---|---|---|
+| Android library | Coming back from a title lands on Back, not on that title | 5 | Reproduced in the grid and in Rows; **fixed** |
+| Android player | The pending-enhancement chip cannot be reached with the arrows | 2 | Reproduced; **fixed** |
+| Android guide | Coming back from full screen requests no focus | 5 | Reproduced, nothing had focus; **fixed** |
+| Android full screen | Closing More lands on Guide, not More | 5 | Reproduced; **fixed** |
+| Android full screen | Opening straight into the guide requests no focus | 1 | Reproduced, nothing had focus; **fixed** |
+| Android full-screen guide | Its Close and paging chips look unreachable from the grid | 2 | **Not reproduced**: Up from the first row reaches Guide, Left from there the paging chips, and Up or Right from those Close. A test now holds this |
+| tvOS Libraries, grid, Live TV | No default focus is set, so the start is System | 1 | Reproduced on Libraries (Shared with you or Group by), on Live TV (the On now button) and in a library in Rows (View); **fixed**. **Not reproduced** in the grid, which starts on the first title |
+| tvOS library | Back on Clear filters or Retry leaves the library in one press | 3 | Reproduced for both; **fixed** |
+| tvOS Settings | Small text on the focused row is hard to read in Standard and Meridian | — | Reproduced, 2.2:1 on the help line; **fixed**, 13.6:1 or better in both |
+
+Seen on the way and not changed: in the Android full-screen guide, Up from the
+first row goes to the Guide button, which is drawn below the grid (rule 7).
