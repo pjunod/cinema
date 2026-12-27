@@ -155,6 +155,14 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# Every test that opens a store replays the whole schema history, and SQLite
+# spends that time parsing SQL. Its bundled C code follows this profile, and at
+# -O0 one empty database cost 1.8 s of CPU on an M-series Mac (0.95 s
+# optimized) and about 2.4 s in a CI shard, where those tests were 98% of the
+# test time. Optimize the C library only; workspace code stays debuggable.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
 # macOS FFprobe identity discovery compiles the packaged ~15 MB
 # plurx-source-parser.wasm with Cranelift inside its 30 s cold-compile budget
 # (`COLD_PARSER_COMPILE_DEADLINE`). An unoptimized Cranelift took 43-49 s for
