@@ -3379,6 +3379,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # the admission capacity sample off request paths; it holds no lease.
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd-http/src/http/shared_start_qualifier.rs" = 1
+# Changing or retiring the sharing route: each request awaits its one task,
+# so a caller that disconnects cannot leave a switch half applied.
+"crates/plurxd-http/src/http/sharing.rs" = 2
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd-http/src/http/stream.rs" = 6
