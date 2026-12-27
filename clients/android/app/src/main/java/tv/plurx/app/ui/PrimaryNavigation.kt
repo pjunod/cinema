@@ -29,11 +29,16 @@ internal fun primaryOf(route: String?, primaries: Collection<String>): String? =
  *   [home, settings] and Settings stayed on screen.
  * - Pressing any other tab restores that tab's saved pages, but never leaves
  *   another primary on top of the tab's own root.
+ * - A page opened over [within], as one of its views, is still that tab's: the
+ *   page's own tab opens it anew, at the root of its own.
  */
-internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>) {
+internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>, within: String? = null) {
     val viewer = graph.startDestinationId
 
-    pages().lastOrNull { primaryOf(it.destination.route, primaries) == target }?.let { shown ->
+    val open = pages()
+    val at = open.indexOfLast { primaryOf(it.destination.route, primaries) == target }
+    val borrowed = within != null && target != within && open.take(at.coerceAtLeast(0)).any { primaryOf(it.destination.route, listOf(within)) != null }
+    open.getOrNull(at)?.takeUnless { borrowed }?.let { shown ->
         if (pages().last() !== shown) popBackStack(shown.destination.id, inclusive = false)
         return
     }

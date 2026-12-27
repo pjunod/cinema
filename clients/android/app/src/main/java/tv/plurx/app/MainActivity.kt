@@ -263,7 +263,7 @@ internal fun MainNav(
     // The back stack decides what a tab press does; selectedPrimary only
     // mirrors it for the tab bar's highlight.
     fun selectPrimary(destination: MeridianDestination) {
-        nav.navigatePrimary(destination.route, destinations.map { it.route })
+        nav.navigatePrimary(destination.route, destinations.map { it.route }, within = "live-tv".takeIf { encore })
         selectedPrimary = destination.id
     }
     fun selectSource(ids: String, name: String) {
@@ -336,7 +336,7 @@ internal fun MainNav(
             previousProfile = profileIdentity
         }
     }
-    LaunchedEffect(route, destinations) {
+    LaunchedEffect(currentEntry?.id, route, destinations) {
         val primary = tv.plurx.app.ui.primaryOf(route, destinations.map { it.route })
         val tab = if (encore) tv.plurx.app.ui.encoreTabOf(route, destinations, nav.isOver("live-tv")) else destinations.firstOrNull { it.route == primary }
         tab?.let { selectedPrimary = it.id }

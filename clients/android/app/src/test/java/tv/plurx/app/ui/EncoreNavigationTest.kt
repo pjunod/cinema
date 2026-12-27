@@ -234,8 +234,26 @@ class EncoreNavigationTest {
     @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
     fun onATabletChannelsOpenedFromLiveTvStaysUnderLiveTv() {
         channelsFromLiveTv()
-        compose.onNode(control("Channels", Role.Tab) and inShell).performSemanticsAction(SemanticsActions.OnClick)
-        compose.waitForIdle()
-        compose.onNode(control("Channels", Role.Tab) and inShell).assertIsSelected()
+        back()
+        assertTrue(route, route.startsWith("live-tv"))
+        compose.onNode(control("Live TV", Role.Tab) and inShell).assertIsSelected()
+    }
+
+    /** The rail's own Channels is a tab like the others: selected, and Back from it goes Home. */
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
+    fun onATabletTheRailsChannelsIsItsOwnTabEvenFromLiveTvs() {
+        fun rail(name: String) = compose.onNode(control(name, Role.Tab) and inShell)
+        fun pressRail(name: String) { rail(name).performSemanticsAction(SemanticsActions.OnClick); compose.waitForIdle() }
+        channelsFromLiveTv()
+        pressRail("Channels")
+        assertTrue(route.startsWith("library-channels"))
+        rail("Channels").assertIsSelected()
+        back()
+        assertEquals("home", route)
+        rail("Home").assertIsSelected()
+        // Live TV opens on itself, not on the Channels page that was over it.
+        pressRail("Live TV")
+        assertTrue(route, route.startsWith("live-tv"))
+        rail("Live TV").assertIsSelected()
     }
 }
