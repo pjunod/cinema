@@ -357,28 +357,53 @@ struct CustomRowRail: View {
     @EnvironmentObject private var model: AppModel
     let rowId: Int
     let body_: HomeRowBody
+    #if os(tvOS)
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    private let headingLink = false
+    private var posterWidth: CGFloat { model.posterSize.posterWidth }
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
+    /// Encore's rows open in full from their heading, not from a last card.
+    private var headingLink: Bool { shelfStyle.encore }
+    private var posterWidth: CGFloat { shelfStyle.posterWidth(model.posterSize) }
+    #endif
 
     var body: some View {
         if !body_.items.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(body_.title)
-                    #if os(tvOS)
-                    .font(.title3.weight(.semibold))
-                    #else
-                    .font(.headline.weight(.semibold))
+            VStack(alignment: .leading, spacing: headingGap) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(body_.title)
+                        #if os(tvOS)
+                        .font(.title3.weight(.semibold))
+                        #else
+                        .font(shelfStyle.heading)
+                        #endif
+                        .foregroundColor(Palette.onBg)
+                    #if os(iOS)
+                    if headingLink, body_.total > body_.items.count {
+                        Spacer()
+                        EncoreSeeAll(title: body_.title) { CustomRowGrid(rowId: rowId, title: body_.title) }
+                            .accessibilityIdentifier("custom-row-see-all-\(rowId)")
+                    }
                     #endif
-                    .foregroundColor(Palette.onBg)
-                    .pageMargin()
+                }
+                #if os(iOS)
+                .frame(minHeight: shelfStyle.headingHeight)
+                #endif
+                .pageMargin()
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: spacing) {
                         ForEach(body_.items) { item in
                             NavigationLink(value: Route.item(item.id)) {
-                                PosterCard(item: item, width: model.posterSize.posterWidth)
+                                PosterCard(item: item, width: posterWidth)
                             }
                             .posterButtonStyle()
                             .titleQuickActions(item)
                         }
-                        if body_.total > body_.items.count {
+                        if !headingLink, body_.total > body_.items.count {
                             NavigationLink {
                                 CustomRowGrid(rowId: rowId, title: body_.title)
                             } label: {
@@ -392,7 +417,7 @@ struct CustomRowRail: View {
                 }
                 .encoreRail()
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, rowPadding)
             .tvNavigationFocusSection()
             .accessibilityIdentifier("custom-row-\(rowId)")
         }
@@ -402,7 +427,7 @@ struct CustomRowRail: View {
         #if os(tvOS)
         return 24
         #else
-        return 16
+        return shelfStyle.spacing
         #endif
     }
 
@@ -428,24 +453,46 @@ struct CustomRowGrid: View {
     @State private var loading = false
     @State private var failed = false
 
-    var body: some View {
+    #if os(iOS)
+    @Environment(\.shelfStyle) private var shelfStyle
+    #endif
+
+    @ViewBuilder private var grid: some View {
+        #if os(iOS)
+        if shelfStyle.encore {
+            EncoreColumns(wide: shelfStyle.wide, size: model.posterSize) { cards(width: $0) } footer: { state }
+        } else { adaptiveGrid }
+        #else
+        adaptiveGrid
+        #endif
+    }
+
+    private var adaptiveGrid: some View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: model.posterSize.posterWidth), spacing: 16, alignment: .top)],
-                      alignment: .leading, spacing: 20) {
-                ForEach(items) { item in
-                    NavigationLink(value: Route.item(item.id)) {
-                        PosterCard(item: item, width: model.posterSize.posterWidth)
-                    }
-                    .posterButtonStyle()
-                    .titleQuickActions(item)
-                    .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
-                }
-            }
+                      alignment: .leading, spacing: 20) { cards(width: model.posterSize.posterWidth) }
             .pageMargin()
-            if loading { ProgressView().padding() }
-            if failed { Text("Couldn't load this row").foregroundStyle(Palette.muted).padding() }
+            state
         }
         .encorePageScroll()
+    }
+
+    private func cards(width: CGFloat) -> some View {
+        ForEach(items) { item in
+            NavigationLink(value: Route.item(item.id)) { PosterCard(item: item, width: width) }
+                .posterButtonStyle()
+                .titleQuickActions(item)
+                .onAppear { if item.id == items.last?.id { Task { await loadMore() } } }
+        }
+    }
+
+    @ViewBuilder private var state: some View {
+        if loading { ProgressView().padding() }
+        if failed { Text("Couldn't load this row").foregroundStyle(Palette.muted).padding() }
+    }
+
+    var body: some View {
+        grid
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(title)
         .onTitleChange { items = items.applyingReaderState(of: $0) }

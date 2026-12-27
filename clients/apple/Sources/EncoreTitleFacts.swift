@@ -133,6 +133,11 @@ private struct EncorePosterBadgeModifier: ViewModifier {
 private struct EncoreProgressLineModifier: ViewModifier {
     @Environment(\.encoreLayout) private var encore
     let fraction: Double
+    #if os(tvOS)
+    private let height: CGFloat = 6
+    #else
+    private let height: CGFloat = 4
+    #endif
     func body(content: Content) -> some View {
         content.overlay(alignment: .bottom) {
             if encore, fraction > 0, fraction < 0.98 {
@@ -142,7 +147,7 @@ private struct EncoreProgressLineModifier: ViewModifier {
                         Rectangle().fill(Palette.accentFill).frame(width: geometry.size.width * fraction)
                     }
                 }
-                .frame(height: 6)
+                .frame(height: height)
                 .accessibilityHidden(true)
             }
         }

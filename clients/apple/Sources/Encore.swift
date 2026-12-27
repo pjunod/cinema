@@ -36,6 +36,14 @@ enum EncoreMetrics {
         screenHPad
         #endif
     }()
+    #if os(iOS)
+    /// An iPad window with a regular width. A narrow one is drawn as a phone.
+    static let widePageMargin: CGFloat = 32
+
+    @MainActor static func isWide(_ sizeClass: UserInterfaceSizeClass?) -> Bool {
+        !HomeTab.usesPhoneBar && sizeClass == .regular
+    }
+    #endif
 }
 
 private struct PageMarginModifier: ViewModifier {
@@ -45,10 +53,21 @@ private struct PageMarginModifier: ViewModifier {
 
 private struct EncoreEnvironment: ViewModifier {
     let active: Bool
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     func body(content: Content) -> some View {
+        #if os(iOS)
+        let wide = active && EncoreMetrics.isWide(horizontalSizeClass)
+        content
+            .environment(\.encoreLayout, active)
+            .environment(\.pageMargin, wide ? EncoreMetrics.widePageMargin : screenHPad)
+            .environment(\.shelfStyle, ShelfStyle(encore: active, wide: wide))
+        #else
         content
             .environment(\.encoreLayout, active)
             .environment(\.pageMargin, active ? EncoreMetrics.pageMargin : screenHPad)
+        #endif
     }
 }
 
@@ -69,7 +88,8 @@ private struct EncoreRailModifier: ViewModifier {
         #if os(tvOS)
         content.scrollClipDisabled(encore)
         #else
-        content
+        // A row inside a page's margin still runs to the edge of the screen.
+        content.scrollClipDisabled(encore)
         #endif
     }
 }
@@ -115,8 +135,8 @@ extension View {
     func pageMargin() -> some View { modifier(PageMarginModifier()) }
     /// Everything below is drawn under Encore, or under another layout.
     func encoreEnvironment(_ active: Bool) -> some View { modifier(EncoreEnvironment(active: active)) }
-    /// A horizontal rail that runs to the screen edge under Encore on
-    /// television, so a card at the page edge keeps its whole focus ring.
+    /// A horizontal rail that runs to the screen edge under Encore; on
+    /// television a card at the page edge then keeps its whole focus ring.
     func encoreRail() -> some View { modifier(EncoreRailModifier()) }
     /// A page's vertical scroll under a fixed header: under Encore on
     /// television it clips at the header only, for the same reason.

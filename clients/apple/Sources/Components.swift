@@ -94,7 +94,7 @@ struct PosterCard: View {
         #if os(tvOS)
         if encoreLayout { MarqueeTVPosterCard(item: item, width: width) } else { card }
         #else
-        card
+        if encoreLayout { EncoreTouchPoster(item: item, width: width) } else { card }
         #endif
     }
 
@@ -236,7 +236,7 @@ struct LandscapeCard: View {
         #if os(tvOS)
         if encoreLayout { MarqueeTVLandscapeCard(item: item, width: width) } else { card }
         #else
-        card
+        if encoreLayout { EncoreTouchLandscape(item: item, width: width) } else { card }
         #endif
     }
 
@@ -820,21 +820,30 @@ struct MediaRow: View {
     var episodeBadge: ((Item) -> BingeBadge?)? = nil
     #if os(tvOS)
     @Environment(\.marqueeTV) private var marqueeTV
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
     #endif
 
     var body: some View {
         if !items.isEmpty || destination != nil {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: headingGap) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(title)
                         #if os(tvOS)
                         .font(.system(size: marqueeTV ? MarqueeTVMetrics.section : 30, weight: .semibold))
                         #else
-                        .font(.headline.weight(.semibold))
+                        .font(shelfStyle.heading)
                         #endif
                         .foregroundColor(Palette.onBg)
                     #if os(iOS)
                     Spacer()
+                    if shelfStyle.encore, let shelf = remoteShelf.flatMap(EncoreShelf.init), items.count > 2 {
+                        EncoreSeeAll(title: title) { EncoreShelfPage(title: title, shelf: shelf) }
+                    }
                     #endif
                     if let destination {
                         NavigationLink(value: Route.collection(destination)) {
@@ -853,6 +862,9 @@ struct MediaRow: View {
                     Spacer()
                     #endif
                 }
+                #if os(iOS)
+                .frame(minHeight: shelfStyle.headingHeight)
+                #endif
                 .pageMargin()
 
                 ScrollViewReader { proxy in
@@ -864,7 +876,7 @@ struct MediaRow: View {
                                 NavigationLink(value: Route.item(item.id)) {
                                     PosterCard(
                                         item: item,
-                                        width: model.posterSize.posterWidth
+                                        width: posterWidth
                                     )
                                 }
                                 .id(item.id)
@@ -875,7 +887,7 @@ struct MediaRow: View {
                                 NavigationLink(value: Route.item(item.id)) {
                                     LandscapeCard(
                                         item: item,
-                                        width: model.posterSize.landscapeWidth,
+                                        width: landscapeWidth,
                                         reservesEpisodeSubtitleLine: reservesEpisodeSubtitleLine,
                                         copyStyle: landscapeCopyStyle
                                     )
@@ -887,7 +899,7 @@ struct MediaRow: View {
                             case .episode:
                                 EpisodeCard(
                                     item: item,
-                                    width: model.posterSize.landscapeWidth,
+                                    width: landscapeWidth,
                                     isStarting: episodeCardIsStarting(
                                         startingEpisodeID: startingEpisodeID,
                                         itemID: item.id
@@ -910,7 +922,7 @@ struct MediaRow: View {
                 }
                 }
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, rowPadding)
             .tvNavigationFocusSection()
         }
     }
@@ -927,7 +939,21 @@ struct MediaRow: View {
         #if os(tvOS)
         return 24
         #else
-        return 16
+        return shelfStyle.spacing
+        #endif
+    }
+    private var posterWidth: CGFloat {
+        #if os(tvOS)
+        return model.posterSize.posterWidth
+        #else
+        return shelfStyle.posterWidth(model.posterSize)
+        #endif
+    }
+    private var landscapeWidth: CGFloat {
+        #if os(tvOS)
+        return model.posterSize.landscapeWidth
+        #else
+        return shelfStyle.landscapeWidth(model.posterSize)
         #endif
     }
 
@@ -1005,15 +1031,26 @@ struct ComingSoonRow: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     let entries: [ComingSoonEntry]
+    #if os(tvOS)
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    private var posterWidth: CGFloat { model.posterSize.posterWidth }
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
+    private var posterWidth: CGFloat { shelfStyle.posterWidth(model.posterSize) }
+    #endif
 
     var body: some View {
         if !entries.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: headingGap) {
                 Text("Coming Soon")
                     #if os(tvOS)
                     .font(.title3.weight(.semibold))
                     #else
-                    .font(.headline.weight(.semibold))
+                    .font(shelfStyle.heading)
+                    .frame(minHeight: shelfStyle.headingHeight)
                     #endif
                     .foregroundColor(Palette.onBg)
                     .pageMargin()
@@ -1023,13 +1060,13 @@ struct ComingSoonRow: View {
                         ForEach(entries) { entry in
                             if let itemId = entry.itemId {
                                 NavigationLink(value: Route.item(itemId)) {
-                                    ComingSoonCard(entry: entry, width: model.posterSize.posterWidth)
+                                    ComingSoonCard(entry: entry, width: posterWidth)
                                 }
                                 .posterButtonStyle()
                                 .id(entry.id)
                                 .remoteControl("shelf:3:comingsoon:" + entry.id, label: entry.title) { navigation.navigate(to: .item(itemId)) }
                             } else {
-                                ComingSoonCard(entry: entry, width: model.posterSize.posterWidth)
+                                ComingSoonCard(entry: entry, width: posterWidth)
                             }
                         }
                     }
@@ -1047,7 +1084,7 @@ struct ComingSoonRow: View {
                 }
                 }
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, rowPadding)
             .tvNavigationFocusSection()
         }
     }
@@ -1056,7 +1093,7 @@ struct ComingSoonRow: View {
         #if os(tvOS)
         return 24
         #else
-        return 16
+        return shelfStyle.spacing
         #endif
     }
 }
@@ -1064,8 +1101,23 @@ struct ComingSoonRow: View {
 private struct ComingSoonCard: View {
     let entry: ComingSoonEntry
     let width: CGFloat
+    #if os(iOS)
+    @Environment(\.encoreLayout) private var encoreLayout
+    #endif
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(iOS)
+        if encoreLayout {
+            EncoreTouchCard(path: entry.poster, title: entry.title,
+                            line: [shortDate(entry.date), entry.detail].filter { !$0.isEmpty }.joined(separator: " · "),
+                            size: CGSize(width: width, height: width * 1.5))
+        } else { card }
+        #else
+        card
+        #endif
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 7) {
             ZStack(alignment: .bottomLeading) {
                 AuthImage(
