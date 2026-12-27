@@ -10,7 +10,7 @@ const svg=body=>`<svg xmlns="http://www.w3.org/2000/svg" ${body}</svg>`;
 const wordmark=ink=>svg(`width="560" height="180"><text x="6" y="130" font-family="Georgia,serif" font-size="104" font-weight="700" fill="${ink}">Salt Road</text>`);
 const art=svg('width="1600" height="900"><rect width="1600" height="900" fill="#2b3a55"/><circle cx="1250" cy="260" r="190" fill="#e8b04a"/>');
 
-async function open(browser,{layout="classic",theme="noirr",mode="dark",logo="white",admin=false,viewport={width:1440,height:900},forced=false,hold=null,home=false,title="Salt Road"}={}){
+async function open(browser,{layout="classic",theme="noirr",mode="dark",logo="white",admin=false,viewport={width:1440,height:900},forced=false,hold=null,home=false,lists=null,title="Salt Road"}={}){
   const page=await browser.newPage({viewport,reducedMotion:"reduce",...(forced?{forcedColors:"active"}:{})});
   page.problems=[];page.on("pageerror",error=>page.problems.push(error.message));
   await page.addInitScript(({layout,theme,mode})=>{
@@ -40,6 +40,8 @@ async function open(browser,{layout="classic",theme="noirr",mode="dark",logo="wh
     else if(key==="/libraries") data=[{id:1,name:"Movies",kind:"movies",item_count:1}];
     else if(key==="/items/1") data={item,files,ancestors:[],children:[]};
     else if(key==="/hubs") data={continue_watching:[{...item,watch:{position_ms:840000,duration_ms:6480000,watched:false}}],next_up:[],recently_added:[]};
+    else if(lists&&key.startsWith("/lists/")){ await lists; data={items:[{...item,id:2,title:"Listed",logo:undefined}]}; }
+    else if(lists&&key==="/home/rows"){ await lists; data={layout:[{key:"watchlist"},{key:"continue_watching"}],rows:{}}; }
     else if(key==="/home/previews") data={libraries:[]};
     else if(key==="/dvr/reminders/due") data=[];
     return route.fulfill({contentType:"application/json",body:JSON.stringify(data)});
@@ -109,6 +111,24 @@ for(const [layout,viewport] of [["theater",{width:1440,height:900}],["theater",{
     await keep(page,`home-${layout}-${viewport.width}`);await page.close();
   });
 }
+
+test("a later part of Home arriving does not blink the logo",async()=>{
+  let release;const page=await open(browser,{home:true,layout:"theater",lists:new Promise(resolve=>{release=resolve;})});
+  await settled(page);
+  assert.equal((await painted(page)).logo,true);
+  // Every state the hero's title is put in, from the moment it is inserted.
+  await page.evaluate(()=>{
+    window.blinks=0;
+    new MutationObserver(()=>{ if(!document.querySelector("#main .th-title .titlelogo.has-logo")) window.blinks++; })
+      .observe(document.getElementById("main"),{childList:true,subtree:true});
+  });
+  release();
+  await page.waitForFunction(()=>document.querySelector("#main").innerHTML.includes("Listed"));
+  assert.equal(await page.evaluate(()=>window.blinks),0);
+  assert.equal((await painted(page)).logo,true);
+  assert.deepEqual(page.problems,[]);
+  await page.close();
+});
 
 test("the Home hero keeps the name without a usable logo, three lines at most",async()=>{
   const long="The Long and Winding Account of the Salt Road and Everyone Who Ever Walked It ".repeat(4).trim();

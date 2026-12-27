@@ -35854,6 +35854,36 @@ async fn bounded_catalogue_reader_matches_authority_and_falls_back_exactly_once(
         Some(r#"{"streams":[]}"#),
         "probe parity must exercise a non-null JSON payload"
     );
+    authority_store
+        .apply_metadata(
+            20,
+            &plurx_core::domain::MetadataPatch {
+                tmdb_id: Some(1399),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("match the show");
+    assert!(authority_store
+        .put_title_logo(
+            &plurx_core::store::title_logos::TitleLogoCandidate {
+                item_id: 20,
+                kind: ItemKind::Show,
+                tmdb_id: 1399,
+            },
+            &plurx_core::store::title_logos::TitleLogoOutcome::Stored("20-logo.png".to_owned()),
+            1,
+        )
+        .await
+        .expect("seed the logo"));
+    assert_eq!(
+        authority
+            .title_logos(&[10, 20])
+            .await
+            .expect("Authority logo seed"),
+        std::collections::HashMap::from([(20, "20-logo.png".to_owned())]),
+        "logo parity must exercise a stored logo"
+    );
 
     macro_rules! assert_catalogue_parity {
         ($label:literal, $method:ident($($arg:expr),* $(,)?)) => {{

@@ -21377,24 +21377,30 @@ async fn item_detail_carries_the_title_logo_when_there_is_one() {
         );
         // Home names it the same way, so a layout that fronts the page with
         // this title draws the same picture.
+        if kind == ItemKind::Movie {
+            let (status, _) = call(
+                &app,
+                post(
+                    &format!("/api/v1/items/{item_id}/progress"),
+                    Some(&admin),
+                    json!({ "position_ms": 600_000, "duration_ms": 6_000_000 }),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
         let (status, hubs) = call(&app, get("/api/v1/hubs", Some(&admin))).await;
         assert_eq!(status, StatusCode::OK, "{hubs}");
-        for row in ["continue_watching", "recently_added"] {
-            for card in hubs[row].as_array().expect("row") {
-                if card["id"] == item["id"] {
-                    assert_eq!(card["logo"], item["logo"], "{row}: {hubs}");
-                }
-            }
-        }
         if kind == ItemKind::Movie {
-            assert!(
-                hubs["recently_added"]
+            for row in ["continue_watching", "recently_added"] {
+                let card = hubs[row]
                     .as_array()
-                    .expect("recent")
+                    .expect("row")
                     .iter()
-                    .any(|card| card["id"] == item_id && card["logo"].is_string()),
-                "{hubs}"
-            );
+                    .find(|card| card["id"] == item_id)
+                    .unwrap_or_else(|| panic!("the movie is in {row}: {hubs}"));
+                assert_eq!(card["logo"], item["logo"], "{row}: {hubs}");
+            }
         }
     }
 }

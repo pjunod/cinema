@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use plurx_core::domain::{Item, ItemKind, ItemPresence, ItemSort, WatchState};
 use plurx_core::mediafacts::MediaFacts;
+use plurxd_catalog_http::artwork::image_url;
 use plurxd_catalog_http::audiobooks::natural_path_cmp;
 use plurxd_catalog_http::browse::{clamp_limit, HubsQuery, ListOptions, ListQuery, SearchQuery};
 use serde::Serialize;
@@ -997,19 +998,6 @@ pub async fn hubs(
         .filter(|d| d.kind.carries_resolution())
         .map(|d| d.id)
         .collect();
-    if !badged.is_empty() {
-        let heights = state.catalogue.item_max_heights(&badged).await?;
-        for d in continue_watching
-            .iter_mut()
-            .chain(next_up.iter_mut())
-            .chain(recently_added.iter_mut())
-        {
-            if d.kind.carries_resolution() {
-                d.resolution = heights.get(&d.id).copied();
-            }
-        }
-    }
-
     // A layout may front the page with any of these titles, drawn as its own
     // page draws it. Decoration only, as there: a failed read leaves the names.
     let titled: Vec<i64> = continue_watching
@@ -1018,23 +1006,27 @@ pub async fn hubs(
         .filter(|d| matches!(d.kind, ItemKind::Movie | ItemKind::Show))
         .map(|d| d.id)
         .collect();
-    if !titled.is_empty() {
-        match state.catalogue.title_logos(&titled).await {
-            Ok(logos) => {
-                // A title in both rows gets its logo in both.
-                for d in continue_watching
-                    .iter_mut()
-                    .chain(recently_added.iter_mut())
-                {
-                    if let Some(filename) = logos.get(&d.id) {
-                        d.logo = plurxd_catalog_http::artwork::image_url(
-                            &Some(filename.clone()),
-                            d.updated_at,
-                        );
-                    }
-                }
-            }
-            Err(error) => tracing::warn!(%error, "title logos for Home failed"),
+    let (heights, logos) = tokio::join!(state.catalogue.item_max_heights(&badged), async {
+        state
+            .catalogue
+            .title_logos(&titled)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "title logos for Home failed");
+                HashMap::new()
+            })
+    });
+    let heights = heights?;
+    for d in continue_watching
+        .iter_mut()
+        .chain(next_up.iter_mut())
+        .chain(recently_added.iter_mut())
+    {
+        if d.kind.carries_resolution() {
+            d.resolution = heights.get(&d.id).copied();
+        }
+        if let Some(filename) = logos.get(&d.id) {
+            d.logo = image_url(&Some(filename.clone()), d.updated_at);
         }
     }
 
