@@ -149,13 +149,15 @@ struct EncoreButtonStyle: ButtonStyle {
     var primary = false
     var height: CGFloat = 48
     var fills = true
+    /// At the sides, where the usual room is not wanted.
+    var inset: CGFloat?
     @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(primary ? .headline : .subheadline.weight(.semibold))
             .lineLimit(1).minimumScaleFactor(0.75)
-            .padding(.horizontal, fills ? 12 : 22).padding(.vertical, 6)
+            .padding(.horizontal, inset ?? (fills ? 12 : 22)).padding(.vertical, 6)
             .frame(maxWidth: fills ? .infinity : nil, minHeight: height)
             .foregroundStyle(primary ? Palette.onAccent : Palette.onBg)
             .background(primary ? Palette.accentFill : Palette.surfaceHi,

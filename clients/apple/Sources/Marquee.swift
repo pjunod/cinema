@@ -848,12 +848,6 @@ struct MarqueeTVDetailBackdrop: View {
     }
 }
 
-/// The one selection line: current audio, subtitles and version on one control.
-struct MarqueeSelectionPart: Hashable {
-    let label: String
-    let value: String
-}
-
 struct MarqueeTVSelectionLine: View {
     let parts: [MarqueeSelectionPart]
     let action: () -> Void

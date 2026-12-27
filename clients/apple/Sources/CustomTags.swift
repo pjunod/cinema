@@ -180,6 +180,7 @@ struct ItemTagsSection: View {
     let itemId: Int
     @State private var tags: [PlurxTag] = []
     @State private var editing = false
+    @Environment(\.encoreLayout) private var encoreLayout
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -200,7 +201,7 @@ struct ItemTagsSection: View {
             .buttonStyle(TVReadableButtonStyle(prominent: false, compact: true))
             #else
             .buttonStyle(.bordered)
-            .tint(Palette.tint)
+            .tint(encoreLayout ? Palette.onBg : Palette.tint)
             #endif
             .accessibilityIdentifier("item-tags-button")
         }

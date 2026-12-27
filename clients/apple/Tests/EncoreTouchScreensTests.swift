@@ -83,7 +83,7 @@ final class EncoreTouchScreensTests: XCTestCase {
     }
 
     private func fixtureModel(size: PosterSize = .medium) -> AppModel {
-        serve(ItemDetail(item: Self.feature, files: [Self.file(700)]), at: "/items/70")
+        if EncoreTouchHTTP.routes["/items/70"] == nil { serve(ItemDetail(item: Self.feature, files: [Self.file(700)]), at: "/items/70") }
         let suite = "EncoreTouchScreensTests.\(UUID())"
         suites.append(suite)
         let configuration = URLSessionConfiguration.ephemeral
@@ -207,6 +207,155 @@ final class EncoreTouchScreensTests: XCTestCase {
         }
     }
 
+    // MARK: Title and show
+
+    private static let show = Item(id: 300, kind: "show", title: "Harbor Lights", year: 2022,
+        overview: "A harbor clerk inherits her father's debts, his boat, and the one ledger the whole town wants gone.",
+        poster: "meridian-fixture:night:poster", backdrop: "meridian-fixture:night:backdrop", resolution: 2160,
+        childCount: 3, rollup: WatchRollup(leaves: 24, watched: 11))
+
+    private static func season(_ number: Int, episodes: Int, watched: Int) -> Item {
+        Item(id: 300 + number, kind: "season", title: "Season \(number)", seasonNumber: number, childCount: episodes,
+             rollup: WatchRollup(leaves: episodes, watched: watched))
+    }
+
+    private static let episodes: [Item] = [
+        ("Low Water", 51, "Mara returns to the bay to close her father's office."), ("The Ledger", 49, "A page is missing, and so is the clerk."),
+        ("Slack Tide", 53, "The union votes. Nobody likes the count."), ("The Crossing", 52, "Mara is stranded across the bay the night the ledger vanishes."),
+        ("Leading Lights", 49, "Two range lamps go dark and a pilot boat steers by memory."), ("Dead Reckoning", 51, "The inquiry opens and nobody agrees on where the ship was."),
+        ("Slack Water", 48, "Someone relights the point after dark."), ("Undertow", 55, "Two boats leave. Only one files a plan.")
+    ].enumerated().map { index, episode in
+        Item(parentId: 302, id: 67 + index, kind: "episode", title: episode.0, year: 2024, overview: episode.2,
+             backdrop: "meridian-fixture:\(["signal", "horizon", "night"][index % 3]):backdrop", seasonNumber: 2, episodeNumber: index + 1,
+             showTitle: "Harbor Lights", runtimeMs: episode.1 * 60_000,
+             watch: index < 3 ? Watch(positionMs: 0, durationMs: episode.1 * 60_000, watched: true)
+                 : index == 3 ? Watch(positionMs: 1_680_000, durationMs: 3_120_000, watched: false) : nil)
+    }
+
+    private static let pilot = Item(parentId: 301, id: 61, kind: "episode", title: "Harbor", backdrop: "meridian-fixture:night:backdrop",
+                                    seasonNumber: 1, episodeNumber: 1, showTitle: "Harbor Lights", runtimeMs: 3_000_000)
+
+    private func serveTitles(seasons: Int = 3) {
+        let list = (1...seasons).map { Self.season($0, episodes: [8, 8, 6][($0 - 1) % 3], watched: [8, 3, 0][min($0 - 1, 2)]) }
+        serve(ItemDetail(item: Self.show, children: list), at: "/items/300")
+        for season in list {
+            serve(ItemDetail(item: season, children: season.id == 302 ? Self.episodes : season.id == 301 ? [Self.pilot] : [], ancestors: [Self.show]), at: "/items/\(season.id)")
+        }
+        var second = Self.file(701, height: 1080, hdr: nil)
+        second.available = true
+        serve(ItemDetail(item: Self.feature, files: [Self.file(700), second], ancestors: [Self.show, list[min(1, list.count - 1)]]), at: "/items/70")
+        serve(ItemAnnotations(watchlist: false, favorite: false), at: "/items/300/annotations")
+        serve(ItemAnnotations(watchlist: false, favorite: false), at: "/items/91/annotations")
+        var long = Self.file(710)
+        long.durationMs = Self.orbit.runtimeMs
+        serve(ItemDetail(item: Self.orbit, files: [long]), at: "/items/91")
+    }
+
+    private static let orbit = Item(id: 91, kind: "movie", title: "The Quiet Orbit", year: 2026,
+        overview: "The last two people on a survey station lose contact with home, then pick up a signal from a moon nobody has landed on. With one shuttle and nine days of air, they have to agree on which way to fly it.",
+        poster: "meridian-fixture:signal:poster", backdrop: "meridian-fixture:signal:backdrop", runtimeMs: 7_440_000,
+        watch: Watch(positionMs: 3_120_000, durationMs: 7_440_000, watched: false))
+
+    func testTitle() throws {
+        serveTitles()
+        if isPad {
+            try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(91)], size: Self.landscape), "detail")
+            try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(70)], size: Self.portrait), "detail-portrait")
+        } else {
+            try snapshot(try show(model: fixtureModel(), path: [.item(70)]), "detail")
+            try snapshot(try show(model: fixtureModel(), path: [.item(70)], text: .xxLarge), "detail-large-text")
+            try snapshot(try show(model: fixtureModel(), path: [.item(91)]), "detail-film")
+        }
+    }
+
+    func testShow() throws {
+        serveTitles()
+        if isPad {
+            try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(300)], size: Self.landscape), "show")
+            try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(300)], size: Self.portrait), "show-portrait")
+        } else {
+            try snapshot(try show(model: fixtureModel(), path: [.item(300)]), "show")
+            try snapshot(try show(model: fixtureModel(), path: [.item(302)]), "season")
+            try snapshot(try show(model: fixtureModel(), path: [.item(300)], text: .xxLarge), "show-large-text")
+        }
+    }
+
+    private func controls(_ screen: Screen) -> [String: RemoteNavigationCoordinator.Entry] {
+        typealias Entries = [String: [String: RemoteNavigationCoordinator.Entry]]
+        let entries = Mirror(reflecting: screen.navigation).children.first { $0.label == "entries" }?.value as? Entries
+        return entries?[screen.navigation.activeScope] ?? [:]
+    }
+
+    /// Runs what the page registered for a control. A test host is never given
+    /// native focus, so the companion remote's own path cannot be used here.
+    private func press(_ key: String, on screen: Screen) {
+        var entry: RemoteNavigationCoordinator.Entry?
+        wait("\(key) is on the page") {
+            entry = self.controls(screen)[key]
+            return entry != nil
+        }
+        entry?.activate()
+    }
+
+    /// The selection line and More open Encore's sheet or popover, and what is
+    /// chosen there shows on the page.
+    func testAudioAndSubtitlesAreChosenInTheSharedPanel() throws {
+        serveTitles()
+        let screen = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(isPad ? 91 : 70)], size: isPad ? Self.landscape : nil)
+        press("detail:selection", on: screen)
+        wait("The panel opens") { screen.window.rootViewController?.presentedViewController != nil }
+        settle(1.5)
+        try snapshot(screen, "tracks")
+        screen.navigation.closeModal()
+        wait("The panel closes") { screen.window.rootViewController?.presentedViewController == nil }
+        settle(1)
+        press("detail:more", on: screen)
+        wait("More opens") { screen.window.rootViewController?.presentedViewController != nil }
+        settle(1.5)
+        try snapshot(screen, "more")
+        press("choice:facts", on: screen)
+        wait("File details open once More has gone") {
+            screen.window.rootViewController?.presentedViewController.map { $0.popoverPresentationController == nil || !$0.isBeingDismissed } == true
+                && screen.navigation.activeScope.hasPrefix("item:") && !screen.navigation.hasOwnedModal
+        }
+        settle(2)
+        try snapshot(screen, "facts")
+    }
+
+    /// A season's page moves to another season of its show in place.
+    func testASeasonPageOpensItsOtherSeasons() throws {
+        serveTitles()
+        let screen = try show(model: fixtureModel(), path: [.item(302)])
+        press("detail:season:301", on: screen)
+        wait("Season 1's episode is listed") { self.controls(screen)["detail:children:item:61"] != nil }
+        XCTAssertNil(controls(screen)["detail:children:item:70"])
+        XCTAssertEqual(screen.navigation.paths[.home], [.item(302)])
+    }
+
+    func testAShowOpensOnTheSeasonWithTheNextEpisode() {
+        let seasons = [Self.season(0, episodes: 2, watched: 0), Self.season(1, episodes: 8, watched: 8), Self.season(2, episodes: 8, watched: 3), Self.season(3, episodes: 6, watched: 0)]
+        let next = PlayContext(itemId: 1, fileId: 1, startMs: 0, durationMs: 1, title: "x", subtitle: "Harbor Lights  ·  S3 E1")
+        XCTAssertEqual(EncoreEpisodes.season(in: seasons, next: next), 303)
+        XCTAssertEqual(EncoreEpisodes.season(in: seasons, next: nil), 302, "the first that is not finished, never the specials")
+        XCTAssertEqual(DetailView.encoreSeriesPlayLabel(next), "Play S3 · E1")
+        XCTAssertNil(EncoreEpisodes.season(in: [], next: nil))
+    }
+
+    func testWatchedEpisodesFoldOnlyAtTheTopOfAnUnfinishedSeason() {
+        XCTAssertEqual(EncoreEpisodes.folded(Self.episodes), 3)
+        XCTAssertEqual(EncoreEpisodes.foldedLine(Self.episodes.prefix(3)), "Episodes 1 to 3 watched")
+        XCTAssertEqual(EncoreEpisodes.folded(Array(Self.episodes.prefix(3))), 0, "A finished season shows its episodes")
+        XCTAssertEqual(EncoreEpisodes.folded(Array(Self.episodes.dropFirst(2))), 0, "One is not worth folding")
+        XCTAssertEqual(EncoreEpisodes.watched(Self.episodes), "3 of 8 watched")
+    }
+
+    func testThePlayButtonAndTheSelectionLineSayWhatHappens() {
+        XCTAssertEqual(DetailView.encorePlayLabel(Self.feature, true, resumeMs: 1_680_000, durationMs: 3_120_000), "Resume · S2 · E4 · 24 min left")
+        XCTAssertEqual(DetailView.encorePlayLabel(Self.film(1, "Salt Road", 2026, nil), false, resumeMs: 0, durationMs: 7_200_000), "Play")
+        XCTAssertEqual(EncoreSelectionText.line(audio: "English 5.1", subtitles: "Off", version: "4K"), "English 5.1 · Subtitles off · 4K")
+        XCTAssertEqual(EncoreSelectionText.line(audio: nil, subtitles: "English", version: nil), "Subtitles English")
+    }
+
     /// A page without a navigation bar still goes back from the left edge.
     func testAPageThatHidesItsBarStillSwipesBack() throws {
         serveLibrary()
@@ -224,6 +373,24 @@ final class EncoreTouchScreensTests: XCTestCase {
         guard let controller else { return nil }
         if let navigation = controller as? UINavigationController, navigation.viewControllers.count >= depth { return navigation }
         return controller.children.lazy.compactMap { navigation(under: $0, depth: depth) }.first
+    }
+
+    func testAnItemPageStillSwipesBack() throws {
+        serveTitles()
+        for layout in ViewerLayout.allCases {
+            let model = fixtureModel()
+            model.layout = layout
+            let screen = try show(model: model, path: [.item(70)])
+            var gesture: UIGestureRecognizer?
+            wait("pushed under \(layout)") {
+                gesture = Self.navigation(under: screen.window.rootViewController, depth: 2)?.interactivePopGestureRecognizer
+                return gesture != nil
+            }
+            wait("\(layout) can go back from the edge") {
+                gesture?.isEnabled == true && gesture.flatMap { $0.delegate?.gestureRecognizerShouldBegin?($0) } == true
+            }
+            screen.window.isHidden = true
+        }
     }
 
     func testALetterGoesToItsTitlesOrTheNextAlong() {
