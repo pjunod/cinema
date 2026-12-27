@@ -1571,3 +1571,159 @@ async fn a_retirement_without_a_key_is_no_failure() {
         .expect("settings")
         .is_empty());
 }
+
+/// Both Tailscales installed.
+const BOTH: crate::sharing_host::Programs = crate::sharing_host::Programs {
+    own_node: true,
+    host: true,
+};
+async fn choose(
+    state: &AppState,
+    own_node: bool,
+    programs: crate::sharing_host::Programs,
+) -> Result<()> {
+    crate::sharing_host::apply_route(state, own_node, programs, &mut None).await
+}
+fn saved_route(state: &AppState) -> crate::sharing_route::Saved {
+    let install = crate::sharing_route::Install {
+        container: false,
+        bundled: true,
+        configured: false,
+    };
+    crate::sharing_route::resolve(state.sharing.data_directory(), install).expect("saved route")
+}
+
+#[tokio::test]
+async fn a_switch_to_the_own_node_is_saved_and_the_host_carries_until_it_joins() {
+    use crate::sharing_route::{Route, Saved};
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    a.sharing.set_route(Saved::HOST);
+    let none = crate::sharing_host::Programs {
+        own_node: false,
+        host: true,
+    };
+    assert_eq!(
+        choose(&a, true, none).await,
+        Err("sharing_own_node_unavailable")
+    );
+    assert_eq!(a.sharing.route(), (Route::Host, Saved::HOST));
+    choose(&a, true, BOTH).await.expect("switch");
+    let (route, saved) = a.sharing.route();
+    assert_eq!((route, saved), (Route::OwnNode, Saved::SWITCHED));
+    assert!(saved.joining && saved.from_host);
+    // A restart in the middle of the switch finds the same choice.
+    assert_eq!(saved_route(&a), Saved::SWITCHED);
+    // Choosing what is already chosen changes nothing.
+    choose(&a, true, BOTH).await.expect("again");
+    assert_eq!(a.sharing.route().1, Saved::SWITCHED);
+}
+
+#[tokio::test]
+async fn a_switch_to_a_host_without_tailscale_is_refused_and_nothing_changes() {
+    use crate::sharing_route::{Route, Saved};
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    crate::sharing_route::save(a.sharing.data_directory(), Saved::OWN).expect("own");
+    a.sharing.set_route(Saved::OWN);
+    let no_host = crate::sharing_host::Programs {
+        own_node: true,
+        host: false,
+    };
+    assert_eq!(
+        choose(&a, false, no_host).await,
+        Err("sharing_route_host_unavailable")
+    );
+    assert_eq!(a.sharing.route(), (Route::OwnNode, Saved::OWN));
+    assert_eq!(saved_route(&a), Saved::OWN);
+}
+
+#[tokio::test]
+async fn a_return_to_the_host_keeps_the_old_address_and_a_lost_choice_stays_on_the_host() {
+    use crate::sharing_route::{Route, Saved};
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let invitation = switched(&a, &cluster).await;
+    let data = a.sharing.data_directory().to_path_buf();
+    std::fs::create_dir_all(data.join("sharing-node/state")).expect("node state");
+    std::fs::create_dir_all(data.join("sharing-host")).expect("host directory");
+    a.sharing.set_route(Saved::SWITCHED.joined());
+    choose(&a, false, BOTH).await.expect("back to the host");
+    assert_eq!(a.sharing.route(), (Route::Host, Saved::HOST));
+    // The host's address, which every recipient accepted, is the one left.
+    let left = a
+        .store
+        .sharing_endpoint_manifest()
+        .await
+        .expect("manifest")
+        .expect("published")
+        .endpoints;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].ts_fqdn, "cinema.tail-a.ts.net");
+    assert_eq!(
+        a.store
+            .get_setting("sharing.endpoint.retiring.node-a")
+            .await
+            .expect("setting"),
+        None
+    );
+    // The share of the old device is untouched.
+    assert_eq!(jobs(&a).await.expect("records")[0].invitation, invitation);
+    assert!(cluster
+        .calls()
+        .iter()
+        .all(|call| !call.starts_with("DELETE")));
+    // The node's state is kept for the owner to remove. If the saved choice
+    // is then lost, that state must not move sharing back to the node.
+    std::fs::remove_file(data.join("sharing-route.json")).expect("lose the choice");
+    assert_eq!(saved_route(&a), Saved::HOST);
+    // Choosing the node again clears the mark.
+    a.sharing.set_route(Saved::HOST);
+    choose(&a, true, BOTH).await.expect("own node again");
+    assert!(!data.join("sharing-node/unused").exists());
+}
+
+#[tokio::test]
+async fn an_unreadable_choice_is_replaced_without_moving_sharing_to_an_unused_host() {
+    use crate::sharing_route::{Route, Saved};
+    let cluster = Cluster::new().await;
+    // Never used the host: the own node carries from the start.
+    let a = cluster.node("node-a", false);
+    a.sharing.route_unresolved();
+    choose(&a, true, BOTH).await.expect("own node");
+    assert_eq!(a.sharing.route(), (Route::OwnNode, Saved::OWN));
+    // Used the node before the choice was lost: the host carries nothing.
+    let b = cluster.node("node-b", false);
+    let data = b.sharing.data_directory().to_path_buf();
+    std::fs::create_dir_all(data.join("sharing-node/state")).expect("node state");
+    std::fs::create_dir_all(data.join("sharing-host")).expect("host directory");
+    b.sharing.route_unresolved();
+    choose(&b, true, BOTH).await.expect("own node");
+    assert_eq!(b.sharing.route().1, Saved::SWITCHED.joined());
+    // Used the host and has no node yet: the host carries until it joins.
+    let c = cluster.node("node-c", false);
+    std::fs::create_dir_all(c.sharing.data_directory().join("sharing-host")).expect("host");
+    c.sharing.route_unresolved();
+    choose(&c, true, BOTH).await.expect("own node");
+    assert_eq!(c.sharing.route().1, Saved::SWITCHED);
+}
+
+#[tokio::test]
+async fn retiring_needs_an_old_address_and_a_node_that_carries_sharing() {
+    use crate::sharing_route::Saved;
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    a.sharing.set_route(Saved::OWN);
+    assert_eq!(
+        crate::sharing_host::retire_host_address(&a).await,
+        Err("sharing_route_nothing_to_retire")
+    );
+    switched(&a, &cluster).await;
+    // Still joining: the host's address is the one that works.
+    a.sharing.set_route(Saved::SWITCHED);
+    assert_eq!(
+        crate::sharing_host::retire_host_address(&a).await,
+        Err("sharing_route_not_ready")
+    );
+    assert_eq!(cluster.calls(), Vec::<String>::new());
+}

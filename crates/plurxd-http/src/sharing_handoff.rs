@@ -1083,11 +1083,11 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
             }
         }
         Op::Reshare => {
-            let public = request
-                .public_key
-                .as_deref()
-                .and_then(member_public_key)
-                .unwrap_or_default();
+            // Checked first: links made for a key that cannot be sealed to
+            // would replace the recipient's and then be lost.
+            let Some(public) = request.public_key.as_deref().and_then(member_public_key) else {
+                return refusal(StatusCode::BAD_REQUEST, "sharing_handoff_invalid_request");
+            };
             let invitation = request.invitation_id.unwrap_or_default();
             let links = match crate::sharing_network::reshare_here(state, invitation).await {
                 Ok(links) => links,

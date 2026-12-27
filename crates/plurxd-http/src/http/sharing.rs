@@ -1567,8 +1567,12 @@ async fn choose_route(
     raw: Body,
 ) -> Result<Json<Value>, ApiError> {
     let request: RouteRequest = body(raw).await?;
-    crate::sharing_host::choose_route(&state, matches!(request.route, RouteChoice::OwnNode))
+    let own_node = matches!(request.route, RouteChoice::OwnNode);
+    // In a task of its own: a client that goes away must not stop the change
+    // between its steps.
+    tokio::spawn(async move { crate::sharing_host::choose_route(&state, own_node).await })
         .await
+        .unwrap_or(Err("sharing_route_storage_unavailable"))
         .map_err(route_failure)?;
     Ok(Json(json!({"updated":true})))
 }
@@ -1577,8 +1581,9 @@ async fn retire_route(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::sharing_host::retire_host_address(&state)
+    tokio::spawn(async move { crate::sharing_host::retire_host_address(&state).await })
         .await
+        .unwrap_or(Err("sharing_route_storage_unavailable"))
         .map_err(route_failure)?;
     Ok(Json(json!({"retired":true})))
 }

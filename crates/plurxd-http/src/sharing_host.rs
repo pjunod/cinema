@@ -1050,16 +1050,29 @@ pub(crate) async fn choose_route(state: &AppState, own_node: bool) -> Result<(),
     }
     let _owner = state.sharing.own_node_lock.lock().await;
     let mut lifted = None;
-    let result = apply_route(state, own_node, &mut lifted).await;
+    let programs = Programs {
+        own_node: crate::sharing_node::available(),
+        host: tailscale_program().is_ok(),
+    };
+    let result = apply_route(state, own_node, programs, &mut lifted).await;
     if let (Err(_), Some(name)) = (&result, lifted) {
         // The host stays retired, so its old shares must still end.
         crate::sharing_network::retire_device(state, &name).await?;
     }
     result
 }
-async fn apply_route(
+/// The Tailscale programs a choice can use on this computer.
+#[derive(Clone, Copy)]
+pub(crate) struct Programs {
+    /// Cinema's own, installed with it.
+    pub own_node: bool,
+    /// The host's.
+    pub host: bool,
+}
+pub(crate) async fn apply_route(
     state: &AppState,
     own_node: bool,
+    programs: Programs,
     lifted: &mut Option<String>,
 ) -> Result<(), &'static str> {
     use crate::sharing_route::{Route, Saved};
@@ -1076,17 +1089,26 @@ async fn apply_route(
         return Ok(());
     }
     let saved = if own_node {
-        if !crate::sharing_node::available() {
+        if !programs.own_node {
             return Err("sharing_own_node_unavailable");
         }
         if route == Route::Unresolved && state.sharing.own_node_directory().join("state").exists() {
             // The node was in use before the choice became unreadable. The
             // host's address may be retired, so the host carries nothing.
             Saved::SWITCHED.joined()
+        } else if route == Route::Unresolved && !state.sharing.host_directory().exists() {
+            // The host's Tailscale never carried this server's sharing, so
+            // it does not start to while the node joins.
+            Saved::OWN
         } else {
             Saved::SWITCHED
         }
     } else {
+        // Nothing waits for the host to be ready as a switch to the own node
+        // does, so a host without Tailscale would only end sharing.
+        if !programs.host {
+            return Err("sharing_route_host_unavailable");
+        }
         // This device is in use again: shares made from now on are live.
         *lifted = crate::sharing_network::unretire_device(state).await?;
         // The old address is still published when it was never retired: it
@@ -1116,7 +1138,15 @@ async fn apply_route(
         }
         Saved::HOST
     };
-    crate::sharing_route::save(state.sharing.data_directory(), saved).map_err(|_| STORAGE)?;
+    let data = state.sharing.data_directory();
+    if !own_node {
+        crate::sharing_route::set_node_unused(data, true).map_err(|_| STORAGE)?;
+    }
+    crate::sharing_route::save(data, saved).map_err(|_| STORAGE)?;
+    if own_node {
+        // The saved choice already decides; the mark only matters without it.
+        let _ = crate::sharing_route::set_node_unused(data, false);
+    }
     state.sharing.set_route(saved);
     tracing::info!(route = ?saved.route(), "an administrator chose this server's sharing connection");
     Ok(())
@@ -1801,8 +1831,10 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
             observation.own_node_kept = route == Route::Host
                 && !container
                 && state.sharing.own_node_directory().join("state").exists();
-            if saved.from_host {
+            if route == Route::OwnNode && !container {
                 // Read again: this pass may have published the new address.
+                // Without `from_host` a retirement stopped before its last
+                // step, and the page must still offer to finish it.
                 observation.retiring = retiring(&state).await.ok().flatten().or(old);
             }
             observation.legacy_host_component = legacy;

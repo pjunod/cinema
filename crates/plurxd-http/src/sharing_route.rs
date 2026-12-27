@@ -75,6 +75,27 @@ fn path(data: &Path) -> PathBuf {
 pub(crate) fn save(data: &Path, saved: Saved) -> std::io::Result<()> {
     crate::sharing_host::write_json(&path(data), &saved)
 }
+fn unused(data: &Path) -> PathBuf {
+    data.join("sharing-node/unused")
+}
+/// Mark Cinema's own node as kept but not in use, after a switch back to the
+/// host's Tailscale. Its state stays until the owner removes the device, and
+/// without the mark that state would select the node if the saved choice
+/// were lost.
+pub(crate) fn set_node_unused(data: &Path, unused_now: bool) -> std::io::Result<()> {
+    let mark = unused(data);
+    if !unused_now {
+        return match std::fs::remove_file(&mark) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    match std::fs::write(&mark, b"") {
+        // No node directory: there is no state to mistake either.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
 /// Whether something exists at `path`; an unreadable answer is an error, not
 /// an absence.
 fn present(path: &Path) -> std::io::Result<bool> {
@@ -106,7 +127,7 @@ pub(crate) fn resolve(data: &Path, install: Install) -> std::io::Result<Saved> {
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
         return Ok(serde_json::from_value(value)?);
     }
-    let saved = if present(&data.join("sharing-node/state"))? {
+    let saved = if present(&data.join("sharing-node/state"))? && !present(&unused(data))? {
         Saved::OWN
     } else if install.configured
         || present(&data.join("sharing-host"))?
@@ -118,7 +139,9 @@ pub(crate) fn resolve(data: &Path, install: Install) -> std::io::Result<Saved> {
         Saved::OWN
     } else {
         // A build without the programs, from source for example: the host's
-        // Tailscale is all it can use, and nothing is decided for later.
+        // Tailscale is all it can use. Nothing is saved, but its first
+        // sharing pass leaves `sharing-host`, and from then on it is an
+        // earlier install that keeps the host.
         return Ok(Saved::HOST);
     };
     save(data, saved)?;
@@ -186,7 +209,39 @@ mod tests {
             ..NATIVE
         };
         assert_eq!(resolve(data.path(), source).expect("source"), Saved::HOST);
+        assert!(!path(data.path()).exists());
         assert_eq!(resolve(data.path(), NATIVE).expect("packaged"), Saved::OWN);
+    }
+
+    #[test]
+    fn an_install_without_the_programs_that_ran_sharing_keeps_the_host() {
+        let data = tempfile::tempdir().expect("data");
+        let source = Install {
+            bundled: false,
+            ..NATIVE
+        };
+        assert_eq!(resolve(data.path(), source).expect("source"), Saved::HOST);
+        // What its first sharing pass creates.
+        std::fs::create_dir(data.path().join("sharing-host")).expect("host directory");
+        assert_eq!(resolve(data.path(), NATIVE).expect("packaged"), Saved::HOST);
+    }
+
+    #[test]
+    fn a_kept_node_does_not_select_itself_when_the_choice_is_lost() {
+        let data = tempfile::tempdir().expect("data");
+        std::fs::create_dir_all(data.path().join("sharing-node/state")).expect("state");
+        std::fs::create_dir(data.path().join("sharing-host")).expect("host directory");
+        set_node_unused(data.path(), true).expect("mark");
+        assert_eq!(resolve(data.path(), NATIVE).expect("lost"), Saved::HOST);
+        // Chosen again, the node's state decides as before.
+        std::fs::remove_file(path(data.path())).expect("lose the choice");
+        set_node_unused(data.path(), false).expect("unmark");
+        set_node_unused(data.path(), false).expect("unmark twice");
+        assert_eq!(resolve(data.path(), NATIVE).expect("own"), Saved::OWN);
+        // With no node directory there is nothing to mark.
+        let empty = tempfile::tempdir().expect("data");
+        set_node_unused(empty.path(), true).expect("no directory");
+        assert!(!empty.path().join("sharing-node").exists());
     }
 
     #[test]
