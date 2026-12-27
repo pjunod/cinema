@@ -136,10 +136,12 @@ private struct EncorePadFeature: View {
     @ObservedObject var presentation: HomeFeaturePresentation
     let safeTop: CGFloat
     /// Its file's facts, which Home's own list does not carry.
-    @State private var detail: ItemDetail?
+    @State private var loaded: ItemDetail?
     @State private var width: CGFloat = 0
 
     private var item: Item { feature.item }
+    /// Nothing of the title featured before this one.
+    private var detail: ItemDetail? { loaded?.item.id == item.id ? loaded : nil }
     private var facts: Item { detail?.item ?? item }
     private var file: MediaFile? { detail?.files?.first { $0.available != false } }
     /// A tall window has the room for what the title is about.
@@ -200,8 +202,8 @@ private struct EncorePadFeature: View {
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .task(id: item.id) {
-            guard detail?.item.id != item.id, let loaded = try? await model.itemDetail(item.id), !Task.isCancelled else { return }
-            detail = loaded
+            guard detail == nil, let read = try? await model.itemDetail(item.id), !Task.isCancelled else { return }
+            loaded = read
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home-feature")

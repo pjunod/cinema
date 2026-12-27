@@ -44,6 +44,7 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
             XCTAssertTrue(app.staticTexts[heading].exists, "More has no heading \(heading): \(app.debugDescription)")
         }
         XCTAssertLessThanOrEqual(current.frame.maxX, app.frame.maxX - 80, "The panel ends on the safe edge")
+        XCTAssertLessThan(more.frame.maxX, current.frame.minX, "The controls end before the panel, not under it")
         let keepCopy = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Keep a reusable copy")).firstMatch
         XCTAssertTrue(["On", "Off"].contains(keepCopy.value as? String ?? ""), "A row says what it is set to: \(keepCopy.debugDescription)")
         remote.press(.menu)

@@ -590,6 +590,15 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertEqual(EncoreLetterScrubber.letter(at: 400, height: 270), "Z")
     }
 
+    func testTheLetterTouchedLastCanBeTouchedAgain() {
+        var touch = EncoreLetterScrubber.Touch()
+        XCTAssertTrue(touch.moves(to: "M"))
+        XCTAssertFalse(touch.moves(to: "M"), "Resting on a letter goes there once")
+        XCTAssertTrue(touch.moves(to: "N"))
+        touch.end()
+        XCTAssertTrue(touch.moves(to: "N"))
+    }
+
     func testARowKeepsQualityOnTheArtworkAndProgressInTheLine() {
         XCTAssertEqual(EncoreTouchLandscape.line(Self.feature), "S2 · E4 · 24 min left")
         XCTAssertEqual(EncoreTouchLandscape.line(Item(id: 1, kind: "episode", title: "Ice Road", seasonNumber: 1, episodeNumber: 7, showTitle: "Northfield")),

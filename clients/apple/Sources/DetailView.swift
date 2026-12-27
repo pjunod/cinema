@@ -4367,7 +4367,7 @@ extension DetailView {
         }
         if !item.isBook {
             let watched = isWatched(item)
-            actions.append(EncoreDetailAction(id: "watched", label: watched ? "Watched" : "Mark watched", tight: "Watched", full: watched ? "Mark as unwatched" : "Mark as watched",
+            actions.append(EncoreDetailAction(id: "watched", label: watched ? "Watched" : "Mark watched", tight: watched ? "Watched" : "Unwatched", full: watched ? "Mark as unwatched" : "Mark as watched",
                                               symbol: watched ? "checkmark.circle.fill" : "checkmark.circle", enabled: !watchBusy) {
                 Task { await toggleWatched(item, watched: watched) }
             })
