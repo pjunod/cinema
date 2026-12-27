@@ -56,6 +56,8 @@ import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.platform.testTag
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.Session
@@ -76,6 +78,7 @@ import tv.plurx.app.remote.*
 
 enum class PosterResolutionPlacement {
     ArtworkOverlay,
+    /** Beside the year or episode number where the caption has room, on the artwork otherwise. */
     BelowArtwork,
 }
 
@@ -127,6 +130,8 @@ internal fun PosterCard(
     var focused by remember { mutableStateOf(false) }
     val palette = Palette
     val badges = posterBadgeMetrics(width)
+    // A caption too narrow for the chip lost its year or episode number to it.
+    val captionBadge = resolutionPlacement == PosterResolutionPlacement.BelowArtwork && captions == null && captionHoldsResolution(width)
     val focusRing = tvFocusGradient()
     val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
     val scale by animateFloatAsState(if (focused) posterFocusScale(marqueeFocus) else 1f, label = "poster-scale")
@@ -190,11 +195,7 @@ internal fun PosterCard(
                         .padding(horizontal = badges.padding, vertical = 2.dp),
                 )
             }
-            val overlayResolution = if (resolutionPlacement == PosterResolutionPlacement.ArtworkOverlay) {
-                item.resolution
-            } else {
-                null
-            }
+            val overlayResolution = if (captionBadge) null else resolutionLabel(null, item.resolution)
             val watched = item.watch?.watched == true
             if (watched || overlayResolution != null) {
                 val horizontalPadding = if (badges.compact) 3.dp else badges.padding
@@ -215,7 +216,7 @@ internal fun PosterCard(
                     if (overlayResolution != null) {
                         Spacer(Modifier.weight(1f))
                         Text(
-                            resolutionLabel(overlayResolution),
+                            overlayResolution,
                             color = Color.White,
                             style = if (badges.compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                             maxLines = 1,
@@ -264,12 +265,13 @@ internal fun PosterCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (resolutionPlacement == PosterResolutionPlacement.BelowArtwork) item.resolution?.let { height ->
+            if (captionBadge) item.resolution?.let { height ->
                 itemResolutionFact(height)?.let { fact ->
                     MediaFactChip(
                         fact,
                         ground = tv.plurx.app.ui.theme.Bg,
                         Modifier.testTag("poster-resolution-metadata").padding(start = 6.dp),
+                        maxLines = 1,
                     )
                 }
             }
@@ -546,13 +548,26 @@ internal fun posterBadgeMetrics(width: Dp): PosterBadgeMetrics =
     if (width < NarrowPosterWidth) PosterBadgeMetrics(compact = true, inset = 3.dp, padding = 4.dp)
     else PosterBadgeMetrics(compact = false, inset = 5.dp, padding = 6.dp)
 
-private fun resolutionLabel(height: Long): String = when {
-    height >= 2160 -> "4K"
-    height >= 1440 -> "1440p"
-    height >= 1080 -> "1080p"
-    height >= 720 -> "720p"
-    else -> "${height}p"
+/**
+ * Whether the line under a poster this wide holds an episode number and the
+ * widest resolution chip side by side. It is asked of the card's size and the
+ * text size, not of one title, so every card in a row puts its badge in the
+ * same place.
+ */
+@Composable
+private fun captionHoldsResolution(width: Dp): Boolean {
+    val measurer = rememberTextMeasurer(cacheSize = 2)
+    val caption = MaterialTheme.typography.labelMedium
+    val chip = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
+    val density = LocalDensity.current
+    return remember(measurer, caption, chip, density, width) {
+        val text = measurer.measure("S10 E12", caption).size.width + measurer.measure("1080p", chip).size.width
+        with(density) { text.toDp() } + CaptionChipFrame <= width
+    }
 }
+
+/** The caption chip without its label: gap 6, padding 7 + 7, icon 13, gap 4, and 2 for rounding. */
+private val CaptionChipFrame = 39.dp
 
 private fun progressFraction(positionMs: Long, durationMs: Long?): Float {
     if (durationMs == null || durationMs <= 0) return 0f
