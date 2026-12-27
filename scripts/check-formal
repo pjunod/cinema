@@ -69,6 +69,10 @@ PURPOSE_VERDICTS = {
 }
 MAX_LOG_BYTES = 64 * 1024 * 1024
 MAX_HEAP_BYTES = 4 * 1024 * 1024 * 1024
+# CI runs the smoke profile in a 4 GiB container without swap. A model that
+# outgrows this heap ends with Java's OutOfMemoryError in the log; one that
+# outgrows the container is killed without a word.
+SMOKE_HEAP_BYTES = 2560 * 1024 * 1024
 POLL_SECONDS = 0.2
 
 
@@ -1922,6 +1926,15 @@ def config_timeout(mode: str, name: str, configured: int, remaining: float | Non
     return float(profile_limit if remaining is None else min(profile_limit, max(0.01, remaining)))
 
 
+def heap_policy(mode: str) -> dict[str, Any]:
+    limit = SMOKE_HEAP_BYTES if mode == "smoke" else MAX_HEAP_BYTES
+    return {
+        "heap_bytes": limit,
+        "heap_arg": f"-Xmx{limit // (1024 * 1024)}m",
+        "heap_scope": "Java heap; process RSS may exceed this bound",
+    }
+
+
 def run(args: argparse.Namespace) -> int:
     package = args.package
     spec = package_spec(package)
@@ -1952,9 +1965,7 @@ def run(args: argparse.Namespace) -> int:
         "source_git": source_git,
         "input_sha256": input_hashes,
         "resource_policy": {
-            "heap_bytes": MAX_HEAP_BYTES,
-            "heap_arg": "-Xmx4g",
-            "heap_scope": "Java heap; process RSS may exceed this bound",
+            **heap_policy(args.mode),
             "wall_timeout_seconds": {
                 name: mapping["configs"][name]["timeout_seconds"] for name in selected
             },

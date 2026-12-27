@@ -997,17 +997,13 @@ pub enum AcknowledgementState {
     /// `switched` says only that the client sent a different word than last
     /// time.
     ///
-    /// **No shipped client sends this yet, and none may until every node in a
-    /// fleet runs a binary that accepts it.** `AcknowledgementState` has no
-    /// unknown-value fallback, so a `switched` sent to an older owner is a
-    /// deserialize failure, an empty 400, and a 503 with `retry_after_ms` that
-    /// the client retries forever. That is why this lands server-first: this
-    /// release teaches every node the word, and only a later one teaches a
-    /// client to say it. How a client will learn which build it is talking to
-    /// is that later release's problem — see the note under §4 step 2 in
-    /// `docs/streaming/STREAMING-RELIABILITY-HANDOFF.md`, which cannot be solved by
-    /// adding a response field while `ControlResponseV1` still carries
-    /// `deny_unknown_fields`.
+    /// The Android client sends it, once, as the last exchange on the
+    /// predecessor. `AcknowledgementState` has no unknown-value fallback, so
+    /// an owner older than this word fails to deserialize it, and a relay turns
+    /// that into a 503 with `retry_after_ms`. A client may therefore send it
+    /// only on a channel it is giving up and only for a bounded time, never on
+    /// one it still needs. See §4 step 2 in
+    /// `docs/streaming/STREAMING-RELIABILITY-HANDOFF.md`.
     Switched,
     Failed,
     Aborted,

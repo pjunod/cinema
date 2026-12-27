@@ -668,8 +668,9 @@ enum PlaybackInfoModel {
                 continue
             }
             if !field.measuredHere {
-                // Unsupported here; listed when its home is a reading page.
-                if field.home.isTopic {
+                // Unsupported here; listed when its home is a reading page. The
+                // finding is a sentence, so its absence is not a missing reading.
+                if field.home.isTopic, field.id != "finding" {
                     availability.append(.init(id: field.id, label: field.label, reason: "not exposed by this player"))
                 }
                 continue

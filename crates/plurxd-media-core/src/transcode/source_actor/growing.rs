@@ -1434,19 +1434,20 @@ impl TranscodeManager {
                             checkpoint.first_frame_rendered
                                 && notified_manifest.as_ref() != Some(&checkpoint.manifest_sha256)
                         })
+                        .zip(files.raw_canonical_init())
                         .zip(files.canonical_init())
-                        .map(|(checkpoint, init)| (init, checkpoint))
+                        .map(|((checkpoint, raw_init), init)| (raw_init, init, checkpoint))
                 };
                 // A range carrying generated HDR10+ is not the bytes an
                 // Analysis fill of the plain copy would seal.
                 let candidate =
                     candidate.filter(|_| backing.recipe.video.hdr10plus_generated().is_none());
-                if let Some((init, checkpoint)) = candidate {
+                if let Some((raw_init, init, checkpoint)) = candidate {
                     // Advisory only: a failed authority read skips this
                     // notification; authority loss is the renewal tick's call.
                     if let Ok(authority) = owner.gate.current_owned(&owner.assignment).await {
                         let manifest = checkpoint.manifest_sha256.clone();
-                        let message=crate::copy_analysis::CompletedCopyRange{file:Arc::clone(&backing.file),catalog_namespace:backing.catalog_namespace.clone(),source:backing.observation_source.clone(),authority:crate::copy_analysis::CopyObservationAuthority::Source{assignment:Box::new(owner.assignment.clone()),authority:plurx_core::store::analysis_coordination::AnalysisSourceInterestAuthority::Active(authority)},range_id:backing.range_id,range_epoch:backing.range_epoch,init,checkpoint,recipe:backing.recipe.clone()};
+                        let message=crate::copy_analysis::CompletedCopyRange{file:Arc::clone(&backing.file),catalog_namespace:backing.catalog_namespace.clone(),source:backing.observation_source.clone(),authority:crate::copy_analysis::CopyObservationAuthority::Source{assignment:Box::new(owner.assignment.clone()),authority:plurx_core::store::analysis_coordination::AnalysisSourceInterestAuthority::Active(authority)},range_id:backing.range_id,range_epoch:backing.range_epoch,raw_init,init,checkpoint,recipe:backing.recipe.clone()};
                         if deps.copy_analysis.notify(message) {
                             notified_manifest = Some(manifest);
                         }
