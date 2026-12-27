@@ -126,6 +126,7 @@ final class AttemptScopesTests: XCTestCase {
         .recoveryEvidencePoll: [.open],
         .recoveryEvidenceAfterStagedPoll: [.open],
         .autoInitialLayout: [.initialDecision],
+        .firstOpenSettled: [.initialDecision],
         .autoCatalogRefresh: [.lifecycle, .viewerAction],
         .autoMissingCostCatalogRefresh: [.lifecycle, .viewerAction],
         .autoQualityOffer: [.lifecycle, .viewerAction],
@@ -143,9 +144,6 @@ final class AttemptScopesTests: XCTestCase {
         .progressiveCaptionCleanup: [.viewerAction],
         .progressiveCaptionAfterControl: [.viewerAction],
         .progressiveCaptionAfterSubtitleRemoval: [.viewerAction],
-        .progressiveAssetCleanup: [.viewerAction],
-        .progressiveAssetAfterControl: [.viewerAction],
-        .progressiveAssetAfterSubtitleRemoval: [.viewerAction],
         .translatedCaptionDecision: [.viewerAction],
         .translatedCaptionFailure: [.viewerAction],
         .directAudioDecision: [.open, .viewerAction],
@@ -200,10 +198,11 @@ final class AttemptScopesTests: XCTestCase {
             )
             if fence == .recoveryEvidencePoll || fence == .recoveryEvidenceAfterStagedPoll
                 || fence == .seekTelemetrySupersession || fence == .seekPreparationDestination
-                || fence == .autoInitialLayout || fence == .mediaNodeRetryVerified
+                || fence == .autoInitialLayout || fence == .firstOpenSettled
+                || fence == .mediaNodeRetryVerified
                 || fence == .preparedPipelineRollback {
                 XCTAssertTrue(controller.attemptStillCurrent(captured, fence: fence),
-                              "status sampling, seek telemetry, node retry and prepared rollback must survive a viewer Pause")
+                              "status sampling, seek telemetry, the initial decision, node retry and prepared rollback must survive a viewer Pause")
                 XCTAssertNil(controller.lastAttemptStaleDetail)
             } else {
                 XCTAssertFalse(
@@ -251,6 +250,7 @@ final class AttemptScopesTests: XCTestCase {
             .recoveryEvidencePoll: .open,
             .recoveryEvidenceAfterStagedPoll: .open,
             .autoInitialLayout: .initialDecision,
+            .firstOpenSettled: .initialDecision,
             .autoCatalogRefresh: .lifecycle,
             .autoMissingCostCatalogRefresh: .lifecycle,
             .autoQualityOffer: .lifecycle,
@@ -264,9 +264,6 @@ final class AttemptScopesTests: XCTestCase {
             .progressiveCaptionCleanup: .viewerAction,
             .progressiveCaptionAfterControl: .viewerAction,
             .progressiveCaptionAfterSubtitleRemoval: .viewerAction,
-            .progressiveAssetCleanup: .viewerAction,
-            .progressiveAssetAfterControl: .viewerAction,
-            .progressiveAssetAfterSubtitleRemoval: .viewerAction,
             .translatedCaptionDecision: .viewerAction,
             .translatedCaptionFailure: .viewerAction,
             .directAudioDecision: .open,

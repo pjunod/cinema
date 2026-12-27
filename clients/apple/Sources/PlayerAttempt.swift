@@ -200,6 +200,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case recoveryEvidenceAfterStagedPoll = "recovery_evidence_after_staged_poll"
     /// A mounted display may arrive while the initial decision is waiting.
     case autoInitialLayout = "auto_initial_layout"
+    /// Only the newest initial decision may mark the title's first open settled.
+    case firstOpenSettled = "first_open_settled"
     /// A catalog refresh belongs to this title and viewer's recipe choice.
     case autoCatalogRefresh = "auto_catalog_refresh"
     /// Missing-cost refresh retains the same title and viewer-recipe scopes.
@@ -233,12 +235,6 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case progressiveCaptionAfterControl = "progressive_caption_after_control"
     /// Caption generation after awaited subtitle removal.
     case progressiveCaptionAfterSubtitleRemoval = "progressive_caption_after_subtitle_removal"
-    /// Only the current cached-caption selection may clear its owned task.
-    case progressiveAssetCleanup = "progressive_asset_cleanup"
-    /// Cached-caption selection after the control report.
-    case progressiveAssetAfterControl = "progressive_asset_after_control"
-    /// Cached-caption reading after awaited subtitle removal.
-    case progressiveAssetAfterSubtitleRemoval = "progressive_asset_after_subtitle_removal"
     /// A refreshed translated-caption index belongs to the requesting viewer action.
     case translatedCaptionDecision = "translated_caption_decision"
     /// A refresh failure may be shown only to the requesting viewer action.
@@ -280,6 +276,7 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .recoveryEvidencePoll: return [.open]
         case .recoveryEvidenceAfterStagedPoll: return [.open]
         case .autoInitialLayout: return [.initialDecision]
+        case .firstOpenSettled: return [.initialDecision]
         case .autoCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoMissingCostCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoQualityOffer: return [.lifecycle, .viewerAction]
@@ -293,9 +290,6 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .progressiveCaptionCleanup: return [.viewerAction]
         case .progressiveCaptionAfterControl: return [.viewerAction]
         case .progressiveCaptionAfterSubtitleRemoval: return [.viewerAction]
-        case .progressiveAssetCleanup: return [.viewerAction]
-        case .progressiveAssetAfterControl: return [.viewerAction]
-        case .progressiveAssetAfterSubtitleRemoval: return [.viewerAction]
         case .translatedCaptionDecision: return [.viewerAction]
         case .translatedCaptionFailure: return [.viewerAction]
         case .directAudioDecision: return [.open, .viewerAction]
