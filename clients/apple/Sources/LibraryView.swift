@@ -551,7 +551,6 @@ struct LibraryView: View {
                 }
             }
             .buttonStyle(EncoreTVChipStyle(round: query.isEmpty))
-            .encoreTVKeyboard(isPresented: $typing, text: $query, prompt: "Find a title in this library")
             .accessibilityLabel("Find a title in this library")
             .accessibilityValue(query)
             .accessibilityIdentifier("library:search")
@@ -563,6 +562,7 @@ struct LibraryView: View {
                     .remoteControl("library:" + menu, label: menu.capitalized) { openChoices(menu) }
             }
         }
+        .encoreTVKeyboard(isPresented: $typing, text: $query, prompt: "Find a title in this library")
     }
     private var encoreCount: String? {
         guard total > 0 || complete else { return nil }

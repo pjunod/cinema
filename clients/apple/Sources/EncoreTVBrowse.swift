@@ -116,11 +116,14 @@ struct EncoreTVValueLabel: View {
 struct EncoreTVChipStyle: ButtonStyle {
     var round = false
     var height: CGFloat = EncoreTVBrowseMetrics.toolbarHeight
-    func makeBody(configuration: Configuration) -> Body { Body(configuration: configuration, round: round, height: height) }
+    /// How much a focused control grows; a wide one needs less.
+    var lift: CGFloat = 1.05
+    func makeBody(configuration: Configuration) -> Body { Body(configuration: configuration, round: round, height: height, lift: lift) }
     struct Body: View {
         let configuration: ButtonStyle.Configuration
         let round: Bool
         let height: CGFloat
+        let lift: CGFloat
         @Environment(\.isFocused) private var isFocused
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -134,7 +137,7 @@ struct EncoreTVChipStyle: ButtonStyle {
                 .overlay { Capsule().strokeBorder(Palette.outline, lineWidth: 2).opacity(isFocused ? 0 : 1) }
                 .contentShape(Capsule())
                 .compositingGroup()
-                .scaleEffect(reduceMotion ? 1 : (isFocused ? 1.05 : (configuration.isPressed ? 0.98 : 1)))
+                .scaleEffect(reduceMotion ? 1 : (isFocused ? lift : (configuration.isPressed ? 0.98 : 1)))
                 .shadow(color: .black.opacity(isFocused ? 0.5 : 0), radius: 16, y: 8)
                 .opacity(isEnabled ? 1 : 0.45)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isFocused)
@@ -167,10 +170,16 @@ struct EncoreTVKeyboard: UIViewRepresentable {
 
     @MainActor final class Coordinator: NSObject, UITextFieldDelegate {
         var parent: EncoreTVKeyboard
+        /// The keyboard is the system's own page, so while it is up the field
+        /// is not first responder and only this says it is being edited.
+        private(set) var editing = false
         init(_ parent: EncoreTVKeyboard) { self.parent = parent }
         @objc func changed(_ field: UITextField) { commit(field) }
+        func textFieldDidBeginEditing(_ field: UITextField) { editing = true }
         func textFieldShouldReturn(_ field: UITextField) -> Bool { field.resignFirstResponder(); return true }
-        func textFieldDidEndEditing(_ field: UITextField) { commit(field); parent.isPresented = false }
+        /// Every keystroke has been taken already. Back puts the field's old
+        /// words back before it ends, and those are not what the page shows.
+        func textFieldDidEndEditing(_ field: UITextField) { editing = false; parent.isPresented = false }
         private func commit(_ field: UITextField) {
             let value = field.text ?? ""
             if parent.text != value { parent.text = value }
@@ -193,7 +202,7 @@ struct EncoreTVKeyboard: UIViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: Field, context: Context) -> CGSize? { CGSize(width: 1, height: 1) }
     func updateUIView(_ field: Field, context: Context) {
         context.coordinator.parent = self
-        if !field.isFirstResponder {
+        if !context.coordinator.editing, !field.isFirstResponder {
             if field.text != text { field.text = text }
             // Only the keyboard shows it; the control draws its own words.
             field.placeholder = isPresented ? prompt : nil
@@ -204,7 +213,9 @@ struct EncoreTVKeyboard: UIViewRepresentable {
 }
 
 extension View {
-    /// The system keyboard for this control's text.
+    /// The system keyboard for a control's text. Put it on what holds the
+    /// control, never on the control: focus bound outside it finds the hidden
+    /// field instead of the button.
     func encoreTVKeyboard(isPresented: Binding<Bool>, text: Binding<String>, prompt: String) -> some View {
         background { EncoreTVKeyboard(isPresented: isPresented, text: text, prompt: prompt).frame(width: 1, height: 1).allowsHitTesting(false) }
     }

@@ -540,6 +540,8 @@ struct EncoreTVMessage: View {
     var detail: String?
     let button: String
     let key: String
+    /// False where the viewer may be typing: the button is one Down away.
+    var takesFocus = true
     let action: () -> Void
     @FocusState private var focused: Bool
 
@@ -565,6 +567,7 @@ struct EncoreTVMessage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
+            guard takesFocus else { return }
             try? await Task.sleep(for: .milliseconds(120))
             if !Task.isCancelled { focused = true }
         }
