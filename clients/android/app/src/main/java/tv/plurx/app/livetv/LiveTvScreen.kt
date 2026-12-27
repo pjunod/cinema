@@ -189,8 +189,10 @@ fun LiveTvScreen(
     var guideAnchorTime by remember { mutableStateOf<Long?>(null) }
     // The stored choice arrives asynchronously; adopt it once, then let taps
     // own the value. Re-adopting on every emission would fight the viewer.
+    // A view asked for by name wins over the saved one, which can load after it.
+    val viewAsked = remember { booleanArrayOf(false) }
     LaunchedEffect(persistedView) {
-        persistedView?.let { browse = LiveTvBrowseView.fromStorage(it) }
+        persistedView?.takeUnless { viewAsked[0] }?.let { browse = LiveTvBrowseView.fromStorage(it) }
     }
     LaunchedEffect(persistedLayout) { persistedLayout?.let { tvLayout = TvLiveLayout.fromStorage(it) } }
     LaunchedEffect(persistedMobileGuide) { persistedMobileGuide?.let { mobileGuideGrid = it == "grid" } }
@@ -270,7 +272,7 @@ fun LiveTvScreen(
             LiveTvView.Guide -> LiveTvBrowseView.Guide
             else -> null
         }
-        if (view != null) { browse = view; settings.saveLiveTvView(view.storage) }
+        if (view != null) { viewAsked[0] = true; browse = view; settings.saveLiveTvView(view.storage) }
         onRequestedViewShown()
     }
     var dvrChip by remember { mutableStateOf(DvrChip.Upcoming) }
@@ -2039,7 +2041,7 @@ private fun WideLiveTvBrowser(
                     channels = channels, controller = controller, now = now, watchingChannelId = state.watching?.id,
                     focusedChannelId = focusedChannelId, onFocused = onFocusedChannel, onSelect = selectAiring,
                     // By position, Left would find the toolbar from the first rows.
-                    modifier = Modifier.weight(1f).focusProperties { onExit = { if (requestedFocusDirection == FocusDirection.Left) firstAction.requestFocus() } },
+                    modifier = Modifier.weight(1f).focusProperties { onExit = { if (requestedFocusDirection == FocusDirection.Left) runCatching { firstAction.requestFocus() } } },
                 )
             }
         }

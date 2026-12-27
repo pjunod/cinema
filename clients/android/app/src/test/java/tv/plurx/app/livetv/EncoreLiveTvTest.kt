@@ -12,6 +12,7 @@ import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.cancel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -51,7 +52,8 @@ class EncoreLiveTvTest {
         rig.press(Key.DirectionLeft); assertFocus("Full screen")
         rig.press(Key.DirectionRight, 3); assertFocus("Kestrel TV")
         rig.press(Key.DirectionUp, 2); assertFocus("Bay News")
-        rig.press(Key.DirectionUp); assertFocus("Favorites")
+        rig.press(Key.DirectionUp); assertFocus("On now")
+        rig.press(Key.DirectionRight, 3); assertFocus("Favorites")
         rig.press(Key.DirectionCenter); assertFocus("Favorites")
         assertFalse(rig.shows("Bay News"))
     }
@@ -112,5 +114,58 @@ class EncoreLiveTvTest {
         fun at(hours: Int) = midnight + hours * 3600L
         assertEquals("8:00 to 10:00 PM", encoreAiringTimes(LiveTvProgramme(at(20), at(22), "x")))
         assertEquals("11:00 AM to 1:00 PM", encoreAiringTimes(LiveTvProgramme(at(11), at(13), "x")))
+    }
+
+    private fun recordings(test: (DvrController) -> Unit) = DvrSeed().use { server ->
+        val scope = kotlinx.coroutines.MainScope()
+        try {
+            val dvr = DvrController(DvrApi(server.origin, "viewer"), scope)
+            rig.viewModel { name, _ -> error(name) }
+            rig.host { DvrRecordingsScreen(dvr, onOpenItem = { rig.nav.navigate("detail") }, onOpenRecording = { rig.nav.navigate("detail") }, onOpenActivity = {}, onBack = {}) }
+            test(dvr)
+        } finally { scope.cancel() }
+    }
+
+    @Test fun recordingsOpenOnTheFirstRowWithItsActionBesideIt() = recordings {
+        rig.await("Evening Report")
+        assertFocus("Evening Report")
+        rig.press(Key.DirectionRight); assertFocus("Cancel")
+        rig.press(Key.DirectionDown); assertFocus("Skip")
+        assertTrue(rig.shows("No tuner is free at that time."))
+        assertFalse(rig.shows("Back"))
+        rig.press(Key.DirectionUp, 2); assertFocus("Upcoming")
+        rig.press(Key.DirectionLeft); rig.press(Key.DirectionCenter); assertFocus("Saved")
+        rig.await("Harbor Lights")
+        assertFocus("Saved")
+        rig.press(Key.DirectionDown); assertFocus("The Long Tide")
+        rig.press(Key.DirectionCenter); assertTrue(rig.shows("The title page"))
+    }
+
+    @Test fun aSeriesRuleOpensItsChoicesAndBackReturnsToIt() = recordings {
+        rig.await("Evening Report")
+        rig.press(Key.DirectionUp); rig.press(Key.DirectionRight, 2); assertFocus("Series rules")
+        rig.press(Key.DirectionCenter); rig.await("Harbor Lights")
+        rig.press(Key.DirectionDown); assertFocus("Harbor Lights")
+        rig.press(Key.DirectionCenter); assertFocus("Disable")
+        rig.pressBack(); assertFocus("Harbor Lights")
+    }
+
+    @Test fun theServersOwnChannelsAreTheSamePageAsOnNow() {
+        val vm = rig.viewModel { name, _ -> error(name) }
+        tv.plurx.app.ui.AppViewModel::class.java.getDeclaredField("origin").apply { isAccessible = true }.set(vm, "http://127.0.0.1:9")
+        rig.host {
+            androidx.compose.runtime.CompositionLocalProvider(tv.plurx.app.ui.LocalLiveTvSwitcher provides tv.plurx.app.ui.LiveTvSwitcher(LiveTvView.entries) {}) {
+                tv.plurx.app.librarychannels.LibraryChannelsScreen(vm, onWatchFromStart = { _, _, _ -> }, onBack = {})
+            }
+        }
+        tv.plurx.app.librarychannels.LibraryChannelSeed.apply()
+        rig.settle()
+        assertFocus("Harbor Nights")
+        rig.press(Key.DirectionDown, 3); assertFocus("Film Noir")
+        rig.press(Key.DirectionLeft); assertFocus("Watch")
+        rig.press(Key.DirectionRight, 3); assertFocus("Film Noir")
+        rig.press(Key.DirectionUp, 4); assertFocus("Channels")
+        assertFalse(rig.shows("Library channels"))
+        assertFalse(rig.shows("Layout"))
     }
 }

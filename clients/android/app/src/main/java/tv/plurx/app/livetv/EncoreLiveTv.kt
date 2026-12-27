@@ -99,7 +99,7 @@ internal fun EncoreLiveTvHeader(
     val views = LocalLiveTvSwitcher.current?.views ?: listOf(LiveTvView.OnNow, LiveTvView.Guide, LiveTvView.Recordings)
     Row(
         modifier.fillMaxWidth().padding(top = 3.dp, bottom = 18.dp)
-            .focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Down) viewFocus.requestFocus() } }
+            .focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Down || requestedFocusDirection == FocusDirection.Up) viewFocus.requestFocus() } }
             .focusGroup(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -160,11 +160,8 @@ internal fun EncoreWatchPane(
     modifier: Modifier = Modifier,
 ) {
     val offered = state.capacityOffer?.takeIf { !state.busy && !state.playing }
-    Column(modifier) {
-        Box(
-            Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MaterialTheme.shapes.small).background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) {
+    EncoreWatchFrame(
+        picture = {
             if (state.playing) playerSurface()
             else Column(Modifier.padding(horizontal = 32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(state.message, color = Color.White, fontSize = 15.sp, lineHeight = 20.sp, textAlign = TextAlign.Center)
@@ -174,41 +171,60 @@ internal fun EncoreWatchPane(
                     }
                 }
             }
+        },
+        title = programme?.title ?: channel?.guide_name ?: "Live TV",
+        line = channel?.let { encoreAiringLine(it.guide_name, programme, now) }.orEmpty(),
+        note = channel?.let { dvrRecordingContext(dvr, it, programme, now) }?.let { "● $it" },
+        modifier = modifier,
+    ) {
+        if (channel != null) {
+            if (state.playing) EncoreButton("Full screen", onFullscreen, compact = true, modifier = Modifier.focusRequester(actionFocus))
+            else if (channel.watchable) EncoreButton("Watch", { onWatch(channel) }, compact = true, modifier = Modifier.focusRequester(actionFocus))
+            if (programme != null) {
+                val row = dvr.marks.recording(channel.id, programme.start)
+                EncoreButton(
+                    when { row?.recording == true -> "Stop recording"; row?.pending == true -> "Don't record"; else -> "Record" },
+                    { if (row != null && (row.recording || row.pending)) onStopRecording(row.id) else onRecord(channel, programme) },
+                    icon = Icons.Filled.RadioButtonChecked, compact = true,
+                )
+            }
+            if (state.playing) EncoreButton("Stop", onStop, compact = true)
         }
+    }
+}
+
+/** A picture with what it shows under it and what to do about it beside that. */
+@Composable
+internal fun EncoreWatchFrame(
+    picture: @Composable () -> Unit,
+    title: String,
+    line: String,
+    modifier: Modifier = Modifier,
+    note: String? = null,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    Column(modifier) {
+        Box(
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MaterialTheme.shapes.small).background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) { picture() }
         Row(
             Modifier.fillMaxWidth().padding(top = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.Top,
         ) {
             Column(Modifier.weight(1f).padding(end = 8.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(programme?.title ?: channel?.guide_name ?: "Live TV", color = OnBg, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(channel?.let { encoreAiringLine(it.guide_name, programme, now) }.orEmpty(), color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                channel?.let { dvrRecordingContext(dvr, it, programme, now) }?.let {
-                    Text("● $it", color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(title, color = OnBg, fontSize = 17.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(line, color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                note?.let {
+                    Text(it, color = Muted, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (channel != null) {
-                if (state.playing) EncoreButton("Full screen", onFullscreen, compact = true, modifier = Modifier.focusRequester(actionFocus))
-                else if (channel.watchable) EncoreButton("Watch", { onWatch(channel) }, compact = true, modifier = Modifier.focusRequester(actionFocus))
-                if (programme != null) {
-                    val row = dvr.marks.recording(channel.id, programme.start)
-                    EncoreButton(
-                        when { row?.recording == true -> "Stop recording"; row?.pending == true -> "Don't record"; else -> "Record" },
-                        { if (row != null && (row.recording || row.pending)) onStopRecording(row.id) else onRecord(channel, programme) },
-                        icon = Icons.Filled.RadioButtonChecked, compact = true,
-                    )
-                }
-                if (state.playing) EncoreButton("Stop", onStop, compact = true)
-            }
+            actions()
         }
     }
 }
 
-/**
- * One channel and what is on it. [couch] is a television's row: a block of
- * its own that fills white in focus. On a phone or a tablet the row being
- * watched is filled instead, and what is left stands at the end.
- */
 @Composable
 internal fun EncoreChannelRow(
     channel: LiveTvChannel,
@@ -219,6 +235,33 @@ internal fun EncoreChannelRow(
     watching: Boolean,
     onSelect: () -> Unit,
     modifier: Modifier = Modifier,
+    couch: Boolean = true,
+) = EncoreChannelRow(
+    name = channel.guide_name, number = channel.guide_number, logo = logo,
+    programme = airing.now?.title ?: if (channel.watchable) "No programme information" else "Protected · not playable",
+    progress = airing.progress, left = airing.now?.takeIf { it.end > now }?.let { "${encoreDuration((it.end - now) * 1000)} left" },
+    watching = watching, favorite = channel.favorite, enabled = channel.watchable, onSelect = onSelect, modifier = modifier, couch = couch,
+)
+
+/**
+ * One channel and what is on it. [couch] is a television's row: a block of
+ * its own that fills white in focus. On a phone or a tablet the row being
+ * watched is filled instead, and what is left stands at the end.
+ */
+@Composable
+internal fun EncoreChannelRow(
+    name: String,
+    programme: String,
+    progress: Float?,
+    /** "23 min left". */
+    left: String?,
+    watching: Boolean,
+    favorite: Boolean,
+    enabled: Boolean,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier,
+    number: String? = null,
+    logo: String? = null,
     couch: Boolean = true,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -233,38 +276,38 @@ internal fun EncoreChannelRow(
                 border = if (couch) Outline else null,
             )
             .clip(shape)
-            .clickable(enabled = channel.watchable, role = Role.Button, onClick = onSelect)
-            .alpha(if (channel.watchable) 1f else 0.6f)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onSelect)
+            .alpha(if (enabled) 1f else 0.6f)
             .heightIn(min = if (couch) 56.dp else 64.dp)
             .padding(horizontal = if (couch) 13.dp else 12.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (couch) 11.dp else 10.dp),
     ) {
-        Text(
-            channel.guide_number, color = if (watching && !couch) Accent else quiet, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+        if (number != null) Text(
+            number, color = if (watching && !couch) Accent else quiet, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1,
             style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), modifier = Modifier.width(if (couch) 37.dp else 36.dp),
         )
         logo?.let {
             LiveTvStationChip(
-                name = channel.guide_name.take(5), logo = it, width = 44.dp, height = 28.dp, style = LiveTvTypography.current().badge,
+                name = name.take(5), logo = it, width = 44.dp, height = 28.dp, style = LiveTvTypography.current().badge,
                 shape = RoundedCornerShape(5.dp), padding = 3.dp,
             )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(channel.guide_name, color = encoreInk(focused), fontSize = if (couch) 14.sp else 15.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                Text(name, color = encoreInk(focused), fontSize = if (couch) 14.sp else 15.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 if (watching && couch) Icon(Icons.Filled.PlayArrow, contentDescription = "Watching", tint = encoreInk(focused, Accent), modifier = Modifier.size(14.dp))
-                if (channel.favorite) Text("★", color = quiet, fontSize = 12.sp, modifier = Modifier.semantics { contentDescription = "Favorite" })
+                if (favorite) Text("★", color = quiet, fontSize = 12.sp, modifier = Modifier.semantics { contentDescription = "Favorite" })
                 if (!couch) {
                     androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
-                    airing.now?.takeIf { it.end > now }?.let { Text("${encoreDuration((it.end - now) * 1000)} left", color = Muted, fontSize = 12.sp, maxLines = 1) }
+                    left?.let { Text(it, color = Muted, fontSize = 12.sp, maxLines = 1) }
                 }
             }
             Text(
-                airing.now?.title ?: if (channel.watchable) "No programme information" else "Protected · not playable",
+                programme,
                 color = quiet, fontSize = if (couch) 12.sp else 13.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            airing.progress?.let { progress ->
+            progress?.let {
                 Box(Modifier.fillMaxWidth().height(if (couch) 2.dp else 3.dp).clip(CircleShape).background(if (focused) MarqueeFocusEdge.copy(alpha = 0.18f) else OnBg.copy(alpha = 0.16f))) {
                     Box(Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).fillMaxHeight().background(if (focused) MarqueeFocusEdge else if (couch || watching) Accent else Muted, CircleShape))
                 }

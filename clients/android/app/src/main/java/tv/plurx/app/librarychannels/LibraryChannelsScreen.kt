@@ -108,7 +108,8 @@ fun LibraryChannelsScreen(
     }
     DisposableEffect(controller) { onDispose { controller.stop() } }
 
-    Column(
+    if (tv.plurx.app.ui.LocalEncoreTv.current) EncoreLibraryChannels(controller, state, onWatchFromStart)
+    else Column(
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -194,19 +195,7 @@ private fun LibraryChannelPlayerPane(
     modifier: Modifier,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black)) {
-            AndroidView(
-                factory = { context ->
-                    PlayerView(context).apply {
-                        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                        useController = false
-                        player = controller.player
-                    }
-                },
-                update = { it.player = controller.player },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
+        Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black)) { LibraryChannelPicture(controller) }
         state.watching?.let { channel ->
             Text(channel.name, style = MaterialTheme.typography.titleLarge)
             Text(state.title ?: "On now", style = MaterialTheme.typography.titleMedium)
@@ -220,6 +209,19 @@ private fun LibraryChannelPlayerPane(
         }
     }
 }
+
+@Composable
+internal fun LibraryChannelPicture(controller: LibraryChannelPlayer) = AndroidView(
+    factory = { context ->
+        PlayerView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            useController = false
+            player = controller.player
+        }
+    },
+    update = { it.player = controller.player },
+    modifier = Modifier.fillMaxSize(),
+)
 
 @Composable
 private fun LibraryChannelList(
