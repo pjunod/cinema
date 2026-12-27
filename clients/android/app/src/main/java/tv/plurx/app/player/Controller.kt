@@ -1117,8 +1117,11 @@ class Controller internal constructor(
     /**
      * Media3 reported a sound track that would not open and is trying again.
      * Its own outcome comes first: the retry opening the track, or the
-     * playback failing, which [handleAudioSinkFailure] answers. When neither
-     * has happened after [SOUND_OPEN_RETRY_GRACE_MS] the open is stuck as
+     * playback failing, which [handleAudioSinkFailure] answers. It tries again
+     * only when earlier outputs are released, so that wait comes before its
+     * time is counted: a quick seek on a device still holding the output of
+     * the last one is not a sound the device refused. When neither has
+     * happened [SOUND_OPEN_RETRY_GRACE_MS] after that, the open is stuck as
      * reported, and it is answered as the failed playback it would have
      * become: untunnelled when tunnelling is to blame, otherwise the same
      * route check, transcode rescue or stop.
@@ -1128,6 +1131,7 @@ class Controller internal constructor(
         val owner = player
         val ticket = tunneling.openFailing(owner)
         scope.launch {
+            AudioOutputReleases.process.awaitReleased(owner.playbackLooper)
             delay(SOUND_OPEN_RETRY_GRACE_MS)
             if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch
             // The screen's scope outlives a released controller.
