@@ -531,10 +531,10 @@ struct EffectiveSelection: Codable, Equatable {
 ///
 /// The server accepts one more, `switched`, which releases a committed
 /// predecessor's drain. This client never owes it: beginning the successor's
-/// reporter ends the predecessor's, and that releases the same drain. A value outside this set is a serde error on the server,
-/// which answers `400 invalid_control` with no `invalid_field` at all — the
-/// body never reaches the semantic validator, so nothing says which key was
-/// wrong.
+/// reporter ends the predecessor's, and that releases the same drain. Any other
+/// value is a serde error on the server, which answers `400 invalid_control`
+/// with no `invalid_field` at all — the body never reaches the semantic
+/// validator, so nothing says which key was wrong.
 enum AcknowledgementState: String, Codable, Equatable {
     case metadataReady = "metadata_ready"
     case bufferReady = "buffer_ready"

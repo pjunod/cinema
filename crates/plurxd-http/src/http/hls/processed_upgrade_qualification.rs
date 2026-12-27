@@ -331,6 +331,7 @@ pub(in crate::http::hls) fn note_accepted_control(
 ) {
     if route.owner_node_id != state.node_id
         || route.state != "active"
+        || route.drain_deadline_ms.is_some()
         || request.generation != route.incarnation_id
     {
         return;

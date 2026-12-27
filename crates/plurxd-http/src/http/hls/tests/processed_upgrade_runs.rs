@@ -2012,3 +2012,38 @@ async fn staging_a_processing_delivery_registers_an_upgrade_successor() {
     super::processed_upgrade::cancel_for_session(&session);
     drop(run);
 }
+
+/// A client's last word to a committed predecessor is an ordinary accepted
+/// exchange that says it is rendering. It must not start the upgrade that
+/// session was still waiting for: the viewer has already left it.
+#[tokio::test]
+async fn a_draining_predecessors_last_exchange_starts_no_upgrade() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-draining");
+    let (fixture, session_id, mut route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let recipe: RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("the route's recipe");
+    super::processed_upgrade::register(super::processed_upgrade::UpgradeIntent {
+        user_id: route.principal.local_user_id().expect("a local viewer"),
+        playback_id: route.playback_id.clone(),
+        session_id: session_id.clone(),
+        incarnation_id: route.incarnation_id.clone(),
+        request: recipe.request,
+        hdr10_intent: false,
+        auto_policy: false,
+        network: None,
+        network_prior: None,
+        incumbent_receipt: None,
+    });
+    route.drain_deadline_ms = Some(unix_ms().saturating_add(10_000));
+    super::processed_upgrade::note_rendering(&fixture.state, &route);
+    assert!(
+        super::processed_upgrade::is_waiting(&session_id),
+        "a session the viewer has left starts no trial"
+    );
+    // The same exchange on a session that is not draining does start it.
+    route.drain_deadline_ms = None;
+    super::processed_upgrade::note_rendering(&fixture.state, &route);
+    assert!(!super::processed_upgrade::is_waiting(&session_id));
+    super::processed_upgrade::cancel_for_session(&session_id);
+}

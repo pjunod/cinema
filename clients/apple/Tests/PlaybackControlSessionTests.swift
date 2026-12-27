@@ -1048,10 +1048,31 @@ final class PlaybackControlSessionTests: XCTestCase {
         let old = controlExchanges.all().filter { $0.generation == predecessor.generation }
         XCTAssertEqual(old.last?.demand, .end)
         XCTAssertEqual(old.filter { $0.demand == .end }.count, 1)
-        XCTAssertNil(old.last?.acknowledgement, "the server refuses a commit beside end")
         let new = controlExchanges.all().filter { $0.generation == successor.generation }
         XCTAssertTrue(new.allSatisfy { $0.demand == .active })
         session.end()
+    }
+
+    /// The controller owns a real player, so its half is pinned in the source:
+    /// an accepted commit begins the successor, and `begin` ends whatever was
+    /// reporting before it does anything else.
+    func testTheControllerBeginsTheSuccessorOnAnAcceptedCommit() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../Sources", isDirectory: true).standardizedFileURL
+        let controller = try String(
+            contentsOf: sources.appendingPathComponent("PlayerController.swift"), encoding: .utf8
+        )
+        let delivered = try XCTUnwrap(controller.range(of: "onAcknowledgementDelivered: {"))
+        let tail = controller[delivered.upperBound...]
+        let end = try XCTUnwrap(tail.range(of: "onEffectiveSelection: {"))
+        XCTAssertTrue(tail[..<end.lowerBound].contains(
+            "self.startPlaybackControl(bootstrap: next.bootstrap, session: next.sessionId"
+        ))
+        let session = try String(
+            contentsOf: sources.appendingPathComponent("PlaybackControlSession.swift"), encoding: .utf8
+        )
+        let begin = try XCTUnwrap(session.range(of: "onExchangeFailure: @escaping @MainActor @Sendable (String) -> Void = { _ in }\n    ) {\n"))
+        XCTAssertTrue(session[begin.upperBound...].hasPrefix("        end()\n"))
     }
 
     func testTheNextExchangeCarriesWhereThePlayerMovedTo() async throws {

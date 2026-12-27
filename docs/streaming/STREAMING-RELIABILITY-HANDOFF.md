@@ -696,7 +696,9 @@ a settled contract instead of three guesses.
 
   **The Apple client does not send it and does not need to.** Starting the
   successor's reporter first ends the predecessor's, with one `demand: end`
-  under the same three-second bound, and that already releases the drain. A
+  under the same three-second bound, and that already releases the drain. (An
+  offer without a control bootstrap starts no successor reporter, so there the
+  drain runs its window; nothing is waiting on that successor's control.) A
   Shared session needs neither word: its server retires the predecessor when it
   accepts the commit.
 
