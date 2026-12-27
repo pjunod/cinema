@@ -772,9 +772,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     // The Binging rail, the same way: a failure is no rail.
                     launch { refreshBinging() }
-                    // The reader's lists never cost Home its load.
-                    val watchlist = async { catchingUnlessCancelled { api().list("watchlist").items }.getOrDefault(emptyList()) }
-                    val favorites = async { catchingUnlessCancelled { api().list("favorite").items }.getOrDefault(emptyList()) }
+                    // The reader's lists never cost Home its load, and a list
+                    // that does not answer keeps the row it had.
+                    val watchlist = async { catchingUnlessCancelled { api().list("watchlist").items }.getOrNull() }
+                    val favorites = async { catchingUnlessCancelled { api().list("favorite").items }.getOrNull() }
                     val libraries = async { api().libraries() }
                     val libs = libraries.await()
                     _home.value = _home.value.copy(libraries = libs, loading = false)
@@ -787,7 +788,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }.getOrNull()
                         }
                     }
-                    _home.value = _home.value.copy(hubs = hubs.await(), hubsLanded = true, watchlist = watchlist.await(), favorites = favorites.await(), loading = false)
+                    // Every answer first: a row that lands while these are awaited must not be written over.
+                    val landed = hubs.await()
+                    val watching = watchlist.await()
+                    val liked = favorites.await()
+                    _home.value = _home.value.copy(
+                        hubs = landed, hubsLanded = true, loading = false,
+                        watchlist = watching ?: _home.value.watchlist,
+                        favorites = liked ?: _home.value.favorites,
+                    )
                     previews.forEach { (id, preview) ->
                         val page = preview.await()
                         _home.value = _home.value.copy(

@@ -16,6 +16,8 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.data.Watch
 
+private const val TELEVISION = "w960dp-h540dp-land-television-xhdpi-notouch"
+
 /** Home asks the server again when the viewer comes back to it. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -25,21 +27,27 @@ class HomeRefreshTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
     private val rig by lazy { EncoreTvRig(compose) }
 
-    private fun returns(layout: ViewerLayout) {
+    private fun home(vm: AppViewModel, layout: ViewerLayout, touch: Boolean = true) = rig.host(encore = layout == ViewerLayout.Encore, touch = touch) {
+        HomeScreen(vm, onOpenItem = {}, onOpenCollection = { _, _ -> }, onSearch = {}, onOpenDownloads = {}, onOpenSettings = {})
+    }
+
+    private fun leaveAndReturn() {
+        compose.runOnIdle { rig.nav.navigate("detail") }
+        rig.settle()
+        rig.back()
+    }
+
+    private fun returns(layout: ViewerLayout, touch: Boolean = true) {
         var minutes = 40L
         fun hubs() = Hubs(continue_watching = listOf(Item(id = 1, kind = "movie", title = "Harbor", runtime_ms = 100 * 60_000L, watch = Watch(minutes * 60_000, 100 * 60_000L))))
         val vm = rig.viewModel(layout) { name, _ ->
             when (name) { "hubs" -> hubs(); "libraries" -> emptyList<Any>(); else -> error(name) }
         }
         rig.home(vm, HomeState(loading = false, hubsLanded = true, hubs = hubs()))
-        rig.host(encore = layout == ViewerLayout.Encore, touch = true) {
-            HomeScreen(vm, onOpenItem = {}, onOpenCollection = { _, _ -> }, onSearch = {}, onOpenDownloads = {}, onOpenSettings = {})
-        }
+        home(vm, layout, touch)
         assertTrue("arriving uses what sign-in loaded", rig.asked.none { it.first == "hubs" })
         minutes = 90
-        compose.runOnIdle { rig.nav.navigate("detail") }
-        rig.settle()
-        rig.back()
+        leaveAndReturn()
         compose.waitUntil(10_000) { rig.settle(); vm.home.value.hubs.continue_watching.single().watch?.position_ms == 90 * 60_000L }
         assertEquals(1, rig.asked.count { it.first == "hubs" })
     }
@@ -47,4 +55,20 @@ class HomeRefreshTest {
     @Test fun standardHomeShowsWhatWasWatchedSince() = returns(ViewerLayout.Standard)
     @Test fun marqueeHomeShowsWhatWasWatchedSince() = returns(ViewerLayout.Marquee)
     @Test fun encoreHomeShowsWhatWasWatchedSince() = returns(ViewerLayout.Encore)
+    @Test @Config(qualifiers = TELEVISION) fun aTelevisionsStandardHomeShowsWhatWasWatchedSince() = returns(ViewerLayout.Standard, touch = false)
+    @Test @Config(qualifiers = TELEVISION) fun aTelevisionsEncoreHomeShowsWhatWasWatchedSince() = returns(ViewerLayout.Encore, touch = false)
+
+    @Test fun aListThatDoesNotAnswerKeepsItsRow() {
+        val vm = rig.viewModel(ViewerLayout.Standard) { name, _ ->
+            when (name) { "hubs" -> Hubs(); "libraries" -> emptyList<Any>(); else -> error(name) }
+        }
+        rig.home(vm, HomeState(loading = false, hubsLanded = true, watchlist = listOf(Item(id = 1, kind = "movie", title = "Harbor")), favorites = listOf(Item(id = 2, kind = "movie", title = "Tide"))))
+        home(vm, ViewerLayout.Standard)
+        leaveAndReturn()
+        rig.settle()
+        assertEquals(listOf("watchlist", "favorite"), rig.asked.filter { it.first == "list" }.map { it.second.first() })
+        assertEquals("Harbor", vm.home.value.watchlist.single().title)
+        assertEquals("Tide", vm.home.value.favorites.single().title)
+        assertTrue(rig.shows("Harbor"))
+    }
 }
