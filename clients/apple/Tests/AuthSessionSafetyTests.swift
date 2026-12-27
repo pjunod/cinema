@@ -83,6 +83,11 @@ final class AuthSessionSafetyTests: XCTestCase {
         func clear() { value = nil }
     }
     private let server = #"{"instance_id":"saved-instance","name":"Test Cinema"}"#
+    /// When to give up on something that must happen, never how fast it should
+    /// be: a wait returns the moment it does. A saved session asks five things
+    /// in turn before it asks for Home, and on the CI simulator each stubbed
+    /// request costs about 0.45 s, so 3 s failed there about one run in three.
+    private let patience: TimeInterval = 30
 
     private func withModel(findSavedServers: @escaping () async -> [DiscoveredServer] = { [] },
                            logoutRequest: ((String, String) async throws -> Void)? = nil,
@@ -120,7 +125,8 @@ final class AuthSessionSafetyTests: XCTestCase {
 
     private func requestCount(_ path: String) -> Int { AuthSessionHTTP.requests.filter { $0.url?.path == path }.count }
     private func waitForRequests(_ path: String, _ count: Int = 1) async {
-        for _ in 0..<500 where requestCount(path) < count { try? await Task.sleep(for: .milliseconds(10)) }
+        let deadline = Date(timeIntervalSinceNow: patience)
+        while requestCount(path) < count, Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
         XCTAssertGreaterThanOrEqual(requestCount(path), count, path)
     }
 
@@ -442,7 +448,7 @@ final class AuthSessionSafetyTests: XCTestCase {
         AuthSessionHTTP.configure(["/api/v1/server": .held], entered: { entered.fulfill() })
         try await withModel { model, settings, vault, _, _ in
             let pending = Task { await model.retrySavedSession() }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: patience)
             model.changeServer()
             AuthSessionHTTP.releaseHeld(status: 200, body: server)
             await pending.value
@@ -462,7 +468,7 @@ final class AuthSessionSafetyTests: XCTestCase {
         try await withModel { model, settings, vault, _, _ in
             await model.connect("https://saved.invalid")
             let pending = Task { await model.login("viewer", "disposable") }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: patience)
             model.changeServer()
             AuthSessionHTTP.releaseHeld(status: 200, body: #"{"token":"late-bearer","user":{"id":7,"username":"viewer"}}"#)
             await pending.value
@@ -701,7 +707,7 @@ final class AuthSessionSafetyTests: XCTestCase {
         AuthSessionHTTP.configure(["/api/v1/server": .held], entered: { entered.fulfill() })
         try await withModel { model, settings, vault, _, _ in
             let pending = Task { await model.connect("https://candidate.invalid") }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: patience)
             model.changeServer()
             AuthSessionHTTP.releaseHeld(status: 200, body: server)
             await pending.value
@@ -721,7 +727,7 @@ final class AuthSessionSafetyTests: XCTestCase {
             entered: { entered.fulfill() })
         try await withModel { model, settings, vault, _, _ in
             let oldBootstrap = Task { await model.retrySavedSession() }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: patience)
             model.changeServer()
             AuthSessionHTTP.replaceAnswers(["/api/v1/server": .http(200, server),
                 "/api/v1/auth/login": .http(200, #"{"token":"new-bearer","user":{"id":7,"username":"new-viewer"}}"#),
@@ -734,7 +740,7 @@ final class AuthSessionSafetyTests: XCTestCase {
             }
             // Returning from the new Home request before the old response is
             // released proves it did not coalesce behind the old task.
-            await fulfillment(of: [newHomeCompleted], timeout: 3)
+            await fulfillment(of: [newHomeCompleted], timeout: patience)
             XCTAssertEqual(model.phase, .ready)
             XCTAssertFalse(model.homeLoading)
             AuthSessionHTTP.releaseHeld(status: 401, body: "{}")
@@ -797,12 +803,12 @@ final class AuthSessionSafetyTests: XCTestCase {
         try await withModel(logoutRequest: { _, _ in entered.fulfill(); await gate.wait() }) { model, _, _, _, _ in
             Session.shared.setCredentials(origin: "https://saved.invalid", token: "saved-bearer")
             model.logout()
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: patience)
             model.changeServer()
             let connecting = expectation(description: "new connect pending")
             AuthSessionHTTP.configure(["/api/v1/server": .held], entered: { connecting.fulfill() })
             let newConnect = Task { await model.connect("https://new.invalid") }
-            await fulfillment(of: [connecting], timeout: 3)
+            await fulfillment(of: [connecting], timeout: patience)
             XCTAssertTrue(model.busy)
             await gate.finish()
             await model.waitForLogoutForTesting()
@@ -824,7 +830,7 @@ final class AuthSessionSafetyTests: XCTestCase {
             return []
         }) { model, _, vault, _, _ in
             let pending = Task { await model.retrySavedSession() }
-            await fulfillment(of: [entered], timeout: 3)
+            await fulfillment(of: [entered], timeout: patience)
             XCTAssertEqual(model.phase, .reconnectFailed,
                 "ReconnectView must expose retry and server choice before discovery finishes")
             XCTAssertTrue(model.authError?.contains("Searching this network") == true)
