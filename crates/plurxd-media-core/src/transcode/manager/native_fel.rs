@@ -360,7 +360,17 @@ impl TranscodeManager {
             source_master_metadata, source_mastering_metadata, source_mastering_minimum,
         };
 
+        let title_pairing = self
+            .title_pairing(
+                file,
+                mode,
+                u32::from(clock.video_index),
+                &tools.refit_helper_identity(),
+                Some(stored),
+            )
+            .await;
         let runtime = RuntimeRecipe {
+            title_pairing,
             tools,
             source,
             source_offsets: Arc::new(tokio::sync::Semaphore::new(1)),

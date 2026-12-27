@@ -1,0 +1,19 @@
+# The binge screens left out what the mockups say: what a plan waits for and
+# who is watching along on its Home card, and whether an almost-ready episode
+# plays by itself.
+[[fixes]]
+id = "apple.binge-mockup-copy"
+commits = ["2b709a74429d69a19dc204caf479f4747f39c50f"]
+source = "clients/apple/Sources/Binge.swift"
+source_anchor = "func bingeRailLine("
+test = "clients/apple/Tests/BingeTests.swift"
+test_anchor = "func testARailCardSaysWhatThePlanWaitsForAndWhoIsWatchingAlong() throws {"
+
+[[fixes]]
+id = "android.binge-mockup-copy"
+supplements = "apple.binge-mockup-copy"
+commits = []
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Binge.kt"
+source_anchor = "fun bingeRailLine("
+test = "clients/android/app/src/test/java/tv/plurx/app/data/BingeTest.kt"
+test_anchor = "fun aRailCardSaysWhatThePlanWaitsForAndWhoIsWatchingAlong()"

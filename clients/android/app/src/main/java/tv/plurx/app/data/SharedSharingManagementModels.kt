@@ -82,7 +82,9 @@ internal data class SharedSharingUnmanagedImport(val id: String, val sourceName:
 }
 /** The whole import list: the rows the app manages, and the ones it shows read-only. */
 internal data class SharedSharingImports(val managed: List<SharedSharingImport>, val unmanaged: List<SharedSharingUnmanagedImport>)
-@Serializable internal data class SharedSharingInvitation(val id: String, val invitation: String, val expires_at_ms: Long)
+@Serializable internal data class SharedSharingInvitation(val id: String, val invitation: String, val expires_at_ms: Long,
+    /** The same invitation packed for a small QR code. A server from before it sends none. */
+    val invitation_qr: String? = null)
 @Serializable internal data class SharedSharingLocalLibrary(val id: Long, val name: String, val kind: String)
 @Serializable internal data class SharedSharingViewer(val id: Long, val username: String, val is_admin: Boolean)
 @Serializable internal data class SharedSharingAssignmentGroup(val library_id: String, val user_ids: List<Long>)
@@ -155,6 +157,8 @@ internal object SharedSharingValidation {
      */
     fun scannedInvitation(value: String): String {
         val refused = "That QR code does not contain a Cinema sharing invitation."
+        if (value.startsWith(SharedSharingPackedInvitation.PREFIX))
+            return requireNotNull(SharedSharingPackedInvitation.unpack(value)?.takeIf(::invitation)) { refused }
         val text = if (!value.startsWith(COMPACT_PREFIX)) value else {
             require(value.length <= COMPACT_MAX_LENGTH) { refused }
             val (invitation, network) = requireNotNull(compact.matchEntire(value.substring(COMPACT_PREFIX.length))) { refused }.destructured
@@ -175,7 +179,8 @@ internal object SharedSharingValidation {
 /** Transient, account-bound pairing material; request completion never overwrites a newer edit. */
 internal class SharedSharingSecretDraft private constructor(beforeObserver: (() -> Unit)?) {
     constructor() : this(null)
-    data class Snapshot(val revision: Long, val invitation: String, val pairingCode: String)
+    /** [packedQr] belongs to exactly this [invitation]; any other edit of the text drops it. */
+    data class Snapshot(val revision: Long, val invitation: String, val pairingCode: String, val packedQr: String? = null)
     private val lock = Any()
     private val invalidation = kotlinx.coroutines.flow.MutableStateFlow(0L)
     val invalidations: kotlinx.coroutines.flow.StateFlow<Long> = invalidation
@@ -185,6 +190,7 @@ internal class SharedSharingSecretDraft private constructor(beforeObserver: (() 
     private var revision = 0L
     private var invitationValue = ""
     private var codeValue = ""
+    private var packedValue: String? = null
     private var observation: Long? = null
     init {
         beforeObserver?.invoke()
@@ -195,14 +201,14 @@ internal class SharedSharingSecretDraft private constructor(beforeObserver: (() 
         if (registration.generation != authorization.generation || !current()) retire()
     }
     private fun current(): Boolean = Session.playbackAuthorization() == authorization && authorization.token != null
-    fun edit(invitation: String? = null, pairingCode: String? = null) = synchronized(lock) {
+    fun edit(invitation: String? = null, pairingCode: String? = null, packedQr: String? = null) = synchronized(lock) {
         if (!active || !current()) { clearLocked(); return@synchronized }
-        if (invitation != null) invitationValue = invitation
+        if (invitation != null) { invitationValue = invitation; packedValue = packedQr }
         if (pairingCode != null) codeValue = pairingCode
         revision++; invalidation.value = revision
     }
     fun snapshot(): Snapshot? = synchronized(lock) {
-        if (!active || !current()) { clearLocked(); null } else Snapshot(revision, invitationValue, codeValue)
+        if (!active || !current()) { clearLocked(); null } else Snapshot(revision, invitationValue, codeValue, packedValue)
     }
     fun accepts(requestedRevision: Long): Boolean = synchronized(lock) {
         if (!active || !current()) { clearLocked(); false } else revision == requestedRevision
@@ -211,12 +217,12 @@ internal class SharedSharingSecretDraft private constructor(beforeObserver: (() 
     fun acceptInvitation(value: String, requestedRevision: Long): Boolean = synchronized(lock) {
         if (!active || !current()) { clearLocked(); return@synchronized false }
         if (revision != requestedRevision) return@synchronized false
-        invitationValue = SharedSharingValidation.scannedInvitation(value); revision++; invalidation.value = revision; true
+        invitationValue = SharedSharingValidation.scannedInvitation(value); packedValue = null; revision++; invalidation.value = revision; true
     }
     fun clear(requestedRevision: Long) = synchronized(lock) {
-        if (active && current() && revision == requestedRevision) { invitationValue = ""; codeValue = ""; revision++; invalidation.value = revision }
+        if (active && current() && revision == requestedRevision) { invitationValue = ""; codeValue = ""; packedValue = null; revision++; invalidation.value = revision }
     }
-    private fun clearLocked() { active = false; invitationValue = ""; codeValue = ""; revision++ }
+    private fun clearLocked() { active = false; invitationValue = ""; codeValue = ""; packedValue = null; revision++ }
     fun retire() {
         synchronized(lock) { clearLocked(); invalidation.value = revision }
     }

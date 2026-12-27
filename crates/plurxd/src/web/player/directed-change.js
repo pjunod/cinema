@@ -243,7 +243,9 @@ async function requestQualityChange(p,reason,fallback,autoMove,standingSelection
   if(previous) p.qualityNegotiatingSelection={change,selection:previous};
   try{ await discoverQualityControl(p); }
   finally{ if(p.qualityNegotiatingSelection&&p.qualityNegotiatingSelection.change===change) p.qualityNegotiatingSelection=null; }
-  if(p.directedChange!==change||(p.controlIntentGeneration||0)!==change.intentGeneration) return "superseded";
+  if(p.directedChange!==change||(p.controlIntentGeneration||0)!==change.intentGeneration){
+    settleDirectedChange(p,change,"superseded"); return "superseded";
+  }
   change.qualityIntent=qualityControlSupported(p)?qualityMediaIntent(p):null;
   let outcome="timed_out";
   try{ outcome=await awaitPreparedOffer(p,change.tappedAt); }catch(e){ outcome="timed_out"; }
@@ -292,8 +294,13 @@ function awaitContinuousSelectionAcceptance(p,change,selection,deadlineMs){
 // quality change that already cost them a rebuffer.
 function fallBackDirectedChange(p,change,why){
   if(!p||!change) return false;
-  if(change.settled||p.directedChange!==change
-     ||(p.controlIntentGeneration||0)!==change.intentGeneration) return false;
+  if(change.settled||p.directedChange!==change) return false;
+  // A pause, resume or seek since the ask belongs to the viewer, so this change
+  // may not reopen over it. It is still over: left unsettled, it would read as
+  // a change in progress for as long as this stream plays.
+  if((p.controlIntentGeneration||0)!==change.intentGeneration){
+    settleDirectedChange(p,change,"superseded"); return false;
+  }
   change.settled=true;
   if(change.commitTimer!=null){ clearTimeout(change.commitTimer); change.commitTimer=null; }
   change.outcome=why;
@@ -779,16 +786,21 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
     // A Shared session also names B's successor transaction; dual-player
     // preparation stays the Developer switch every session honours.
     const shared=!!(p.fileContext&&p.fileContext.source_ref&&p.fileContext.source_ref.kind!=="local");
+    // The preparation deadline's clock and discontinuity epoch, run from this
+    // attachment's start so even its first offer is checked.
+    const clock=typeof PlurxPlaybackControl.ElapsedClock==="function"
+      ?new PlurxPlaybackControl.ElapsedClock({
+        onDiscontinuity:reason=>notePreparedClockDiscontinuity(p,clock,reason)}):null;
     const reporter=new PlurxPlaybackControl.Reporter({bootstrap,
       clientInstanceId:CONTROL_CLIENT_ID,sharedSuccessor:shared,
-      capture,
+      capture,clock,
       send:(url,body,signal)=>sendPlaybackControl(url,body,signal,
         p.controlReporter===reporter&&p.mediaAttachment===attachment?candidateLinkReceipt(p,p.fileId):null),
       onAuthorityLost:()=>{
         if(p.controlReporter===reporter&&p.mediaAttachment===attachment)
           clearEffectiveProcessing(p);
       },
-      onExchange:({request,response,error,capture:captured})=>{
+      onExchange:({request,response,error,capture:captured,sent})=>{
         if(continueStoppingPlaybackControl(p,reporter,v,request,response,captured)) return;
         if(!playbackOwnsAttachedMedia(p,true)||p.controlReporter!==reporter
           ||p.mediaAttachment!==attachment||captured.owner.lifecycleId!==owner.lifecycleId
@@ -855,10 +867,18 @@ function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
         // The wire tag is `prepare`; the DECLARED name is
         // `prepare_replacement`, and switching on the declared name here is
         // the mistake that produces a silent no-op rather than a failure.
-        if(response&&response.action
-          &&response.action.type===PlurxPlaybackControl.PREPARE_ACTION_TAG
-          &&captured.intentGeneration===(p.controlIntentGeneration||0)){
-          handlePreparedReplacementAction(p,response.action);
+        //
+        // The exchange carries this request's send mark: an offer may start or
+        // continue staging only if it answers a request sent in the clock's
+        // current epoch, and its `expires_in_ms` counts from that send. A
+        // staging revalidating after a discontinuity is settled by any
+        // current-epoch reply, with or without its offer.
+        if(response&&captured.intentGeneration===(p.controlIntentGeneration||0)){
+          const exchange={clock,sent,reporter};
+          const offer=response.action
+            &&response.action.type===PlurxPlaybackControl.PREPARE_ACTION_TAG?response.action:null;
+          if(offer) handlePreparedReplacementAction(p,offer,exchange);
+          notePreparedDeadlineReply(p,exchange,offer);
         }
         if(captured.intentGeneration===(p.controlIntentGeneration||0)&&response&&response.delivery){
           if(subtitleReadinessRetryTransition(p,response.delivery)) retryReadyNativeSubtitle(p,response.delivery);

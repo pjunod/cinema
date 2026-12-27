@@ -399,6 +399,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         val infoSurface = rememberInfoSurface()
         val panelOpen = infoOpen && failure == null
         val captionInsets = playbackInfoCaptionInsets(panelOpen, infoSurface)
+        HdrPicture(player, shown = failure == null && PlaybackCarry.listen == null)
         AndroidView(
             factory = { PlayerView(it).apply { useController = false; this.player = player } },
             update = { view ->

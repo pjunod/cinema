@@ -1,6 +1,6 @@
 # Playback info — one sentence when frames keep dropping
 
-**Status:** accepted by the owner 2026-12-21, not built · **Written:** 2026-12-21 ·
+**Status:** accepted by the owner 2026-12-21; built on web and Android, Apple open · **Written:** 2026-12-21 ·
 **Owner:** Claude, effort `E-7E65CF2210` · **Amends:**
 [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) §2.1, §2.4, §4 and §5
 
@@ -9,7 +9,8 @@ playback, or what the viewer could do about it. This amendment adds one
 sentence, and a second one with a suggestion when there is something useful to
 try. It starts with a single case: frames that keep dropping.
 
-Nothing is built yet.
+The contract field, the web part and the Android part are built (§6). No real
+device has been checked yet.
 
 ## 1. What the viewer sees
 
@@ -65,6 +66,11 @@ what counts:
   pause or stream change was in progress. On the web the page must also be
   visible, because browsers drop frames in hidden tabs.
 
+**Limit on the web.** For a copied stream with a very high bitrate, the web
+player keeps less than 10 seconds buffered on purpose. In a simulated buffer,
+the sentence still appeared at 69 Mb/s and never did at 80 Mb/s. The rule
+prefers a missing sentence to a false one. Check it on a real title (§6).
+
 The sentence goes away after 30 seconds of normal playback without another
 qualifying pair of intervals, and at once when the player attaches to a new stream. Time spent
 paused, seeking or buffering does not count towards the 30 seconds. The 30
@@ -78,6 +84,10 @@ quality, where a suggestion helps most, the result is discarded and the viewer
 is told nothing. The window also starts again when the candidate changes. Each
 client needs a second instance that depends only on the attached stream. Auto's
 own instance and its behaviour do not change.
+
+On Android the sentence is held back from the moment Auto asks for the reopen
+until the new stream is attached. If the old stream is still playing 30 seconds
+later, the reopen did not happen and the sentence can show again.
 
 **Sample on a timer, every 2 seconds.** Android's detector takes a sample only
 when Media3 reports dropped frames, and it reports them in batches of 50. A
@@ -168,7 +178,8 @@ its effort lands.
 3. **On a real device per surface.** *Check:* a title that the device cannot
    play smoothly shows the sentence on Original, and a normal title played for
    30 minutes never does. The second check matters more: a false warning is
-   worse than a missing one.
+   worse than a missing one. On the web, also play a copied title of about
+   80 Mb/s or more, where the buffer limit in §2 applies.
 
 ## 7. Alternatives that were not chosen
 

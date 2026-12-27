@@ -314,6 +314,8 @@ struct BingeRailCard: Identifiable, Equatable {
     let item: Item
     let line: String?
     let next: String?
+    /// The other people in the plan.
+    var company: String?
 }
 
 /// The Home "Binging" rail (frame 4): invitations first, then the plans.
@@ -347,7 +349,7 @@ final class BingeHomeModel: ObservableObject {
         }
         for plan in overview.plans ?? [] {
             guard let show = plan.show, let item = items[show], let planId = plan.planId else { continue }
-            let line = bingeStatusLine(plan, people: people).state
+            let line = bingeRailLine(plan, people: people)
             let own = (plan.members ?? []).first { $0.userId != nil && $0.userId == me }
             var next: String?
             if let own, own.state == .paused {
@@ -355,7 +357,8 @@ final class BingeHomeModel: ObservableObject {
             } else if let own, let ref = own.next {
                 next = BingeCopy.text("rail.next", ["s": ref.season, "e": ref.episode])
             }
-            out.append(BingeRailCard(id: "plan-\(planId)", kind: .plan(planId: planId), item: item, line: line, next: next))
+            out.append(BingeRailCard(id: "plan-\(planId)", kind: .plan(planId: planId), item: item, line: line, next: next,
+                                     company: bingeRailWith(plan, me: me)))
         }
         // Plans the owner opened that this person is not in: Join, taken at once.
         for plan in bingeOpenPlans(overview) {
