@@ -319,12 +319,55 @@ wait is the whole tree's. Only then does the role spend
 its extinct-copy charge: process, CPU and unknown producer peak leave the live
 ledger; memory, handles and scratch stay charged while the output is
 protected. This is not restart's proof: restart projects the same charge only
-from the PID-namespace `RollingCopyReadersExtinctV1`. The change is
-ledger-only: the journal keeps full R and the unknown-peak claim until
-settlement, so restart derives its charge from its own proof as before.
+from the PID-namespace `RollingCopyReadersExtinctV1`. The durable row does not
+change: the journal keeps full R and the unknown-peak claim until settlement,
+so restart derives its charge from its own proof as before.
 An unfiltered root (a kernel without seccomp errno filters spawns it without
 the filter), a never-entered copy, a non-empty group, contained roles, trial
 members, shared families and fenced ledgers keep full R.
+
+**Amendment, 2026-12-22 — both books admit the next producer, so both honour
+the extinction.** The amendment above changed only the ledger. The journal
+applies the same one-unknown-producer rule inside each prepare and still
+counted the joined copy's unsettled row, so the ledger admitted a replacement
+stream that the journal then refused. The join now records the live fact in the
+journal's process-local memory before the ledger stops counting the copy, and
+the prepare's claim check skips such a row. The row must still be this owner's
+untrialed, unsettled, one-root rolling copy; any other row keeps its peak.
+Nothing about the fact is persisted, and it settles or refunds nothing.
+
+Two unsettled unknown-peak rows can therefore exist. A restart that proves the
+old namespace extinct projects or closes them as before. One that cannot prove
+it holds both: `memory_claims_fit` refuses every new producer while restored
+claims conflict, and stops refusing when reconciliation has settled them. There
+is no separate sticky fence.
+
+A planning prepare the journal definitely refused (`CommitCertainty` other than
+`Unknown`) has no obligation to settle. Cleanup returns P's charge on its
+retained inputs and its own sealed graph's native-absence witness, then M's on
+its application alias fence. An uncertain commit keeps both charged. The claim
+conflict has its own `ErrorKind::ProducerBusy`, which a rolling start answers
+as waitable capacity (503 `transcode_capacity_pending`).
+
+**Amendment, 2026-12-26 — one failed journal write no longer refuses every
+later stream.** The journal refuses every new prepare and arm behind an
+operation whose COMMIT outcome is unknown. Two faults made that permanent until
+restart: every storage error counted as unknown, even one that never reached
+COMMIT, and nothing ever submitted an uncertain prepare again. Now:
+
+| Where the prepare failed | Certainty | What follows |
+|---|---|---|
+| Before COMMIT, storage errors included | `RolledBack` | Nothing was stored. Later prepares continue and the producer's own cleanup returns the charge. |
+| At COMMIT or after it | `Unknown` | The whole charge stays, and later prepares and arms wait. |
+
+The existing maintenance pass (`maintain_planning_cleanup`) resolves an unknown
+prepare of any kind of producer. Once per pass it submits the same retained
+command with the same operation ID. The journal then finds the stored result, or
+reads that there is none and commits it, so nothing is charged twice. If that
+second attempt is refused after the journal read that the operation is absent,
+the refusal is definite. If the journal still cannot be read, the prepare stays
+unknown and held until the next pass. Resolving refunds nothing: the result goes
+back to its original bundle, and that producer's cleanup settles it.
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,
