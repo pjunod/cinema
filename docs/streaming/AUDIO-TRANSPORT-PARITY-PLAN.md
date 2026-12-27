@@ -431,7 +431,9 @@ on, so a probe republish drops the record.
   later, 55 of them by more than 10 ms, the limit until then. The Wild
   Robot is *different* on two quiet blocks of 164 although its E-AC-3 is the
   same programme, about 24 ms late; revision 3 answers that. Listening checks are still pending.
-  The split rendition and encoded VOD still seal the selected index.
+  The split rendition and encoded VOD still seal the selected index. A fresh
+  split that would encode the selected soundtrack gives way to the muxed copy
+  when that copy delivers a sibling.
 
 ### 3.3 Object audio and profiles as facts
 

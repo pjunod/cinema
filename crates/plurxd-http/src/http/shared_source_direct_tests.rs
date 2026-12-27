@@ -49,8 +49,7 @@ struct DirectSession {
 }
 
 async fn stable_direct_fixture() -> RealSourceStartFixture {
-    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
-    fixture.keep_fixture_membership_stable().await;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
     fixture
 }
 

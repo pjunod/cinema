@@ -47,7 +47,10 @@ already interrupt Dolby Vision work, so it is outside too.
 1. **Want.** A worker that is ready to run, and whose due work is refused only
    because readers are taken or it is not its turn, records a want for its
    group on the blocking key. A want lasts 60 s. It is rewritten only when it
-   is older than 20 s, whichever node sees it.
+   is older than 20 s, whichever node sees it. A node asks only for a job it
+   can make itself. It looks through 128 waiting jobs per key in one pass and
+   goes on from there in the next, so jobs no node can make any more (their
+   recipe has changed) do not hide the ones behind them.
 2. **Service.** While any other group wants a key, a group is charged for the
    time it holds a reader on it: 10 s at the start, then the time since the
    last renewal at each renewal. When no group wants the key, its service

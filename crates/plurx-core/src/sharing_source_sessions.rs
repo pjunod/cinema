@@ -667,11 +667,23 @@ impl SourceOwnedRouteAuthority {
     /// Whether `fresh` is this same owned route after another renewal by the
     /// same owner advanced its lease revision. The renewal guard pins the
     /// exact lease a proof observed, so two renewals by one owner race; the
-    /// loser may retry against `fresh`.
+    /// loser uses the lease `fresh` observed.
     pub fn renewed_by_same_owner(&self, fresh: &Self) -> bool {
         self.assignment.same_identity(&fresh.assignment)
             && self.session_id == fresh.session_id
             && fresh.lease_revision > self.lease_revision
+    }
+
+    /// Whether `route` is the live route and exact lease this proof observed:
+    /// what the Store requires of the route its own renewal returns.
+    pub fn observed_route(&self, route: &crate::domain::MediaSessionRoute) -> bool {
+        route.incarnation_id == self.renewal.incarnation_id
+            && route.principal == self.assignment.binding.principal
+            && route.session_id == self.session_id
+            && route.owner_node_id == self.assignment.owner_node_id
+            && route.owner_epoch == self.renewal.owner_epoch
+            && route.state == "active"
+            && route.lease_expires_at_ms == self.lease_expires_at_ms
     }
 
     /// A heartbeat can commit after the old observation without changing this

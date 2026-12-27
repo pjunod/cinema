@@ -8,6 +8,14 @@ async fn copied_truehd_restarts_at_every_entry_serve_the_continuous_bytes() {
     copied_audio_restarts_serve_the_continuous_bytes(truehd_file(), truehd_copy()).await;
 }
 
+/// The same laid out as a disc remux: ffmpeg guesses the decode time of the
+/// keyframe a restart lands on, and guesses late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copied_truehd_of_a_disc_remux_restarts_serve_the_continuous_bytes() {
+    use super::copied_audio::tests::{remux_truehd_file, truehd_copy};
+    copied_audio_restarts_serve_the_continuous_bytes(remux_truehd_file(), truehd_copy()).await;
+}
+
 /// The same for copied Opus whose frames change duration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copied_variable_opus_restarts_at_every_entry_serve_the_continuous_bytes() {

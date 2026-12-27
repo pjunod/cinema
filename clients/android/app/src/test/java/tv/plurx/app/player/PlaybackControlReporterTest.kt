@@ -228,6 +228,38 @@ class PlaybackControlExchangeTest {
     }
 
     @Test
+    fun `each exchange carries the deadline clock at its send, not at its arrival`() = runTest {
+        val harness = Harness(this)
+        // A stand-in for elapsedRealtime that the send itself advances, so a
+        // stamp taken after the response would read differently.
+        var elapsedRealtime = 40_000L
+        val subject = assertNotNull(
+            PlaybackControlReporter.create(
+                bootstrap = bootstrap(),
+                clientInstanceId = CLIENT_ID,
+                owner = harness.owner,
+                capture = harness.captureOf,
+                send = { path, request -> elapsedRealtime += 750; harness.send(path, request) },
+                pace = harness.pace,
+                now = harness.now,
+                onExchange = harness.onExchange,
+                deadlineClock = { elapsedRealtime },
+            ),
+        )
+        subject.start(backgroundScope)
+        runCurrent()
+        subject.stop()
+        assertEquals(40_000L, harness.exchanges.first().requestSentAtMs)
+        // Unstamped by default: no clock, no deadline.
+        val plain = Harness(this)
+        val unstamped = assertNotNull(reporter(plain))
+        unstamped.start(backgroundScope)
+        runCurrent()
+        unstamped.stop()
+        assertNull(plain.exchanges.first().requestSentAtMs)
+    }
+
+    @Test
     fun `unchanged capabilities are sent once and a change resends them`() = runTest {
         val harness = Harness(this)
         val subject = assertNotNull(reporter(harness))
@@ -1485,8 +1517,14 @@ class PlaybackControlPreparedReplacementTest {
         assertTrue(committed.contains("\"committed_media_origin_ms\":1800000"), committed)
         assertTrue(committed.contains("\"first_frame_unix_ms\":1788000000000"), committed)
 
+        // The server refuses `switched` without the frame, and with `end`.
+        val switched = ActionAcknowledgement(actionId, AcknowledgementState.SWITCHED, firstFrameUnixMs = 1_788_000_000_000)
+        assertTrue(switched.isValid)
+        assertFalse(switched.copy(firstFrameUnixMs = null).isValid)
+        assertNull(snapshot(demand = PlaybackDemand.END).copy(acknowledgement = switched).sendableAcknowledgement)
+
         assertEquals(
-            listOf("metadata_ready", "buffer_ready", "committed", "failed", "aborted"),
+            listOf("metadata_ready", "buffer_ready", "committed", "switched", "failed", "aborted"),
             AcknowledgementState.entries.map {
                 json.encodeToString(AcknowledgementState.serializer(), it).trim('"')
             },
@@ -2016,7 +2054,7 @@ class DisplayAwareAutoEvidenceTest {
         val source = controllerSource()
         val begin = source.substringAfter("private fun beginAutoBoundaryPreparation(")
             .substringBefore("/** Put Auto back where the boundary found it")
-        val prepare = begin.indexOf("onPrepareAction(step.action)")
+        val prepare = begin.indexOf("onPrepareAction(step.action, step.requestSentAtMs)")
         val check = begin.indexOf("autoBoundaryOfferBuiltNothing(autoBoundaryAttempt === boundary")
         assertTrue(prepare in 0 until check, "the build is checked after the offer was handed over")
         assertTrue(begin.substring(check).contains("withdrawAutoBoundary(boundary)"))

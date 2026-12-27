@@ -541,10 +541,14 @@ async fn sharing_source_ingress_seal_retries_accounting_races_without_losing_clo
 
 #[tokio::test]
 async fn sharing_source_ingress_supersession_requires_a_current_replacement_heartbeat() {
-    use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+    use crate::cluster::timing::membership::{
+        NODE_REACHABLE_WINDOW_MS, SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+    };
     use crate::sharing_ingress_custody::IngressRegistration;
     use crate::store::sharing_source_ingress_custody::SourceCustodyWrite;
 
+    // Heartbeat ages are measured to the exact bound, never on runner load.
+    let _clock = super::super::sharing::LogicalClock::install();
     let store = SqliteStore::open_in_memory().expect("actual Store");
     let (grant, credential) = setup(&store).await;
     install_fixture_ingress_context(&store).await;
@@ -609,7 +613,6 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
         .await
         .expect("read")
         .expect("held ledger");
-    let observed = now_ms().expect("heartbeat clock");
     let old_boot = format!("sharing_ingress_boot_v1:{}", first.boot_id);
     let replacement = format!("sharing_ingress_boot_v1:{}", Uuid::new_v4());
     for (case, age, marker_delta, marker, retain_old, should_apply) in [
@@ -632,9 +635,27 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
             false,
             false,
         ),
-        ("fresh replacement", 0, 0, Some(&replacement), false, true),
+        (
+            "clock running ahead",
+            // Past the bound by more than the clock reads of one write.
+            -(SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS + 1_000),
+            0,
+            Some(&replacement),
+            false,
+            false,
+        ),
+        // The write samples its clock before it commits, so a member's next
+        // heartbeat can land first with a later stamp.
+        (
+            "fresh replacement committed after the write's clock sample",
+            -SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+            0,
+            Some(&replacement),
+            false,
+            true,
+        ),
     ] {
-        let node_time = observed - age;
+        let node_time = now_ms().expect("heartbeat clock") - age;
         let marker_time = node_time + marker_delta;
         let mut heartbeat = vec![
             ("UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![node_time.into()]),

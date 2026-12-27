@@ -1113,6 +1113,10 @@ pub(super) fn execute(
                 "custody owner retired",
             ));
         }
+        let live = LiveOwner {
+            id: owner,
+            ended: &storage.ended_obligations,
+        };
         let result = match &operation.command {
             Command::PrepareTyped {
                 batch,
@@ -1121,7 +1125,7 @@ pub(super) fn execute(
             } => typed::prepare(
                 &tx,
                 storage.witness.journal_id,
-                owner,
+                live,
                 operation.id,
                 batch,
                 handles,
@@ -1134,7 +1138,7 @@ pub(super) fn execute(
             } => prepare(
                 &tx,
                 storage.witness.journal_id,
-                owner,
+                live,
                 operation.id,
                 batch,
                 handles,
@@ -1352,13 +1356,24 @@ pub(super) fn execute(
     }
 }
 
+/// The journal's current owner, with the earlier daemons' obligations that it
+/// has proven to hold nothing. Prepares are decided for the two together.
+#[derive(Clone, Copy)]
+struct LiveOwner<'a> {
+    id: Uuid,
+    ended: &'a BTreeSet<Uuid>,
+}
+
 /// A numeric memory vector covers known allocations only. One unknown
 /// producer peak occupies the node's producer slot until it settles; an
 /// actually retained resident row carries no active producer claim, and a
 /// processless known role (a direct read) has no native peak, as in the
-/// ledger. Its bytes stay in the aggregate.
+/// ledger. Its bytes stay in the aggregate. An obligation that ended with its
+/// daemon has no producer at all, whatever it claimed; the ledger charges
+/// nothing for it on the same proof.
 fn check_memory_claim_combination(
     tx: &Transaction<'_>,
+    live: LiveOwner<'_>,
     incoming: impl IntoIterator<Item = (MemoryClaim, ResourceVector)>,
 ) -> Result<(), CustodyError> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1416,6 +1431,9 @@ fn check_memory_claim_combination(
             ) {
                 return Err(codec::invalid());
             }
+        }
+        if live.ended.contains(&id) {
+            continue;
         }
         #[cfg(target_os = "linux")]
         if claim == MemoryClaim::UnknownProducerPeak
@@ -1495,12 +1513,13 @@ fn include_memory_claim(
 fn prepare(
     tx: &Transaction<'_>,
     journal: Uuid,
-    owner: Uuid,
+    live: LiveOwner<'_>,
     operation: Uuid,
     batch: &PrepareBatch,
     handles: &[ObligationHandle],
     trial: Option<Uuid>,
 ) -> Result<DiskResult, CustodyError> {
+    let owner = live.id;
     if batch.obligations.is_empty()
         || batch.obligations.len() > 6
         || batch.obligations.len() != handles.len()
@@ -1554,6 +1573,7 @@ fn prepare(
     }
     check_memory_claim_combination(
         tx,
+        live,
         batch
             .obligations
             .iter()

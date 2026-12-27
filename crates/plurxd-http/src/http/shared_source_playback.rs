@@ -3173,6 +3173,20 @@ impl SourceFixtureMembershipOwner {
             replication.passive_metrics_loop(std::future::pending()),
         )))
     }
+    /// The heartbeat of a member that peers must keep routing to. A beat
+    /// sampled while the node is catching up publishes it as not ready, and
+    /// placement leaves it out until the next one, so a runner that stalls for
+    /// a second would refuse a request that is not about placement. This one
+    /// beats at the daemon's interval, but only while the node is ready.
+    pub(super) fn start_placed(member: SourceFixturePlacedMember) -> Self {
+        Self(Some(tokio::spawn(async move {
+            loop {
+                member.beat().await;
+                tokio::time::sleep(plurx_core::cluster::timing::membership::HEARTBEAT_INTERVAL)
+                    .await;
+            }
+        })))
+    }
     pub(super) async fn finish(&mut self) {
         let Some(mut task) = self.0.take() else {
             return;
@@ -3189,6 +3203,71 @@ impl Drop for SourceFixtureMembershipOwner {
     fn drop(&mut self) {
         if let Some(task) = &self.0 {
             task.abort();
+        }
+    }
+}
+/// Publishes real heartbeats of a member, repeating one that a stall or an
+/// entry still applying made it publish as not ready.
+#[cfg(test)]
+#[derive(Clone)]
+pub(super) struct SourceFixturePlacedMember {
+    membership: plurx_core::cluster::membership::MembershipManager,
+    replication: plurx_core::cluster::migration::status::ReplicationMonitor,
+    client: hiqlite::Client,
+    node_id: String,
+}
+#[cfg(test)]
+impl SourceFixturePlacedMember {
+    pub(super) async fn beat(&self) {
+        use plurx_core::cluster::timing::membership::HEARTBEAT_INTERVAL;
+        let mut started = std::time::Instant::now();
+        loop {
+            // A young watermark leaves most of its one-second lease for the
+            // heartbeat to sample it in. Its age counts from the request, so a
+            // runner whose quorum answers are slow never has one that young:
+            // the longer the wait, the older the one that will do.
+            let waited = started.elapsed();
+            let passive = self.replication.metrics_handle().snapshot();
+            let ready = passive.watermark_valid
+                && passive
+                    .watermark_age_millis
+                    .is_some_and(|age| u128::from(age) <= waited.as_millis().max(100))
+                && passive
+                    .watermark
+                    .and_then(|sample| sample.apply_lag_entries)
+                    == Some(0);
+            // Never silent for long: a member that stays unready beats too, as
+            // the daemon does, well inside the window its peers allow it.
+            if !ready && waited < HEARTBEAT_INTERVAL {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                continue;
+            }
+            // Always commits, and in order with every other heartbeat. Like the
+            // daemon's, one that fails is simply followed by another.
+            if self
+                .membership
+                .publish_ingress_custody_boot()
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+            let rows = self
+                .client
+                .query_consistent(
+                    "SELECT CAST(COUNT(*) AS TEXT) AS payload FROM cluster_node_progress WHERE node_id=$1 AND bounded_read_ready=1",
+                    hiqlite::params!(self.node_id.as_str()),
+                )
+                .await;
+            let ready = rows.is_ok_and(|mut rows| {
+                let ready: String = rows.remove(0).get("payload");
+                ready == "1"
+            });
+            if ready {
+                return;
+            }
+            started = std::time::Instant::now();
         }
     }
 }
@@ -3285,20 +3364,36 @@ impl RealSourceStartFixture {
             expires_at_ms: self.invitation.expires_at_ms,
         })
     }
-    pub(crate) async fn keep_fixture_membership_stable(&mut self) {
-        // The request assertions use real, fresh membership without racing
-        // its periodic write. The production clock and authority checks run.
+    /// Stops the roster heartbeat for a test that asserts nothing else writes.
+    /// Sharing refuses a member silent for `PROTOCOL_CHANGE_ABSENCE_WINDOW_MS`,
+    /// and placement one silent for `NODE_REACHABLE_WINDOW_MS`, so a test that
+    /// serves a shared session leaves it running, as the daemon does.
+    pub(crate) async fn pause_membership_heartbeat(&mut self) {
         self.membership_owner.finish().await;
-        let membership = self.state.cluster.test_membership();
-        membership
-            .heartbeat()
+        // The stopped loop may have left a proposal in flight. This write
+        // follows it, so nothing is still to be appended.
+        self.state
+            .cluster
+            .test_membership()
+            .publish_ingress_custody_boot()
             .await
-            .expect("publish the real fixture roster");
-        assert!(membership
-            .observe_source_authority()
-            .await
-            .expect("read the fresh fixture roster")
-            .is_some());
+            .expect("the last heartbeat");
+    }
+    /// From here on this member's heartbeats keep it placed for its peers.
+    pub(super) async fn keep_placed(&mut self) -> SourceFixturePlacedMember {
+        self.membership_owner.finish().await;
+        let member = SourceFixturePlacedMember {
+            membership: self.state.cluster.test_membership().clone(),
+            replication: self.state.cluster.test_replication().clone(),
+            client: self
+                .selected
+                .local_client()
+                .expect("actual Source selected voter client"),
+            node_id: self.state.node_id.clone(),
+        };
+        member.beat().await;
+        self.membership_owner = SourceFixtureMembershipOwner::start_placed(member.clone());
+        member
     }
     /// The State a restarted owner process builds over this fixture's store
     /// and node: an empty Source registry and a new accepted-driver registry
@@ -4461,10 +4556,12 @@ async fn build_real_source_start_fixture_with_custody(
             .copy_observation_dir = Some(directory.path().join("copy-ranges").join("observations"));
     }
     let manager = manager.with_dv_strippable(strips);
-    // An encoded recipe runs through the node runtime the daemon's manager
-    // holds, with the regenerable layout the daemon configures.
+    // An encoded successor can follow an initially copied rendition. Carry
+    // the fixture's custody into the manager before either rendition starts.
     #[cfg(target_os = "linux")]
-    let manager = match state.resource_runtime.as_ref().filter(|_| encoded) {
+    let has_resource_runtime = state.resource_runtime.is_some();
+    #[cfg(target_os = "linux")]
+    let manager = match state.resource_runtime.as_ref() {
         Some(runtime) => manager.with_cache_layout(
             directory.path().join("cache"),
             directory.path().join("runtime"),
@@ -4478,7 +4575,10 @@ async fn build_real_source_start_fixture_with_custody(
         ),
         None => manager,
     };
-    let manager = if range_copy {
+    let needs_copy_cache = range_copy;
+    #[cfg(target_os = "linux")]
+    let needs_copy_cache = needs_copy_cache && !has_resource_runtime;
+    let manager = if needs_copy_cache {
         manager.with_cache(
             directory.path().join("cache"),
             "fixture".into(),
@@ -4511,7 +4611,7 @@ async fn build_real_source_start_fixture_with_custody(
     // regenerable namespace, with this manager as an owner; finite encoded
     // output reserves its operator quota from it.
     #[cfg(target_os = "linux")]
-    if encoded && state.resource_runtime.is_some() {
+    if has_resource_runtime {
         let budget = crate::playback_cache::authority_budget_fixture(
             Arc::clone(&state.store),
             ["cache", "runtime", "subs", "renditions", "workers"]

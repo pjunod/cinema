@@ -108,6 +108,56 @@ final class SharedSharingManagementTests: XCTestCase {
         XCTAssertNoThrow(try SharedSharingInvitationQR.scanned(sized(SharedSharingInvitationQR.maximumQRBytes)))
         XCTAssertThrowsError(try SharedSharingInvitationQR.scanned(sized(SharedSharingInvitationQR.maximumQRBytes + 1)))
     }
+    /// `invitation_qr.packed`: the small code a server's text draws, read back from the finished image with the
+    /// Cinema icon on it. A scan restores the invitation text; anything malformed is refused.
+    func testPackedQRCodeWithTheCinemaIconRestoresTheInvitationText() throws {
+        let url = try XCTUnwrap(Bundle(for: SharedSharingManagementTests.self).url(forResource: "protocol-cases", withExtension: "json"))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let cases = try XCTUnwrap((fixture["invitation_qr"] as? [String: Any])?["packed"] as? [String: Any])
+        let accepted = try XCTUnwrap(cases["accepted"] as? [[String: Any]]), refused = try XCTUnwrap(cases["refused"] as? [[String: Any]])
+        XCTAssertFalse(accepted.isEmpty || refused.isEmpty)
+        for row in accepted {
+            let packed = try XCTUnwrap(row["qr"] as? String), scanned = try XCTUnwrap(row["scanned"] as? String)
+            XCTAssertEqual(try SharedSharingInvitationQR.scanned(packed), scanned)
+            let image = try XCTUnwrap(SharedSharingInvitationQR.image(for: packed))
+            XCTAssertEqual(try SharedSharingInvitationQR.decode(XCTUnwrap(image.pngData())), scanned)
+            if row["id"] as? String == "four-nodes" { XCTAssertEqual(image.size.width, CGFloat((101 + 2) * 12)) }
+            XCTAssertThrowsError(try SharedSharingInvitationQR.invitation(packed))
+        }
+        for row in refused {
+            let packed = try XCTUnwrap(row["qr"] as? String)
+            XCTAssertThrowsError(try SharedSharingInvitationQR.scanned(packed), "\(row["id"] ?? "")")
+            XCTAssertNil(SharedSharingInvitationQR.image(for: packed))
+        }
+        XCTAssertEqual(SharedSharingInvitationQR.iconModules(93), 19)
+    }
+    func testThePackedCodeBelongsOnlyToTheInvitationItCameWith() throws {
+        Session.shared.setCredentials(origin: "https://b.test", token: "b-token")
+        let draft = SharedSharingSecretDraft(); defer { draft.leave() }
+        draft.edit(invitation: "cinema-share-v1:one", packedQR: "CINEMA2:A")
+        XCTAssertEqual(draft.snapshot()?.packedQR, "CINEMA2:A")
+        draft.edit(pairingCode: "0123456789abcdef"); XCTAssertEqual(draft.snapshot()?.packedQR, "CINEMA2:A")
+        draft.edit(invitation: "cinema-share-v1:two"); XCTAssertNil(try XCTUnwrap(draft.snapshot()).packedQR)
+        draft.edit(invitation: "cinema-share-v1:one", packedQR: "CINEMA2:A")
+        XCTAssertTrue(draft.acceptInvitation("cinema-share-v1:three", ifRevision: try XCTUnwrap(draft.snapshot()).revision))
+        XCTAssertNil(try XCTUnwrap(draft.snapshot()).packedQR)
+    }
+    #if os(iOS)
+    @MainActor
+    func testTheScannerRetriesACameraThatRefusesToStartAtFirst() async {
+        struct Busy: Error {}
+        var tries = 0
+        let late = await QRCodeScannerStart.run(attempts: 5, pause: .zero) { tries += 1; if tries < 3 { throw Busy() }; return true }
+        XCTAssertTrue(late); XCTAssertEqual(tries, 3)
+        tries = 0
+        let never = await QRCodeScannerStart.run(attempts: 5, pause: .zero) { tries += 1; throw Busy() }
+        XCTAssertFalse(never); XCTAssertEqual(tries, 5)
+        var restarts = QRCodeScannerStart.Restarts()
+        XCTAssertEqual((0..<5).filter { _ in restarts.allow() }.count, 3)
+        var ended = QRCodeScannerStart.Restarts(); ended.stopped = true
+        XCTAssertFalse(ended.allow())
+    }
+    #endif
     func testInvitationQRRejectsUnrelatedOrAmbiguousImagesAndOversizedPayloads() throws {
         XCTAssertNil(SharedSharingInvitationQR.image(for: "https://example.test/invitation"))
         for whitespace in ["\n", "\r", "\r\n", "\t", " "] {

@@ -70,7 +70,7 @@ Finding a candidate proves nothing. Each one is authenticated in full.
 
 Authentication reads git objects and the forge's API, and compares the
 original's recorded toolchain with constants. It needs no Mac. The lane's
-`apple_receipts` job therefore runs it on a Linux runner first. When every due
+`apple_receipts` job therefore runs it in a light one-job VM first. When every due
 family (`tv_navigation` for Apple scope, `desktop_macos` for the tray) was
 adopted, `apple_compile` is skipped and never queues for an Apple runner.
 

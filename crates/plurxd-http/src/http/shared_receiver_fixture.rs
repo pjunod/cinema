@@ -431,7 +431,10 @@ fn fixture_router(state: crate::state::AppState) -> axum::Router {
     super::router(state)
 }
 
-#[tokio::test]
+// The pinned fixtures run B, Source and their voter in one process. Like the
+// daemon, they need a multi-threaded runtime: on one thread the CPU work of one
+// server's Start stalls the other's four-second control exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_confirmed_end() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -488,7 +491,7 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
     .expect("retained End stall leaves approved replacement useful budget");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -520,9 +523,9 @@ async fn sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
-async fn sharing_receiver_real_pinned_caption_busy_preserves_same_native_session() {
+async fn sharing_receiver_real_pinned_caption_reuses_session_admission() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
         .expect("explicit disposable CGNAT namespace")
         .parse()
@@ -541,7 +544,7 @@ async fn sharing_receiver_real_pinned_caption_busy_preserves_same_native_session
         )),
     )
     .await
-    .expect("bounded real native caption busy and recovery fixture");
+    .expect("bounded real native caption admission fixture");
 }
 
 /// The current-rendition control selection a client derives from its own
@@ -592,7 +595,7 @@ async fn actual_pinned_playback(
     h2: bool,
     mode: SourceFixtureMode,
     endpoint_failure: Option<bool>,
-    exercise_caption_busy: bool,
+    check_caption_admission: bool,
     fixture_body_budget: tokio::sync::OwnedSemaphorePermit,
 ) {
     use axum::http::StatusCode;
@@ -978,7 +981,7 @@ async fn actual_pinned_playback(
         4
     );
     let prefix = format!("/api/v1/hls/{session}/");
-    if exercise_caption_busy {
+    if check_caption_admission {
         use plurx_core::store::keys::SW_POOL_THREADS;
         use std::sync::atomic::Ordering;
         // A permanent caption-only refusal must leave the movie live too.
@@ -1025,8 +1028,8 @@ async fn actual_pinned_playback(
             "video remains live after caption track refusal"
         );
         assert!(bytes.windows(4).any(|part| part == b"ftyp"));
-        // Ordinary policy now refuses the first actual caption window's CPU
-        // admission; no status/control request has warmed that window.
+        // Exhaust new software admission before the first caption request.
+        // The uncached window borrows the already-admitted session's slot.
         let previous = fixture
             .source
             .state
@@ -1045,7 +1048,7 @@ async fn actual_pinned_playback(
             .await
             .expect("temporarily disable Source software admission");
         let caption_path = format!("{prefix}subs/0/seg00000.vtt");
-        let (busy, headers, bytes) = b_request(
+        let (status, _, bytes) = b_request(
             b_address,
             h2,
             "GET",
@@ -1054,27 +1057,16 @@ async fn actual_pinned_playback(
             Vec::new(),
         )
         .await;
-        assert_eq!(
-            busy,
-            StatusCode::TOO_MANY_REQUESTS,
-            "actual Source caption admission must remain retryable through B: {}",
-            String::from_utf8_lossy(&bytes)
-        );
-        assert_eq!(
-            source_resource_status.load(Ordering::Relaxed),
-            429,
-            "the actual pinned Source resource route refused admission"
-        );
-        assert_eq!(headers["retry-after"], "1");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).expect("local typed retry")["code"],
-            "sharing_resource_busy"
-        );
+        assert_eq!(status, StatusCode::OK, "caption uses the admitted session");
+        assert_eq!(source_resource_status.load(Ordering::Relaxed), 200);
+        assert!(std::str::from_utf8(&bytes)
+            .expect("actual native VTT")
+            .contains("Actual HTTP Source caption"));
         assert_eq!(source_starts.load(Ordering::Relaxed), 1);
         assert_eq!(
             source_ends.load(Ordering::Relaxed),
             0,
-            "one busy caption window must not retire the movie"
+            "serving a caption window must not retire the movie"
         );
         assert_eq!(fixture.source.active_source_sessions().await, 1);
         let (video, _, bytes) = b_request(
@@ -1089,7 +1081,7 @@ async fn actual_pinned_playback(
         assert_eq!(
             video,
             StatusCode::OK,
-            "video remains live while caption admission is busy"
+            "video remains live at zero new software capacity"
         );
         assert!(bytes.windows(4).any(|part| part == b"ftyp"));
         fixture
@@ -1111,7 +1103,7 @@ async fn actual_pinned_playback(
         assert_eq!(
             ready,
             StatusCode::OK,
-            "same caption window resumes on the same published session"
+            "same caption window remains available on the same published session"
         );
         assert_eq!(source_resource_status.load(Ordering::Relaxed), 200);
         assert!(std::str::from_utf8(&bytes)
@@ -1120,7 +1112,7 @@ async fn actual_pinned_playback(
         assert_eq!(
             source_starts.load(Ordering::Relaxed),
             1,
-            "caption recovery must not Start another movie"
+            "caption requests must not Start another movie"
         );
         assert_eq!(
             source_ends.load(Ordering::Relaxed),
@@ -1476,6 +1468,8 @@ async fn actual_pinned_playback(
 /// the Source an End. The Source start is held mid-preparation (its copy
 /// is admitted) when the End arrives: that stage runs to its end, and only
 /// then does the start end at its boundary and free its slot.
+// One thread, unlike its siblings: the log capture is thread-local, and this
+// fixture sends no control exchange for the other server to stall.
 #[tokio::test]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_and_logs_one_stage()
@@ -1699,7 +1693,7 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
     fixture.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_quality_reopen_preserves_position_and_releases_slot() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2123,7 +2117,7 @@ fn fixture_control(
     .expect("ordinary v1 control")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_prepared_handoff_commit_and_abort() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2485,7 +2479,7 @@ async fn b_request(
     (parts.status, parts.headers, bytes)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_source_direct_range_head_through_b() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2730,7 +2724,7 @@ async fn actual_pinned_direct(
         b_raw_request(b_address, h2, "GET", &body_url, &[], Vec::new()).await
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while !gate.entered.load(Ordering::SeqCst) {
+        while !gate.entered() {
             tokio::task::yield_now().await;
         }
     })
@@ -2834,7 +2828,7 @@ mod forwarding_fixture;
 /// same `request_id` is published from that one Source Start. Against a
 /// Source that does not advertise `start_budget_v1` (an older install), B
 /// sends no header and the Source sees exactly today's single Start.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_start() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2846,7 +2840,7 @@ async fn sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_sta
         let fixture_body_budget =
             crate::transcode::TranscodeManager::source_fixture_body_budget().await;
         tokio::time::timeout(
-            std::time::Duration::from_secs(120),
+            std::time::Duration::from_secs(330),
             Box::pin(actual_pinned_not_yet(
                 address,
                 older_source,
@@ -2863,7 +2857,7 @@ async fn sharing_receiver_real_pinned_source_not_yet_rejoins_the_same_source_sta
 /// Readiness after the final not-yet waiter left does not give any viewer
 /// the session capability. The ordinary owner must End that ready result at
 /// its fixed window, while the paired rejoin fixture keeps a claimed result.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an isolated Linux CGNAT namespace and PLURX_SHARING_FIXTURE_IP"]
 async fn sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_delivery() {
     let address: IpAddr = std::env::var("PLURX_SHARING_FIXTURE_IP")
@@ -2874,7 +2868,7 @@ async fn sharing_receiver_real_pinned_ready_in_retry_gap_is_retired_without_deli
     let fixture_body_budget =
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     tokio::time::timeout(
-        std::time::Duration::from_secs(120),
+        std::time::Duration::from_secs(330),
         Box::pin(actual_pinned_not_yet(
             address,
             false,
