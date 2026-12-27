@@ -28,7 +28,8 @@ cause.
    a row count and a 128-bit content digest per table. It stores them as one
    row in `cluster_replica_check_results`.
 4. **Any node compares the results.** For each table the reference is the value
-   that more than half of the voters that answered hold. A node with another
+   that more than half of all committed voters hold. If half of the voters or
+   fewer answered, nothing is compared. A node with another
    value is reported with the table and both row counts.
 
 The digest is the sum of a truncated SHA-256 of each row. Row order does not
@@ -45,7 +46,7 @@ that pinned the wrong entry counts as "not compared", never as different.
 | `_metadata` | Hiqlite's own applied index and snapshot id |
 | `_migrations.ts` | each node stamps its own clock; the other columns are compared |
 | `sqlite_stat*` | each node runs `PRAGMA optimize` on its own schedule |
-| virtual tables, and shadow tables ending `_data` or `_idx` | full-text index storage; its layout depends on the SQLite build. The indexed text (`_content`, `_docsize`) is compared |
+| virtual tables, shadow tables ending `_data` or `_idx`, and `_docsize.origin` | full-text index storage; its layout depends on the SQLite build. The stored text (`_content`, where the index keeps one) and token counts (`_docsize`) are compared, so damage to the index alone is not reported |
 | implicit rowids | `VACUUM` may renumber them |
 
 `sqlite_schema` is compared as a table of its own, so a missing table, index or
@@ -57,11 +58,12 @@ trigger is reported too.
 |---|---|---|
 | Work and rest | 20 ms, then 80 ms | about a fifth of one core and of the read bandwidth |
 | Longest scan | 15 minutes | the pinned read keeps SQLite from reusing the WAL |
-| WAL growth during a scan | 512 MiB | a check must never fill a small disk |
-| Results kept | 3 checks | one row per node per check |
+| WAL growth during a scan | 512 MiB | writes during the scan cannot reuse the WAL |
+| Free space | 512 MiB | a check must not fill a small disk; it does not start below this and stops when it is reached |
+| Results kept | 3 checks, plus each node's last answer for up to 60 checks | a finding stays while the node does not answer |
 
 A scan that meets a limit, a snapshot install or a shutdown gives up and stores
-nothing. The node is then reported as not compared, and the leader asks again
+nothing. Limits are tested between rows, so one large write can pass them. The node is then reported as not compared, and the leader asks again
 after 6 hours instead of 24. The production database is about 350 MB.
 
 ## Reports
@@ -85,6 +87,8 @@ which may carry the fix.
 ## Limits of the evidence
 
 - If most voters lost the same rows, the healthy node is the one reported.
+- A finding stays until the node's next equal answer. After a rebuild under
+  the same node id that can take a day.
 - A difference made and repaired between two checks is not seen.
 - A node running an older build stores no result and is reported as not
   compared. Upgrade voters before learners: the two tables are new membership

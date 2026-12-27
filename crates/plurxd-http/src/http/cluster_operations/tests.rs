@@ -3487,6 +3487,7 @@ fn a_replica_check_names_the_node_and_table_and_never_blocks_a_restart() {
     let mut check = StoredCheck {
         id: 1,
         requested_at_ms: 900,
+        asked: ["node-1", "node-2", "node-3"].map(str::to_owned).into(),
         results: BTreeMap::from([
             ("node-1".to_owned(), answer("a")),
             ("node-2".to_owned(), answer("a")),

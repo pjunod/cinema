@@ -1071,7 +1071,7 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS cluster_replica_checks (\
          id INTEGER PRIMARY KEY, \
          requested_at_ms INTEGER NOT NULL, \
-         requested_by TEXT NOT NULL) STRICT",
+         asked_json TEXT NOT NULL) STRICT",
     "CREATE TABLE IF NOT EXISTS cluster_replica_check_results (\
          check_id INTEGER NOT NULL, \
          node_id TEXT NOT NULL, \

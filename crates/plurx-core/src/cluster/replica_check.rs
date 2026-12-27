@@ -50,6 +50,8 @@ pub enum ScanError {
     Stopped,
     #[error("the scan reached its time limit")]
     Deadline,
+    #[error("this node's disk is nearly full")]
+    DiskSpace,
     #[error("the write-ahead log grew past the scan's limit")]
     WalGrowth,
     #[error(transparent)]
@@ -58,7 +60,7 @@ pub enum ScanError {
 
 struct Pace<'a> {
     limits: ScanLimits,
-    stopped: &'a dyn Fn() -> bool,
+    interrupted: &'a dyn Fn() -> Option<ScanError>,
     started: Instant,
     slice: Instant,
     wal: Option<std::path::PathBuf>,
@@ -69,11 +71,11 @@ impl<'a> Pace<'a> {
     fn new(
         reader: &rusqlite::Connection,
         limits: ScanLimits,
-        stopped: &'a dyn Fn() -> bool,
+        interrupted: &'a dyn Fn() -> Option<ScanError>,
     ) -> Self {
         let mut pace = Self {
             limits,
-            stopped,
+            interrupted,
             started: Instant::now(),
             slice: Instant::now(),
             wal: reader.path().map(|path| format!("{path}-wal").into()),
@@ -96,8 +98,8 @@ impl<'a> Pace<'a> {
             return Ok(());
         }
         std::thread::sleep(self.limits.rest);
-        if (self.stopped)() {
-            return Err(ScanError::Stopped);
+        if let Some(reason) = (self.interrupted)() {
+            return Err(reason);
         }
         if self.started.elapsed() >= self.limits.deadline {
             return Err(ScanError::Deadline);
@@ -115,8 +117,8 @@ impl<'a> Pace<'a> {
 fn compared_rows(table: &str, kind: &str) -> Option<String> {
     let local = match kind {
         "table" => table == "_metadata" || table.starts_with("sqlite_stat"),
-        // The full-text index storage depends on the SQLite build; the text
-        // it indexes is compared through the other shadow tables.
+        // Full-text index storage depends on the SQLite build. The documents
+        // it indexes are compared through the other shadow tables.
         "shadow" => table.ends_with("_data") || table.ends_with("_idx"),
         // Views and virtual tables store nothing themselves.
         _ => true,
@@ -130,18 +132,26 @@ fn compared_rows(table: &str, kind: &str) -> Option<String> {
             .to_owned(),
         // `ts` is each node's own clock.
         "_migrations" => "SELECT id, name, hash FROM _migrations".to_owned(),
+        // Its third column counts index flushes, which is index layout too.
+        _ if kind == "shadow" && table.ends_with("_docsize") => {
+            format!("SELECT id, sz FROM \"{}\"", table.replace('"', "\"\""))
+        }
         _ => format!("SELECT * FROM \"{}\"", table.replace('"', "\"\"")),
     })
 }
 
 /// Digest every replicated table `reader` can see. `reader` must hold one
 /// read transaction, so that all tables are read at the same entry.
+/// `interrupted` is asked before the first row and at every rest.
 pub fn digest_replica(
     reader: &rusqlite::Connection,
     limits: ScanLimits,
-    stopped: &dyn Fn() -> bool,
+    interrupted: &dyn Fn() -> Option<ScanError>,
 ) -> Result<ReplicaDigest, ScanError> {
-    let mut pace = Pace::new(reader, limits, stopped);
+    if let Some(reason) = interrupted() {
+        return Err(reason);
+    }
+    let mut pace = Pace::new(reader, limits, interrupted);
     let tables = reader
         .prepare("SELECT name, type FROM pragma_table_list WHERE schema = 'main'")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -214,6 +224,8 @@ pub struct StoredResult {
 pub struct StoredCheck {
     pub id: i64,
     pub requested_at_ms: i64,
+    /// The members when the check started. A later one was never asked.
+    pub asked: BTreeSet<String>,
     pub results: BTreeMap<String, StoredResult>,
 }
 
@@ -232,8 +244,8 @@ pub enum ReplicaCheckState {
     Running,
     /// Every reachable node was compared.
     Complete,
-    /// A reachable node did not answer in time, or there was nothing to
-    /// compare with.
+    /// A reachable node did not answer in time, or too few voters answered
+    /// to compare anything.
     Incomplete,
 }
 
@@ -249,6 +261,9 @@ pub struct ReplicaTableMismatch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicaMismatch {
     pub node_id: String,
+    /// The check that found it. Older than the report's own check when this
+    /// node has not answered since.
+    pub check_id: i64,
     pub tables: Vec<ReplicaTableMismatch>,
 }
 
@@ -308,15 +323,35 @@ pub fn latest_report(
 ) -> Option<ReplicaCheckReport> {
     let mut checks = checks.iter().collect::<Vec<_>>();
     checks.sort_by_key(|check| std::cmp::Reverse(check.id));
-    let reports = checks
+    let mut reports = checks
         .iter()
         .map(|check| report(check, members, now_ms))
         .collect::<Vec<_>>();
-    reports
+    let latest = reports
         .iter()
-        .find(|report| report.state != ReplicaCheckState::Running)
-        .or(reports.first())
-        .cloned()
+        .position(|report| report.state != ReplicaCheckState::Running)
+        .unwrap_or(0);
+    if latest >= reports.len() {
+        return None;
+    }
+    let older = reports.split_off(latest + 1);
+    let mut report = reports.pop()?;
+    // A node that stopped answering keeps what was last found on it.
+    for member in members {
+        let compared = |report: &ReplicaCheckReport| {
+            report.compared_nodes.iter().any(|id| id == member.node_id)
+        };
+        if !compared(&report) {
+            let last = older.iter().find(|older| compared(older));
+            report.mismatches.extend(
+                last.into_iter()
+                    .flat_map(|older| &older.mismatches)
+                    .filter(|mismatch| mismatch.node_id == member.node_id)
+                    .cloned(),
+            );
+        }
+    }
+    Some(report)
 }
 
 fn report(check: &StoredCheck, members: &[ReplicaMember<'_>], now_ms: i64) -> ReplicaCheckReport {
@@ -336,10 +371,21 @@ fn report(check: &StoredCheck, members: &[ReplicaMember<'_>], now_ms: i64) -> Re
         .into_iter()
         .max_by_key(|(index, voters)| (*voters, *index))
         .map(|(index, _)| index);
-    let compared = answers
+    let mut compared = answers
         .into_iter()
         .filter(|(_, result)| Some(result.applied_index) == applied_index)
         .collect::<Vec<_>>();
+    // Fewer than most of all voters cannot say which rows are right.
+    let voters = members.iter().filter(|member| member.is_voter).count();
+    if compared
+        .iter()
+        .filter(|(member, _)| member.is_voter)
+        .count()
+        * 2
+        <= voters
+    {
+        compared.clear();
+    }
     let compared_nodes = compared
         .iter()
         .map(|(member, _)| member.node_id.to_owned())
@@ -347,13 +393,16 @@ fn report(check: &StoredCheck, members: &[ReplicaMember<'_>], now_ms: i64) -> Re
     let missing_nodes = members
         .iter()
         .filter(|member| {
-            member.reachable && !compared_nodes.iter().any(|node| node == member.node_id)
+            member.reachable
+                && check.asked.contains(member.node_id)
+                && !compared_nodes.iter().any(|node| node == member.node_id)
         })
         .map(|member| member.node_id.to_owned())
         .collect::<Vec<_>>();
     let state = if missing_nodes.is_empty() && compared_nodes.len() > 1 {
         ReplicaCheckState::Complete
-    } else if (0..SETTLE_MS).contains(&now_ms.saturating_sub(check.requested_at_ms)) {
+    } else if now_ms.abs_diff(check.requested_at_ms) < SETTLE_MS.unsigned_abs() {
+        // Either side: the node that started it may have a faster clock.
         ReplicaCheckState::Running
     } else {
         ReplicaCheckState::Incomplete
@@ -369,13 +418,18 @@ fn report(check: &StoredCheck, members: &[ReplicaMember<'_>], now_ms: i64) -> Re
         undecided_tables: Vec::new(),
     };
     if state != ReplicaCheckState::Running {
-        compare(&compared, &mut report);
+        compare(&compared, voters, &mut report);
     }
     report
 }
 
-fn compare(compared: &[(&ReplicaMember<'_>, &StoredResult)], report: &mut ReplicaCheckReport) {
-    let voters = compared
+/// `voters` counts every committed voter, whether it answered or not.
+fn compare(
+    compared: &[(&ReplicaMember<'_>, &StoredResult)],
+    voters: usize,
+    report: &mut ReplicaCheckReport,
+) {
+    let answered = compared
         .iter()
         .filter(|(member, _)| member.is_voter)
         .map(|(_, result)| *result)
@@ -388,13 +442,10 @@ fn compare(compared: &[(&ReplicaMember<'_>, &StoredResult)], report: &mut Replic
     for table in tables {
         // `None` is a value too: a missing table has to match a missing table.
         let mut held = BTreeMap::<Option<&TableDigest>, usize>::new();
-        for voter in &voters {
+        for voter in &answered {
             *held.entry(voter.tables.get(table)).or_default() += 1;
         }
-        let Some((expected, _)) = held
-            .into_iter()
-            .find(|(_, holders)| holders * 2 > voters.len())
-        else {
+        let Some((expected, _)) = held.into_iter().find(|(_, holders)| holders * 2 > voters) else {
             report.undecided_tables.push(table.clone());
             continue;
         };
@@ -416,6 +467,7 @@ fn compare(compared: &[(&ReplicaMember<'_>, &StoredResult)], report: &mut Replic
         .into_iter()
         .map(|(node_id, tables)| ReplicaMismatch {
             node_id: node_id.to_owned(),
+            check_id: report.check_id,
             tables,
         })
         .collect();

@@ -4,14 +4,16 @@
 
 use super::*;
 use crate::cluster::replica_check::{
-    digest_replica, latest_report, ReplicaCheckState, ReplicaMember, ScanLimits, StoredCheck,
-    StoredResult,
+    digest_replica, latest_report, ReplicaCheckState, ReplicaMember, ScanError, ScanLimits,
+    StoredCheck, StoredResult,
 };
 
 /// An insert here makes every node pin its database (Hiqlite patch 42).
 pub(crate) const REPLICA_CHECK_TABLE: &str = "cluster_replica_checks";
 
 const TICK: Duration = Duration::from_secs(5 * 60);
+/// A store call that hangs must not keep a pinned database waiting.
+const ADVANCE_TIMEOUT: Duration = Duration::from_secs(60);
 const INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 /// After a check some node did not answer.
 const RETRY_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000;
@@ -20,14 +22,20 @@ const STORE_RETRY: Duration = Duration::from_secs(10);
 
 /// Starts a check unless one started within `$3` milliseconds. A start time in
 /// the future comes from a clock that was wrong, and does not hold it back.
-const START_SQL: &str = "INSERT INTO cluster_replica_checks (id, requested_at_ms, requested_by) \
+const START_SQL: &str = "INSERT INTO cluster_replica_checks (id, requested_at_ms, asked_json) \
      SELECT COALESCE(MAX(id), 0) + 1, $1, $2 FROM cluster_replica_checks \
      HAVING COALESCE(MAX(requested_at_ms), 0) <= $1 - $3 OR MAX(requested_at_ms) > $1";
-/// Both prune statements keep the newest three checks.
+/// Keeps the newest three checks, and any older one that holds a node's last
+/// answer: a finding must outlive the node's silence. Sixty checks at most, so
+/// that removed nodes do not keep theirs for good.
 const PRUNE_RESULTS_SQL: &str = "DELETE FROM cluster_replica_check_results \
-     WHERE check_id <= (SELECT MAX(id) FROM cluster_replica_checks) - 3";
+     WHERE check_id <= (SELECT MAX(id) FROM cluster_replica_checks) - 60 \
+        OR (check_id <= (SELECT MAX(id) FROM cluster_replica_checks) - 3 \
+            AND check_id NOT IN (SELECT MAX(check_id) FROM cluster_replica_check_results \
+                                 GROUP BY node_id))";
 const PRUNE_CHECKS_SQL: &str = "DELETE FROM cluster_replica_checks \
-     WHERE id <= (SELECT MAX(id) FROM cluster_replica_checks) - 3";
+     WHERE id <= (SELECT MAX(id) FROM cluster_replica_checks) - 3 \
+       AND id NOT IN (SELECT check_id FROM cluster_replica_check_results)";
 const STORE_RESULT_SQL: &str = "INSERT INTO cluster_replica_check_results \
      (check_id, node_id, applied_index, tables_json) \
      SELECT id, $1, $2, $3 FROM cluster_replica_checks WHERE id = $4 \
@@ -39,6 +47,7 @@ const STORE_RESULT_SQL: &str = "INSERT INTO cluster_replica_check_results \
 struct CheckRow {
     id: i64,
     requested_at_ms: i64,
+    asked_json: String,
     node_id: Option<String>,
     applied_index: Option<i64>,
 }
@@ -48,6 +57,7 @@ impl From<&mut hiqlite::Row<'_>> for CheckRow {
         Self {
             id: row.get("id"),
             requested_at_ms: row.get("requested_at_ms"),
+            asked_json: row.get("asked_json"),
             node_id: row.get("node_id"),
             applied_index: row.get("applied_index"),
         }
@@ -118,8 +128,12 @@ impl MembershipManager {
                     None => return,
                 },
                 _ = tick.tick() => {
-                    if let Err(error) = self.advance_replica_checks().await {
-                        tracing::warn!(code = error.code(), "could not advance the replica content check");
+                    match tokio::time::timeout(ADVANCE_TIMEOUT, self.advance_replica_checks()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            tracing::warn!(code = error.code(), "could not advance the replica content check");
+                        }
+                        Err(_) => tracing::warn!("advancing the replica content check timed out"),
                     }
                 }
             }
@@ -171,15 +185,21 @@ impl MembershipManager {
             return Ok(());
         }
         let inner = self.replicated_inner()?;
+        let asked = self
+            .status()
+            .await?
+            .nodes
+            .into_iter()
+            .map(|node| node.node_id)
+            .collect::<BTreeSet<_>>();
+        let asked = serde_json::to_string(&asked)
+            .map_err(|error| MembershipError::Internal(error.to_string()))?;
         inner
             .client
             .txn(
                 "start_replica_check",
                 [
-                    (
-                        START_SQL,
-                        params!(now, inner.identity.node_id.as_str(), interval_ms),
-                    ),
+                    (START_SQL, params!(now, asked.as_str(), interval_ms)),
                     (PRUNE_RESULTS_SQL, params!()),
                     (PRUNE_CHECKS_SQL, params!()),
                 ],
@@ -199,7 +219,7 @@ impl MembershipManager {
             .client
             .query_consistent_map::<CheckRow, _>(
                 "refresh_replica_checks",
-                "SELECT c.id, c.requested_at_ms, r.node_id, r.applied_index \
+                "SELECT c.id, c.requested_at_ms, c.asked_json, r.node_id, r.applied_index \
                  FROM cluster_replica_checks c \
                  LEFT JOIN cluster_replica_check_results r ON r.check_id = c.id \
                  ORDER BY c.id, r.node_id",
@@ -220,6 +240,7 @@ impl MembershipManager {
             checks.entry(row.id).or_insert_with(|| StoredCheck {
                 id: row.id,
                 requested_at_ms: row.requested_at_ms,
+                asked: serde_json::from_str(&row.asked_json).unwrap_or_default(),
                 results: BTreeMap::new(),
             });
         }
@@ -262,14 +283,23 @@ impl MembershipManager {
     async fn answer_replica_check(&self, cut: hiqlite::AppliedCut) -> Result<(), MembershipError> {
         let inner = self.replicated_inner()?;
         let started = Instant::now();
+        let root = inner.storage_root.clone();
         let (check_id, applied_index, tables) = tokio::task::spawn_blocking(move || {
             let check_id: i64 = cut.reader().query_row(
                 "SELECT MAX(id) FROM cluster_replica_checks",
                 [],
                 |row| row.get(0),
             )?;
-            let tables = digest_replica(cut.reader(), ScanLimits::PRODUCTION, &|| cut.stopped())?;
-            Ok::<_, crate::cluster::replica_check::ScanError>((check_id, cut.applied_index, tables))
+            let tables = digest_replica(cut.reader(), ScanLimits::PRODUCTION, &|| {
+                if cut.stopped() {
+                    Some(ScanError::Stopped)
+                } else {
+                    available_storage_headroom_bytes(&root)
+                        .is_some_and(|free| free < MIN_VOTER_STORAGE_HEADROOM_BYTES)
+                        .then_some(ScanError::DiskSpace)
+                }
+            })?;
+            Ok::<_, ScanError>((check_id, cut.applied_index, tables))
         })
         .await
         .map_err(|error| MembershipError::Internal(error.to_string()))?
@@ -309,3 +339,6 @@ impl MembershipManager {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

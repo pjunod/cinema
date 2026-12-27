@@ -16,7 +16,7 @@ fn database(sql: &str) -> rusqlite::Connection {
 }
 
 fn digest(connection: &rusqlite::Connection) -> ReplicaDigest {
-    digest_replica(connection, EAGER, &|| false).expect("replica check fixture")
+    digest_replica(connection, EAGER, &|| None).expect("replica check fixture")
 }
 
 const BASE: &str = "CREATE TABLE jobs (id TEXT PRIMARY KEY, state, fence);
@@ -101,7 +101,7 @@ fn a_scan_gives_up_at_each_of_its_limits() {
         .expect("replica check fixture");
     let reader = rusqlite::Connection::open(&path).expect("replica check fixture");
     assert!(matches!(
-        digest_replica(&reader, EAGER, &|| true),
+        digest_replica(&reader, EAGER, &|| Some(ScanError::Stopped)),
         Err(ScanError::Stopped)
     ));
     let late = ScanLimits {
@@ -109,7 +109,7 @@ fn a_scan_gives_up_at_each_of_its_limits() {
         ..EAGER
     };
     assert!(matches!(
-        digest_replica(&reader, late, &|| false),
+        digest_replica(&reader, late, &|| None),
         Err(ScanError::Deadline)
     ));
     // Writes that land during the scan grow the WAL.
@@ -121,7 +121,7 @@ fn a_scan_gives_up_at_each_of_its_limits() {
         writer
             .execute("INSERT INTO t VALUES (zeroblob(65536))", [])
             .expect("replica check fixture");
-        false
+        None
     };
     assert!(matches!(
         digest_replica(&reader, bounded, &grow),
@@ -148,6 +148,7 @@ fn check(id: i64, requested_at_ms: i64, results: &[(&str, StoredResult)]) -> Sto
     StoredCheck {
         id,
         requested_at_ms,
+        asked: ["a", "b", "c", "learner"].map(str::to_owned).into(),
         results: results
             .iter()
             .map(|(node, result)| ((*node).to_owned(), result.clone()))
@@ -269,4 +270,111 @@ fn a_running_check_does_not_hide_the_last_settled_one() {
     ];
     let report = latest_report(&checks, &stopped, 200).expect("replica check fixture");
     assert_eq!(report.state, ReplicaCheckState::Complete);
+}
+
+#[test]
+fn a_minority_of_the_voters_never_accuses_anyone() {
+    let learner = member("learner", false);
+    let answers = [("a", answer(9, SAME)), ("learner", answer(9, &[]))];
+    let gone = |node_id| ReplicaMember {
+        reachable: false,
+        ..member(node_id, true)
+    };
+    for members in [
+        [
+            member("a", true),
+            member("b", true),
+            member("c", true),
+            learner,
+        ],
+        [member("a", true), gone("b"), gone("c"), learner],
+    ] {
+        let report = latest_report(&[check(1, 0, &answers)], &members, SETTLE_MS)
+            .expect("replica check fixture");
+        assert_eq!(report.state, ReplicaCheckState::Incomplete);
+        assert!(report.mismatches.is_empty());
+        assert!(report.undecided_tables.is_empty());
+    }
+    // Two of three may still disagree, and then nobody is right.
+    let split = [("a", answer(9, SAME)), ("b", answer(9, &[]))];
+    let members = [member("a", true), member("b", true), gone("c")];
+    let report = latest_report(&[check(1, 0, &split)], &members, 1).expect("replica check fixture");
+    assert_eq!(report.undecided_tables, ["files", "jobs"]);
+    assert!(report.mismatches.is_empty());
+}
+
+#[test]
+fn a_node_that_stops_answering_keeps_its_last_finding() {
+    let voters = [("a", answer(9, SAME)), ("b", answer(9, SAME))];
+    let mut found = voters.to_vec();
+    found.push(("learner", answer(9, &[])));
+    let mut checks = vec![check(1, 0, &found), check(2, 10, &voters)];
+    let mut members = [
+        member("a", true),
+        member("b", true),
+        member("learner", false),
+    ];
+    for reachable in [true, false] {
+        members[2].reachable = reachable;
+        let report =
+            latest_report(&checks, &members, SETTLE_MS * 2).expect("replica check fixture");
+        assert_eq!(report.check_id, 2);
+        let [mismatch] = report.mismatches.as_slice() else {
+            panic!("the finding is kept: {:?}", report.mismatches);
+        };
+        assert_eq!(
+            (mismatch.node_id.as_str(), mismatch.check_id),
+            ("learner", 1)
+        );
+    }
+    // Its next equal answer clears it, also when it falls silent after that.
+    let mut equal = voters.to_vec();
+    equal.push(("learner", answer(9, SAME)));
+    checks.push(check(3, 20, &equal));
+    checks.push(check(4, 30, &voters));
+    let report = latest_report(&checks, &members, SETTLE_MS * 2).expect("replica check fixture");
+    assert!(report.mismatches.is_empty());
+}
+
+#[test]
+fn a_later_member_and_a_fast_clock_do_not_make_a_check_incomplete() {
+    let agreed = [("a", answer(9, SAME)), ("b", answer(9, SAME))];
+    let members = [
+        member("a", true),
+        member("b", true),
+        member("joined", false),
+    ];
+    let report = latest_report(&[check(1, 0, &agreed)], &members, SETTLE_MS * 5)
+        .expect("replica check fixture");
+    assert_eq!(report.state, ReplicaCheckState::Complete);
+    let started_ahead = check(2, 5_000, &agreed[..1]);
+    let report = latest_report(&[started_ahead], &members, 0).expect("replica check fixture");
+    assert_eq!(report.state, ReplicaCheckState::Running);
+}
+
+#[test]
+fn how_the_text_index_was_flushed_is_not_a_difference() {
+    let one = database(BASE);
+    let other = database(BASE);
+    let flushes = "CREATE VIRTUAL TABLE bare USING fts5(terms, content='', contentless_delete=1);";
+    one.execute_batch(flushes).expect("replica check fixture");
+    other.execute_batch(flushes).expect("replica check fixture");
+    let rows = ["(1, 'x')", "(2, 'y')"];
+    for row in rows {
+        one.execute_batch(&format!("INSERT INTO bare (rowid, terms) VALUES {row}"))
+            .expect("replica check fixture");
+    }
+    other
+        .execute_batch(&format!(
+            "INSERT INTO bare (rowid, terms) VALUES {}",
+            rows.join(", ")
+        ))
+        .expect("replica check fixture");
+    let origins = |connection: &rusqlite::Connection| -> i64 {
+        connection
+            .query_row("SELECT MAX(origin) FROM bare_docsize", [], |row| row.get(0))
+            .expect("replica check fixture")
+    };
+    assert_ne!(origins(&one), origins(&other), "the fixture must differ");
+    assert_eq!(digest(&one), digest(&other));
 }

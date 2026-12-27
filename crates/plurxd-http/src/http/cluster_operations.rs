@@ -375,10 +375,14 @@ fn annotate_replica_check(aggregate: &mut ClusterOperationsAggregate, checks: &[
     };
     let warnings = &mut aggregate.verdict.warnings;
     for mismatch in &report.mismatches {
+        let mut message = mismatch.summary();
+        if mismatch.check_id != report.check_id {
+            message.push_str("; found by an earlier check, and not compared since");
+        }
         warning(
             warnings,
             "replica_rows_differ",
-            &mismatch.summary(),
+            &message,
             Some(&mismatch.node_id),
         );
     }

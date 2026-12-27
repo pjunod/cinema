@@ -4921,7 +4921,8 @@ to the named node directly.
 before the first one: `{check_id, requested_at_ms, state, applied_index,
 compared_nodes[], missing_nodes[], mismatches[], undecided_tables[]}`. `state`
 is `running`, `complete` or `incomplete`. Each mismatch is `{node_id,
-tables[{table, rows, expected_rows}]}`; equal counts mean different content.
+check_id, tables[{table, rows, expected_rows}]}`; an older `check_id` means the
+node has not answered since; equal counts mean different content.
 Findings also appear as the warnings `replica_rows_differ`,
 `replica_rows_undecided` and `replica_check_incomplete`, never as blockers.
 The answer comes from this node's last look, up to 5 minutes old.
