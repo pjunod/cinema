@@ -224,6 +224,62 @@ private struct RemoteFocusChangeModifier: ViewModifier {
     }
 }
 
+#if os(tvOS)
+/// Gives a page its deliberate first focus (design reference section 3, rule 1).
+/// Opening a page with Select leaves the start to the platform, which takes the
+/// top left control whatever `defaultFocus` names. Once per visit, focus found
+/// on such a control moves to the page's own first item, when that has loaded
+/// and only if the viewer has not moved in the meantime. Coming back from a
+/// page pushed over this one is not a visit, so the opener keeps focus; coming
+/// back from another tab is one for a page that names its `tab`.
+struct ArrivalFocus<Control: Hashable>: ViewModifier {
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    /// The tab this page is the root of. Nil for a page pushed inside a tab,
+    /// whose last control the coordinator restores by itself.
+    var tab: HomeTab? = nil
+    /// The control above the content that holds focus, if one does.
+    let landing: Control?
+    /// Focus is already on the content, so there is nothing to move.
+    let inContent: Bool
+    let ready: Bool
+    /// Moves focus; false when the item cannot take it yet.
+    let claim: () -> Bool
+    @State private var arrival = Arrival<Control>()
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: landing) { _, _ in settle() }
+            .onChange(of: inContent) { _, _ in settle() }
+            .onChange(of: ready) { _, _ in settle() }
+            .onDisappear { if let tab, navigation.selectedTab != tab { arrival = Arrival() } }
+    }
+
+    private func settle() {
+        if arrival.settle(landing: landing, inContent: inContent, ready: ready), !claim() { arrival.reopen() }
+    }
+}
+
+struct Arrival<Control: Hashable> {
+    private(set) var pending = true
+    private var landedOn: Control?
+
+    /// The move did not happen, so the next change may try again.
+    mutating func reopen() { pending = true }
+
+    /// True once: when the page must take focus to its first item.
+    mutating func settle(landing: Control?, inContent: Bool, ready: Bool) -> Bool {
+        guard pending else { return false }
+        if inContent { pending = false; return false }
+        guard let landing else { return false }
+        if let landedOn, landedOn != landing { pending = false; return false }
+        landedOn = landing
+        guard ready else { return false }
+        pending = false
+        return true
+    }
+}
+#endif
+
 private struct RemotePhysicalInputChangeModifier: ViewModifier {
     @ObservedObject var activity: RemoteNavigationActivity
     let changed: (UInt64) -> Void

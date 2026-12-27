@@ -2503,6 +2503,16 @@ struct LiveTvView: View {
             if !active && !onScreen && live.playing { Task { await live.stop() } }
         }
         #if os(tvOS)
+        .modifier(ArrivalFocus(tab: .liveTv, landing: focusedControl,
+                                  inContent: focusedChannelId != nil || (browse == .guide && guideFocusRequested),
+                                  ready: arrivalReady) {
+            switch browse {
+            case .list: requestChannelFocus()
+            case .guide: requestGuideFocus()
+            case .recordings: focusedControl = .recordings
+            }
+            return true
+        })
         .onChange(of: focusedControl) { _, target in
             // Page keys only: a pill taking focus on the cover is not the
             // viewer leaving the list or the grid.
@@ -4127,6 +4137,15 @@ struct LiveTvView: View {
         guideFocusRequest &+= 1
         guideFocusRequested = true
         browseFocusRequestedAt = Date()
+    }
+
+    /// The page starts on a channel or a programme, once there is one.
+    private var arrivalReady: Bool {
+        switch browse {
+        case .list: return nearestVisibleChannel(to: tvFocusedChannelId) != nil
+        case .guide: return !visibleChannels.isEmpty
+        case .recordings: return true
+        }
     }
 
     private func requestChannelFocus() {

@@ -64,6 +64,11 @@ REQUIRED = [
     "TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute",
     "TVConnectionNavigationTests/testSavedConnectionRecoveryReportAndRetryKeepCredentials",
     "TVConnectionNavigationTests/testSignInCanChooseAnotherServerAndReconnectWithNativeRemote",
+    "TVFocusNavigationTests/testArrivalsInStandard",
+    "TVFocusNavigationTests/testArrivalsInMeridian",
+    "TVFocusNavigationTests/testLibraryStartsOnATitleInRowsAndGrid",
+    "TVFocusNavigationTests/testBackFromClearFiltersReachesTheToolbar",
+    "TVFocusNavigationTests/testFocusedSettingsRowIsReadableInStandard",
 ]
 
 
