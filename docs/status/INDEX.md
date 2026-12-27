@@ -1,11 +1,13 @@
 ## Older efforts — where each one now lives
 
-Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19, 2026-12-23, 2026-12-24 and 2026-12-25 into the status history of their subject folder. One row per section, newest first.
+Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-09-26, 2026-09-27, 2026-09-28, 2026-10-04, 2026-10-17, 2026-10-19, 2026-10-26, 2026-11-07, 2026-11-15, 2026-11-18, 2026-11-19, 2026-12-23, 2026-12-24, 2026-12-25 and 2026-12-27 into the status history of their subject folder. One row per section, newest first.
 
 | First recorded | Effort | Now in |
 |---|---|---|
 | 2026-11-09 | Pipeline contract v2 integration | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-11-07 | Pipeline contract v2 (cinema slice) | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
+| 2026-11-19 | Dolby Vision F+ curve fit (FEL RPU re-fit) | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
+| 2026-11-09 | HDR enhancement source budget | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-12 | Fast-lane throughput | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
 | 2026-11-02 | Library worker driver; async Store refinement proof parked | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
 | 2026-11-01 | CI fleet visibility (ci-fleet) | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
