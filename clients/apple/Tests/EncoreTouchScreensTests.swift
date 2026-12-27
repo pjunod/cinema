@@ -20,6 +20,17 @@ private final class EncoreTouchHTTP: URLProtocol {
     override func stopLoading() {}
 }
 
+private struct EncoreSettingsPreview: View {
+    @EnvironmentObject private var model: AppModel
+    @StateObject private var subtitles = EncoreSubtitleSettings()
+    let category: TVSettingsCategory
+    var body: some View {
+        EncoreSettingsPage(title: category.touchTitle) { EncoreSettingsPane(category: category, subtitles: subtitles) }
+            .background(Palette.bg.ignoresSafeArea())
+            .task { await subtitles.load(model) }
+    }
+}
+
 /// Encore's browse screens on iPhone and iPad, drawn by the shipping HomeView
 /// with fixture titles and no server. Set ENCORE_SNAPSHOT_DIR
 /// (TEST_RUNNER_ENCORE_SNAPSHOT_DIR for xcodebuild) to keep the pictures.
@@ -47,6 +58,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         UserDefaults.standard.set(savedTheme, forKey: "plurx.theme")
         UserDefaults.standard.set(savedView, forKey: "plurx.libraryPresentation")
         UserDefaults.standard.removeObject(forKey: EncoreShellMetrics.sidebarKey)
+        UserDefaults.standard.removeObject(forKey: EncoreTouchSettingsView.categoryKey)
     }
 
     // MARK: Fixture
@@ -130,7 +142,12 @@ final class EncoreTouchScreensTests: XCTestCase {
             .environmentObject(RemotePlaybackAdapter())
             .environmentObject(RemoteClientModel())
             .environmentObject(InvitationClientModel())
-        let controller = UIHostingController(rootView: text.map { AnyView(home.dynamicTypeSize($0)) } ?? AnyView(home))
+        return try show(text.map { AnyView(home.dynamicTypeSize($0)) } ?? AnyView(home), model: model, navigation: navigation, size: size)
+    }
+
+    private func show(_ view: AnyView, model: AppModel, navigation: RemoteNavigationCoordinator? = nil,
+                      size: CGSize? = nil) throws -> Screen {
+        let controller = UIHostingController(rootView: view)
         controller.overrideUserInterfaceStyle = .dark
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -140,7 +157,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         window.makeKeyAndVisible()
         windows.append(window)
         settle(2)
-        return Screen(model: model, navigation: navigation, window: window)
+        return Screen(model: model, navigation: navigation ?? RemoteNavigationCoordinator(), window: window)
     }
 
     private func settle(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
@@ -354,6 +371,126 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertEqual(DetailView.encorePlayLabel(Self.film(1, "Salt Road", 2026, nil), false, resumeMs: 0, durationMs: 7_200_000), "Play")
         XCTAssertEqual(EncoreSelectionText.line(audio: "English 5.1", subtitles: "Off", version: "4K"), "English 5.1 · Subtitles off · 4K")
         XCTAssertEqual(EncoreSelectionText.line(audio: nil, subtitles: "English", version: nil), "Subtitles English")
+    }
+
+    // MARK: Settings
+
+    func testSettings() throws {
+        serveSettings()
+        if isPad {
+            let screen = try show(.settings, model: fixtureModel(), size: Self.landscape)
+            try snapshot(screen, "settings-first")
+            screen.window.isHidden = true
+            UserDefaults.standard.set(TVSettingsCategory.appearance.rawValue, forKey: EncoreTouchSettingsView.categoryKey)
+            try snapshot(try show(.settings, model: fixtureModel(), size: Self.landscape), "settings")
+            try snapshot(try show(.settings, model: fixtureModel(), size: Self.portrait), "settings-portrait")
+        } else {
+            try snapshot(try show(model: fixtureModel(), path: [.page(.settings)]), "settings")
+            try snapshot(try show(model: fixtureModel(), path: [.page(.settings)], text: .xxLarge), "settings-large-text")
+        }
+    }
+
+    /// Each category on its own, at the width its page or pane has.
+    func testSettingsPanes() throws {
+        serveSettings()
+        for category in TVSettingsCategory.touchSettings + TVSettingsCategory.touchFacts {
+            for text in isPad ? [DynamicTypeSize.large] : [.large, .xxLarge] {
+                let model = fixtureModel()
+                let page = NavigationStack {
+                    EncoreSettingsPreview(category: category).toolbar(.hidden, for: .navigationBar)
+                }
+                .encoreEnvironment(true)
+                .environmentObject(model).environmentObject(RemoteNavigationCoordinator())
+                .environmentObject(RemoteClientModel())
+                .dynamicTypeSize(text)
+                let screen = try show(AnyView(page), model: model, size: isPad ? Self.landscape : nil)
+                try snapshot(screen, "settings-\(category.rawValue.lowercased().replacingOccurrences(of: " & ", with: "-").replacingOccurrences(of: " ", with: "-"))\(text == .large ? "" : "-large-text")")
+                screen.window.isHidden = true
+            }
+        }
+    }
+
+    /// A category is a page of its own with a way back.
+    func testACategoryOpensAsAPage() throws {
+        serveSettings()
+        guard !isPad else { throw XCTSkip("An iPad shows the category beside the list") }
+        let model = fixtureModel()
+        let screen = try show(settings(NavigationStack { EncoreTouchSettingsView(opened: .appearance) }, model), model: model)
+        try snapshot(screen, "settings-appearance-pushed")
+        let stack = try XCTUnwrap(navigationControllers(screen.window.rootViewController).first)
+        XCTAssertEqual(stack.viewControllers.count, 2)
+        XCTAssertTrue(stack.isNavigationBarHidden)
+    }
+
+    /// What was chosen is applied when the panel has closed, not before.
+    func testAChoiceAppliesWhenThePanelCloses() throws {
+        let model = fixtureModel()
+        let row = EncoreSettingChoice(title: "Poster size", help: "How large posters are in libraries and rows", id: "size",
+                                      current: model.posterSize, options: PosterSize.allCases.map { ($0, $0.label) },
+                                      apply: { model.setPosterSize($0) }, open: true, chosen: PosterSize.large)
+        let page = VStack { EncoreSettingsCard { row }.frame(maxWidth: 640).pageMargin().padding(.top, 200); Spacer() }
+            .frame(maxWidth: .infinity).background(Palette.bg.ignoresSafeArea())
+        let screen = try show(settings(page, model), model: model, size: isPad ? Self.landscape : nil)
+        wait("The sizes open") { screen.window.rootViewController?.presentedViewController != nil }
+        settle(1.5)
+        try snapshot(screen, "settings-choice")
+        XCTAssertEqual(model.posterSize, .medium)
+        screen.window.rootViewController?.dismiss(animated: false)
+        wait("The size applies") { model.posterSize == .large }
+    }
+
+    /// A paired remote may move around the app but not change its settings.
+    func testSettingsStayOutOfReachOfAPairedRemote() throws {
+        serveSettings()
+        let screen = isPad ? try show(.settings, model: fixtureModel(), size: Self.landscape)
+            : try show(model: fixtureModel(), path: [.page(.settings)])
+        XCTAssertEqual(screen.navigation.activeScope, "restricted")
+        XCTAssertFalse(allControls(screen).contains { $0.hasPrefix("settings") })
+    }
+
+    private func settings(_ page: some View, _ model: AppModel) -> AnyView {
+        AnyView(page.encoreEnvironment(true).environmentObject(model).environmentObject(RemoteNavigationCoordinator())
+            .environmentObject(RemoteClientModel()))
+    }
+
+    private func navigationControllers(_ controller: UIViewController?) -> [UINavigationController] {
+        guard let controller else { return [] }
+        return ((controller as? UINavigationController).map { [$0] } ?? []) + controller.children.flatMap { navigationControllers($0) }
+    }
+
+    private func allControls(_ screen: Screen) -> [String] {
+        let entries = Mirror(reflecting: screen.navigation).children.first { $0.label == "entries" }?.value
+        return (entries as? [String: [String: RemoteNavigationCoordinator.Entry]])?.values.flatMap(\.keys) ?? []
+    }
+
+    func testProfileMenu() throws {
+        guard #available(iOS 17.4, *) else { throw XCTSkip("Opening a menu from code needs iOS 17.4") }
+        let screen = try show(model: fixtureModel(), size: isPad ? Self.landscape : nil)
+        var buttons: [UIButton] = []
+        func collect(_ view: UIView) {
+            if let button = view as? UIButton, button.showsMenuAsPrimaryAction { buttons.append(button) }
+            view.subviews.forEach(collect)
+        }
+        collect(screen.window)
+        let profile = try XCTUnwrap(buttons.max { $0.convert($0.bounds, to: nil).midX < $1.convert($1.bounds, to: nil).midX })
+        profile.performPrimaryAction()
+        settle(2)
+        try snapshot(screen, "profile")
+    }
+
+    private func serveSettings() {
+        EncoreTouchHTTP.routes["/ai-subtitles/preferences"] = Data(#"{"language":"eng","mode":"off"}"#.utf8)
+        EncoreTouchHTTP.routes["/me"] = Data(#"{"id":1,"username":"mara","is_admin":true}"#.utf8)
+        EncoreTouchHTTP.routes["/ai-subtitles/settings"] = Data(#"{"version":1,"revision":"1","download_match":true,"translate_text":true,"from_audio":false,"ahead_of_time":false,"who":"everyone","quality":"balanced","readiness":{"summary":{"ready":1,"nodes":2},"nodes":[]}}"#.utf8)
+    }
+
+    func testACategorySaysWhatItIsSetTo() {
+        XCTAssertEqual(EncoreSettingsSummary.playback(quality: .original, autoplay: true), "Original quality · Next episode on")
+        XCTAssertEqual(EncoreSettingsSummary.subtitles(mode: "off", language: "English"), "Off")
+        XCTAssertEqual(EncoreSettingsSummary.subtitles(mode: "always", language: "English"), "Always · English")
+        XCTAssertEqual(EncoreSettingsSummary.remotes(on: true, paired: 2), "Can be controlled · 2 paired")
+        let listed = TVSettingsCategory.touchSettings + TVSettingsCategory.touchFacts
+        XCTAssertEqual(Set(listed).union([.sharing]), Set(TVSettingsCategory.allCases), "Shared libraries are under Account")
     }
 
     /// A page without a navigation bar still goes back from the left edge.
