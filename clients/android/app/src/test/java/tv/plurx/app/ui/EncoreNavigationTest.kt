@@ -17,6 +17,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performScrollToIndex
@@ -50,6 +51,7 @@ class EncoreNavigationTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
 
+    private val restored = StateRestorationTester(compose)
     private lateinit var vm: AppViewModel
     private lateinit var nav: NavHostController
 
@@ -64,7 +66,7 @@ class EncoreNavigationTest {
         settled { vm.preferences.value.layout == ViewerLayout.Encore }
         // A server that refuses every call: these pages are about where they are, not what they hold.
         AppViewModel::class.java.getDeclaredField("origin").apply { isAccessible = true }.set(vm, "http://127.0.0.1:9")
-        compose.setContent {
+        restored.setContent {
             nav = rememberNavController()
             PlurxTheme {
                 Surface(color = MaterialTheme.colorScheme.background) {
@@ -123,6 +125,37 @@ class EncoreNavigationTest {
         libraries("movie", "show", "music")
         assertEquals("movies", route)
         compose.onNode(control("Libraries", Role.Tab)).assertIsSelected()
+    }
+
+    /** Another server's library is asked for on whatever page the app opens, and kept with that page. */
+    @Test fun aLibrarySharedWithTheProfileIsKnownAwayFromHome() {
+        var answers = 0
+        val row = """{"import_id":"00000000-0000-4000-8000-000000000001","server_id":"00000000-0000-4000-8000-000000000002","catalogue_epoch":"00000000-0000-4000-8000-000000000003","library_id":"4","source_name":"The cabin","availability":"available"}"""
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0).apply {
+            createContext("/api/v1/shared/libraries") { exchange ->
+                val body = if (answers++ == 0) """{"libraries":[$row]}""".toByteArray() else null
+                exchange.sendResponseHeaders(if (body == null) 503 else 200, body?.size?.toLong() ?: -1)
+                exchange.responseBody.use { out -> body?.let(out::write) }
+            }
+            start()
+        }
+        try {
+            tv.plurx.app.data.Session.origin = "http://127.0.0.1:${server.address.port}"
+            tv.plurx.app.data.Session.token = "viewer"
+            libraries("movie", "show")
+            press("Search", Role.Tab)
+            settled { compose.onAllNodes(control("Libraries", Role.Tab)).fetchSemanticsNodes().isNotEmpty() }
+            press("Libraries", Role.Tab)
+            // The process ends and the page comes back, with the server out of reach.
+            restored.emulateSavedInstanceStateRestore()
+            compose.waitForIdle()
+            assertEquals("libraries", route)
+            compose.onNode(control("Libraries", Role.Tab)).assertIsSelected()
+            compose.onNode(control("Movies", Role.Tab)).assertDoesNotExist()
+        } finally {
+            server.stop(0)
+            tv.plurx.app.data.Session.token = null
+        }
     }
 
     @Test fun channelsIsAViewOfLiveTv() {

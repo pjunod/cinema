@@ -239,15 +239,20 @@ internal fun MainNav(
     val television = formFactor == FormFactor.Television
     val identity = Triple(vm.identityOrigin, vm.currentUserId, vm.serverInstanceId)
     // Whether another Cinema shares a library with this profile, which decides
-    // a television's Movies and Shows tabs in Encore. Asked again on each
-    // return to Home, like the rest of Home; a refusal keeps the last answer.
-    var sharedLibrary by remember(identity) { mutableStateOf(false) }
+    // a television's Movies and Shows tabs in Encore. Asked wherever the app
+    // opens and again on each return to Home, like the rest of Home; a refusal
+    // keeps the last answer. Held as the profile it is true of, and across the
+    // process, so that a page restored in it still has its tab.
+    var sharedLibraryOf by rememberSaveable { mutableStateOf<String?>(null) }
+    val sharedLibrary = sharedLibraryOf == identity.toString()
+    var sharedLibraryAsked by remember(identity) { mutableStateOf(false) }
     val onHome = nav.currentBackStackEntryAsState().value?.destination?.route == tv.plurx.app.ui.HOME_ROUTE
     LaunchedEffect(identity, encore && television, features.shared_libraries, onHome) {
-        if (!encore || !television || !onHome) return@LaunchedEffect
-        if (!features.shared_libraries) { sharedLibrary = false; return@LaunchedEffect }
+        if (!encore || !television || !onHome && sharedLibraryAsked) return@LaunchedEffect
+        if (!features.shared_libraries) { sharedLibraryOf = null; return@LaunchedEffect }
         try {
-            sharedLibrary = tv.plurx.app.data.SharedLibraryClient.create().assignments().isNotEmpty()
+            sharedLibraryOf = identity.toString().takeIf { tv.plurx.app.data.SharedLibraryClient.create().assignments().isNotEmpty() }
+            sharedLibraryAsked = true
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
