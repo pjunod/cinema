@@ -61,6 +61,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import tv.plurx.app.data.BINGE_POLL_MS
+import tv.plurx.app.data.BingeCopy
 import tv.plurx.app.data.Features
 import tv.plurx.app.data.HomeSection
 import tv.plurx.app.data.homeSections
@@ -73,12 +74,14 @@ import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFactChip
 import tv.plurx.app.ui.components.MediaRow
 import tv.plurx.app.ui.components.NetworkImage
+import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.ui.components.PosterResolutionPlacement
 import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.itemResolutionFact
+import tv.plurx.app.ui.components.qualityFacts
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.Palette
@@ -129,6 +132,8 @@ fun HomeScreen(
     onOpenCollection: (title: String, libraries: List<Library>) -> Unit,
     onSearch: () -> Unit,
     onPlayFeatured: (Long) -> Unit = onOpenItem,
+    /** The featured title from its beginning, whatever its watch position. */
+    onStartOverFeatured: (Long) -> Unit = onPlayFeatured,
     onOpenDownloads: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenLiveTv: () -> Unit = {},
@@ -152,14 +157,29 @@ fun HomeScreen(
     //   Down     → next shelf; the Group by picker is one stop in the chain
     //   Left/Right → within a shelf; each shelf restores its last card
     //   Back     → the NavHost (Home is a root, so Back leaves the app)
-    val marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee
+    val marquee = preferences.layout.marqueeFamily
+    val resolutionPlacement = homeResolutionPlacement(preferences.layout)
     val formFactor = currentFormFactor()
-    val side = formFactor.horizontalPadding()
-    val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
+    // Encore's television Home: a band over the shelves (EncoreHome.kt).
+    val theater = if (preferences.layout == ViewerLayout.Encore && formFactor == FormFactor.Television) rememberEncoreHome() else null
+    val side = pageSide()
+    // Encore elsewhere: the featured title over the rows (EncoreTouchHome.kt), and stills for what is in progress.
+    val touch = LocalEncoreTouch.current
+    val stills = theater != null || touch
+    val posterWidth = posterWidth(preferences.posterSize)
     // The Binging rail follows its plans while Home is on screen and the app
     // is in the foreground; loadHome() read it on arrival. A poll replaces
     // the rail's data, never its cards' identity, so focus stays put.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // What was watched, added or listed since: sign-in loads Home once, and
+    // every later look at it, from another page or another app, asks again.
+    var looked by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (looked) vm.refreshHome()
+            looked = true
+        }
+    }
     LaunchedEffect(lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
@@ -169,9 +189,10 @@ fun HomeScreen(
         }
     }
 
-    Column(Modifier.fillMaxSize().navigationBarsPadding().semantics { testTagsAsResourceId = true }
+    Column(Modifier.fillMaxSize().then(if (touch) Modifier.encorePageSides() else Modifier.navigationBarsPadding()).semantics { testTagsAsResourceId = true }
         .testTag(if (state.hasContent) "plurx-home-ready" else "plurx-home-loading")) {
-        if (marquee && formFactor != FormFactor.Television) Spacer(Modifier.statusBarsPadding().height(8.dp))
+        // A tablet's featured artwork runs under the status bar.
+        if (marquee && formFactor != FormFactor.Television && !(touch && formFactor == FormFactor.Expanded)) Spacer(Modifier.statusBarsPadding().height(8.dp))
         if (!meridian && !marquee) HomeTopBar(
             theme = preferences.theme,
             username = vm.username,
@@ -195,15 +216,16 @@ fun HomeScreen(
             // dashboard the viewer is already reading, and neither must a
             // refresh that fails.
             !state.hasContent && state.loading -> LoadingBox()
+            // The band's subject is still on its way: without it, focus would
+            // land on a shelf and move when it arrived.
+            theater != null && !state.hubsLanded && state.hubs == tv.plurx.app.data.Hubs() && state.error == null -> LoadingBox()
+            stills && !state.hasContent && state.error != null -> EncoreMessage(state.error!!, "Try again", vm::loadHome, arrives = !touch)
             !state.hasContent && state.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(state.error!!, color = Muted)
             }
             else -> {
                 val collections = homeCollections(state.libraries, state.libraryItems, preferences.homeGrouping)
-                val continueShelfItems = continueWatchingShelfItems(
-                    state.hubs.continue_watching,
-                    formFactor,
-                )
+                val inProgress = state.hubs.continue_watching
                 // Every vertical stop on this page, in the order a D-pad walks
                 // them. The "Group by" picker is one of them: it used to sit
                 // between the hub shelves and the library shelves while their
@@ -211,6 +233,7 @@ fun HomeScreen(
                 // way to change the grouping was to have a touchscreen.
                 val sections = remember(state.homeRows) { homeSections(state.homeRows) }
                 val builtIns = sections.filterIsInstance<HomeSection.BuiltIn>().map { it.key }.toSet()
+                val continueShelfItems = if (stills && "continue_watching" in builtIns) inProgress.drop(1) else continueWatchingShelfItems(inProgress, formFactor)
                 val visibleShelfKeys = buildList {
                     sections.forEach { section ->
                         when (section) {
@@ -223,15 +246,20 @@ fun HomeScreen(
                                 "favorites" -> if (state.favorites.isNotEmpty()) add("favorites")
                                 "recently_added" -> if (state.hubs.recently_added.isNotEmpty()) add("recent")
                                 "libraries" -> {
-                                    if (state.libraries.isNotEmpty()) add(GROUPING_KEY)
+                                    if (state.libraries.isNotEmpty() && !touch) add(GROUPING_KEY)
                                     collections.filter { it.items.isNotEmpty() }.forEach { add("collection-${it.title}") }
                                 }
                             }
                         }
                     }
                 }
+                val feature = if (!stills) null else encoreFeature(
+                    if ("continue_watching" in builtIns) inProgress else emptyList(),
+                    if ("recently_added" in builtIns) state.hubs.recently_added else emptyList(),
+                )
                 RemoteOrder(buildList {
-                    if (meridian) addAll(listOf("meridian:feature:play", "meridian:feature:details")) else if (!marquee) addAll(homeHeaderRemoteKeys(features))
+                    if (stills) { if (feature != null) listOfNotNull(FEATURE_PLAY, FEATURE_DETAILS, FEATURE_START_OVER.takeUnless { touch }).forEach { add("home:feature:$it") } }
+                    else if (meridian) addAll(listOf("meridian:feature:play", "meridian:feature:details")) else if (!marquee) addAll(homeHeaderRemoteKeys(features))
                     sections.forEach { section ->
                         when (section) {
                             is HomeSection.CustomRow -> section.row.items.forEach { add("row:custom-" + section.id + ":item:" + it.id) }
@@ -243,7 +271,7 @@ fun HomeScreen(
                                 "favorites" -> state.favorites.forEach { add("row:Favorites:item:" + it.id) }
                                 "recently_added" -> state.hubs.recently_added.forEach { add("row:Recently added:item:" + it.id) }
                                 "libraries" -> {
-                                    add("choice:Group by")
+                                    if (!touch) add("choice:Group by")
                                     collections.forEach { collection ->
                                         val key = "collection:" + collection.libraries.joinToString(",") { it.id.toString() }
                                         add("row:" + key + ":all"); collection.items.forEach { add("row:" + key + ":item:" + it.id) }
@@ -267,12 +295,12 @@ fun HomeScreen(
                 var claimedInitialFocus by rememberSaveable { mutableStateOf(false) }
                 RequestInitialFocus(
                     if (meridian) featureFocus else shelfFocus[visibleShelfKeys.firstOrNull()] ?: fallbackFocus,
-                    enabled = !claimedInitialFocus && visibleShelfKeys.isNotEmpty(),
+                    enabled = theater == null && !claimedInitialFocus && visibleShelfKeys.isNotEmpty(),
                     onFocusRequested = { claimedInitialFocus = true },
                 )
                 fun previousShelf(key: String): FocusRequester? {
                     val index = visibleShelfKeys.indexOf(key)
-                    return visibleShelfKeys.getOrNull(index - 1)?.let { shelfFocus[it] } ?: featureFocus.takeIf { meridian }
+                    return visibleShelfKeys.getOrNull(index - 1)?.let { shelfFocus[it] } ?: featureFocus.takeIf { meridian } ?: theater?.feature?.takeIf { feature != null }
                 }
                 fun nextShelf(key: String): FocusRequester? {
                     val index = visibleShelfKeys.indexOf(key)
@@ -306,21 +334,18 @@ fun HomeScreen(
                 // per-shelf composition stays bounded by screen width rather
                 // than by the 24 items it was handed. If a library count ever
                 // reaches the dozens this needs revisiting.
-                Column(
-                    Modifier
-                        .verticalScroll(rememberScrollState())
-                        .padding(bottom = 32.dp)
-                ) {
-                    if (meridian || formFactor == FormFactor.Compact) {
-                        ((state.hubs.continue_watching.takeIf { "continue_watching" in builtIns })?.firstOrNull() ?: (state.hubs.recently_added.takeIf { "recently_added" in builtIns })?.firstOrNull())?.let { featured ->
-                            if (meridian) MeridianFeature(featured, side, featureFocus = featureFocus, onPlay = { onPlayFeatured(featured.id) }, onDetails = { onOpenItem(featured.id) })
-                            else CompactContinueHero(item = featured, side = side, onOpen = { onOpenItem(featured.id) })
-                        }
-                    }
+                // One card's hold on the band, and one shelf's place under it. Nothing outside Encore's band.
+                @Composable fun held(shelf: String, eyebrow: String, items: List<Item>): @Composable (Item) -> Modifier =
+                    { item -> theater?.card(shelf, eyebrow, item, items.indexOfFirst { it.id == item.id }.coerceAtLeast(0)) ?: Modifier }
+                @Composable fun Shelf(key: String, row: @Composable () -> Unit) {
+                    if (theater == null) row() else Box(theater.shelf(key)) { row() }
+                }
+                val shelves: @Composable () -> Unit = {
                     sections.forEach { section ->
                         when (section) {
                             is HomeSection.CustomRow -> {
                                 val rowKey = "custom-${section.id}"
+                                Shelf(rowKey) {
                                 MediaRow(
                                     title = section.row.title,
                                     remoteKey = rowKey,
@@ -329,37 +354,58 @@ fun HomeScreen(
                                     onViewAll = if (section.row.total > section.row.items.size) {
                                         { onOpenRow(section.id, section.row.title) }
                                     } else null,
+                                    cardModifier = held(rowKey, section.row.title, section.row.items),
+                                    revealItem = theater?.reveal(rowKey),
                                     rowFocusRequester = shelfFocus[rowKey],
                                     previousRowFocusRequester = previousShelf(rowKey),
                                     nextRowFocusRequester = nextShelf(rowKey),
                                     onOpen = { onOpenItem(it.id) },
                                 )
+                                }
                             }
                             is HomeSection.BuiltIn -> when (section.key) {
                                 "continue_watching" -> {
+                    Shelf("continue") {
                     MediaRow(
                         "Continue watching",
                         continueShelfItems,
-                        posterWidth,
-                        resolutionPlacement = PosterResolutionPlacement.BelowArtwork,
+                        if (touch) encoreStillWidth() else if (theater != null) EncoreStillWidth else posterWidth,
+                        landscape = stills,
+                        // A still carries its progress; its resolution is in the band above.
+                        shown = { if (stills) it.copy(title = it.show_title ?: it.title, resolution = null) else it },
+                        captions = if (stills) ({ listOf(encoreContinueCaption(it)) }) else null,
+                        resolutionPlacement = resolutionPlacement,
+                        cardModifier = held("continue", "Continue watching", continueShelfItems),
+                        revealItem = theater?.reveal("continue"),
                         rowFocusRequester = shelfFocus["continue"],
                         previousRowFocusRequester = previousShelf("continue"),
                         nextRowFocusRequester = nextShelf("continue"),
                         onOpen = { onOpenItem(it.id) },
                     )
+                    }
                                 }
                                 "next_up" -> {
+                    Shelf("next") {
                     MediaRow(
                         "Next up",
                         state.hubs.next_up,
                         posterWidth,
+                        // Encore names the show first, then which episode of it.
+                        shown = { if (stills) it.copy(title = it.show_title ?: it.title) else it },
+                        captions = if (stills) ({ encoreNextCaptions(it, lines = if (touch) 2 else 1) }) else null,
+                        // The one line a television has for it, so a long name does not make the row taller.
+                        captionLines = if (stills && !touch) 1 else 2,
+                        cardModifier = held("next", "Next up", state.hubs.next_up),
+                        revealItem = theater?.reveal("next"),
                         rowFocusRequester = shelfFocus["next"],
                         previousRowFocusRequester = previousShelf("next"),
                         nextRowFocusRequester = nextShelf("next"),
                         onOpen = { onOpenItem(it.id) },
                     )
+                    }
                                 }
                                 "binging" -> state.binging?.let { binging ->
+                    Shelf("binging") {
                     BingeHomeRail(
                         vm = vm,
                         home = binging,
@@ -367,45 +413,61 @@ fun HomeScreen(
                         rowFocusRequester = shelfFocus["binging"],
                         previousRowFocusRequester = previousShelf("binging"),
                         nextRowFocusRequester = nextShelf("binging"),
+                        cardModifier = held("binging", BingeCopy.text("rail.title"), binging.cards.mapNotNull { binging.shows[it.show] }),
                         onOpenItem = onOpenItem,
                     )
+                    }
                                 }
                                 "watchlist" -> {
+                    Shelf("watchlist") {
                     MediaRow(
                         "Watchlist",
                         state.watchlist,
                         posterWidth,
+                        cardModifier = held("watchlist", "Watchlist", state.watchlist),
+                        revealItem = theater?.reveal("watchlist"),
                         rowFocusRequester = shelfFocus["watchlist"],
                         previousRowFocusRequester = previousShelf("watchlist"),
                         nextRowFocusRequester = nextShelf("watchlist"),
                         onOpen = { onOpenItem(it.id) },
                     )
+                    }
                                 }
                                 "favorites" -> {
+                    Shelf("favorites") {
                     MediaRow(
                         "Favorites",
                         state.favorites,
                         posterWidth,
+                        cardModifier = held("favorites", "Favorites", state.favorites),
+                        revealItem = theater?.reveal("favorites"),
                         rowFocusRequester = shelfFocus["favorites"],
                         previousRowFocusRequester = previousShelf("favorites"),
                         nextRowFocusRequester = nextShelf("favorites"),
                         onOpen = { onOpenItem(it.id) },
                     )
+                    }
                                 }
                                 "recently_added" -> {
+                    Shelf("recent") {
                     MediaRow(
                         "Recently added",
                         state.hubs.recently_added,
                         posterWidth,
-                        resolutionPlacement = PosterResolutionPlacement.BelowArtwork,
+                        resolutionPlacement = resolutionPlacement,
+                        cardModifier = held("recent", "Recently added", state.hubs.recently_added),
+                        revealItem = theater?.reveal("recent"),
                         rowFocusRequester = shelfFocus["recent"],
                         previousRowFocusRequester = previousShelf("recent"),
                         nextRowFocusRequester = nextShelf("recent"),
                         onOpen = { onOpenItem(it.id) },
                     )
+                    }
                                 }
                                 "libraries" -> {
-                    if (state.libraries.isNotEmpty()) {
+                    // Encore keeps this choice in Settings alone, off the television.
+                    if (state.libraries.isNotEmpty() && !touch) {
+                        Shelf(GROUPING_KEY) {
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = side, vertical = 12.dp),
                             horizontalArrangement = Arrangement.End,
@@ -416,8 +478,9 @@ fun HomeScreen(
                                 options = HomeGrouping.entries,
                                 optionLabel = { it.label },
                                 onSelect = vm::setHomeGrouping,
+                                compact = theater != null,
                                 modifier = Modifier
-                                    .fillMaxWidth(if (formFactor == FormFactor.Compact) 1f else .32f)
+                                    .then(if (theater != null) Modifier else Modifier.fillMaxWidth(if (formFactor == FormFactor.Compact) 1f else .32f))
                                     .then(
                                         shelfFocus[GROUPING_KEY]
                                             ?.let { Modifier.focusRequester(it) } ?: Modifier,
@@ -428,21 +491,26 @@ fun HomeScreen(
                                     },
                             )
                         }
+                        }
                     }
 
                     collections.forEach { collection ->
                         val key = "collection-${collection.title}"
+                        Shelf(key) {
                         MediaRow(
                             title = collection.title,
                             remoteKey = "collection:" + collection.libraries.joinToString(",") { it.id.toString() },
                             items = collection.items,
                             posterWidth = posterWidth,
                             onViewAll = { onOpenCollection(collection.title, collection.libraries) },
+                            cardModifier = held(key, collection.title, collection.items),
+                            revealItem = theater?.reveal(key),
                             rowFocusRequester = shelfFocus[key],
                             previousRowFocusRequester = previousShelf(key),
                             nextRowFocusRequester = nextShelf(key),
                             onOpen = { onOpenItem(it.id) },
                         )
+                        }
                     }
                                 }
                                 else -> Unit
@@ -458,6 +526,49 @@ fun HomeScreen(
                             Text("Nothing here yet — add a library on your server.", color = Muted)
                         }
                     }
+                }
+                if (theater != null) {
+                    val opened = theater.arrivalShelf
+                    EncoreHome(
+                        state = theater,
+                        feature = feature,
+                        shelves = shelfFocus,
+                        arrivalIds = when (opened) {
+                            null, GROUPING_KEY -> emptyList()
+                            "continue" -> continueShelfItems
+                            "next" -> state.hubs.next_up
+                            "binging" -> state.binging?.let { binging -> binging.cards.mapNotNull { binging.shows[it.show] } }.orEmpty()
+                            "watchlist" -> state.watchlist
+                            "favorites" -> state.favorites
+                            "recent" -> state.hubs.recently_added
+                            else -> collections.firstOrNull { "collection-${it.title}" == opened }?.items
+                                ?: sections.filterIsInstance<HomeSection.CustomRow>().firstOrNull { "custom-${it.id}" == opened }?.row?.items.orEmpty()
+                        }.map { it.id },
+                        facts = { id -> vm.itemDetail(id).files.firstOrNull { it.available }?.let(::qualityFacts) },
+                        onPlay = { startOver -> feature?.let { if (startOver) onStartOverFeatured(it.item.id) else onPlayFeatured(it.item.id) } },
+                        onDetails = { feature?.let { onOpenItem(it.item.id) } },
+                        content = shelves,
+                    )
+                } else if (touch) EncoreTouchHome(refreshing = state.loading, onRefresh = vm::loadHome) {
+                    feature?.let {
+                        EncoreTouchFeature(
+                            it, onPlay = { onPlayFeatured(it.item.id) }, onDetails = { onOpenItem(it.item.id) },
+                            facts = { id -> vm.itemDetail(id).files.firstOrNull { file -> file.available }?.let(::qualityFacts) },
+                        )
+                    }
+                    shelves()
+                } else Column(
+                    Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 32.dp + LocalShellInsets.current.bottom)
+                ) {
+                    if (meridian || formFactor == FormFactor.Compact) {
+                        ((state.hubs.continue_watching.takeIf { "continue_watching" in builtIns })?.firstOrNull() ?: (state.hubs.recently_added.takeIf { "recently_added" in builtIns })?.firstOrNull())?.let { featured ->
+                            if (meridian) MeridianFeature(featured, side, featureFocus = featureFocus, onPlay = { onPlayFeatured(featured.id) }, onDetails = { onOpenItem(featured.id) })
+                            else CompactContinueHero(item = featured, side = side, onOpen = { onOpenItem(featured.id) })
+                        }
+                    }
+                    shelves()
                 }
             }
         }
@@ -711,3 +822,10 @@ private fun libraryKindOrder(kind: String): Int = when (kind) {
     "home" -> 3
     else -> Int.MAX_VALUE
 }
+
+/**
+ * Where Home's own rows put a poster's resolution. Encore has one place for it
+ * on every screen, the artwork's corner (ENCORE-DESIGN-CONTRACT.md §3).
+ */
+internal fun homeResolutionPlacement(layout: ViewerLayout): PosterResolutionPlacement =
+    if (layout == ViewerLayout.Encore) PosterResolutionPlacement.ArtworkOverlay else PosterResolutionPlacement.BelowArtwork

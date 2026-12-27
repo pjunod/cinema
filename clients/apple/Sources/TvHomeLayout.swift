@@ -37,7 +37,7 @@ enum TvHomeLayoutPolicy {
     }
 
     @MainActor
-    static func playbackContext(_ detail: ItemDetail) -> PlayContext? {
+    static func playbackContext(_ detail: ItemDetail, fromStart: Bool = false) -> PlayContext? {
         let item = detail.item
         guard item.isMovieOrEpisode || item.kind == "video" else { return nil }
         let position = item.watch?.positionMs ?? 0
@@ -45,7 +45,7 @@ enum TvHomeLayoutPolicy {
         let duration = file.durationMs ?? item.runtimeMs ?? 0
         return PlayContext(
             itemId: item.id, fileId: file.id,
-            startMs: AppModel.resumableStartMs(positionMs: position, durationMs: duration),
+            startMs: fromStart ? 0 : AppModel.resumableStartMs(positionMs: position, durationMs: duration),
             durationMs: duration, title: item.title, subtitle: item.showTitle,
             year: item.year, airDate: item.airDate, overview: item.overview
         )
@@ -57,6 +57,7 @@ final class HomeFeaturePresentation: ObservableObject {
     struct PlayRequest {
         let itemID: Int
         let capabilities: CapabilitySnapshot?
+        var fromStart = false
     }
 
     @Published var play: PlayContext?
@@ -66,8 +67,12 @@ final class HomeFeaturePresentation: ObservableObject {
     var requestedItemID: Int? { request?.itemID }
 
     func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?) {
+        requestPlay(itemID, capabilities: capabilities, fromStart: false)
+    }
+
+    func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?, fromStart: Bool) {
         guard !startsPlayback else { return }
-        request = PlayRequest(itemID: itemID, capabilities: capabilities)
+        request = PlayRequest(itemID: itemID, capabilities: capabilities, fromStart: fromStart)
     }
 
     func finishRequest() { request = nil }
@@ -166,7 +171,7 @@ struct TvTheaterHero: View {
             .padding(.top, 12)
         }
         .frame(maxWidth: 900, alignment: .leading)
-        .padding(.horizontal, screenHPad)
+        .pageMargin()
         .padding(.vertical, 36)
         .frame(maxWidth: .infinity, minHeight: standardTheater ? 540 : 360, alignment: .leading)
         .background {

@@ -1,6 +1,7 @@
 package tv.plurx.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -23,6 +24,12 @@ import tv.plurx.app.ui.components.safeDisplayInsets
 
 @Composable
 fun SharedLibrariesEntry(onOpen: () -> Unit) {
+    // Encore's accent names one action a page, and this is not it.
+    if (LocalEncoreTouch.current) return EncoreRow(
+        "Shared libraries", "Browse by source", onOpen, chevron = true,
+        modifier = Modifier.remoteAction("home:shared", "Shared libraries") { onOpen(); RemoteOutcome.Applied }
+            .padding(top = 8.dp).background(tv.plurx.app.ui.theme.Surface, MaterialTheme.shapes.medium),
+    )
     TextButton(modifier = Modifier.remoteAction("home:shared", "Shared libraries") { onOpen(); RemoteOutcome.Applied }, onClick = onOpen) { Text("Shared libraries · Browse by Source") }
 }
 
@@ -71,7 +78,7 @@ fun SharedLibrariesScreen(onBack: () -> Unit) {
     BackHandler(enabled = stack.size > 1) { back() }
     CompositionLocalProvider(LocalRemoteScope provides ownerScope) {
     Column(Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(20.dp)) {
-        TextButton(modifier = Modifier.remoteAction("shared:back", "Back") { back(); RemoteOutcome.Applied }, onClick = { back() }) { Text("Back") }
+        if (stack.size > 1 || !LocalTabRoot.current) TextButton(modifier = Modifier.remoteAction("shared:back", "Back") { back(); RemoteOutcome.Applied }, onClick = { back() }) { Text("Back") }
         when (val route = stack.last()) {
             SharedBrowseRoute.Sources -> SharedSourceGroups(onLibrary = { row -> push(SharedBrowseRoute.Library(row)) }, onContinue = { reference, row -> push(SharedBrowseRoute.Detail(reference, row)) })
             is SharedBrowseRoute.Library -> key(route) { SharedLibraryItems(route) { reference -> push(SharedBrowseRoute.Detail(reference, route.row)) } }
@@ -102,7 +109,7 @@ private fun SharedSourceGroups(onLibrary: (SharedLibraryRow) -> Boolean, onConti
     val groupKeys = remember { mutableStateMapOf<String, List<String>>() }
     SideEffect { val currentSources = groups.take(16384).map { it.first().identity.sourceId }.toSet(); groupKeys.keys.filter { it !in currentSources }.forEach { groupKeys.remove(it) } }
     val sourceList = androidx.compose.foundation.lazy.rememberLazyListState()
-    RemoteOrder((listOf("shared:back") + groups.flatMap { group -> groupKeys[group.first().identity.sourceId].orEmpty() + ("shared-source:" + group.first().identity.sourceId) } + "shared:sources-refresh").distinct().take(16384)) { key ->
+    RemoteOrder((listOfNotNull("shared:back".takeUnless { LocalTabRoot.current }) + groups.flatMap { group -> groupKeys[group.first().identity.sourceId].orEmpty() + ("shared-source:" + group.first().identity.sourceId) } + "shared:sources-refresh").distinct().take(16384)) { key ->
         val index = groups.indexOfFirst { group -> key == "shared-source:" + group.first().identity.sourceId || key in groupKeys[group.first().identity.sourceId].orEmpty() }
         val offset = 2 + (if (loading) 1 else 0) + (if (error != null) 1 else 0)
         val target = if (index >= 0) offset + index else if (key == "shared:sources-refresh") offset + groups.size + (if (!loading && error == null && assignments.isEmpty()) 1 else 0) else null
