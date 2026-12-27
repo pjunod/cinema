@@ -3299,6 +3299,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/browse.rs" = 1
 "crates/plurxd-http/src/http/chapter_thumbs.rs" = 1
 "crates/plurxd-http/src/http/cluster_operations.rs" = 1
+"crates/plurxd-http/src/http/cluster_operations/replacement.rs" = 4
 # +1: cluster_operations/tests.rs parks the runtime's only blocking thread to wedge the test Store; test-only, released by its sender.
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 10
 "crates/plurxd-http/src/http/comingsoon.rs" = 1
@@ -3395,7 +3396,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/https/admin.rs" = 2
 "crates/plurxd-http/src/https/transport.rs" = 7
 # The ownerless-attempt sweep waits for serving authority; background shutdown ends it.
-"crates/plurxd-http/src/lib.rs" = 69
+"crates/plurxd-http/src/lib.rs" = 70
 # The node starts one split TrueHD worker at a time under its working guard.
 "crates/plurxd-http/src/sharing.rs" = 6
 "crates/plurxd-http/src/sharing_host.rs" = 1
@@ -5427,6 +5428,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/cluster_features.rs" = 1
 # The outage's ownerless-attempt sweep has the inventory read's 2 s bound. It owns no worker.
 "crates/plurxd-http/src/http/cluster_operations.rs" = 16
+"crates/plurxd-http/src/http/cluster_operations/replacement.rs" = 8
 # One test bounds the ownerless sweep that its maintenance signal starts.
 # -2: the cluster status test proves its reads Store-free without a time limit.
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 16

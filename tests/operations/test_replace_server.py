@@ -78,7 +78,10 @@ class ReplaceServerCase(unittest.TestCase):
                 [sys.executable, str(root / "replace-server"), "--no-build", "--pull", "never"],
                 env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
                      "FAKE_DOCKER": str(root / "world"), "PLURX_REPLACE_ANYWAY": "", **environment},
-                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                # A suite started as a shell's background job ignores Ctrl-C,
+                # and its children inherit that.
+                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
             if interrupt:
                 asked = root / "world.calls"
                 while not (asked.exists() and "admit-replacement" in asked.read_text()):
