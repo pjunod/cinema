@@ -63,6 +63,7 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         let panel = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH %@", "playback-info-")).firstMatch
         XCTAssertTrue(panel.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertLessThanOrEqual(more.frame.maxY, app.frame.maxY, "Playback info moved the controls off the screen")
         remote.press(.menu)
         assertFocus(more, in: app, context: "Encore Playback info returns to More", timeout: 10)
     }
