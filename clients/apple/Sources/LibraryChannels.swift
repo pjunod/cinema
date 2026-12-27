@@ -842,6 +842,7 @@ final class LibraryChannelPlayerController: ObservableObject {
 struct LibraryChannelsView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var channelNavigation: RemoteNavigationCoordinator
+    @Environment(\.encoreLayout) private var encoreLayout
     @State private var channelOwner = UUID()
     @State private var channelCoverOwner = UUID()
     @StateObject private var controller = LibraryChannelPlayerController.shared
@@ -910,7 +911,7 @@ struct LibraryChannelsView: View {
                 }
                 #endif
             }
-            .padding()
+            .encorePagePadding()
         }
         #if os(tvOS)
         .buttonStyle(TVReadableButtonStyle(prominent: false))
@@ -921,6 +922,7 @@ struct LibraryChannelsView: View {
             ToolbarItem(placement: .primaryAction) {
                 Button { creating = true } label: { Label("Make a channel", systemImage: "plus") }
             }
+            EncoreProfileToolbarItem(encore: encoreLayout, root: .libraryChannels)
             #endif
         }
         .sheet(isPresented: $creating, onDismiss: { creationSeed = nil }) {

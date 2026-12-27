@@ -41,6 +41,7 @@ struct LibraryView: View {
     @State private var jumpGroups: [LibraryGroup] = []
     @State private var searchNonce = UUID()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.encoreLayout) private var encoreLayout
 
     init(collection: LibraryCollection) {
         self.collection = collection
@@ -124,6 +125,7 @@ struct LibraryView: View {
                     stateContent.padding(.bottom, 36)
                     #endif
                 }
+                .encorePageScroll()
                 .accessibilityIdentifier("library-results")
                 #if os(tvOS)
                 // Bound the results focus section to its viewport, so titles
@@ -134,7 +136,7 @@ struct LibraryView: View {
                 .refreshable { await load() }
                 #endif
             }
-            .padding(.horizontal, screenHPad)
+            .pageMargin()
             .background(Palette.bg.ignoresSafeArea())
             #if os(tvOS)
             .navigationTitle("")
@@ -219,7 +221,7 @@ struct LibraryView: View {
                         .buttonStyle(TVReadableButtonStyle(prominent: false, compact: true))
                 }
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, tvRowInset)
             .padding(.top, 8)
         }
         if let error {
@@ -230,7 +232,7 @@ struct LibraryView: View {
                 Button("Retry") { Task { await state.retry() } }
                     .buttonStyle(TVReadableButtonStyle(prominent: false, compact: true))
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, tvRowInset)
         }
     }
     #endif
@@ -335,7 +337,7 @@ struct LibraryView: View {
                                 .font(.system(size: 22, weight: .medium))
                                 .foregroundStyle(Palette.muted)
                         }
-                        .padding(.horizontal, 24)
+                        .padding(.horizontal, tvRowInset)
                         #else
                         HStack {
                             Text(group.label).font(.title2.bold()).accessibilityAddTraits(.isHeader)
@@ -383,13 +385,14 @@ struct LibraryView: View {
                             #if os(tvOS)
                             // Keep the lifted first/last card and its ring inside
                             // the horizontal viewport when focus restores to the last tile.
-                            .padding(.leading, 24)
+                            .padding(.leading, tvRowInset)
                             .padding(.trailing, 36)
                             .padding(.vertical, 16)
                             #else
                             .padding(.vertical, 12)
                             #endif
                         }
+                        .encoreRail()
                         .accessibilityIdentifier("library-row-\(group.id)")
                         // Each row is its own focus section: Down from any
                         // poster lands in the next row in one press, even when
@@ -440,6 +443,9 @@ struct LibraryView: View {
 
     private var remoteScope: String { "library:" + collection.id }
     #if os(tvOS)
+    /// Clearance for the focused card's ring inside a clipped row. Encore's
+    /// rows are not clipped at the sides, so they keep the page's one edge.
+    private var tvRowInset: CGFloat { encoreLayout ? 0 : 24 }
     /// A row shows its first 20 titles; a longer group ends in an "All <n>"
     /// tile, so opening the group costs at most 20 Right presses.
     static let tvRowCap = 20
@@ -662,12 +668,13 @@ private struct LibraryGroupView: View {
                         }
                     }
                 }
-                .padding(.horizontal, screenHPad)
+                .modifier(LibraryGroupInset())
                 .padding(.bottom, 36)
             }
+            .encorePageScroll()
             }
             #if os(tvOS)
-            .padding(.horizontal, screenHPad)
+            .pageMargin()
             #endif
             .onChange(of: navigation.focusRequestRevision) { _, _ in
                 let key = navigation.requestedFocus
@@ -719,6 +726,19 @@ private struct LibraryGroupView: View {
             if returningToTools { navigation.focusControl(scope: parentScope, key: "library:view") }
         }
         .task { await reload() }
+    }
+}
+
+/// The opened group sits beside its tools on television, where the page has
+/// already paid the margin once; the second inset is only the other layouts'.
+private struct LibraryGroupInset: ViewModifier {
+    @Environment(\.encoreLayout) private var encoreLayout
+    func body(content: Content) -> some View {
+        #if os(tvOS)
+        content.padding(.horizontal, encoreLayout ? 0 : screenHPad)
+        #else
+        content.pageMargin()
+        #endif
     }
 }
 

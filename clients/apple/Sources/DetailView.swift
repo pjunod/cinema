@@ -641,11 +641,25 @@ private extension EnvironmentValues {
 /// growing wider than the compact device that contains it.
 struct DetailBodyFrame<Content: View>: View {
     @Environment(\.detailViewportWidth) private var viewportWidth
+    @Environment(\.encoreLayout) private var encoreLayout
     @ViewBuilder let content: Content
+
+    private var keepsPageEdge: Bool {
+        #if os(tvOS)
+        encoreLayout
+        #else
+        false
+        #endif
+    }
 
     @ViewBuilder
     var body: some View {
-        if let viewportWidth {
+        if keepsPageEdge {
+            // Encore on television has one edge; a centred column has its own.
+            content
+                .frame(maxWidth: DetailLayoutMetrics.maximumBodyWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let viewportWidth {
             content
                 .frame(
                     width: DetailLayoutMetrics.bodyWidth(in: viewportWidth),
@@ -656,7 +670,7 @@ struct DetailBodyFrame<Content: View>: View {
             content
                 .frame(maxWidth: DetailLayoutMetrics.maximumBodyWidth, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.horizontal, screenHPad)
+                .pageMargin()
         }
     }
 }
@@ -1112,7 +1126,7 @@ struct DetailView: View {
         if let file, detail.item.isPlayable, !detail.item.isBook {
             if position > 3000 { keys.append("detail:start-over") }
             #if os(tvOS)
-            if model.layout == .marquee {
+            if model.layout.isMarqueeFamily {
                 // Marquee folds audio, subtitles and version into one line.
                 if Self.marqueeHasSelection(file, files: detail.files ?? []) { keys.append("detail:selection") }
             } else {
@@ -1173,7 +1187,7 @@ struct DetailView: View {
         case .about: openAbout(opener: "detail:more")
         case .version:
             if let detail {
-                openPreplayVersions(detail, opener: model.layout == .marquee && remoteChoiceOpener == "detail:selection" ? "detail:selection" : "detail:more")
+                openPreplayVersions(detail, opener: model.layout.isMarqueeFamily && remoteChoiceOpener == "detail:selection" ? "detail:selection" : "detail:more")
             }
         case .audio(let fileId), .subtitles(let fileId):
             if let file = detail?.files?.first(where: { $0.id == fileId }) {
@@ -1408,7 +1422,7 @@ struct DetailView: View {
     @ViewBuilder
     private func detailBody(_ detail: ItemDetail) -> some View {
         #if os(tvOS)
-        if model.layout == .marquee {
+        if model.layout.isMarqueeFamily {
             marqueeTVContent(detail)
         } else if Self.presentation(kind: detail.item.kind, compact: false) == .tvSeries {
             tvSeriesContent(detail)
@@ -1420,7 +1434,7 @@ struct DetailView: View {
             kind: detail.item.kind,
             compact: horizontalSizeClass == .compact
         ) {
-        case .calm where model.layout == .marquee && horizontalSizeClass == .compact && !detail.item.isBook:
+        case .calm where model.layout.isMarqueeFamily && horizontalSizeClass == .compact && !detail.item.isBook:
             marqueePhoneContent(detail)
         case .calm:
             calmContent(detail)
@@ -3896,7 +3910,7 @@ extension DetailView {
                     }
                 }
             }
-            .padding(.horizontal, screenHPad)
+            .pageMargin()
             .padding(.bottom, 32)
         }
     }

@@ -205,7 +205,7 @@ struct BingeStrip: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, screenHPad)
+            .pageMargin()
             .padding(.vertical, 8)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("binge:strip")
@@ -1176,23 +1176,24 @@ struct BingeRail: View {
                     #endif
                     .foregroundColor(Palette.onBg)
                     .accessibilityAddTraits(.isHeader)
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: spacing) {
                         ForEach(home.cards) { card in
                             cardView(card)
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                     #if os(tvOS)
                     .padding(.vertical, 28)
                     #endif
                 }
+                .encoreRail()
                 if let notice = home.notice {
                     Text(notice.text)
                         .font(.callout)
                         .foregroundStyle(notice.isError ? Palette.accent : Palette.onBg)
-                        .padding(.horizontal, screenHPad)
+                        .pageMargin()
                         .accessibilityIdentifier("binge-rail:message")
                 }
             }

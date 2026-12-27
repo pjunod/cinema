@@ -248,6 +248,7 @@ struct SettingsDisclosure<Content: View>: View {
 struct SettingsView: View {
     var category: TVSettingsCategory? = nil
     var entryRequest = 0
+    @Environment(\.encoreLayout) private var encoreLayout
     @FocusState private var focusedEntry: TVSettingsCategory?
     @FocusState private var focusedCategory: TVSettingsCategory?
     @State private var lastCategory = TVSettingsCategory.playback
@@ -348,6 +349,9 @@ struct SettingsView: View {
                     .buttonStyle(TVReadableButtonStyle(prominent: false))
                 }
                 .frame(width: 360)
+                // A list insets its rows by 20; Encore's column starts on the
+                // page's edge like everything else.
+                .padding(.leading, encoreLayout ? -EncoreMetrics.listInset : 0)
                 .focusScope(categoryFocus)
                 .focusSection()
                 .tvSettingsCategoryEntry { contentEntryRequest += 1 }
@@ -516,8 +520,8 @@ struct SettingsView: View {
                     }
                 }
                 } else {
-                    Text(model.layout == .marquee
-                         ? "Marquee provides its own Home. Your Standard Home choice is remembered."
+                    Text(model.layout.isMarqueeFamily
+                         ? "\(model.layout.label) provides its own Home. Your Standard Home choice is remembered."
                          : "Meridian provides its own featured Home. Your Standard Home choice is remembered.")
                         .foregroundStyle(Palette.muted)
                 }

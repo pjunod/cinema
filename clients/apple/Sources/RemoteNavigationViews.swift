@@ -272,8 +272,38 @@ enum RemoteChoicePanelMetrics {
     static let coveredDim: Double = 0.6
     #else
     static let rowSpacing: CGFloat = 12
+    static let minimumWidth: CGFloat = 460
+    static let maximumWidth: CGFloat = 640
+    /// Clear space either side of the card on a screen narrower than its
+    /// preferred width.
+    static let screenMargin: CGFloat = 16
+
+    /// The card's width in `available`: as wide as its longest row between the
+    /// two bounds, and never wider than the space it is drawn in.
+    static func width(ideal: CGFloat, available: CGFloat?) -> CGFloat {
+        let preferred = min(maximumWidth, max(minimumWidth, ideal))
+        guard let available, available.isFinite else { return preferred }
+        return min(preferred, max(0, available - 2 * screenMargin))
+    }
     #endif
 }
+
+#if os(iOS)
+/// Sizes the choice card to its content inside the container that holds it. A
+/// frame with a minimum width ignores its container, so a 460 pt card ran off
+/// both edges of a 393 pt phone.
+private struct RemoteChoicePanelBounds: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let card = subviews.first else { return .zero }
+        let width = RemoteChoicePanelMetrics.width(
+            ideal: card.sizeThatFits(.unspecified).width, available: proposal.width)
+        return CGSize(width: width, height: card.sizeThatFits(.init(width: width, height: proposal.height)).height)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: .init(bounds.size))
+    }
+}
+#endif
 
 /// Content for the shared native presentation rather than a system Menu/Picker. Both input sources invoke
 /// the same choice closures, and selected values remain accessible.
@@ -296,6 +326,7 @@ struct RemoteChoicePanel: View {
     #else
     /// Over video the card stays clear of the transport row beneath it.
     private var visibleRows: Int { backdrop == .video ? 8 : 11 }
+    @Environment(\.encoreLayout) private var encoreLayout
     #endif
     var body: some View {
         framedList
@@ -339,21 +370,48 @@ struct RemoteChoicePanel: View {
         }
         .environment(\.colorScheme, .dark)
         #else
-        Group {
+        if encoreLayout {
+            // The native sheet or popover is the card; this is its list.
+            EncoreChoiceList(title: title) {
+                ForEach(choices) { choice in choiceRow(choice) }
+            }
+        } else {
+            card
+        }
+        #endif
+    }
+
+    #if os(iOS)
+    private func choiceRow(_ choice: RemoteChoice) -> some View {
+        EncoreChoiceRow(label: choice.label, detail: choice.detail, selected: choice.selected, isLast: choice.id == choices.last?.id) {
+            navigation.performPhysicalAction { commit(choice) }
+        }
+        .focused($nativeChoice, equals: "choice:" + choice.id)
+        .id("choice:" + choice.id)
+        .accessibilityIdentifier("choice:" + choice.id)
+        .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
+            commit(choice)
+        }
+    }
+
+    private var card: some View {
+        RemoteChoicePanelBounds {
             if choices.count + 1 > visibleRows {
-                ScrollView { list }.frame(height: CGFloat(visibleRows) * 60 + 110)
+                ScrollView { list }.frame(maxHeight: CGFloat(visibleRows) * 60 + 110)
             } else {
-                list
+                // A short menu still outgrows a phone held sideways.
+                ViewThatFits(in: .vertical) {
+                    list
+                    ScrollView { list }
+                }
             }
         }
-        .frame(minWidth: 460, maxWidth: 640, alignment: .topLeading)
-        .fixedSize(horizontal: true, vertical: false)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Palette.outline, lineWidth: 1)
         }
-        #endif
     }
+    #endif
     private var list: some View {
         VStack(alignment: .leading, spacing: RemoteChoicePanelMetrics.rowSpacing) {
             Text(title)
@@ -453,9 +511,16 @@ struct RemoteChoicePanel: View {
         #endif
         enterPanel()
     }
+    /// Encore's sheet has no Close row; swiping or tapping outside closes it.
+    private var closeKeys: [String] {
+        #if os(iOS)
+        if encoreLayout { return [] }
+        #endif
+        return ["choice:close"]
+    }
     private func enterPanel() {
         navigation.enterChoicePanel(scope: scope,
-                                    keys: choices.map { "choice:" + $0.id } + ["choice:close"],
+                                    keys: choices.map { "choice:" + $0.id } + closeKeys,
                                     selected: choices.first(where: \.selected).map { "choice:" + $0.id })
     }
 }
@@ -526,9 +591,13 @@ extension EnvironmentValues {
 private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @Binding var isPresented: Bool
+    #if os(tvOS)
     @State private var token = UUID()
     @State private var presentedScope: String?
     @State private var modalIdentity: UUID?
+    #else
+    @Environment(\.encoreLayout) private var encoreLayout
+    #endif
     let scope: String
     let backdrop: RemoteChoiceBackdrop
     let onDismiss: () -> Void
@@ -562,7 +631,11 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
             .modifier(RemoteChoiceExitAdapter(navigation: navigation))
         }
         #else
-        content.overlay { if isPresented { panel() } }
+        content
+            .overlay { if isPresented && !encoreLayout { panel() } }
+            .encoreChoicePresentation(
+                isPresented: Binding(get: { isPresented && encoreLayout }, set: { if !$0 { isPresented = false } }),
+                scope: scope, onDismiss: onDismiss, panel: panel)
         #endif
     }
 }

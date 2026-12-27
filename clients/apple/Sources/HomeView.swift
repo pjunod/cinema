@@ -3,6 +3,9 @@ import SwiftUI
 enum HomeTab: Hashable {
     case home
     case libraries
+    /// Encore on television: the server's one movie and one show library.
+    case movies
+    case shows
     case liveTv
     case recordings
     case libraryChannels
@@ -21,7 +24,7 @@ extension HomeTab {
         case .liveTv: return features.liveTv
         case .recordings: return features.recordings
         case .libraryChannels: return features.libraryChannels
-        case .home, .libraries, .search, .downloads, .settings: return true
+        case .home, .libraries, .movies, .shows, .search, .downloads, .settings: return true
         }
     }
 
@@ -55,7 +58,9 @@ struct PhoneGearMenu: View {
     }
 
     var body: some View {
-        if PhoneGearMenu.isShown(model: model) {
+        if model.layout == .encore {
+            EncoreProfileButton(root: remoteNavigation.selectedTab)
+        } else if PhoneGearMenu.isShown(model: model) {
             Menu {
                 ForEach(destinations, id: \.self) { tab in
                     Button {
@@ -125,7 +130,15 @@ struct HomeView: View {
             .onChange(of: model.layout) { _, layout in
                 if navigationExpanded { remoteNavigation.closeModal() }
                 remoteNavigation.setViewerNavigationAvailable(layout == .meridian)
+                keepSelectionVisible()
             }
+            #if os(tvOS)
+            .onChange(of: model.encoreTelevisionTabs) { _, _ in keepSelectionVisible() }
+            .onChange(of: model.authenticationEpoch) { _, _ in model.hasSharedLibraries = nil }
+            .task(id: SharedLibraryQuestion(
+                asks: model.layout == .encore && model.phase == .ready && scenePhase == .active && model.features.sharedLibraries,
+                epoch: model.authenticationEpoch, identity: model.identityOrigin)) { await learnSharedLibraries() }
+            #endif
             .onChange(of: model.features) { _, _ in keepSelectionVisible() }
             .onChange(of: model.libraryCollections(grouping: .share)) { _, sources in
                 if case .collection(let old) = remoteNavigation.paths[.libraries]?.first,
@@ -141,7 +154,39 @@ struct HomeView: View {
     private func keepSelectionVisible() {
         let visible = selectedTab.visibleSelection(model.features)
         if visible != selectedTab { selectedTab = visible }
+        #if os(tvOS)
+        placeForLayout()
+        #endif
     }
+
+    #if os(tvOS)
+    /// Encore on television has Movies and Shows where the other layouts have
+    /// Libraries, and keeps Recordings and Channels inside Live TV. Moves the
+    /// viewer, with their history, to the tab that holds the same page.
+    private func placeForLayout() {
+        let old = EncoreNavigation.Placement(tab: selectedTab, paths: remoteNavigation.paths)
+        let new = EncoreNavigation.place(old, tabs: model.layout == .encore ? model.encoreTelevisionTabs : nil,
+                                         collection: model.collection(kind:))
+        if let view = new.liveView { remoteNavigation.requestedLiveView = view }
+        if new.paths != old.paths { remoteNavigation.paths = new.paths }
+        if new.tab != selectedTab { selectedTab = new.tab }
+    }
+
+    private struct SharedLibraryQuestion: Equatable { let asks: Bool, epoch: UInt64, identity: String }
+
+    private func learnSharedLibraries() async {
+        guard model.layout == .encore, model.phase == .ready, scenePhase == .active else { return }
+        guard model.features.sharedLibraries else { model.hasSharedLibraries = false; return }
+        do {
+            let client = try SharedLibraryClient()
+            let rows = try await client.assignments()
+            try client.requireCurrent()
+            model.hasSharedLibraries = !rows.isEmpty
+        } catch APIError.http(403), APIError.http(404) { model.hasSharedLibraries = false }
+        catch APIError.refused(let status, _, _, _) where status == 403 || status == 404 { model.hasSharedLibraries = false }
+        catch { /* Unknown stays unknown: the Libraries tab reaches everything. */ }
+    }
+    #endif
 
     /// Switches only to a tab that is shown; a request for a hidden one is
     /// ignored rather than flashed and then snapped back to Home.
@@ -150,12 +195,25 @@ struct HomeView: View {
         selectedTab = tab
     }
 
+    private var encoreLibraryTabs: [HomeTab] {
+        #if os(tvOS)
+        model.layout == .encore ? model.encoreTelevisionTabs.filter { $0 == .movies || $0 == .shows } : []
+        #else
+        []
+        #endif
+    }
+
+    /// Recordings on its own tab, or opened from Encore's profile button.
+    private var showsRecordings: Bool {
+        selectedTab == .recordings || remoteNavigation.paths[selectedTab]?.contains(.page(.recordings)) == true
+    }
+
     private var shell: some View {
         ViewerDestinationHost(
             selection: selectedTab, layout: model.layout, expanded: navigationExpanded,
             chromeFocusRequested: viewerNavigationFocusRequested,
             accessibilityNavigation: dynamicTypeSize.isAccessibilitySize,
-            visibleTabs: HomeTab.viewerTabs.filter { $0.isVisible(model.features) },
+            visibleTabs: HomeTab.viewerTabs.filter { $0.isVisible(model.features) } + encoreLibraryTabs,
             recordingsAttention: model.features.recordings ? (dvr.overview?.counts.attention ?? 0) : 0,
             selectionChanged: select,
             standardNavigationIsPushed: !(remoteNavigation.paths[selectedTab] ?? []).isEmpty || destinationRootVisible[selectedTab] == false,
@@ -176,13 +234,14 @@ struct HomeView: View {
         #if os(tvOS)
         // Marquee's TV rules for shared components (type floor, white focus);
         // false, the default, for every other layout.
-        .environment(\.marqueeTV, model.layout == .marquee)
+        .environment(\.marqueeTV, model.layout.isMarqueeFamily)
         #endif
+        .encoreEnvironment(model.layout == .encore)
         .background(Palette.bg.ignoresSafeArea())
         .task(id: dvrObservationIdentity) {
             guard scenePhase == .active, model.phase == .ready else { return }
             await dvr.observe(origin: model.origin, token: Session.shared.credentials.token,
-                              highFrequency: selectedTab == .liveTv || selectedTab == .recordings)
+                              highFrequency: selectedTab == .liveTv || showsRecordings)
         }
         .task { if model.phase == .ready && model.homeLoading { await model.loadHome() } }
         .onChange(of: scenePhase) { _, phase in
@@ -207,6 +266,7 @@ struct HomeView: View {
                     else if model.phase == .reconnectFailed { ReconnectView() }
                     else { HomeDashboard() }
                 case .libraries: LibrariesDashboard()
+                case .movies, .shows: EncoreLibraryRoot(tab: tab)
                 case .search: SearchView()
                 case .liveTv: LiveTvView(onLeave: { select(.home) })
                 case .recordings: DvrRecordingsRootView()
@@ -220,6 +280,9 @@ struct HomeView: View {
                     #endif
                 }
             }
+            #if os(iOS)
+            .toolbar { EncoreProfileToolbarItem(encore: model.layout == .encore && tab == .search, root: tab) }
+            #endif
             .appDestinations()
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("root-screen-" + tab.title)
@@ -280,7 +343,7 @@ struct HomeView: View {
     }
 
     private var dvrObservationIdentity: String {
-        "\(model.identityOrigin)|\(Session.shared.credentials.token ?? "signed-out")|\(scenePhase == .active)|\(model.phase)|\(selectedTab)"
+        "\(model.identityOrigin)|\(Session.shared.credentials.token ?? "signed-out")|\(scenePhase == .active)|\(model.phase)|\(selectedTab)|\(showsRecordings)"
     }
 
     private var recordingsTabLabel: String {
@@ -303,6 +366,7 @@ private struct AppDestinations: ViewModifier {
                 case .sharedLibraries: SharedLibrariesView().remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedLibrary(let library, let parent, let title): SharedLibraryItemsView(library: library, parent: parent, title: title).remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedItem(let reference, let library): SharedLibraryDetailView(reference: reference, library: library).remoteScope(RemoteNavigationCoordinator.routeScope(route))
+                case .page(let tab): EncorePushedPage(tab: tab)
                 }
             }
             .id(RemoteNavigationCoordinator.routeScope(route))
@@ -330,7 +394,7 @@ private struct HomeRecoveryRow: View {
                 .remoteControl(scope + ":retry", label: "Retry", observesPhysicalActivation: false, activate: retry)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, screenHPad)
+        .pageMargin()
         #if os(tvOS)
         .focusSection()
         #endif
@@ -363,7 +427,7 @@ private struct HomeDashboard: View {
         // Marquee composes its own Home (Continue Watching first), so the
         // Standard Home choice stays stored and unused while it is selected.
         let activeLayout = model.layout == .meridian ? TvHomeLayout.theater
-            : model.layout == .marquee ? TvHomeLayout.classic
+            : model.layout.isMarqueeFamily ? TvHomeLayout.classic
             : (TvHomeLayout(rawValue: tvHomeLayoutRaw) ?? .classic)
         #else
         let activeLayout = model.layout == .meridian ? TvHomeLayout.theater : .classic
@@ -455,7 +519,7 @@ private struct HomeDashboard: View {
         }
         #if os(tvOS)
         // Marquee rows run past the safe area to the screen edge.
-        .scrollClipDisabled(model.layout == .marquee)
+        .scrollClipDisabled(model.layout.isMarqueeFamily)
         #endif
         .background(Palette.bg.ignoresSafeArea())
         .task(id: featurePresentation.requestedItemID) {
@@ -561,7 +625,7 @@ private struct HomeDashboard: View {
             PhoneGearMenu().alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 10 }
             #endif
         }
-        .padding(.horizontal, screenHPad)
+        .pageMargin()
         .padding(.top, 16)
         .padding(.bottom, 8)
     }
@@ -587,13 +651,13 @@ private struct HomeDashboard: View {
         if model.layout == .standard && HomeLayoutPolicy.usesFeaturedHero, let featured {
             FeaturedHero(item: featured, compact: horizontalSizeClass == .compact)
                 #if os(tvOS)
-                .padding(.horizontal, screenHPad)
+                .pageMargin()
                 #endif
                 .padding(.bottom, 12)
         }
 
         #if os(tvOS)
-        if model.layout == .marquee {
+        if model.layout.isMarqueeFamily {
             MarqueeTVHomeRows(sections: HomeSectionOrder.sections(rows: model.homeRows),
                               continueWatching: continueWatchingItems) { section in
                 homeSection(section)
@@ -782,7 +846,7 @@ enum HomeLayoutPolicy {
     /// The shelf leaves out only what is drawn above it. Marquee's Home starts
     /// with Continue Watching and has no hero, so there the shelf holds it all.
     static func continueWatchingShelfItems(_ items: [Item], layout: ViewerLayout) -> [Item] {
-        guard layout != .marquee else { return items }
+        guard !layout.isMarqueeFamily else { return items }
         return usesFeaturedHero ? Array(items.dropFirst()) : items
     }
 
@@ -808,11 +872,11 @@ private struct LibrariesDashboard: View {
                         Spacer()
                         PhoneGearMenu()
                     }
-                    .padding(.horizontal, screenHPad).padding(.top, 8)
+                    .pageMargin().padding(.top, 8)
                 }
                 #endif
                 if model.features.sharedLibraries {
-                    SharedLibrariesEntry().padding(.horizontal, screenHPad).padding(.top, 12)
+                    SharedLibrariesEntry().pageMargin().padding(.top, 12)
                 }
                 if let error = model.homeError {
                     HomeRecoveryRow(error: error, scope: "libraries", returnFocus: "libraries:grouping")
@@ -883,7 +947,7 @@ private struct LibrariesDashboard: View {
 
     #if os(iOS)
     /// A phone's Libraries has its own title row, which carries the gear.
-    private var phoneTitled: Bool { PhoneGearMenu.isShown(model: model) }
+    private var phoneTitled: Bool { model.layout == .encore || PhoneGearMenu.isShown(model: model) }
     private var headingTitle: String { phoneTitled ? "On this server" : "Libraries" }
     #else
     private let headingTitle = "Libraries"
@@ -913,7 +977,7 @@ private struct LibrariesDashboard: View {
             #endif
 
         }
-        .padding(.horizontal, screenHPad)
+        .pageMargin()
         .padding(.top, 18)
     }
 }

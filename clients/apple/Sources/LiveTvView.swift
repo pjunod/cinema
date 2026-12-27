@@ -727,6 +727,9 @@ enum LiveTvBrowseView: String, CaseIterable, Identifiable {
     case list
     case guide
     case recordings
+    /// The library channels. Encore on Apple TV keeps them inside Live TV;
+    /// every other layout has a tab for them and never shows this view.
+    case channels
 
     var id: Self { self }
     var label: String {
@@ -734,6 +737,7 @@ enum LiveTvBrowseView: String, CaseIterable, Identifiable {
         case .list: return "On now"
         case .guide: return "Guide"
         case .recordings: return "Recordings"
+        case .channels: return "Channels"
         }
     }
 
@@ -743,12 +747,15 @@ enum LiveTvBrowseView: String, CaseIterable, Identifiable {
     private static let defaultsKey = "plurx.liveTvView"
 
     static func persisted(_ defaults: UserDefaults = .standard) -> Self {
-        guard let raw = defaults.string(forKey: defaultsKey), let view = Self(rawValue: raw)
+        guard let raw = defaults.string(forKey: defaultsKey), let view = Self(rawValue: raw),
+              view != .channels
         else { return .list }
         return view
     }
 
     func persist(_ defaults: UserDefaults = .standard) {
+        // Another layout could not draw it, so it is never the saved view.
+        guard self != .channels else { return }
         defaults.set(rawValue, forKey: Self.defaultsKey)
     }
 }
@@ -2054,6 +2061,7 @@ struct LiveTvView: View {
     @State private var tvFocusedChannelId: String?
     @State private var overlayGeneration = 0
     @State private var onScreen = false
+    @Environment(\.encoreLayout) private var encoreLayout
     /// A channel a local reminder's *Watch* action named while the app was
     /// elsewhere. Held until the lineup has loaded, because tuning a channel
     /// the page has never heard of does nothing at all.
@@ -2070,7 +2078,7 @@ struct LiveTvView: View {
     /// focus ran the page's toolbar bookkeeping.
     private enum FocusTarget: Hashable {
         // Page toolbar.
-        case channels, guide, recordings, favorites, search, layout, more, guideTime, captions
+        case channels, guide, recordings, libraryChannels, favorites, search, layout, more, guideTime, captions
         // The toolbar's picture sizes, and Full screen beside them.
         case pictureSmall, pictureMedium, pictureLarge, pictureFull
         // The detail region — the picture and the programme actions beside
@@ -2089,7 +2097,7 @@ struct LiveTvView: View {
 
         var isToolbar: Bool {
             switch self {
-            case .channels, .guide, .recordings, .favorites, .search, .layout, .more, .guideTime, .captions,
+            case .channels, .guide, .recordings, .libraryChannels, .favorites, .search, .layout, .more, .guideTime, .captions,
                  .pictureSmall, .pictureMedium, .pictureLarge, .pictureFull: true
             default: false
             }
@@ -2332,6 +2340,16 @@ struct LiveTvView: View {
 
     private func showStreamInfo() { showingInfo = true }
 
+    /// The page and the fullscreen cover both present the menu. Encore's is a
+    /// native sheet, which only the cover can show while it is up.
+    private var coverOwnsMenu: Bool {
+        #if os(iOS)
+        encoreLayout && fullscreen
+        #else
+        false
+        #endif
+    }
+
     var body: some View {
         GeometryReader { geometry in
           VStack(spacing: 0) {
@@ -2361,7 +2379,10 @@ struct LiveTvView: View {
             #endif
         }
         .padding(.horizontal, liveContentInset)
-        .padding(.bottom, liveContentInset)
+        .padding(.bottom, liveBottomInset)
+        #if os(tvOS)
+        .modifier(EncorePageEntry(encore: encoreLayout, focus: $focusedControl, view: currentViewTarget))
+        #endif
         // The status banner used to own a whole band above the content: a
         // three-line centred card, roughly 90 pt of the page. What is durable
         // about it — the channel count — is in the toolbar now, and the rest
@@ -2377,9 +2398,12 @@ struct LiveTvView: View {
         .background(Palette.bg)
         .remoteScope("live-tv")
         .remoteRestricted(showingSearch || showingInfo || showingMore || showingLayout || detail != nil || showingDvrActivity)
-        .remoteChoicePresentation(isPresented: Binding(get: { remoteMenu != nil }, set: { if !$0 { remoteMenu = nil } }), scope: "live-tv:" + (remoteMenu ?? "menu")) { liveRemoteMenu }
+        .remoteChoicePresentation(isPresented: Binding(get: { remoteMenu != nil && !coverOwnsMenu }, set: { if !$0 { remoteMenu = nil } }), scope: "live-tv:" + (remoteMenu ?? "menu")) { liveRemoteMenu }
         .onAppear { attachLiveRemote(); updateLiveRemoteOrder() }
         #if os(tvOS)
+        .onAppear(perform: takeRequestedView)
+        .onChange(of: remoteNavigation.requestedLiveView) { _, _ in takeRequestedView() }
+        .onChange(of: encoreLayout) { _, encore in if !encore && browse == .channels { browse = .list } }
         .task(id: remoteNavigation.focusRequestRevision) {
             guard remoteNavigation.activeScope == "live-tv" else { return }
             let target: FocusTarget
@@ -2501,6 +2525,8 @@ struct LiveTvView: View {
         // displaying nothing.
         .onChange(of: pictureInPicture.isActive) { _, active in
             if !active && !onScreen && live.playing { Task { await live.stop() } }
+            // Channels is on this page but has a picture of its own.
+            if !active && onScreen && browse == .channels && live.playing { Task { await live.stop() } }
         }
         #if os(tvOS)
         .onChange(of: focusedControl) { _, target in
@@ -2713,6 +2739,23 @@ struct LiveTvView: View {
     /// platform padding it always had.
     private var liveContentInset: CGFloat {
         #if os(tvOS)
+        // Encore's page starts at the safe area, like every other Encore page.
+        return encoreLayout ? 0 : 28
+        #else
+        return 0
+        #endif
+    }
+
+    private var statusInset: CGFloat {
+        #if os(tvOS)
+        return encoreLayout ? 0 : 12
+        #else
+        return 12
+        #endif
+    }
+
+    private var liveBottomInset: CGFloat {
+        #if os(tvOS)
         return 28
         #else
         return 0
@@ -2750,13 +2793,13 @@ struct LiveTvView: View {
     }
 
     @ViewBuilder private var statusLine: some View {
-        if let statusText {
+        if let statusText, browse != .channels {
             Text(statusText)
                 .font(LiveTvType.tertiary)
                 .foregroundStyle(Palette.muted)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12).padding(.vertical, 6)
+                .padding(.horizontal, statusInset).padding(.vertical, 6)
                 .background(Palette.surface.opacity(0.94))
                 .accessibilityIdentifier("live-tv-status")
         }
@@ -2944,11 +2987,21 @@ struct LiveTvView: View {
                     .focused($focusedControl, equals: .guide)
                 .modifier(toolbarInput(from: .guide))
                     .remoteControl("live:guide", label: "Guide", managesFocus: false) { browse = .guide }
+                if !encoreLayout || model.features.recordings {
                 segment(recordingsLabel, active: browse == .recordings) { showRecordings() }
                     .focused($focusedControl, equals: .recordings)
                 .modifier(toolbarInput(from: .recordings))
+                }
+                if encoreLayout && model.features.libraryChannels {
+                    segment(LiveTvBrowseView.channels.label, active: browse == .channels) { showLibraryChannels() }
+                        .focused($focusedControl, equals: .libraryChannels)
+                        .modifier(toolbarInput(from: .libraryChannels))
+                        .accessibilityIdentifier("live-view-channels")
+                }
             }
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Palette.outline, lineWidth: 1))
+            // The rest acts on the tuner's channels and guide.
+            if browse != .channels {
             Text(toolbarSummary).font(LiveTvType.secondary).foregroundStyle(Palette.muted).lineLimit(1)
                 .layoutPriority(-1)
             Spacer(minLength: 8)
@@ -2972,9 +3025,10 @@ struct LiveTvView: View {
             .focusEffectDisabled()
             .focused($focusedControl, equals: .more)
                 .modifier(toolbarInput(from: .more))
+            } else { Spacer(minLength: 0) }
         }
         .frame(height: 48)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, encoreLayout ? 0 : 12)
         #else
         // The three views are always on show, as on the television: the guide
         // and the recordings are pages of this screen, not panels over it.
@@ -3026,10 +3080,31 @@ struct LiveTvView: View {
     }
 
     #if os(tvOS)
+    /// The segment of the view on show.
+    private var currentViewTarget: FocusTarget {
+        switch browse {
+        case .list: return .channels
+        case .guide: return .guide
+        case .recordings: return .recordings
+        case .channels: return .libraryChannels
+        }
+    }
+
+    /// Under Encore, coming down from the top bar lands on the view that is
+    /// open, even where no button is straight below the tab.
+    private struct EncorePageEntry: ViewModifier {
+        let encore: Bool
+        let focus: FocusState<FocusTarget?>.Binding
+        let view: FocusTarget
+        func body(content: Content) -> some View {
+            if encore { content.focusSection().defaultFocus(focus, view, priority: .userInitiated) } else { content }
+        }
+    }
+
     /// The picture has a size only while there is one and the page draws it
     /// beside its content: not on Recordings, nor where the guide lies over it.
     private var showsPictureSizes: Bool {
-        holdsPicture && browse != .recordings && tvLayout.presented != .guideOverlay
+        holdsPicture && browse != .recordings && browse != .channels && tvLayout.presented != .guideOverlay
     }
 
     /// Small, Medium and Large resize the picture where it is; Full is the
@@ -3143,6 +3218,30 @@ struct LiveTvView: View {
         }
         return nil
     }
+
+    #if os(tvOS)
+    /// Library channels have a player of their own, so opening them gives the
+    /// tuner back exactly as leaving the Live TV tab does.
+    private func showLibraryChannels() {
+        guard browse != .channels else { return }
+        if mayRelease { Task { await live.stop() } }
+        lastToolbarFocus = .libraryChannels
+        browse = .channels
+        cancelBrowseFocusRestoration()
+        focusedChannelId = nil
+    }
+
+    /// Recordings or Channels asked for from outside this page.
+    private func takeRequestedView() {
+        guard encoreLayout, let requested = remoteNavigation.requestedLiveView else { return }
+        remoteNavigation.requestedLiveView = nil
+        switch requested {
+        case .recordings: showRecordings()
+        case .channels: showLibraryChannels()
+        case .list, .guide: browse = requested
+        }
+    }
+    #endif
 
     private func showRecordings() {
         browse = .recordings
@@ -3345,6 +3444,7 @@ struct LiveTvView: View {
                 Image(systemName: "ellipsis.circle")
             }
         }
+        EncoreProfileToolbarItem(encore: encoreLayout, root: .liveTv)
     }
     #endif
 
@@ -3364,7 +3464,7 @@ struct LiveTvView: View {
 
     @ViewBuilder private var browseContent: some View {
         switch browse {
-        case .recordings:
+        case .recordings, .channels:
             DvrRecordingsPanel(dvr: dvr, now: now)
                 .padding(.horizontal, 12)
         case .list:
@@ -3397,7 +3497,7 @@ struct LiveTvView: View {
     /// content. Nothing here is a sheet.
     @ViewBuilder private func tabletBrowseRegion(in geometry: GeometryProxy) -> some View {
         switch browse {
-        case .recordings:
+        case .recordings, .channels:
             // The picture stays while a channel plays: taking it away left
             // the sound and the tuner running with nothing to look at.
             VStack(spacing: 12) {
@@ -3612,6 +3712,12 @@ struct LiveTvView: View {
         let contentWidth = max(640, Double(geometry.size.width) - 2 * Double(liveContentInset))
         let contentHeight = max(320, Double(geometry.size.height) - 48 - 20)
         switch tvLayout.presented {
+        case _ where browse == .channels:
+            // The Channels screen as it is; its look here is a later stage.
+            LibraryChannelsView()
+                // Its first control is at the far right: without this, Down
+                // from the segments at the left finds nothing.
+                .focusSection()
         case _ where browse == .recordings:
             // Full width, and under the toolbar rather than beside a picture:
             // a schedule is a list of rows with long titles and long reasons,
@@ -4159,6 +4265,8 @@ struct LiveTvView: View {
         case .list:
             if let watching = live.watching?.id { tvFocusedChannelId = watching }
             requestChannelFocus()
+        case .channels:
+            break // Its own player, its own way back.
         case .recordings:
             // A schedule page has no row to return to; the engine's own
             // restoration is as good as anything the page could name.

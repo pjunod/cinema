@@ -1522,7 +1522,7 @@ struct PlayerView: View {
     /// the same title, pills and the method label the controller already holds.
     private var marqueeChrome: Bool {
         #if os(tvOS)
-        model.layout == .marquee
+        model.layout.isMarqueeFamily
         #else
         false
         #endif

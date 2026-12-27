@@ -59,4 +59,46 @@ are built.
 
 ## 2. Apple TV
 
-Written by the Apple task.
+The shell and the Live TV views are in place; the screens follow, each adding
+its own map here. Until then a screen keeps its Marquee map.
+
+### 2.1 Top bar
+
+Source: `MarqueeTVTopBar` in `clients/apple/Sources/Marquee.swift`, with the
+tabs from `EncoreNavigation.televisionTabs`.
+
+```
+┌ cinema ────── [ Home | Movies | Shows | Live TV | Search ] ────── (gear) ┐
+└ or, with any other or any shared library ─ [ Home | Libraries | Live TV | Search ] ┘
+```
+
+- **Arrival:** focus belongs to the page. The bar takes it only when the page
+  has nothing to focus.
+- **Left / Right:** walk the tabs. Right from Search reaches Settings; Left
+  from Settings returns to the pill.
+- **Up from the page:** the tab the viewer is on, wherever the focused control
+  was (ATV-09).
+- **Down:** the page's own entry point.
+- **Select:** opens the tab and moves focus into its page. Moving focus along
+  the tabs opens nothing.
+- **On a pushed page** the bar is gone and the page has the full height. Back
+  pops the page and the bar returns.
+
+### 2.2 Live TV views
+
+Source: `liveToolbar` in `clients/apple/Sources/LiveTvView.swift`.
+
+```
+[ On now | Guide | Recordings | Channels ]        [Search] [Guide time] [More]
+```
+
+- **Arrival, from the tab by Select or Down:** the segment of the open view.
+- **Left / Right:** walk the views, then the tools. On Channels the tools are
+  not shown: they act on the tuner's channels.
+- **Select on Recordings or Channels:** opens the view and keeps focus on its
+  segment. **On now** and **Guide** move focus into their list or grid.
+- **Down:** the open view, from any segment. **Up from its first row:** the
+  last segment or tool used.
+- **Up from the segments:** the Live TV tab.
+- **Recordings or Channels asked for elsewhere** (a deep link, the phone
+  remote): Live TV opens on that view.
