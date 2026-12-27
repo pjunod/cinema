@@ -193,6 +193,7 @@ struct EncoreTouchMessage: View {
             Text(title).font(.title3.bold()).foregroundStyle(Palette.onBg)
             if let detail { Text(detail).font(.subheadline).foregroundStyle(Palette.muted) }
             Button(button, action: action).buttonStyle(EncoreButtonStyle(fills: false)).padding(.top, 8)
+                .remoteControl("message:action", label: button, activate: action)
         }
         .multilineTextAlignment(.center)
         .frame(maxWidth: 420)

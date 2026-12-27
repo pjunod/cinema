@@ -349,6 +349,39 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertEqual(screen.navigation.paths[.home], [.item(302)])
     }
 
+    /// Another season that cannot be read says so, and can be asked for again.
+    func testASeasonThatCannotBeReadCanBeAskedForAgain() throws {
+        serveTitles()
+        let screen = try show(model: fixtureModel(), path: [.item(302)])
+        wait("Season 2 is listed") { self.controls(screen)["detail:children:item:70"] != nil }
+        let answer = EncoreTouchHTTP.routes.removeValue(forKey: "/items/301")
+        press("detail:season:301", on: screen)
+        wait("The page offers another try") { self.controls(screen)["message:action"] != nil }
+        EncoreTouchHTTP.routes["/items/301"] = answer
+        press("message:action", on: screen)
+        wait("Season 1's episode is listed") { self.controls(screen)["detail:children:item:61"] != nil }
+        XCTAssertNil(controls(screen)["message:action"])
+    }
+
+    /// Marking the next episode watched moves the show's button to the one
+    /// after it, and leaves the season that is open where it is.
+    func testMarkingAnEpisodeWatchedMovesTheShowsPlayButton() throws {
+        serveTitles()
+        for episode in Self.episodes {
+            serve(ItemDetail(item: episode, files: [Self.file(episode.id + 1000)], ancestors: [Self.show, Self.season(2, episodes: 8, watched: 3)]),
+                  at: "/items/\(episode.id)")
+        }
+        serve(ItemDetail(item: Self.pilot, files: [Self.file(1061)]), at: "/items/61")
+        let screen = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(300)])
+        wait("The button names the episode being watched") { self.controls(screen)["detail:play"]?.label.contains("E4") == true }
+        var episodes = Self.episodes
+        episodes[3].watch = Watch(positionMs: 0, durationMs: 3_120_000, watched: true)
+        serve(ItemDetail(item: Self.season(2, episodes: 8, watched: 4), children: episodes, ancestors: [Self.show]), at: "/items/302")
+        screen.model.publishTitleChange(episodes[3])
+        wait("The button names the next episode") { self.controls(screen)["detail:play"]?.label.contains("E5") == true }
+        wait("The season stays open") { self.controls(screen)["detail:children:item:71"] != nil }
+    }
+
     func testAShowOpensOnTheSeasonWithTheNextEpisode() {
         let seasons = [Self.season(0, episodes: 2, watched: 0), Self.season(1, episodes: 8, watched: 8), Self.season(2, episodes: 8, watched: 3), Self.season(3, episodes: 6, watched: 0)]
         let next = PlayContext(itemId: 1, fileId: 1, startMs: 0, durationMs: 1, title: "x", subtitle: "Harbor Lights  ·  S3 E1")

@@ -970,6 +970,9 @@ struct DetailView: View {
             // Taken before anything can fail or be cancelled: a request that
             // could not play now must not play when the title is next opened.
             let playsOnArrival = remoteNavigation.consumePlaybackRequest(itemId)
+            #if os(iOS)
+            if detail?.item.kind == "season" { seasonFailed = false }
+            #endif
             do {
                 #if os(tvOS)
                 let authorizationGeneration = Session.shared.playbackAuthorization.generation
@@ -1032,6 +1035,11 @@ struct DetailView: View {
                 #endif
             } catch {
                 loadError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                #if os(iOS)
+                // Another season was picked on a season's page: the page stays,
+                // and its list says why there is nothing in it.
+                if !Task.isCancelled, detail?.item.kind == "season" { seasonFailed = true }
+                #endif
             }
         }
         .task(id: PictureTaskKey(fileId: pictureTarget, tick: pictureTick)) {
@@ -3030,14 +3038,20 @@ struct DetailView: View {
     /// A title in one of this page's rows was marked from its card. The page's
     /// own progress and next episode come from those titles, so read it again.
     private func refreshAfterChange(to changed: Item) async {
-        #if os(iOS)
-        if let open = season?.children, open.contains(where: { $0.id == changed.id }) {
-            season?.children = open.applyingReaderState(of: changed)
+        // Encore lists a season's episodes on the pages of its show and of each
+        // episode.
+        let inSeason = season?.children?.contains { $0.id == changed.id } == true
+        if inSeason {
+            season?.children = season?.children?.applyingReaderState(of: changed)
+            #if os(iOS)
+            // The next episode may be in another season; this one stays open.
+            if detail?.item.kind == "show", pickedSeason == nil { pickedSeason = season?.item.id }
             seasonAttempt += 1
+            #endif
         }
-        #endif
         guard let shown = detail, shown.item.id != changed.id,
-              ((shown.children ?? []) + (shown.editions ?? [])).contains(where: { $0.id == changed.id }) else { return }
+              (inSeason && shown.item.kind == "show")
+                || ((shown.children ?? []) + (shown.editions ?? [])).contains(where: { $0.id == changed.id }) else { return }
         detail?.children = shown.children?.applyingReaderState(of: changed)
         detail?.editions = shown.editions?.applyingReaderState(of: changed)
         guard let loaded = try? await model.itemDetail(shown.item.id), detail?.item.id == loaded.item.id else { return }
@@ -4294,6 +4308,11 @@ extension DetailView {
         }
     }
 
+    /// A season's page is that season; on a show's page it is one part.
+    private func retrySeason(_ detail: ItemDetail) {
+        if detail.item.kind == "season" { loadAttempt += 1 } else { seasonAttempt += 1 }
+    }
+
     // MARK: Pinned controls
 
     /// Back, and on a phone More, stay over the page as it scrolls.
@@ -4575,7 +4594,7 @@ extension DetailView {
                 bingeStrip(detail)
                 EncoreSeasonBrowser(seasons: encoreSeasons(detail), selected: item.kind == "season" ? shownItemId : seasonToShow,
                                     episodes: encoreEpisodes(detail), failed: seasonFailed, badge: bingeEpisodeBadge,
-                                    pick: { pickedSeason = $0 }, openPicker: { openSeasonPicker(detail) }, retry: { seasonAttempt += 1 })
+                                    pick: { pickedSeason = $0 }, openPicker: { openSeasonPicker(detail) }, retry: { retrySeason(detail) })
             } else if let season, let episodes = season.children, !episodes.isEmpty {
                 EncoreEpisodeShelf(season: season.item, episodes: episodes, current: item.id, badge: bingeEpisodeBadge)
             }

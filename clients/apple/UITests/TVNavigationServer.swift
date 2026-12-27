@@ -34,6 +34,7 @@ final class TVNavigationServer: @unchecked Sendable {
     private var requestCounts: [String: Int] = [:]
     /// The reader state of movie 1, as the long-press menu changes it.
     private var movieWatched = false
+    private var episodesWatched: Set<Int> = [701, 702, 703]
     private var movieListed = false
     private let epoch = Int64(Date().timeIntervalSince1970 * 1000)
     // Stay beyond the 240-second native case budget, including authentication and focus setup.
@@ -145,6 +146,7 @@ final class TVNavigationServer: @unchecked Sendable {
             case "POST /api/v1/items/1/unscrobble": self.movieWatched = false
             case "PUT /api/v1/items/1/watchlist": self.movieListed = true
             case "DELETE /api/v1/items/1/watchlist": self.movieListed = false
+            case "POST /api/v1/items/704/scrobble": self.episodesWatched.insert(704)
             default: break
             }
             let body = self.response(path, requestBody: requestBody)
@@ -422,7 +424,7 @@ final class TVNavigationServer: @unchecked Sendable {
                 "show_title": "The Lantern Keepers", "season_number": 2, "episode_number": index + 1, "year": 2024,
                 "runtime_ms": duration, "resolution": 2160, "overview": Self.showcaseSynopsis,
                 "backdrop": "/api/v1/images/showcase-0-backdrop.png",
-                "watch": ["watched": index < 3, "position_ms": position, "duration_ms": duration]]
+                "watch": ["watched": episodesWatched.contains(701 + index), "position_ms": position, "duration_ms": duration]]
     }
 
     private func showcaseFilm(_ index: Int) -> [String: Any] {
@@ -458,6 +460,7 @@ final class TVNavigationServer: @unchecked Sendable {
         let season: [String: Any] = ["id": 700, "library_id": 2, "parent_id": 699, "kind": "season", "title": "Season 2", "season_number": 2,
                                      "child_count": Self.showcaseEpisodes.count]
         if path == "/api/v1/shared/libraries" { return ["libraries": []] }
+        if path == "/api/v1/items/704/scrobble" { return ["ok": true, "updated": 1] }
         if path == "/api/v1/hubs" {
             return ["continue_watching": [showcaseEpisode(3)] + (0..<4).map(showcaseFilm),
                     "next_up": [], "recently_added": (0..<Self.showcaseRecent).map(showcaseFilm)]
