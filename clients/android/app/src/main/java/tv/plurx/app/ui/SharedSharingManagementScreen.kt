@@ -129,7 +129,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                     val result = client.invite(selection); client.requireCurrent()
                     if (secrets.snapshot() != null) {
                         invitationId = result.id
-                        if (secrets.accepts(requested.revision)) secrets.edit(invitation = result.invitation)
+                        if (secrets.accepts(requested.revision)) secrets.edit(invitation = result.invitation, packedQr = result.invitation_qr)
                         message = "Invitation created. Compare recipient pairing codes before approval. A newer edit is preserved."
                     }
                 }

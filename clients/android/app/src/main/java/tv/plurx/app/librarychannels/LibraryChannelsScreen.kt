@@ -77,6 +77,7 @@ import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.player.HdrPicture
 import java.text.DateFormat
 import java.util.Date
 
@@ -190,6 +191,7 @@ private fun LibraryChannelPlayerPane(
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black)) {
+            HdrPicture(controller.player)
             AndroidView(
                 factory = { context ->
                     PlayerView(context).apply {

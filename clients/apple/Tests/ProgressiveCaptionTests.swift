@@ -683,6 +683,187 @@ final class ProgressiveCaptionTests: XCTestCase {
         for outcome in ["queued","queued-failure","newer-off"] { try await burnHandoff(outcome) }
     }
 
+    private enum EarlyChoiceOutcome {
+        case attached, burnedDefault, attachedNotReady, retried, seek, off, stopped, failed, external, laterReopen
+    }
+
+    /// AI captions chosen before the title's first open has settled.
+    private func chooseBeforeFirstAttach(_ outcome: EarlyChoiceOutcome) async throws {
+        let decoder = JSONDecoder()
+        let decision = try decoder.decode(Decision.self, from: Data("""
+        {"fileId":7,"method":"transcode","playUrl":"/not-fetched","source":{"height":1080,"durationMs":120000},
+         "audio":[{"index":2,"codec":"aac","default":true}],
+         "subtitles":[{"index":0,"codec":"ass","language":"en","default":false,"forced":false,"text":true,"native":false}],"ladder":[]}
+        """.utf8))
+        let caps = Caps.snapshot(displayPeak: .auto).document
+        let player = outcome == .seek ? CaptionSeekHandoffPlayer() : CaptionHandoffPlayer()
+        var starts = 0, burns: [Int?] = []
+        var held: CheckedContinuation<Void, Error>?
+        var readyCalls = 0
+        let burnsDefault = outcome == .burnedDefault || outcome == .attachedNotReady
+        let moveClock: @MainActor (AVPlayer, Int) async -> Bool = { player, ms in
+            (player.currentItem as? CaptionHandoffItem)?.time = CMTime(value: Int64(ms), timescale: 1000)
+            return true
+        }
+        let controller = PlayerController(
+            player: player, makePlayerItem: { _ in CaptionHandoffItem(asset: AVMutableComposition()) },
+            requestPlaybackDecision: { _, _, _, _ in (decision, caps) },
+            mediaSelectionPreparation: .init(native: { _, _, _ in
+                .init(hasSubtitleOptions: false, apply: { true })
+            }, audio: { _, _ in nil }),
+            itemPreparation: .init(ready: { _, _ in
+                readyCalls += 1
+                if outcome == .attachedNotReady, readyCalls == 1 {
+                    try await withCheckedThrowingContinuation { held = $0 }
+                }
+            }, seek: moveClock), nativeSeek: moveClock,
+            releaseHlsSession: { _, _ in }, prepareGrowingPlaylist: { _ in },
+            requestHlsSession: { _, _, body in
+                starts += 1
+                burns.append(body.subtitleBurn)
+                let id = "s\(starts)"
+                if outcome == .retried, starts == 1 { throw URLError(.badServerResponse) }
+                if starts == (outcome == .retried ? 2 : 1), outcome != .attachedNotReady {
+                    try await withCheckedThrowingContinuation { held = $0 }
+                }
+                return try decoder.decode(HlsStart.self, from: Data("""
+                {"sessionId":"\(id)","playlistUrl":"/hls/\(id)/index.m3u8","mediaOriginMs":0,"durationMs":120000,"vod":true}
+                """.utf8))
+            },
+            requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) }
+        )
+        let captions = controller.progressiveCaptions
+        captionOwners.append(captions)
+        let playbackTransport = try XCTUnwrap(transport)
+        let model = AppModel(startServices: false, makeAPI: { _ in
+            PlurxAPI(origin: "https://captions.test", testTransport: playbackTransport)
+        })
+        // Stopping past zero writes the final progress; the transport has to
+        // outlive that request.
+        addTeardownBlock { @MainActor in
+            held?.resume(throwing: CancellationError())
+            held = nil
+            if outcome != .seek { (player.currentItem as? CaptionHandoffItem)?.time = .zero }
+            let position = controller.positionForPlaybackStop()
+            withExtendedLifetime(model) { controller.stop() }
+            guard position > 0 else { return }
+            try await self.eventually { !self.fixture.completedProgress.isEmpty }
+        }
+        controller.start(
+            model: model, itemId: 7, fileId: 7, startMs: 0, durationMs: 120000, title: "Early choice",
+            selection: PrePlaySelection(
+                audioIndex: 2, subtitleIndex: burnsDefault ? 0 : PrePlaySelection.subtitleOff
+            )
+        )
+        if outcome == .retried {
+            try await eventually { controller.isPlaybackBlocked }
+            controller.retryAfterPlaybackFailure()
+        }
+        try await eventually { held != nil && captions.aiOptions?.canStart == true }
+        XCTAssertEqual(player.currentItem != nil, outcome == .attachedNotReady)
+        func posts() -> Int {
+            fixture.captured.count { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/ai-subtitles") == true }
+        }
+        func sawFailedRemoval() -> Bool {
+            controller.surface.surface.detail?.contains("subtitle removal did not attach") == true
+        }
+
+        controller.selectAISubtitles()
+        // Long enough for an immediate refusal to have settled.
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(captions.selected)
+        XCTAssertEqual(posts(), 0)
+        XCTAssertFalse(sawFailedRemoval(), "A stream that has not attached yet is not a failed removal")
+        XCTAssertTrue(controller.progressiveCaptionOutputSelected, "The choice stays pending until the stream attaches")
+
+        if outcome == .seek { controller.seek(toMs: 65_000) }
+        if outcome == .off { controller.selectSubtitle(nil) }
+        if outcome == .stopped { controller.stop() }
+        if outcome == .external { player.simulatedExternalPlayback = true }
+        let release = try XCTUnwrap(held)
+        held = nil
+        if outcome == .failed { release.resume(throwing: URLError(.badServerResponse)) } else { release.resume() }
+
+        switch outcome {
+        case .attached, .burnedDefault, .attachedNotReady, .retried, .seek, .laterReopen:
+            try await eventually { captions.selected && posts() == 1 }
+            XCTAssertNil(controller.selectedSubtitle)
+            XCTAssertFalse(player.allowsExternalPlayback)
+            XCTAssertFalse(sawFailedRemoval())
+            if burnsDefault {
+                XCTAssertEqual(burns, [0, nil], "Captions start only once the burned subtitle has left the picture")
+            }
+            if outcome == .seek {
+                try await eventually { abs(player.currentTime().seconds - 65) < 0.1 }
+            }
+            if outcome == .laterReopen {
+                let incumbent = player.currentItem
+                controller.selectQuality(720)
+                try await eventually { player.currentItem !== incumbent && !controller.isChangingStream }
+                XCTAssertTrue(captions.selected)
+                XCTAssertEqual(posts(), 1, "A later stream change cannot replay the choice")
+            }
+        case .off, .external:
+            try await eventually { player.currentItem != nil && !controller.isChangingStream
+                && !controller.progressiveCaptionOutputSelected }
+            await controller.loadingTask?.value
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertFalse(captions.selected)
+            XCTAssertEqual(posts(), 0)
+            if outcome == .external {
+                XCTAssertEqual(controller.surface.surface.detail,
+                               "Return playback to this device to show progressive captions.")
+            }
+        case .stopped, .failed:
+            try await eventually { !controller.progressiveCaptionOutputSelected }
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(captions.selected)
+            XCTAssertEqual(posts(), 0)
+            XCTAssertFalse(sawFailedRemoval())
+            if outcome == .failed { XCTAssertTrue(controller.isPlaybackBlocked, "The playback failure stays on screen") }
+        }
+    }
+
+    func testAIChoiceBeforeFirstAttachStartsOnceStreamAttaches() async throws {
+        try await chooseBeforeFirstAttach(.attached)
+    }
+
+    func testAIChoiceBeforeFirstAttachWaitsForBurnedDefaultToLeave() async throws {
+        try await chooseBeforeFirstAttach(.burnedDefault)
+    }
+
+    func testAIChoiceWhileFirstStreamIsNotReadyWaitsForBurnedDefaultToLeave() async throws {
+        try await chooseBeforeFirstAttach(.attachedNotReady)
+    }
+
+    func testAIChoiceDuringARetriedFirstOpenStartsOnceStreamAttaches() async throws {
+        try await chooseBeforeFirstAttach(.retried)
+    }
+
+    func testAIChoiceBeforeFirstAttachSurvivesASeek() async throws {
+        try await chooseBeforeFirstAttach(.seek)
+    }
+
+    func testAIChoiceBeforeFirstAttachIsNotReplayedByALaterReopen() async throws {
+        try await chooseBeforeFirstAttach(.laterReopen)
+    }
+
+    func testAIChoiceBeforeFirstAttachYieldsToOff() async throws {
+        try await chooseBeforeFirstAttach(.off)
+    }
+
+    func testAIChoiceBeforeFirstAttachEndsWithThePlayback() async throws {
+        try await chooseBeforeFirstAttach(.stopped)
+    }
+
+    func testAIChoiceBeforeFirstAttachLeavesAFailedOpenOnScreen() async throws {
+        try await chooseBeforeFirstAttach(.failed)
+    }
+
+    func testAIChoiceBeforeFirstAttachRefusesExternalPlayback() async throws {
+        try await chooseBeforeFirstAttach(.external)
+    }
+
     private func switchFromGeneratedCaptions(
         to index: Int, externalPlayback: Bool = false, refusedWith notice: String? = nil
     ) async throws {

@@ -102,6 +102,32 @@ test("names never guess: unknown people are counted, known ones named", () => {
   assert.equal(m.bingeJoinNames(["a", "b", "c"]), "a, b and c");
 });
 
+test("a rail card says what the plan waits for, else its state, and who is watching along", () => {
+  assert.equal(m.bingeRailLine(fixture("show-waiting-group")), "Waiting for sam to catch up");
+  assert.equal(m.bingeRailLine(fixture("show-member-active")), "Binging · keeping 3 episodes ready");
+  assert.equal(m.bingeRailLine(fixture("show-pending-approval")), expected.shows["show-pending-approval"].state_line, "the approver is named");
+  assert.equal(m.bingeRailLine(fixture("show-declined")), "This binge was declined", "not the reason alone");
+  const person = (user_id, user, state) => ({user_id, user, state});
+  const plan = {members: [person(2, "mia", "active"), person(3, "sam", "active"), person(4, "jo", "paused"), person(5, "al", "left"), person(null, "guest", "active")]};
+  assert.equal(m.bingeRailWith(plan, 2), "With sam and guest", "not the viewer, nor anyone paused or gone");
+  assert.equal(m.bingeRailWith({members: [person(2, "mia", "active")]}, 2), null);
+  assert.equal(m.bingeRailWith({}, 2), null);
+});
+
+test("an almost ready card says whether it plays by itself", () => {
+  const next = expected.shows["show-member-active"].up_next.next;
+  const reason = autoplay => m.bingeUpNextState(fixture("show-member-active"), next, expected.viewer, [], autoplay).reason;
+  assert.equal(reason(true), "Plays by itself once it's ready.");
+  assert.equal(reason(false), "You can play it once it's ready.");
+});
+
+test("the person the group waits for is not told to wait for themselves", () => {
+  const status = {...fixture("show-waiting-group"), waiting_for: [2]};
+  const card = m.bingeUpNextState(status, expected.shows["show-waiting-group"].up_next.next, expected.viewer);
+  assert.equal(card.state, "group");
+  assert.equal(card.reason, null);
+});
+
 test("a skip shows on the row, and unknown states or reasons give no badge", () => {
   const status = fixture("show-member-active");
   assert.equal(m.bingeBadge(status, 1, 11, 1110).text, "Skipped");

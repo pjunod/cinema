@@ -323,7 +323,9 @@ pub async fn list(
 ///   paused.
 /// - causes: every retained failure no later run superseded, by group and
 ///   last error code, with failed analysis requests that never had a job
-///   and that running again could help; `retry_count` is what `retry-cause` acts on now.
+///   and that running again could help; `retry_count` is what `retry-cause` acts on now,
+///   and `retrying` counts the failures whose newest later run is queued or
+///   running (being retried, not failures nothing can retry).
 /// - state: each switch, `running`, `draining` (new work declined, queued
 ///   work continues) or `paused` (nothing new is claimed).
 /// - blocked: queued jobs that cannot start as things are (see
@@ -481,7 +483,7 @@ pub async fn overview(
         .map(|cause| {
             json!({"group": cause.group, "kind": cause.kind, "code": cause.code,
             "count": cause.count, "retry_count": cause.retry_count,
-            "request_only": cause.request_only, "nodes": cause.nodes,
+            "retrying": cause.retrying, "request_only": cause.request_only, "nodes": cause.nodes,
             "retryable": cause.retryable, "last_ms": cause.last_ms})
         })
         .collect::<Vec<_>>();
@@ -1679,8 +1681,10 @@ pub async fn retry_cause(
 }
 
 /// What a cause retry says it did. A released copy index coordinator is not
-/// running again: it is rebuilt when its title is next played as a copy.
-fn retry_cause_note(retried: usize, released: usize, skipped: usize) -> String {
+/// running again: it is rebuilt when its title is next played as a copy. A
+/// superseded request is not running again either: no node runs the
+/// indexing engine it names any more.
+fn retry_cause_note(retried: usize, released: usize, superseded: usize, skipped: usize) -> String {
     let mut said = Vec::new();
     if retried > 0 {
         said.push(format!("Retried {retried} failed job{}", plural(retried)));
@@ -1690,6 +1694,17 @@ fn retry_cause_note(retried: usize, released: usize, skipped: usize) -> String {
             "{} {released} failed copy index request{}, rebuilt when the title is next played as a copy",
             if retried > 0 { "released" } else { "Released" },
             plural(released)
+        ));
+    }
+    if superseded > 0 {
+        said.push(format!(
+            "{} {superseded} request{} for a retired indexing engine as superseded",
+            if said.is_empty() {
+                "Settled"
+            } else {
+                "settled"
+            },
+            plural(superseded)
         ));
     }
     match (said.is_empty(), skipped) {
@@ -1722,6 +1737,8 @@ pub(crate) async fn retry_cause_up_to(
     // Copy index coordinators released rather than queued again; only the
     // request failures of the analysis group hold any.
     let mut released = 0_usize;
+    // Build requests whose engine is retired: settled, nothing queued.
+    let mut superseded = 0_usize;
     let acted = |retried: usize, existing: usize, skipped: usize| retried + existing + skipped;
     // Where the next call goes on, set only when a next row exists.
     let mut next: Option<CauseCursor> = None;
@@ -1791,11 +1808,12 @@ pub(crate) async fn retry_cause_up_to(
             .await?;
             retried += requests.retried;
             released += requests.released;
+            superseded += requests.superseded;
             skipped += requests.skipped;
             next = request_next.map(CauseCursor::Requests);
         }
     }
-    let note = retry_cause_note(retried + existing, released, skipped);
+    let note = retry_cause_note(retried + existing, released, superseded, skipped);
     let more = next.is_some();
     tracing::info!(
         user_id,
@@ -1803,6 +1821,7 @@ pub(crate) async fn retry_cause_up_to(
         code = body.code,
         retried,
         released,
+        superseded,
         existing,
         skipped,
         more,
@@ -1811,6 +1830,7 @@ pub(crate) async fn retry_cause_up_to(
     Ok(json!({
         "retried": retried,
         "released": released,
+        "superseded": superseded,
         "existing": existing,
         "skipped": skipped,
         "more": more,
@@ -1821,7 +1841,8 @@ pub(crate) async fn retry_cause_up_to(
 
 /// Reopen up to `limit` failed analysis requests of `code` that never had a
 /// job (with `node_id`, only those for that target node), oldest first after
-/// `after`, as the bulk reopen does: each gets a forced successor, and the
+/// `after`, as the bulk reopen does: each gets a forced successor derived for
+/// its target under the engine that node reports now, and the
 /// calls stop short of the active-request headroom the reopen leaves to
 /// discovery, playback and single retries. A copy coordinator is released
 /// instead, which queues nothing and so is not held to that headroom.
@@ -1835,7 +1856,7 @@ async fn retry_request_failures(
     limit: usize,
     now_ms: i64,
 ) -> Result<(RequestRetries, Option<Option<RequestFailure>>), ApiError> {
-    let live = crate::background_jobs::analysis_reconcile::live_engines_snapshot();
+    let live = super::analysis::retry_inventory(state).await;
     let summary = state.store.analysis_status_summary(live.as_deref()).await?;
     let headroom = usize::try_from(
         (plurx_core::store::MAX_ACTIVE_ANALYSIS_REQUESTS
@@ -1879,6 +1900,11 @@ async fn retry_request_failures(
                 )
                 .await?
             {
+                Some(retried)
+                    if super::analysis::settled_as_superseded(&retried, &failure.request_id) =>
+                {
+                    done.superseded += 1
+                }
                 Some(retried) if retried.request_id == failure.request_id => done.released += 1,
                 Some(_) => done.retried += 1,
                 // Released already, by this call's retry of another
@@ -1909,18 +1935,20 @@ async fn retry_request_failures(
 }
 
 /// What [`retry_request_failures`] did: requests queued again, copy
-/// coordinators released (nothing is queued for them), and requests it could
-/// do neither for.
+/// coordinators released (nothing is queued for them), build requests
+/// settled as superseded because their engine is retired (nothing is queued
+/// for them either), and requests it could do none of these for.
 #[derive(Default)]
 struct RequestRetries {
     retried: usize,
     released: usize,
+    superseded: usize,
     skipped: usize,
 }
 
 impl RequestRetries {
     fn acted(&self) -> usize {
-        self.retried + self.released + self.skipped
+        self.retried + self.released + self.superseded + self.skipped
     }
 }
 
@@ -1993,6 +2021,25 @@ pub async fn replace_storage_domains(
         "pending": domains.pending, "waiting_on": domains.waiting_on,
         "waiting_total": domains.waiting_total}),
     ))
+}
+
+#[cfg(test)]
+mod retry_cause_note_tests {
+    use super::retry_cause_note;
+
+    /// A request settled as superseded is not said to have been retried.
+    #[test]
+    fn the_note_says_what_was_settled_instead_of_retried() {
+        assert_eq!(
+            retry_cause_note(0, 0, 2, 0),
+            "Settled 2 requests for a retired indexing engine as superseded."
+        );
+        assert_eq!(
+            retry_cause_note(3, 0, 1, 1),
+            "Retried 3 failed jobs; settled 1 request for a retired indexing engine as superseded; 1 could not be retried."
+        );
+        assert_eq!(retry_cause_note(1, 0, 0, 0), "Retried 1 failed job.");
+    }
 }
 
 #[cfg(test)]

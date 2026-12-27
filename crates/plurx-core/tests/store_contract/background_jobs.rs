@@ -1159,6 +1159,259 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
     }).await;
 }
 
+/// An administrator's retry is derived for its target, not copied. It names
+/// the engine the target reports now, and a request whose engine is retired
+/// gets no successor: it is settled `pipeline_superseded`. A target that
+/// reports nothing is no evidence, and its retry names what the request
+/// named. A later request still queued under a retired engine is no run: it
+/// holds no failure in flight. A failure with a queued or running later run
+/// is counted as being retried.
+#[tokio::test]
+async fn an_admin_retry_is_derived_for_its_target_and_never_strands() {
+    use plurx_core::store::{LiveAnalysisEngines, NewAnalysisRequest};
+    const CODE: &str = "index_source_io";
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "derived-retry").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let request = |id: &str, identity: &str, target: &str, engine: &str| NewAnalysisRequest {
+            request_id: id.into(),
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "fragment_index".into(),
+            pipeline_version: engine.into(),
+            video_identity: identity.into(),
+            requested_generation: format!("generation-{id}"),
+            priority: "normal".into(),
+            trigger: "background".into(),
+            force_rebuild: false,
+            target_node_id: target.into(),
+            not_before_ms: 0,
+            created_at_ms: 0,
+        };
+        let mut now = 1_000;
+        for row in [
+            // Its target moved to another engine; node-b still runs this one.
+            request("moved", "video-moved", "node-a", "old-engine"),
+            // Its target reports nothing and no node runs its engine.
+            request("silent", "video-silent", "node-c", "silent-engine"),
+            // Its target moved on and no node runs its engine.
+            request("retired", "video-retired", "node-a", "gone-engine"),
+        ] {
+            now += 200_000;
+            let row = NewAnalysisRequest {
+                not_before_ms: now,
+                created_at_ms: now,
+                ..row
+            };
+            let (id, node) = (row.request_id.as_str(), row.target_node_id.as_str());
+            store
+                .enqueue_analysis_request(&row)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: enqueue {id}: {error}"));
+            let claimed = store
+                .claim_analysis_request(node, now + 1, now + 500)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
+                .unwrap_or_else(|| panic!("{backend}: {id} is claimable"));
+            assert_eq!(claimed.request_id, id, "{backend}");
+            assert!(
+                store
+                    .fail_analysis_request(id, node, claimed.fence, CODE, now + 2)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: fail {id}: {error}")),
+                "{backend}: {id}"
+            );
+        }
+        let live = LiveAnalysisEngines {
+            engines: [
+                ("node-a".to_owned(), "new-engine".to_owned()),
+                ("node-b".to_owned(), "old-engine".to_owned()),
+            ]
+            .into(),
+            members: None,
+        };
+        // (count, retry_pending, retrying) of the one cause.
+        let cause = |inventory: Option<LiveAnalysisEngines>, at: i64| {
+            let store = store.clone();
+            async move {
+                let overview = store
+                    .job_overview(at, inventory.as_ref())
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: overview: {error}"));
+                assert!(
+                    overview.causes.len() <= 1,
+                    "{backend}: {:?}",
+                    overview.causes
+                );
+                let counts = overview
+                    .causes
+                    .first()
+                    .map(|cause| (cause.count, cause.retry_pending, cause.retrying))
+                    .unwrap_or_default();
+                let summary = summarize_activity(&overview);
+                assert_eq!(
+                    summary.causes.first().map_or(0, |cause| cause.retrying),
+                    counts.2,
+                    "{backend}: the summary carries the count"
+                );
+                counts
+            }
+        };
+        let request_count = || {
+            let store = store.clone();
+            async move {
+                store
+                    .analysis_status_summary(None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: summary: {error}"))
+                    .total
+            }
+        };
+        // The retired one is no cause; silence retires nothing.
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 2, 0),
+            "{backend}"
+        );
+        assert_eq!(cause(None, now + 10).await, (3, 3, 0), "{backend}");
+
+        // A request still queued under the retired engine, for the moved
+        // failure's work: with evidence that nothing claims it, it is no run.
+        now += 200_000;
+        store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                not_before_ms: now,
+                created_at_ms: now,
+                ..request("stranded", "video-moved", "node-a", "gone-engine")
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: enqueue stranded: {error}"));
+        assert_eq!(
+            store
+                .analysis_request("stranded")
+                .await
+                .expect("stranded")
+                .expect("stranded")
+                .state,
+            "queued",
+            "{backend}"
+        );
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 2, 0),
+            "{backend}"
+        );
+        // Without evidence it stands as the newest run of all three's cause.
+        assert_eq!(cause(None, now + 10).await, (3, 2, 1), "{backend}");
+        let before = request_count().await;
+
+        now += 200_000;
+        // Retired engine: nothing is queued, and the request says why.
+        let retired = store
+            .retry_analysis_request_admin("retired", "retired-retry", now, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry retired: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the settled request is returned"));
+        assert_eq!(
+            (
+                retired.request_id.as_str(),
+                retired.state.as_str(),
+                retired.last_error_code.as_str()
+            ),
+            ("retired", "failed", "pipeline_superseded"),
+            "{backend}"
+        );
+        assert_eq!(
+            request_count().await,
+            before,
+            "{backend}: nothing was queued"
+        );
+        // Settled, it is no cause under any inventory.
+        assert_eq!(cause(None, now + 10).await, (2, 1, 1), "{backend}");
+        assert!(
+            store
+                .retry_analysis_request_admin("retired", "retired-again", now, None)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: retry settled: {error}"))
+                .is_none(),
+            "{backend}: a superseded request is not retried"
+        );
+
+        // The moved failure's retry names the engine its target runs now.
+        let successor = store
+            .retry_analysis_request_admin("moved", "moved-retry", now, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry moved: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: a successor"));
+        assert_eq!(
+            (
+                successor.request_id.as_str(),
+                successor.pipeline_version.as_str(),
+                successor.video_identity.as_str(),
+                successor.target_node_id.as_str(),
+                successor.state.as_str(),
+                successor.force_rebuild,
+            ),
+            (
+                "moved-retry",
+                "new-engine",
+                "video-moved",
+                "node-a",
+                "queued",
+                true
+            ),
+            "{backend}"
+        );
+        // It is the failure's run in flight: counted, and being retried.
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 1, 1),
+            "{backend}"
+        );
+        let left = store
+            .analysis_request_failures(CODE, None, None, 10, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: page: {error}"))
+            .into_iter()
+            .map(|failure| failure.request_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            left,
+            ["silent"],
+            "{backend}: only the other is left to retry"
+        );
+        // Its target claims it under the engine it runs.
+        let claimed = store
+            .claim_analysis_request("node-a", now + 1, now + 500)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim successor: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the successor is claimable"));
+        assert_eq!(claimed.request_id, "moved-retry", "{backend}");
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 1, 1),
+            "{backend}"
+        );
+
+        // A target that reports nothing is no evidence: its retry names what
+        // the request named, and waits for it as the request did.
+        now += 200_000;
+        let copied = store
+            .retry_analysis_request_admin("silent", "silent-retry", now, Some(&live))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: retry unknown: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: a successor"));
+        assert_eq!(copied.pipeline_version, "silent-engine", "{backend}");
+        assert_eq!(
+            cause(Some(live.clone()), now + 10).await,
+            (2, 0, 2),
+            "{backend}"
+        );
+    })
+    .await;
+}
+
 /// Needs attention holds only failures a retry could help. A failed analysis
 /// request whose own target reports another engine and whose engine no node
 /// reports, whose target was removed, whose source revision is gone or whose
@@ -1351,14 +1604,20 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             }
             paged.sort();
             assert_eq!(paged, actionable, "{backend}: paged, inventory {known:?}");
-            let counted: i64 = store
+            let overview = store
                 .job_overview(now + 10, inventory)
                 .await
-                .unwrap_or_else(|error| panic!("{backend}: overview: {error}"))
-                .causes
-                .iter()
-                .map(|cause| cause.count)
-                .sum();
+                .unwrap_or_else(|error| panic!("{backend}: overview: {error}"));
+            let counted: i64 = overview.causes.iter().map(|cause| cause.count).sum();
+            assert_eq!(
+                overview
+                    .causes
+                    .iter()
+                    .map(|cause| cause.retry_pending)
+                    .sum::<i64>(),
+                actionable.len() as i64,
+                "{backend}: a retry acts on what it pages, inventory {known:?}"
+            );
             assert_eq!(
                 counted,
                 actionable.len() as i64,
@@ -1423,15 +1682,31 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             );
         }
 
-        // No caller can mint a successor for a dead row.
+        // No caller can mint a successor for a dead row. The one whose engine
+        // is retired is settled as superseded and handed back; the rest are
+        // answered with nothing.
         for id in dead {
+            let again = format!("{id}-again");
+            let answer = store
+                .retry_analysis_request_admin(id, &again, now + 20, Some(&live))
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: retry {id}: {error}"))
+                .map(|row| (row.request_id, row.state, row.last_error_code));
+            let settled = (id == "retired").then(|| {
+                (
+                    id.to_owned(),
+                    "failed".to_owned(),
+                    "pipeline_superseded".to_owned(),
+                )
+            });
+            assert_eq!(answer, settled, "{backend}: {id}");
             assert!(
                 store
-                    .retry_analysis_request_admin(id, &format!("{id}-again"), now + 20, Some(&live))
+                    .analysis_request(&again)
                     .await
-                    .unwrap_or_else(|error| panic!("{backend}: retry {id}: {error}"))
+                    .unwrap_or_else(|error| panic!("{backend}: read {again}: {error}"))
                     .is_none(),
-                "{backend}: {id}"
+                "{backend}: {id} has no successor"
             );
         }
         // Discovery still finds the superseded generation as its tombstone.
@@ -2266,6 +2541,57 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             "{backend}"
         );
 
+        // The indexer exited cleanly on vouched reads and the video of a
+        // third file ends before its own declared duration.
+        let (_, short_id) = seed_file(&store, "settled-verdicts-short").await;
+        let short_file = store.get_file(short_id).await.expect("file").expect("file");
+        let outcome = store
+            .enqueue_fragment_job(fragment(&short_file, 1_000))
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: admit the short build: {error}"));
+        let EnqueueOutcome::Accepted {
+            job_id: short_build_id,
+            ..
+        } = outcome
+        else {
+            panic!("{backend}: short build not accepted: {outcome:?}")
+        };
+        let ClaimOutcome::Claimed { job } = store
+            .claim_job(claim(
+                short_build_id.clone(),
+                JobKind::FragmentIndexBuild,
+                1_003,
+            ))
+            .await
+            .expect("claim the short build")
+        else {
+            panic!("{backend}: short build not claimed")
+        };
+        assert!(
+            store
+                .fail_fragment_job(FragmentJobFailure {
+                    token: job.token.expect("token"),
+                    code: plurx_core::content_analysis::IndexFailureCode::SourceVideoShort,
+                    transient_allowlisted: false,
+                    diagnostic: Default::default(),
+                    now_ms: 1_004,
+                })
+                .await
+                .expect("shortfall"),
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .background_job(&short_build_id)
+                .await
+                .expect("short build")
+                .expect("short build")
+                .last_error_code
+                .as_deref(),
+            Some("source_video_short"),
+            "{backend}"
+        );
+
         // FFprobe refused one file; another probe failed for its own reasons.
         let mut probes = Vec::new();
         for (index, (probed, code)) in [(file_id, "probe_refused"), (other_id, "probe_unreadable")]
@@ -2323,7 +2649,7 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             probes.push(id);
         }
         let now = 100_000;
-        for id in [&build_id, &probes[0], &probes[1]] {
+        for id in [&build_id, &short_build_id, &probes[0], &probes[1]] {
             let job = store.background_job(id).await.expect("job").expect("job");
             assert_eq!(job.state, JobState::Failed, "{backend}: {id}");
         }
@@ -2368,7 +2694,7 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             summary.causes
         );
 
-        // History keeps all three; the retryable listing holds none of them.
+        // History keeps all four; the retryable listing holds none of them.
         let listed = |retryable_only: bool| {
             let store = store.clone();
             async move {
@@ -2390,7 +2716,12 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
                 ids
             }
         };
-        let mut all = vec![build_id.clone(), probes[0].clone(), probes[1].clone()];
+        let mut all = vec![
+            build_id.clone(),
+            short_build_id.clone(),
+            probes[0].clone(),
+            probes[1].clone(),
+        ];
         all.sort();
         assert_eq!(listed(false).await, all, "{backend}: history");
         assert!(listed(true).await.is_empty(), "{backend}: nothing to retry");
@@ -2485,6 +2816,94 @@ async fn file_verdicts_are_settled_outcomes_not_failure_causes() {
             .find(|row| row.request_id == "verdict")
             .unwrap_or_else(|| panic!("{backend}: the verdict stays in the history"));
         assert_eq!(row.disposition, "unsupported", "{backend}");
+
+        // A request that ended with the shortfall verdict is settled the same
+        // way: no cause, no retry, and nothing left to do in the history.
+        let mut short_request = request.clone();
+        short_request.request_id = "shortfall".into();
+        short_request.file_id = short_id;
+        short_request.source_size = short_file.size;
+        short_request.source_mtime = short_file.mtime;
+        short_request.requested_generation = "shortfall-generation".into();
+        short_request.not_before_ms = now + 5;
+        short_request.created_at_ms = now + 5;
+        store
+            .enqueue_analysis_request(&short_request)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: short request: {error}"));
+        let claimed = store
+            .claim_analysis_request("node-a", now + 6, now + 500)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: the short request is claimable"));
+        assert_eq!(claimed.request_id, "shortfall", "{backend}");
+        assert!(
+            store
+                .fail_analysis_request(
+                    "shortfall",
+                    "node-a",
+                    claimed.fence,
+                    "source_video_short",
+                    now + 7
+                )
+                .await
+                .expect("fail the short request"),
+            "{backend}"
+        );
+        assert!(
+            store
+                .analysis_request_failures("source_video_short", None, None, 10, None)
+                .await
+                .expect("request failures")
+                .is_empty(),
+            "{backend}: a shortfall is not paged for a cause retry"
+        );
+        assert!(
+            store
+                .reopenable_analysis_requests(None, None, 10, None)
+                .await
+                .expect("reopenable")
+                .is_empty(),
+            "{backend}: a shortfall is not reopened"
+        );
+        assert!(
+            store
+                .retry_analysis_request_admin("shortfall", "shortfall-again", now + 8, None)
+                .await
+                .expect("retry")
+                .is_none(),
+            "{backend}: no successor for a shortfall"
+        );
+        let observation = store.job_overview(now + 9, None).await.expect("overview");
+        assert_eq!(
+            observation
+                .causes
+                .iter()
+                .map(|cause| cause.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["probe_unreadable"],
+            "{backend}: the short request is no cause either"
+        );
+        let history = store
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: now + 9,
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: history: {error}"));
+        let row = history
+            .rows
+            .iter()
+            .find(|row| row.request_id == "shortfall")
+            .unwrap_or_else(|| panic!("{backend}: the shortfall stays in the history"));
+        assert_eq!(row.disposition, "expected", "{backend}");
 
         // The file changes: its new revision is new work under a new key.
         store
@@ -2990,6 +3409,433 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
             matches!(continued, EnqueueOutcome::Accepted { .. }),
             "{backend}: {continued:?}"
         );
+    })
+    .await;
+}
+
+/// The self-install pass keys each model operation by the worker boot and its
+/// count of failures, so the operation that replaces a failed one never
+/// repeats its key. A newer operation for the same node and model is still
+/// the failed one's later run: queued it is the retry, failed it is the
+/// failure that is counted, and an operation for another node or another
+/// model is other work.
+#[tokio::test]
+async fn a_newer_model_operation_for_the_node_and_model_is_the_later_run() {
+    use plurx_core::store::background_jobs_transcription::{
+        ModelAction, PublishSubtitleModel, SubtitleModelReceipt,
+    };
+    const BOOT: &str = "7b0d3c52-5b0e-4c55-9d53-0e2f1a6f8f11";
+    for_each_backend(|store, backend| async move {
+        let text = |node: &str, model: &str| JobPayload::SubtitleTextModelOperation {
+            action: ModelAction::Install,
+            model_id: model.into(),
+            catalog_revision: "plurx-marian-mul-en-v1".into(),
+            model_sha256: "a".repeat(64),
+            adapter_contract: "candle-marian-0.11-v1".into(),
+            target_node_id: node.into(),
+            target_boot_id: BOOT.into(),
+            admin_user_id: 0,
+        };
+        let speech = |node: &str, model: &str| JobPayload::SubtitleModelOperation {
+            translation_profile: None,
+            action: ModelAction::Install,
+            model_id: model.into(),
+            catalog_revision: "whisper-catalog-v1".into(),
+            model_sha256: "c".repeat(64),
+            adapter_contract: "whisper-cpp-v1".into(),
+            target_node_id: node.into(),
+        };
+        let enqueue = |payload: JobPayload, at: i64| {
+            let store = store.clone();
+            async move {
+                let id = uuid::Uuid::new_v4().to_string();
+                let node = payload.target_node_id().map(str::to_owned);
+                let outcome = store
+                    .enqueue_job(EnqueueJob {
+                        id: id.clone(),
+                        payload,
+                        // As the self-install pass: no two operations share a key.
+                        dedupe_key: format!("model-operation:{id}"),
+                        priority: 0,
+                        not_before_ms: at,
+                        now_ms: at,
+                        request: JobRequest {
+                            scope: "model-operation-contract".into(),
+                            request_id: id.clone(),
+                            request_digest: "b".repeat(64),
+                            consumer_kind: "model_operation".into(),
+                            consumer_ref: id.clone(),
+                            target_node_id: node,
+                            deadline_ms: None,
+                            retain_identity: false,
+                        },
+                    })
+                    .await
+                    .expect("enqueue");
+                assert!(
+                    matches!(outcome, EnqueueOutcome::Accepted { .. }),
+                    "{backend}: {outcome:?}"
+                );
+                id
+            }
+        };
+        let claim = |id: String, kind: JobKind, at: i64| {
+            let store = store.clone();
+            async move {
+                let ClaimOutcome::Claimed { job } = store
+                    .claim_artifact_job(ClaimJob {
+                        job_id: id,
+                        expected_revision: 0,
+                        node_id: "worker".into(),
+                        boot_id: BOOT.into(),
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind,
+                        payload_version: 1,
+                        now_ms: at,
+                        dispatched_at_ms: at,
+                    })
+                    .await
+                    .expect("claim")
+                else {
+                    panic!("{backend}: the operation is claimable");
+                };
+                job.token.expect("token")
+            }
+        };
+        let publish = |id: String, kind: JobKind, at: i64, source: JobPayload| {
+            let store = store.clone();
+            let claimed = claim(id, kind, at);
+            async move {
+                let token = claimed.await;
+                let (JobPayload::SubtitleTextModelOperation {
+                    model_id,
+                    model_sha256,
+                    adapter_contract,
+                    ..
+                }
+                | JobPayload::SubtitleModelOperation {
+                    model_id,
+                    model_sha256,
+                    adapter_contract,
+                    ..
+                }) = source.clone()
+                else {
+                    panic!("{backend}: a model operation");
+                };
+                let receipt = SubtitleModelReceipt {
+                    node_id: token.node_id.clone(),
+                    boot_id: token.boot_id.clone(),
+                    model_id,
+                    model_sha256,
+                    adapter_contract,
+                    engine_sha256: "e".repeat(64),
+                    model_file_identity: "dev:ino:size:mtime".into(),
+                    engine_file_identity: "dev:ino:size:mtime".into(),
+                    job_id: token.job_id.clone(),
+                    fence: token.fence,
+                    verified_at_ms: at + 1,
+                };
+                assert!(
+                    store
+                        .publish_subtitle_model(PublishSubtitleModel {
+                            token,
+                            source,
+                            receipt,
+                            engines: Vec::new(),
+                            now_ms: at + 1,
+                        })
+                        .await
+                        .expect("publish"),
+                    "{backend}"
+                );
+            }
+        };
+        let settle = |id: String, kind: JobKind, at: i64, settlement: JobSettlement| {
+            let store = store.clone();
+            let claimed = claim(id, kind, at);
+            async move {
+                let token = claimed.await;
+                assert!(
+                    store
+                        .settle_job(SettleJob {
+                            token,
+                            settlement,
+                            now_ms: at + 1,
+                        })
+                        .await
+                        .expect("settle"),
+                    "{backend}"
+                );
+            }
+        };
+        let fail = |id: String, kind: JobKind, at: i64| {
+            settle(
+                id,
+                kind,
+                at,
+                JobSettlement::Fail {
+                    error_code: "model_verification_failed".into(),
+                },
+            )
+        };
+        let later = |id: String| {
+            let store = store.clone();
+            async move {
+                store
+                    .latest_job_run(&id)
+                    .await
+                    .expect("later run")
+                    .map(|run| (run.job_id, run.state))
+            }
+        };
+        let counted = |kind: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .job_overview(10_000, None)
+                    .await
+                    .expect("overview")
+                    .causes
+                    .into_iter()
+                    .filter(|cause| cause.kind == kind)
+                    .map(|cause| (cause.count, cause.retry_pending))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        // The text bundle is the one text model there is.
+        for (kind, name, payload, model, another) in [
+            (
+                JobKind::SubtitleTextModelOperation,
+                "subtitle_text_model_operation",
+                &text as &dyn Fn(&str, &str) -> JobPayload,
+                "opus-mt-mul-en",
+                None,
+            ),
+            (
+                JobKind::SubtitleModelOperation,
+                "subtitle_model_operation",
+                &speech,
+                "base",
+                Some("small"),
+            ),
+        ] {
+            let failed = enqueue(payload("worker", model), 1000).await;
+            fail(failed.clone(), kind, 1001).await;
+            assert_eq!(later(failed.clone()).await, None, "{backend}: {name}");
+            assert_eq!(counted(name).await, vec![(1, 1)], "{backend}: {name}");
+
+            // Other work: another node's operation, and another model's.
+            enqueue(payload("elsewhere", model), 1010).await;
+            if let Some(another) = another {
+                enqueue(payload("worker", another), 1011).await;
+            }
+            assert_eq!(later(failed.clone()).await, None, "{backend}: {name}");
+
+            // The replacement, queued: the failure is being retried.
+            let replacement = enqueue(payload("worker", model), 1020).await;
+            assert_eq!(
+                later(failed.clone()).await,
+                Some((Some(replacement.clone()), "queued".into())),
+                "{backend}: {name}"
+            );
+            assert_eq!(counted(name).await, vec![(1, 0)], "{backend}: {name}");
+
+            // The replacement failed: it is the one failure that is counted.
+            fail(replacement.clone(), kind, 1021).await;
+            assert_eq!(
+                later(failed.clone()).await,
+                Some((Some(replacement.clone()), "failed".into())),
+                "{backend}: {name}"
+            );
+            assert_eq!(later(replacement).await, None, "{backend}: {name}");
+            assert_eq!(counted(name).await, vec![(1, 1)], "{backend}: {name}");
+
+            // One succeeds: nothing is left to attend to, and an operation
+            // stopped after it does not bring the failures back.
+            let source = payload("worker", model);
+            let fixed = enqueue(source.clone(), 1030).await;
+            publish(fixed.clone(), kind, 1031, source).await;
+            assert_eq!(counted(name).await, vec![], "{backend}: {name}");
+            let stopped = enqueue(payload("worker", model), 1040).await;
+            settle(
+                stopped,
+                kind,
+                1041,
+                JobSettlement::Stop {
+                    error_code: "worker_changed".into(),
+                },
+            )
+            .await;
+            assert_eq!(
+                later(failed.clone()).await,
+                Some((Some(fixed), "succeeded".into())),
+                "{backend}: {name}"
+            );
+            assert_eq!(counted(name).await, vec![], "{backend}: {name}");
+        }
+    })
+    .await;
+}
+
+/// A failed copy of artwork leaves the failure causes, and the list behind
+/// them, once a later run found no node that holds it, or once no location row
+/// advertises it. A copy someone cancelled settles nothing.
+#[tokio::test]
+async fn a_failed_artwork_copy_is_settled_once_nobody_holds_the_artwork() {
+    use plurx_core::store::background_jobs_artwork::{
+        ArtworkLocation, ArtworkVariantSpec, PublishArtworkJob, ARTWORK_PIPELINE,
+    };
+    for_each_backend(|store, backend| async move {
+        let spec = ArtworkVariantSpec {
+            source_name: "poster.png".into(),
+            source_sha256: "a".repeat(64),
+            width: 300,
+            format: "png".into(),
+            pipeline: ARTWORK_PIPELINE.into(),
+        };
+        let key = spec.artifact_key();
+        let EnqueueOutcome::Accepted { job_id, .. } = store
+            .enqueue_artwork_demand(spec.clone(), "node-a", 1000)
+            .await
+            .expect("demand")
+        else {
+            panic!("{backend}: demand")
+        };
+        let token = integrity_claim(&store, &job_id, JobKind::ArtworkDerivative, 1000).await;
+        store
+            .publish_artwork_job(PublishArtworkJob {
+                token,
+                location: ArtworkLocation {
+                    artifact_key: key.clone(),
+                    node_id: "node-a".into(),
+                    spec,
+                    blob_sha256: "b".repeat(64),
+                    bytes: 100,
+                    built_by_node_id: "node-a".into(),
+                    built_at_ms: 1001,
+                    verified_at_ms: 1001,
+                },
+                now_ms: 1001,
+            })
+            .await
+            .expect("publish");
+        let hydrate = |artifact: String, at: i64, settlement: Option<JobSettlement>| {
+            let store = store.clone();
+            async move {
+                let id = uuid::Uuid::new_v4().to_string();
+                let outcome = store
+                    .enqueue_job(EnqueueJob {
+                        id: id.clone(),
+                        payload: JobPayload::ArtifactHydrate {
+                            artifact_key: format!("artwork:{artifact}"),
+                            target_node_id: "node-b".into(),
+                        },
+                        dedupe_key: format!("hydrate:{artifact}"),
+                        priority: 0,
+                        not_before_ms: at,
+                        now_ms: at,
+                        request: JobRequest {
+                            scope: "unheld-artwork".into(),
+                            request_id: id.clone(),
+                            request_digest: "a".repeat(64),
+                            consumer_kind: "artifact_copy".into(),
+                            consumer_ref: id.clone(),
+                            target_node_id: None,
+                            deadline_ms: None,
+                            retain_identity: false,
+                        },
+                    })
+                    .await
+                    .expect("hydration");
+                assert!(
+                    matches!(outcome, EnqueueOutcome::Accepted { .. }),
+                    "{backend}: {outcome:?}"
+                );
+                match settlement {
+                    Some(settlement) => {
+                        let token =
+                            integrity_claim_on(&store, &id, JobKind::ArtifactHydrate, at, "node-b")
+                                .await;
+                        assert!(
+                            store
+                                .settle_job(SettleJob {
+                                    token,
+                                    settlement,
+                                    now_ms: at + 1,
+                                })
+                                .await
+                                .expect("settle"),
+                            "{backend}"
+                        );
+                    }
+                    None => {
+                        store
+                            .cancel_job(CancelJob {
+                                job_id: id,
+                                now_ms: at + 1,
+                            })
+                            .await
+                            .expect("cancel");
+                    }
+                }
+            }
+        };
+        // The cause's count, and the failed rows a cause retry would page.
+        let counted = || {
+            let store = store.clone();
+            async move {
+                let causes = store
+                    .job_overview(10_000, None)
+                    .await
+                    .expect("overview")
+                    .causes
+                    .into_iter()
+                    .filter(|cause| cause.kind == "artifact_hydrate")
+                    .map(|cause| cause.count)
+                    .sum::<i64>();
+                let listed = store
+                    .list_job_rows(JobListQuery {
+                        kind: Some(JobKind::ArtifactHydrate),
+                        state: Some(JobListState::Failed),
+                        without_superseded: true,
+                        limit: 10,
+                        now_ms: 10_000,
+                        ..JobListQuery::default()
+                    })
+                    .await
+                    .expect("list")
+                    .total;
+                (causes, listed)
+            }
+        };
+        let fail = || {
+            Some(JobSettlement::Fail {
+                error_code: "artwork_unavailable".into(),
+            })
+        };
+
+        // A row advertises it: the failure stands, and a cancelled retry of it
+        // leaves it standing.
+        hydrate(key.clone(), 1010, fail()).await;
+        assert_eq!(counted().await, (1, 1), "{backend}");
+        hydrate(key.clone(), 1020, None).await;
+        assert_eq!(counted().await, (1, 1), "{backend}: cancelled by hand");
+
+        // A later run found nobody to copy from.
+        hydrate(
+            key.clone(),
+            1030,
+            Some(JobSettlement::Stop {
+                error_code: plurx_core::store::background_jobs::ARTWORK_NOT_HELD.into(),
+            }),
+        )
+        .await;
+        assert_eq!(counted().await, (0, 0), "{backend}: not held");
+
+        // No row advertises this one, so no retry could copy it.
+        hydrate("f".repeat(64), 1040, fail()).await;
+        assert_eq!(counted().await, (0, 0), "{backend}: no holder on record");
     })
     .await;
 }
@@ -3933,6 +4779,79 @@ async fn background_library_intents_preserve_hints_and_do_not_settle_late_arriva
             .await.expect("durable results");
         assert_eq!(results.len(), 3, "{backend}");
         assert!(results.iter().all(|row| row.state == "succeeded" && row.result.is_some()), "{backend}");
+    }).await;
+}
+
+/// Every node offers the same finished recording. Offers join the pending
+/// request, a finished one answers for its interval, and a later one runs.
+#[tokio::test]
+async fn background_library_offers_from_every_node_run_once_per_interval() {
+    use super::acquired;
+    use plurx_core::store::background_jobs_library::{LibraryWorkInput, LibraryWorkResult};
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "library-offers").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let library_id = store.get_item(file.item_id).await.expect("item").expect("item").library_id;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_millis() as i64;
+        let offer = |now_ms| NewLibraryWork {
+            request_id: uuid::Uuid::new_v4().to_string(), library_id, now_ms,
+            input: LibraryWorkInput::Targeted { path: file.path.clone(), ids: None, book: None,
+                correlation_id: None, source: Some("dvr".into()) },
+        };
+        let interval = 60_000;
+        let (one, two) = tokio::join!(
+            store.offer_library_work(offer(now), interval),
+            store.offer_library_work(offer(now), interval)
+        );
+        let (one, two) = (one.expect("first node"), two.expect("second node"));
+        let ((EnqueueOutcome::Accepted { job_id, .. }, EnqueueOutcome::Existing { job_id: joined, .. })
+            | (EnqueueOutcome::Existing { job_id: joined, .. }, EnqueueOutcome::Accepted { job_id, .. })) = (one, two)
+            else { panic!("{backend}: exactly one node's offer is admitted") };
+        assert_eq!(job_id, joined, "{backend}");
+        // Still pending past the interval: no second request piles up.
+        assert!(matches!(store.offer_library_work(offer(now + 2 * interval), interval).await.expect("later sweep"),
+            EnqueueOutcome::Existing { job_id: id, .. } if id == job_id), "{backend}");
+        // Someone asking for the same path outside the sweep keeps an
+        // identity of their own.
+        let mut asked = offer(now);
+        asked.request_id = "asked-by-caller".into();
+        assert!(matches!(store.enqueue_library_work(asked).await.expect("caller"),
+            EnqueueOutcome::Accepted { job_id: id, .. } if id == job_id), "{backend}");
+
+        let ClaimOutcome::Claimed { job } = store.claim_job(ClaimJob {
+            job_id: job_id.clone(), expected_revision: 0, node_id: "node-a".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(), claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::LibraryScan, payload_version: 1, now_ms: now, dispatched_at_ms: now,
+        }).await.expect("claim") else { panic!("{backend}: claim refused") };
+        let token = job.token.expect("token");
+        let lease = acquired(store.acquire_lease(&format!("scan:library:{library_id}"), "node-a", now, now + 90_000)
+            .await.expect("domain lease"), backend);
+        assert!(store.bind_library_job(BindLibraryJob { token: token.clone(), lease: lease.clone(), now_ms: now })
+            .await.expect("bind"), "{backend}");
+        let pending = store.library_work_requests(LibraryWorkQuery {
+            job_id: Some(job_id.clone()), pending_only: true, limit: 256, ..Default::default()
+        }).await.expect("pending");
+        assert_eq!(pending.len(), 2, "{backend}: one offer and the caller's request");
+        for request in pending {
+            assert!(store.complete_library_work(CompleteLibraryWork { token: token.clone(), lease: lease.clone(),
+                request_id: request.request_id, now_ms: now + 1,
+                result: LibraryWorkResult::Completed { scan: plurx_core::scan::TargetedScan {
+                    report: scan_report(0, 0, 1, 0), items: vec![] } },
+            }).await.expect("completion"), "{backend}");
+        }
+        assert_eq!(store.background_job(&job_id).await.expect("job").expect("job").state, JobState::Succeeded, "{backend}");
+
+        // It finished without linking the row, so every node offers it again.
+        // A clock far behind the receipt's is not held back by it.
+        assert!(matches!(store.offer_library_work(offer(now + interval - 1), interval).await.expect("same interval"),
+            EnqueueOutcome::Existing { job_id: id, cancelled: false, .. } if id == job_id), "{backend}");
+        for at in [now - interval, now + interval] {
+            let EnqueueOutcome::Accepted { job_id: id, .. } =
+                store.offer_library_work(offer(at), interval).await.expect("outside the interval")
+                else { panic!("{backend}: an offer at {at} must run") };
+            assert_ne!(id, job_id, "{backend}");
+            store.cancel_job(CancelJob { job_id: id, now_ms: at }).await.expect("cancel");
+        }
     }).await;
 }
 

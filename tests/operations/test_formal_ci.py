@@ -116,6 +116,20 @@ class FormalWorkflowContracts(unittest.TestCase):
                             if isinstance(key, ast.Constant) and key.value == "smoke.cfg")
         self.assertEqual(ast.literal_eval(smoke_budget), 60)
 
+    def test_the_smoke_heap_fits_the_container_of_every_preflight(self) -> None:
+        # The VMs have no swap: a heap that may fill its container turns a
+        # larger model into a silent kill instead of an error in TLC's log.
+        tree = ast.parse(self.read("scripts/check-formal"))
+        heap = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == "SMOKE_HEAP_BYTES" for target in node.targets))
+        heap_mib = eval(compile(ast.Expression(heap), "check-formal", "eval"), {"__builtins__": {}}) // 2**20
+        for path in WORKFLOWS:
+            with self.subTest(workflow=path):
+                name = "Python unit receipts" if path.endswith("effort-ci.yml") else "fast policy and contract preflight"
+                memory = re.search(r"^      options: .*--memory (\d+)g ", gate_block(self.read(path), name), re.MULTILINE)
+                self.assertIsNotNone(memory)
+                self.assertGreaterEqual(int(memory.group(1)) * 1024 - heap_mib, 1024)
+
     def test_artifact_upload_runs_after_failure_and_retains_receipts(self) -> None:
         for path in WORKFLOWS:
             with self.subTest(workflow=path):
