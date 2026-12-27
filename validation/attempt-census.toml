@@ -133,7 +133,6 @@ itemFailureAfterNodeRetry = { function = "handleItemFailure", scopes = ["open", 
 mediaNodeRetryVerified = { function = "retryMediaOnNextNode", scopes = ["open"] }
 startupSurfaceFrame = { function = "sampleStartupSurfaceFrame", scopes = ["open", "viewerAction"] }
 displaySwitchObservation = { function = "recoverDolbyVisionAfterDisplaySwitch", scopes = ["open", "viewerAction"] }
-displaySwitchRetry = { function = "recoverDolbyVisionAfterDisplaySwitch", scopes = ["open", "viewerAction"] }
 displaySwitchFallback = { function = "handleItemFailure", scopes = ["open", "viewerAction"] }
 # Exact original pre/post-ACK continuations; each case remains single-use.
 # No epoch scope changes, handwritten allowance growth or renewed capture.
@@ -157,6 +156,7 @@ nativeSeekAfterSelection = { function = "issueSeek", scopes = ["open", "viewerAc
 recoveryEvidencePoll = { function = "startRecoveryEvidencePoll", scopes = ["open"] }
 recoveryEvidenceAfterStagedPoll = { function = "startRecoveryEvidencePoll", scopes = ["open"] }
 autoInitialLayout = { function = "load", scopes = ["initialDecision"] }
+firstOpenSettled = { function = "restartInitialDecision", scopes = ["initialDecision"] }
 autoCatalogRefresh = { function = "refreshAutoCatalogForViewerRecipe", scopes = ["lifecycle", "viewerAction"] }
 # The separate advisory-cost continuation keeps the same scopes, with its own
 # single-use fence so either continuation can be audited independently.
@@ -174,12 +174,9 @@ audioReopenAfterControl = { function = "reopenWithAudio", scopes = ["viewerActio
 # Caption continuations retain their original viewer-action-only comparisons;
 # lifecycle, item and presentation predicates remain at each call site.
 subtitleReopenCompletion = { function = "applySubtitleSelection", scopes = ["viewerAction"] }
-progressiveCaptionCleanup = { function = "prepareProgressiveCaptionSelection", scopes = ["viewerAction"] }
-progressiveCaptionAfterControl = { function = "prepareProgressiveCaptionSelection", scopes = ["viewerAction"] }
-progressiveCaptionAfterSubtitleRemoval = { function = "prepareProgressiveCaptionSelection", scopes = ["viewerAction"] }
-progressiveAssetCleanup = { function = "selectProgressiveAsset", scopes = ["viewerAction"] }
-progressiveAssetAfterControl = { function = "selectProgressiveAsset", scopes = ["viewerAction"] }
-progressiveAssetAfterSubtitleRemoval = { function = "selectProgressiveAsset", scopes = ["viewerAction"] }
+progressiveCaptionCleanup = { function = "applyProgressiveCaptionSelection", scopes = ["viewerAction"] }
+progressiveCaptionAfterControl = { function = "applyProgressiveCaptionSelection", scopes = ["viewerAction"] }
+progressiveCaptionAfterSubtitleRemoval = { function = "applyProgressiveCaptionSelection", scopes = ["viewerAction"] }
 translatedCaptionDecision = { function = "useTranslatedTextCaption", scopes = ["viewerAction"] }
 translatedCaptionFailure = { function = "useTranslatedTextCaption", scopes = ["viewerAction"] }
 directAudioDecision = { function = "ownsDecision", scopes = ["open", "viewerAction"] }
