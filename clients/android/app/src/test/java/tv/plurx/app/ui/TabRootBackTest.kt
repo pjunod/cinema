@@ -8,12 +8,14 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.isSelected
@@ -296,10 +298,11 @@ class TabRootBackTest {
     @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
     @Test @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
     fun aRemoteGoesDownFromThePillIntoThePage() {
-        for (layout in listOf(ViewerLayout.Encore, ViewerLayout.Marquee)) {
+        // Encore's line of views is entered at its first; Marquee's toolbar at what lies under the tab.
+        for ((layout, first) in listOf(ViewerLayout.Encore to "On now", ViewerLayout.Marquee to "★ Favorites")) {
             if (!::nav.isInitialized) show(layout) else choose(layout)
             useKeys()
-            for (tab in listOf("search" to "Search", "live-tv" to "Live TV")) {
+            for (tab in listOf(Triple("search", "Search", hasSetTextAction()), Triple("live-tv", "Live TV", hasText(first)))) {
                 open(tab.first)
                 val pill = hasText(tab.second) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
                 compose.onNode(pill).performSemanticsAction(SemanticsActions.RequestFocus)
@@ -307,7 +310,7 @@ class TabRootBackTest {
                 compose.onNode(pill).assertIsFocused()
                 compose.onNode(pill).performKeyInput { pressKey(androidx.compose.ui.input.key.Key.DirectionDown) }
                 compose.waitForIdle()
-                assertEquals("$layout: Down from ${tab.second} stays in the pill", 0, compose.onAllNodes(isFocused() and pill).fetchSemanticsNodes().size)
+                compose.onNode(isFocused()).assert(tab.third) { "$layout: Down from ${tab.second}" }
             }
         }
     }
