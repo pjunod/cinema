@@ -34,5 +34,19 @@ final class ArrivalFocusTests: XCTestCase {
         XCTAssertFalse(arrival.settle(landing: nil, inContent: true, ready: true))
         XCTAssertFalse(arrival.settle(landing: "view", inContent: false, ready: true))
     }
+
+    @MainActor
+    func testTheSidePanelsChoiceHoldsUntilTheRouteChanges() {
+        let navigation = RemoteNavigationCoordinator()
+        navigation.selectedTab = .libraries
+        navigation.synchronizeRoute()
+        XCTAssertFalse(navigation.destinationFocusChosen, "A page opened with Select chooses its own start")
+        navigation.realizeSelectedDestination()
+        navigation.setOrder(scope: "libraries", keys: ["grouping"], columns: 1)
+        navigation.synchronizeRoute()
+        XCTAssertTrue(navigation.destinationFocusChosen)
+        navigation.navigate(to: .item(1))
+        XCTAssertFalse(navigation.destinationFocusChosen)
+    }
 }
 #endif

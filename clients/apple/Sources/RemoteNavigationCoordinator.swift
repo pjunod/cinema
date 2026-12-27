@@ -53,6 +53,9 @@ final class RemoteNavigationCoordinator: ObservableObject {
     @Published var paths: [HomeTab: [Route]] = [:]
     private var viewerNavigationAvailable = false
     private var destinationFocusPending = false
+    /// The side panel asked for this page's first focus itself, so the page
+    /// must not move it. Holds until the route changes.
+    private(set) var destinationFocusChosen = false
     static let viewerNavigationScope = "viewer-navigation"
     static let viewerNavigationOpener = "viewer-navigation:open"
 
@@ -66,6 +69,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
     }
     func realizeSelectedDestination() {
         destinationFocusPending = true
+        destinationFocusChosen = true
         let keys = orderedKeys[activeScope, default: []].filter { $0 != Self.viewerNavigationOpener }
         if let first = keys.first {
             destinationFocusPending = false
@@ -243,6 +247,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         #endif
         observedTab = selectedTab
         observedPath = currentPath
+        destinationFocusChosen = false
         // A repeated item ID still denotes a different native route lifetime.
         // Returning destinations reattach with their surviving view token.
         destinations.removeAll()
@@ -297,6 +302,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         selectedTab = .home
         // Device layout capability survives while all account-owned actions are rebuilt.
         destinationFocusPending = false
+        destinationFocusChosen = false
         scope = "home"
         observedTab = .home
         observedPath = []

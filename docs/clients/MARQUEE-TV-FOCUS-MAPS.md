@@ -42,7 +42,8 @@ focus engine decides; those moves need a remote to confirm.
 - **Libraries arrival:** See All of the first library, or of the library last
   used when coming back from another tab.
 - **Grid arrival:** the first title, in the grid and in Rows. Coming back from
-  another tab keeps the control last used.
+  another tab keeps the control last used. A library picked in Meridian's side
+  panel starts on the toolbar's View button.
 - **Libraries regions:** top pill → Shared with you → Group by → one row per
   library, each with See All. Each row is a focus section. Back closes the
   Group by panel onto its button.

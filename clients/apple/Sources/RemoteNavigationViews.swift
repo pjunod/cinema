@@ -231,7 +231,8 @@ private struct RemoteFocusChangeModifier: ViewModifier {
 /// on such a control moves to the page's own first item, when that has loaded
 /// and only if the viewer has not moved in the meantime. Coming back from a
 /// page pushed over this one is not a visit, so the opener keeps focus; coming
-/// back from another tab is one for a page that names its `tab`.
+/// back from another tab is one for a page that names its `tab`. A page pushed
+/// inside a tab also keeps the control the side panel chose for it.
 struct ArrivalFocus<Control: Hashable>: ViewModifier {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     /// The tab this page is the root of. Nil for a page pushed inside a tab,
@@ -255,7 +256,8 @@ struct ArrivalFocus<Control: Hashable>: ViewModifier {
     }
 
     private func settle() {
-        if arrival.settle(landing: landing, inContent: inContent, ready: ready), !claim() { arrival.reopen() }
+        let chosen = tab == nil && navigation.destinationFocusChosen
+        if arrival.settle(landing: landing, inContent: inContent || chosen, ready: ready), !claim() { arrival.reopen() }
     }
 }
 
