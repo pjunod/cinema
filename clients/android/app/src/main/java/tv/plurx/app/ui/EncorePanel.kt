@@ -128,7 +128,10 @@ internal fun EncorePanel(
         val arrival = remember { FocusRequester() }
         val names = remember(tabs.size) { List(tabs.size) { FocusRequester() } }
         var entered by remember { mutableIntStateOf(0) }
-        RequestInitialFocus(arrival, token = entered, reinforce = false)
+        // A new window gives focus to its first control, which is a name; until the
+        // panel has placed focus itself, that does not open the name's list.
+        var arrived by remember { mutableStateOf(false) }
+        RequestInitialFocus(arrival, token = entered, reinforce = false) { arrived = true }
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f)).padding(vertical = 27.dp, horizontal = EncoreTvEdge), contentAlignment = Alignment.CenterEnd) {
             val shape = MaterialTheme.shapes.large
             Column(
@@ -149,6 +152,7 @@ internal fun EncorePanel(
                                 .focusRequester(names[index])
                                 .then(if (index == tab && choices.isEmpty()) Modifier.focusRequester(arrival) else Modifier)
                                 .then(menu.action("tab:$index", item.label) { open = index; RemoteOutcome.Applied }),
+                            onFocus = { if (arrived) open = index },
                             onOpen = { open = index },
                         )
                     }
@@ -211,13 +215,13 @@ internal fun EncoreReadable(modifier: Modifier = Modifier, content: @Composable 
 }
 
 @Composable
-private fun PanelTab(label: String, selected: Boolean, modifier: Modifier, onOpen: () -> Unit) {
+private fun PanelTab(label: String, selected: Boolean, modifier: Modifier, onFocus: () -> Unit, onOpen: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Box(
         modifier
             .fillMaxHeight()
             // The list below follows the name in focus; nothing is chosen by it.
-            .onFocusChanged { focused = it.isFocused; if (it.isFocused) onOpen() }
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocus() }
             .encoreFocusFill(focused, CircleShape, rest = if (selected) SurfaceHi else androidx.compose.ui.graphics.Color.Transparent)
             .clickable(role = Role.Tab, onClick = onOpen)
             .semantics { this.selected = selected },
