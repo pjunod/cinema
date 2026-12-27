@@ -66,6 +66,9 @@ internal fun NavController.openView(route: String) {
     if (shown == null) navigate(route) else if (shown !== pages().last()) popBackStack(shown.destination.id, inclusive = false)
 }
 
+/** Whether the page on screen was opened from [route], or from something opened there. */
+internal fun NavController.isOver(route: String): Boolean = pages().dropLast(1).any { primaryOf(it.destination.route, listOf(route)) != null }
+
 /** Whether nothing lies under [entry], so popping it would leave the app. */
 internal fun NavController.isTabRoot(entry: NavBackStackEntry): Boolean = pages().firstOrNull()?.id == entry.id
 

@@ -184,4 +184,13 @@ class EncoreTouchPagesTest {
 
     @Test fun aPhoneSearchIsRemembered() = aSearchIsRememberedOnceItFoundSomething()
     @Test @Config(qualifiers = TABLET) fun aTabletSearchIsRemembered() = aSearchIsRememberedOnceItFoundSomething()
+
+    @Test fun nextUpNamesTheShowThenTheEpisode() {
+        val episode = Item(id = 7, kind = "episode", title = "The Crossing", show_title = "Harbor Lights", season_number = 2, episode_number = 4)
+        home(Hubs(next_up = listOf(episode), recently_added = listOf(film(10, "Added"))))
+        val card = control("Harbor Lights").fetchSemanticsNode().config[SemanticsProperties.Text].map { it.text }
+        assertEquals(listOf("Harbor Lights", "S2 · E4", "The Crossing"), card.takeLast(3))
+        assertEquals(listOf("S2 · E4 · The Crossing"), encoreNextCaptions(episode, lines = 1))
+        assertEquals(listOf("2024 · 1 h 40 min"), encoreNextCaptions(film(1, "Tide"), lines = 2))
+    }
 }

@@ -2790,7 +2790,7 @@ private fun LiveTvFocusedProgramme(
             (if (currentFormFactor() == FormFactor.Television) "FOCUSED · " else "") + "${channel.guide_number} ${channel.guide_name}" +
                 (selectedProgramme?.let { " · ${liveTvTime(it.start)}–${liveTvTime(it.end)}" } ?: ""),
             style = type.eyebrow,
-            color = MaterialTheme.colorScheme.primary,
+            color = if (LocalEncoreTouch.current) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

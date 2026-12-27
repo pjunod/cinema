@@ -4,7 +4,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -38,9 +40,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -49,12 +53,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -124,10 +130,10 @@ internal fun encoreColumns(size: PosterSize): GridCells = when {
 internal fun Modifier.encorePageSides(): Modifier =
     windowInsetsPadding(safeDisplayInsets().union(WindowInsets.navigationBars).only(WindowInsetsSides.Horizontal))
 
-/** Keeps the clock and the battery readable where a page has scrolled under them. */
+/** Keeps the clock and the battery readable where a page has scrolled under them: nothing shows through. */
 @Composable
 internal fun EncoreStatusShade(scrolled: Boolean) {
-    if (scrolled) Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(Bg.copy(alpha = 0.88f)))
+    if (scrolled) Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(Bg))
 }
 
 /** What a page is called. */
@@ -150,6 +156,37 @@ internal fun EncoreHeading(text: String, modifier: Modifier = Modifier) = Text(
     fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = modifier.semantics { heading() },
 )
 
+/**
+ * Controls side by side, equal while each has room for its words. Larger text
+ * takes the width it needs from the others, and when there is no more to
+ * take the row scrolls, so no label is ever cut. [shown] is kept in sight.
+ */
+@Composable
+internal fun EncoreFitRow(modifier: Modifier = Modifier, gap: Dp = 0.dp, shown: Int = 0, content: @Composable () -> Unit) = BoxWithConstraints(modifier) {
+    val room = constraints.maxWidth
+    val scroll = rememberScrollState()
+    var count by remember { mutableIntStateOf(1) }
+    LaunchedEffect(shown, scroll.maxValue, count) {
+        if (scroll.maxValue in 1 until Int.MAX_VALUE) scroll.scrollTo(scroll.maxValue * shown.coerceAtLeast(0) / (count - 1).coerceAtLeast(1))
+    }
+    Layout(content, Modifier.horizontalScroll(scroll)) { parts, limits ->
+        count = parts.size
+        val space = gap.roundToPx()
+        val wanted = parts.map { it.maxIntrinsicWidth(limits.maxHeight) }
+        val free = if (room == Constraints.Infinity) (wanted.maxOrNull() ?: 0) * parts.size else room - space * (parts.size - 1).coerceAtLeast(0)
+        val spare = ((free - wanted.sum()) / parts.size.coerceAtLeast(1)).coerceAtLeast(0)
+        val equal = (wanted.maxOrNull() ?: 0) * parts.size <= free
+        val placed = parts.mapIndexed { index, part ->
+            val width = if (equal) free / parts.size else wanted[index] + spare
+            part.measure(Constraints(width, width, limits.minHeight, limits.maxHeight))
+        }
+        layout(placed.sumOf { it.width } + space * (placed.size - 1).coerceAtLeast(0), placed.maxOfOrNull { it.height } ?: 0) {
+            var x = 0
+            placed.forEach { it.placeRelative(x, 0); x += it.width + space }
+        }
+    }
+}
+
 /** One choice of a few, side by side: the views of Live TV, the lists of a sheet. */
 @Composable
 internal fun EncoreSegments(
@@ -160,16 +197,16 @@ internal fun EncoreSegments(
     fontSize: TextUnit = 14.sp,
     item: (Int) -> Modifier = { Modifier },
 ) {
-    Row(modifier.height(56.dp).background(SurfaceColor, CircleShape).border(1.dp, Outline, CircleShape).padding(4.dp).selectableGroup()) {
+    EncoreFitRow(modifier.height(56.dp).background(SurfaceColor, CircleShape).border(1.dp, Outline, CircleShape).padding(4.dp).clip(CircleShape).selectableGroup(), shown = selected) {
         labels.forEachIndexed { index, label ->
             val on = index == selected
             Box(
-                item(index).weight(1f).fillMaxHeight().clip(CircleShape)
+                item(index).fillMaxHeight().clip(CircleShape)
                     .background(if (on) SurfaceHi else SurfaceColor)
                     .semantics { this.selected = on }
-                    .clickable(role = Role.Tab) { onSelect(index) },
+                    .clickable(role = Role.Tab) { onSelect(index) }.padding(horizontal = 8.dp),
                 contentAlignment = Alignment.Center,
-            ) { Text(label, color = if (on) Accent else Muted, fontSize = fontSize, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            ) { Text(label, color = if (on) Accent else Muted, fontSize = fontSize, fontWeight = FontWeight.SemiBold, maxLines = 1) }
         }
     }
 }
@@ -207,8 +244,11 @@ internal fun EncoreSheet(title: String, tabs: List<EncorePanelTab>, onClose: () 
         onDismissRequest = menu::close,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = SurfaceColor, contentColor = OnBg,
-        dragHandle = { Box(Modifier.padding(top = 12.dp, bottom = 12.dp).size(36.dp, 4.dp).background(Muted.copy(alpha = 0.6f), CircleShape)) },
+        // Material's handle is a button of its own, too small for a finger and
+        // without a name. The whole sheet can be dragged, so the bar is only drawn.
+        dragHandle = null,
     ) {
+        Box(Modifier.align(Alignment.CenterHorizontally).padding(vertical = 12.dp).size(36.dp, 4.dp).background(Muted.copy(alpha = 0.6f), CircleShape))
         menu.Window()
         if (many) EncoreSegments(
             tabs.map { it.label }, tab, { open = it }, Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 12.dp),
@@ -220,24 +260,30 @@ internal fun EncoreSheet(title: String, tabs: List<EncorePanelTab>, onClose: () 
         ) {
             choices.forEach { choice ->
                 androidx.compose.runtime.key(tab, choice.key) {
-                    Row(
-                        menu.action("$tab:${choice.key}", choice.label) { choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() } }
-                            .fillMaxWidth().clip(encoreCorner()).background(if (choice.selected) SurfaceHi else SurfaceColor)
-                            .semantics { selected = choice.selected }
-                            .clickable(role = Role.Button) { menu.physicalInput(); choice.activate(); if (!many) menu.close() }
-                            .heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                            Text(choice.label, color = OnBg, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
-                            choice.detail?.let { Text(it, color = Muted, fontSize = 13.sp, lineHeight = 17.sp) }
-                        }
-                        if (choice.selected) Icon(Icons.Filled.Check, contentDescription = null, tint = Accent, modifier = Modifier.size(22.dp))
-                    }
+                    EncoreSheetRow(
+                        choice.label, choice.detail, choice.selected,
+                        menu.action("$tab:${choice.key}", choice.label) { choice.activate().also { if (!many && it == RemoteOutcome.Applied) menu.close() } },
+                    ) { menu.physicalInput(); choice.activate(); if (!many) menu.close() }
                 }
             }
             if (choices.isEmpty()) tabs[tab].note?.let { Text(it, color = Muted, fontSize = 14.sp, modifier = Modifier.padding(12.dp)) }
             tabs[tab].content?.invoke(Modifier)
         }
     }
+}
+
+/** One line of a sheet: what it does or is, more about it, and a tick on the current choice. */
+@Composable
+internal fun EncoreSheetRow(label: String, detail: String?, chosen: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) = Row(
+    modifier.fillMaxWidth().clip(encoreCorner()).background(if (chosen) SurfaceHi else SurfaceColor)
+        .semantics { selected = chosen }
+        .clickable(role = Role.Button, onClick = onClick)
+        .heightIn(min = 56.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Text(label, color = OnBg, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+        detail?.let { Text(it, color = Muted, fontSize = 13.sp, lineHeight = 17.sp) }
+    }
+    if (chosen) Icon(Icons.Filled.Check, contentDescription = null, tint = Accent, modifier = Modifier.size(22.dp))
 }

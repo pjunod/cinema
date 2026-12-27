@@ -185,4 +185,24 @@ class EncoreNavigationTest {
             compose.onNodeWithTag("poster-resolution-metadata", useUnmergedTree = true).assertDoesNotExist()
         }
     }
+
+    private val inShell = hasAnyAncestor(hasTestTag("marquee-rail")) or hasAnyAncestor(hasTestTag("marquee-tabbar"))
+    private fun channelsFromLiveTv() {
+        press("Live TV", Role.Tab)
+        compose.onNode(control("Channels", Role.Tab) and !inShell).performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        assertTrue(route.startsWith("library-channels"))
+        compose.onNode(control("Live TV", Role.Tab) and inShell).assertIsSelected()
+    }
+
+    @Test @Config(qualifiers = "sw360dp-w408dp-h900dp-port-xhdpi")
+    fun onAPhoneChannelsOpenedFromLiveTvStaysUnderLiveTv() = channelsFromLiveTv()
+
+    @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
+    fun onATabletChannelsOpenedFromLiveTvStaysUnderLiveTv() {
+        channelsFromLiveTv()
+        compose.onNode(control("Channels", Role.Tab) and inShell).performSemanticsAction(SemanticsActions.OnClick)
+        compose.waitForIdle()
+        compose.onNode(control("Channels", Role.Tab) and inShell).assertIsSelected()
+    }
 }

@@ -390,6 +390,9 @@ fun HomeScreen(
                         "Next up",
                         state.hubs.next_up,
                         posterWidth,
+                        // Encore names the show first, then which episode of it.
+                        shown = { if (stills) it.copy(title = it.show_title ?: it.title) else it },
+                        captions = if (stills) ({ encoreNextCaptions(it, lines = if (touch) 2 else 1) }) else null,
                         cardModifier = held("next", "Next up", state.hubs.next_up),
                         revealItem = theater?.reveal("next"),
                         rowFocusRequester = shelfFocus["next"],

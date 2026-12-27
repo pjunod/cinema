@@ -73,6 +73,7 @@ import tv.plurx.app.data.LibraryChannelUpdate
 import tv.plurx.app.data.LibraryChannelVisibility
 import tv.plurx.app.ui.AppViewModel
 import tv.plurx.app.ui.FormFactor
+import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.currentFormFactor
@@ -114,10 +115,15 @@ fun LibraryChannelsScreen(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
-        val touch = tv.plurx.app.ui.LocalEncoreTouch.current && switcher != null
+        val touch = LocalEncoreTouch.current && switcher != null
         if (touch && switcher != null) {
+            // A phone's other views stand under the same heading; a tablet's have none.
+            if (currentFormFactor() == FormFactor.Compact) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                tv.plurx.app.ui.EncorePageTitle("Live TV", Modifier.weight(1f))
+                ChannelButton("Make a channel", { creating = true })
+            }
             tv.plurx.app.livetv.LiveTvViewSwitcher(switcher, tv.plurx.app.ui.LiveTvView.Channels)
-            Button(onClick = { creating = true }) { Text("Make a channel") }
+            if (currentFormFactor() != FormFactor.Compact) ChannelButton("Make a channel", { creating = true })
         } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             if (switcher != null) {
                 // Its own view is where focus arrives, so the page never opens with none.
@@ -205,11 +211,11 @@ private fun LibraryChannelPlayerPane(
             Text(channel.name, style = MaterialTheme.typography.titleLarge)
             Text(state.title ?: "On now", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = controller::togglePause) { Text(if (state.paused) "Resume live" else "Pause") }
+                ChannelButton(if (state.paused) "Resume live" else "Pause", controller::togglePause)
                 state.resolved?.let { resolved ->
-                    Button(onClick = { controller.stop(); onWatchFromStart(resolved.item_id, resolved.file_id, channel.id) }) { Text("Watch from start") }
+                    ChannelButton("Watch from start", { controller.stop(); onWatchFromStart(resolved.item_id, resolved.file_id, channel.id) })
                 }
-                TextButton(onClick = { controller.stop() }) { Text("Stop") }
+                if (LocalEncoreTouch.current) ChannelButton("Stop", { controller.stop() }) else TextButton(onClick = { controller.stop() }) { Text("Stop") }
             }
         }
     }
@@ -248,31 +254,41 @@ private fun LibraryChannelList(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(channel.name, style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = { controller.setFavourite(channel) }) {
-                        Text(if (channel.favourite) "★" else "☆")
+                        Text(if (channel.favourite) "★" else "☆", color = if (LocalEncoreTouch.current) MaterialTheme.colorScheme.onSurface else Color.Unspecified)
                     }
                 }
                 if (channel.description.isNotBlank()) Text(channel.description, style = MaterialTheme.typography.bodySmall)
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     programmes.asSequence().filter { it.channel_id == channel.id }.forEach { programme ->
                         val watching = stateIdentity(controller, channel, programme)
-                        Button(onClick = {
-                            onFocusProgramme(programme.identity)
-                            val now = System.currentTimeMillis()
-                            if (programme.starts_at_ms <= now && programme.ends_at_ms > now) controller.tune(channel)
-                        }, modifier = Modifier.width(((programme.ends_at_ms - programme.starts_at_ms) / 300_000f * 80f).coerceIn(120f, 360f).dp)) {
-                            Text((if (watching) "▶ " else if (focusedProgrammeId == programme.identity) "• " else "") + programme.title, maxLines = 1)
-                        }
+                        ChannelButton(
+                            (if (watching) "▶ " else if (focusedProgrammeId == programme.identity) "• " else "") + programme.title,
+                            {
+                                onFocusProgramme(programme.identity)
+                                val now = System.currentTimeMillis()
+                                if (programme.starts_at_ms <= now && programme.ends_at_ms > now) controller.tune(channel)
+                            },
+                            Modifier.width(((programme.ends_at_ms - programme.starts_at_ms) / 300_000f * 80f).coerceIn(120f, 360f).dp),
+                            maxLines = 1,
+                        )
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(enabled = channel.enabled, onClick = { controller.tune(channel) }) {
-                        Text(if (channel.enabled) "Watch live" else "Disabled")
+                    ChannelButton(if (channel.enabled) "Watch live" else "Disabled", { controller.tune(channel) }, enabled = channel.enabled)
+                    if (authoring && channel.can_edit) {
+                        if (LocalEncoreTouch.current) ChannelButton("Edit", { onEdit(channel) }) else TextButton(onClick = { onEdit(channel) }) { Text("Edit") }
                     }
-                    if (authoring && channel.can_edit) TextButton(onClick = { onEdit(channel) }) { Text("Edit") }
                 }
             }
         }
     }
+}
+
+/** An action of this page. Encore draws them all alike off the television: with one on every channel, none is the main one. */
+@Composable
+private fun ChannelButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, maxLines: Int = Int.MAX_VALUE) {
+    if (LocalEncoreTouch.current) tv.plurx.app.ui.EncoreButton(label, { if (enabled) onClick() }, modifier, busy = !enabled, compact = true)
+    else Button(onClick = onClick, modifier = modifier, enabled = enabled) { Text(label, maxLines = maxLines) }
 }
 
 private fun stateIdentity(
