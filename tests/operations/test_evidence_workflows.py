@@ -516,13 +516,16 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("val videoDecoderEvidence = VideoDecoderEvidence()", pipeline)
         self.assertIn("videoDecoderEvidence = videoDecoderEvidence,", pipeline)
         self.assertIn(
-            "return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence)",
+            "return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence, tunnelingRefusals)",
             pipeline,
         )
         self.assertIn(
-            "PreparedFrameRenderersFactory(context, continuousOutput, videoDecoderEvidence)",
+            "PreparedFrameRenderersFactory(context, continuousOutput, videoDecoderEvidence,",
             android_builder,
         )
+        # The selection must know a refused tunnelled output before it opens.
+        self.assertIn("refusesTunneling =", android_builder)
+        self.assertIn("tunnelingRefusals = tunnelingRefusals,", pipeline)
         self.assertIn("autoTransfers.complete(loadEventInfo, mediaLoadData)", pipeline)
         self.assertIn("mediaLoadData.dataType == C.DATA_TYPE_MEDIA", pipeline)
         self.assertIn("autoTransfers.discard(loadEventInfo.uri.toString())", pipeline)

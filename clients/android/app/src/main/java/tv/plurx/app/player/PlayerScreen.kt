@@ -3249,7 +3249,7 @@ private fun playerPlaybackInfo(
             .joinToString(" · ").ifEmpty { null },
         stalls = controller.playbackStallCount,
         finding = if (controller.framesKeepDropping) {
-            FrameDropReading(lowerQualityOffered(qualityOptions(plan.ladder), player.videoSize.height))
+            FrameDropReading(lowerQualityOffered(qualityOptions(plan.ladder, controller.originalRefused), player.videoSize.height))
         } else null,
         observedRate = controller.observedBitsPerSecond?.let(::formatBitrate),
         streamRate = videoFormat?.bitrate?.takeIf { it != Format.NO_VALUE && it > 0 }?.toLong()?.let(::formatBitrate),
