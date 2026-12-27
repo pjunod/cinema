@@ -300,8 +300,9 @@ async fn a_refused_key_stops_the_pass_and_marks_nothing() {
 /// title that met it waits a day, so it does not lead the next pass too.
 ///
 /// The clock skips the deadline only once a request has reached the stalled
-/// route, so a slow machine cannot spend it earlier. One deadline is proved by
-/// what was asked: a pass that went on would ask about the next title.
+/// route, so a slow machine has the whole real deadline to get there. One
+/// deadline is proved by what was asked: a pass that went on would ask about
+/// the next title.
 #[tokio::test]
 async fn a_stalled_host_ends_the_pass_and_marks_only_the_title_that_met_it() {
     let arrived = Arc::new(Notify::new());
