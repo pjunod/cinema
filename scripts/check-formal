@@ -55,9 +55,12 @@ SMOKE_CONFIGS = (
     "witness-precommit-rollback.cfg",
     "witness-displacement.cfg",
 )
-SMOKE_WALL_BUDGET_SECONDS = 180
+# smoke.cfg takes 33 s at the median on a 3-vCPU CI VM, but one worker host is
+# far slower: docs/ci/CI-THROUGHPUT.md §2b has the measurements. The other
+# configurations share what the first one leaves.
+SMOKE_WALL_BUDGET_SECONDS = 420
 SMOKE_CONFIG_TIMEOUTS = {
-    "smoke.cfg": 60,
+    "smoke.cfg": 300,
     "recovery.cfg": 30,
     **{name: 30 for name in SMOKE_CONFIGS if name.startswith("witness-")},
 }
