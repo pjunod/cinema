@@ -483,8 +483,9 @@ private fun SelectionLine(selection: Triple<String, String, String>, onOpen: () 
     }
 }
 
+/** Audio, subtitles and version of a title: a side panel on a television, a bottom sheet elsewhere. */
 @Composable
-private fun TracksPanel(
+internal fun TracksPanel(
     vm: AppViewModel,
     file: MediaFileDto,
     files: List<MediaFileDto>,

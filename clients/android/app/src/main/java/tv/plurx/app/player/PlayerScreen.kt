@@ -171,6 +171,7 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.data.SubTrack
 import tv.plurx.app.ui.AppViewModel
 import tv.plurx.app.ui.FormFactor
+import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.LocalEncoreTv
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.catchingUnlessCancelled
@@ -2034,8 +2035,8 @@ private fun PlayerContent(
                 }
             }
         }
-        // Encore's panel stands beside the transport on a television, not in its place.
-        val encorePanel = LocalEncoreTv.current && (panel == PlayerPanel.Tracks || panel == PlayerPanel.Settings) && !isInPip && blockingFault == null
+        // Encore's panel stands beside the transport, or its sheet over it, not in its place.
+        val encorePanel = (LocalEncoreTv.current || LocalEncoreTouch.current) && (panel == PlayerPanel.Tracks || panel == PlayerPanel.Settings) && !isInPip && blockingFault == null
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, blockingFault != null) && !nightCovers(coverWindow) || encorePanel) {
             Controls(
                 stage = stage,
@@ -2234,6 +2235,19 @@ private fun PlayerContent(
         }
         val qualities = qualityOptions(plan.ladder, controller.originalRefused)
         val closePanel = { panel = null; poke(); focus(panelOpener) }
+        val nightSettings: @Composable ColumnScope.() -> Unit = {
+            if (!television) NightSettings(
+                hinge = night.hinge, item = sleepItem,
+                behaviour = preferences.closeBehaviour, onBehaviour = vm::setCloseBehaviour,
+                onTimerChosen = { choice ->
+                    if (bedsideAfterTimer(choice, night.hinge, coverWindow, PlaybackCarry.listen != null)) {
+                        PlaybackCarry.bedside = BedsideReason.Manual
+                        vm.setBedsideOnTent(true)
+                    }
+                },
+                onDismiss = { panel = null },
+            )
+        }
         if (encorePanel) EncorePlayerPanel(
             opener = panelOpener,
             audio = encorePlayerAudio(controller.player, plan.audio, controller.selectedAudio, { controller.progressiveCaptions.off(); deviceCaptions.deselect() }) { onAudioChanged(it); controller.switchAudio(it) },
@@ -2261,6 +2275,7 @@ private fun PlayerContent(
                 enhancement = controller.enhancementStatus, onViewJob = { closePanel(); enhancementJob = EnhancementJobRef(it) },
                 onReport = { closePanel(); tv.plurx.app.diagnostics.openDiagnosticReport("playback", plan.title, controller.diagnosticAuthorizationGeneration) },
             ),
+            extra = if (television) null else nightSettings,
             onClose = closePanel,
         )
         when (if (isInPip || blockingFault != null || encorePanel) null else panel) {
@@ -2316,19 +2331,7 @@ private fun PlayerContent(
                     poke()
                     focus(panelOpener)
                 },
-                extra = {
-                    if (!television) NightSettings(
-                        hinge = night.hinge, item = sleepItem,
-                        behaviour = preferences.closeBehaviour, onBehaviour = vm::setCloseBehaviour,
-                        onTimerChosen = { choice ->
-                            if (bedsideAfterTimer(choice, night.hinge, coverWindow, PlaybackCarry.listen != null)) {
-                                PlaybackCarry.bedside = BedsideReason.Manual
-                                vm.setBedsideOnTent(true)
-                            }
-                        },
-                        onDismiss = { panel = null },
-                    )
-                },
+                extra = nightSettings,
             )
             PlayerPanel.Info -> if (playbackInfo != null) PlaybackInfoHost(
                 info = playbackInfo,
@@ -2598,7 +2601,8 @@ internal fun Controls(
                     Icon(option.icon, contentDescription = option.description, tint = Color.White)
                 }
             }
-            tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback",positiveTitle=title,generation=diagnosticGeneration)
+            // Encore's sheet has it under More (AND-23).
+            if (!LocalEncoreTouch.current || onSettings == null) tv.plurx.app.diagnostics.DiagnosticReportButton(category="playback",positiveTitle=title,generation=diagnosticGeneration)
         }
     }
 

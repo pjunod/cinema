@@ -347,19 +347,32 @@ internal fun DetailContent(
     val bingeStrip: @Composable () -> Unit = { binge?.let { BingeSection(vm, it, primaryFocus) } }
     val mediaFocus = remember { FocusRequester() }
     val selection = best?.takeIf { item.isPlayableVideo }?.let { file ->
-        marqueeSelectionLine(
+        val chosen = (trackChoices[file.id] ?: PreplayTracks.NONE).withCurrentSubtitles(file.subtitle_streams)
+        // In the words of the sheet it opens.
+        if (LocalEncoreTouch.current) encoreSelection(file, chosen).let { (audio, subtitles, version) ->
+            listOfNotNull("Audio $audio", "Subtitles $subtitles", version.takeIf { detail.files.size > 1 }).joinToString("   ·   ")
+        } else marqueeSelectionLine(
             file,
-            (trackChoices[file.id] ?: PreplayTracks.NONE).withCurrentSubtitles(file.subtitle_streams),
+            chosen,
             if (detail.files.size > 1) "${detail.files.indexOfFirst { it.id == file.id } + 1}" else null,
         )
     }
+    var choosingTracks by remember(item.id) { mutableStateOf(false) }
+    val touch = LocalEncoreTouch.current
+    if (choosingTracks && best != null) TracksPanel(
+        vm, best, detail.files, (trackChoices[best.id] ?: PreplayTracks.NONE).withCurrentSubtitles(best.subtitle_streams),
+        onTracks = { trackChoices = trackChoices + (best.id to it) }, onVersion = { selectedVersion = it },
+        onReload = onWatchedChanged, onClose = { choosingTracks = false },
+    )
     val onSelection: () -> Unit = {
+        if (touch) choosingTracks = true else {
         // Opens the existing picker: the Info section's version and
         // track choices, scrolled into view with focus moved there.
         val target = detailRemoteTarget("choice:Version", marquee, detail, split != null, childColumns, tabletop != null).second
         scope.launch {
             remoteList.animateScrollToItem(target)
             runCatching { mediaFocus.requestFocus() }
+        }
         }
     }
     val headerSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {

@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -61,6 +62,7 @@ import tv.plurx.app.ui.EncorePanel
 import tv.plurx.app.ui.EncorePanelTab
 import tv.plurx.app.ui.EncoreTvBottom
 import tv.plurx.app.ui.EncoreTvEdge
+import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.PlaybackMethod
 import tv.plurx.app.ui.QualityPill
 import tv.plurx.app.ui.components.MediaFact
@@ -199,7 +201,11 @@ private fun StatePill(label: String, tone: Color, icon: ImageVector? = null) {
     }
 }
 
-/** Everything the player lets a viewer change, in one panel that opens on what [opener] names. */
+/**
+ * Everything the player lets a viewer change, in one panel that opens on what
+ * [opener] names. A phone has one control for sound and subtitles; its sheet
+ * opens on the first of them.
+ */
 @Composable
 internal fun EncorePlayerPanel(
     opener: PlayerControlId,
@@ -207,18 +213,21 @@ internal fun EncorePlayerPanel(
     subtitles: List<RemoteChoice>,
     quality: List<RemoteChoice>,
     more: List<RemoteChoice>,
+    /** The sleep timer and a foldable's settings, under More on a phone or a tablet. */
+    extra: (@Composable ColumnScope.() -> Unit)? = null,
     onClose: () -> Unit,
 ) = OverPicture {
+    val touch = LocalEncoreTouch.current
     EncorePanel(
         "Playback",
         listOf(
             EncorePanelTab("Audio", audio, note = "This title has one sound track."),
             EncorePanelTab("Subtitles", subtitles),
             EncorePanelTab("Quality", quality, note = "This title plays as it is."),
-            EncorePanelTab("More", more),
+            EncorePanelTab("More", more, content = extra?.let { { _ -> Column(Modifier.padding(horizontal = 12.dp)) { it() } } }),
         ),
         onClose,
-        initialTab = when (opener) { PlayerControlId.Audio -> 0; PlayerControlId.Tracks -> 1; else -> 3 },
+        initialTab = when (opener) { PlayerControlId.Audio -> 0; PlayerControlId.Tracks -> if (touch) 0 else 1; else -> 3 },
     )
 }
 
