@@ -880,7 +880,9 @@ class _CatFile:
         if self._process is not None:
             for stream in (self._process.stdin, self._process.stdout):
                 if stream is not None:
-                    stream.close()
+                    # A Git that already died breaks the pipe; `read` reported why.
+                    with contextlib.suppress(OSError):
+                        stream.close()
             self._process.wait()
             self._process = None
 

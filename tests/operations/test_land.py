@@ -16,6 +16,7 @@ import contextlib
 import http.server
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,7 +24,7 @@ import threading
 import unittest
 from unittest import mock
 
-from validation import landing
+from validation import history, landing
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).resolve().parent / "land-fixtures"
@@ -1119,6 +1120,116 @@ class LandBookkeepingCase(unittest.TestCase):
         forge = FakeForge(self.repo, pull(10, "docs: describe the client", head, "Changelog: none\n",
                                           branch="docs"))
         self.assertTrue(self.land(forge, head))
+
+
+class PartialCloneCase(unittest.TestCase):
+    """A partial clone downloads file contents while the landing reads them."""
+
+    def setUp(self):
+        self.repo = Repo(self)
+        self.path = "promised.txt"
+        self.repo.write(self.path, "held back by the forge\n")
+        self.head = self.repo.commit("chore: a file this clone lacks")
+        self.repo.git("config", "uploadpack.allowFilter", "true")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.clone = Path(directory.name) / "clone"
+        self.repo.git("clone", "-q", "--no-checkout", "--filter=blob:none",
+                      self.repo.root.as_uri(), str(self.clone))
+
+    def server(self) -> tuple[str, list]:
+        """A forge that turns every git request away, and the credentials each one brought."""
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get_all("Authorization"))
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}", seen
+
+    def promise(self, url: str) -> None:
+        self.repo.git("-C", str(self.clone), "remote", "set-url", "origin", f"{url}/owner/repo.git")
+
+    def run_land(self, forge_url: str) -> tuple[int, str]:
+        """main_land, with a landing that only reads the file this clone lacks."""
+
+        def read(*_args, **_kwargs):
+            reader = history._CatFile(self.clone)
+            try:
+                # As the audit does: a first unreadable file, then one more try.
+                with contextlib.suppress(history.HistoryError):
+                    reader.read(f"{self.head}:{self.path}")
+                reader.read(f"{self.head}:{self.path}")
+            finally:
+                reader.close()
+
+        err = io.StringIO()
+        with (mock.patch.dict("os.environ", {"FORGEJO_TOKEN": "sekrit-token", "GIT_CONFIG_COUNT": "1",
+                                             "GIT_CONFIG_KEY_0": "land.kept", "GIT_CONFIG_VALUE_0": "yes"}),
+              mock.patch.object(landing, "land", read), contextlib.redirect_stderr(err)):
+            before = dict(os.environ)
+            code = landing.main_land(["7", "--head", self.head, "--forge-url", forge_url,
+                                      "--repo", "owner/repo", "--root", str(self.clone)])
+            self.assertEqual(dict(os.environ), before, "the token must not outlive the landing")
+        self.assertNotIn("sekrit-token", err.getvalue())
+        return code, err.getvalue()
+
+    def test_a_file_git_downloads_on_demand_is_asked_for_with_the_landing_token(self):
+        url, seen = self.server()
+        self.promise(url)
+        self.run_land(url)
+        self.assertTrue(seen, "the read never reached the forge")
+        self.assertEqual(seen[0], ["token sekrit-token"])
+
+    def test_another_host_never_sees_the_landing_token(self):
+        url, _ = self.server()
+        elsewhere, seen = self.server()
+        self.promise(elsewhere)
+        self.run_land(url)
+        self.assertTrue(seen, "the read never reached the other host")
+        self.assertEqual([sent for sent in seen if sent], [])
+
+    def test_a_failed_download_is_reported_instead_of_a_broken_pipe(self):
+        url, _ = self.server()
+        self.promise(url)
+        code, err = self.run_land(url)
+        self.assertEqual(code, 2)
+        self.assertIn(self.path, err)
+
+    def test_closing_a_reader_whose_git_died_does_not_raise(self):
+        reader = history._CatFile(self.repo.root)
+        self.assertEqual(reader.read(f"{self.head}:README.md"), "base\n")
+        process = reader._process
+        process.kill()
+        process.wait()
+        process.stdin.write(b"left unsent")
+        reader.close()
+        self.assertTrue(process.stdout.closed)
+
+    def test_the_token_joins_the_git_settings_already_in_the_environment(self):
+        forge = landing.Forge("http://forge.example", "owner/repo", "sekrit-token")
+        with mock.patch.dict("os.environ", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "land.kept",
+                                            "GIT_CONFIG_VALUE_0": "yes"}):
+            with forge.signed_in_git():
+                # A fetch inside the landing adds the header again; one must be sent.
+                env = forge._git_env()
+
+        def git_config(*args):
+            return subprocess.run(("git", "config", *args), cwd=self.repo.root, env=env, text=True,
+                                  capture_output=True, check=False).stdout.splitlines()
+        self.assertEqual(git_config("--get", "land.kept"), ["yes"])
+        self.assertEqual(git_config("--get-all", "http.http://forge.example/.extraheader")[-2:],
+                         ["", "Authorization: token sekrit-token"])
 
 
 class WiringCase(unittest.TestCase):
