@@ -381,7 +381,7 @@ struct SettingsView: View {
             }
         }
         #else
-        settingsForm
+        if encoreLayout { EncoreTouchSettingsView() } else { settingsForm }
         #endif
     }
 

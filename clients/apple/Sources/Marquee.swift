@@ -84,19 +84,21 @@ struct MarqueePillRow: View {
     let pills: [String]
     var onScrim = false
     var fontSize: CGFloat = MarqueeTVMetrics.secondary
+    /// Encore's size on a touch screen; its text follows the viewer's size.
+    var touch = false
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: touch ? 6 : 12) {
             ForEach(pills, id: \.self) { pill in
                 Text(pill)
-                    .font(.system(size: fontSize, weight: .semibold))
+                    .font(touch ? .caption.weight(.semibold) : .system(size: fontSize, weight: .semibold))
                     .lineLimit(1)
                     .fixedSize()
-                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    .padding(.horizontal, touch ? 8 : 14).padding(.vertical, touch ? 3 : 6)
                     .foregroundStyle(onScrim ? Color.white : Palette.onBg)
                     .overlay {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke((onScrim ? Color.white : Palette.onBg).opacity(0.5), lineWidth: 2)
+                            .stroke((onScrim ? Color.white : Palette.onBg).opacity(0.5), lineWidth: touch ? 1.5 : 2)
                     }
             }
         }
@@ -845,12 +847,6 @@ struct MarqueeTVDetailBackdrop: View {
         .accessibilityHidden(true)
         .allowsHitTesting(false)
     }
-}
-
-/// The one selection line: current audio, subtitles and version on one control.
-struct MarqueeSelectionPart: Hashable {
-    let label: String
-    let value: String
 }
 
 struct MarqueeTVSelectionLine: View {

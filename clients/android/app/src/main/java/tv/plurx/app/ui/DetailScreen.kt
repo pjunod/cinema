@@ -147,14 +147,19 @@ fun DetailScreen(
     onBack: () -> Unit,
 ) {
     var refresh by remember(itemId) { mutableIntStateOf(0) }
-    val load by produceState<DetailLoad?>(initialValue = null, itemId, refresh) {
-        value = try {
+    val touch = LocalEncoreTouch.current
+    // Encore on touch comes back to the page as it was left and refreshes it in place.
+    var kept by rememberEntryPresentation("detail:load", itemId) { mutableStateOf<DetailLoad?>(null) }
+    val load by produceState(initialValue = if (touch) kept else null, itemId, refresh) {
+        val answer = try {
             DetailLoad(detail = vm.itemDetail(itemId))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             DetailLoad(error = e.message ?: "Couldn't load this item")
         }
+        if (answer.detail != null) kept = answer
+        value = answer.takeIf { it.detail != null || !touch } ?: kept ?: answer
     }
     // Resolving "which episode does Play mean" walks seasons and episodes
     // serially. That is the answer to a button's *label*, not to whether the
@@ -175,7 +180,11 @@ fun DetailScreen(
     when {
         load == null -> Box(Modifier.fillMaxSize()) {
             LoadingBox()
-            if (!LocalEncoreTv.current) DetailBackButton(onBack)
+            if (touch) EncorePinnedBack(onBack) else if (!LocalEncoreTv.current) DetailBackButton(onBack)
+        }
+        load?.error != null && touch -> Box(Modifier.fillMaxSize()) {
+            EncoreMessage(load?.error.orEmpty(), "Try again", { refresh++ }, arrives = false)
+            EncorePinnedBack(onBack)
         }
         load?.error != null && LocalEncoreTv.current -> EncoreMessage(load?.error.orEmpty(), "Try again", { refresh++ })
         load?.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -227,10 +236,11 @@ internal fun DetailContent(
     // Scores and list flags arrive beside the item, never holding the page.
     var annotations by remember(item.id) { mutableStateOf<ItemAnnotations?>(null) }
     val encoreTv = LocalEncoreTv.current
-    // The lists hold movies and shows. Encore's television page offers the
+    val touch = LocalEncoreTouch.current
+    // The lists hold movies and shows. Encore's pages offer the
     // watchlist on an episode too, for the show it belongs to.
     val listedId = if (item.kind == "movie" || item.kind == "show") item.id
-    else if (encoreTv) detail.ancestors.firstOrNull { it.kind == "show" }?.id else null
+    else if (encoreTv || touch) detail.ancestors.firstOrNull { it.kind == "show" }?.id else null
     LaunchedEffect(item.id, listedId) {
         if (listedId != null) annotations = catchingUnlessCancelled { vm.annotations(listedId) }.getOrNull()
     }
@@ -311,7 +321,7 @@ internal fun DetailContent(
         },
         detail = detail,
     )
-    RemoteOrder(if (encoreTv) encoreDetailKeys(
+    if (!touch) RemoteOrder(if (encoreTv) encoreDetailKeys(
         actions = detailActionKeys(
             marquee = true, play = seriesPlayback != null || best != null && item.isPlayable, startOver = canResume && best != null && item.isPlayable,
             lists = annotations != null, binge = bingeKeys.takeIf { binge?.context?.kind == "episode" }.orEmpty(), bingeIsStrip = false, back = false,
@@ -348,31 +358,19 @@ internal fun DetailContent(
     val mediaFocus = remember { FocusRequester() }
     val selection = best?.takeIf { item.isPlayableVideo }?.let { file ->
         val chosen = (trackChoices[file.id] ?: PreplayTracks.NONE).withCurrentSubtitles(file.subtitle_streams)
-        // In the words of the sheet it opens.
-        if (LocalEncoreTouch.current) encoreSelection(file, chosen).let { (audio, subtitles, version) ->
-            listOfNotNull("Audio $audio", "Subtitles $subtitles", version.takeIf { detail.files.size > 1 }).joinToString("   ·   ")
-        } else marqueeSelectionLine(
+        marqueeSelectionLine(
             file,
             chosen,
             if (detail.files.size > 1) "${detail.files.indexOfFirst { it.id == file.id } + 1}" else null,
         )
     }
-    var choosingTracks by remember(item.id) { mutableStateOf(false) }
-    val touch = LocalEncoreTouch.current
-    if (choosingTracks && best != null) TracksPanel(
-        vm, best, detail.files, (trackChoices[best.id] ?: PreplayTracks.NONE).withCurrentSubtitles(best.subtitle_streams),
-        onTracks = { trackChoices = trackChoices + (best.id to it) }, onVersion = { selectedVersion = it },
-        onReload = onWatchedChanged, onClose = { choosingTracks = false },
-    )
     val onSelection: () -> Unit = {
-        if (touch) choosingTracks = true else {
         // Opens the existing picker: the Info section's version and
         // track choices, scrolled into view with focus moved there.
         val target = detailRemoteTarget("choice:Version", marquee, detail, split != null, childColumns, tabletop != null).second
         scope.launch {
             remoteList.animateScrollToItem(target)
             runCatching { mediaFocus.requestFocus() }
-        }
         }
     }
     val headerSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
@@ -544,6 +542,22 @@ internal fun DetailContent(
         }
         }
 
+        fun playEpisode(child: Item) {
+            if (startingEpisodeId != null) return
+            startingEpisodeId = child.id
+            scope.launch {
+                val result = try { catchingUnlessCancelled { vm.episodePlayback(child) }.getOrNull() }
+                finally { startingEpisodeId = null }
+                if (result != null) {
+                    val target = result.playback
+                    // A different item: its own defaults apply.
+                    onPlay(target.itemId, target.fileId, target.startMs, PreplayTracks.NONE)
+                } else {
+                    onOpenItem(child.id)
+                }
+            }
+        }
+
         val childrenSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
         if (detail.children.isNotEmpty()) {
             item {
@@ -557,20 +571,7 @@ internal fun DetailContent(
                 items(detail.children, key = { it.id }) { child ->
                     val badge = bingeBadge(binge?.status, child.season_number ?: 0, child.episode_number ?: 0, child.id, binge?.people.orEmpty())
                     EpisodeRow(child, side, starting = startingEpisodeId == child.id, compact = tabletop != null, badge = badge) {
-                        if (startingEpisodeId == null) {
-                            startingEpisodeId = child.id
-                            scope.launch {
-                                val result = try { catchingUnlessCancelled { vm.episodePlayback(child) }.getOrNull() }
-                                finally { startingEpisodeId = null }
-                                if (result != null) {
-                                    val target = result.playback
-                                    // A different item: its own defaults apply.
-                                    onPlay(target.itemId, target.fileId, target.startMs, PreplayTracks.NONE)
-                                } else {
-                                    onOpenItem(child.id)
-                                }
-                            }
-                        }
+                        playEpisode(child)
                     }
                 }
             } else if (split != null) {
@@ -605,30 +606,57 @@ internal fun DetailContent(
         }
         }
 
-    if (encoreTv) {
+    if (encoreTv || touch) {
         val file = playbackFile(item, if (item.isPlayableVideo && best != null) listOf(best) else detail.files, if (canResume) resumeMs else 0L)
         val first = if (item.isAudiobook) detail.files.firstOrNull { it.available } ?: file else file
         fun play(target: MediaFileDto, fromMs: Long) = onPlay(item.id, target.id, fromMs, trackChoices[target.id] ?: PreplayTracks.NONE)
+        val chosen = best?.let { (trackChoices[it.id] ?: PreplayTracks.NONE).withCurrentSubtitles(it.subtitle_streams) } ?: PreplayTracks.NONE
+        val onTracks: (PreplayTracks) -> Unit = { picked -> best?.let { trackChoices = trackChoices + (it.id to picked) } }
+        val onPrimary: (() -> Unit)? = when {
+            item.kind == "photo" -> ({ onViewPhoto(item.id) })
+            item.isBook -> null
+            // A show's or season's episode is another item, with its own defaults.
+            seriesPlayback != null -> ({ seriesPlayback.playback.let { onPlay(it.itemId, it.fileId, it.startMs, PreplayTracks.NONE) } })
+            file != null && item.isPlayable -> ({ play(file, if (!canResume) 0L else if (item.isAudiobook) audiobookLocalPosition(resumeMs, file.part_offset_ms) else resumeMs) })
+            else -> null
+        }
+        val onStartOver: (() -> Unit)? = if (canResume && first != null && item.isPlayable) ({ play(first, 0L) }) else null
+        val media: (@Composable () -> Unit)? = if (item.isPlayableVideo || detail.files.isEmpty()) null else ({ MediaInfo() })
+        if (touch) {
+            // A book is read here, and nowhere else in Encore.
+            val book = file?.takeIf { item.isBook }?.let { book ->
+                when {
+                    book.isPdfBook && book.available && book.size in 1L..MAX_PDF_READER_BYTES -> "Read PDF" to { onReadPdf(book.id, book.size) }
+                    offersBookReader(formFactor, book) -> bookReadingLabel(detail.reading, book) to { onRead(item.id, book.id) }
+                    else -> null
+                }
+            }
+            EncoreTouchDetail(
+                vm = vm, detail = detail, best = best, file = file, durationMs = durationMs,
+                annotations = annotations, onAnnotations = { annotations = it }, listedId = listedId,
+                seriesPlayback = seriesPlayback, pending = seriesPending && item.kind in setOf("show", "season"), canResume = canResume,
+                tracks = chosen, onTracks = onTracks, onVersion = { selectedVersion = it },
+                binge = binge, primaryFocus = primaryFocus,
+                primary = if (item.isBook) book else onPrimary?.let { encorePlayLabel(item, seriesPlayback, canResume) to it },
+                notice = if (item.isBook && file != null && book == null) unreadableBook(file) else null,
+                onStartOver = onStartOver ?: seriesPlayback?.playback?.takeIf { it.startMs > 0 }?.let { ({ onPlay(it.itemId, it.fileId, 0L, PreplayTracks.NONE) }) },
+                onOpenItem = onOpenItem, onPlayEpisode = ::playEpisode, startingEpisodeId = startingEpisodeId,
+                onMakeChannel = onMakeChannel, onReload = onWatchedChanged, onBack = onBack,
+                split = split, tabletop = tabletop, media = media, modifier = paneNodeModifier,
+            )
+            return
+        }
         EncoreDetail(
             vm = vm, detail = detail, best = best, durationMs = durationMs,
             annotations = annotations, onAnnotations = { annotations = it }, listedId = listedId,
             siblings = siblings, seriesPlayback = seriesPlayback,
             pending = seriesPending && item.kind in setOf("show", "season"), canResume = canResume,
-            tracks = best?.let { (trackChoices[it.id] ?: PreplayTracks.NONE).withCurrentSubtitles(it.subtitle_streams) } ?: PreplayTracks.NONE,
-            onTracks = { picked -> best?.let { trackChoices = trackChoices + (it.id to picked) } },
+            tracks = chosen, onTracks = onTracks,
             onVersion = { selectedVersion = it },
             binge = binge, primaryFocus = primaryFocus,
-            onPrimary = when {
-                item.kind == "photo" -> ({ onViewPhoto(item.id) })
-                item.isBook -> null
-                // A show's or season's episode is another item, with its own defaults.
-                seriesPlayback != null -> ({ seriesPlayback.playback.let { onPlay(it.itemId, it.fileId, it.startMs, PreplayTracks.NONE) } })
-                file != null && item.isPlayable -> ({ play(file, if (!canResume) 0L else if (item.isAudiobook) audiobookLocalPosition(resumeMs, file.part_offset_ms) else resumeMs) })
-                else -> null
-            },
-            onStartOver = if (canResume && first != null && item.isPlayable) ({ play(first, 0L) }) else null,
+            onPrimary = onPrimary, onStartOver = onStartOver,
             onOpenItem = onOpenItem, onReload = onWatchedChanged,
-            media = if (item.isPlayableVideo || detail.files.isEmpty()) null else ({ MediaInfo() }),
+            media = media,
         )
         return
     }
@@ -911,15 +939,8 @@ private fun Actions(
 ) {
     val scope = rememberCoroutineScope()
     var listBusy by remember(item.id) { mutableStateOf(emptySet<String>()) }
-    val context = androidx.compose.ui.platform.LocalContext.current
     val formFactor = currentFormFactor()
-    val offlineRecords by vm.offlineRecords.collectAsStateWithLifecycle()
-    val offlineBookRecords by vm.offlineBookRecords.collectAsStateWithLifecycle()
-    val notificationPermission = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { /* denial is benign; Android still exposes foreground work */ }
     var changingWatch by remember { mutableStateOf(false) }
-    var downloadError by remember(item.id) { mutableStateOf<String?>(null) }
     val playable = playbackFile(item, files, if (canResume) resumeMs else 0L)
     val startOverFile = if (item.isAudiobook) files.firstOrNull { it.available } ?: playable else playable
     val localResume = if (item.isAudiobook) {
@@ -930,14 +951,7 @@ private fun Actions(
     // Play means "play the file the track picker below is describing", so the
     // two have to read the same choice.
     val chosenTracks = playable?.let { trackChoices[it.id] } ?: PreplayTracks.NONE
-    val offline = playable?.let { file -> offlineRecords.firstOrNull {
-        it.serverInstanceId == vm.serverInstanceId && it.userId == vm.currentUserId &&
-            it.fileId == file.id
-    } }
-    val offlineBook = playable?.let { file -> offlineBookRecords.firstOrNull {
-        it.serverInstanceId == vm.serverInstanceId && it.userId == vm.currentUserId &&
-            it.fileId == file.id
-    } }
+    val download = rememberDetailDownload(vm, item, playable)
     // The one accent-filled action, drawn first: in the row, or across the
     // width above it when [wide].
     val primary: (@Composable (Modifier) -> Unit)? = when {
@@ -1014,47 +1028,14 @@ private fun Actions(
                 if (primary == null) {
                     item {
                         Text(
-                            if (playable.isPdfBook && playable.size > MAX_PDF_READER_BYTES) {
-                                "This PDF is larger than Cinema's 1 GiB reader limit."
-                            } else if (!playable.available) {
-                                "This book is unavailable on the server."
-                            } else {
-                                "Cinema cannot read this book format on this device."
-                            },
+                            unreadableBook(playable),
                             color = Muted,
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                 }
-                if (playable.supportsOfflineBookReader && OfflineBooks.canUse(context)) {
-                    item {
-                        TvOutlinedButton(
-                            enabled = offlineBook?.isPlayable != true,
-                            onClick = {
-                                when {
-                                    offlineBook == null || offlineBook.state in setOf("failed", "missing") -> {
-                                        downloadError = vm.queueOfflineBook(item, playable)
-                                    }
-                                    else -> {
-                                        downloadError = null
-                                        vm.removeOfflineBook(offlineBook)
-                                    }
-                                }
-                            },
-                        ) {
-                            Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Text(
-                                when {
-                                    offlineBook == null -> "  Download"
-                                    offlineBook.isPlayable -> "  Downloaded"
-                                    offlineBook.state in setOf("failed", "missing") -> "  Download again"
-                                    else -> "  Cancel download"
-                                },
-                            )
-                        }
-                    }
-                }
-                downloadError?.let { message ->
+                download?.let { downloadButton(it) }
+                download?.error?.let { message ->
                     item {
                         Text(
                             message,
@@ -1078,45 +1059,9 @@ private fun Actions(
                     }
                 }
             }
-            // The current package builder prices and encodes a video ladder.
-            // Audio-only offline packages need their own contract; do not offer
-            // a button that reserves video-sized quota and then cannot finish.
-            if (!item.isAudiobook && OfflineDownloads.canUse(context)) {
-                item {
-                    TvOutlinedButton(
-                        enabled = offline?.isPlayable != true,
-                        onClick = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            }
-                            when {
-                                offline == null || offline.state in setOf("failed", "missing") -> {
-                                    downloadError = vm.queueOffline(item, playable)
-                                }
-                                offline.needsExplicitResume -> {
-                                    downloadError = null
-                                    vm.resumeOffline(offline)
-                                }
-                                else -> {
-                                    downloadError = null
-                                    vm.removeOffline(offline)
-                                }
-                            }
-                        },
-                    ) {
-                        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Text(
-                            when {
-                                offline == null -> "  Download"
-                                offline.isPlayable -> "  Downloaded"
-                                offline.needsExplicitResume -> "  Resume download"
-                                offline.state in setOf("failed", "missing") -> "  Download again"
-                                else -> "  Cancel download"
-                            },
-                        )
-                    }
-                }
-                downloadError?.let { message ->
+            if (download != null) {
+                downloadButton(download)
+                download.error?.let { message ->
                     item {
                         Text(
                             message,
@@ -1234,6 +1179,76 @@ private fun Actions(
     }
 }
 
+/** What the download button of a title says and does now. */
+internal class DetailDownload(val label: String, val enabled: Boolean, val error: String?, val press: () -> Unit)
+
+/**
+ * The download of a title's [playable] file, video or book; null where there
+ * is none to offer. The current package builder prices and encodes a video
+ * ladder. Audio-only offline packages need their own contract; do not offer a
+ * button that reserves video-sized quota and then cannot finish.
+ */
+@Composable
+internal fun rememberDetailDownload(vm: AppViewModel, item: Item, playable: MediaFileDto?): DetailDownload? {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val offlineRecords by vm.offlineRecords.collectAsStateWithLifecycle()
+    val offlineBookRecords by vm.offlineBookRecords.collectAsStateWithLifecycle()
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* denial is benign; Android still exposes foreground work */ }
+    var downloadError by remember(item.id) { mutableStateOf<String?>(null) }
+    if (playable == null) return null
+    if (item.isBook) {
+        if (currentFormFactor() == FormFactor.Television || !playable.supportsOfflineBookReader || !OfflineBooks.canUse(context)) return null
+        val book = offlineBookRecords.firstOrNull {
+            it.serverInstanceId == vm.serverInstanceId && it.userId == vm.currentUserId && it.fileId == playable.id
+        }
+        val again = book != null && book.state in setOf("failed", "missing")
+        return DetailDownload(
+            when {
+                book == null -> "Download"
+                book.isPlayable -> "Downloaded"
+                again -> "Download again"
+                else -> "Cancel download"
+            },
+            enabled = book?.isPlayable != true, error = downloadError,
+        ) {
+            if (book == null || again) downloadError = vm.queueOfflineBook(item, playable)
+            else { downloadError = null; vm.removeOfflineBook(book) }
+        }
+    }
+    if (!item.isPlayable || item.isAudiobook || !OfflineDownloads.canUse(context)) return null
+    val offline = offlineRecords.firstOrNull {
+        it.serverInstanceId == vm.serverInstanceId && it.userId == vm.currentUserId && it.fileId == playable.id
+    }
+    return DetailDownload(
+        when {
+            offline == null -> "Download"
+            offline.isPlayable -> "Downloaded"
+            offline.needsExplicitResume -> "Resume download"
+            offline.state in setOf("failed", "missing") -> "Download again"
+            else -> "Cancel download"
+        },
+        enabled = offline?.isPlayable != true, error = downloadError,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        when {
+            offline == null || offline.state in setOf("failed", "missing") -> downloadError = vm.queueOffline(item, playable)
+            offline.needsExplicitResume -> { downloadError = null; vm.resumeOffline(offline) }
+            else -> { downloadError = null; vm.removeOffline(offline) }
+        }
+    }
+}
+
+private fun androidx.compose.foundation.lazy.LazyListScope.downloadButton(download: DetailDownload) = item {
+    TvOutlinedButton(enabled = download.enabled, onClick = download.press) {
+        Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+        Text("  ${download.label}")
+    }
+}
+
 /** The half-folded page's primary action height. */
 internal val DetailWideActionHeight = 56.dp
 
@@ -1243,6 +1258,12 @@ internal fun bookReadingLabel(reading: ReadingState?, file: MediaFileDto): Strin
     val percent = (reading.progression.coerceIn(0.0, 1.0) * 100).roundToInt()
     return if (percent > 0) "Resume reading · $percent%" else "Read"
 }
+
+/** Why this device does not open a book. */
+private fun unreadableBook(file: MediaFileDto): String =
+    if (file.isPdfBook && file.size > MAX_PDF_READER_BYTES) "This PDF is larger than Cinema's 1 GiB reader limit."
+    else if (!file.available) "This book is unavailable on the server."
+    else "Cinema cannot read this book format on this device."
 
 internal fun offersBookReader(formFactor: FormFactor, file: MediaFileDto): Boolean =
     formFactor != FormFactor.Television && file.available && file.supportsOnlineBookReader

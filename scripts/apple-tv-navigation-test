@@ -70,6 +70,11 @@ REQUIRED = [
     "TVEncoreBrowseNavigationTests/testSettingsPanesFollowTheirCategoriesAndApplyAtOnce",
     "TVMarqueeNavigationTests/testAHomeRowIsReenteredOnTheCardItWasLeftOn",
     "TVMarqueeNavigationTests/testAFocusedTabIsEvenlyWhite",
+    "TVEncoreLiveNavigationTests/testTheSwitcherReachesTheFourViewsAndBackLeavesThem",
+    "TVEncoreLiveNavigationTests/testOnNowOpensNextTimeAfterReturningFromRecordings",
+    "TVEncoreLiveNavigationTests/testFullScreenControlsHideOpenMoreAndReturnToTheChannel",
+    "TVEncorePlayerNavigationTests/testMoreOpensOnTheCurrentChoiceAndBackRestoresIt",
+    "TVLiveNavigationTests/testMarqueeBackReachesItsTopBarThenHome",
     "TVConnectionNavigationTests/testSavedConnectionRecoveryReportAndRetryKeepCredentials",
     "TVConnectionNavigationTests/testSignInCanChooseAnotherServerAndReconnectWithNativeRemote",
 ]

@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import tv.plurx.app.ui.theme.Accent
+import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
@@ -145,10 +146,12 @@ internal fun MarqueeChrome(
     focus: ShellFocus = remember { ShellFocus() },
     tabs: MarqueeTabs = marqueeTabs(marqueeDestinations(destinations), formFactor),
     icon: (String) -> ImageVector = ::meridianIcon,
+    /** Fades what runs behind the phone's bar into the page (Encore, whose pages do). */
+    fade: Boolean = false,
 ) {
     if (!enabled) return
     when (formFactor) {
-        FormFactor.Compact -> MarqueePhoneBar(tabs, selected, icon, onSelect)
+        FormFactor.Compact -> MarqueePhoneBar(tabs, selected, icon, fade, onSelect)
         FormFactor.Expanded -> MarqueeRail(tabs, selected, icon, onSelect)
         FormFactor.Television -> MarqueeTvTabs(tabs, selected, focus, onSelect)
     }
@@ -156,9 +159,14 @@ internal fun MarqueeChrome(
 
 /* Phone: a floating pill; the selected tab sits on `raised` in accent-text. */
 @Composable
-private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, fade: Boolean, onSelect: (MeridianDestination) -> Unit) {
     var more by rememberSaveable { mutableStateOf(false) }
     Box(Modifier.fillMaxSize()) {
+        if (fade) Box(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .background(androidx.compose.ui.graphics.Brush.verticalGradient(0f to Bg.copy(alpha = 0f), 0.45f to Bg.copy(alpha = 0.8f), 0.75f to Bg))
+                .navigationBarsPadding().height(MarqueePhonePillHeight + 12.dp + 48.dp),
+        )
         Row(
             Modifier
                 .align(Alignment.BottomCenter)

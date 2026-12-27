@@ -306,3 +306,88 @@ Not shown by the stand-in server: a live channel's picture, a recording in
 the list, real artwork. While a title loads the player shows the shared
 loading line with client and server timings; Encore does not change it.
 
+### Apple Live TV and player, 2026-12-26
+
+Encore's Live TV (On now, Guide, Recordings, Channels), full-screen Live TV
+and the player with its More panel on Apple TV; Live TV and the player on
+iPhone and iPad. Simulator only; the fixture video is black, so no capture
+shows controls over a picture. New files: `Sources/EncoreLive.swift`,
+`EncoreLiveTouch.swift`, `EncorePlayer.swift`.
+
+- Shared defects fixed for every layout that has them: Back on a tab's
+  first page reaches the top bar on screen (Marquee and Encore); On now and
+  Guide are remembered as the Live TV view on Apple TV; Playback info no
+  longer pushes the player's controls off screen.
+- Choice lists can group rows under headings and show a row's value
+  (`EncoreChoiceHeading`, `EncoreChoiceRow.value`).
+- The details under the picture describe the watched channel, or the
+  focused one when nothing plays. Encore ignores the stored Apple TV Live TV
+  layout; picture size is in More, and on the picture on iPad.
+- On Apple TV, Audio, Subtitles and Quality stay their own buttons as
+  drawn and More holds the rest; on touch, Audio, Subtitles and Info are
+  named and More holds the rest. `When this episode ends` appears only for
+  episodes.
+- The iPad switcher shows three views because Channels is in its top bar;
+  iPhone shows four. Full-screen touch Live TV has no channel strip: Guide
+  covers it. Encore does not show the `N channels. DRM-protected…` line.
+- Recordings and Channels sit in Live TV's frame on Apple TV but keep their
+  existing row structure.
+- Journeys start on the On now view (`-plurx.liveTvView`), because Live TV
+  remembers the last view.
+
+### Android phone and tablet screens, 2026-12-26
+
+Encore's Home, Libraries and a library, title and show pages, Search and
+Settings on phones and tablets. 415 focused JVM tests pass. Nothing here has
+run on a device; real insets, cutouts, TalkBack and the keyboard over Search
+are untested, and font scale 1.3 and a sideways phone were checked by eye on
+four pages only.
+
+- Shared defect fixed for every layout: Home refreshes when it is returned
+  to, so it shows what was watched since it was opened.
+- Recent searches are new: kept on the device per server and profile, at
+  most eight, saved when a result is opened, cleared by `Forget`.
+- Episodes: tapping the still plays; tapping the words opens the episode's
+  page. On a phone, two or more watched episodes at the start of a season
+  fold into one line.
+- The three secondary buttons are the first three that apply of Start over,
+  Watchlist, Download, Favorite (shows only), Mark watched; `More` holds the
+  rest and `Make a channel`.
+- Two columns start at 840 dp of content width, so a wide phone held
+  sideways gets them too. The tablet library shows eight columns.
+- Settings reuses the television's rows on touch; switches are neutral, not
+  amber; download settings sit under Playback; the fold setting shows only
+  on devices with a hinge. `Group by` left Home and lives in Settings as
+  `Home layout`. With nothing in progress, Home features the newest addition
+  with `Play`.
+- Amber is also used for watched ticks and the scrubber's current letter,
+  following the renderings.
+- The title page's download, watchlist and watched logic was pulled out for
+  reuse; other layouts are meant to behave as before.
+
+### iPhone and iPad browse screens, 2026-12-26
+
+Encore's Home, library, title and show pages and Settings on iPhone and
+iPad. 183 focused tests pass on each. Nothing was tapped: tests start from
+preset state, so tapping a Settings row or toggle is not yet covered. No
+real server, device or VoiceOver; larger text was captured on iPhone only.
+
+- Home leaves the featured title out of Continue Watching. The library has
+  no Genre or Quality chips: the model has no data for them. Above six
+  seasons, one chip opens the season sheet.
+- The third button on title and show pages is `Mark watched` when Download
+  or Watchlist does not apply; `More` holds the rest, including file details
+  and AI subtitles, and on a phone the show's overview.
+- iPhone's page margin is 20 pt as rendered (the contract's table says 16).
+- Amber: `See all` and watched ticks are neutral; switches that are on, the
+  tick in a choice list and the selected season, filter and category are
+  amber.
+- Settings: Downloads is under Playback; Shared libraries and `Sign in
+  another device` are under Account. Live TV setup, pairings, picture
+  subtitles, Dolby Vision curves and Shared libraries are still the system's
+  forms on Encore's background. Settings stays `restricted`, so a paired
+  remote cannot change it.
+- iPad: Back sits below the top bar on a title page (the sidebar button has
+  the corner); no credits or `More like this`, because the model has
+  neither. Swipe-back is applied under Encore only.
+

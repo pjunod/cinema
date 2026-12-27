@@ -277,24 +277,31 @@ tabs from `EncoreNavigation.televisionTabs`.
 - **Back:** from a tab's page, the tab the viewer is on; from there, Home with
   focus on its tab; from Home's tab, out of the app.
 
-### 2.2 Live TV views
+### 2.2 Live TV header
 
-Source: `liveToolbar` in `clients/apple/Sources/LiveTvView.swift`.
+Source: `encoreHeader` in `clients/apple/Sources/LiveTvView.swift`, drawn with
+`EncoreLiveSwitcher` in `clients/apple/Sources/EncoreLive.swift`.
 
 ```
-[ On now | Guide | Recordings | Channels ]        [Search] [Guide time] [More]
+[ On now | Guide | Recordings | Channels ]  12 channels      [Search] [More]
 ```
 
-- **Arrival, from the tab by Select or Down:** the segment of the open view.
-- **Left / Right:** walk the views, then the tools. On Channels the tools are
-  not shown: they act on the tuner's channels.
-- **Select on Recordings or Channels:** opens the view and keeps focus on its
-  segment. **On now** and **Guide** move focus into their list or grid.
-- **Down:** the open view, from any segment. **Up from its first row:** the
-  last segment or tool used.
-- **Up from the segments:** the Live TV tab.
-- **Recordings or Channels asked for elsewhere** (a deep link, the phone
-  remote): Live TV opens on that view.
+- **Arrival:** never here. Select or Down on the Live TV tab goes to the first
+  content of the open view: the watched channel's row, the current programme,
+  the Recordings filter, or the first channel's programme.
+- **Left / Right:** walk the views, then Search and More. Those two act
+  on the tuner's channels: Recordings shows neither, and Channels shows its own
+  Layout instead.
+- **Up:** the Live TV tab.
+- **Down:** the open view, from any control.
+- **Select:** On now and Guide open and take focus into their content.
+  Recordings and Channels open and keep focus on their name, so Right still
+  walks the header. More opens the side panel on its first or current choice.
+- **Back:** closes the side panel first, onto More. Otherwise the order below.
+
+Back order inside the tab: close the open panel; from Recordings or Channels,
+the view they were opened from (On now when opened from elsewhere); from On now
+or Guide, the Live TV tab; from the tab, Home.
 
 ### 2.3 Home
 
@@ -435,3 +442,165 @@ Appearance         │ [ Theme                         Marquee › ]
 - **Return:** the row that opened the panel or the page.
 - **Diagnostics,** from Help: arrives on its first block of facts. Up / Down
   walk the blocks, then `On-device captions`.
+
+### 2.9 Live TV, On now
+
+Source: `encoreBrowseRegion` in `clients/apple/Sources/LiveTvView.swift`.
+
+```
+┌ channel rows ───────────────┐   ┌ picture ───────────────────┐
+│ 4  Harbor One   Evening Rep │ ⇄ │                            │
+│ 5  Harbor Two   Antiques …  │   └────────────────────────────┘
+│ 7  North Coast  Lighthouse  │   Evening Report   LIVE 1080i 5.1
+└─────────────────────────────┘   [Full screen] [Record] [Channel schedule]
+```
+
+- **Arrival:** the watched channel, else the row last held, else the first row.
+- **Left:** from the picture column, the row last held. **Right:** from a row,
+  the picture column. With nothing playing the picture takes no focus and
+  Watch does.
+- **Up:** the row above; from the first row, the open view's name in the
+  header. **Down:** the row below; the last row stays.
+- **Select:** on a row, that channel full screen. On the picture, full screen.
+- **Back:** the Live TV tab.
+
+### 2.10 Live TV, Guide
+
+Source: `LiveTvGuideGrid` with `encore: true` in
+`clients/apple/Sources/LiveTvView.swift`.
+
+```
+            [Earlier] [Now] [Later]   Saturday, December 26
+            9:00 PM         9:30 PM         10:00 PM
+4 Harbor One [ Evening Report ][ Coast Weather ][ The Long Pier      ]
+5 Harbor Two [ Antiques Afloat                 ][ Night Kitchen      ]
+```
+
+- **Arrival:** the programme on now, on the watched channel, else the cell last
+  held.
+- **Left / Right:** programmes of the channel; Left from the first visible
+  programme goes to the channel's name. The time row and the channel column
+  stay in place while the grid moves.
+- **Up:** the same time on the channel above; from the first channel, Now in
+  the time steps, and from there the Guide name in the header.
+- **Down:** the same time on the channel below.
+- **Select:** a programme opens its details. A channel's name plays it.
+- **Back:** closes the details onto the cell; otherwise the Live TV tab.
+
+The focused cell is the only white one. The watched channel has an amber bar
+and an amber number, focused or not.
+
+### 2.11 Live TV, Recordings
+
+Source: `DvrRecordingsPanel` in `clients/apple/Sources/DvrRecordings.swift`.
+
+```
+[Saved] [Upcoming] [Needs attention] [Series rules] [Manual recording] …
+Fixture scheduled recording                                       [Skip]
+```
+
+- **Arrival:** from the tab, the open filter. From the header by Select, focus
+  stays on the Recordings name; Down enters at the filters.
+- **Left / Right:** the filters; on a row, its title and then its actions.
+- **Up:** the row above, then the filters, then the header. **Down:** the rows.
+- **Select:** a filter lists its recordings; a title opens its details; an
+  action does what it says.
+- **Back:** closes an open panel onto its opener; otherwise the view Recordings
+  was opened from.
+
+### 2.12 Live TV, Channels
+
+Source: `LibraryChannelsView` in `clients/apple/Sources/LibraryChannels.swift`.
+
+```
+┌ picture ─────────────┐   Fixture channel        [☆]
+│                      │   [On now fixture] [Future fixture]
+└──────────────────────┘   [Watch live]
+```
+
+- **Arrival:** from the tab, the first channel's current programme. From the
+  header by Select, focus stays on the Channels name; Down enters the list.
+- **Left / Right:** a channel's programmes; the picture's actions are beside
+  the list.
+- **Up / Down:** channel by channel; Up from the first goes to the header.
+- **Select:** a current programme plays; a later one opens its details.
+- **Back:** the view Channels was opened from.
+
+Opening Channels gives the tuner back, as leaving the tab does.
+
+### 2.13 Live TV, full screen
+
+Source: `encoreOverlay` in `clients/apple/Sources/LiveTvView.swift`, drawn with
+`EncoreLiveOverlay` in `clients/apple/Sources/EncoreLive.swift`.
+
+```
+● LIVE  4 · Harbor One
+Evening Report  [1080i] [5.1]
+8:30 PM ━━━━━━━━━━━━━━━━━━━━━───── 9:30 PM
+[Pause] [Guide] [Channels] [Info] [More]        Next at 9:30 PM  Coast Weather
+```
+
+- **Arrival:** no controls; the picture holds focus. The controls hide after
+  four seconds without a press while playing, and stay while paused.
+- **Any arrow or Select while hidden:** shows the controls on Pause, and does
+  nothing else.
+- **Left / Right:** the five controls, in order, without wrapping.
+- **Up / Down:** nothing further to reach.
+- **Select:** Pause pauses. Guide opens the guide over the lower part of the
+  picture on the current programme. Channels returns to On now. Info opens the
+  stream information. More opens the side panel on its first choice.
+- **Back:** closes the panel, Info or the guide onto the control that opened
+  it; with controls showing, hides them; with none, returns to the view full
+  screen was opened from, on the channel playing.
+
+### 2.14 Player
+
+Source: `PlayerChrome` in `clients/apple/Sources/PlayerView.swift`, with the
+styles and More's choices in `clients/apple/Sources/EncorePlayer.swift`.
+
+```
+Harbor Lights
+S2 · E4 · The Crossing   [4K] [AAC 5.1] [Direct Play]
+
+28:06 ━━━━━━━━━━━━━━━━━━━━━━━━━────────────────── -24:04
+[◂◂ 30] [◂◂ 10] [▶] [▸▸ 10] [▸▸ 30]     [Audio] [Subtitles] [Quality] [More]
+```
+
+- **Arrival:** Pause.
+- **Left / Right:** the controls in order. On the timeline they preview a
+  position; Select commits it and Back cancels it.
+- **Up:** the timeline. **Down from the timeline:** the control last used.
+- **Select:** Audio, Subtitles and Quality open the side panel on the track or
+  quality in use.
+- **Back:** closes a panel onto its opener, else hides the controls, else
+  leaves the player.
+
+Audio and Quality are absent when there is only one to choose. Skip intro and
+similar offers stand above the timeline and are reached with Up from it.
+
+### 2.15 Player, More
+
+Source: `EncorePlayerMore` in `clients/apple/Sources/EncorePlayer.swift`, shown
+by `RemoteChoicePanel` in `clients/apple/Sources/RemoteNavigationViews.swift`.
+
+```
+                                   ┌ More ───────────────────┐
+                                   │ When this episode ends  │
+                                   │ ✓ Play the next episode │
+                                   │   Stop                  │
+                                   │ This playback           │
+                                   │   Keep a reusable copy  │
+                                   │ Help                    │
+                                   │   Playback info         │
+                                   │   Report a problem      │
+                                   │ Close                   │
+                                   └─────────────────────────┘
+```
+
+- **Arrival:** the choice in use; the first row when nothing is chosen (a
+  film).
+- **Up / Down:** the rows; the headings take no focus. **Left / Right:**
+  nothing; focus stays in the panel.
+- **Select:** makes the choice and closes onto More. Playback info opens in its
+  own panel, and Back from it returns to More.
+- **Back:** one press closes the panel onto More.

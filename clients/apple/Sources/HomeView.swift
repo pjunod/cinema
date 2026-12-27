@@ -218,7 +218,10 @@ struct HomeView: View {
             selectionChanged: select,
             standardNavigationIsPushed: !(remoteNavigation.paths[selectedTab] ?? []).isEmpty || destinationRootVisible[selectedTab] == false,
             panelDismissed: { [identity = navigationPanelIdentity] in remoteNavigation.modalPresentationDismissed(scope: RemoteNavigationCoordinator.viewerNavigationScope, identity: identity) },
+            // On iOS 17 a hosting controller of its own holds each root, and
+            // takes none of the environment set around this host.
             root: { tab in AnyView(destinationRoot(tab)
+                .encoreEnvironment(model.layout == .encore)
                 .environmentObject(model).environmentObject(remoteNavigation)
                 .environmentObject(playback).environmentObject(client).environmentObject(invitations)
                 .dynamicTypeSize(dynamicTypeSize)) },
@@ -420,6 +423,9 @@ private struct HomeDashboard: View {
     #if os(tvOS)
     @Environment(\.leaveRootPage) private var leaveRootPage
     @State private var featureTarget: PresentationTarget?
+    #else
+    /// What the status bar and Encore's top pill take: its artwork runs under them.
+    @State private var pageTop: CGFloat = 0
     #endif
     /// The "Binging" rail and the join card its invitation cards open.
     @StateObject private var bingeHome = BingeHomeModel()
@@ -434,7 +440,7 @@ private struct HomeDashboard: View {
             : model.layout.isMarqueeFamily ? TvHomeLayout.classic
             : (TvHomeLayout(rawValue: tvHomeLayoutRaw) ?? .classic)
         #else
-        let activeLayout = model.layout == .meridian ? TvHomeLayout.theater : .classic
+        let activeLayout = model.layout == .meridian || model.layout == .encore ? TvHomeLayout.theater : .classic
         #endif
         return TvHomeLayoutPolicy.feature(
             layout: activeLayout,
@@ -653,6 +659,8 @@ private struct HomeDashboard: View {
         #if os(tvOS)
         // Marquee rows run past the safe area to the screen edge.
         .scrollClipDisabled(model.layout.isMarqueeFamily)
+        #else
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { pageTop = $0 }
         #endif
     }
 
@@ -661,13 +669,13 @@ private struct HomeDashboard: View {
         // Next Up on screen but keep their own ids so Coming Soon stays shelf 3.
         let visible = Set(HomeSectionOrder.sections(rows: model.homeRows))
         let all: [(Int, HomeSection, [Item])] = [
-            (0, .continueWatching, encoreTelevision ? continueWatchingItems
+            (0, .continueWatching, model.layout == .encore ? continueWatchingItems
                 : HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [], layout: model.layout)),
             (1, .nextUp, model.hubs.nextUp ?? []), (4, .watchlist, model.watchlist), (5, .favorites, model.favorites),
             (2, .recentlyAdded, model.hubs.recentlyAdded ?? [])]
         let shelves: [(Int, [Item])] = all.filter { visible.contains($0.1) }.map { ($0.0, $0.2) }
         var featureKeys = theaterFeature == nil ? [] : ["home-feature:play", "home-feature:details"]
-        if model.layout == .encore, (theaterFeature?.item.resumeMs ?? 0) > 0 { featureKeys.append("home-feature:restart") }
+        if encoreTelevision, (theaterFeature?.item.resumeMs ?? 0) > 0 { featureKeys.append("home-feature:restart") }
         let keys = { (rows: [(Int, [Item])]) in rows.flatMap { index, items in items.map { "shelf:\(index):item:\($0.id)" } } }
         // The Binging rail sits after Continue Watching and Next Up.
         let binging = visible.contains(.binging) ? bingeHome.cards.map(BingeRail.key) : []
@@ -692,7 +700,15 @@ private struct HomeDashboard: View {
         #endif
     }
 
-    private var homeHeader: some View {
+    @ViewBuilder private var homeHeader: some View {
+        #if os(iOS)
+        if model.layout == .encore { EncorePhoneHomeHeader() } else { wordmarkHeader }
+        #else
+        wordmarkHeader
+        #endif
+    }
+
+    private var wordmarkHeader: some View {
         HStack(alignment: .firstTextBaseline) {
             Text("cinema")
                 .font(.system(size: 32, weight: .bold, design: .monospaced))
@@ -719,8 +735,12 @@ private struct HomeDashboard: View {
             preparingFeature(TvTheaterHero(feature: theaterFeature, presentation: featurePresentation)
                 .padding(.bottom, 12))
             #else
-            TvTheaterHero(feature: theaterFeature, presentation: featurePresentation)
-                .padding(.bottom, 12)
+            if model.layout == .encore {
+                EncoreHomeFeature(feature: theaterFeature, presentation: featurePresentation, safeTop: pageTop)
+            } else {
+                TvTheaterHero(feature: theaterFeature, presentation: featurePresentation)
+                    .padding(.bottom, 12)
+            }
             #endif
         }
         if model.layout == .standard && HomeLayoutPolicy.usesFeaturedHero, let featured {
@@ -827,6 +847,12 @@ private struct HomeDashboard: View {
     }
 
     private var continueWatchingItems: [Item] {
+        #if os(iOS)
+        // Encore's feature is the first of them, drawn above the row.
+        if model.layout == .encore {
+            return TvHomeLayoutPolicy.shelfItems(model.hubs.continueWatching ?? [], feature: theaterFeature)
+        }
+        #endif
         #if os(tvOS)
         return TvHomeLayoutPolicy.shelfItems(
             model.hubs.continueWatching ?? [], feature: theaterFeature

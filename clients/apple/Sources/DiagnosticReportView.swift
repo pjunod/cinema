@@ -333,7 +333,7 @@ struct DiagnosticReportButton: View {
     var title: String?
     var owner = "root"
     var label = "Report a problem"
-    /// Encore's Settings on Apple TV draws it as one of its rows.
+    /// Encore's Settings draws it as one of its rows.
     var help: String?
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @FocusState private var focused: Bool
@@ -356,7 +356,7 @@ struct DiagnosticReportButton: View {
             #if os(tvOS)
             if let help { EncoreTVSettingLabel(title: label, help: help, opens: true) } else { Text(label) }
             #else
-            Text(label)
+            if let help { EncoreSettingLabel(title: label, help: help, opens: true) } else { Text(label) }
             #endif
         }
         .focused($focused)

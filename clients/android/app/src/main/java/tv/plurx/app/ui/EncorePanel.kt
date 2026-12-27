@@ -65,6 +65,9 @@ import tv.plurx.app.ui.components.inFlight
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.draw.clip
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
@@ -253,6 +256,7 @@ internal fun EncoreRow(
             .fillMaxWidth()
             .onFocusChanged { focused = it.isFocused }
             .encoreFocusFill(focused, MaterialTheme.shapes.medium, scale = scale)
+            .then(if (LocalEncoreTouch.current) Modifier.clip(MaterialTheme.shapes.medium) else Modifier)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = minHeight)
             .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -287,21 +291,27 @@ internal fun EncoreChip(
     enabled: Boolean = true,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val touch = LocalEncoreTouch.current
     Row(
         modifier
+            .then(if (touch) Modifier.minimumInteractiveComponentSize() else Modifier)
             .onFocusChanged { focused = it.isFocused }
             .then(if (selected == null) Modifier else Modifier.semantics { this.selected = selected })
             .inFlight(!enabled)
             .encoreFocusFill(focused, CircleShape, rest = if (selected == true) SurfaceHi else SurfaceColor, border = Outline)
+            .then(if (touch) Modifier.clip(CircleShape) else Modifier)
             .clickable(role = Role.Button) { if (enabled) onClick() }
-            .height(32.dp)
-            .padding(horizontal = if (label == null) 8.dp else 12.dp),
+            .height(if (touch) 36.dp else 32.dp)
+            .padding(horizontal = if (label == null) 8.dp else if (touch) 14.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         val ink = encoreInk(focused, if (selected == true) Accent else OnBg)
         icon?.let { Icon(it, contentDescription = description, tint = ink, modifier = Modifier.size(16.dp)) }
-        label?.let { Text(it, color = if (value == null) ink else encoreQuietInk(focused), fontSize = 13.sp, fontWeight = if (value == null) FontWeight.SemiBold else null, maxLines = 1) }
-        value?.let { Text(it, color = encoreInk(focused), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+        val size = if (touch) 14.sp else 13.sp
+        // Read together on a phone, "Sort: Title"; a television sets them apart by weight.
+        label?.let { Text(if (touch && value != null) "$it:" else it, color = if (value == null) ink else encoreQuietInk(focused), fontSize = size, fontWeight = if (value == null) FontWeight.SemiBold else null, maxLines = 1) }
+        value?.let { Text(it, color = encoreInk(focused), fontSize = size, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+        if (touch && value != null) Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = Muted, modifier = Modifier.size(18.dp))
     }
 }

@@ -1,6 +1,7 @@
 package tv.plurx.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -23,6 +24,12 @@ import tv.plurx.app.ui.components.safeDisplayInsets
 
 @Composable
 fun SharedLibrariesEntry(onOpen: () -> Unit) {
+    // Encore's accent names one action a page, and this is not it.
+    if (LocalEncoreTouch.current) return EncoreRow(
+        "Shared libraries", "Browse by source", onOpen, chevron = true,
+        modifier = Modifier.remoteAction("home:shared", "Shared libraries") { onOpen(); RemoteOutcome.Applied }
+            .padding(top = 8.dp).background(tv.plurx.app.ui.theme.Surface, MaterialTheme.shapes.medium),
+    )
     TextButton(modifier = Modifier.remoteAction("home:shared", "Shared libraries") { onOpen(); RemoteOutcome.Applied }, onClick = onOpen) { Text("Shared libraries · Browse by Source") }
 }
 

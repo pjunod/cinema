@@ -10,8 +10,15 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed as chipsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material.icons.Icons
@@ -34,11 +41,19 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import tv.plurx.app.data.Item
+import tv.plurx.app.data.SettingsStore
 import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.PosterCard
 import tv.plurx.app.ui.components.RequestInitialFocus
@@ -61,6 +76,11 @@ internal fun searchCount(found: Int): String = when {
     else -> "$found results"
 }
 
+/** What a result is, for a grid that mixes kinds: "Movie · 2022". An episode needs its show to mean anything. */
+internal fun searchCaption(item: Item): String =
+    if (item.kind == "episode") listOfNotNull(encoreEpisodeNumber(item), item.show_title).joinToString(" · ")
+    else listOfNotNull(item.kind.replace('_', ' ').replaceFirstChar(Char::uppercase), item.year?.toString()).joinToString(" · ")
+
 @Composable
 fun SearchScreen(
     vm: AppViewModel,
@@ -70,7 +90,7 @@ fun SearchScreen(
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
     val side = pageSide()
-    val posterWidth = (preferences.posterSize.widthDp * formFactor.posterScale()).dp
+    val posterWidth = posterWidth(preferences.posterSize)
     // Retained across rotation and process death: retyping a query on a TV
     // remote because the app was backgrounded is the whole reason this exists.
     var query by rememberSaveable { mutableStateOf("") }
@@ -91,9 +111,17 @@ fun SearchScreen(
         remoteNavigation?.search(remoteScope, textNonce) { query = it }
         onDispose { remoteNavigation?.clearSearch(remoteScope, textNonce) }
     }
-    RemoteOrder((listOfNotNull("search:back".takeUnless { tabRoot }, "search:field", "search:clear") + results.map { "item:" + it.id }).take(16384)) { key ->
+    // Encore on touch offers what was searched for before.
+    val touch = LocalEncoreTouch.current
+    val context = LocalContext.current
+    val store = remember(context) { SettingsStore(context) }
+    val profile = "${vm.serverInstanceId}:${vm.currentUserId}"
+    val searched by remember(store, profile) { store.recentSearches(profile) }.collectAsStateWithLifecycle(emptyList())
+    val recent = if (touch) searched.filterNot { it.equals(query.trim(), ignoreCase = true) } else emptyList()
+    val ahead = if (recent.isEmpty()) 0 else 1
+    RemoteOrder((listOfNotNull("search:back".takeUnless { tabRoot }, "search:field", "search:clear") + recent.indices.map { "search:recent:$it" } + results.map { "item:" + it.id }).take(16384)) { key ->
         val index = results.indexOfFirst { "item:" + it.id == key }
-        if (index >= 0) coroutineScope.launch { remoteGrid.scrollToItem(index) }
+        if (index >= 0) coroutineScope.launch { remoteGrid.scrollToItem(if (touch) index + ahead + 1 else index) }
     }
 
     // Counts retries of a search that failed.
@@ -152,6 +180,71 @@ fun SearchScreen(
     }
 
     val encoreTv = LocalEncoreTv.current
+    if (touch) {
+        val low = LocalConfiguration.current.screenHeightDp < 500
+        @Composable fun Field(modifier: Modifier) = EncoreField(
+            query, { remoteNavigation?.physicalInput(); query = it }, "Movies, shows, episodes, tags",
+            modifier.remoteAction("search:field", "Search") { RemoteOutcome.Unsupported }.focusRequester(searchFieldFocus), height = 52.dp,
+        ) {
+            if (query.isNotEmpty()) EncorePlainIcon(Icons.Filled.Close, "Clear", clear, Modifier.remoteAction("search:clear", "Clear search") { clear(); RemoteOutcome.Applied })
+        }
+        @Composable fun Recent() = Column {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Recent searches", color = Muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Box(
+                    Modifier.clickable(role = Role.Button, onClickLabel = "Forget recent searches") { coroutineScope.launch { store.rememberSearch(profile, null) } }.heightIn(min = 48.dp).padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text("Forget", color = Muted, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+            }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                chipsIndexed(recent) { index, words -> EncoreChip(words, { query = words }, Modifier.remoteAction("search:recent:$index", words) { query = words; RemoteOutcome.Applied }) }
+            }
+        }
+        Column(Modifier.fillMaxSize().encorePageSides().statusBarsPadding().imePadding()) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = if (tabRoot) side else side - 12.dp, end = side),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (!tabRoot) EncorePlainIcon(Icons.AutoMirrored.Filled.ArrowBack, "Back", onBack, Modifier.remoteAction("search:back", "Back") { onBack(); RemoteOutcome.Applied })
+                EncorePageTitle("Search")
+                if (low) Field(Modifier.weight(1f).padding(start = 12.dp))
+            }
+            if (!low) Field(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = side))
+            // An answer that is on its way, or none, leaves the searches before it in reach.
+            if (recent.isNotEmpty() && results.isEmpty() && !loading) Box(Modifier.padding(horizontal = side)) { Recent() }
+            when {
+                loading -> LoadingBox()
+                // The viewer may still be typing, so this does not take focus.
+                error != null -> EncoreMessage(error.orEmpty(), "Try again", { attempt++ }, arrives = false)
+                results.isEmpty() -> Box(Modifier.fillMaxSize().padding(horizontal = side).padding(bottom = encoreCovered()), contentAlignment = Alignment.Center) {
+                    // Between a keystroke and its answer there is nothing to say yet.
+                    if (query.isBlank()) { if (recent.isEmpty()) Text("Search your library", color = Muted) } else if (answered == query) Text("No results for “$query”", color = Muted)
+                }
+                else -> LazyVerticalGrid(
+                    state = remoteGrid,
+                    columns = encoreColumns(preferences.posterSize),
+                    contentPadding = PaddingValues(start = side, end = side, top = 4.dp, bottom = 16.dp + encoreCovered()),
+                    horizontalArrangement = Arrangement.spacedBy(encoreGap()),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    if (recent.isNotEmpty()) item("recent", span = { GridItemSpan(maxLineSpan) }) { Recent() }
+                    item("count", span = { GridItemSpan(maxLineSpan) }) {
+                        Row(Modifier.fillMaxWidth().padding(top = if (recent.isEmpty()) 8.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                            EncoreHeading("Results", Modifier.weight(1f))
+                            Text(searchCount(results.size), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    itemsIndexed(results, key = { _, item -> item.id }) { index, item ->
+                        PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth, captions = listOf(searchCaption(item))) {
+                            query.trim().let { words -> vm.viewModelScope.launch { store.rememberSearch(profile, words) } }
+                            onOpenItem(item.id)
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
         if (encoreTv) Row(
             Modifier.fillMaxWidth().padding(start = side, end = side, top = 4.dp, bottom = 6.dp),

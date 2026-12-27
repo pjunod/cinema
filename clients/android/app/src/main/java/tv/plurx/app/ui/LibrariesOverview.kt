@@ -175,7 +175,7 @@ internal fun MeridianLibraries(
     }
     val header: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text("Libraries", style = MaterialTheme.typography.headlineMedium)
+            if (LocalEncoreTouch.current) EncorePageTitle("Libraries") else Text("Libraries", style = MaterialTheme.typography.headlineMedium)
             if (libraries.isNotEmpty()) Text(librariesHeaderLine(libraries, totals), color = Muted, style = MaterialTheme.typography.bodyMedium)
             notice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             onSharedLibraries?.let { SharedLibrariesEntry(it) }
@@ -183,9 +183,11 @@ internal fun MeridianLibraries(
     }
     val formFactor = currentFormFactor()
     val television = formFactor == FormFactor.Television
+    val touch = LocalEncoreTouch.current
     // The shell pads for its own chrome; the status bar and cutouts are the screen's.
     val screen = Modifier.fillMaxSize().then(
         if (television) Modifier
+        else if (touch) Modifier.encorePageSides().windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top))
         else Modifier.windowInsetsPadding(safeDisplayInsets().only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).navigationBarsPadding(),
     )
     val side = if (television) rowSide() else pageSide()
@@ -201,7 +203,7 @@ internal fun MeridianLibraries(
                 columns = if (formFactor == FormFactor.Compact) GridCells.Fixed(1) else GridCells.Adaptive(360.dp),
                 state = rememberLazyGridState(),
                 modifier = screen,
-                contentPadding = PaddingValues(start = side, end = side, top = 16.dp, bottom = 24.dp + LocalShellInsets.current.bottom),
+                contentPadding = PaddingValues(start = side, end = side, top = 16.dp, bottom = if (touch) 16.dp + encoreCovered() else 24.dp + LocalShellInsets.current.bottom),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -239,7 +241,7 @@ private fun KindTile(kind: String, size: androidx.compose.ui.unit.Dp) {
 
 @Composable
 private fun LastOpenedMark(modifier: Modifier = Modifier) {
-    Text("Last opened", color = Accent, style = MaterialTheme.typography.labelMedium, modifier = modifier)
+    Text("Last opened", color = if (LocalEncoreTouch.current) Muted else Accent, style = MaterialTheme.typography.labelMedium, modifier = modifier)
 }
 
 /** Artwork, or a neutral block where there is none yet. */
@@ -278,7 +280,7 @@ private fun LibraryCard(card: LibraryCardModel, onLibrary: (Library) -> Unit) {
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     repeat(if (card.items.isEmpty()) 6 else minOf(card.items.size, 6)) { index ->
-                        Artwork(card.items.getOrNull(index), landscape, Modifier.size(if (landscape) 160.dp else 60.dp, 90.dp).clip(RoundedCornerShape(8.dp)))
+                        Artwork(card.items.getOrNull(index), landscape, Modifier.size(if (landscape) 160.dp else 60.dp, 90.dp).clip(if (LocalEncoreTouch.current) encoreCorner(8.dp) else RoundedCornerShape(8.dp)))
                     }
                 }
             }

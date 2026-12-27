@@ -80,6 +80,7 @@ import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
+import tv.plurx.app.ui.theme.SurfaceHi
 
 /*
  * What Encore's television pages share (ENCORE-DESIGN-CONTRACT.md §3, §5.1):
@@ -93,6 +94,13 @@ internal val LocalEncoreTv = staticCompositionLocalOf { false }
 
 /** Encore's one edge on a television (contract §3). */
 internal val EncoreTvEdge: Dp = 48.dp
+
+/** Encore's one edge on each device (contract §3). */
+internal fun encoreEdge(container: FormFactor): Dp = when (container) {
+    FormFactor.Compact -> 16.dp
+    FormFactor.Expanded -> 32.dp
+    FormFactor.Television -> EncoreTvEdge
+}
 
 /**
  * The page under the pill, for focus: only Up and Back leave it, and Up goes
@@ -211,21 +219,29 @@ internal fun EncoreButton(
     compact: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = MaterialTheme.shapes.medium
+    val touch = LocalEncoreTouch.current
+    val shape = if (touch) encoreCorner() else MaterialTheme.shapes.medium
     val ink = encoreInk(focused, if (primary) Palette.onAccent else OnBg)
     Row(
         modifier
             .inFlight(busy)
             .onFocusChanged { focused = it.isFocused }
-            .encoreFocusFill(focused, shape, rest = if (primary) Palette.accentFill else SurfaceColor.copy(alpha = 0.92f), border = if (primary) null else Outline)
+            .encoreFocusFill(focused, shape, rest = if (primary) Palette.accentFill else if (touch) SurfaceHi else SurfaceColor.copy(alpha = 0.92f), border = if (primary) null else Outline)
+            .then(if (touch) Modifier.clip(shape) else Modifier)
             .clickable(role = Role.Button, onClick = onClick)
-            .height(if (compact) 36.dp else 42.dp)
-            .padding(horizontal = if (compact) 15.dp else 20.dp),
+            .height(if (touch) 48.dp else if (compact) 36.dp else 42.dp)
+            .padding(horizontal = if (touch) (if (compact) 8.dp else 16.dp) else if (compact) 15.dp else 20.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = if (touch) Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally) else Arrangement.spacedBy(8.dp),
     ) {
         icon?.let { Icon(it, contentDescription = null, tint = ink, modifier = Modifier.size(if (compact) 15.dp else 18.dp)) }
-        Text(label, color = ink, fontSize = if (compact) 13.sp else 15.sp, fontWeight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1)
+        val weight = if (focused || primary) FontWeight.Bold else FontWeight.SemiBold
+        // A finger's button has the width it is given: long words and large text shrink to it before they are cut.
+        if (touch) Text(
+            label, color = ink, fontWeight = weight, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
+            autoSize = TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = if (compact) 14.sp else 16.sp, stepSize = 0.5.sp),
+        )
+        else Text(label, color = ink, fontSize = if (compact) 13.sp else 15.sp, fontWeight = weight, maxLines = 1)
     }
 }
 
@@ -258,13 +274,19 @@ internal fun EncoreFactsLine(text: String, facts: List<MediaFact>, modifier: Mod
     }
 }
 
+/** The progress line alone. */
+@Composable
+internal fun EncoreTrack(fraction: Float, modifier: Modifier = Modifier) {
+    Box(modifier.height(4.dp).clip(CircleShape).background(OnBg.copy(alpha = 0.22f))) {
+        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Accent, CircleShape))
+    }
+}
+
 /** How far in the viewer is, and what is left. */
 @Composable
 internal fun EncoreProgress(fraction: Float, remaining: String?, modifier: Modifier = Modifier) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.width(260.dp).height(4.dp).clip(CircleShape).background(OnBg.copy(alpha = 0.22f))) {
-            Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Accent, CircleShape))
-        }
+        EncoreTrack(fraction, Modifier.width(260.dp))
         remaining?.let { Text(it, color = OnBg, style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"), fontWeight = FontWeight.Medium, maxLines = 1) }
     }
 }
@@ -304,9 +326,9 @@ internal fun encoreMeta(item: Item, durationMs: Long? = item.runtime_ms): String
 internal fun EncoreMessage(message: String, action: String, onAction: () -> Unit, arrives: Boolean = true) {
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     tv.plurx.app.ui.components.RequestInitialFocus(focus, enabled = arrives)
-    Box(Modifier.fillMaxSize().padding(horizontal = EncoreTvEdge), contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().padding(horizontal = pageSide()).padding(bottom = if (LocalEncoreTouch.current) encoreCovered() else 0.dp), contentAlignment = Alignment.Center) {
         androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text(message, color = OnBg, style = MaterialTheme.typography.bodyLarge)
+            Text(message, color = OnBg, style = MaterialTheme.typography.bodyLarge, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             EncoreButton(action, onAction, modifier = Modifier.focusRequester(focus), primary = true)
         }
     }
@@ -314,7 +336,9 @@ internal fun EncoreMessage(message: String, action: String, onAction: () -> Unit
 
 /** A search field on a television: Select types into it ([tvTextEntry]). */
 @Composable
-internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier, height: Dp = 44.dp) {
+internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeholder: String, modifier: Modifier = Modifier, height: Dp = 44.dp, trailing: (@Composable () -> Unit)? = null) {
+    val touch = LocalEncoreTouch.current
+    val shape = if (touch) encoreCorner() else CircleShape
     val entry = tvTextEntry(arrowsLeave = true)
     var focused by remember { mutableStateOf(false) }
     BasicTextField(
@@ -328,8 +352,9 @@ internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeho
             .semantics { contentDescription = placeholder },
         decorationBox = { field ->
             Row(
-                Modifier.fillMaxWidth().height(height).background(SurfaceColor, CircleShape)
-                    .border(if (focused) 3.dp else 1.dp, if (focused) MarqueeFocusWhite else Outline, CircleShape).padding(horizontal = 18.dp),
+                Modifier.fillMaxWidth().height(height).background(SurfaceColor, shape)
+                    .border(if (!focused) 1.dp else if (touch) 2.dp else 3.dp, if (!focused) Outline else if (touch) Muted else MarqueeFocusWhite, shape)
+                    .padding(start = if (touch) 14.dp else 18.dp, end = if (trailing != null) 2.dp else 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -338,6 +363,7 @@ internal fun EncoreField(value: String, onValueChange: (String) -> Unit, placeho
                     if (value.isEmpty()) Text(placeholder, color = Muted, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     field()
                 }
+                trailing?.invoke()
             }
         },
     )

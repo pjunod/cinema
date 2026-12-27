@@ -14,7 +14,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.windowInsetsTopHeight
+import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -31,6 +38,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -42,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -50,8 +59,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import tv.plurx.app.data.PosterSize
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.rememberRemoteMenu
+import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
@@ -78,6 +89,66 @@ internal fun encoreCorner(radius: Dp = 12.dp): Shape =
 @Composable
 internal fun encoreCovered(): Dp =
     LocalShellInsets.current.bottom + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+/** The space between two posters, across. */
+@Composable
+@ReadOnlyComposable
+internal fun encoreGap(): Dp = if (currentFormFactor() == FormFactor.Compact) 12.dp else 16.dp
+
+/** Poster sizes on touch: Medium is 112 dp on a phone, where three stand across it, and 124 dp on a tablet. */
+@Composable
+@ReadOnlyComposable
+internal fun encorePosterScale(): Float = (if (currentFormFactor() == FormFactor.Compact) 112f else 124f) / PosterSize.Medium.widthDp
+
+/** The width of a 16:9 card in a row. */
+@Composable
+@ReadOnlyComposable
+internal fun encoreStillWidth(): Dp = if (currentFormFactor() == FormFactor.Compact) 224.dp else 208.dp
+
+/**
+ * A grid of posters whose columns fill the width evenly. A phone held upright
+ * has a number of them for each size (contract §5.2); wider windows fit as
+ * many as the size allows.
+ */
+@Composable
+@ReadOnlyComposable
+internal fun encoreColumns(size: PosterSize): GridCells = when {
+    currentFormFactor() != FormFactor.Compact -> GridCells.Adaptive(posterWidth(size))
+    size == PosterSize.Small -> GridCells.Fixed(4)
+    size == PosterSize.Medium -> GridCells.Fixed(3)
+    else -> GridCells.Fixed(2)
+}
+
+/** A page that runs behind the floating bar: clear of the cutout and a sideways phone's own bar, never of its foot. */
+@Composable
+internal fun Modifier.encorePageSides(): Modifier =
+    windowInsetsPadding(safeDisplayInsets().union(WindowInsets.navigationBars).only(WindowInsetsSides.Horizontal))
+
+/** Keeps the clock and the battery readable where a page has scrolled under them. */
+@Composable
+internal fun EncoreStatusShade(scrolled: Boolean) {
+    if (scrolled) Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(Bg.copy(alpha = 0.88f)))
+}
+
+/** What a page is called. */
+@Composable
+internal fun EncorePageTitle(text: String, modifier: Modifier = Modifier) = Text(
+    text, color = OnBg, fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+    modifier = modifier.semantics { heading() },
+)
+
+/** A control of a page's header: an icon with nothing drawn around it. */
+@Composable
+internal fun EncorePlainIcon(icon: ImageVector, description: String, onClick: () -> Unit, modifier: Modifier = Modifier) = Box(
+    modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center,
+) { Icon(icon, contentDescription = description, tint = OnBg, modifier = Modifier.size(24.dp)) }
+
+/** What a row or a part of a page is called. */
+@Composable
+internal fun EncoreHeading(text: String, modifier: Modifier = Modifier) = Text(
+    text, color = OnBg, fontSize = if (currentFormFactor() == FormFactor.Compact) 18.sp else 20.sp, lineHeight = 24.sp,
+    fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = modifier.semantics { heading() },
+)
 
 /** One choice of a few, side by side: the views of Live TV, the lists of a sheet. */
 @Composable

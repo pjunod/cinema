@@ -215,7 +215,7 @@ private fun Modifier.fadeUnderPill(scrolled: () -> Boolean): Modifier = this
         if (scrolled()) drawRect(Brush.verticalGradient(listOf(Color.Transparent, Color.Black), startY = 84.dp.toPx(), endY = 104.dp.toPx()), blendMode = BlendMode.DstIn)
     }
 
-private enum class DetailPanel { Tracks, More, File }
+internal enum class DetailPanel { Tracks, More, File }
 
 /**
  * [primary] null means the title has nothing to play. [pending] means its
@@ -291,29 +291,7 @@ internal fun EncoreDetail(
     var next by remember(item.id) { mutableStateOf<DetailPanel?>(null) }
     val closePanel = { panel = next; next = null }
 
-    // One write per list at a time; a failure undoes only its own change.
-    var listBusy by remember(item.id) { mutableStateOf(emptySet<String>()) }
-    val latest by androidx.compose.runtime.rememberUpdatedState(annotations)
-    fun toggle(list: String) {
-        val now = latest ?: return
-        val id = listedId ?: return
-        if (list in listBusy) return
-        listBusy = listBusy + list
-        fun ItemAnnotations.with(on: Boolean) = if (list == "watchlist") copy(watchlist = on) else copy(favorite = on)
-        val target = if (list == "watchlist") !now.watchlist else !now.favorite
-        onAnnotations(now.with(target))
-        scope.launch {
-            val saved = catchingUnlessCancelled { vm.setListed(id, list, target) }.isSuccess
-            if (saved) vm.refreshLists() else latest?.let { onAnnotations(it.with(!target)) }
-            listBusy = listBusy - list
-        }
-    }
-    var changingWatch by remember { mutableStateOf(false) }
-    fun mark(watched: Boolean) {
-        if (changingWatch) return
-        changingWatch = true
-        scope.launch { catchingUnlessCancelled { vm.setWatched(item.id, watched) }; changingWatch = false; onReload() }
-    }
+    val edits = rememberDetailEdits(vm, item, annotations, onAnnotations, listedId, onReload)
 
     @Composable
     fun action(key: String, label: String, focus: FocusRequester, icon: ImageVector, primary: Boolean = false, busy: Boolean = false, press: () -> Unit) = EncoreButton(
@@ -358,7 +336,7 @@ internal fun EncoreDetail(
                             primaryFocus, if (item.kind == "photo") Icons.Filled.Image else Icons.Filled.PlayArrow, primary = true, busy = onPrimary == null,
                         ) { onPrimary?.invoke() }
                         onStartOver?.let { action("start-over", "Start over", remember { FocusRequester() }, Icons.Filled.Refresh, press = it) }
-                        annotations?.let { action("watchlist", if (it.watchlist) "On watchlist" else "Watchlist", remember { FocusRequester() }, if (it.watchlist) Icons.Filled.Check else Icons.Filled.Add) { toggle("watchlist") } }
+                        annotations?.let { action("watchlist", if (it.watchlist) "On watchlist" else "Watchlist", remember { FocusRequester() }, if (it.watchlist) Icons.Filled.Check else Icons.Filled.Add) { edits.toggle("watchlist") } }
                         if (binge?.context?.kind == "episode") BingeSkipButton(vm, binge)
                         action("more", "More", moreFocus, Icons.Filled.MoreHoriz) { panel = DetailPanel.More }
                     }
@@ -419,27 +397,84 @@ internal fun EncoreDetail(
     when (panel) {
         null -> Unit
         DetailPanel.Tracks -> video?.let { TracksPanel(vm, it, detail.files, tracks, onTracks, onVersion, onReload, closePanel) }
-        DetailPanel.More -> EncorePanel("More", listOf(EncorePanelTab("More", buildList {
-            fun row(key: String, label: String, detail: String? = null, on: Boolean = false, act: () -> Unit) =
-                add(RemoteChoice(key, label, on, detail) { act(); RemoteOutcome.Applied })
-            val rollup = item.rollup
-            if (rollup != null) {
-                if (rollup.leaves > rollup.watched) row("watched", markWatchedLabel(item.kind)) { mark(true) }
-                if (rollup.watched > 0) row("unwatched", markUnwatchedLabel(item.kind)) { mark(false) }
-            } else if (item.kind != "photo" && !item.isBook) {
-                val watched = item.watch?.watched == true
-                row("watched", if (watched) "Mark unwatched" else "Mark watched") { mark(!watched) }
-            }
-            annotations?.let { row("favorite", "Favorite", "The whole show".takeIf { listedId != item.id }, on = it.favorite) { toggle("favorite") } }
-            detail.ancestors.filter { it.kind == "show" || it.kind == "season" }.reversed().forEach { above ->
-                row("open:${above.id}", "Go to ${above.title}") { onOpenItem(above.id) }
-            }
-            if (video != null) row("file", "File details", "Video, Dolby Vision, preparation and diagnostics") { next = DetailPanel.File }
-        }, note = "Nothing more for this title.") { first ->
-            if (item.kind == "movie" || item.kind == "show") Column(first.padding(start = 14.dp, end = 14.dp, top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { ItemTagsSection(vm, item.id) }
-        }), closePanel)
-        DetailPanel.File -> video?.let { FilePanel(vm, it, closePanel) }
+        DetailPanel.More -> DetailMorePanel(vm, detail, annotations, listedId, edits, onOpenItem, onFile = if (video != null) ({ next = DetailPanel.File }) else null, onClose = closePanel)
+        DetailPanel.File -> video?.let { DetailFilePanel(vm, it, closePanel) }
     }
+}
+
+/** What an Encore title page can change: the viewer's lists and what is watched. */
+internal class DetailEdits(val toggle: (list: String) -> Unit, val mark: (watched: Boolean) -> Unit, val marking: Boolean)
+
+@Composable
+internal fun rememberDetailEdits(
+    vm: AppViewModel,
+    item: Item,
+    annotations: ItemAnnotations?,
+    onAnnotations: (ItemAnnotations) -> Unit,
+    /** The title the lists hold: this one, or the show an episode belongs to. */
+    listedId: Long?,
+    onReload: () -> Unit,
+): DetailEdits {
+    val scope = rememberCoroutineScope()
+    // One write per list at a time; a failure undoes only its own change.
+    var listBusy by remember(item.id) { mutableStateOf(emptySet<String>()) }
+    val latest by androidx.compose.runtime.rememberUpdatedState(annotations)
+    fun toggle(list: String) {
+        val now = latest ?: return
+        val id = listedId ?: return
+        if (list in listBusy) return
+        listBusy = listBusy + list
+        fun ItemAnnotations.with(on: Boolean) = if (list == "watchlist") copy(watchlist = on) else copy(favorite = on)
+        val target = if (list == "watchlist") !now.watchlist else !now.favorite
+        onAnnotations(now.with(target))
+        scope.launch {
+            val saved = catchingUnlessCancelled { vm.setListed(id, list, target) }.isSuccess
+            if (saved) vm.refreshLists() else latest?.let { onAnnotations(it.with(!target)) }
+            listBusy = listBusy - list
+        }
+    }
+    var changingWatch by remember { mutableStateOf(false) }
+    fun mark(watched: Boolean) {
+        if (changingWatch) return
+        changingWatch = true
+        scope.launch { catchingUnlessCancelled { vm.setWatched(item.id, watched) }; changingWatch = false; onReload() }
+    }
+    return DetailEdits(::toggle, ::mark, changingWatch)
+}
+
+/** Everything a title offers that its page does not draw. [extra] rows come first; [onFile] null means there is no file to describe. */
+@Composable
+internal fun DetailMorePanel(
+    vm: AppViewModel,
+    detail: ItemDetail,
+    annotations: ItemAnnotations?,
+    listedId: Long?,
+    edits: DetailEdits,
+    onOpenItem: (Long) -> Unit,
+    onFile: (() -> Unit)?,
+    onClose: () -> Unit,
+    extra: List<RemoteChoice> = emptyList(),
+) {
+    val item = detail.item
+    EncorePanel("More", listOf(EncorePanelTab("More", extra + buildList {
+        fun row(key: String, label: String, detail: String? = null, on: Boolean = false, act: () -> Unit) =
+            add(RemoteChoice(key, label, on, detail) { act(); RemoteOutcome.Applied })
+        val rollup = item.rollup
+        if (rollup != null) {
+            if (rollup.leaves > rollup.watched) row("watched", markWatchedLabel(item.kind)) { edits.mark(true) }
+            if (rollup.watched > 0) row("unwatched", markUnwatchedLabel(item.kind)) { edits.mark(false) }
+        } else if (item.kind != "photo" && !item.isBook) {
+            val watched = item.watch?.watched == true
+            row("watched", if (watched) "Mark unwatched" else "Mark watched") { edits.mark(!watched) }
+        }
+        annotations?.let { row("favorite", "Favorite", "The whole show".takeIf { listedId != item.id }, on = it.favorite) { edits.toggle("favorite") } }
+        detail.ancestors.filter { it.kind == "show" || it.kind == "season" }.reversed().forEach { above ->
+            row("open:${above.id}", "Go to ${above.title}") { onOpenItem(above.id) }
+        }
+        onFile?.let { row("file", "File details", "Video, Dolby Vision, preparation and diagnostics", act = it) }
+    }, note = "Nothing more for this title.") { first ->
+        if (item.kind == "movie" || item.kind == "show") Column(first.padding(start = 14.dp, end = 14.dp, top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { ItemTagsSection(vm, item.id) }
+    }), onClose)
 }
 
 internal fun encoreEpisodeCard(episode: Item): String = listOfNotNull(episode.episode_number?.toString(), episode.title).joinToString(" · ")
@@ -451,7 +486,7 @@ internal fun encoreEpisodeState(episode: Item, binge: BingeShowState? = null): S
     return listOfNotNull(own.ifEmpty { null }, badge?.text).joinToString(" · ")
 }
 
-private fun encoreSeasonState(season: Item): String =
+internal fun encoreSeasonState(season: Item): String =
     season.rollup?.takeIf { it.leaves > 0 }?.let { if (it.watched >= it.leaves) "Watched" else "${it.watched} of ${it.leaves} watched" } ?: season.year?.toString().orEmpty()
 
 /** What Play would use now, and the way to change it. */
@@ -517,7 +552,7 @@ internal fun TracksPanel(
 
 /** Everything technical about the file, for whoever asks (GTV-20). */
 @Composable
-private fun FilePanel(vm: AppViewModel, file: MediaFileDto, onClose: () -> Unit) {
+internal fun DetailFilePanel(vm: AppViewModel, file: MediaFileDto, onClose: () -> Unit) {
     EncorePanel("File details", listOf(EncorePanelTab("File details") { first ->
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             @Composable fun lines(title: String, vararg text: String?, modifier: Modifier = Modifier) = EncoreReadable(modifier) {
