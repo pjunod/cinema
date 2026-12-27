@@ -1108,7 +1108,7 @@ impl Client {
                 .map_err(|error| Error::Error(error.to_string().into()))?;
             wal?;
         }
-        // Plurx patch 41: this signal alone stops the client streams. A
+        // Plurx patch 42: this signal alone stops the client streams. A
         // `ClientStreamReq::Shutdown` queued behind other requests is never
         // read while a stream reconnects, and the queue holds one: the last
         // voter to stop waited forever for a peer that was already gone.

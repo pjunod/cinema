@@ -764,8 +764,27 @@ impl SourceProbeOperation {
             }
         }
     }
+    /// The retained assignment only names the dispatch this operation serves;
+    /// its member observation is as old as the operation. Freshness is a
+    /// property of the proof the caller has just taken for the same dispatch.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn prepare_fixed_inputs(&self, deadline: Instant) -> Result<(), String> {
+    fn check_current_planning(
+        retained: &SourceDispatchAssignment,
+        current: &SourceDispatchAssignment,
+    ) -> Result<(), String> {
+        if !retained.same_identity(current) {
+            return Err("Source original planning assignment changed".into());
+        }
+        current
+            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
+            .map_err(|_| "Source original planning observation expired".into())
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn prepare_fixed_inputs(
+        &self,
+        current: &SourceDispatchAssignment,
+        deadline: Instant,
+    ) -> Result<(), String> {
         let SourceProbeState::Fixed(state) = &self.state else {
             return Err("Source original fixed planning owner is absent".into());
         };
@@ -781,9 +800,7 @@ impl SourceProbeOperation {
         if work.native_closed {
             return Err("Source original planning is already closed".into());
         }
-        self.assignment
-            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-            .map_err(|_| "Source original planning observation expired")?;
+        Self::check_current_planning(&self.assignment, current)?;
         work.owner
             .as_mut()
             .ok_or("Source original planning was sealed for cleanup")?
@@ -794,6 +811,7 @@ impl SourceProbeOperation {
     #[cfg(target_os = "linux")]
     pub(crate) async fn fixed_report(
         &self,
+        current: &SourceDispatchAssignment,
         deadline: Instant,
     ) -> Result<
         plurx_core::adaptive_resources::runtime::planning_probe::FixedProbeMetadataLease,
@@ -811,9 +829,7 @@ impl SourceProbeOperation {
         if let Some(report) = &work.report {
             return Ok(report.clone());
         }
-        self.assignment
-            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-            .map_err(|_| "Source original planning observation expired")?;
+        Self::check_current_planning(&self.assignment, current)?;
         let report = work
             .owner
             .as_mut()

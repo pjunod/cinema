@@ -5375,7 +5375,6 @@ assert.equal(context.ACT_TIMER, null);
         apple = local("macOS", "ARM64", "lab", "apple", "xcode-27.2")
         ci_store = "    runs-on: [ci-nonvoter-store]"
         ci_topology = local("Linux", "X64", "lab", "ci-topology")
-        release_general = "    runs-on: [self-hosted, Linux, X64, lab, general]"
         release_high_cpu = (
             "    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]"
         )
@@ -5519,8 +5518,10 @@ assert.equal(context.ACT_TIMER, null);
                         f"{path}:{name} must verify each architecture natively",
                     )
                     continue
-                expected = release_general if name in {"resolve", "index"} else release_high_cpu
-                self.assertEqual(expected, runs_on.group(0), f"{path}:{name}")
+                # Each uses the host's Docker daemon. Plain `general` also
+                # selects container runners that have none: two media runtime
+                # publications failed there on 2026-12-26.
+                self.assertEqual(release_high_cpu, runs_on.group(0), f"{path}:{name}")
 
         for name, block in workflow_job_blocks(
             ".forgejo/workflows/rust-audit.yml"
@@ -5978,9 +5979,9 @@ assert.equal(context.ACT_TIMER, null);
         # image; a job of the light label class runs in a one-job VM sized
         # from its own container, so it declares one of the class's tiers
         # (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet; tiers from measured
-        # peaks): 3 vCPUs and 7 GiB for the preflights and the jobs that
-        # compile or fuzz, 3 and 4 GiB for paperwork and landing, 2 and 2 GiB
-        # for the rest. Never swap: the VM has none, and ci-fleet's catalog
+        # peaks): 3 vCPUs and 7 GiB for the jobs that compile or fuzz, 3
+        # and 4 GiB for the preflights, the web checks, paperwork and landing,
+        # 2 and 2 GiB for the rest. Never swap: the VM has none, and ci-fleet's catalog
         # refuses it.
         self.assertEqual(
             "--memory 3072m --memory-swap 3072m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
@@ -6000,12 +6001,9 @@ assert.equal(context.ACT_TIMER, null);
         # it is outside. A job leaves this table by entering the image;
         # nothing is added to it without a reason of the same kind.
         outside = {
-            # Their subject is the runner host's Docker daemon (manifest
-            # push, registry copy, buildx inspect); a job container is given
-            # no daemon socket.
-            (".forgejo/workflows/media-runtime.yml", "index"),
+            # Its subject is the runner host's Docker daemon (registry copy);
+            # a job container is given no daemon socket.
             (".github/workflows/media-runtime-public.yml", "copy"),
-            (".forgejo/workflows/publish-release.yml", "resolve"),
             # Runs the image `ci-image.yml` has just published, before any
             # lane pins it, with the same options, credential and shell.
             (".forgejo/workflows/ci-image.yml", "probe"),
@@ -6192,7 +6190,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("        shell: bash\n", publish)
         probe = image_jobs["probe"]
         self.assertIn("      image: ${{ needs.publish.outputs.image }}\n", probe)
-        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096\n", probe)  # the preflights' light-class tier
+        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096\n", probe)  # the light class's largest tier
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", probe)
         self.assertIn("          fetch-depth: 0\n", probe)
         self.assertIn("python3 scripts/provision-hiqlite-upstream", probe)
