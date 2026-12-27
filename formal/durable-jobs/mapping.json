@@ -1251,7 +1251,7 @@
         "anchor": "async fn with_conn<T, F>(&self, f: F) -> Result<T, StoreError>",
         "scope": "item",
         "item": "impl SqliteStore > fn with_conn",
-        "item_sha256": "87aefe517084ebbf1bd080e88091bec93e3f2c6c702f3aaeccf81021175bd4d3"
+        "item_sha256": "1b845ce20e623d3a9fb0f8aaa7c411993ac3598fa42fb49f6a26ec1118181a4a"
       },
       {
         "table": "same-file dependency of formal_publication_binding_survives_independent_renewals_and_rejects_exact_stale_tokens, formal_publication_queue_expiry: formal_publication.rs const JOB_LEASE_MS",
