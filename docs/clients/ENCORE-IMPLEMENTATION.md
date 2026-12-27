@@ -391,3 +391,36 @@ real server, device or VoiceOver; larger text was captured on iPhone only.
   the corner); no credits or `More like this`, because the model has
   neither. Swipe-back is applied under Encore only.
 
+
+### Apple TV journeys on a television, 2026-12-27
+
+The owner asked for the Apple TV check on their Apple TV 4K (tvOS 27.3,
+3840×2160) and woke it for the sitting. The remote-driven journeys ran there
+in a side-by-side copy of the app with its own identity, signed with the
+development profile already on the build machine. The copy has no Top Shelf
+extension, no app group and no link scheme, so it shares no storage with the
+installed app, and the run removes it afterwards. The project overlay and
+run script that build it are not part of this branch. The run reads the
+installed app's version before and after, refuses to start while the
+display is off and never wakes the television.
+
+First run, at `561b9db5f2` (before the side-panel headings, the single Back
+path and the empty-Home fix): 13 journeys, none failed. Second run, at
+`f8d193968d` (everything above, merged with main): 15 journeys, none failed.
+
+| Journey class | Journeys | What it holds on the television |
+|---|---|---|
+| `TVEncoreNavigationTests` | 1 | The top bar and the Live TV views follow the remote |
+| `TVEncoreBrowseNavigationTests` | 5 | Home opens on `Resume` and the band follows focus; a title's picker opens on the current choice; the library returns to the opened title; Search keeps its results; Settings panes apply at once |
+| `TVEncoreLiveNavigationTests` | 3 | The switcher reaches the four views; On now is remembered; full-screen controls hide, open More and return to the channel |
+| `TVEncorePlayerNavigationTests` | 1 | More opens on the current choice and Back restores it |
+| `TVMarqueeNavigationTests` | 2 | A focused tab is evenly white (also at this television's HDR output); a Home row is re-entered on the card it was left on |
+| `TVLiveNavigationTests` | 1 | Marquee Back reaches its top bar, then Home |
+| `TVEmptyHomeNavigationTests` | 2 | Second run only: an empty Home has focus in Marquee and in Encore |
+
+The installed app was unchanged after each run (0.12.0, the same build
+number before and after), and the copy and its test runner were removed.
+The clips are silent. No Local Network alert appeared.
+
+Not covered there: the journeys of the other layouts beyond those listed,
+playback of real media, a real server, and sound.
