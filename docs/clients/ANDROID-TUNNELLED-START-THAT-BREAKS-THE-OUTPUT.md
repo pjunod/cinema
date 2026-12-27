@@ -74,6 +74,12 @@ as before. Once the device has sound again, the kind plays untunnelled.
 - The entry lasts until the system build changes, like every other entry, and
   nothing withdraws it sooner. Its cost when wrong is tunnelling for that
   kind, not sound.
-- The device was measured with the refusal written by hand (tunnelled hangs,
-  untunnelled plays, by position, rendered frames and the driver's write
-  counter; nobody listened). This rule itself has not run on the device.
+- Measured on the device on 2026-12-26: one tunnelled start hung, the rule
+  remembered it, and after the audio service restarted the kind played
+  untunnelled (by position, rendered frames and the driver's write counter;
+  nobody listened).
+- On that play the tunnelled output was still opened and closed again 0.2 s
+  later, because the request was turned off only once the tracks were known.
+  The selection itself now leaves a remembered kind untunnelled
+  (`RefusedTunnelingAudioRenderer`), so that output is not opened. This part
+  has not run on the device.

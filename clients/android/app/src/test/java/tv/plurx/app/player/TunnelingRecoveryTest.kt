@@ -36,6 +36,19 @@ class TunnelingRecoveryTest {
     ) = trackOpened(owner, kind, tunneled, at, selectorTunneling = selector, withheld = withheld)
 
     @Test
+    fun aFailedOpenIsNotTunnellingsWhenTheSelectionWasAlreadyUntunnelled() {
+        remembered = setOf(eac3)
+        fun blameAfter(selectedTunnelled: Boolean?): SinkBlame = recovery().run {
+            tracksSelected(player, selectedTunnelled)
+            assertTrue(anticipates(player, eac3, selectorTunneling = true))
+            blamesSinkFailure(player, selectorTunneling = false, kind = eac3)
+        }
+        assertEquals(SinkBlame.None, blameAfter(selectedTunnelled = false))
+        assertEquals(SinkBlame.Overtaken, blameAfter(selectedTunnelled = true))
+        assertEquals("not known", SinkBlame.Overtaken, blameAfter(selectedTunnelled = null))
+    }
+
+    @Test
     fun aTunnelledTrackWhosePlayheadNeverMovesIsRetriedUntunnelledAndProvedOnlyByThatRetryPlaying() {
         val tunneling = recovery()
         assertNull(tunneling.opened(AudioPathKind.Decoded, tunneled = true))

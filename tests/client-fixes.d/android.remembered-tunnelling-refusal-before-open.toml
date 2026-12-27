@@ -1,0 +1,9 @@
+# A remembered refusal reached the player after it had begun opening the
+# tunnelled output, which is the output that hangs the device's audio.
+[[fixes]]
+id = "android.remembered-tunnelling-refusal-before-open"
+commits = ["796c4f4b7bd8df58c4ffbdc6d99b4db34ae6f46e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedFrameRenderersFactory.kt"
+source_anchor = "return support and RendererCapabilities.TUNNELING_SUPPORT_MASK.inv()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedTunnelingSelectionTest.kt"
+test_anchor = "fun aRememberedKindOfSoundIsNeverSelectedTunnelled()"
