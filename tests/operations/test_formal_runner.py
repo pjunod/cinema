@@ -157,6 +157,11 @@ class RegistryProfileTests(unittest.TestCase):
         with self.assertRaises(formal.RunnerError):
             formal.select_configs("smoke", "witness-time-advance.cfg")
 
+    def test_only_the_smoke_profile_has_the_smaller_heap(self) -> None:
+        self.assertEqual(formal.heap_policy("smoke")["heap_arg"], "-Xmx2560m")
+        full = formal.heap_policy("full")
+        self.assertEqual((full["heap_arg"], full["heap_bytes"]), ("-Xmx4096m", 4 * 1024**3))
+
     def test_abandoned_feasibility_attempt_stays_non_qualifying(self) -> None:
         attempt = {
             "config_file": "baseline-abandoned10.cfg",
