@@ -1,0 +1,8 @@
+# The playback badge and Playback info drew an ordinary transcode as a warning; both now draw it as information.
+[[fixes]]
+id = "apple.transcode-delivery-information"
+commits = ["743e996cbbb87b14185de78c8062aa011bdb1e26"]
+source = "clients/apple/Sources/Marquee.swift"
+source_anchor = "case .directStream, .transcode, .pending: return .info"
+test = "clients/apple/Tests/MarqueeTests.swift"
+test_anchor = "func testPlaybackMethodBadgeReadsTheControllerLabel()"

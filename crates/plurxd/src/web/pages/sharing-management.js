@@ -118,7 +118,7 @@ function sharingRetire(reason=""){
   SHARING_MANAGEMENT?.setupController?.abort(new Error("Sharing page retired"));
   if(SHARING_MANAGEMENT?.networkReadDeadlineTimer!=null&&typeof clearTimeout==="function")clearTimeout(SHARING_MANAGEMENT.networkReadDeadlineTimer);
   SHARING_MANAGEMENT?.networkReadController?.abort(new Error("Sharing page retired"));
-  if(SHARING_MANAGEMENT){const e=SHARING_MANAGEMENT.editor;if(e){e.text="";e.connection=null;e.waitingConnection=false;e.row=null;e.endpoints=[];e.matrix=null;e.selected=[];e.libraries=[];e.ready=false;}for(const r of [...SHARING_MANAGEMENT.imports,...SHARING_MANAGEMENT.exports])r.pairing_code="";if(SHARING_MANAGEMENT.invitation)SHARING_MANAGEMENT.invitation.invitation="";SHARING_MANAGEMENT.alive=false;SHARING_MANAGEMENT.revision++;SHARING_MANAGEMENT.editor=null;SHARING_MANAGEMENT.invitation=null;SHARING_MANAGEMENT.imports=[];SHARING_MANAGEMENT.exports=[];SHARING_MANAGEMENT=null;}
+  if(SHARING_MANAGEMENT){const e=SHARING_MANAGEMENT.editor;if(e){e.text="";e.connection=null;e.waitingConnection=false;e.row=null;e.endpoints=[];e.matrix=null;e.selected=[];e.libraries=[];e.ready=false;}for(const r of [...SHARING_MANAGEMENT.imports,...SHARING_MANAGEMENT.exports])r.pairing_code="";if(SHARING_MANAGEMENT.invitation)sharingQRForget(SHARING_MANAGEMENT.invitation);SHARING_MANAGEMENT.alive=false;SHARING_MANAGEMENT.revision++;SHARING_MANAGEMENT.editor=null;SHARING_MANAGEMENT.invitation=null;SHARING_MANAGEMENT.imports=[];SHARING_MANAGEMENT.exports=[];SHARING_MANAGEMENT=null;}
   if(typeof SETTINGS_DATA!=="undefined"){delete SETTINGS_DATA.sharingImports;delete SETTINGS_DATA.sharingExports;delete SETTINGS_DATA.sharingStatus;delete SETTINGS_DATA.sharingInvitations;for(const k of ["sharingImports","sharingExports","sharingStatus","sharingInvitations"]){SETTINGS_LOADED.delete(k);if(typeof SETTINGS_LOADS!=="undefined")SETTINGS_LOADS.delete(k);}}
   if(typeof document!=="undefined"){const node=document.getElementById("sharing-management");if(node){node.replaceChildren();if(reason)node.textContent=reason;}}
 }
@@ -551,7 +551,7 @@ async function sharingDelete(kind,id){
     sharingUUID(id);const c=s.requestCapture;
     if(kind==="import")await sharingMutation("/sharing/imports/"+id,"DELETE",null,c,"disabled");
     else if(kind==="export")await sharingMutation("/sharing/exports/"+id,"DELETE",null,c,"revoked");
-    else if(kind==="invitation"){await sharingMutation("/sharing/invitations/"+id,"DELETE",null,c,"cancelled");if(s.invitation?.id===id){s.invitation.invitation="";s.invitation=null;}}
+    else if(kind==="invitation"){await sharingMutation("/sharing/invitations/"+id,"DELETE",null,c,"cancelled");if(s.invitation?.id===id){sharingQRForget(s.invitation);s.invitation=null;}}
     else throw new Error("Unsupported Sharing delete");
     const name=kind==="import"?s.imports.find(r=>r.import.id===id)?.import.source_name:kind==="export"?s.exports.find(r=>r.grant.id===id)?.recipient_name:"";
     s.confirm=null;s.notice={kind:kind==="invitation"?"invitation":kind,text:kind==="invitation"?"Invitation revoked.":name?`Deleted the share ${kind==="import"?"from":"with"} ${name}. It no longer appears anywhere; the activity log keeps the record.`:""};
@@ -889,7 +889,7 @@ async function sharingCopyInvitation(){
   sharingPaint();
   if(!copied){const input=/** @type {HTMLTextAreaElement|null} */ (document.getElementById("sharing-invitation-text"));input?.focus?.();input?.select?.();}
 }
-function sharingClearInvitation(){const s=SHARING_MANAGEMENT;if(s){if(s.invitation){s.invitation.invitation="";s.invitation.qrImage="";}s.invitation=null;sharingPaint();}}
+function sharingClearInvitation(){const s=SHARING_MANAGEMENT;if(s){if(s.invitation){sharingQRForget(s.invitation);}s.invitation=null;sharingPaint();}}
 async function sharingWork(work,action=""){
   sharingQRStop();
   const s=SHARING_MANAGEMENT;if(!s||s.busy||!sharingCurrent(s.capture))return;
@@ -1145,7 +1145,7 @@ async function sharingRemoveOwnNode(){
   if(typeof confirm==="function"&&!confirm("Remove Cinema's Tailscale device from your tailnet? People you share with lose the connection until you turn sharing on again, which adds a new device."))return;
   await sharingWork(async(s)=>{const reply=await sharingRequest("/sharing/own-node",{method:"DELETE",capture:s.requestCapture});if(typeof reply?.device_removed!=="boolean")throw new Error("Removal did not return a confirmed result");s.flash=reply.device_removed?"Cinema's Tailscale device was removed.":"Cinema forgot its Tailscale sign-in. No API key is saved, so remove the device in the Tailscale admin console too.";});
 }
-async function sharingCancelInvitation(){await sharingWork(async(s)=>{if(!s.invitation)throw new Error("No current invitation");await sharingMutation("/sharing/invitations/"+sharingUUID(s.invitation.id),"DELETE",null,s.requestCapture,"cancelled");s.invitation.invitation="";s.invitation=null;try{await sharingRefreshLists(s,s.requestCapture);}catch(_){/* The next refresh shows it. */}});}
+async function sharingCancelInvitation(){await sharingWork(async(s)=>{if(!s.invitation)throw new Error("No current invitation");await sharingMutation("/sharing/invitations/"+sharingUUID(s.invitation.id),"DELETE",null,s.requestCapture,"cancelled");sharingQRForget(s.invitation);s.invitation=null;try{await sharingRefreshLists(s,s.requestCapture);}catch(_){/* The next refresh shows it. */}});}
 
 async function sharingFreshExport(id,capture){
   sharingUUID(id);let next=null,seen=new Set();

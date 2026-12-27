@@ -1,0 +1,8 @@
+# AI captions chosen while a title was still opening were refused and never retried, so the title played without captions.
+[[fixes]]
+id = "apple.early-ai-caption-choice"
+commits = ["9b4b8618f704a659cf315e0db185a85361957113"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "guard let opening = firstOpen else {"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testAIChoiceBeforeFirstAttachStartsOnceStreamAttaches("

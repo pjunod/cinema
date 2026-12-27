@@ -14,7 +14,7 @@ function harness(fetcher=async()=>reply({updated:true})){
   SETTINGS_DATA:{},SETTINGS_LOADED:new Set(),readAfterRequest:()=>({index:"",generation:1,epoch:0}),observeReadAfter(){},forgetReadAfter(){},clearLocalSession(){c.AUTH_GENERATION++;c.TOKEN=null;},
   esc:v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),setHead:()=>"",setCard:v=>v,cardHead:()=>"",document:{getElementById(id){return id==="sharing-connection"?connectionElement:element;}},fetch:async(path,options)=>{requests.push({path,options});return fetcher(path,options,c);}});
  c.window=c;c.self=c;
- vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
+ vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrOlder:sharingQROlder,qrIcon:sharingQRIconModules,clearInvitation:sharingClearInvitation,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
  const data={settings:{sharing_enabled:true},sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},sharingInvitations:{invitations:[]},sharingStatus:{listener:"ready",node_id:"node-a"}};
  c.m.panel(data);return {c,m:c.m,requests,element,connectionElement,data};
 }
@@ -412,11 +412,41 @@ test("a scanned compact QR code restores the exact invitation text",async()=>{
  // Only a scan reads the compact form: pasted text and every request stay v1.
  const before=h.requests.length;h.m.edit("text",F.accepted[0].qr);await h.m.save();assert.equal(h.requests.length,before);assert.match(h.m.state().editor.error,/valid Cinema invitation/);
 });
-test("a large invitation shows its dense QR code at a scannable size",()=>{
+// `invitation_qr.packed`: the small form a server draws. Rust ties each row to what it packs; every scanner restores `scanned`.
+test("a packed QR code still decodes with the Cinema icon on it and restores the invitation",async()=>{
+ const F=JSON.parse(fs.readFileSync("tests/sharing/protocol-cases.json","utf8")).invitation_qr.packed,h=harness();h.c.btoa=btoa;await h.m.open("import");
+ const scan=text=>{h.m.state().editor.error="";h.m.qrFinish(h.m.qrBegin(),text);return h.m.state().editor;};
+ for(const row of F.accepted){
+  for(const cover of [0,255]){
+   const qr=h.m.qrMatrix(row.qr),icon=h.m.qrIcon(qr.size),first=(qr.size-icon)/2,width=(qr.size+8)*4,pixels=new Uint8ClampedArray(width*width*4).fill(255);
+   assert.equal(icon%2,1);assert.ok(icon<=qr.size/5+1);
+   for(let y=0;y<width;y++)for(let x=0;x<width;x++){const mx=(x>>2)-4,my=(y>>2)-4,covered=mx>=first&&mx<first+icon&&my>=first&&my<first+icon;pixels.fill(covered?cover:qr.getModule(mx,my)?0:255,(y*width+x)*4,(y*width+x)*4+3);}
+   assert.equal(h.c.jsQR(pixels,width,width)?.data,row.qr,row.id);
+  }
+  const e=scan(row.qr);assert.equal(e.text,row.scanned,row.id);assert.equal(e.error,"");
+ }
+ for(const row of F.refused){scan("cinema-connect-v1:AAAA");const e=scan(row.qr);assert.match(e.error,/not a Cinema/,row.id);assert.equal(e.text,"cinema-connect-v1:AAAA");}
+ const four=F.accepted.find(row=>row.id==="four-nodes");assert.equal(h.m.qrMatrix(four.qr).size+8,101);assert.ok(h.m.qrMatrix(four.invitation.slice(0,2777)).size+8>=181);
+});
+test("a created invitation shows the small branded code, offers the older one and forgets both",()=>{
+ const row=JSON.parse(fs.readFileSync("tests/sharing/protocol-cases.json","utf8")).invitation_qr.packed.accepted.find(r=>r.id==="four-nodes"),h=harness();h.c.btoa=btoa;
+ let arcs=0;const ctx=new Proxy({},{get:(_,key)=>()=>{if(key==="arc")arcs++;},set:()=>true});
+ h.c.document.createElement=()=>({style:{},getContext:()=>ctx,toDataURL:()=>"data:image/png;base64,cG5n"});
+ const text=row.invitation.slice(0,2777),invitation=h.m.state().invitation={id,invitation:text,invitation_qr:row.qr};
+ h.m.paint();assert.match(h.element.innerHTML,/class="sharing-qr-image packed" style="width:min\(100%,303px\)"/);assert.equal(arcs,1);assert.match(h.element.innerHTML,/Show the larger code/);
+ h.m.qrOlder(true);assert.match(h.element.innerHTML,/class="sharing-qr-image" style="width:min\(100%,724px\)"/);assert.equal(arcs,1);assert.match(h.element.innerHTML,/Show the small code/);
+ h.m.qrOlder(false);assert.match(h.element.innerHTML,/sharing-qr-image packed/);
+ h.m.clearInvitation();assert.deepEqual([invitation.invitation,invitation.invitation_qr,invitation.qrImage],["","",""]);
+ // No packed text, or one this page cannot read back: the invitation text is drawn as before.
+ for(const qr of [undefined,"CINEMA2:AAAA"]){h.m.state().invitation={id,invitation:text,invitation_qr:qr};h.m.paint();assert.match(h.element.innerHTML,/width:min\(100%,724px\)/);assert.doesNotMatch(h.element.innerHTML,/larger code/);}
+});
+test("a large invitation shows its dense QR code at four whole pixels a module",()=>{
  const h=harness();
- for(const [length,dense] of [[600,false],[2800,true]]){
-  h.m.state().invitation={id,invitation:"cinema-connect-v1:"+"a".repeat(length),qrImage:"data:image/png;base64,cG5n"};
-  h.m.paint();assert.equal(/class="sharing-qr-image dense"/.test(h.element.innerHTML),dense);
+ h.c.document.createElement=()=>({style:{},getContext:()=>({fillRect(){}}),toDataURL:()=>"data:image/png;base64,cG5n"});
+ for(const [length,width] of [[600,null],[2777,181*4],[2953,185*4]]){
+  const prefix="cinema-connect-v1:",text=prefix+"a".repeat(length-prefix.length);h.m.state().invitation={id,invitation:text};
+  h.m.paint();const shown=/<img class="sharing-qr-image"(?: style="width:min\(100%,(\d+)px\)")? src=/.exec(h.element.innerHTML);
+  assert.ok(shown);assert.equal(shown[1]??null,width&&String(width));if(width)assert.equal(width,(h.m.qrMatrix(text).size+8)*4);
  }
 });
 test("an invitation too large for a QR code offers only its text",()=>{

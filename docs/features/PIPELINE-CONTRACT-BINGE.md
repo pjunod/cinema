@@ -5,8 +5,8 @@ store, the consent rules and `holder` in the watch triggers, the `binge_status`
 client and plan-show poller, the plan routes, `binge_sync`, the holder refresh and new-member
 history built; the screens' server reads (people, local show ids, `me`, the
 `binging` Home key) built; the web screens built (the show strip, episode badges, Skip, the
-start and join dialogs, the Binging Home rail and the player's Up next card, on provisional
-copy in `tests/contracts/binge/copy.json`); the Apple and Android screens built from the same
+start and join dialogs, the Binging Home rail and the player's Up next card, with
+their copy in `tests/contracts/binge/copy.json`, checked against the mockups 2026-12-26); the Apple and Android screens built from the same
 copy and fixtures ·
 **Parent:** [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) ·
 **Wire:** builds on the watched outbox of [INTEGRATION.md](../INTEGRATION.md) §5 · Curator's
@@ -458,7 +458,9 @@ These are the frames of the UI proposal:
 
 1. **Start dialog.** Pick members, who are invited until they accept, and
    where you start from. It shows the pause rule (21 days, counted only while
-   an episode is ready for you) and the defaults, then asks the approver.
+   an episode is ready for you) and the defaults, says that the binge's own
+   episodes are removed once nobody is waiting for them and that the owner
+   approves first, then asks the approver.
 2. **Show page.** A member strip, then each episode as offloaded, kept (with
    the reason), ready, downloading, searching or not aired yet. *Get them
    back* stays admin-only, as today.
@@ -472,12 +474,16 @@ These are the frames of the UI proposal:
    polls (2 minutes) for the scan, then gives way to the library's next, or
    closes: the file may be filed under another episode. The library's own next episode
    never waits for that read; the end of the library waits 3 s at most.
+   An almost-ready card says whether it will play by itself (autoplay on).
 4. **Home rail, "Binging".** The signed-in user's plans, their invitations,
-   and the plans the owner opened that they may join.
+   and the plans the owner opened that they may join. A plan's card says what
+   it waits for (else its state), the user's next episode and who else is
+   watching along.
 5. **Join, invite, paused and end dialogs.** A non-member can *Ask to join*
    (or, on a plan the owner opened, *Join*, taken at once), which shows what
    comes back, or *Just watch, don't join*, which shows the 21-day hold and
-   that the hold is anonymous.
+   that the hold is anonymous. Every dialog that joins someone says who will
+   see which episode they are on: the members, the requester and the admins.
 
 All of it renders from `binge_status`; cinema computes no window.
 

@@ -57,7 +57,7 @@ test('accepted current controls adopt late processing and omission clears the sa
   Object.assign(context,{window:{},CONTROL_CLIENT_ID:'client',
     stopPlaybackControl:()=>{},playbackOwnsAttachedMedia:()=>true,
     continueStoppingPlaybackControl:()=>false,settlePlaybackControlWaiters:()=>{},
-    settlePlaybackControlAcknowledgement:()=>{},raisePlaybackSurface:()=>{},
+    settlePlaybackControlAcknowledgement:()=>{},notePreparedDeadlineReply:()=>{},raisePlaybackSurface:()=>{},
     playbackSurfaceGeneration:()=>null,clientLog:()=>{},PlaybackPolicy:{isPauseGraceExpiry:()=>false}});
   class Reporter {
     constructor(options){this.bootstrap=options.bootstrap;this.exchange=options.onExchange;}
