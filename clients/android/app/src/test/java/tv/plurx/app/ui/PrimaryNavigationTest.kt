@@ -6,6 +6,8 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.ViewModelStore
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
+import androidx.navigation.navArgument
 import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.composable
 import androidx.navigation.createGraph
@@ -35,6 +37,8 @@ class PrimaryNavigationTest {
             graph = createGraph(startDestination = "viewer") {
                 navigation(startDestination = "home", route = "viewer") {
                     (primaries + listOf("sharing-settings", "live-tv-settings", "remote-devices", "detail")).forEach { composable(it) {} }
+                    composable(DETAIL_ROUTE, listOf(navArgument("id") { type = NavType.LongType })) {}
+                    composable("player/{itemId}", listOf(navArgument("itemId") { type = NavType.LongType })) {}
                 }
             }
         }
@@ -116,6 +120,46 @@ class PrimaryNavigationTest {
         // The tab that was left still has its pages.
         nav.navigate("detail")
         assertEquals(false, nav.isTabRoot(nav.currentBackStackEntry!!))
+    }
+
+    /** Every page from the top down, as Back would show them. */
+    private fun NavHostController.unwind(): List<String> = buildList {
+        while (true) {
+            val entry = currentBackStackEntry ?: break
+            val id = entry.arguments?.run { if (containsKey("itemId")) getLong("itemId") else getLong("id") } ?: 0L
+            add(entry.destination.route!!.substringBefore('/') + if (id > 0) " $id" else "")
+            if (previousBackStackEntry == null) break
+            popBackStack()
+        }
+    }
+
+    @Test
+    fun theNextEpisodeReplacesTheOneThatFinished() {
+        // From the Search tab, where no Home lies under the player.
+        val nav = controller()
+        nav.navigatePrimary("search", primaries)
+        nav.navigate("detail/1"); nav.navigate("player/1")
+        (2L..4L).forEach { nav.playNextFrom(nav.currentBackStackEntry!!, it, "player/$it") }
+        assertEquals(listOf("player 4", "detail 4", "search"), nav.unwind())
+    }
+
+    @Test
+    fun thePageAShowWasPlayedFromStaysUnderTheNextEpisode() {
+        val nav = controller()
+        nav.navigate("detail/90"); nav.navigate("player/1")
+        (2L..3L).forEach { nav.playNextFrom(nav.currentBackStackEntry!!, it, "player/$it") }
+        assertEquals(listOf("player 3", "detail 3", "detail 90", "home"), nav.unwind())
+    }
+
+    @Test
+    fun aPlayerStartedFromHomeLeavesOneEpisodePage() {
+        val nav = controller()
+        nav.navigate("player/1")
+        val finished = nav.currentBackStackEntry!!
+        nav.playNextFrom(finished, 2, "player/2")
+        // The finished player's late second call changes nothing.
+        nav.playNextFrom(finished, 9, "player/9")
+        assertEquals(listOf("player 2", "detail 2", "home"), nav.unwind())
     }
 
     @Test

@@ -3,6 +3,7 @@ package tv.plurx.app
 import tv.plurx.app.ui.navigatePrimary
 import tv.plurx.app.ui.isTabRoot
 import tv.plurx.app.ui.backToHome
+import tv.plurx.app.ui.playNextFrom
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -455,7 +456,7 @@ internal fun MainNav(
             }
         }
         composable(
-            "detail/{id}",
+            tv.plurx.app.ui.DETAIL_ROUTE,
             arguments = listOf(navArgument("id") { type = NavType.LongType }),
         ) { entry ->
             ViewerPage(nav, entry) {
@@ -709,8 +710,7 @@ internal fun MainNav(
                     nav.popBackStack("library-channels", inclusive = false)
                 },
                 onPlayNext = { target ->
-                    nav.navigate("detail/${target.itemId}") { popUpTo("home") }
-                    nav.navigate("player/${target.itemId}/${target.fileId}/${target.startMs}")
+                    nav.playNextFrom(entry, target.itemId, "player/${target.itemId}/${target.fileId}/${target.startMs}")
                 },
                 onExit = { nav.popBackStackFrom(entry) },
             )

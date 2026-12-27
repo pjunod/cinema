@@ -75,6 +75,25 @@ internal fun NavController.backToHome(primaries: Collection<String>): Boolean {
     return true
 }
 
+/**
+ * Auto-play and "next episode": [playerRoute] takes the place of [player],
+ * and [nextItemId]'s page the place of the finished episode's page if the
+ * player was opened from it. Pushing them instead left one page per episode
+ * for Back to walk through, because the old "pop to Home" found no Home under
+ * any other tab.
+ */
+internal fun NavController.playNextFrom(player: NavBackStackEntry, nextItemId: Long, playerRoute: String) {
+    // A finished player still on its way out must not move the page over it.
+    if (currentBackStackEntry?.id != player.id) return
+    val finished = player.arguments?.getLong("itemId")
+    val page = previousBackStackEntry?.takeIf {
+        it.destination.route == DETAIL_ROUTE && it.arguments?.getLong("id") == finished
+    }
+    navigate("detail/$nextItemId") { popUpTo((page ?: player).destination.id) { inclusive = true } }
+    navigate(playerRoute)
+}
+
+internal const val DETAIL_ROUTE = "detail/{id}"
 internal const val HOME_ROUTE = "home"
 
 /**
