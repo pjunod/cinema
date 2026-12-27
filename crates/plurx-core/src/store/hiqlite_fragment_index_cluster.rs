@@ -3202,8 +3202,12 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             ));
         }
         let live = super::live_engine_targets_param(live_engines);
+        // `$2` is the live engines: the successor's engine is the select
+        // list's second placeholder, and `validate_parameter_order` wants
+        // each to first appear in number order.
         let actionable =
-            super::fragment_index_cluster::analysis_failure_actionable_sql("original", "$4");
+            super::fragment_index_cluster::analysis_failure_actionable_sql("original", "$2");
+        let pipeline = super::fragment_index_cluster::analysis_retry_pipeline_sql("original", "$2");
         let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
         let mut statements = vec![(
             format!(
@@ -3215,7 +3219,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                          lease_expires_ms, attempts, not_before_ms, result_cache_key,
                          last_error_code, cancel_requested, created_at_ms, updated_at_ms)
                      SELECT $1, original.file_id, original.source_size, original.source_mtime,
-                            original.component, original.pipeline_version,
+                            original.component, {pipeline},
                             original.video_identity, $1,
                             CASE WHEN original.component = 'skip_markers' THEN COALESCE((
                               SELECT generation_id FROM timeline_annotation_sets
@@ -3225,17 +3229,21 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                             ), '') ELSE original.expected_predecessor_generation END,
                             'forced', 'admin', 1,
                             original.target_node_id, 'queued', NULL, 0, NULL, 0,
-                            $2, NULL, NULL, 0, $2, $2
+                            $3, NULL, NULL, 0, $3, $3
                        FROM analysis_requests original
-                      WHERE original.request_id = $3
+                      WHERE original.request_id = $4
                         AND original.state IN ('failed', 'cancelled')
                         -- A coordinator's generation is released below instead.
                         AND original.pipeline_version NOT GLOB '{coordinator}*'
                         AND {actionable}
                      ON CONFLICT DO NOTHING"
             ),
-            params!(requested_generation, now_ms, request_id, live.clone()),
+            params!(requested_generation, live.clone(), now_ms, request_id),
         )];
+        statements.push((
+            super::fragment_index_cluster::settle_retired_engine_request_sql(),
+            params!(now_ms, request_id, live.clone()),
+        ));
         statements.extend(
             super::fragment_index_cluster::release_terminal_coordinator_sql()
                 .into_iter()
@@ -3249,7 +3257,8 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(database_error)?;
         let released = counts.last().is_some_and(|released| *released == 1);
-        self.analysis_request(if released {
+        let superseded = counts.get(1).is_some_and(|settled| *settled == 1);
+        self.analysis_request(if released || superseded {
             request_id
         } else {
             requested_generation

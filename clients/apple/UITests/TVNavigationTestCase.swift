@@ -7,8 +7,8 @@ import UIKit
 class TVNavigationTestCase: XCTestCase {
     let remote = XCUIRemote.shared
 
-    func openLibrary(origin: String, presentation: String = "grid", collectionID: String = "movie", layout: ViewerLayoutChoice = .standard, posterSize: String? = nil) -> XCUIApplication {
-        let app = openSignIn(origin: origin, layout: layout, posterSize: posterSize)
+    func openLibrary(origin: String, presentation: String = "grid", collectionID: String = "movie", layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, liveTvView: String? = nil) -> XCUIApplication {
+        let app = openSignIn(origin: origin, layout: layout, posterSize: posterSize, liveTvView: liveTvView)
         signInToFixture(in: app)
         let libraries = app.viewerTab("Libraries")
         XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
@@ -26,11 +26,18 @@ class TVNavigationTestCase: XCTestCase {
         return app
     }
 
-    func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil) -> XCUIApplication {
+    /// Live TV remembers the view last opened, on the simulator too, so one
+    /// journey's Guide would be the next one's arrival. A journey that starts
+    /// from On now says so with `liveTvView`; without it the saved view opens.
+    func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, theme: String? = nil,
+                    liveTvView: String? = nil, defaults: [String: String] = [:]) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments += ["-plurx.layout", layout.rawValue]
         if let posterSize { app.launchArguments += ["-plurx.posterSize", posterSize] }
+        if let theme { app.launchArguments += ["-plurx.theme", theme] }
+        if let liveTvView { app.launchArguments += ["-plurx.liveTvView", liveTvView] }
+        for (key, value) in defaults { app.launchArguments += ["-" + key, value] }
         app.launch()
         let manual = app.buttons["Add server manually"]
         let change = app.buttons["Use a different server"]

@@ -33,8 +33,10 @@ use plurx_core::content_analysis::{
     VideoCompletionExpectation,
 };
 use plurx_core::domain::MediaFile;
+use plurx_core::error::StoreError;
 use plurx_core::fmp4::{self, FragmentReader, Init, PromotionInputs, TrackKind, Unit};
 use plurx_core::segplan::{FragmentIndex, IndexRow, SourceIdentity};
+use plurx_core::store::Store;
 use plurx_core::transcode;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -1948,10 +1950,11 @@ fn identity_for_transform(
     if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
         // A failed pre-repair P5 index is a terminal persisted refusal.
         // Move only the affected recipe so it can rebuild after upgrading.
+        // 2: sources whose parameter sets are only in the header.
         if !video.retains_hevc_parameter_sets()
             && transcode::hevc_copy_tag_for_source(file, video.preserves_dolby_vision()) == "dvh1"
         {
-            recipe.push("--plurx-dvh1-completeness=1".into());
+            recipe.push("--plurx-dvh1-completeness=2".into());
         }
         recipe.push(format!(
             "--plurx-hdr10-index={}",
@@ -2099,6 +2102,71 @@ pub fn video_identities_with_transforms(
         }
     }
     identities
+}
+
+/// Every copy-video identity this node would build for a file, paired with the
+/// argv fingerprint that names it.
+pub async fn fragment_index_video_identity_options(
+    store: &dyn Store,
+    file: &MediaFile,
+    have_dovi: bool,
+    convert: bool,
+) -> Result<Vec<(transcode::CopyVideoOptions, String)>, StoreError> {
+    let probe_json = store.get_file_probe_json(file.id).await?;
+    let refit = crate::dv_refit_serving::index_digest(store, file, convert)
+        .await
+        .map_err(StoreError::Task)?;
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(video_identities_with_transforms(
+        file,
+        probe_json.as_deref(),
+        have_dovi,
+        convert,
+        refit,
+        hdr10plus,
+    )
+    .into_iter()
+    .map(|video| {
+        let fingerprint = identity_for(file, video).argv_fingerprint;
+        (video, fingerprint)
+    })
+    .collect())
+}
+
+/// Every copy-video identity any node may build for `file`, over every Dolby
+/// Vision capability, without repeats: which node asks must not decide which
+/// identities count. The file's facts are read once for all of them.
+pub async fn video_identity_options_any_node(
+    store: &dyn Store,
+    file: &MediaFile,
+) -> Result<Vec<(transcode::CopyVideoOptions, String)>, StoreError> {
+    let probe_json = store.get_file_probe_json(file.id).await?;
+    // Read as a converting node: the enumeration drops it for the others.
+    let refit = crate::dv_refit_serving::index_digest(store, file, true)
+        .await
+        .map_err(StoreError::Task)?;
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    let mut all: Vec<(transcode::CopyVideoOptions, String)> = Vec::new();
+    for (have_dovi, convert) in [(false, false), (true, false), (false, true), (true, true)] {
+        for video in video_identities_with_transforms(
+            file,
+            probe_json.as_deref(),
+            have_dovi,
+            convert,
+            refit,
+            hdr10plus,
+        ) {
+            let fingerprint = identity_for(file, video).argv_fingerprint;
+            if !all.iter().any(|(_, known)| *known == fingerprint) {
+                all.push((video, fingerprint));
+            }
+        }
+    }
+    Ok(all)
 }
 
 /// What this pass must do about the muxer's Dolby Vision record.
@@ -4649,6 +4717,18 @@ fn sibling_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd
 /// was read to its end and every unit of it parsed. A short or unreadable reader is no evidence about the source
 /// either way, so it fails the pass as transient and is never stored as a
 /// refusal.
+///
+/// A video shortfall (`index_video_shortfall`) that passes the same evidence
+/// becomes `source_video_short`, a verdict about the file: the selected video
+/// ends before its own declared duration. One that is still here came from a
+/// child that exited successfully (any other exit has replaced it), and it
+/// stands only when the damaged-read scan reached the end of stderr and saw
+/// no fault, and an HEVC pass's tap was read whole. A damaged read can stop
+/// the video early too, so with one observed the pass failed as a built
+/// index would, and without the scan nothing vouches for the reads. A tap the
+/// scan refused for anything but the source's own configuration (a truncated
+/// stream, a parser limit) vouches for nothing either: the plain shortfall
+/// stays, which is not a verdict.
 fn finish_header_scans(
     outcomes: &mut [IndexOutcome],
     hevc: bool,
@@ -4656,9 +4736,13 @@ fn finish_header_scans(
     evidence: Option<HevcEvidence>,
     expectation: &VideoCompletionExpectation,
 ) {
+    let shortfall = |outcome: &IndexOutcome| {
+        matches!(outcome, IndexOutcome::Failed(failure)
+            if failure.code == IndexFailureCode::IndexVideoShortfall)
+    };
     if !outcomes
         .iter()
-        .any(|outcome| matches!(outcome, IndexOutcome::Built(_)))
+        .any(|outcome| matches!(outcome, IndexOutcome::Built(_)) || shortfall(outcome))
     {
         return;
     }
@@ -4667,43 +4751,72 @@ fn finish_header_scans(
     // FFmpeg's own messages for it are matched in the stderr scan instead.
     let fault = faults.as_ref().and_then(|faults| faults.fault());
     let version = || expectation.source_object_version.clone();
+    let tap_unsound = matches!(&evidence, Some(Ok(scan))
+        if scan.refusal().is_some() && !scan.refused_configuration());
     let proof = match evidence {
         Some(Ok(scan)) => Ok(scan.finish(version(), expectation.stream_index)),
         Some(Err(error)) => Err(error.to_string()),
         None => Err("the pass ended before its HEVC source tap reader did".to_owned()),
     };
     for outcome in outcomes {
-        if let IndexOutcome::Built(index) = outcome {
-            if let Some(fault) = fault {
-                *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+        let (rows, short) = match &*outcome {
+            IndexOutcome::Built(index) => (index.rows.len(), false),
+            IndexOutcome::Failed(failure)
+                if failure.code == IndexFailureCode::IndexVideoShortfall =>
+            {
+                (failure.rows, true)
+            }
+            _ => continue,
+        };
+        if let Some(fault) = fault {
+            *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+                IndexFailureCode::IndexProcessFailed,
+                format!(
+                    "ffmpeg reported a damaged source packet ({fault}); the index is incomplete"
+                ),
+                rows,
+            )));
+        } else if (hevc || short) && faults.is_none() {
+            *outcome = IndexOutcome::Failed(Box::new(
+                IndexFailure::new(
                     IndexFailureCode::IndexProcessFailed,
-                    format!("ffmpeg reported a damaged source packet ({fault}); the index is incomplete"),
-                    index.rows.len(),
-                )));
-            } else if hevc && faults.is_none() {
-                *outcome = IndexOutcome::Failed(Box::new(
-                    IndexFailure::new(
-                        IndexFailureCode::IndexProcessFailed,
-                        "the damaged-read scan did not reach stderr EOF; no proof can be published",
-                        index.rows.len(),
-                    )
-                    .transient(true),
-                ));
-            } else if hevc {
-                match &proof {
-                    Ok(proof) => index.promotion.hevc_configuration = Some(proof.clone()),
-                    Err(reason) => {
-                        *outcome = IndexOutcome::Failed(Box::new(
-                            IndexFailure::new(
-                                IndexFailureCode::IndexProcessFailed,
-                                format!("{reason}; no HEVC proof can be published"),
-                                index.rows.len(),
-                            )
-                            .transient(true),
-                        ));
-                    }
+                    if short {
+                        "the damaged-read scan did not reach stderr EOF; a video shortfall cannot be told from a failed read"
+                    } else {
+                        "the damaged-read scan did not reach stderr EOF; no proof can be published"
+                    },
+                    rows,
+                )
+                .transient(true),
+            ));
+        } else if hevc {
+            match (&proof, &mut *outcome) {
+                (Ok(proof), IndexOutcome::Built(index)) => {
+                    index.promotion.hevc_configuration = Some(proof.clone());
+                }
+                (Ok(_), IndexOutcome::Failed(failure)) if !tap_unsound => {
+                    failure.code = IndexFailureCode::SourceVideoShort;
+                }
+                (Ok(_), _) => {}
+                (Err(reason), _) => {
+                    *outcome = IndexOutcome::Failed(Box::new(
+                        IndexFailure::new(
+                            IndexFailureCode::IndexProcessFailed,
+                            if short {
+                                format!(
+                                    "{reason}; a video shortfall cannot be told from a failed read"
+                                )
+                            } else {
+                                format!("{reason}; no HEVC proof can be published")
+                            },
+                            rows,
+                        )
+                        .transient(true),
+                    ));
                 }
             }
+        } else if let IndexOutcome::Failed(failure) = outcome {
+            failure.code = IndexFailureCode::SourceVideoShort;
         }
     }
 }

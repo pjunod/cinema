@@ -144,6 +144,9 @@ struct BingeStripContent: Equatable {
 struct BingeStrip: View {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @Environment(\.remoteNavigationScope) private var scope
+    #if os(tvOS)
+    @Environment(\.marqueeTV) private var marqueeTV
+    #endif
     @ObservedObject var binge: BingeShowModel
     let showTitle: String
     /// A dialog's write (or its re-read) is in flight: the strip's controls
@@ -202,7 +205,7 @@ struct BingeStrip: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, screenHPad)
+            .pageMargin()
             .padding(.vertical, 8)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("binge:strip")
@@ -212,7 +215,7 @@ struct BingeStrip: View {
 
     private var stripHeadline: Font {
         #if os(tvOS)
-        .system(size: 30, weight: .semibold)
+        .system(size: marqueeTV ? MarqueeTVMetrics.section : 30, weight: .semibold)
         #else
         .headline
         #endif
@@ -333,7 +336,7 @@ extension View {
         self.shelfActionButtonStyle()
         #else
         if primary {
-            self.buttonStyle(.borderedProminent).tint(Palette.accent)
+            self.buttonStyle(.borderedProminent).tint(Palette.tint)
         } else {
             self.buttonStyle(.bordered).tint(Palette.onBg)
         }
@@ -674,7 +677,7 @@ struct BingeDialog: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(request.showTitle)
+            Text(request.kind == .start ? BingeCopy.text("start.title", ["show": request.showTitle]) : request.showTitle)
                 #if os(tvOS)
                 .font(.system(size: 34, weight: .bold))
                 #else
@@ -683,9 +686,12 @@ struct BingeDialog: View {
                 .foregroundStyle(Palette.onBg)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            Text(step == .justWatch ? BingeCopy.text("just_watch_title") : request.title)
-                .font(bodyFont.weight(.semibold))
-                .foregroundStyle(Palette.muted)
+            // The start dialog's heading already says what it does.
+            if request.kind != .start {
+                Text(step == .justWatch ? BingeCopy.text("just_watch_title") : request.title)
+                    .font(bodyFont.weight(.semibold))
+                    .foregroundStyle(Palette.muted)
+            }
         }
     }
 
@@ -710,7 +716,9 @@ struct BingeDialog: View {
                 "lookahead": bingeCount(defaults.lookahead, "episode", "episodes"),
                 "keep_after": bingeCount(defaults.keepAfter, "episode", "episodes"),
             ]))
+            note(BingeCopy.text("rules.removal"))
             note(BingeCopy.text("pause_rule", ["pause_days": defaults.pauseDays]))
+            note(approval)
             consentAndButtons
         case .ask:
             startAtRow
@@ -726,6 +734,11 @@ struct BingeDialog: View {
             note(BingeCopy.text("what_comes_back"))
             consentAndButtons
         }
+    }
+
+    private var approval: String {
+        guard let approver = request.status?.approver, !approver.isEmpty else { return BingeCopy.text("rules.approval_unnamed") }
+        return BingeCopy.text("rules.approval", ["approver": approver])
     }
 
     private func note(_ text: String) -> some View {
@@ -1162,38 +1175,51 @@ struct BingeRail: View {
 
     static func key(_ card: BingeRailCard) -> String { "binge-rail:\(card.id)" }
 
+    #if os(tvOS)
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    private var posterWidth: CGFloat { model.posterSize.posterWidth }
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
+    private var posterWidth: CGFloat { shelfStyle.posterWidth(model.posterSize) }
+    #endif
+
     var body: some View {
         if !home.cards.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: headingGap) {
                 Text(BingeCopy.text("rail.title"))
                     #if os(tvOS)
                     .font(.system(size: 30, weight: .semibold))
                     #else
-                    .font(.headline.weight(.semibold))
+                    .font(shelfStyle.heading)
+                    .frame(minHeight: shelfStyle.headingHeight)
                     #endif
                     .foregroundColor(Palette.onBg)
                     .accessibilityAddTraits(.isHeader)
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: spacing) {
                         ForEach(home.cards) { card in
                             cardView(card)
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                     #if os(tvOS)
                     .padding(.vertical, 28)
                     #endif
                 }
+                .encoreRail()
                 if let notice = home.notice {
                     Text(notice.text)
                         .font(.callout)
                         .foregroundStyle(notice.isError ? Palette.accent : Palette.onBg)
-                        .padding(.horizontal, screenHPad)
+                        .pageMargin()
                         .accessibilityIdentifier("binge-rail:message")
                 }
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, rowPadding)
             .accessibilityIdentifier("binge:rail")
             .tvNavigationFocusSection()
         }
@@ -1203,7 +1229,7 @@ struct BingeRail: View {
         #if os(tvOS)
         24
         #else
-        16
+        shelfStyle.spacing
         #endif
     }
 
@@ -1212,7 +1238,7 @@ struct BingeRail: View {
         let key = Self.key(card)
         let label: String = {
             if case .open = card.kind { return BingeCopy.text("invite.open_plan", ["show": card.item.title]) }
-            return [card.item.title, card.line, card.next].compactMap { $0 }.joined(separator: ", ")
+            return [card.item.title, card.line, card.next, card.company].compactMap { $0 }.joined(separator: ", ")
         }()
         switch card.kind {
         case .plan:
@@ -1235,15 +1261,18 @@ struct BingeRail: View {
 
     private func cardBody(_ card: BingeRailCard) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            PosterCard(item: card.item, width: model.posterSize.posterWidth)
+            PosterCard(item: card.item, width: posterWidth)
             if let line = card.line {
                 Text(line).font(lineFont).foregroundStyle(Palette.muted).lineLimit(2)
             }
             if let next = card.next {
                 Text(next).font(lineFont).foregroundStyle(Palette.onBg).lineLimit(1)
             }
+            if let company = card.company {
+                Text(company).font(lineFont).foregroundStyle(Palette.muted).lineLimit(2)
+            }
         }
-        .frame(width: model.posterSize.posterWidth, alignment: .leading)
+        .frame(width: posterWidth, alignment: .leading)
     }
 
     private var lineFont: Font {

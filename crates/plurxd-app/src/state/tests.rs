@@ -2294,6 +2294,52 @@ fn a_timed_out_attestation_is_reported_as_a_timeout_not_a_refusal() {
     );
 }
 
+/// A request whose build has already ended ends as the build did. A code of
+/// its own (`job_terminal`) would count the one failure under a second cause
+/// and lose a verdict about the file, which is not a failure at all.
+#[test]
+fn a_request_for_an_ended_build_ends_with_the_builds_own_code() {
+    for code in ["unsupported", "source_video_short", "index_source_io"] {
+        assert_eq!(ended_build_code(code), code);
+    }
+    // Only a build that recorded no usable code leaves the request its own.
+    assert_eq!(ended_build_code(""), "job_terminal");
+    assert_eq!(ended_build_code("Not A Code"), "job_terminal");
+    assert_eq!(ended_build_code(&"x".repeat(65)), "job_terminal");
+
+    // The resolver hands that code on, and the claim loop settles with it.
+    let source = include_str!("../job_manager.rs");
+    let refused = source
+        .split_once("if matches!(existing.state.as_str(), \"failed\" | \"cancelled\") {")
+        .expect("the refusal for an ended build")
+        .1
+        .split_once("code: \"queue_full_or_busy\"")
+        .expect("the end of the refusal")
+        .0;
+    let flat = refused.split_whitespace().collect::<String>();
+    assert!(
+        flat.contains(
+            "AnalysisResolutionError::BuildEnded(ended_build_code(&existing.last_error_code"
+        ),
+        "the request must end with its build's code: {refused}"
+    );
+    assert!(
+        !refused.contains("\"job_terminal\""),
+        "a literal code at the call site would make the helper decorative"
+    );
+    let settled = source
+        .split_once("terminal @ (AnalysisResolutionError::Terminal(_)")
+        .expect("the terminal arm of the claim loop")
+        .1
+        .split_once("fail_analysis_request(")
+        .expect("the settlement")
+        .0;
+    assert!(
+        settled.contains("AnalysisResolutionError::BuildEnded(code) => code.as_str()"),
+        "the claim loop must settle with the build's code: {settled}"
+    );
+}
+
 #[test]
 fn a_non_forced_generation_carries_the_attestation_regime() {
     // `enqueue_analysis_request` refuses a generation that already exists
@@ -2534,6 +2580,39 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
             [&old.request_id],
         )
         .expect("historical ready row");
+    // An older reader could not conclude this film and spent every attempt.
+    let spent = Census {
+        revision: REVISION,
+        verdict: Verdict::Inconclusive,
+        size: file.size,
+        mtime: file.mtime,
+        samples: 0,
+        differing: 0,
+        index_attempts: plurx_core::transcode::hevc_census::INDEX_ATTEMPTS,
+        reader: plurx_core::transcode::hevc_census::READER - 1,
+    };
+    assert!(store
+        .merge_file_probe_hevc_parameter_sets(file_id, file.size, file.mtime, &spent.to_json())
+        .await
+        .expect("persist the older reader's record"));
+    let (older, joined) = jobs
+        .request_file_analysis_for_identity(
+            file_id,
+            false,
+            "fragment_index",
+            "background",
+            "hevc-census/v2",
+        )
+        .await
+        .expect("older census request");
+    assert!(!joined);
+    rusqlite::Connection::open(&database)
+        .expect("older census connection")
+        .execute(
+            "UPDATE analysis_requests SET state = 'failed' WHERE request_id = ?1",
+            [&older.request_id],
+        )
+        .expect("older census failed");
 
     let permit = tokio_util::sync::CancellationToken::new();
     for _ in 0..2 {
@@ -2541,7 +2620,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
             .await;
     }
     let rows = store.analysis_requests(10).await.expect("requests");
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert!(rows
         .iter()
         .any(|row| row.request_id == old.request_id && row.state == "ready"));
@@ -2549,7 +2628,7 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         .iter()
         .find(|row| row.state == "queued")
         .expect("census request");
-    assert_eq!(census.video_identity, HEVC_CENSUS_ANALYSIS_IDENTITY);
+    assert_eq!(census.video_identity, hevc_census_analysis_identity());
     assert_ne!(census.requested_generation, old.requested_generation);
     assert!(!census.force_rebuild);
 
@@ -2573,10 +2652,11 @@ async fn cluster_discovery_queues_a_census_after_a_historical_ready_request() {
         .analysis_requests(10)
         .await
         .expect("canonical discovery");
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
+    let known = [&old.request_id, &older.request_id, &census.request_id];
     let canonical = rows
         .iter()
-        .find(|row| row.request_id != old.request_id && row.request_id != census.request_id)
+        .find(|row| !known.contains(&&row.request_id))
         .expect("canonical request after the census");
     assert_eq!(canonical.state, "queued");
     assert_ne!(&canonical.video_identity, old_identity);
@@ -5964,6 +6044,7 @@ async fn a_viewer_preparation_is_queued_when_background_work_fills_the_ceiling()
             node_id: "node-a",
             jobs: None,
             peers: None,
+            build: "test",
         },
     )
     .await
@@ -6987,6 +7068,45 @@ async fn targeted_waiter_queue_is_bounded_and_overflow_is_terminal() {
         .await
         .expect("durable pending requests");
     assert_eq!(rows.len(), MAX_PENDING_PER_LIBRARY);
+}
+
+/// Two nodes' job managers over one Store: the recordings sweep's production
+/// entry point leaves one request, where an ordinary targeted request from
+/// each would leave two.
+#[tokio::test]
+async fn a_recording_offered_by_two_nodes_is_one_request() {
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let artwork = crate::test_tempdir().expect("artwork");
+    let media = crate::test_tempdir().expect("media");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Recordings".into(),
+            kind: LibraryKind::Recordings,
+            paths: vec![media.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let path = media.path().join("programme.ts");
+    for _sweep in 0..2 {
+        for node in ["node-a", "node-b"] {
+            manager(store.clone(), artwork.path())
+                .offer_recording(library.id, path.clone(), Duration::from_secs(60))
+                .await
+                .unwrap_or_else(|error| panic!("{node}: {error}"));
+        }
+    }
+    let rows = store
+        .library_work_requests(
+            plurx_core::store::background_jobs_library::LibraryWorkQuery {
+                limit: MAX_PENDING_PER_LIBRARY,
+                pending_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("durable pending requests");
+    assert_eq!(rows.len(), 1);
 }
 
 #[tokio::test]
