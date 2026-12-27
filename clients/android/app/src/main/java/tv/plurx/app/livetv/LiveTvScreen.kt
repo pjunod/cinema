@@ -1816,6 +1816,10 @@ private fun WideLiveTvBrowser(
         placedOn = watching.id
         onFocusedChannel(watching)
     }
+    // What Encore's list and guide report. Any other channel than the one the
+    // page chose is the viewer's own move, and coming back to that one is too.
+    fun moved(id: String) { if (id != placedOn) placedOn = null }
+    val focusReported: (LiveTvChannel) -> Unit = { moved(it.id); onFocusedChannel(it) }
     val activeFocusId = if (browse == LiveTvBrowseView.Guide) {
         guideFocusTarget?.channelId ?: focusedChannelId
     } else {
@@ -2134,8 +2138,8 @@ private fun WideLiveTvBrowser(
         if (browse == LiveTvBrowseView.Guide) LiveTvTelevisionGrid(
             state = state, channels = channels, now = now, guideWindowStart = guideWindowStart, paging = paging,
             playingChannelId = state.watching?.id, marks = dvr.marks, onAiring = selectAiring, onFuture = onDetail,
-            guideFocusTarget = guideFocusTarget, guideAnchorTime = guideAnchorTime, onGuideNavigation = onGuideNavigation,
-            onFocusedChannel = onFocusedChannel, onToolbarBoundary = { viewFocus.requestFocus() },
+            guideFocusTarget = guideFocusTarget, guideAnchorTime = guideAnchorTime, onGuideNavigation = { target, anchor -> moved(target.channelId); onGuideNavigation(target, anchor) },
+            onFocusedChannel = focusReported, onToolbarBoundary = { viewFocus.requestFocus() },
             modifier = Modifier.fillMaxSize(),
         ) else Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
             val shown = state.watching ?: focused
@@ -2149,7 +2153,7 @@ private fun WideLiveTvBrowser(
             ClearOfEdge {
                 LiveTvOnNowList(
                     channels = channels, controller = controller, now = now, watchingChannelId = state.watching?.id,
-                    focusedChannelId = focusedChannelId, onFocused = onFocusedChannel, onSelect = selectAiring,
+                    focusedChannelId = focusedChannelId, onFocused = focusReported, onSelect = selectAiring,
                     // By position, Left would find the toolbar from the first rows.
                     modifier = Modifier.weight(1f).focusProperties { onExit = { if (requestedFocusDirection == FocusDirection.Left) runCatching { firstAction.requestFocus() } } },
                 )

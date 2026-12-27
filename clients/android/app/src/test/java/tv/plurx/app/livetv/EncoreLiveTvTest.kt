@@ -58,6 +58,15 @@ class EncoreLiveTvTest {
         assertFalse(rig.shows("Bay News"))
     }
 
+    /** The page moves focus to a channel that starts by itself, and never again once the viewer has moved. */
+    @Test fun theChannelAViewerStartedDoesNotPullFocusBackToIt() {
+        open(LiveTvView.OnNow, watching = null)
+        assertFocus("Bay News")
+        rig.press(Key.DirectionDown); assertFocus("Harbor 7")
+        LiveTvSeed.apply(1); rig.settle(); assertFocus("Harbor 7")
+        rig.press(Key.DirectionUp); assertFocus("Bay News")
+    }
+
     @Test fun nothingLeavesTheScreensMargins() {
         open(LiveTvView.OnNow)
         rig.press(Key.DirectionDown, 9)
