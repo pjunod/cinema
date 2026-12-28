@@ -308,7 +308,32 @@ final class SharedShelvesTests: XCTestCase {
         try await wait("the history is read again") { model.sharedContinue.map(\.title) == ["Night Ferry"] }
     }
 
-=tide") }.count, 2)
+    // MARK: Search
+
+    func testWhatSearchSays() {
+        XCTAssertEqual(SearchCopy.status(results: 12, shared: 4, failed: []), "12 results · 4 from shared libraries")
+        XCTAssertEqual(SearchCopy.status(results: 8, shared: 2, failed: ["Juniper"]), "8 results · Juniper could not be searched")
+        XCTAssertEqual(SearchCopy.status(results: 1, shared: 0, failed: []), "1 result")
+        XCTAssertEqual(SearchCopy.nothingFound(searched: ["Juniper", "Lakehouse"], failed: []),
+                       "Searched your libraries, Juniper and Lakehouse.")
+        XCTAssertEqual(SearchCopy.nothingFound(searched: [], failed: ["Juniper"]),
+                       "Searched your libraries. Juniper could not be searched.")
+    }
+
+    private func search(_ query: String) async -> [SharedSearch.Answer] {
+        var answers: [SharedSearch.Answer] = []
+        await SharedSearch.run(query, client: { try SharedLibraryClient(testTransport: SharedShelvesHTTP.session) }) { answers.append($0) }
+        return answers.sorted { $0.name < $1.name }
+    }
+
+    func testSearchAsksEveryLibraryAndSaysWhichServerItCouldNot() async throws {
+        var down = Self.lakehouse(); down.state = .offline
+        serve(Servers(peers: [Self.juniper(), down]))
+        let answers = await search("tide")
+        XCTAssertEqual(answers.map(\.name), ["Juniper", "Lakehouse"])
+        XCTAssertEqual(answers[0].items?.map(\.title), ["The Long Tide", "Tidewater"])
+        XCTAssertNil(answers[1].items)
+        XCTAssertEqual(SharedShelvesHTTP.requests.filter { $0.contains("q=tide") }.count, 2)
     }
 
     func testAChangedQueryCancelsTheOldRequests() async throws {
@@ -399,5 +424,30 @@ final class SharedShelvesTests: XCTestCase {
         try snapshot(screen, "gtv-shared-offline")
         let order = private_("orderedKeys", of: screen, as: [String: [String]].self)?["libraries"] ?? []
         XCTAssertEqual(order.filter { $0.hasPrefix("shared:source-refresh:") }.count, 1)
+    }
+
+    func testSearchShowsLocalResultsFirstAndThenSharedOnes() async throws {
+        var slow = Self.juniper(); slow.delay = 1.5
+        let servers = Servers(peers: [slow, Self.lakehouse()])
+        SharedShelvesHTTP.respond = { url in
+            guard url.path.hasSuffix("/search") else { return servers.respond(url) }
+            let results = ["Slack Tide", "Tidewater", "Riptide Summer", "Ebb Tide"].enumerated().map {
+                ["id": 300 + $0.offset, "kind": "movie", "title": $0.element, "year": 2019,
+                 "poster": "meridian-fixture:horizon:poster"] as [String: Any]
+            }
+            return (200, "application/json", try! JSONSerialization.data(withJSONObject: ["results": results]))
+        }
+        let model = model()
+        let screen = try show(.search, model: model)
+        typealias Contexts = [String: (UUID, (String) -> Void)]
+        try await wait("the field is there") { self.private_("textContexts", of: screen, as: Contexts.self)?["search"] != nil }
+        private_("textContexts", of: screen, as: Contexts.self)?["search"]?.1("tide")
+        func shown() -> [String] { private_("orderedKeys", of: screen, as: [String: [String]].self)?["search"]?.filter { $0.hasPrefix("search:item:") } ?? [] }
+        try await wait("this server's answer") { shown().count >= 4 }
+        let first = shown()
+        try await wait("the shared ones") { shown().count == 8 }
+        XCTAssertEqual(Array(shown().prefix(first.count)), first, "nothing already shown moved")
+        try await Task.sleep(for: .seconds(2))
+        try snapshot(screen, "gtv-shared-search")
     }
 }
