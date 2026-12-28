@@ -147,8 +147,8 @@ and `remove`, 2 s for `issue`, `discard` and `accept`, and no limit for `status`
 `join`, `keep` and `remove` act only for the **requesting member's own device**.
 `issue` acts for the server, restricted to this server's own open invitation
 with endpoints from its published addresses. `discard` is restricted to a
-stranded record: one awaiting cleanup that a fresh device listing shows the key
-cannot finish.
+stranded record: one awaiting cleanup that fresh answers from Tailscale show the
+key cannot finish.
 
 `accept` names the asking member's own Tailscale device. Tailscale gives an
 accepted share to the key's user alone, so the holder reads the key's owner
@@ -222,12 +222,21 @@ The account link belongs to the cluster, while the sealed key stays on one node.
   from a complete device listing of the same tailnet. **Assumption about the
   provider, not something measured:** Tailscale removes a device's shares
   together with the device, and the listing is complete for the key's user.
+  Where the device still exists, the invite is asked for: 404 means it is gone.
+  A running cluster got 400 for its ended invites instead (2026-12-26; the body
+  was not seen). A 400 can mean other things, so such a share is finished only
+  when the device's own list of invites does not have it and the key's user owns
+  the device. **Also an assumption about the provider:** that list shows the
+  device's owner every invite, accepted ones included. A share Tailscale refuses
+  to end is retried without holding up the others. A key refused with 401, a
+  rate limit, a server error or a second lost answer ends the pass.
 - **Stranded records.** Settings lists a record that Cinema cannot finish for an
   administrator to discard, which removes Cinema's record only. There are three
   reasons: `other_account` (made under a tailnet other than the linked
-  account's, or an unknown one), `unknown_outcome` (Cinema asked Tailscale to
-  share a device and never learned whether it happened, so the share must be
-  checked in the admin console) and `unreadable` (a stored record Cinema cannot
+  account's, or an unknown one), `unknown_outcome` (Cinema cannot learn
+  whether the share exists, because Tailscale never answered its creation, or
+  does not show the invite to a key whose user is not known to own the device;
+  it must be checked in the admin console) and `unreadable` (a stored record Cinema cannot
   read; any share it tracked must be checked by hand).
 
 **Key scopes and expiry.**

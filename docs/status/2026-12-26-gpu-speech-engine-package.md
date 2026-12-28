@@ -1,1 +1,1 @@
-- **2026-12-26 · GPU speech engine missing from the image:** Claude, E-26E588CD7F, `claude/ai-subtitles-gpu-package`. A media runtime with it is pinned. Next: land, deploy, check each node. [Ledger](../features/AI-SUBTITLES-ACCELERATION-PLAN.md).
+- **2026-12-26 · AI subtitles on the GPU:** Claude, E-26E588CD7F, `claude/ai-subtitles-viewer-first`. The engine is deployed and two of three nodes use it. Next: land the lanes that let a viewer's captions go first and the TrueHD fix, deploy, time the first caption again. [Ledger](../features/AI-SUBTITLES-ACCELERATION-PLAN.md).

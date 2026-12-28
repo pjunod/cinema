@@ -2273,7 +2273,7 @@ fn dv_convert_enabled(value: Option<&str>) -> bool {
 /// fleet.** These settings are replicated; the variables were per-node. So a
 /// three-node cluster where one node still carries `PLURX_DV_CONVERT=0` will
 /// take that node's answer for every node, if it is the first to upgrade —
-/// which is why the write is `put_setting_if_absent` rather than a read
+/// which is why the write is `get_or_init_setting` rather than a read
 /// followed by a put. The atomic form is what makes "first" mean the first
 /// durable commit rather than the first node to *look*: an operator changing
 /// the switch on node B while node A restarts would otherwise have their
@@ -2284,7 +2284,7 @@ async fn seed_switch_settings(store: &Arc<dyn plurx_core::store::Store>) -> anyh
     if let Ok(value) = std::env::var("PLURX_PGS_OVERLAY") {
         let on = plurx_core::store::stored_switch(Some(value.as_str()), false);
         store
-            .put_setting_if_absent(keys::PGS_OVERLAY, if on { "1" } else { "0" })
+            .get_or_init_setting(keys::PGS_OVERLAY, if on { "1" } else { "0" })
             .await?;
     }
     // Only an explicit off is worth recording. This switch defaults on, so a
@@ -2294,7 +2294,7 @@ async fn seed_switch_settings(store: &Arc<dyn plurx_core::store::Store>) -> anyh
     // node that was never configured claim the key first.
     if let Ok(value) = std::env::var("PLURX_DV_CONVERT") {
         if !plurx_core::store::stored_switch(Some(value.as_str()), true) {
-            store.put_setting_if_absent(keys::DV_CONVERT, "0").await?;
+            store.get_or_init_setting(keys::DV_CONVERT, "0").await?;
         }
     }
     Ok(())

@@ -179,6 +179,26 @@ pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
     )
 }
 
+/// [`analysis_source_capacity_clause`] for the physical phase of a copy
+/// coordinator. Its lease is charged to the analysis group, but a viewer's
+/// start asked for it and it waits in that group (`reader_turns`), so that
+/// group's turn admits it whatever the index backlog was served. One that did
+/// not wait, such as the next start's index after this one, takes the
+/// analysis group's turn like any request.
+pub(crate) fn coordination_source_capacity_clause(now: &str, node: &str) -> String {
+    let [foreground, readers, background, turn] =
+        analysis_source_capacity_terms(now, node, false).map(|(_, term)| term);
+    let start = super::reader_turns::start_reads_turn("required.resource_key", now);
+    format!(
+        "NOT EXISTS (SELECT 1 FROM analysis_required_resources required
+      WHERE required.request_id = analysis_requests.request_id AND (
+        {foreground}
+        OR {readers}
+        OR {background}
+        OR ({turn} AND NOT {start})))"
+    )
+}
+
 /// Whether a request leaves its film to a node that is already reading it.
 ///
 /// Every node has its own request for a file, created together and claimed in
