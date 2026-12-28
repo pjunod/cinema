@@ -1535,11 +1535,7 @@ needs two voters to commit and still tolerates one voter failure. Eligibility
 for singleton work is re-derived from committed Raft membership on every
 decision, not from the role the process booted with.
 
-A learner runs no AI subtitle work ([Architecture](ARCHITECTURE.md)); a voter
-takes over an operation targeted at one within 60 seconds. If no voter
-qualifies, captions stop and Activity shows the preparation blocked: verify the
-model on a voter in Settings → AI subtitles. A text translation queued for a
-learner before this rule stays there: cancel it in Activity and retry.
+It runs no [AI subtitle work](features/AI-SUBTITLES-PLAN.md#learners) either.
 
 #### Eligibility and readiness
 

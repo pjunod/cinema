@@ -159,6 +159,18 @@ The automatic re-verify after boot works: `refresh_local` → `requalify_accepte
   so each pull request leaves every client working. The new start keeps the
   request-identity idempotency that the existing starts use.
 
+#### Learners
+
+A learner runs no AI subtitle work (owner, 2026-12-19; design in
+[Architecture](../ARCHITECTURE.md)). A voter's next viewer start, heartbeat or
+60-second sweep moves an operation targeted at a learner to itself.
+
+During a rolling upgrade, a learner upgraded first refuses this work until the
+voters follow. If no voter qualifies (out of maintenance, model verified, source
+readable), captions stop and Activity shows the preparation blocked: verify the
+model on a voter in Settings → AI subtitles. A text translation queued for a
+learner before this rule stays there: cancel it in Activity and retry.
+
 ### 3.4 Quality
 
 - Speech detection (whisper.cpp's Silero VAD) runs before decoding, so
