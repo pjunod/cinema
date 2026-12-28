@@ -73,7 +73,7 @@ internal suspend fun readSharedTitle(reference: SharedPlaybackReference, serverN
     client.requireCurrent()
     val show = ancestors.firstOrNull { it.kind == "show" }?.title
     val detail = answer.asItemDetail(serverName, children, ancestors)
-    return SharedTitle(if (answer.item.kind == "episode") detail.copy(item = detail.item.copy(show_title = show)) else detail, answer)
+    return SharedTitle(if (answer.item.kind == "episode") detail.copy(item = detail.item.copy(show_title = show ?: detail.item.show_title)) else detail, answer)
 }
 
 private fun knownLink(id: Long): SharedLink = requireNotNull(SharedItems.link(id)) { "This title is not known here any more" }

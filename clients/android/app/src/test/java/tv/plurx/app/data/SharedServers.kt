@@ -16,7 +16,8 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 
 /** Other servers as this one's shared routes answer for them, each with one movie library. */
 internal class SharedServers(vararg names: String) {
-    class Title(val id: String, val title: String, val watchedAt: Long = 0)
+    /** With a [season] it is that season's [episode]; [show] is its series, which not every server names. */
+    class Title(val id: String, val title: String, val watchedAt: Long = 0, val season: Int? = null, val episode: Int? = null, val show: String? = null)
 
     class Server(val name: String, number: Int) {
         val library = SharedLibraryIdentity(
@@ -105,6 +106,7 @@ internal class SharedServers(vararg names: String) {
 
     private fun item(server: Server, title: Title) = buildJsonObject {
         put("source", "shared"); put("reference", Json.encodeToJsonElement(server.library.reference(title.id)))
-        put("title", title.title); put("kind", "movie"); put("year", 2023); put("genres", buildJsonArray { add("Thriller") })
+        put("title", title.title); put("kind", if (title.season == null) "movie" else "episode"); put("year", 2023)
+        title.season?.let { put("season_number", it) }; title.episode?.let { put("episode_number", it) }; title.show?.let { put("show_title", it) }; put("genres", buildJsonArray { add("Thriller") })
     }
 }
