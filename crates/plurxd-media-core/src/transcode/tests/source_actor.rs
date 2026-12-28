@@ -418,10 +418,9 @@ async fn source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_rec
 /// A Source-first copy of a title that redefines its parameter sets measures
 /// the census under the Source's own owner and records it without moving the
 /// grant's witnessed revision. The change falls inside the window playback
-/// needs, so the copy then ends as `hevc_configuration_unsupported`, which the
-/// receiver answers with "Convert it to play".
+/// needs: the copy keeps its in-band sets, so it plays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_refused() {
+async fn source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_played() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
         SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10UncensusedVarying,
@@ -2397,16 +2396,17 @@ async fn source_actual_actor(
         Err(SourceWorkerError::Deadline)
     ));
     if matches!(video, SourceFixtureVideo::Hdr10UncensusedVarying) {
-        assert!(matches!(
-            actor
-                .wait_ready(Instant::now() + Duration::from_secs(15))
-                .await,
-            Err(SourceWorkerError::HevcConfigurationUnsupported)
-        ));
-        assert_eq!(
-            actor.startup_failure_stage(),
-            Some("growing.eligible_window")
-        );
+        let response = actor
+            .wait_ready(Instant::now() + Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "a copy that keeps its changing sets: {error:?} at {:?}: {:?}",
+                    actor.startup_failure_stage(),
+                    actor.startup_failure_reason()
+                )
+            });
+        assert!(response.control.is_some());
         let file = state
             .store
             .get_file(1)
@@ -2427,7 +2427,7 @@ async fn source_actual_actor(
         actor
             .retire_for_test()
             .await
-            .expect("actual refused copy settlement");
+            .expect("actual played copy settlement");
         ingress_monitor.join().await;
         return;
     }
