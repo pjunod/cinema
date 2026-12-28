@@ -582,6 +582,51 @@ fn background_identity_sql() -> &'static str {
     AND job.lease_expires_ms>json_extract($1,'$.now_ms')
     AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||job.owner_node_id)"#
 }
+/// How long a pause waits for its charge. A write that lands later is still
+/// right, or does nothing once the lease is paused.
+const PAUSE_CHARGE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Charge the job for its read since the last renewal. The pause itself moves
+/// the lease out of `active`, which the charge trigger does not count, so a
+/// job that pauses more often than it renews would read almost for free.
+/// Only a key another group wants keeps charges, and only then is this a write.
+async fn charge_before_pause<T: QueueSql>(
+    store: &T,
+    token: &super::background_jobs::JobToken,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let body = encode(&serde_json::json!({"token": token, "now_ms": now_ms}))?;
+    let lease = format!(
+        "source_leases.lease_id='job:'||json_extract($1,'$.token.job_id')||':'||json_extract($1,'$.token.fence')
+          AND source_leases.owner_kind='job' AND source_leases.phase='active'
+          AND source_leases.renewed_at_ms<json_extract($1,'$.now_ms')
+          AND EXISTS(SELECT 1 FROM background_jobs job WHERE {})",
+        background_identity_sql()
+    );
+    let wanted = store
+        .queue_sql(
+            format!(
+                "SELECT 'true' AS result_json FROM source_leases,json_each(source_leases.resource_keys_json) held_key
+                  JOIN reader_turn_wants want ON want.resource_key=held_key.value WHERE {lease} LIMIT 1"
+            ),
+            body.clone(),
+            false,
+            false,
+        )
+        .await?;
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    store
+        .queue_transaction(vec![(
+            format!(
+                "UPDATE source_leases SET renewed_at_ms=json_extract($1,'$.now_ms') WHERE {lease}"
+            ),
+            body,
+        )])
+        .await
+}
+
 pub(super) async fn pause_background<T: QueueSql>(
     store: &T,
     token: super::background_jobs::JobToken,
@@ -590,6 +635,20 @@ pub(super) async fn pause_background<T: QueueSql>(
     token.validate()?;
     if now_ms < 0 {
         return Err(StoreError::Task("invalid source pause time".into()));
+    }
+    // The viewer it stops for matters more than one charge, so neither a
+    // failure nor a slow write keeps the job from giving its reader up.
+    match tokio::time::timeout(
+        PAUSE_CHARGE_WAIT,
+        charge_before_pause(store, &token, now_ms),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::debug!(%error, job_id = %token.job_id, "charging a pausing job's read");
+        }
+        Err(_) => tracing::debug!(job_id = %token.job_id, "charging a pausing job's read is slow"),
     }
     let body = encode(
         &serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"token":token,"now_ms":now_ms}),
@@ -642,7 +701,8 @@ async fn resume_refused<T: QueueSql>(
          WHERE viewer OR blocked",
         viewer = analysis_blocks(key, now),
         stale = super::reader_turns::want_is_stale(key, group, now),
-        blocked = super::reader_turns::blocked_key(key, group, "job.owner_node_id", now),
+        blocked =
+            super::reader_turns::paused_job_blocked_key(key, group, "job.owner_node_id", now),
         identity = background_identity_sql(),
         live = live_job_interest!("job.id", "job.fence", "json_extract($1,'$.now_ms')", current),
     );
@@ -711,7 +771,7 @@ pub(super) async fn resume_background<T: QueueSql>(
         "json_extract($1,'$.now_ms')",
     );
     // The writer decides again: a turn may have changed since the read above.
-    let turn = super::reader_turns::other_groups_turn(
+    let turn = super::reader_turns::paused_job_turn(
         "resource.value",
         super::reader_turns::reader_turn_group!("job.kind"),
         "json_extract($1,'$.now_ms')",

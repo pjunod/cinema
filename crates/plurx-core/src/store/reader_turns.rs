@@ -249,6 +249,30 @@ pub(crate) fn blocked_key(key: &str, group: &str, node: &str, now: &str) -> Stri
     )
 }
 
+/// `key` has no reader for a paused job of `group` now: every reader is taken,
+/// or it is another group's turn ([`paused_job_turn`]).
+pub(crate) fn paused_job_blocked_key(key: &str, group: &str, node: &str, now: &str) -> String {
+    format!(
+        "({key} LIKE 'source_io:%' AND ({} OR {} OR {}))",
+        super::source_leases::source_holders_except(key, node, now, ""),
+        super::source_leases::maintenance_reader_except(key, node, now, ""),
+        paused_job_turn(key, group, now),
+    )
+}
+
+/// [`other_groups_turn`] for a paused job, which waits for charged groups
+/// only. A soundtrack check asks even while another job holds the slot it
+/// needs. When that is the paused job, each would wait for the other until
+/// the want lapsed, again at every pause.
+pub(crate) fn paused_job_turn(key: &str, group: &str, now: &str) -> String {
+    format!(
+        "({key} LIKE 'source_io:%' AND EXISTS(SELECT 1 FROM reader_turn_wants turn WHERE turn.resource_key={key}
+          AND turn.wanted_at_ms>{now}-{WANT_MS} AND turn.grp NOT IN ({group},{SOUNDTRACK_GROUP})
+          AND COALESCE((SELECT served_ms FROM reader_turn_service WHERE resource_key=turn.resource_key AND grp=turn.grp),0)
+            <COALESCE((SELECT served_ms FROM reader_turn_service WHERE resource_key=turn.resource_key AND grp={group}),0)))"
+    )
+}
+
 /// The want of `group` on `key` is missing or old enough to write again.
 pub(crate) fn want_is_stale(key: &str, group: &str, now: &str) -> String {
     format!(

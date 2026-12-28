@@ -1701,7 +1701,7 @@ where
                     control.confirm_capacity_hold(observation.revision);
                 } else if !validate_resume().await {
                     cancel.cancel();
-                } else if fence.resume_source().await.unwrap_or(false) {
+                } else if ask_for_reader(fence, &control, observation.revision).await {
                     fence.source_budget().invalidate_grant();
                     if !control.resume(observation.revision) {
                         cancel.cancel();
@@ -1759,7 +1759,9 @@ where
                         // uses: the CPU first, then the source slot.
                         if !busy
                             && transcode.try_unpark_fragment(admission).await
-                            && (!source_paused || fence.resume_source().await.unwrap_or(false))
+                            && (!source_paused
+                                || ask_for_reader(fence, &control, control.observation().revision)
+                                    .await)
                         {
                             control.resume(control.observation().revision);
                             break;
@@ -1815,6 +1817,28 @@ where
                 progress.keep_fresh();
             }
         }
+    }
+}
+
+/// Ask for the reader a stopped job gave up. Refused means that a viewer,
+/// another reader or another kind's turn is in the way, possibly for longer
+/// than the job's whole time limit. The child is stopped, so from the refusal
+/// to the next ask is not its active time; the pause budget still bounds the
+/// wait. An ask that got no answer earns nothing.
+#[cfg(target_os = "linux")]
+async fn ask_for_reader(
+    fence: &crate::background_jobs::JobFence,
+    control: &plurx_core::process::bounded::SourcePauseController,
+    revision: u64,
+) -> bool {
+    match fence.resume_source().await {
+        Ok(resumed) => {
+            if !resumed {
+                control.confirm_capacity_hold(revision);
+            }
+            resumed
+        }
+        Err(_) => false,
     }
 }
 

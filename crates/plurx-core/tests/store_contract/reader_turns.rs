@@ -677,3 +677,70 @@ async fn a_paused_job_waits_its_turn_to_go_on_on_every_backend() {
     })
     .await;
 }
+
+/// A soundtrack check asks for a reader even while another job holds the slot
+/// it needs. When that is a paused job, the two must not wait for each other.
+#[tokio::test]
+async fn a_paused_job_does_not_wait_for_a_soundtrack_check_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "paused-soundtrack").await;
+        let store = store.as_ref();
+        let scan = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let next = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let check = queue(store, JobKind::AudioPacketPrepare, disk, START).await;
+        let token = claim(store, &scan, START).await.expect("reader");
+        assert!(want(store, &check, START).await, "{backend}");
+        let token = renew(store, token, START + 20_000).await;
+        let now = START + 20_001;
+        assert!(store
+            .pause_background_source(token.clone(), now)
+            .await
+            .expect("pause"));
+        assert!(
+            claim(store, &next, now + 1).await.is_none(),
+            "{backend}: a new job leaves the check its turn"
+        );
+        assert!(
+            store
+                .resume_background_source(token, now + 2)
+                .await
+                .expect("resume"),
+            "{backend}: the paused job may hold the slot the check waits for"
+        );
+    })
+    .await;
+}
+
+/// The lease of a paused job is not renewed as a reader, so without a charge
+/// at the pause, work that pauses more often than it renews reads for free.
+#[tokio::test]
+async fn a_read_that_ends_in_a_pause_is_charged_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "paused-charge").await;
+        let store = store.as_ref();
+        let scan = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let next = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let index = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let token = claim(store, &scan, START).await.expect("reader");
+        assert!(want(store, &index, START).await, "{backend}");
+        // Nine seconds of reading, and never a renewal.
+        let now = START + 9_000;
+        assert!(store
+            .pause_background_source(token.clone(), now)
+            .await
+            .expect("pause"));
+        assert!(
+            claim(store, &next, now + 1).await.is_none(),
+            "{backend}: the group read and was charged"
+        );
+        assert!(
+            !store
+                .resume_background_source(token, now + 2)
+                .await
+                .expect("resume"),
+            "{backend}: so it is the index build's turn"
+        );
+        assert!(claim(store, &index, now + 3).await.is_some(), "{backend}");
+    })
+    .await;
+}

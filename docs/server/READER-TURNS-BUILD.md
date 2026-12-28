@@ -69,7 +69,10 @@ already interrupt Dolby Vision work, so it is outside too.
    is taken, or it is another group's turn, it stays paused and its group wants
    the key, as a queued job's does. A refusal is decided on the node's own copy
    of the store and writes nothing but that want. Going on is not a start, so
-   it is not charged one.
+   it is not charged one. The read up to a pause is charged at the pause. The
+   wait does not count against the job's own time limit. A soundtrack check
+   (§2.1) does not hold a paused job back: it may be waiting for the very slot
+   that job keeps.
 
 Work a viewer is waiting on ignores the rule. A job an administrator moved to
 the front is still background work and waits its turn, within the bounds
@@ -114,7 +117,7 @@ the job's own wall limit.
 | Turn unit | milliseconds of reader time per key |
 | Turn bound | a wanting group gets the next free reader for which it is the least-served; the wait is the longest running hold (a 20-minute slice plus one scene, or one unsliced job) per group ahead of it, plus one poll of at most 30 s |
 | Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking or cannot use it. That includes a job that needs a second key which stays full, possible only where a root allows fewer readers than its domain |
-| Paused wait | a paused job goes on once the wanting groups that were charged less reach its group's charge: at most the 30-minute lead and one running hold for each. It waits at most 60 s for a group that has stopped asking |
+| Paused wait | a paused job goes on once the wanting groups that were charged less reach its group's charge: at most the 30-minute lead and one running hold for each. It waits at most 60 s for a group that has stopped asking. Its node's heavy lane does no other work meanwhile; giving the lane up would throw away what the job has read |
 | Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |
 | Failed start | a start that fails is charged 10 s and any renewals it reached; it renews its want only if a capacity refusal is again its only obstacle |
 | Writes | at most one small write per group, key and 20 s, and only while a reader is contended |
