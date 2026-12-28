@@ -82,6 +82,8 @@ class RemoteNavigationTest {
         assertEquals("playback", RemoteRoutes.category("live-tv?channel={channel}"))
         assertEquals("library", RemoteRoutes.category("library/{ids}/{name}"))
         assertEquals("library", RemoteRoutes.category("shared-libraries"))
+        assertEquals("the page Encore has in its place", "library", RemoteRoutes.category("libraries"))
+        assertEquals("library", RemoteRoutes.category(tv.plurx.app.ui.SHARED_LIBRARY_ROUTE))
         listOf("live-tv-settings", "live-tv-admin", "library/admin", "player/settings", "sharing-settings", "shared-libraries/admin", "remote-devices").forEach { route -> assertEquals("restricted", RemoteRoutes.category(route)) }
     }
 

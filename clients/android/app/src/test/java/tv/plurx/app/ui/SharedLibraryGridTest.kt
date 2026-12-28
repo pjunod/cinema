@@ -61,6 +61,7 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.data.SharedLibraryRow
 import tv.plurx.app.data.SharedTitles
 import tv.plurx.app.data.ThemeId
+import tv.plurx.app.data.ViewerLayout
 import tv.plurx.app.remote.RemoteAction
 import tv.plurx.app.remote.RemoteNavigationCoordinator
 import tv.plurx.app.remote.RemoteOutcome
@@ -109,6 +110,8 @@ class SharedLibraryGridTest {
     @Volatile private var older = false
     /** Cursors from before this moment have expired. */
     @Volatile private var cursors = 0
+    /** Whether the Libraries page has its card. The card reads the first page too, which would be counted with the grid's. */
+    @Volatile private var shelved = false
     private var server: HttpServer? = null
     private val imports = "/api/v1/shared/imports/${SharedTitles.library.import_id}"
     private val row = SharedLibraryRow(SharedTitles.library, "Films", "Juniper", "movie")
@@ -139,9 +142,19 @@ class SharedLibraryGridTest {
         responseHeaders.add("Content-Type", type); sendResponseHeaders(status, body.size.toLong()); responseBody.use { it.write(body) }
     }
 
+    private fun kotlinx.serialization.json.JsonObjectBuilder.scope() {
+        put("import_id", row.identity.import_id); put("server_id", row.identity.server_id); put("catalogue_epoch", row.identity.catalogue_epoch)
+    }
+
     private fun answer(exchange: HttpExchange) {
         val path = exchange.requestURI.path
         if (path.startsWith("$imports/art/")) return exchange.reply(200, picture(path.substringAfterLast('/')), "image/png")
+        if (path == "/api/v1/shared/libraries") return exchange.reply(200, buildJsonObject {
+            put("libraries", buildJsonArray { if (shelved) add(buildJsonObject { scope(); put("library_id", "7"); put("source_name", "Juniper"); put("availability", "unverified") }) })
+        }.toString().toByteArray())
+        if (path == "$imports/libraries") return exchange.reply(200, buildJsonObject {
+            scope(); put("libraries", buildJsonArray { add(buildJsonObject { put("library_id", "7"); put("name", "Films"); put("kind", "movie"); put("anime", false) }) })
+        }.toString().toByteArray())
         if (!path.startsWith(imports)) return exchange.reply(404, "{}".toByteArray())
         val body = exchange.requestBody.readBytes().decodeToString()
         val rest = path.removePrefix("$imports/")
@@ -184,8 +197,9 @@ class SharedLibraryGridTest {
     // ---- the app around it ----
 
     @OptIn(ExperimentalComposeUiApi::class)
-    private fun app(touch: Boolean = false, presentation: LibraryPresentation = LibraryPresentation.Grid) {
-        vm = rig.viewModel { name, _ -> error("$name was asked of the viewer's own library") }
+    private fun app(touch: Boolean = false, presentation: LibraryPresentation = LibraryPresentation.Grid, layout: ViewerLayout = ViewerLayout.Encore, page: String? = sharedLibraryRoute(row)) {
+        shelved = page == null
+        vm = rig.viewModel(layout) { name, _ -> error("$name was asked of the viewer's own library") }
         val http = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
             executor = java.util.concurrent.Executors.newCachedThreadPool()
             createContext("/") { exchange -> runCatching { answer(exchange) }.onFailure { exchange.close() } }
@@ -212,13 +226,16 @@ class SharedLibraryGridTest {
         AppViewModel::class.java.getDeclaredField("_features").apply { isAccessible = true }.let {
             @Suppress("UNCHECKED_CAST")
             val features = it.get(vm) as MutableStateFlow<tv.plurx.app.data.Features>
-            features.value = features.value.copy(live_tv = true)
+            features.value = features.value.copy(live_tv = true, shared_libraries = true)
         }
         rig.settle()
-        compose.runOnIdle { rig.nav.navigate("libraries") }
-        rig.settle()
-        compose.runOnIdle { rig.nav.navigate(sharedLibraryRoute(row)) }
-        rig.settle()
+        page?.let {
+            compose.runOnIdle { rig.nav.navigate("libraries") }
+            rig.settle()
+            compose.runOnIdle { rig.nav.navigate(it) }
+            rig.settle()
+        }
+        asked.removeAll { "libraries" in it }
     }
 
     /** The page, once its first titles are there. */
@@ -458,6 +475,77 @@ class SharedLibraryGridTest {
         until("rows") { lists.isNotEmpty() && rig.shows("loaded") }
         assertTrue("$lists", lists.size < 6)
         assertTrue(compose.onAllNodes(hasTestTag("library-group-index")).fetchSemanticsNodes().isEmpty())
+    }
+
+    // ---- the ways in ----
+
+    private val route get() = rig.nav.currentDestination?.route
+    /** Words only the old screen has. */
+    private fun oldScreen() = rig.shows("Refresh Shared libraries") || rig.shows("Libraries shared with your account")
+
+    @Test fun itsCardOpensItAndBackReturnsToTheCard() {
+        app(page = null)
+        compose.runOnIdle { rig.nav.navigate("libraries") }
+        awaits("From Juniper")
+        rig.press(Key.DirectionRight, 3)
+        until("its card has focus") { "Films, 312 movies" in rig.focused || "From Juniper" in rig.focused }
+        val card = rig.focused
+        rig.press(Key.Enter)
+        until("the grid") { route == SHARED_LIBRARY_ROUTE && "Paper Lanterns" in rig.focused }
+        rig.pressBack()
+        until("the card again") { route == "libraries" && rig.focused == card }
+    }
+
+    @Test fun theCompanionOpensItFromItsCard() {
+        app(page = null)
+        compose.runOnIdle { rig.nav.navigate("libraries") }
+        awaits("From Juniper")
+        rig.press(Key.DirectionRight, 3)
+        until("its card has focus") { remote.focusedControl == "shared-library:" + row.identity }
+        assertEquals(RemoteOutcome.Applied, compose.runOnIdle { remote.dispatch(RemoteAction("select"), remote.context) })
+        until("the grid") { route == SHARED_LIBRARY_ROUTE }
+    }
+
+    @Test fun theOldPageLeftOnTheStackIsTheLibrariesPageInEncore() {
+        app(page = "shared-libraries")
+        until("Encore's page") { route == "libraries" }
+        assertFalse(oldScreen())
+        assertTrue(runCatching { rig.nav.getBackStackEntry("shared-libraries") }.isFailure)
+    }
+
+    @Test fun andSoItIsAfterAChangeOfLayoutAndARestore() {
+        app(layout = ViewerLayout.Marquee, page = "shared-libraries")
+        awaits("Libraries shared with your account")
+        compose.runOnIdle { vm.setLayout(ViewerLayout.Encore) }
+        until("Encore's page") { route == "libraries" && !oldScreen() }
+        restored.emulateSavedInstanceStateRestore()
+        rig.settle()
+        assertEquals("libraries", route)
+        assertFalse(oldScreen())
+    }
+
+    @Test fun settingsLeadsToTheLibrariesPage() {
+        app(page = "sharing-settings")
+        awaits("Shared libraries")
+        rig.tap("Shared libraries · Browse by Source")
+        until("Encore's page") { route == "libraries" }
+        assertFalse(oldScreen())
+    }
+
+    @Test fun theOtherLayoutsKeepTheirScreen() {
+        app(layout = ViewerLayout.Marquee, page = "shared-libraries")
+        awaits("Libraries shared with your account")
+        assertEquals("shared-libraries", route)
+        compose.runOnIdle { rig.nav.navigate("sharing-settings") }
+        rig.settle()
+        rig.tap("Shared libraries · Browse by Source")
+        until("their screen") { route == "shared-libraries" && oldScreen() }
+    }
+
+    @Test fun anEncoreLibraryLeftOpenBecomesTheirScreen() {
+        library()
+        compose.runOnIdle { vm.setLayout(ViewerLayout.Marquee) }
+        until("their screen") { oldScreen() }
     }
 
     // ---- the companion remote ----
