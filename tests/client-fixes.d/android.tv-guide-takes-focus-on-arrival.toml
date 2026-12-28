@@ -1,0 +1,9 @@
+# Closing More in full screen landed on Guide, and a guide tile that was
+# replaced when its programmes loaded left focus on nothing.
+[[fixes]]
+id = "android.tv-guide-takes-focus-on-arrival"
+commits = ["a7eb5d0f607ae08c17cc6a12011ffe7f1ea9f909"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuide.kt"
+source_anchor = 'fun keptFocus('
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvGuideTest.kt"
+test_anchor = 'fun programmesThatLoadLaterReplaceTheEmptyTileFocusWasOn() {'

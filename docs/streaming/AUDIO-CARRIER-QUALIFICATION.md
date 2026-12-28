@@ -105,6 +105,18 @@ MSE, mpv/libavformat (version).
 | muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; progressive and other players not run |
 | muxed remux | object render, `pcm_s24le` 7.1.4 (`ipcm`) | muxed HLS | TrueHD Atmos heights on a 12+ channel route (plan 3.2, rank 2b) | 48 kHz on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; other players, 9.1.6 and E-AC-3 JOC sources not run |
 
+**Who meets the open copy cells (2026-12-27).** A session that copies the
+picture keeps the muxed remux's audio answer when it falls back to the rolling
+copy, and a split start keeps the muxed copy when its own rendition cannot copy
+the track. So a player that takes TrueHD, DTS, FLAC or ALAC in fMP4 already gets
+the copy there. The open copy cells apply only to sessions that re-encode the
+picture, and to progressive TrueHD and DTS. In 1,766 real starts over 30 days,
+no Linux start (the one client that names the TrueHD and DTS entries) re-encoded
+the picture. Ten starts were progressive with TrueHD or DTS, all on Android,
+whose player claims neither entry until a receiver has qualified it.
+DTS core extraction waits for the same receipt: only a receiver that takes DTS
+but not DTS-HD MA would use it.
+
 The encoded companion reuses the split audio writer alongside projected
 video. The manager fixture compares every copied payload with FFmpeg
 demux output, checks the native clock, burns PGS into video and exercises

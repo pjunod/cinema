@@ -83,6 +83,11 @@ REQUIRED = [
     "TVConnectionNavigationTests/testSavedConnectionRecoveryReportAndRetryKeepCredentials",
     "TVConnectionNavigationTests/testAnUnreachableSavedServerCanBeLeftForAnother",
     "TVConnectionNavigationTests/testSignInCanChooseAnotherServerAndReconnectWithNativeRemote",
+    "TVFocusNavigationTests/testArrivalsInStandard",
+    "TVFocusNavigationTests/testArrivalsInMeridian",
+    "TVFocusNavigationTests/testLibraryStartsOnATitleInRowsAndGrid",
+    "TVFocusNavigationTests/testBackFromClearFiltersReachesTheToolbar",
+    "TVFocusNavigationTests/testFocusedSettingsRowIsReadableInStandard",
 ]
 
 

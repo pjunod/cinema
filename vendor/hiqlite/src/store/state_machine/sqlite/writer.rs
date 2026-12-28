@@ -168,10 +168,15 @@ fn start_snapshot_copy(
     request: SnapshotRequest,
     writer: &rusqlite::Connection,
     sm_data: &StateMachineData,
+    needs_rebuild: bool,
     runtime: &runtime::Handle,
     completion_tx: &flume::Sender<SnapshotCopyCompletion>,
 ) -> bool {
     if request.ack.is_closed() {
+        return false;
+    }
+    if needs_rebuild {
+        let _ = request.ack.send(Err(image_needs_rebuild()));
         return false;
     }
     let mut meta = sm_data.clone();
@@ -298,9 +303,19 @@ CREATE TABLE IF NOT EXISTS _metadata
         .expect("the writer owns its connection, so installing the update hook succeeds");
         mark.prime_schema_version(schema_version(&conn));
 
+        // Set once this image can no longer be trusted (Plurx patch 43).
+        let mut needs_rebuild = RebuildFlag::new(&path_lock_file);
+
         'main: loop {
             if !copy_in_flight && let Some(request) = pending_snapshot.take() {
-                copy_in_flight = start_snapshot_copy(request, &conn, &sm_data, &rt, &copy_tx);
+                copy_in_flight = start_snapshot_copy(
+                    request,
+                    &conn,
+                    &sm_data,
+                    needs_rebuild.needed,
+                    &rt,
+                    &copy_tx,
+                );
             }
             let event = flume::Selector::new()
                 .recv(&rx, WriterEvent::Request)
@@ -319,6 +334,7 @@ CREATE TABLE IF NOT EXISTS _metadata
             match req {
                 WriterRequest::Query(query) => match query {
                     Query::Execute(q) => {
+                        let previous = sm_data.last_applied_log_id;
                         sm_data.last_applied_log_id = q.last_applied_log_id;
 
                         if log_statements {
@@ -331,12 +347,21 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 Ok(stmt) => stmt,
                                 Err(err) => {
                                     error!("Preparing cached query {}: {:?}", q.sql, err);
+                                    let res = hold_entry_on_local_failure(
+                                        Err(apply_error(err, |err| {
+                                            Error::PrepareStatement(err.to_string().into())
+                                        })),
+                                        &conn,
+                                        &mut sm_data,
+                                        previous,
+                                        &mut needs_rebuild,
+                                    );
                                     publish_then_send(
                                         &mark,
                                         Some(&conn),
                                         sm_data.last_applied_log_id,
                                         q.tx,
-                                        Err(Error::PrepareStatement(err.to_string().into())),
+                                        res,
                                         WriterReply::Execute,
                                     );
                                     continue;
@@ -358,7 +383,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                                         "Error binding param on position {} to query {}: {:?}",
                                         idx, q.sql, err
                                     );
-                                    params_err = Some(Error::QueryParams(err.to_string().into()));
+                                    params_err = Some(apply_error(err, |err| {
+                                        Error::QueryParams(err.to_string().into())
+                                    }));
                                     break;
                                 }
 
@@ -366,22 +393,38 @@ CREATE TABLE IF NOT EXISTS _metadata
                             }
 
                             if let Some(err) = params_err {
+                                let res = hold_entry_on_local_failure(
+                                    Err(err),
+                                    &conn,
+                                    &mut sm_data,
+                                    previous,
+                                    &mut needs_rebuild,
+                                );
                                 publish_then_send(
                                     &mark,
                                     Some(&conn),
                                     sm_data.last_applied_log_id,
                                     q.tx,
-                                    Err(err),
+                                    res,
                                     WriterReply::Execute,
                                 );
                                 continue;
                             }
 
-                            let res = stmt.raw_execute().map_err(Error::from);
+                            let res = stmt
+                                .raw_execute()
+                                .map_err(|err| apply_error(err, Error::from));
                             mark.stages.executed(started, &stmt);
                             res
                         };
 
+                        let res = hold_entry_on_local_failure(
+                            res,
+                            &conn,
+                            &mut sm_data,
+                            previous,
+                            &mut needs_rebuild,
+                        );
                         publish_then_send(
                             &mark,
                             Some(&conn),
@@ -393,6 +436,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                     }
 
                     Query::ExecuteReturning(q) => {
+                        let previous = sm_data.last_applied_log_id;
                         sm_data.last_applied_log_id = q.last_applied_log_id;
 
                         if log_statements {
@@ -405,12 +449,21 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 Ok(stmt) => stmt,
                                 Err(err) => {
                                     error!("Preparing cached query {}: {:?}", q.sql, err);
+                                    let res = hold_entry_on_local_failure(
+                                        Err(apply_error(err, |err| {
+                                            Error::PrepareStatement(err.to_string().into())
+                                        })),
+                                        &conn,
+                                        &mut sm_data,
+                                        previous,
+                                        &mut needs_rebuild,
+                                    );
                                     publish_then_send(
                                         &mark,
                                         Some(&conn),
                                         sm_data.last_applied_log_id,
                                         q.tx,
-                                        Err(Error::PrepareStatement(err.to_string().into())),
+                                        res,
                                         WriterReply::ExecuteReturning,
                                     );
                                     continue;
@@ -448,7 +501,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                                         "Error binding param on position {} to query {}: {:?}",
                                         idx, q.sql, err
                                     );
-                                    params_err = Some(Error::QueryParams(err.to_string().into()));
+                                    params_err = Some(apply_error(err, |err| {
+                                        Error::QueryParams(err.to_string().into())
+                                    }));
                                     break;
                                 }
 
@@ -456,12 +511,19 @@ CREATE TABLE IF NOT EXISTS _metadata
                             }
 
                             if let Some(err) = params_err {
+                                let res = hold_entry_on_local_failure(
+                                    Err(err),
+                                    &conn,
+                                    &mut sm_data,
+                                    previous,
+                                    &mut needs_rebuild,
+                                );
                                 publish_then_send(
                                     &mark,
                                     Some(&conn),
                                     sm_data.last_applied_log_id,
                                     q.tx,
-                                    Err(err),
+                                    res,
                                     WriterReply::ExecuteReturning,
                                 );
                                 continue;
@@ -469,12 +531,17 @@ CREATE TABLE IF NOT EXISTS _metadata
 
                             let mut rows = stmt.raw_query();
                             let mut res = Vec::new();
+                            let mut local_failure = None;
                             loop {
                                 match rows.next() {
                                     Ok(Some(row)) => {
                                         res.push(Ok(RowOwned::from_row_column(row, &columns)));
                                     }
                                     Ok(None) => {
+                                        break;
+                                    }
+                                    Err(err) if local_failure_kind(&err).is_some() => {
+                                        local_failure = Some(apply_error(err, Error::from));
                                         break;
                                     }
                                     Err(err) => {
@@ -486,9 +553,19 @@ CREATE TABLE IF NOT EXISTS _metadata
                             drop(rows);
                             mark.stages.executed(started, &stmt);
 
-                            Ok(res)
+                            match local_failure {
+                                Some(err) => Err(err),
+                                None => Ok(res),
+                            }
                         };
 
+                        let res = hold_entry_on_local_failure(
+                            res,
+                            &conn,
+                            &mut sm_data,
+                            previous,
+                            &mut needs_rebuild,
+                        );
                         publish_then_send(
                             &mark,
                             Some(&conn),
@@ -506,12 +583,22 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 .iter()
                                 .any(|query| query.sql.as_ref() == hold.exact_statement)
                         });
+                        let previous = sm_data.last_applied_log_id;
                         sm_data.last_applied_log_id = req.last_applied_log_id;
 
                         let txn = match conn.transaction() {
                             Ok(txn) => txn,
                             Err(err) => {
                                 error!("Opening database transaction: {err:?}");
+                                let err = apply_error(err, |err| {
+                                    Error::Transaction(err.to_string().into())
+                                });
+                                note_local_failure(
+                                    &err,
+                                    &mut sm_data,
+                                    previous,
+                                    &mut needs_rebuild,
+                                );
                                 // No statement ran, so the schema cannot have moved;
                                 // the failed open still borrows `conn` here.
                                 publish_then_send(
@@ -519,7 +606,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     None,
                                     sm_data.last_applied_log_id,
                                     req.tx,
-                                    Err(Error::Transaction(err.to_string().into())),
+                                    Err(err),
                                     WriterReply::Transaction,
                                 );
                                 continue;
@@ -545,9 +632,11 @@ CREATE TABLE IF NOT EXISTS _metadata
                             let mut stmt = match txn.prepare_cached(sql.as_ref()) {
                                 Ok(stmt) => stmt,
                                 Err(err) => {
-                                    let err = format!("Preparing cached query {sql}: {err:?}");
-                                    query_err =
-                                        Some(Error::PrepareStatement(err.to_string().into()));
+                                    query_err = Some(apply_error(err, |err| {
+                                        Error::PrepareStatement(
+                                            format!("Preparing cached query {sql}: {err:?}").into(),
+                                        )
+                                    }));
                                     break;
                                 }
                             };
@@ -567,12 +656,15 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 match param.into_sql_txn_ctx(ctx) {
                                     Ok(param) => {
                                         if let Err(err) = stmt.raw_bind_parameter(idx, param) {
-                                            let err = format!(
-                                                "Error binding param on position {idx} to query \
-                                                {sql}: {err:?}"
-                                            );
-                                            query_err =
-                                                Some(Error::QueryParams(err.to_string().into()));
+                                            query_err = Some(apply_error(err, |err| {
+                                                Error::QueryParams(
+                                                    format!(
+                                                        "Error binding param on position {idx} \
+                                                        to query {sql}: {err:?}"
+                                                    )
+                                                    .into(),
+                                                )
+                                            }));
                                             break 'outer;
                                         }
                                     }
@@ -590,7 +682,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                             if column_count > 0 {
                                 // the statement is potentially "observable", because it returns columns.
                                 let mut rows = stmt.raw_query();
-                                match rows.next().map_err(Error::from) {
+                                match rows.next() {
                                     Ok(Some(row)) => {
                                         let mut row_count = 1;
 
@@ -601,7 +693,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                                         }
 
                                         'remaining_rows: loop {
-                                            match rows.next().map_err(Error::from) {
+                                            match rows.next() {
                                                 Ok(Some(_)) => {
                                                     row_count += 1;
                                                 }
@@ -609,9 +701,8 @@ CREATE TABLE IF NOT EXISTS _metadata
                                                     break 'remaining_rows;
                                                 }
                                                 Err(err) => {
-                                                    query_err = Some(Error::Transaction(
-                                                        err.to_string().into(),
-                                                    ));
+                                                    query_err =
+                                                        Some(apply_error(err, transaction_error));
                                                     break 'remaining_rows;
                                                 }
                                             }
@@ -625,8 +716,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                                         results.push(Ok(0));
                                     }
                                     Err(err) => {
-                                        query_err =
-                                            Some(Error::Transaction(err.to_string().into()));
+                                        query_err = Some(apply_error(err, transaction_error));
                                     }
                                 }
                             } else {
@@ -638,9 +728,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     Err(err) => {
                                         layout_guard_failed = exact_layout_guard
                                             && is_source_layout_check_failure(&err);
-                                        let err = Error::from(err);
-                                        query_err =
-                                            Some(Error::Transaction(err.to_string().into()));
+                                        query_err = Some(apply_error(err, transaction_error));
                                     }
                                 }
                             };
@@ -654,6 +742,9 @@ CREATE TABLE IF NOT EXISTS _metadata
                         if let Some(err) = query_err {
                             let rollback_succeeded = match txn.rollback() {
                                 Ok(()) => true,
+                                // SQLite already rolled back by itself, as it
+                                // does for a full disk.
+                                Err(_) if conn.is_autocommit() => false,
                                 Err(e) => {
                                     error!("Error during txn rollback: {:?}", e);
                                     false
@@ -664,12 +755,19 @@ CREATE TABLE IF NOT EXISTS _metadata
                                 layout_guard_failed,
                                 rollback_succeeded,
                             );
+                            let res = hold_entry_on_local_failure(
+                                Err(err),
+                                &conn,
+                                &mut sm_data,
+                                previous,
+                                &mut needs_rebuild,
+                            );
                             publish_then_send(
                                 &mark,
                                 Some(&conn),
                                 sm_data.last_applied_log_id,
                                 req.tx,
-                                Err(err),
+                                res,
                                 WriterReply::Transaction,
                             );
                         } else {
@@ -695,12 +793,21 @@ CREATE TABLE IF NOT EXISTS _metadata
                                     );
                                 }
                                 Err(err) => {
+                                    let res = hold_entry_on_local_failure(
+                                        Err(apply_error(err, |err| {
+                                            Error::Transaction(err.to_string().into())
+                                        })),
+                                        &conn,
+                                        &mut sm_data,
+                                        previous,
+                                        &mut needs_rebuild,
+                                    );
                                     publish_then_send(
                                         &mark,
                                         Some(&conn),
                                         sm_data.last_applied_log_id,
                                         req.tx,
-                                        Err(Error::Transaction(err.to_string().into())),
+                                        res,
                                         WriterReply::Transaction,
                                     );
                                 }
@@ -709,12 +816,14 @@ CREATE TABLE IF NOT EXISTS _metadata
                     }
 
                     Query::Batch(req) => {
+                        let previous = sm_data.last_applied_log_id;
                         sm_data.last_applied_log_id = req.last_applied_log_id;
 
                         if log_statements {
                             info!("Query::Batch:\n{}", req.sql);
                         }
 
+                        let before = image_change_marks(&conn);
                         let mut batch = Batch::new(&conn, req.sql.as_ref());
                         // we can at least assume 2 statements in a batch execute
                         let mut res = Vec::with_capacity(2);
@@ -723,10 +832,18 @@ CREATE TABLE IF NOT EXISTS _metadata
 
                         loop {
                             match batch.next() {
-                                Ok(Some(mut stmt)) => {
-                                    res.push(stmt.execute([]).map_err(Error::from));
-                                }
+                                Ok(Some(mut stmt)) => match stmt.execute([]) {
+                                    Err(e) if local_failure_kind(&e).is_some() => {
+                                        err = Some(apply_error(e, Error::from));
+                                        break;
+                                    }
+                                    done => res.push(done.map_err(Error::from)),
+                                },
                                 Ok(None) => break,
+                                Err(e) if local_failure_kind(&e).is_some() => {
+                                    err = Some(apply_error(e, Error::from));
+                                    break;
+                                }
                                 Err(e) => {
                                     err = Some(Error::Sqlite(e.to_string().into()));
                                     break;
@@ -734,16 +851,31 @@ CREATE TABLE IF NOT EXISTS _metadata
                             }
                         }
 
+                        let unchanged = before.is_some() && before == image_change_marks(&conn);
+                        // A statement is atomic, so a failure of the first one
+                        // changed nothing even when the marks moved, as they do
+                        // for the index writes FTS5 rolls back.
+                        let retryable = unchanged || res.is_empty();
+                        let err = err.map(|err| batch_local_failure(err, retryable));
                         // DDL and table rebuilds travel here; the hook reports
                         // them under a temporary name or not at all.
-                        mark.note_every_table();
+                        if !unchanged {
+                            mark.note_every_table();
+                        }
                         if let Some(err) = err {
+                            let res = hold_entry_on_local_failure(
+                                Err(err),
+                                &conn,
+                                &mut sm_data,
+                                previous,
+                                &mut needs_rebuild,
+                            );
                             publish_then_send(
                                 &mark,
                                 Some(&conn),
                                 sm_data.last_applied_log_id,
                                 req.tx,
-                                Err(err),
+                                res,
                                 WriterReply::Batch,
                             );
                         } else {
@@ -760,6 +892,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                 },
 
                 WriterRequest::Migrate(req) => {
+                    let previous = sm_data.last_applied_log_id;
                     sm_data.last_applied_log_id = req.last_applied_log_id;
 
                     // TODO should be maybe always panic if migrations throw an error?
@@ -770,6 +903,15 @@ CREATE TABLE IF NOT EXISTS _metadata
                         error!("Error during 'PRAGMA optimize': {}", err);
                     }
 
+                    // Each migration is one transaction and is recorded in
+                    // `_migrations`, so a held set resumes where it stopped.
+                    let res = hold_entry_on_local_failure(
+                        res,
+                        &conn,
+                        &mut sm_data,
+                        previous,
+                        &mut needs_rebuild,
+                    );
                     publish_then_send(
                         &mark,
                         Some(&conn),
@@ -801,7 +943,14 @@ CREATE TABLE IF NOT EXISTS _metadata
                         }
                         continue;
                     }
-                    copy_in_flight = start_snapshot_copy(request, &conn, &sm_data, &rt, &copy_tx);
+                    copy_in_flight = start_snapshot_copy(
+                        request,
+                        &conn,
+                        &sm_data,
+                        needs_rebuild.needed,
+                        &rt,
+                        &copy_tx,
+                    );
                 }
 
                 WriterRequest::SnapshotApply((path, ack)) => {
@@ -848,6 +997,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                             match metadata {
                                 Ok(metadata) => {
                                     sm_data = metadata;
+                                    needs_rebuild.needed = false;
                                     info!(
                                         "Snapshot restore finished after {} ms",
                                         start.elapsed().as_millis()
@@ -1054,14 +1204,36 @@ CREATE TABLE IF NOT EXISTS _metadata
             complete_snapshot_copy(completion, &mut sm_data, &conn);
         }
         if let Some(request) = pending_snapshot
-            && start_snapshot_copy(request, &conn, &sm_data, &rt, &copy_tx)
+            && start_snapshot_copy(
+                request,
+                &conn,
+                &sm_data,
+                needs_rebuild.needed,
+                &rt,
+                &copy_tx,
+            )
             && let Ok(completion) = copy_rx.recv()
         {
             complete_snapshot_copy(completion, &mut sm_data, &conn);
         }
 
         // make sure metadata is persisted before shutting down
-        persist_metadata(&conn, &sm_data).expect("Error persisting metadata");
+        if needs_rebuild.needed {
+            error!(
+                "This node's database is damaged or half-applied: keeping the lock file, so \
+                 the next start rebuilds it from the snapshot and the log"
+            );
+        } else if let Err(error) = persist_metadata(&conn, &sm_data) {
+            // The rows are ahead of the index recorded beside them, so a start
+            // that trusted this index would apply entries twice. The rows are
+            // whole, so the image is not condemned.
+            error!(
+                ?error,
+                "This node's storage refuses the applied index: keeping the lock file, so the \
+                 next start rebuilds the database from the snapshot and the log"
+            );
+            needs_rebuild.needed = true;
+        }
 
         if let Err(err) = conn.execute("PRAGMA optimize", []) {
             error!("Error during 'PRAGMA optimize': {}", err);
@@ -1071,11 +1243,16 @@ CREATE TABLE IF NOT EXISTS _metadata
         // SQLite (including its final checkpoint), then disconnect requests.
         // A failed close drops the ACK so retained startup stays failclosed.
         if let Err((conn, error)) = conn.close() {
-            error!(?error, "SQL writer connection close failed; no shutdown ACK");
+            error!(
+                ?error,
+                "SQL writer connection close failed; no shutdown ACK"
+            );
             drop(conn);
             return;
         }
-        if let Err(error) = StateMachineSqlite::remove_lock_file(&path_lock_file) {
+        if !needs_rebuild.needed
+            && let Err(error) = StateMachineSqlite::remove_lock_file(&path_lock_file)
+        {
             error!(?error, "SQL writer lock removal failed; no shutdown ACK");
             return;
         }
@@ -1087,6 +1264,178 @@ CREATE TABLE IF NOT EXISTS _metadata
     });
 
     tx
+}
+
+/// Plurx patch 43: why this node, and not the entry, failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalFailure {
+    /// The statement had no effect and can run again: a full disk, an I/O
+    /// error, no memory.
+    Retry,
+    /// The database file itself is damaged: only a rebuild helps.
+    Rebuild,
+}
+
+/// Whether SQLite failed because of this node's storage or memory. Every other
+/// failure (a constraint, a missing table, a type) is a property of the entry
+/// and the replicated rows, so every node reaches the same one and moves on.
+///
+/// `SQLITE_LOCKED` is a conflict inside this one connection, and FTS5 reports
+/// a damaged index, which is replicated content, as `SQLITE_CORRUPT_VTAB`: both
+/// can be the same on every node, where holding the entry would stop them all.
+fn local_failure_kind(error: &rusqlite::Error) -> Option<LocalFailure> {
+    use rusqlite::ErrorCode;
+    let rusqlite::Error::SqliteFailure(failure, _) = error else {
+        return None;
+    };
+    match failure.code {
+        ErrorCode::DiskFull
+        | ErrorCode::SystemIoFailure
+        | ErrorCode::OutOfMemory
+        | ErrorCode::CannotOpen
+        | ErrorCode::DatabaseBusy
+        | ErrorCode::FileLockingProtocolFailed
+        | ErrorCode::PermissionDenied
+        | ErrorCode::ReadOnly
+        | ErrorCode::OperationInterrupted => Some(LocalFailure::Retry),
+        ErrorCode::DatabaseCorrupt
+            if failure.extended_code != rusqlite::ffi::SQLITE_CORRUPT_VTAB =>
+        {
+            Some(LocalFailure::Rebuild)
+        }
+        ErrorCode::NotADatabase => Some(LocalFailure::Rebuild),
+        _ => None,
+    }
+}
+
+/// An apply error that keeps the one distinction the state machine acts on;
+/// `otherwise` words a failure every node shares.
+fn apply_error(error: rusqlite::Error, otherwise: impl FnOnce(rusqlite::Error) -> Error) -> Error {
+    match local_failure_kind(&error) {
+        Some(kind) => Error::LocalStorage {
+            message: error.to_string(),
+            rebuild: kind == LocalFailure::Rebuild,
+        },
+        None => otherwise(error),
+    }
+}
+
+fn transaction_error(error: rusqlite::Error) -> Error {
+    Error::Transaction(Error::from(error).to_string().into())
+}
+
+fn migration_error(error: rusqlite::Error) -> Error {
+    apply_error(error, Error::from)
+}
+
+/// What moves when a statement changes this image: the rows this connection
+/// has changed, and the schema cookie. `None` when they cannot be read.
+fn image_change_marks(conn: &rusqlite::Connection) -> Option<(u64, i64)> {
+    Some((conn.total_changes(), schema_version(conn)?))
+}
+
+/// A batch commits statement by statement, so it can run again only while
+/// none of its statements has changed the image.
+fn batch_local_failure(error: Error, retryable: bool) -> Error {
+    match error {
+        Error::LocalStorage { message, rebuild } => Error::LocalStorage {
+            message,
+            rebuild: rebuild || !retryable,
+        },
+        error => error,
+    }
+}
+
+/// Set once this image must not be trusted, copied or closed as clean.
+///
+/// The lock file alone says "this node crashed", and an embedder may then keep
+/// the image, as Plurx does for a sole voter. A damaged or half-applied image
+/// is condemned with a second file beside the lock, before anyone learns of
+/// the failure. It stays until a clean stop, so a crash during the rebuild
+/// does not make the partial result look whole.
+struct RebuildFlag {
+    needed: bool,
+    path_lock_file: String,
+}
+
+impl RebuildFlag {
+    fn new(path_lock_file: &str) -> Self {
+        Self {
+            needed: false,
+            path_lock_file: path_lock_file.to_owned(),
+        }
+    }
+
+    fn condemn(&mut self) {
+        self.needed = true;
+        let path = StateMachineSqlite::path_condemned(&self.path_lock_file);
+        // A link needs no block of its own, so it works on a full disk.
+        let marked = match std::fs::hard_link(&self.path_lock_file, &path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => std::fs::File::create(&path).map(|_| ()),
+            Ok(()) => Ok(()),
+        };
+        // Best effort: a power cut must not keep the lock and lose the mark.
+        #[cfg(unix)]
+        if let Some(directory) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::File::open(directory).and_then(|directory| directory.sync_all());
+        }
+        if let Err(error) = marked {
+            error!(
+                ?error,
+                path, "cannot mark this node's database for a rebuild"
+            );
+        }
+    }
+}
+
+/// Put the applied index back when this node failed to apply the entry.
+/// Claiming it would leave this replica different from the others for good,
+/// with no lag to show for it.
+fn note_local_failure(
+    error: &Error,
+    sm_data: &mut StateMachineData,
+    previous: Option<LogId<NodeId>>,
+    needs_rebuild: &mut RebuildFlag,
+) {
+    if let Error::LocalStorage { rebuild, .. } = error {
+        sm_data.last_applied_log_id = previous;
+        if *rebuild {
+            needs_rebuild.condemn();
+        }
+    }
+}
+
+/// [`note_local_failure`] for an arm that ran something: a transaction this
+/// connection cannot leave makes the image unusable too.
+fn hold_entry_on_local_failure<T>(
+    result: Result<T, Error>,
+    conn: &rusqlite::Connection,
+    sm_data: &mut StateMachineData,
+    previous: Option<LogId<NodeId>>,
+    needs_rebuild: &mut RebuildFlag,
+) -> Result<T, Error> {
+    let result = result.map_err(|error| match error {
+        Error::LocalStorage { message, rebuild } => Error::LocalStorage {
+            message,
+            rebuild: rebuild || !conn.is_autocommit(),
+        },
+        error => error,
+    });
+    if let Err(error) = &result {
+        note_local_failure(error, sm_data, previous, needs_rebuild);
+    }
+    result
+}
+
+fn image_needs_rebuild() -> StorageError<NodeId> {
+    let error = std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "this node's database must be rebuilt before it can be copied",
+    );
+    StorageError::IO {
+        source: StorageIOError::read_state_machine(&error),
+    }
 }
 
 /// Publish what this entry applied, then reply. Every arm that applies a log
@@ -1468,7 +1817,7 @@ fn migrate(conn: &mut rusqlite::Connection, mut migrations: Vec<Migration>) -> R
         }
         last_applied = migration.id;
 
-        let txn = conn.transaction()?;
+        let txn = conn.transaction().map_err(migration_error)?;
         apply_migration(txn, migration)?;
     }
 
@@ -1490,7 +1839,8 @@ fn create_migrations_table(conn: &rusqlite::Connection) -> Result<(), Error> {
     )
     "#,
         [],
-    )?;
+    )
+    .map_err(migration_error)?;
 
     Ok(())
 }
@@ -1512,11 +1862,15 @@ fn last_applied_migration(
 
     if first_id > 1 {
         // double check, that we actually have the correct amount of migrations already applied.
-        let mut stmt = conn.prepare("SELECT COUNT(*) AS count FROM _migrations WHERE id < $1")?;
-        let count: u32 = stmt.query_row([first_id], |row| {
-            let count: u32 = row.get("count")?;
-            Ok(count)
-        })?;
+        let mut stmt = conn
+            .prepare("SELECT COUNT(*) AS count FROM _migrations WHERE id < $1")
+            .map_err(migration_error)?;
+        let count: u32 = stmt
+            .query_row([first_id], |row| {
+                let count: u32 = row.get("count")?;
+                Ok(count)
+            })
+            .map_err(migration_error)?;
         if count < first_id - 1 {
             panic!(
                 "Received optimized migrations starting at id '{first_id}' but found only \
@@ -1525,7 +1879,9 @@ fn last_applied_migration(
         }
     }
 
-    let mut stmt = conn.prepare("SELECT * FROM _migrations WHERE id >= $1 ORDER BY id ASC")?;
+    let mut stmt = conn
+        .prepare("SELECT * FROM _migrations WHERE id >= $1 ORDER BY id ASC")
+        .map_err(migration_error)?;
     let already_applied: Vec<AppliedMigration> = stmt
         .query_map([first_id], |row| {
             Ok(AppliedMigration {
@@ -1534,9 +1890,10 @@ fn last_applied_migration(
                 ts: row.get(2)?,
                 hash: row.get(3)?,
             })
-        })?
-        .map(|r| r.expect("_migrations table corrupted"))
-        .collect();
+        })
+        .map_err(migration_error)?
+        .collect::<Result<_, _>>()
+        .map_err(migration_error)?;
 
     // We can safely set the last_applied here because we checked it would have thrown an error
     // earlier otherwise already.
@@ -1592,26 +1949,29 @@ fn apply_migration(txn: rusqlite::Transaction, migration: Migration) -> Result<(
     let sql = String::from_utf8_lossy(&migration.content);
     let mut batch = Batch::new(&txn, &sql);
 
-    while let Some(mut stmt) = batch.next()? {
-        stmt.execute([])?;
+    while let Some(mut stmt) = batch.next().map_err(migration_error)? {
+        stmt.execute([]).map_err(migration_error)?;
     }
 
     {
-        let mut stmt = txn.prepare(
-            r#"
+        let mut stmt = txn
+            .prepare(
+                r#"
         INSERT INTO _migrations (id, name, ts, hash)
         VALUES ($1, $2, $3, $4)
         "#,
-        )?;
+            )
+            .map_err(migration_error)?;
         stmt.execute((
             migration.id,
             migration.name,
             Utc::now().timestamp(),
             migration.hash,
-        ))?;
+        ))
+        .map_err(migration_error)?;
     }
 
-    txn.commit()?;
+    txn.commit().map_err(migration_error)?;
     Ok(())
 }
 

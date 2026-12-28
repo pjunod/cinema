@@ -2878,6 +2878,20 @@ mod tests {
                     assert_eq!(child, expected[column], "{name} beside an encoded picture");
                 } else {
                     assert_eq!(sent, expected[column], "{name} on {route:?}: {delivery:?}");
+                    // A route that encodes what the client could take says
+                    // that its own packager is what refuses the copy.
+                    let takes = caps.audio.contains(&selected.codec);
+                    if route != AudioRoute::SplitAudio && takes && delivery.transcodes() {
+                        let refusal = super::super::carrier::refusal_reason(
+                            route.packager(),
+                            &selected.codec,
+                        )
+                        .expect("only a refused carrier may differ");
+                        assert!(
+                            delivery.reason.starts_with(&refusal),
+                            "{name} on {route:?}: {delivery:?}"
+                        );
+                    }
                     // Where the other routes encode, they encode one recipe.
                     if delivery.transcodes() && route != AudioRoute::SplitAudio {
                         assert!(

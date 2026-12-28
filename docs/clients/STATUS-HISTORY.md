@@ -12,6 +12,10 @@ describes the state on the day it was written, and
 merged-pull-request rule it held in `STATUS.md`.
 
 
+## 2026-12-26 · TV focus faults the shared screens had
+
+- **2026-12-26 · TV focus faults the shared screens had:** Claude (E-0A5D704194). The eight focus leads and the Settings contrast lead were walked on an emulator and a simulator; what reproduced is fixed. Next: a pass on television hardware. [Results](../clients/MARQUEE-TV-FOCUS-MAPS.md#3-leads-checked-with-a-remote).
+
 ## 2026-11-17 · Web prepared-switch ownership
 
 - **2026-11-17 · Web prepared-switch ownership:** owner GPT. New Moon's exposed

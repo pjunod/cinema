@@ -827,7 +827,13 @@ pub(in crate::http) fn note_first_frame(state: &AppState, user_id: i64, session_
 /// is never sent for a resume, a seek, or a stall recovery, so a session that
 /// began any of those ways would otherwise never be offered its upgrade.
 pub(in crate::http) fn note_rendering(state: &AppState, route: &MediaSessionRoute) {
-    if route.owner_node_id != state.node_id || route.state != "active" {
+    // A draining predecessor still answers, and its last exchange reports a
+    // picture, but the viewer is on its successor: an upgrade started for it
+    // would spend the reconstruction slot on a session about to end.
+    if route.owner_node_id != state.node_id
+        || route.state != "active"
+        || route.drain_deadline_ms.is_some()
+    {
         return;
     }
     // A viewer still waiting on its title's measurement keeps that scan's
