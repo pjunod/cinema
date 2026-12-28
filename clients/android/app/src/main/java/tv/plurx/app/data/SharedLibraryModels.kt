@@ -10,6 +10,8 @@ internal data class SharedLibraryIdentity(val import_id: String, val server_id: 
     fun validate() = reference("0").validate()
     fun contains(reference: SharedPlaybackReference) = this.reference(reference.item_id) == reference
 }
+/** The library this title is in. */
+internal val SharedPlaybackReference.library get() = SharedLibraryIdentity(import_id, server_id, catalogue_epoch, library_id)
 @Serializable
 internal data class SharedLibraryAssignment(val import_id: String, val server_id: String, val catalogue_epoch: String,
     val library_id: String, val source_name: String, val availability: String) {

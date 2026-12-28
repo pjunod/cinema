@@ -133,15 +133,18 @@ internal class SharedLibraryClient private constructor(private val auth: Session
         return children(library, next, "episode").firstOrNull()
     }
 
-    /** One parent's children of [kind], in the order B pages them, bounded. */
-    private suspend fun children(library: SharedLibraryIdentity, parent: SharedPlaybackReference, kind: String): List<SharedPlaybackReference> {
-        val rows = mutableListOf<SharedPlaybackReference>()
+    private suspend fun children(library: SharedLibraryIdentity, parent: SharedPlaybackReference, kind: String): List<SharedPlaybackReference> =
+        children(library, parent).filter { it.kind == kind }.map { it.reference }
+
+    /** One parent's children, in the order B pages them, bounded. */
+    suspend fun children(library: SharedLibraryIdentity, parent: SharedPlaybackReference): List<SharedLibraryItem> {
+        val rows = linkedMapOf<SharedPlaybackReference, SharedLibraryItem>()
         var cursor: String? = null
         val seen = mutableSetOf<String>()
         repeat(MAX_CHILD_PAGES) {
             val page = page(library, parent, cursor = cursor)
-            page.items.filter { it.kind == kind && it.reference !in rows }.forEach { rows += it.reference }
-            cursor = page.next_cursor ?: return rows
+            page.items.forEach { if (it.reference !in rows) rows[it.reference] = it }
+            cursor = page.next_cursor ?: return rows.values.toList()
             require(seen.add(cursor!!)) { "Shared children unavailable" }
         }
         error("Shared season unavailable")

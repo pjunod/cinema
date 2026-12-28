@@ -86,6 +86,7 @@ import tv.plurx.app.data.Picture
 import tv.plurx.app.data.BingeBadge
 import tv.plurx.app.data.bingeBadge
 import tv.plurx.app.data.ReadingState
+import tv.plurx.app.data.SharedItems
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFactChip
@@ -147,6 +148,7 @@ fun DetailScreen(
     onMakeChannel: (Item) -> Unit,
     onBack: () -> Unit,
 ) {
+    if (SharedItems.isShared(itemId)) { SharedDetailScreen(vm, itemId, onOpenItem, onBack); return }
     var refresh by remember(itemId) { mutableIntStateOf(0) }
     val touch = LocalEncoreTouch.current
     // Encore on touch comes back to the page as it was left and refreshes it in place.
@@ -226,6 +228,8 @@ internal fun DetailContent(
     onBack: () -> Unit,
     /** Whether which episode Play means is still being asked. */
     seriesPending: Boolean = false,
+    /** Set for a title from another server, which only Encore's pages draw. */
+    shared: SharedPage? = null,
 ) {
     val meridian = layout == tv.plurx.app.data.ViewerLayout.Meridian
     val marquee = layout.marqueeFamily
@@ -251,7 +255,7 @@ internal fun DetailContent(
     var siblings by rememberEntryPresentation("detail:siblings", item.id) { mutableStateOf<List<Item>?>(null) }
     if (encoreTv) LaunchedEffect(detail) {
         val season = item.parent_id?.takeIf { item.kind == "episode" }
-        val found = season?.let { id -> catchingUnlessCancelled { vm.itemDetail(id) }.getOrNull()?.children?.filter { it.kind == "episode" } }
+        val found = season?.let { id -> catchingUnlessCancelled { vm.titleChildren(id) }.getOrNull()?.filter { it.kind == "episode" } }
         siblings = found ?: siblings.orEmpty()
     }
     // The viewer's pre-play track choice, per file, for this item only. Keyed
@@ -269,7 +273,8 @@ internal fun DetailContent(
     val remoteNavigation = LocalRemoteNavigation.current
     val remoteScope = LocalRemoteScope.current
     val remotePlayToken = remember(remoteScope) { java.util.UUID.randomUUID().toString() }
-    SideEffect {
+    // The companion names a title by this server's id, which a shared one does not have.
+    if (shared == null) SideEffect {
         remoteNavigation?.registerPlayItem(remoteScope, remotePlayToken) { requested ->
             when {
                 requested != item.id -> RemoteOutcome.Unsupported
@@ -325,10 +330,11 @@ internal fun DetailContent(
     )
     if (!touch) RemoteOrder(if (encoreTv) encoreDetailKeys(
         actions = detailActionKeys(
-            marquee = true, play = seriesPlayback != null || best != null && item.isPlayable, startOver = canResume && best != null && item.isPlayable,
+            marquee = true, play = seriesPlayback != null || best != null && item.isPlayable || shared?.notice != null,
+            startOver = canResume && best != null && item.isPlayable && shared?.notice == null,
             lists = annotations != null, binge = bingeKeys.takeIf { binge?.context?.kind == "episode" }.orEmpty(), bingeIsStrip = false, back = false,
-        ) - "detail:favorite",
-        selection = best != null && item.isPlayableVideo, strip = bingeKeys.takeUnless { binge?.context?.kind == "episode" }.orEmpty(),
+        ) - "detail:favorite" + listOfNotNull("detail:watched".takeIf { shared?.canMark == true }),
+        selection = best != null && item.isPlayableVideo && shared?.notice == null, strip = bingeKeys.takeUnless { binge?.context?.kind == "episode" }.orEmpty(),
         detail = detail, siblings = siblings.orEmpty(),
     ) else remoteKeys) { key ->
         // Encore's page scrolls to whatever takes focus; its rows find their own cards.
@@ -622,7 +628,17 @@ internal fun DetailContent(
             file != null && item.isPlayable -> ({ play(file, if (!canResume) 0L else if (item.isAudiobook) audiobookLocalPosition(resumeMs, file.part_offset_ms) else resumeMs) })
             else -> null
         }
-        val onStartOver: (() -> Unit)? = if (canResume && first != null && item.isPlayable) ({ play(first, 0L) }) else null
+        val onStartOver: (() -> Unit)? = if (canResume && first != null && item.isPlayable && shared?.notice == null) ({ play(first, 0L) }) else null
+        // The same starts, as the companion remote asks for them from a page of another server's title.
+        val remoteStart: ((Boolean) -> RemoteDeferredEffect?)? = shared?.takeIf { it.notice == null }?.let { page ->
+            { fromStart ->
+                when {
+                    seriesPlayback != null -> seriesPlayback.playback.let { page.remotePlay(it.itemId, it.fileId, if (fromStart) 0L else it.startMs, PreplayTracks.NONE) }
+                    file != null && item.isPlayable -> page.remotePlay(item.id, file.id, if (fromStart || !canResume) 0L else resumeMs, trackChoices[file.id] ?: PreplayTracks.NONE)
+                    else -> null
+                }
+            }
+        }
         val media: (@Composable () -> Unit)? = if (item.isPlayableVideo || detail.files.isEmpty()) null else ({ MediaInfo() })
         if (touch) {
             // A book is read here, and nowhere else in Encore.
@@ -644,7 +660,7 @@ internal fun DetailContent(
                 onStartOver = onStartOver ?: seriesPlayback?.playback?.takeIf { it.startMs > 0 }?.let { ({ onPlay(it.itemId, it.fileId, 0L, PreplayTracks.NONE) }) },
                 onOpenItem = onOpenItem, onPlayEpisode = ::playEpisode, startingEpisodeId = startingEpisodeId,
                 onMakeChannel = onMakeChannel, onReload = onWatchedChanged, onBack = onBack,
-                split = split, tabletop = tabletop, media = media, modifier = paneNodeModifier,
+                split = split, tabletop = tabletop, media = media, modifier = paneNodeModifier, shared = shared, remoteStart = remoteStart,
             )
             return
         }
@@ -658,7 +674,7 @@ internal fun DetailContent(
             binge = binge, primaryFocus = primaryFocus,
             onPrimary = onPrimary, onStartOver = onStartOver,
             onOpenItem = onOpenItem, onReload = onWatchedChanged,
-            media = media,
+            media = media, shared = shared, remoteStart = remoteStart,
         )
         return
     }

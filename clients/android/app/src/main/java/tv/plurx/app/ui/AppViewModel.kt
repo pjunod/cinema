@@ -1666,14 +1666,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun seriesPlayback(detail: ItemDetail): EpisodePlaybackTarget? = when (detail.item.kind) {
         "season" -> playableEpisode(orderedEpisodeCandidates(detail.children))
         "show" -> {
-            val children = detail.children
+            // Another server does not say how much of a season is watched. Its episodes do.
+            val read = if (detail.item.shared != null) sharedSeasons(detail.children) else emptyMap()
+            val children = detail.children.map { season -> read[season.id]?.let { season.copy(rollup = watchedOf(it)) } ?: season }
             val seasons = orderedSeasonCandidates(children)
             if (seasons.isEmpty()) {
                 playableEpisode(directShowEpisodeCandidates(children))
             } else {
                 var target: EpisodePlaybackTarget? = null
                 for (season in seasons) {
-                    target = playableEpisode(orderedEpisodeCandidates(itemDetail(season.id).children))
+                    target = playableEpisode(orderedEpisodeCandidates(read[season.id] ?: itemDetail(season.id).children))
                     if (target != null) break
                 }
                 target
@@ -1699,7 +1701,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun playableEpisode(episodes: List<Item>): EpisodePlaybackTarget? {
         for (episode in episodes) {
-            val detail = itemDetail(episode.id)
+            val detail = if (episode.shared != null) sharedEpisode(episode.id) else itemDetail(episode.id)
             val file = detail.files.firstOrNull { it.available } ?: continue
             val positionMs = detail.item.watch?.position_ms ?: episode.watch?.position_ms ?: 0L
             val durationMs = file.duration_ms ?: detail.item.runtime_ms ?: episode.runtime_ms

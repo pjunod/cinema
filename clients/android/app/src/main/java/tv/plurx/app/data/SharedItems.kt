@@ -29,7 +29,7 @@ class SharedLink internal constructor(
     /** Null for a title known only as another's season or show. */
     internal val artwork: SharedArtworkSubject?,
 ) {
-    internal val library get() = SharedLibraryIdentity(reference.import_id, reference.server_id, reference.catalogue_epoch, reference.library_id)
+    internal val library get() = reference.library
 
     override fun equals(other: Any?) = other is SharedLink && other.reference == reference && other.serverName == serverName && other.artwork === artwork
     override fun hashCode() = 31 * reference.hashCode() + serverName.hashCode()
