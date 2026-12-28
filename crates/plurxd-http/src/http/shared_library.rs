@@ -1610,6 +1610,23 @@ fn shared_item(
     }
     value
 }
+/// Adds an episode's series title under the name Local episodes use, and the
+/// show it came from to the tuples the reply must prove.
+fn name_series(
+    value: &mut Value,
+    episode: &SourceId,
+    titles: &crate::sharing::series_titles::SeriesTitles,
+    tuples: &mut Vec<(SourceId, SourceId)>,
+) {
+    let Some(series) = titles.get(episode) else {
+        return;
+    };
+    value["show_title"] = json!(series.title);
+    let show = (series.library_id.clone(), series.show_id.clone());
+    if !tuples.contains(&show) {
+        tuples.push(show);
+    }
+}
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContinueQuery {
@@ -1692,7 +1709,7 @@ async fn viewer_continue_import(
     let mut items = Vec::new();
     let availability = match state
         .sharing
-        .read_catalogue(
+        .read_catalogue_with_series(
             &state,
             import,
             user.id,
@@ -1702,7 +1719,7 @@ async fn viewer_continue_import(
         )
         .await
     {
-        Ok((summary, crate::sharing::CatalogueReply::Batch(batch))) => {
+        Ok((summary, crate::sharing::CatalogueReply::Batch(batch), series)) => {
             if summary.source_server_id != group.scope.source_server_id
                 || summary.catalogue_epoch != group.scope.catalogue_epoch
                 || summary.lifecycle_generation != group.scope.lifecycle_generation
@@ -1728,7 +1745,10 @@ async fn viewer_continue_import(
                 };
                 // A fresh changed library is not an implicit history move.
                 tuples.push((item.library_id.clone(), item.item_id.clone()));
-                items.push(json!({"item":shared_item(&summary,item,user.id,art_key.as_ref()),"watch":history.watch}));
+                let id = item.item_id.clone();
+                let mut item = shared_item(&summary, item, user.id, art_key.as_ref());
+                name_series(&mut item, &id, &series, &mut tuples);
+                items.push(json!({"item":item,"watch":history.watch}));
             }
             if !tuples.is_empty() {
                 sources.push(receiver_scope(
@@ -2190,9 +2210,9 @@ async fn viewer_item(
     let art_key = super::shared_artwork::receiver_key(&state).await?;
     let import = import_id(&import)?;
     let item = source_id(&item)?;
-    let (summary, reply) = state
+    let (summary, reply, series) = state
         .sharing
-        .read_catalogue(
+        .read_catalogue_with_series(
             &state,
             import,
             user.id,
@@ -2203,25 +2223,19 @@ async fn viewer_item(
     let crate::sharing::CatalogueReply::Item(details) = reply else {
         return Err(invalid());
     };
-    let scope = receiver_scope(
-        &summary,
-        vec![details.item.library_id.clone()],
-        vec![(
-            details.item.library_id.clone(),
-            details.item.item_id.clone(),
-        )],
-        details
-            .files
-            .iter()
-            .map(|f| {
-                (
-                    details.item.library_id.clone(),
-                    details.item.item_id.clone(),
-                    f.file_id.clone(),
-                )
-            })
-            .collect(),
-    )?;
+    let library = details.item.library_id.clone();
+    let mut tuples = vec![(library.clone(), item.clone())];
+    let files_scope = details
+        .files
+        .iter()
+        .map(|f| {
+            (
+                details.item.library_id.clone(),
+                details.item.item_id.clone(),
+                f.file_id.clone(),
+            )
+        })
+        .collect();
     let metadata = details.item;
     let presentation = details.presentation;
     let files = details
@@ -2240,7 +2254,7 @@ async fn viewer_item(
         .collect::<Result<Vec<_>, _>>()?;
     let progress = state
         .store
-        .remote_watch(import, metadata.library_id.clone(), item, user.id)
+        .remote_watch(import, metadata.library_id.clone(), item.clone(), user.id)
         .await
         .map_err(unavailable)?;
     // This detail was just read from the Source under current authority. A
@@ -2251,12 +2265,14 @@ async fn viewer_item(
     } else {
         "unavailable"
     };
-    let mut item = shared_item(&summary, metadata, user.id, art_key.as_ref());
+    let mut value = shared_item(&summary, metadata, user.id, art_key.as_ref());
     if let Some(presentation) = presentation {
-        item["presentation"] = json!(presentation);
+        value["presentation"] = json!(presentation);
     }
+    name_series(&mut value, &item, &series, &mut tuples);
+    let scope = receiver_scope(&summary, vec![library], tuples, files_scope)?;
     receiver_json(&state,&token,user.id,vec![scope],
-        json!({"item":item,"files":files,"lifecycle_generation":summary.lifecycle_generation,"watch":progress,"delivery_status":delivery_status})).await
+        json!({"item":value,"files":files,"lifecycle_generation":summary.lifecycle_generation,"watch":progress,"delivery_status":delivery_status})).await
 }
 async fn viewer_progress(
     State(state): State<AppState>,

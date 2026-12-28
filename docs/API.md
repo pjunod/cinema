@@ -5518,6 +5518,16 @@ extension applies to item details; catalogue pages keep their bounded summary
 records. The web detail page also renders the already-delivered year, genres,
 video, audio and subtitle facts.
 
+An episode's `item` in the Continue Watching and item detail replies carries
+`show_title`, its series' title, under the name Local episodes use. This
+server reads it from the Source as two more metadata batches (the seasons,
+then their shows) on the connection the reply came from, so any deployed
+Source supports it. The field is absent on other kinds, and on an episode
+whose season or show is missing, not shared or in another library, whose
+lookups failed or together took over 1.5 seconds, or which came after the
+reply's 200-item authority check was full. Absence never changes
+`availability`. Catalogue pages, children and `items:batch` do not carry it.
+
 Shared Auto decisions use a supported encoded plan when an HEVC remux has no
 usable HLS index: Shared playback cannot use Local's continuous progressive
 remux fallback. The Source selects the plan before initial preparation, with

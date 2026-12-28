@@ -21,6 +21,7 @@ pub(crate) use plurxd_app::sharing::{
     asset_wire, control_wire, decision_wire, receiver_presentation, start_decode,
 };
 pub(crate) mod direct_wire;
+pub(crate) mod series_titles;
 
 impl plurxd_app::sharing_client::PeerEgress for SharingManager {
     fn peer_egress(&self) -> PinnedEgress {
@@ -2131,6 +2132,22 @@ pub(crate) enum CatalogueReply {
     Batch(plurx_core::sharing_catalogue::CataloguePeerBatch),
     Item(plurx_core::sharing_catalogue_details::SourceItemDetails),
 }
+impl CatalogueReply {
+    fn items(&self) -> Vec<&plurx_core::sharing_catalogue::SourceCatalogueItem> {
+        match self {
+            Self::Libraries(_) => vec![],
+            Self::Item(details) => vec![&details.item],
+            Self::Page(page) => page.items.iter().collect(),
+            Self::Batch(batch) => batch
+                .items
+                .iter()
+                .filter_map(|entry| entry.item.as_ref())
+                .collect(),
+        }
+    }
+}
+/// The whole of one receiver catalogue read, connection included.
+const CATALOGUE_DEADLINE: Duration = Duration::from_secs(8);
 // Bytes are boxed in an Arc, so the charged payload has no spare Vec capacity.
 // Cache hits never substitute for a fresh Source read or receiver authority.
 const CATALOGUE_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -2658,9 +2675,51 @@ impl SharingManager {
         (plurx_core::sharing::ImportSummary, CatalogueReply),
         crate::sharing_client::PeerError,
     > {
+        let (summary, reply, _) = self
+            .read_catalogue_within(CATALOGUE_DEADLINE, state, import_id, user, request, false)
+            .await?;
+        Ok((summary, reply))
+    }
+    /// [`Self::read_catalogue`] for a batch or an item, plus the series title
+    /// of each episode in it. The titles have their own time on top of the
+    /// read's, so looking for them never costs the reply its deadline.
+    pub async fn read_catalogue_with_series(
+        &self,
+        state: &AppState,
+        import_id: uuid::Uuid,
+        user: i64,
+        request: CatalogueRead,
+    ) -> Result<
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
+        crate::sharing_client::PeerError,
+    > {
+        let deadline = CATALOGUE_DEADLINE + series_titles::SERIES_TITLE_BUDGET;
+        self.read_catalogue_within(deadline, state, import_id, user, request, true)
+            .await
+    }
+    async fn read_catalogue_within(
+        &self,
+        deadline: Duration,
+        state: &AppState,
+        import_id: uuid::Uuid,
+        user: i64,
+        request: CatalogueRead,
+        series: bool,
+    ) -> Result<
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
+        crate::sharing_client::PeerError,
+    > {
         tokio::time::timeout(
-            Duration::from_secs(8),
-            self.read_catalogue_inner(state, import_id, user, request),
+            deadline,
+            self.read_catalogue_inner(state, import_id, user, request, series),
         )
         .await
         .map_err(|_| {
@@ -2674,8 +2733,13 @@ impl SharingManager {
         import_id: uuid::Uuid,
         user: i64,
         request: CatalogueRead,
+        series: bool,
     ) -> Result<
-        (plurx_core::sharing::ImportSummary, CatalogueReply),
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
         crate::sharing_client::PeerError,
     > {
         use crate::sharing_client::{PeerConnection, PeerError};
@@ -2799,6 +2863,20 @@ impl SharingManager {
                 elapsed_ms = request_started.elapsed().as_millis() as u64,
                 "shared catalogue request failed");
         })?;
+        // Read before the authority checks below, so they cover the titles too.
+        let titles = if series {
+            series_titles::series_titles(
+                &mut series_titles::PeerParents {
+                    peer: &mut peer,
+                    credential: &credentials.credential,
+                },
+                &reply.items(),
+                &assigned,
+            )
+            .await
+        } else {
+            series_titles::SeriesTitles::new()
+        };
         let current = state
             .store
             .sharing_import(import_id)
@@ -2861,17 +2939,7 @@ impl SharingManager {
                 }
             }
         }
-        let art_items: Vec<&plurx_core::sharing_catalogue::SourceCatalogueItem> = match &reply {
-            CatalogueReply::Libraries(_) => vec![],
-            CatalogueReply::Item(details) => vec![&details.item],
-            CatalogueReply::Page(page) => page.items.iter().collect(),
-            CatalogueReply::Batch(batch) => batch
-                .items
-                .iter()
-                .filter_map(|entry| entry.item.as_ref())
-                .collect(),
-        };
-        for item in art_items {
+        for item in reply.items() {
             for art in &item.art {
                 let resource = art
                     .resource
@@ -2917,7 +2985,7 @@ impl SharingManager {
         } else {
             cache.remember(cache_key, bytes, now);
         }
-        Ok((import.summary, reply))
+        Ok((import.summary, reply, titles))
     }
 }
 
