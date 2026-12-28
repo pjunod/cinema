@@ -1,7 +1,7 @@
 # Auto kept a stream the link could not carry after its prepared step-down was refused, stalled, and reopened the same delivery.
 [[fixes]]
 id = "apple.auto-step-down-after-refusal"
-commits = ["4cd85927722ed03efdc9aa9c4fb90b56aaf2fd14", "b9381ffbd790f84846ee59b38aee88c6180bb1f4"]
+commits = ["4cd85927722ed03efdc9aa9c4fb90b56aaf2fd14", "b9381ffbd790f84846ee59b38aee88c6180bb1f4", "ed6c8c41945f611eafefde9562d01537096381d1"]
 source = "clients/apple/Sources/PlayerControllerSupport.swift"
 source_anchor = "func autoRefusedStepDownAction("
 test = "clients/apple/Tests/AutoDeclaredCostTests.swift"
