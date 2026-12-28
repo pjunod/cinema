@@ -846,6 +846,9 @@ assert.equal(context.ACT_TIMER, null);
             f'  *docker-hardware*) printf "%s" "$3" > "{directory / 'hardware-output-path'}"; '
             f'echo docker-compose.yml; exit {hardware_exit} ;;\n'
             f'  *--emit-start-period*) printf derived > "{derive_marker}"; echo 2535s ;;\n'
+            f'  *replace-server*) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{up_marker}"; '
+            f'printf "%s" "$PLURX_IMAGE" > "{image_marker}"; '
+            f'printf "%s" "$*" > "{directory / "replace-arguments"}" ;;\n'
             f'  *) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{proof_marker}"; exit {proof_exit} ;;\n'
             "esac\n",
             encoding="utf-8",
@@ -865,8 +868,9 @@ assert.equal(context.ACT_TIMER, null);
             'printf "%s\\n" "$STUB_IMAGE_REVISION" ;;\n'
             '  *"image inspect"*) '
             'echo sha256:1111111111111111111111111111111111111111111111111111111111111111 ;;\n'
-            f'  *"compose up"*) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{up_marker}"; '
-            f'printf "%s" "$PLURX_IMAGE" > "{image_marker}" ;;\n'
+            f'  *"compose build"*) test ! -e "{up_marker}" && printf built > "{directory / "compose-build-ran"}" ;;\n'
+            # Only scripts/replace-server may replace the container.
+            '  *"compose up"*) exit 87 ;;\n'
             "esac\n",
             encoding="utf-8",
         )
@@ -912,8 +916,8 @@ assert.equal(context.ACT_TIMER, null);
         from unittest.mock import patch
 
         for target, command in (
-            ("docker-up", "docker compose up -d --build"),
-            ("docker-image-up", "docker compose up -d --no-build --pull never"),
+            ("docker-up", "replace-server --no-build"),
+            ("docker-image-up", "replace-server --no-build --pull never"),
         ):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
                 # Inspect the real shell-owned overlay directory; positional
@@ -945,7 +949,7 @@ assert.equal(context.ACT_TIMER, null);
         # recipe's text catches that.
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
-                "docker-up", "docker compose up -d --build", proof_exit=2
+                "docker-up", "replace-server --no-build", proof_exit=2
             )
         )
         self.assertNotEqual(code, 0)
@@ -958,7 +962,7 @@ assert.equal(context.ACT_TIMER, null);
 
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
-                "docker-up", "docker compose up -d --build", proof_exit=0
+                "docker-up", "replace-server --no-build", proof_exit=0
             )
         )
         self.assertEqual(code, 0)
@@ -974,13 +978,20 @@ assert.equal(context.ACT_TIMER, null);
         # No node had shared this clean commit: build, then share it.
         code, _, _, _, up_marker, _ = self._run_rollout_recipe(
             "docker-up",
-            "docker compose up -d --build",
+            "replace-server --no-build",
             proof_exit=0,
             shared_image="share " + "a" * 40,
         )
         self.assertEqual(code, 0)
         self.assertTrue(up_marker.exists())
         self.assertTrue((up_marker.parent / "shared-image-push-ran").exists())
+
+    def test_no_rollout_target_replaces_the_container_without_asking_the_cluster(self):
+        for target, count in (("docker-up", 2), ("docker-image-up", 1)):
+            commands = "\n".join(make_dry_run_commands(target))
+            self.assertNotIn("docker compose up", commands)
+            self.assertEqual(commands.count("../scripts/replace-server"), count)
+        self.assertIn('LABEL tv.plurx.replacement-admission="1"', read("Dockerfile"))
 
     def test_docker_up_starts_a_shared_commit_image_without_building(self):
         # Another node already built this commit: the source deploy must not
@@ -989,7 +1000,7 @@ assert.equal(context.ACT_TIMER, null);
         rollout = [
             line
             for line in make_dry_run_commands("docker-up")
-            if "docker compose up -d --build" in line
+            if "replace-server --no-build" in line
         ][0]
         pull = rollout.index("shared-image pull")
         # After the hardware overlay, so a Pi or override image is seen; before
@@ -997,11 +1008,17 @@ assert.equal(context.ACT_TIMER, null);
         self.assertGreater(pull, rollout.index("docker-hardware"))
         self.assertLess(pull, rollout.rindex("python3 ../scripts/validate-docker-startup-budget"))
         self.assertLess(
-            rollout.index("docker compose up -d --no-build --pull never"),
-            rollout.index("docker compose up -d --build"),
+            rollout.index("replace-server --no-build --pull never"),
+            rollout.index("docker compose build"),
+        )
+        # Built before the running server is asked, never between its answer
+        # and the replacement.
+        self.assertLess(
+            rollout.index("docker compose build"),
+            rollout.rindex("replace-server --no-build"),
         )
         self.assertLess(
-            rollout.index("docker compose up -d --build"),
+            rollout.rindex("replace-server --no-build"),
             rollout.index("shared-image push"),
         )
         # Hosts started together go one at a time: the turn covers the lookup,
@@ -1013,7 +1030,7 @@ assert.equal(context.ACT_TIMER, null);
         code, _, derive_marker, proof_marker, up_marker, image_marker = (
             self._run_rollout_recipe(
                 "docker-up",
-                "docker compose up -d --build",
+                "replace-server --no-build",
                 proof_exit=0,
                 shared_image="use " + shared,
             )
@@ -1028,7 +1045,7 @@ assert.equal(context.ACT_TIMER, null);
         # A refused proof still leaves the running container alone.
         code, _, _, _, up_marker, _ = self._run_rollout_recipe(
             "docker-up",
-            "docker compose up -d --build",
+            "replace-server --no-build",
             proof_exit=2,
             shared_image="use " + shared,
         )
@@ -1040,7 +1057,7 @@ assert.equal(context.ACT_TIMER, null);
         rollouts = [
             line
             for line in commands
-            if "docker compose up -d --no-build --pull never" in line
+            if "replace-server --no-build --pull never" in line
         ]
         self.assertEqual(len(rollouts), 1)
         rollout = rollouts[0]
@@ -1051,7 +1068,7 @@ assert.equal(context.ACT_TIMER, null);
             'PLURX_IMAGE="$image_id" PLURX_HEALTH_START_PERIOD="$period" python3 '
             "../scripts/validate-docker-startup-budget"
         )
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         self.assertIn(proof, rollout)
         self.assertLess(
             rollout.index("docker compose pull plurxd"),
@@ -1122,7 +1139,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("restore\n`deploy/.env` to `main`", operations)
 
     def test_prebuilt_image_rollout_refuses_a_missing_revision_before_proof(self):
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
                 "docker-image-up", up, proof_exit=0, image_revision=""
@@ -1136,7 +1153,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertFalse(up_marker.exists())
 
     def test_prebuilt_image_rollout_refuses_revision_mismatch_before_proof(self):
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
                 "docker-image-up",
@@ -1154,7 +1171,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertFalse(up_marker.exists())
 
     def test_prebuilt_image_rollout_refuses_dirty_source_before_proof(self):
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
                 "docker-image-up", up, proof_exit=0, tracked_dirty=True
@@ -1168,7 +1185,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertFalse(up_marker.exists())
 
     def test_prebuilt_image_rollout_refuses_divergent_discovery_image(self):
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
                 "docker-image-up",
@@ -1188,7 +1205,7 @@ assert.equal(context.ACT_TIMER, null);
         commands = make_dry_run_commands("docker-up")
         command = "\n".join(commands)
         rollouts = [
-            line for line in commands if "docker compose up -d --build" in line
+            line for line in commands if "replace-server --no-build" in line
         ]
         self.assertEqual(len(rollouts), 1)
         rollout = rollouts[0]
@@ -1205,7 +1222,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn(proof, rollout)
         self.assertLess(rollout.index("--emit-start-period"), rollout.index(proof))
         self.assertLess(
-            rollout.index(proof), rollout.index("docker compose up -d --build")
+            rollout.index(proof), rollout.index("replace-server --no-build")
         )
         self.assertIn('PLURX_HEALTH_START_PERIOD="$period" PLURX_BUILD_REF=', rollout)
         self.assertIn("PLURX_BUILD_SHA=", rollout)
@@ -1446,7 +1463,7 @@ assert.equal(context.ACT_TIMER, null);
         (rollout,) = [
             c
             for c in make_dry_run_commands("docker-up", "SOURCE_DATE_EPOCH=1234")
-            if "docker compose up -d --build" in c
+            if "replace-server --no-build" in c
         ]
         self.assertIn('SOURCE_DATE_EPOCH="1234" ', rollout)
         self.assertIn(

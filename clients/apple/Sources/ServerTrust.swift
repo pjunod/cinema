@@ -79,8 +79,18 @@ final class ServerTrust: NSObject, URLSessionTaskDelegate, AVAssetResourceLoader
     static var session: URLSession { defaultSession }
     private static let defaultSession = session(configuration: .default)
 
+    /// CFNetwork stores a cached response together with its whole request,
+    /// bearer header included, so these sessions must never cache to disk. They
+    /// share one memory cache, as they shared `URLCache.shared` before.
+    private static let memoryCache: URLCache = {
+        // An earlier build may have left such requests in the default cache.
+        URLCache.shared.removeAllCachedResponses()
+        return URLCache(memoryCapacity: URLCache.shared.memoryCapacity, diskCapacity: 0, directory: nil)
+    }()
+
     static func session(configuration: URLSessionConfiguration) -> URLSession {
-        URLSession(configuration: configuration, delegate: shared, delegateQueue: nil)
+        if let cache = configuration.urlCache, cache.diskCapacity > 0 { configuration.urlCache = memoryCache }
+        return URLSession(configuration: configuration, delegate: shared, delegateQueue: nil)
     }
 
     static func asset(url: URL) -> AVURLAsset {

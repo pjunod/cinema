@@ -303,7 +303,7 @@ CREATE TABLE IF NOT EXISTS _metadata
         .expect("the writer owns its connection, so installing the update hook succeeds");
         mark.prime_schema_version(schema_version(&conn));
 
-        // Set once this image can no longer be trusted (Plurx patch 42).
+        // Set once this image can no longer be trusted (Plurx patch 43).
         let mut needs_rebuild = RebuildFlag::new(&path_lock_file);
 
         'main: loop {
@@ -1266,7 +1266,7 @@ CREATE TABLE IF NOT EXISTS _metadata
     tx
 }
 
-/// Plurx patch 42: why this node, and not the entry, failed.
+/// Plurx patch 43: why this node, and not the entry, failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalFailure {
     /// The statement had no effect and can run again: a full disk, an I/O

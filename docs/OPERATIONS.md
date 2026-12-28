@@ -438,9 +438,11 @@ and reads `org.opencontainers.image.revision` from that ID rather than from the
 moving tag. The label must be nonempty and exactly match a tracked-clean
 checkout's `HEAD`; the server and discovery companion must both resolve to the
 same frozen ID. Only then does the target derive one startup period from the
-resolved Compose/TOML/environment configuration, prove that exact value, and
-apply it with `docker compose up -d --no-build --pull never`. An identity,
-configuration, or budget failure leaves the running voter untouched. If
+resolved Compose/TOML/environment configuration, prove that exact value, ask
+the cluster whether this voter may be replaced, and apply it with
+`docker compose up -d --no-build --pull never`. An identity, configuration or
+budget failure, or a refusal from the cluster, leaves the running voter
+untouched. If
 `origin/main` moved ahead of the published fleet tag, use the image revision
 printed by the refusal or wait for publication rather than bypassing the
 check.
@@ -3061,6 +3063,12 @@ all-voter aggregate, so none of these fallbacks authorizes a restart alone.
 
 Run one voter at a time. Never start a second step merely because the first
 process exited successfully.
+
+**Docker hosts:** `make docker-up` and `make docker-image-up` ask the cluster
+first. They refuse while another voter is not ready, naming it, and fail if the
+new container keeps restarting. `docker compose up -d` by hand asks nobody. See
+[the check](cluster/DOCKER-REPLACEMENT-CHECK.md) for what refuses and how to
+override it. The steps below are for other supervisors and for draining first.
 
 **Preflight**
 

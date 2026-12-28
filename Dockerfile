@@ -373,6 +373,9 @@ LABEL org.opencontainers.image.revision="${PLURX_BUILD_SHA}"
 # Which daemon is inside; scripts/shared-image and the fleet rollout match it.
 ARG PLURXD_VARIANT=standalone
 LABEL tv.plurx.plurxd-variant="${PLURXD_VARIANT:-standalone}"
+# This plurxd answers `cluster admit-replacement`; scripts/replace-server asks
+# a running container only when its image says so.
+LABEL tv.plurx.replacement-admission="1"
 # Apache-2.0 sec. 4(a)/4(d) and the OFL both condition redistribution on the
 # license text and notices travelling with the work. The web UI is compiled
 # into the binary, fonts and all, so an image carrying only /plurxd

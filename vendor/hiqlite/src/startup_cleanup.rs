@@ -42,7 +42,7 @@ impl SqliteStorageOwner {
         requested(&self.retirement).await;
     }
 
-    /// Plurx patch 42: the node is stopping, so an apply waiting for its
+    /// Plurx patch 43: the node is stopping, so an apply waiting for its
     /// storage to recover gives up the wait.
     pub(crate) async fn held_entries_released(&self) {
         requested(&self.held_entries).await;
@@ -76,7 +76,7 @@ impl SqliteStorageDrain {
         self.retirement.send_replace(true);
     }
 
-    /// Plurx patch 42: end the wait of an entry this node's storage refuses.
+    /// Plurx patch 43: end the wait of an entry this node's storage refuses.
     /// Every teardown calls this before it waits for the snapshot executor,
     /// whose accepted install can be queued behind that entry.
     pub(crate) fn release_held_entries(&self) {

@@ -696,36 +696,38 @@ fn source_index_preparation_condition(
     Ok(Some((condition, values)))
 }
 
-enum SourceIndexPermissionRead {
+enum SourcePreparationPermissionRead {
     Ready,
     Unavailable,
     AssertionRefused,
 }
 
-async fn source_index_permission<B: Backend>(
+async fn source_preparation_permission<B: Backend>(
     backend: &B,
     authority: &SourceSessionWriteAuthority,
 ) -> Result<bool, StoreError> {
     Ok(matches!(
-        source_index_permission_read(backend, authority).await?,
-        SourceIndexPermissionRead::Ready
+        source_preparation_permission_read(backend, authority).await?,
+        SourcePreparationPermissionRead::Ready
     ))
 }
 
-async fn source_index_permission_read<B: Backend>(
+async fn source_preparation_permission_read<B: Backend>(
     backend: &B,
     authority: &SourceSessionWriteAuthority,
-) -> Result<SourceIndexPermissionRead, StoreError> {
+) -> Result<SourcePreparationPermissionRead, StoreError> {
     let Some((condition, values)) = source_index_preparation_condition(authority)? else {
         // A preflight refusal executed no assertion. It cannot establish the
         // concrete guarded-write rejection required for heartbeat refresh.
-        return Ok(SourceIndexPermissionRead::Unavailable);
+        return Ok(SourcePreparationPermissionRead::Unavailable);
     };
     let assertion = format!("INSERT INTO sharing_source_session_bindings(incarnation_id) SELECT NULL WHERE NOT ({condition})");
     match backend.sharing_txn(vec![(assertion, values)]).await {
-        Ok(counts) if counts.as_slice() == [0] => Ok(SourceIndexPermissionRead::Ready),
+        Ok(counts) if counts.as_slice() == [0] => Ok(SourcePreparationPermissionRead::Ready),
         Ok(_) => Err(invalid()),
-        Err(error) if lost_proposal(&error) => Ok(SourceIndexPermissionRead::AssertionRefused),
+        Err(error) if lost_proposal(&error) => {
+            Ok(SourcePreparationPermissionRead::AssertionRefused)
+        }
         Err(error) => Err(error),
     }
 }
@@ -1041,12 +1043,12 @@ async fn prepare_media_authority<B: Backend>(
     let rejected_phase = if rejected {
         Some(SourcePreparationPhase::Activation)
     } else {
-        match source_index_permission_read(backend, &authority).await? {
-            SourceIndexPermissionRead::Ready => None,
-            SourceIndexPermissionRead::AssertionRefused => {
+        match source_preparation_permission_read(backend, &authority).await? {
+            SourcePreparationPermissionRead::Ready => None,
+            SourcePreparationPermissionRead::AssertionRefused => {
                 Some(SourcePreparationPhase::Preparation)
             }
-            SourceIndexPermissionRead::Unavailable => {
+            SourcePreparationPermissionRead::Unavailable => {
                 return Ok(SourcePreparationAuthorityRead::Unavailable)
             }
         }
@@ -1790,10 +1792,6 @@ pub trait SharingSourceSessionStore: Send + Sync {
         &self,
         authority: &SourceSessionWriteAuthority,
     ) -> Result<bool, StoreError>;
-    async fn authorize_source_index_preparation(
-        &self,
-        authority: &SourceSessionWriteAuthority,
-    ) -> Result<bool, StoreError>;
     /// Reobserve one already assigned preparation. Only an assertion-only
     /// rejection can consume a subsequent same-floor heartbeat attempt.
     async fn prepare_source_media_authority(
@@ -2053,14 +2051,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         authority: &SourceSessionWriteAuthority,
     ) -> Result<bool, StoreError> {
-        source_index_permission(self, authority).await
-    }
-
-    async fn authorize_source_index_preparation(
-        &self,
-        authority: &SourceSessionWriteAuthority,
-    ) -> Result<bool, StoreError> {
-        source_index_permission(self, authority).await
+        source_preparation_permission(self, authority).await
     }
 
     async fn prepare_source_media_authority(
