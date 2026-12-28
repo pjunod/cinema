@@ -28,6 +28,7 @@ import java.io.IOException
 import java.net.URI
 import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.Picture
+import tv.plurx.app.data.libraryChannelGuide
 import tv.plurx.app.data.OffloadAnswer
 import tv.plurx.app.data.RetainOutputReq
 import tv.plurx.app.data.offloadAnswerOrThrow
@@ -1367,6 +1368,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val link = SharedItems.link(id) ?: return null
         return sharedClient().detail(link.reference).files.firstOrNull { it.file_base != null }?.asFile()?.let(::qualityFacts)
     }
+
+    suspend fun libraryChannelGuide(ids: List<String>, startMs: Long, endMs: Long): List<tv.plurx.app.data.LibraryChannelProgramme> =
+        api().libraryChannelGuide(ids, startMs, endMs)
 
     /**
      * `force` is a verdict override, not a height: the server parses anything

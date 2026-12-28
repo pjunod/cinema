@@ -110,6 +110,8 @@ data class LiveTvGridRow(
     val cells: List<LiveTvGridCell>,
     /** The station's logo from the same guide the cells came from; null draws the callsign. */
     val logo: String? = null,
+    /** What a row without programmes says, when it is not that the guide has none. */
+    val note: String? = null,
 )
 
 data class LiveTvGridLayout(

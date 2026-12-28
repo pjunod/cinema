@@ -132,17 +132,20 @@ internal val EncoreTvBottom: Dp = 27.dp
 
 /**
  * For a list that runs off the bottom of the screen: focus scrolls a row
- * clear of what the television may cut off, and no further.
+ * clear of what the television may cut off, and no further. [top] is what the
+ * list keeps above a row for it to grow into.
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-internal fun ClearOfEdge(content: @Composable () -> Unit) {
-    val clear = with(androidx.compose.ui.platform.LocalDensity.current) { EncoreTvBottom.toPx() }
-    val scroll = remember(clear) {
+internal fun ClearOfEdge(top: Dp = 0.dp, content: @Composable () -> Unit) {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val clear = with(density) { EncoreTvBottom.toPx() }
+    val above = with(density) { top.toPx() }
+    val scroll = remember(clear, above) {
         object : androidx.compose.foundation.gestures.BringIntoViewSpec {
             override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
                 val past = offset + size - (containerSize - clear)
-                return if (offset < 0f) offset else if (past > 0f) minOf(past, offset) else 0f
+                return if (offset < above) offset - above else if (past > 0f) minOf(past, offset - above) else 0f
             }
         }
     }

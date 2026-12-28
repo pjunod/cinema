@@ -1642,7 +1642,7 @@ private fun LiveTvSegment(
 }
 
 @Composable
-private fun LiveTvMobileSchedule(
+internal fun LiveTvMobileSchedule(
     channel: LiveTvChannel?,
     channels: List<LiveTvChannel>,
     guide: LiveTvGuide?,

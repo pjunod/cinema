@@ -86,14 +86,15 @@ import tv.plurx.app.ui.theme.SurfaceHi
  */
 
 /**
- * One list of a panel. [note] is what an empty list says instead. [content] is
- * the page's own, under the list; in a panel with nothing to choose, the
+ * One list of a panel. [note] is what an empty list says instead. [header] is
+ * what the choices are about, over the list. [content] is the page's own, under it; in a panel with nothing to choose, the
  * modifier it is given goes on the control that takes the first focus.
  */
 internal class EncorePanelTab(
     val label: String,
     val choices: List<RemoteChoice> = emptyList(),
     val note: String? = null,
+    val header: (@Composable () -> Unit)? = null,
     val content: (@Composable (Modifier) -> Unit)? = null,
 )
 
@@ -183,6 +184,7 @@ internal fun EncorePanel(
                         .padding(top = 2.dp, bottom = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
+                    tabs[tab].header?.invoke()
                     choices.forEachIndexed { index, choice ->
                         androidx.compose.runtime.key(tab, choice.key) {
                             EncoreRow(
