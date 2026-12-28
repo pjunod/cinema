@@ -1028,6 +1028,52 @@ test("Cinema's own Tailscale device asks for one sign-in and never for a host he
  const native=model({node_id:"node-a",host_setup:{state:"disabled",checked_at_ms:now}});
  assert.doesNotMatch(JSON.stringify(native),/sharingRemoveOwnNode/);
 });
+test("the connection choice appears only where there is one and never before a confirmation",async()=>{
+ const h=harness(async()=>reply({updated:true})),now=Date.now();
+ const card=setup=>{h.m.state().status={...readyStatus(now),host_setup:{state:"ready",tailscale_online:true,checked_at_ms:now,...setup}};return h.c.sharingRouteHTML(h.m.state());};
+ assert.equal(card({}),"","an older server has no choice to show");
+ assert.equal(card({route:"own_node",own_node:true,container:true}),"","a container has none");
+ assert.match(card({route:"host",own_node_available:true}),/Use Cinema's own device/);
+ assert.doesNotMatch(card({route:"host"}),/Use Cinema's own device/,"a build without its own Tailscale does not offer it");
+ assert.match(card({route:"own_node",own_node:true,switching:true}),/keeps using this computer's Tailscale/);
+ const during=card({route:"own_node",own_node:true,retiring:"mac.tail1.ts.net"});
+ assert.match(during,/mac\.tail1\.ts\.net/);assert.match(during,/New device link/);assert.match(during,/End old connection/);
+ assert.doesNotMatch(card({route:"own_node",own_node:true,retiring:"<img src=x>"}),/<img/);
+ card({route:"host",own_node_available:true});
+ h.c.sharingConfirm("route","own_node");
+ assert.match(h.c.sharingRouteHTML(h.m.state()),/accepts one new Tailscale link/);
+ assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,0);
+ await h.c.sharingSetRoute("own_node");await settle(h);
+ const put=h.requests.find(r=>r.options.method==="PUT");
+ assert.equal(put.path,"/api/v1/sharing/route");assert.equal(put.options.body,'{"route":"own_node"}');
+});
+test("a switch in progress blocks nothing and cancelling it does not claim a lost connection",()=>{
+ const h=harness(async()=>reply({})),now=Date.now();
+ const setup={state:"node_sign_in_required",own_node:true,route:"own_node",switching:true,checked_at_ms:now};
+ const m=h.c.sharingTailscaleModel({...readyStatus(now),host_setup:setup});
+ assert.equal(m.blocked,false);assert.match(m.title,/Moving/);assert.ok(m.steps.length,"the sign-in steps stay");
+ assert.equal(h.c.sharingTailscaleModel({...readyStatus(now),host_setup:{...setup,switching:false}}).blocked,true);
+ const s=h.m.state();s.status={...readyStatus(now),host_setup:setup};h.c.sharingConfirm("route","host");
+ const html=h.c.sharingRouteHTML(s);assert.match(html,/nobody needs a new link/);assert.doesNotMatch(html,/lose the connection/);
+});
+test("a new device link is offered for Cinema's own device and only a Tailscale invite link is shown",async()=>{
+ let url="https://login.tailscale.com/admin/invite/abc123";
+ const h=harness(async path=>/device-links$/.test(path)?reply({shares:[{ts_fqdn:"cinema-own.tail1.ts.net",invite_url:url}],accepted:[]}):listReply(path)||reply({}));
+ const s=h.m.state(),id=s.exports[0].grant.id;
+ // Going back to the computer's Tailscale needs new links as well.
+ s.status={...readyStatus(),host_setup:{state:"ready",route:"host"}};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),true);
+ s.status.host_setup={state:"ready",route:"own_node",own_node:true,switching:true};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),false);
+ s.status.host_setup={state:"ready",route:"own_node",own_node:true};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),true);
+ await h.c.sharingDeviceLinks(id);
+ assert.match(h.c.sharingDeviceLinksHTML(h.m.state(),id,"Friend"),/admin\/invite\/abc123/);
+ assert.equal(h.c.sharingDeviceLinksHTML(h.m.state(),"other","Friend"),"");
+ url="https://evil.example/admin/invite/abc123";
+ await h.c.sharingDeviceLinks(id);
+ assert.doesNotMatch(h.c.sharingDeviceLinksHTML(h.m.state(),id,"Friend"),/evil/);
+});
 test("Removing Cinema's Tailscale device uses only its fixed admin route",async()=>{
  const h=harness(async(path,options)=>path==="/api/v1/sharing/own-node"&&options.method==="DELETE"?reply({device_removed:true}):listReply(path)||reply({}));
  h.c.confirm=()=>true;
@@ -1184,4 +1230,32 @@ test("each stranded reason says what to check, and a missing reason means anothe
 test("a rate limited discard asks for a moment",async()=>{
  const h=clusterHarness([],async(path,options)=>options.method==="DELETE"?reply({code:"sharing_handoff_rate_limited"},503):listReply(path)||reply({}));
  await vm.runInContext("sharingDiscardStranded('"+id+"')",h.c);assert.equal(h.m.state().error,"Wait a couple of seconds and try again.");
+});
+test("a new device link is made only after a confirmation that names what it cancels",async()=>{
+ const h=harness(async path=>/device-links$/.test(path)?reply({shares:[],accepted:[]}):listReply(path)||reply({}));
+ const s=h.m.state(),id=s.exports[0].grant.id;
+ s.status={...readyStatus(),host_setup:{state:"ready",route:"own_node",own_node:true}};
+ s.exports[0].grant.state="active";
+ const before=h.c.sharingExportsHTML(s);
+ assert.match(before,new RegExp(`sharingConfirm\\('links','${id}'\\)`));
+ assert.doesNotMatch(before,/sharingDeviceLinks\('/,"no click makes a link without the confirmation");
+ h.c.sharingConfirm("links",id);
+ const asking=h.c.sharingExportsHTML(h.m.state());
+ assert.match(asking,/haven't accepted stops working/);assert.match(asking,new RegExp(`sharingDeviceLinks\\('${id}'\\)`));
+ assert.equal(h.requests.filter(r=>/device-links$/.test(r.path)).length,0);
+ await h.c.sharingDeviceLinks(id);
+ assert.equal(h.m.state().confirm,null);
+ assert.equal(h.requests.filter(r=>/device-links$/.test(r.path)).length,1);
+});
+test("ending the old connection does not claim its Tailscale shares are already gone, and an unreadable choice does not claim a lost connection",async()=>{
+ const h=harness(async()=>reply({retired:true})),now=Date.now();
+ const s=h.m.state();
+ s.status={...readyStatus(now),host_setup:{state:"ready",route:"own_node",own_node:true,retiring:"mac.tail1.ts.net",checked_at_ms:now}};
+ await h.c.sharingRetireRoute();await settle(h);
+ assert.match(h.m.state().flash,/within a minute/);assert.match(h.m.state().flash,/Tailscale admin console/);
+ assert.doesNotMatch(h.m.state().flash,/was ended/);
+ h.m.state().status={...readyStatus(now),host_setup:{state:"unavailable",route:"unresolved",own_node_available:true,checked_at_ms:now}};
+ h.c.sharingConfirm("route","host");
+ const html=h.c.sharingRouteHTML(h.m.state());
+ assert.match(html,/If this server used this computer's Tailscale before, nobody needs a new link/);
 });

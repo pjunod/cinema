@@ -3016,6 +3016,13 @@ safe, `1` means the complete evidence says no, `2` means configuration or
 authentication is invalid, and `3` means the evidence is incomplete or the
 response is incompatible.
 
+#### A node that cannot store a committed entry
+
+For the log lines `this node cannot store a committed entry` and `this node's
+database is damaged or half-applied`, see
+[UNSTORABLE-ENTRIES.md](cluster/UNSTORABLE-ENTRIES.md). Free the disk space
+before you restart the node.
+
 #### Daily cluster check
 
 1. Open **Settings → Cluster**, press **Refresh**, and read the server

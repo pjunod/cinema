@@ -93,6 +93,7 @@ pub mod sharing;
 pub mod sharing_artwork;
 pub mod sharing_catalogue;
 pub mod sharing_catalogue_details;
+mod sharing_dial;
 pub mod sharing_dns;
 pub mod sharing_file_locators;
 pub mod sharing_ingress_custody;

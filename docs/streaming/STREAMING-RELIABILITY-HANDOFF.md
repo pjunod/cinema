@@ -688,17 +688,26 @@ a settled contract instead of three guesses.
   `switched` once and treating a `400` as "this owner is older", which needs no
   wire change at all but costs one wasted exchange per session.
 
-  **The Android client sends it since 2026-12-26; web and Apple do not yet.**
-  It needs no negotiation, because of where it is sent: once, on the
-  predecessor's own channel, after the commit was accepted, and that channel is
-  never used again. An older owner's `400` stops the reporter, and a relay's
-  `503` is retried only until the reporter's three-second bound.
+  **The Android and web clients send it since 2026-12-26.** It needs no
+  negotiation, because of where it is sent: once, on the predecessor's own
+  channel, after the commit was accepted, and that channel is never used again.
+  An older owner's `400` stops the reporter, and a relay's `503` is retried only
+  until the reporter's three-second bound.
+
+  **The Apple client does not send it and does not need to.** Starting the
+  successor's reporter first ends the predecessor's, with one `demand: end`
+  under the same three-second bound, and that already releases the drain. (An
+  offer without a control bootstrap starts no successor reporter, so there the
+  drain runs its window; nothing is waiting on that successor's control.) A
+  Shared session needs neither word: its server retires the predecessor when it
+  accepts the commit.
 
   It is worth more than the permit below. The committed successor's control
   stays fenced (`425 owner_transition`) until the predecessor ends, so a client
-  that never says `switched` gets no control on the stream it is playing for
-  the whole window. On a Ugoos AM9 Pro that was 22 refused exchanges after one
-  720p change.
+  that says neither gets no control on the stream it is playing for the whole
+  window. On a Ugoos AM9 Pro that was 22 refused exchanges after one 720p
+  change. A refusal or two remains, because the server polls for the
+  predecessor's end once a second.
 
   What step 2's client half is worth, now that `demand: end` already releases
   the drain: the client that switches and keeps the tab open. That client tears
