@@ -1,0 +1,9 @@
+# The last playback report could be lost when a stream was replaced or closed,
+# because the sender looked finished while it was taking the report.
+[[fixes]]
+id = "android.last-report-before-sender-stops"
+commits = ["48f5f018ea5aa9303a8eef96ad96d702aced2bd4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackControlReporter.kt"
+source_anchor = "nextRequestLocked()?.also { inFlight = true }"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackControlReporterTest.kt"
+test_anchor = "fun aRequestBeingTakenNeverLooksLikeNothingLeftToSend()"
