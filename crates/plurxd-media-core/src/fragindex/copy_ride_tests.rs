@@ -197,7 +197,7 @@ fn played_inspection(file: &MediaFile) -> plurx_core::hevc_configuration::RangeI
         String::from_utf8_lossy(&out.stderr)
     );
     let mut tap =
-        plurx_core::hevc_configuration::RangeTap::for_copy(VIDEO.promotes_parameter_sets());
+        plurx_core::hevc_configuration::RangeTap::for_copy(VIDEO.promotes_parameter_sets(), false);
     tap.feed(&out.stdout, usize::MAX, |_| {})
         .expect("a whole tap");
     tap.finish_range().expect("a range inspection")
@@ -247,7 +247,10 @@ async fn the_copy_ride_appends_one_output_and_leaves_the_hashed_argv_alone() {
     );
 
     // A container outside the allow-list, or a title with no probed clock,
-    // does not ride at all.
+    // does not ride at all. Nor does a copy that keeps its parameter sets:
+    // playback inspects it under rules the pass's proof scan does not apply.
+    let retaining = VIDEO.with_parameter_set_retention(true);
+    assert!(CopyRidePlan::for_pass(&file, retaining, Some(clock), stamp(&file)).is_none());
     let mut transport = file.clone();
     transport.container = Some("ts".into());
     assert!(CopyRidePlan::for_pass(&transport, VIDEO, Some(clock), stamp(&file)).is_none());

@@ -231,12 +231,14 @@ fn failed_rides() -> std::sync::MutexGuard<'static, BTreeMap<i64, SourceStamp>> 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether a pass over `file` as it stands could carry the copy index: its
-/// container rides, and the last ride over this size and mtime did not fail.
+/// Whether a pass over `file` as it stands could carry the copy index of
+/// `video`: its container rides, the copy does not keep its in-band HEVC
+/// parameter sets, and the last ride over this size and mtime did not fail.
 /// [`CopyRidePlan::for_pass`] decides for the pass itself; this answers the
 /// copy-index fill deciding whether to wait for one.
-pub(crate) fn may_ride(file: &MediaFile) -> bool {
+pub(crate) fn may_ride(file: &MediaFile, video: CopyVideoOptions) -> bool {
     rides_container(file)
+        && !video.retains_hevc_parameter_sets()
         && failed_rides().get(&file.id).is_none_or(|last| {
             i64::try_from(last.size).ok() != Some(file.size) || last.mtime != file.mtime
         })
@@ -268,8 +270,9 @@ pub struct CopyRidePlan {
 
 impl CopyRidePlan {
     /// The ride of a pass over `stamp` whose lead output is `video`, or None
-    /// when this title does not ride: a container outside the allow-list, no
-    /// probed clock, or a source whose last riding pass failed.
+    /// when this title does not ride: a container outside the allow-list, a
+    /// copy that keeps its in-band HEVC parameter sets, no probed clock, or a
+    /// source whose last riding pass failed.
     pub fn for_pass(
         file: &MediaFile,
         video: CopyVideoOptions,
@@ -278,6 +281,10 @@ impl CopyRidePlan {
     ) -> Option<Self> {
         if !rides_container(file) {
             record_ride_declined(file.id, RideDeclined::Container);
+            return None;
+        }
+        if video.retains_hevc_parameter_sets() {
+            record_ride_declined(file.id, RideDeclined::RetainsParameterSets);
             return None;
         }
         let Some(clock) = clock else {
@@ -963,6 +970,7 @@ impl CanonicalObserver {
             inspection: self.inspection,
             row_inspections: self.row_inspections,
             promotion: established.contract.promotion().clone(),
+            retains_parameter_sets: self.video.retains_hevc_parameter_sets(),
         })
     }
 }

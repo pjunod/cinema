@@ -174,6 +174,8 @@ pub struct AnalysisCopyRows {
     pub(crate) inspection: Option<RangeInspection>,
     pub(crate) row_inspections: Vec<CopyRowInspection>,
     pub(crate) promotion: PromotionInputs,
+    /// The generation's recipe kept its in-band HEVC parameter sets.
+    pub(crate) retains_parameter_sets: bool,
 }
 
 /// How one copy ride of a content-analysis pass ended.
@@ -227,6 +229,9 @@ pub enum RideDeclined {
     NotLead,
     /// The container is outside the allow-list.
     Container,
+    /// The copy keeps its in-band HEVC parameter sets. A playing copy of it is
+    /// inspected under rules this pass's own proof scan does not apply.
+    RetainsParameterSets,
     /// The metadata probe gave no clock (format start, video time base and
     /// start).
     NoClock,
@@ -235,7 +240,7 @@ pub enum RideDeclined {
     /// The clock pipe could not be opened.
     ClockPipe,
 }
-const RIDE_DECLINES: [(RideDeclined, &str); 10] = [
+const RIDE_DECLINES: [(RideDeclined, &str); 11] = [
     (RideDeclined::JobAuthority, "job_authority"),
     (RideDeclined::SourceMismatch, "source_mismatch"),
     (RideDeclined::Custody, "custody"),
@@ -243,12 +248,13 @@ const RIDE_DECLINES: [(RideDeclined, &str); 10] = [
     (RideDeclined::HeadUnreadable, "head_unreadable"),
     (RideDeclined::NotLead, "not_lead"),
     (RideDeclined::Container, "container"),
+    (RideDeclined::RetainsParameterSets, "retains_parameter_sets"),
     (RideDeclined::NoClock, "no_clock"),
     (RideDeclined::LastRideFailed, "last_ride_failed"),
     (RideDeclined::ClockPipe, "clock_pipe"),
 ];
-static DECLINES: [std::sync::atomic::AtomicU64; 10] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static DECLINES: [std::sync::atomic::AtomicU64; 11] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
 impl RideDeclined {
     fn label(self) -> &'static str {
@@ -928,6 +934,9 @@ pub(crate) struct CopyObservationSet {
     /// discards the set when it arrives rather than after every gap read.
     hdr10: plurx_core::fmp4::Hdr10IndexMetadata,
     hevc: bool,
+    /// These rows are a copy that keeps its in-band HEVC parameter sets. The
+    /// source identity names the recipe, so every row of the set agrees.
+    retains_parameter_sets: bool,
 }
 impl CopyObservationSet {
     pub(crate) fn source(&self) -> &AnalysisCoordinationSource {
@@ -1010,6 +1019,7 @@ impl CopyObservationSet {
             message.checkpoint.source_origin,
             message.checkpoint.canonical_title_start,
             &message.checkpoint.promotion,
+            message.recipe.video.retains_hevc_parameter_sets(),
         )?;
         value.observe(message)?;
         Ok(value)
@@ -1017,6 +1027,10 @@ impl CopyObservationSet {
 
     /// The set of one exact source before any rows: its binding is the source
     /// key, generation and the init contract its observations must share.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Every input is part of the set's binding, so a caller that omits one must not compile"
+    )]
     fn empty(
         catalog_namespace: &str,
         source: &AnalysisCoordinationSource,
@@ -1025,6 +1039,7 @@ impl CopyObservationSet {
         source_origin: SourceTimestamp,
         canonical_title_start: u64,
         promotion: &PromotionInputs,
+        retains_parameter_sets: bool,
     ) -> Result<Self, CopyObservationError> {
         use plurx_core::segplan::ranges::{RangeBinding, SparseIndexRows};
         let init = inits.served;
@@ -1060,6 +1075,7 @@ impl CopyObservationSet {
             inspections: Default::default(),
             hdr10: Default::default(),
             hevc,
+            retains_parameter_sets,
         })
     }
 
@@ -1135,6 +1151,7 @@ impl CopyObservationSet {
             observed.source_origin,
             observed.canonical_title_start,
             &observed.promotion,
+            observed.retains_parameter_sets,
         )?;
         if phase.source.requested_generation != source.requested_generation {
             value.adopt_generation(&phase.source.requested_generation);
@@ -1194,6 +1211,7 @@ impl CopyObservationSet {
             observation.rows.source_origin,
             observation.rows.canonical_title_start,
             &observation.rows.promotion,
+            observation.rows.retains_parameter_sets,
         )?;
         value.observe_pass(observation)?;
         Ok(value)
@@ -1376,7 +1394,7 @@ impl CopyObservationSet {
                     .checked_add(inspection.slices)
                     .ok_or(CopyObservationError::Overflow)?;
             }
-            index.promotion.hevc_configuration = Some(plurx_core::hevc_configuration::Proof {
+            let proof = plurx_core::hevc_configuration::Proof {
                 revision: plurx_core::hevc_configuration::REVISION,
                 source_object_version: self.source.object_version.clone(),
                 source_node_id: self.source.origin_node_id.clone(),
@@ -1385,6 +1403,11 @@ impl CopyObservationSet {
                 slices,
                 refusal: None,
                 parser: 0,
+            };
+            index.promotion.hevc_configuration = Some(if self.retains_parameter_sets {
+                proof.of_changing_sets()
+            } else {
+                proof
             });
         }
         // The whole-title HDR10 maximum the legacy index pass computes, from

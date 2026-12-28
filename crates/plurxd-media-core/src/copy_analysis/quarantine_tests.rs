@@ -120,6 +120,7 @@ fn set_of(init: &Arc<Init>, rows: &[IndexRow], eof: bool) -> CopyObservationSet 
         origin,
         0,
         &promotion,
+        false,
     )
     .expect("an empty set of this source");
     let row_inspections = inspections(rows);
@@ -176,6 +177,7 @@ fn assert_seals_the_muxer_init_promoted_once(
         origin,
         0,
         &head,
+        false,
     )
     .expect("an empty set of this source");
 
@@ -476,6 +478,43 @@ fn observations_contradict_a_published_index_only_where_they_differ() {
     assert_eq!(adopted.source().requested_generation, hex64('9'));
     assert_eq!(adopted.observed_rows(), 2, "the rows stay");
     assert_eq!(adopted.contradiction(&published), None);
+}
+
+/// Rows of a copy that keeps changing parameter sets seal the refusal the
+/// index pass writes for such a film. A proof here would let another recipe
+/// delete those sets.
+#[test]
+fn a_set_that_keeps_changing_parameter_sets_never_seals_a_proof() {
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let source = source();
+    let attestation = physical::VerifiedFullSource::LegacyFull(
+        plurx_core::store::FragmentIndexSourceObservation {
+            node_id: source.origin_node_id.clone(),
+            file_id: source.file_id,
+            object_version: format!(
+                "{}{}",
+                crate::fragment_index_cluster::FULL_COPY_PREFIX,
+                source.object_version
+            ),
+            source_size: source.source_size,
+            source_mtime: source.source_mtime,
+            source_sha256: SOURCE_SHA256.into(),
+            observed_at_ms: NOW,
+        },
+    );
+    for retains in [false, true] {
+        let mut set = set_of(&init, &all, true);
+        set.retains_parameter_sets = retains;
+        let sealed = set.seal(&attestation).expect("a complete set seals");
+        let proof = sealed
+            .index
+            .promotion
+            .hevc_configuration
+            .expect("an HEVC configuration record");
+        assert_eq!(proof.refusal.is_some(), retains);
+        assert_eq!(proof.permits(&source.object_version), !retains);
+    }
 }
 
 /// The head decision of a set of observations, against a real store and the
@@ -1065,7 +1104,11 @@ async fn a_demand_waits_for_its_sources_fragment_index_pass_instead_of_filling()
 #[cfg(unix)]
 #[test]
 fn only_a_row_less_demand_a_pass_can_ride_waits_for_that_pass() {
-    fn demand_over(file: plurx_core::domain::MediaFile) -> super::work::PendingSource {
+    use plurx_core::transcode::CopyVideoOptions;
+    fn demand_of(
+        file: plurx_core::domain::MediaFile,
+        video: CopyVideoOptions,
+    ) -> super::work::PendingSource {
         let mut source = source();
         source.origin_node_id = NODE.into();
         source.file_id = file.id;
@@ -1075,7 +1118,7 @@ fn only_a_row_less_demand_a_pass_can_ride_waits_for_that_pass() {
             NAMESPACE.into(),
             source,
             CopyRecipe {
-                video: plurx_core::transcode::CopyVideoOptions::new(false, false),
+                video,
                 audio_index: None,
                 transcode_audio: false,
                 audio_delivery: None,
@@ -1086,6 +1129,7 @@ fn only_a_row_less_demand_a_pass_can_ride_waits_for_that_pass() {
         pending.fold(CopyAnalysisMessage::Demand(Box::new(demand)), NO_WAIT);
         ready(&mut pending).pop().expect("the unit").1
     }
+    let demand_over = |file| demand_of(file, CopyVideoOptions::new(false, false));
     let file = |id: i64, container: &str| {
         let mut file = media_file();
         file.id = id;
@@ -1097,6 +1141,15 @@ fn only_a_row_less_demand_a_pass_can_ride_waits_for_that_pass() {
     assert!(
         !demand_over(file(9_102, "mpegts")).waits_for_pass(),
         "a container the ride declines"
+    );
+
+    assert!(
+        !demand_of(
+            file(9_104, "mkv"),
+            CopyVideoOptions::new(false, false).with_parameter_set_retention(true),
+        )
+        .waits_for_pass(),
+        "a copy that keeps its parameter sets, which the ride declines"
     );
 
     let failed = file(9_103, "mkv");
@@ -1740,6 +1793,7 @@ fn pass_rows(
             }),
             row_inspections: inspections(&rows),
             promotion: PromotionInputs::default(),
+            retains_parameter_sets: false,
             rows,
         },
     }))

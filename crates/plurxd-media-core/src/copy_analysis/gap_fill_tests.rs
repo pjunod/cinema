@@ -706,6 +706,7 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         inspection: whole.inspection.clone(),
         row_inspections: whole.row_inspections.clone(),
         promotion: whole.promotion.clone(),
+        retains_parameter_sets: whole.retains_parameter_sets,
     };
     assert!(matches!(
         set.observe_analysis(&phase, &contradiction),

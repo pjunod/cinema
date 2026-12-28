@@ -105,7 +105,7 @@ impl PendingSource {
     pub(super) fn waits_for_pass(&self) -> bool {
         #[cfg(unix)]
         {
-            self.set().is_none() && crate::copy_ride_along::may_ride(&self.file)
+            self.set().is_none() && crate::copy_ride_along::may_ride(&self.file, self.recipe.video)
         }
         #[cfg(not(unix))]
         {

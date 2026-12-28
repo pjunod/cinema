@@ -134,6 +134,22 @@ pub fn launch_prometheus() -> String {
 const LEASE_MS: i64 = 30_000;
 pub(crate) const SERVICE_EPOCH_MS: i64 = 5_000;
 pub(crate) const BACKGROUND_QUANTUM: u64 = 1_048_576;
+/// Bytes a new transfer input may read before its epoch grant paces it,
+/// whatever the title's bitrate. Opening a container reads its index, whose
+/// size follows the sample count rather than the bitrate: an hour of 24 fps
+/// MP4 carries about 2.4 MB, read once by a probe and twice by a producer
+/// with two demuxers. A grant sized from the bitrate alone made such a title
+/// sleep out the rest of the epoch in the middle of its own index.
+///
+/// 16 MiB is what an ordinary 9 Mbps title may already read in its first
+/// epoch. Read in transport chunks, as probes and two-demuxer producers do,
+/// it covers that index twice for a three-hour film. An input with larger
+/// windows is charged a whole window per seek, so it covers fewer opens.
+///
+/// It is granted per opened input, including an input reopened in a loop.
+/// Direct and shared transfers register once per range request, so they must
+/// keep ignoring it: repeated ranges would escape pacing.
+const CONTAINER_OPEN_BYTES: u64 = 16 * 1024 * 1024;
 
 pub use plurxd_admission::source_budget::source_pressure_changed;
 
@@ -153,8 +169,8 @@ pub struct SourceRequest {
     store: Arc<dyn Store>,
     owner: ForegroundSourceOwner,
     file: MediaFile,
-    /// Seconds of media a new transfer input may read before epoch pacing
-    /// engages. Zero keeps the input paced from its first byte.
+    /// Seconds of media a new transfer input may read, beyond the
+    /// [`CONTAINER_OPEN_BYTES`] every input gets, before epoch pacing engages.
     startup_burst_secs: f64,
 }
 /// Permission for a strict child that must keep its original descriptor in a
@@ -165,11 +181,23 @@ pub struct SourceRequest {
 pub(crate) struct SourceChildReadBudget {
     _source: SourceFence,
     custody: SourceCustody,
-    budget: tokio::sync::Mutex<(Option<SourceServiceGrant>, u64)>,
+    budget: tokio::sync::Mutex<ChildReadGrant>,
     pause: Option<plurx_core::process::bounded::SourcePauseController>,
 }
 #[cfg(target_os = "linux")]
+#[derive(Default)]
+struct ChildReadGrant {
+    grant: Option<SourceServiceGrant>,
+    used: u64,
+    /// Bytes reserved from the observer's startup burst; never refunded.
+    startup_used: u64,
+}
+#[cfg(target_os = "linux")]
 impl SourceChildReadBudget {
+    #[cfg(test)]
+    pub(crate) async fn epoch_bytes_used(&self) -> u64 {
+        self.budget.lock().await.used
+    }
     pub(crate) async fn reserve_bytes(
         &self,
         count: usize,
@@ -199,18 +227,28 @@ impl SourceChildReadBudget {
             }
             let now = source_fence::unix_ms();
             if budget
-                .0
+                .grant
                 .as_ref()
                 .is_none_or(|grant| now >= grant.expires_at_ms)
             {
-                budget.0 = Some(observer.transfer_epoch().await?);
-                budget.1 = 0;
+                budget.grant = Some(observer.transfer_epoch().await?);
+                budget.used = 0;
             }
-            let grant = budget.0.as_ref().expect("strict source epoch");
-            if grant.foreground_bytes.saturating_sub(budget.1) >= count as u64 {
+            // The epoch above is still published, so background work sees the
+            // same foreground signal while the burst is spent.
+            if observer
+                .startup_burst_bytes()
+                .saturating_sub(budget.startup_used)
+                >= count as u64
+            {
+                budget.startup_used = budget.startup_used.saturating_add(count as u64);
+                return Ok(());
+            }
+            let grant = budget.grant.as_ref().expect("strict source epoch");
+            if grant.foreground_bytes.saturating_sub(budget.used) >= count as u64 {
                 // Reserve the whole issued scalar syscall before CONTINUE.
                 // Failed, partial and abandoned reads never refund this credit.
-                budget.1 = budget.1.saturating_add(count as u64);
+                budget.used = budget.used.saturating_add(count as u64);
                 return Ok(());
             }
             let now = source_fence::unix_ms();
@@ -399,7 +437,7 @@ impl SourceRequest {
         Ok(Arc::new(SourceChildReadBudget {
             _source: source,
             custody,
-            budget: tokio::sync::Mutex::new((None, 0)),
+            budget: tokio::sync::Mutex::default(),
             pause: plurx_core::process::bounded::source_pause_controller(),
         }))
     }
@@ -445,15 +483,13 @@ impl SourceRequest {
         self
     }
     fn startup_burst_bytes(&self) -> u64 {
-        if self.startup_burst_secs <= 0.0 {
-            return 0;
-        }
         let millis = (self.startup_burst_secs * 1_000.0) as u128;
         self.average_bps()
             .map_or_else(
                 || u128::from(self.foreground_epoch_bytes()).saturating_mul(millis) / 5_000,
                 |bps| bps.saturating_mul(millis) / 8_000,
             )
+            .saturating_add(u128::from(CONTAINER_OPEN_BYTES))
             .min(512_u128 * 1024 * 1024) as u64
     }
     pub(crate) fn file(&self) -> &MediaFile {
