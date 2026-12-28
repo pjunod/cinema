@@ -565,8 +565,21 @@ async fn waiting_viewers(
         .collect())
 }
 
+/// Which jobs a text pass runs. A viewer's lane never waits behind work
+/// nobody is watching; see `subtitle_translation::manager::worker_pass`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Translations a viewer waits on.
+    Viewer,
+    /// Model operations and translations whose viewer has left.
+    Background,
+}
+
+/// Runs the first job of `lane` that can run. Returns whether to look again
+/// soon: a job ran, or a viewer's slice was refused its turn.
 pub async fn worker_pass(
     state: &TextWorker<'_>,
+    lane: Lane,
     shutdown: &CancellationToken,
 ) -> Result<bool, StoreError> {
     let authority = std::sync::Arc::clone(&state.local.authority);
@@ -596,6 +609,7 @@ pub async fn worker_pass(
     if !translations.is_empty() && super::verified(state).await? {
         jobs.extend(translations);
     }
+    let mut viewer_refused = false;
     for candidate in jobs {
         let source = candidate.supported_payload()?;
         if shutdown.is_cancelled() {
@@ -634,6 +648,11 @@ pub async fn worker_pass(
             Some(_) => viewer_waiting(state, &candidate.id).await?,
             None => false,
         };
+        if viewer != (lane == Lane::Viewer)
+            || (!viewer && file_id.is_some() && state.local.models.translation.viewer_is_running())
+        {
+            continue;
+        }
         let ttfc = &state.local.models.translation.ttfc;
         let fresh = first_slice(&candidate);
         let mut waited = std::time::Duration::ZERO;
@@ -662,7 +681,10 @@ pub async fn worker_pass(
             }
             match admitted {
                 Some(admission) => Some(Arc::new(admission)),
-                None => continue,
+                None => {
+                    viewer_refused |= viewer;
+                    continue;
+                }
             }
         } else {
             None
@@ -743,9 +765,11 @@ pub async fn worker_pass(
                 }
                 // A viewer's next slice is due at once (its yield asks for
                 // the next millisecond); do not leave it to the loop's poll.
+                // A model operation runs in the background lane, and may be
+                // the verification a viewer's translation waits for.
                 crate::subtitle_translation::manager::wake_after_viewer_progress(
                     &state.local.models.translation.wake,
-                    viewer,
+                    viewer || file_id.is_none(),
                 );
             }
             Ok(false) => {
@@ -778,7 +802,7 @@ pub async fn worker_pass(
         active.finish().await;
         return Ok(true);
     }
-    Ok(false)
+    Ok(viewer_refused)
 }
 /// How an attempt of job `id` that ended with `reason` settles. An
 /// interrupted attempt, or one waiting for playback capacity, goes back to

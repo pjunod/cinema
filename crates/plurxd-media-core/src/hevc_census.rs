@@ -527,7 +527,6 @@ struct RehearsalRead<'a> {
 
 /// Rehearse a Source census with the viewer's total time limit. The child
 /// remains background work, and the caller owns the broker's read budget.
-#[cfg(unix)]
 pub(crate) async fn measure_for_rehearsal(
     file: &MediaFile,
     budget: Arc<dyn crate::source_budget::SourceBudget>,

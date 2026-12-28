@@ -5,6 +5,7 @@
 use crate::{
     background_jobs::JobFence,
     prodrun::{ProducerRegistration, ProducerSlot, ProducerWriters},
+    producer_spawn::{Descriptors, ExtraOutput, ExtraOutputReader},
     source_generation::{SourceGenerationDispatch, SourceRenditionOwners},
     source_input::SourceInput,
     transcode::source_actor::SourceGenerationAuthority,
@@ -157,6 +158,7 @@ fn reader<R: AsyncRead + Unpin + Send + 'static>(
         }
     })
 }
+#[cfg(target_os = "linux")]
 pub(crate) fn output_pair() -> Result<(std::fs::File, tokio::net::UnixStream), String> {
     let (read, write) =
         std::os::unix::net::UnixStream::pair().map_err(|_| "copy_output_pair_failed".to_owned())?;
@@ -166,6 +168,77 @@ pub(crate) fn output_pair() -> Result<(std::fs::File, tokio::net::UnixStream), S
         .map_err(|_| "copy_output_pair_runtime".to_owned())?;
     let descriptor: std::os::fd::OwnedFd = write.into();
     Ok((std::fs::File::from(descriptor), read))
+}
+
+/// The outputs a copy child writes beyond its stdout. The recipe's argv names
+/// each by its Unix descriptor; [`Self::args`] gives it the URL this
+/// platform's child can open.
+struct CopyOutputs {
+    canonical: ExtraOutput,
+    clock: ExtraOutput,
+    tap: Option<ExtraOutput>,
+}
+struct CopyOutputReaders {
+    canonical: ExtraOutputReader,
+    clock: ExtraOutputReader,
+    tap: Option<ExtraOutputReader>,
+}
+impl CopyOutputs {
+    fn create(args: &[String]) -> Result<Self, String> {
+        let output =
+            |target| ExtraOutput::create(target).map_err(|_| "copy_output_pair_failed".to_owned());
+        Ok(Self {
+            canonical: output(6)?,
+            clock: output(7)?,
+            tap: args
+                .iter()
+                .any(|arg| arg == super::SOURCE_TAP_URL)
+                .then(|| output(8))
+                .transpose()?,
+        })
+    }
+
+    fn args(&self, args: Vec<String>) -> Vec<String> {
+        let mut named: Vec<String> = ExtraOutput::FFMPEG_GLOBAL_ARGS
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        for arg in args {
+            let output = match arg.as_str() {
+                super::CANONICAL_URL => Some(&self.canonical),
+                super::CLOCK_URL => Some(&self.clock),
+                super::SOURCE_TAP_URL => self.tap.as_ref(),
+                _ => None,
+            };
+            match output {
+                Some(output) => {
+                    named.extend(
+                        ExtraOutput::FFMPEG_OUTPUT_ARGS
+                            .iter()
+                            .map(|arg| (*arg).to_owned()),
+                    );
+                    named.push(output.url().to_owned());
+                }
+                None => named.push(arg),
+            }
+        }
+        named
+    }
+
+    fn descriptors(&self) -> Descriptors {
+        [Some(&self.canonical), Some(&self.clock), self.tap.as_ref()]
+            .into_iter()
+            .flatten()
+            .fold(Descriptors::default(), Descriptors::with_extra_output)
+    }
+
+    fn into_readers(self, child: &tokio::process::Child) -> std::io::Result<CopyOutputReaders> {
+        Ok(CopyOutputReaders {
+            canonical: self.canonical.into_reader(child)?,
+            clock: self.clock.into_reader(child)?,
+            tap: self.tap.map(|tap| tap.into_reader(child)).transpose()?,
+        })
+    }
 }
 
 pub(crate) struct RunningCopyGeneration {
@@ -237,16 +310,11 @@ pub(crate) async fn spawn_source_generation(
     owner: CopyGenerationOwner<'_>,
     slot: Arc<ProducerSlot>,
 ) -> Result<RunningCopyGeneration, String> {
-    // Pair creation is fallible before any child exists. Retain and explicitly
-    // close/join the input on every refusal rather than dropping its waiter.
-    let tapped = args.iter().any(|arg| arg == super::SOURCE_TAP_URL);
-    let pairs = output_pair().and_then(|canonical| {
-        let clock = output_pair()?;
-        let tap = if tapped { Some(output_pair()?) } else { None };
-        Ok((canonical, clock, tap))
-    });
-    let ((canonical_write, canonical), (clock_write, clock), tap) = match pairs {
-        Ok(pairs) => pairs,
+    // Making an output is fallible before any child exists. Retain and
+    // explicitly close/join the input on every refusal rather than dropping
+    // its waiter.
+    let outputs = match CopyOutputs::create(args) {
+        Ok(outputs) => outputs,
         Err(error) => {
             let _ = input.close_and_wait().await;
             return Err(error);
@@ -257,6 +325,7 @@ pub(crate) async fn spawn_source_generation(
         return Err(error);
     }
     let args = crate::source_input::source_args(args, source_path, &[3], Some(input.url()));
+    let args = outputs.args(args);
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1
         || args
             .windows(2)
@@ -265,12 +334,7 @@ pub(crate) async fn spawn_source_generation(
         let _ = input.close_and_wait().await;
         return Err("copy_requires_one_input".into());
     }
-    let (tap_write, tap) = tap.unzip();
-    let mut descriptors = crate::producer_spawn::Descriptors::from_files(None, None, None, false)
-        .with_copy_measurements(&canonical_write, &clock_write);
-    if let Some(tap_write) = &tap_write {
-        descriptors = descriptors.with_copy_source_tap(tap_write);
-    }
+    let descriptors = outputs.descriptors();
     let (permit, work): (Option<Box<dyn Send>>, _) = match &owner {
         CopyGenerationOwner::Source { owners, .. } => match owners.retained_initial_permit() {
             Some(permit) => (
@@ -309,9 +373,10 @@ pub(crate) async fn spawn_source_generation(
             return Err(error);
         }
     };
-    drop(canonical_write);
-    drop(clock_write);
-    drop(tap_write);
+    // Taken while the child is still ours: a Windows reader admits only a
+    // connection from this exact process. A refusal here is settled below,
+    // once the child has its registered owner.
+    let readers = outputs.into_readers(&spawned.child);
     let (registration, writers) = slot
         .attach_registered_source_job_owned(
             spawned.child,
@@ -327,11 +392,20 @@ pub(crate) async fn spawn_source_generation(
     {
         owners.registered(&dispatch, &registration);
     }
+    let readers = match readers {
+        Ok(readers) => readers,
+        Err(_) => {
+            let _ = slot.request_registered_retirement(&registration).await;
+            writers.settled();
+            let _ = registration.wait_confirmed_reap().await;
+            return Err("copy_output_reader_failed".into());
+        }
+    };
     let (sender, receiver) = tokio::sync::mpsc::channel(PIPE_CHANNEL);
     let mut tasks = vec![
         reader(spawned.stdout, CopyPipeKind::Av, sender.clone()),
-        reader(canonical, CopyPipeKind::Canonical, sender.clone()),
-        reader(clock, CopyPipeKind::Clock, sender.clone()),
+        reader(readers.canonical, CopyPipeKind::Canonical, sender.clone()),
+        reader(readers.clock, CopyPipeKind::Clock, sender.clone()),
     ];
     let mut kinds = [
         CopyPipeKind::Av,
@@ -340,7 +414,7 @@ pub(crate) async fn spawn_source_generation(
         CopyPipeKind::Diagnostic,
     ]
     .to_vec();
-    if let Some(tap) = tap {
+    if let Some(tap) = readers.tap {
         tasks.push(reader(tap, CopyPipeKind::Tap, sender.clone()));
         kinds.push(CopyPipeKind::Tap);
     }

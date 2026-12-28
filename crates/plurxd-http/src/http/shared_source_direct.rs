@@ -289,6 +289,11 @@ impl PreparedSourceStart {
                 .map_err(|_| SourceStartFailure::Unresolved),
         }
     }
+    /// An HLS delivery that copies its video: only a bounded presentation
+    /// carries one.
+    pub(super) fn is_hls_copy(&self) -> bool {
+        matches!(self, Self::Hls(prepared) if prepared.copies_video())
+    }
     pub(super) fn principal(&self) -> &PlaybackPrincipal {
         match self {
             Self::Hls(prepared) => prepared.principal(),
