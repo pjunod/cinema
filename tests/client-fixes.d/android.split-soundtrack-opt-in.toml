@@ -1,0 +1,8 @@
+# The split soundtrack helper read a Media3 type without its opt-in, so lintDebug refused the app. The test covers the helper; lintDebug checks the opt-in.
+[[fixes]]
+id = "android.split-soundtrack-opt-in"
+commits = ["6a2479956026c77f578d199c5b422d91dfd7b9d0"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/FirstFrameRecord.kt"
+source_anchor = "@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/FirstFrameRecordTest.kt"
+test_anchor = "fun aSingleSplitSoundtrackIsWhatIsSentForTheSelectionAndNoSwitch()"
