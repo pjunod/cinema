@@ -581,7 +581,7 @@ class Controller internal constructor(
                     Log.i("PlurxPlayback", "continuous previous quality restored request=$request cancelProven=$cancelProven")
                     if (request < 0 && request == continuousAutoRequest && continuousAutoEpoch == mediaMutationEpoch &&
                         autoExecuting() && autoDesiredCandidate?.id == row.text("candidate_id")) {
-                        failAutoPreparation()
+                        failAutoPreparation(confirmed = cancelProven)
                     } else directedChange?.takeIf { it.pending?.sequence == request }?.let { change ->
                         val pending = change.pending
                         if (pending != null && change.incumbentSelection != null && playbackIntent.retainQualityChange(pending, null)) {
@@ -1531,6 +1531,7 @@ class Controller internal constructor(
     private val interceptedTransportCallbacks = ArrayDeque<Pair<ExoPlayer, Boolean>>()
     private var autoPreparing = false
     private var autoVoluntary = true
+    private val autoStepDown = AutoStepDownLedger()
     private var autoMildSamples = 0
     private var autoMildTransferCompletedMs: Long? = null
     private val autoDecoderRejected = playbackIntent.rejectedAutoCandidateIds
@@ -3867,6 +3868,8 @@ class Controller internal constructor(
             surfaceOwner.exhaustedAfterReopenBudget(mediaMutationEpoch, positionMs)
             return
         }
+        // The reopen is certain now; a recovery that stops above must not spend it.
+        selectRefusedStepDownForStall()
         val reason = "stall"
         raiseRecoveryStep(null, "Reconnecting to the stream.")
         val attempt = beginPlaybackAttempt(reason, observedAtMs)
@@ -5201,6 +5204,7 @@ class Controller internal constructor(
     }
 
     private fun resetAutoQualityBudgetForViewer() {
+        autoStepDown.reset()
         optionalAutoAttempt = null
         autoSwitchTimes.clear()
         autoLastSwitchMs = null
@@ -5409,6 +5413,7 @@ class Controller internal constructor(
             player.bufferedPosition - player.currentPosition)
         val pressure = ((severe || autoMildSamples >= 2) &&
             (current.peak_bps != null || player.bufferedPosition - player.currentPosition < 10_000L)) || producerPressure
+        if (reopenForRefusedStepDown(current, policyCatalog, link, downsideCost, producerPressure, now)) return
         val aspect = current.width.toDouble() / current.height
         val neededWidth = minOf(target.width_px.toDouble(), target.height_px * aspect)
         val neededHeight = minOf(target.height_px.toDouble(), target.width_px / aspect)
@@ -5443,6 +5448,8 @@ class Controller internal constructor(
         autoDesiredCandidate = chosen
         if (!pressure) autoTransfersByPlayer[player]?.let { autoLastEvaluation = Triple(it, mediaMutationEpoch, now) }
         autoVoluntary = !pressure
+        autoStepDown.began(attempt, if (pressure) stepDownAsk(chosen, current,
+            autoStepDownFallbackCause(link, downsideCost, producerPressure), severe, now) else null)
         autoPreparing = true
         autoPreparedTargetRevision = target.revision
         autoPreparedMutationEpoch = mediaMutationEpoch
@@ -5693,11 +5700,11 @@ class Controller internal constructor(
         settleOptionalAutoFailure(boundary.optional, blockTarget = false)
     }
 
-    private fun failAutoPreparation(attempt: OptionalAutoAttempt? = optionalAutoAttempt) {
-        if (attempt != null) settleOptionalAutoFailure(attempt, blockTarget = true)
+    private fun failAutoPreparation(attempt: OptionalAutoAttempt? = optionalAutoAttempt, confirmed: Boolean = true) {
+        if (attempt != null) settleOptionalAutoFailure(attempt, blockTarget = true, confirmed = confirmed)
     }
 
-    private fun settleOptionalAutoFailure(attempt: OptionalAutoAttempt, blockTarget: Boolean) {
+    private fun settleOptionalAutoFailure(attempt: OptionalAutoAttempt, blockTarget: Boolean, confirmed: Boolean = true) {
         if (optionalAutoAttempt !== attempt) return
         val restored = attempt.withdraw(playbackIntent)
         // Even if a newer intent owns the wire, this ended attempt no longer
@@ -5709,6 +5716,91 @@ class Controller internal constructor(
         autoPreparing = false
         autoUpgradeSinceMs = null
         if (restored) playbackControl.reportEvidence()
+        if (restored && blockTarget) keepRefusedStepDown(attempt, confirmed)
+    }
+
+    private fun stepDownAsk(chosen: tv.plurx.app.data.QualityCandidate, current: tv.plurx.app.data.QualityCandidate,
+        cause: AutoStepDownCause?, severe: Boolean, now: Long): AutoRefusedStepDown? {
+        val session = sessionId ?: return null
+        return AutoRefusedStepDown(session, player, current.id, chosen, cause ?: return null, severe, now, mediaMutationEpoch)
+    }
+
+    private fun isCurrentStepDown(stepDown: AutoRefusedStepDown, now: Long): Boolean =
+        stepDown.isCurrent(sessionId, player, autoActiveCandidateId, now)
+
+    /** The next evaluation decides, not this call: a failed successor is still being released here. */
+    private fun keepRefusedStepDown(attempt: OptionalAutoAttempt, confirmed: Boolean) {
+        val now = monotonicNowMs()
+        val kept = autoStepDown.failed(attempt, confirmed) { isCurrentStepDown(it, now) } ?: return
+        autoNextTickMs = 0L
+        surfaceOwner.logOnly(mediaMutationEpoch, "auto_step_down_refused:${kept.cause.name.lowercase()}:severe=${kept.severe}:" +
+            "runway_ms=${player.bufferedPosition - player.currentPosition}:${kept.candidate.id}")
+    }
+
+    private fun refusedStepDownAction(refused: AutoRefusedStepDown, current: tv.plurx.app.data.QualityCandidate,
+        candidates: List<tv.plurx.app.data.QualityCandidate>, link: Double?, cost: Double?,
+        producerPressure: Boolean, stalled: Boolean, now: Long): AutoRefusedStepDownAction {
+        autoSwitchTimes.removeAll { now - it >= 3_600_000L }
+        return autoRefusedStepDownAction(refused, current, candidates, autoDecoderRejected, link, cost, producerPressure,
+            runwayMs = player.bufferedPosition - player.currentPosition, playbackRate = player.playbackParameters.speed,
+            switchBudgetOpen = autoSwitchTimes.size < 6 && autoLastSwitchMs?.let { now - it < 60_000L } != true,
+            needsFreshLink = !stalled && refused.mutationEpoch != mediaMutationEpoch)
+    }
+
+    /** True when the evaluation reopened, so it asks for nothing else. Its own gate already holds. */
+    private fun reopenForRefusedStepDown(current: tv.plurx.app.data.QualityCandidate,
+        candidates: List<tv.plurx.app.data.QualityCandidate>, link: Double?, cost: Double?,
+        producerPressure: Boolean, now: Long): Boolean {
+        val refused = autoStepDown.refused ?: return false
+        if (!isCurrentStepDown(refused, now)) { autoStepDown.settled(); return false }
+        // The outgoing selection is not this player's until its handoff
+        // settles, and a reopen that cannot start must not spend the need.
+        if (!refused.confirmed || pendingPreparedControlHandoff != null || !playbackControlBootstrapFence.isActive()) return false
+        return when (val action = refusedStepDownAction(refused, current, candidates, link, cost, producerPressure, stalled = false, now)) {
+            AutoRefusedStepDownAction.KeepPlaying -> false
+            AutoRefusedStepDownAction.Recovered -> { autoStepDown.settled(); false }
+            is AutoRefusedStepDownAction.Reopen -> {
+                adoptRefusedStepDown(action.candidate, now)
+                surfaceOwner.logOnly(mediaMutationEpoch, "auto_step_down_reopen:${refused.cause.name.lowercase()}:${action.candidate.id}")
+                restartAt(realPosition(), "auto-step-down")
+                true
+            }
+        }
+    }
+
+    /**
+     * The evidence a refused step-down was asked on can expire during the stall
+     * it predicted. Reopening the same delivery then repeats it, so the
+     * step-down stands in when the stall's own evidence named no rung. Decided
+     * on the real buffer: a stall with film still loaded must not lower Auto.
+     */
+    private fun selectRefusedStepDownForStall() {
+        val now = monotonicNowMs()
+        val refused = autoStepDown.refused?.takeIf { isCurrentStepDown(it, now) } ?: return
+        if (autoDesiredCandidate != null && autoDesiredCandidate?.id != autoActiveCandidateId) return
+        if (!tv.plurx.app.data.Session.displayAwareAuto || !tv.plurx.app.data.Session.autoAbr ||
+            autoRouteProtocol != "route-v1" || !autoExecuting() || !player.playWhenReady ||
+            playbackIntent.pendingSeek != null || pendingPreparedControlHandoff != null) return
+        val candidates = measuredCostCatalog()
+        val current = candidates.firstOrNull { it.hasValidIdentity && it.id == autoActiveCandidateId } ?: return
+        val action = refusedStepDownAction(refused, current, candidates, link = null, cost = null,
+            producerPressure = autoActiveProductionPressure(sessionStatus, sessionStatusAgeMs?.let { now - it }, now,
+                sessionId, current.id, player.bufferedPosition - player.currentPosition), stalled = true, now)
+        if (action !is AutoRefusedStepDownAction.Reopen) return
+        adoptRefusedStepDown(action.candidate, now)
+        surfaceOwner.logOnly(mediaMutationEpoch, "auto_quality_recovery:refused_step_down:${action.candidate.id}")
+    }
+
+    /** The caller reopens in the same turn. A reopen is charged to the switch budget like any other switch. */
+    private fun adoptRefusedStepDown(next: tv.plurx.app.data.QualityCandidate, now: Long) {
+        autoStepDown.settled()
+        optionalAutoAttempt = null
+        autoLastSwitchMs = now
+        autoSwitchTimes.add(now)
+        autoDesiredCandidate = next
+        playbackIntent.requestAutomaticCandidate(next.id, next.target_height)
+        autoPreparing = false
+        autoUpgradeSinceMs = null
     }
 
     private var continuousProbeLastMs: Long? = null
