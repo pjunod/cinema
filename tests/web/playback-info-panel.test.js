@@ -14,6 +14,9 @@ const vm = require("node:vm");
 const web = path.resolve(__dirname, "../../crates/plurxd/src/web");
 const contract = require("../playback/playback-info-fields.json");
 const stats = fs.readFileSync(path.join(web, "player/stats.js"), "utf8");
+// The object-audio classification the player pages share.
+const dynamicRange = fs.readFileSync(path.join(web, "detail/dynamic-range.js"), "utf8");
+const objectAudio = dynamicRange.slice(dynamicRange.indexOf("function objectAudioName("), dynamicRange.indexOf("function premiumAudio("));
 const liveTvPage = fs.readFileSync(path.join(web, "pages/live-tv.js"), "utf8");
 const PlurxLiveTv = require(path.join(web, "live-tv.js"));
 
@@ -29,7 +32,7 @@ function playbackInfo(extra = {}) {
     localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
     console, ...extra,
   });
-  vm.runInContext(`${stats.slice(0, end)}
+  vm.runInContext(`${objectAudio}${stats.slice(0, end)}
     this.api={STATS_ROWS,PLAYBACK_INFO_PAGES,playbackInfoModel,playbackInfoSentStream,playbackInfoComparison,
       playbackInfoPanelHtml,playbackInfoStripHtml,playbackInfoReport,playbackInfoStoredMode,playbackInfoOpeningPage,
       playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob,
@@ -38,6 +41,24 @@ function playbackInfo(extra = {}) {
 }
 
 const pi = playbackInfo();
+
+test("a copied sibling is what is sent, with its object audio, and an encode carries none", () => {
+  const key = { kind: "hls", id: "s-1", audioIndex: 0 };
+  const read = (audio) => pi.playbackInfoComparison("R",
+    { audio: { codec: "TrueHD", channels: "7.1", objects: "Dolby Atmos" } },
+    pi.playbackInfoSentStream({ session: { kind: "hls", id: "s-1" }, packaging: { value: "hls", basis: "planned" },
+      audio: Object.fromEntries(Object.entries(audio).map(([k, value]) => [k, { value, basis: "planned" }])) }, key));
+  const row = (table, id) => table.audio.rows.find((r) => r.id === id);
+  // The film's own Atmos E-AC-3 in place of the selected TrueHD.
+  const sibling = read({ action: "copy", source_index: 0, codec: "eac3", channels: 6, object_audio: "eac3_joc" });
+  assert.equal(row(sibling, "codec").sent, "E-AC-3");
+  assert.equal(row(sibling, "objects").sent, "Dolby Atmos");
+  assert.equal(row(sibling, "objects").changed, false);
+  const encode = read({ action: "encode", source_index: 0, codec: "eac3", channels: 6 });
+  assert.equal(row(encode, "objects").sent, "Not carried");
+  // The selected track itself: one column, nothing claimed twice.
+  deepEqual(read({ action: "copy", source_index: 0, object_audio: "truehd_atmos" }).audio.columns, ["Track, sent unchanged"]);
+});
 
 test("rolling and VOD jobs use the producer state even while the viewer is playing", () => {
   const ctx = vm.createContext({ playbackInfoJob: pi.playbackInfoJob });
@@ -88,7 +109,6 @@ test("a row is offered only for the kinds its field applies to", () => {
     }
     for (const field of allFields) {
       if (!field.applies_to.includes(kind) || field.folds_into || field.home === "overview") continue;
-      if (field.group === "Data availability") continue; // a reserved reading; listed, never drawn as a row
       if (["source_video", "source_resolution", "source_bitrate", "container", "stream_frame", "stream_format",
         "frame_comparison", "source_audio", "delivered_audio"].includes(field.id)) continue; // drawn by the comparison
       assert.ok(ids.includes(field.id), `${field.id} applies to ${kind} and has a value, so it is drawn`);
@@ -147,7 +167,7 @@ test("every field a kind offers is reachable on exactly one page", () => {
 
 test("Data availability lists what this session should have and does not, a whole group as one line", () => {
   const model = pi.playbackInfoModel({ kind: "L", methodKind: "T", state: "playing", values: { live_edge: "3.0 s" },
-    unsupported: { source_read: "No measurement exists", reception_strength: "This tuner reports no signal data",
+    unsupported: { reception_strength: "This tuner reports no signal data",
       reception_quality: "This tuner reports no signal data", reception_symbol_quality: "This tuner reports no signal data",
       device_audio: "Not reported by this browser" },
     failed: {}, notices: [{ label: "Audio route", reason: "Not reported by the browser" }], source: {}, sent: null });
@@ -155,7 +175,6 @@ test("Data availability lists what this session should have and does not, a whol
   deepEqual(group.rows.map((r) => [r.label, r.value]), [
     ["Reception", "This tuner reports no signal data"],
     ["Device audio output", "Not reported by this browser"],
-    ["Source read", "No measurement exists"],
     ["Audio route", "Not reported by the browser"],
   ].sort((a, b) => (a[0] === "Reception" ? -1 : b[0] === "Reception" ? 1 : 0)));
   // A reading that is present is never also listed as missing.
@@ -164,6 +183,12 @@ test("Data availability lists what this session should have and does not, a whol
       reception_symbol_quality: "Not reported by this tuner", reception_quality: "should not show" }, source: {}, sent: null });
   const rows = present.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability").rows;
   deepEqual(rows.map((r) => r.label), ["Signal strength", "Symbol quality"]);
+});
+
+test("no field, player or Live TV page lists a reading nothing can measure", () => {
+  const read = (file) => require("node:fs").readFileSync(require("node:path").join(__dirname, "../..", file), "utf8");
+  for (const file of ["tests/playback/playback-info-fields.json", "crates/plurxd/src/web/player/stats.js", "crates/plurxd/src/web/pages/live-tv.js"])
+    assert.doesNotMatch(read(file), /source_read|No measurement exists/, file);
 });
 
 test("the four stored values keep working, mapped as the design says", () => {
@@ -509,7 +534,7 @@ function playerReadings(p, video, { telemetry = {}, now = 10000 } = {}) {
     PlaybackPolicy: { surfaceEntersFailedRouting: () => false }, performance: { now: () => now },
     hdrLabel: (h) => h, langName: (code) => code,
   });
-  vm.runInContext(`${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
+  vm.runInContext(`${objectAudio}${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
   return ctx.read();
 }
 const availability = (readings) => pi.playbackInfoModel(readings).pages.find((page) => page.id === "diagnostics")

@@ -72,3 +72,7 @@ internal fun playerInfoPhase(failed: Boolean, presented: Boolean, buffering: Boo
  * requested, which is not playing yet.
  */
 internal fun playingAudioIndex(confirmedSplitAudio: Long?, selectedAudio: Long?): Long? = confirmedSplitAudio ?: selectedAudio
+
+/** The soundtrack playing out of several, or null when the master offers one. */
+internal fun switchedSplitAudio(options: List<SplitHlsAudio.Option>?): Long? =
+    options?.takeIf { it.size > 1 }?.singleOrNull { it.selected }?.sourceIndex

@@ -98,6 +98,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def api_document(environment: Mapping[str, str], path: str) -> dict[str, object]:
     """Use the runner's repository token only against its configured API origin."""
+    from validation.python_unit_receipts import read_get
+
     root = environment.get("GITHUB_API_URL", "").rstrip("/")
     server = urllib.parse.urlsplit(environment.get("GITHUB_SERVER_URL", ""))
     parsed = urllib.parse.urlsplit(root)
@@ -107,11 +109,9 @@ def api_document(environment: Mapping[str, str], path: str) -> dict[str, object]
         raise QualificationError("qualification API origin must match the workflow server")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or not token:
         raise QualificationError("authenticated repository API context is missing")
-    request = urllib.request.Request(root + "/repos/" + repository + path,
-                                     headers={"Authorization": "token " + token})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(request, timeout=15) as response:
-        raw = response.read(1024 * 1024 + 1)
+    raw = read_get(opener, root + "/repos/" + repository + path,
+                   {"Authorization": "token " + token}, 1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise QualificationError("qualification metadata exceeds the bounded response")
     result = json.loads(raw)

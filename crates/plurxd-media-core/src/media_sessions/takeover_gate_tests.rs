@@ -445,6 +445,36 @@ async fn takeover_loop_stops_acting_within_one_tick_of_a_local_disable() {
     );
 }
 
+/// A shutdown ends the loop at once, whether takeover is on or it sleeps
+/// through the off state, so a draining node adopts nothing.
+#[tokio::test(start_paused = true)]
+async fn takeover_loop_ends_as_soon_as_the_process_shuts_down() {
+    for on in [true, false] {
+        let switches = Switches::default();
+        switches.set(on);
+        let (mut gate, _signal, _applied) = watched_gate();
+        let mut interval = takeover_interval();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        assert_eq!(
+            gate.wait_for_tick_unless(&shutdown, &mut interval, &switches)
+                .await,
+            Some(on)
+        );
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.cancel();
+        });
+        let from = tokio::time::Instant::now();
+        assert_eq!(
+            gate.wait_for_tick_unless(&shutdown, &mut interval, &switches)
+                .await,
+            None
+        );
+        assert!(from.elapsed() < Duration::from_secs(1));
+    }
+}
+
 /// A switch write made while takeover is on (e.g. re-saving "on") costs
 /// its one read, and a wake left over from it costs the later off state
 /// nothing: the off read after that write is still current.

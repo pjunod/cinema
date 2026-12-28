@@ -1168,3 +1168,153 @@ async fn transfer_startup_burst_reads_full_windows_before_epoch_pacing() {
     input.close_and_wait().await.expect("close source");
     projections.abort();
 }
+
+/// Background work shares a source only while its foreground reader publishes
+/// a current grant, so a burst that outlives its epoch must renew it.
+#[tokio::test]
+async fn a_startup_burst_renews_the_grant_it_outlives() {
+    let window = SOURCE_WINDOW_CONTROL;
+    let bytes = vec![7; 3 * window];
+    let (observer, owner) = SourceObserver::transfer_fixture(bytes.len() as u64);
+    let (input, _file, _budget) = input_with_observer(&bytes, window, None, Some(observer)).await;
+    let projections = owner.accept_projections();
+    read_source(&input.state, 0, bytes.len() as u64)
+        .await
+        .expect("first burst read");
+    let expired = {
+        let mut budget = input.state.budget.lock().await;
+        let grant = budget.grant.as_mut().expect("published grant");
+        grant.epoch_id -= 2;
+        grant.expires_at_ms -= 2 * crate::source_custody::SERVICE_EPOCH_MS;
+        grant.epoch_id
+    };
+    read_source(&input.state, window as u64, 2 * window as u64)
+        .await
+        .expect("burst read in a later epoch");
+    let budget = input.state.budget.lock().await;
+    let renewed = budget.grant.as_ref().expect("renewed grant");
+    assert!(
+        renewed.epoch_id > expired,
+        "the burst left an expired grant"
+    );
+    assert_eq!(budget.used, 0, "the burst was charged to the epoch grant");
+    drop(budget);
+    input.close_and_wait().await.expect("close source");
+    projections.abort();
+}
+
+/// Bytes of index in an hour of 24 fps MP4. A probe reads it once, and a
+/// producer with a video and an audio demuxer reads it twice.
+const HOUR_OF_MP4_INDEX: u64 = 5 * 1024 * 1024 / 2;
+
+/// A real, registered transfer request for an hour-long title whose bitrate
+/// earns only the smallest epoch grant.
+async fn low_bitrate_transfer_request() -> (
+    tempfile::NamedTempFile,
+    crate::source_custody::SourceRequest,
+) {
+    use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+    use plurx_core::store::{SqliteStore, Store};
+    let mut media = tempfile::NamedTempFile::new().expect("title");
+    std::io::Write::write_all(
+        &mut media,
+        &vec![7; HOUR_OF_MP4_INDEX as usize + 1024 * 1024],
+    )
+    .expect("title bytes");
+    let size = media.as_file().metadata().expect("title facts").len() as i64;
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Movies".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Quiet hour".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let probe = ProbeResult {
+        duration_ms: Some(3_600_000),
+        ..ProbeResult::default()
+    };
+    let path = media.path().to_str().expect("title path");
+    let id = store
+        .upsert_file(item, path, size, 1, &probe)
+        .await
+        .expect("file");
+    let file = store.get_file(id).await.expect("read").expect("file");
+    let request = crate::source_custody::SourceIdentity {
+        node_id: "container-open".into(),
+        boot_id: uuid::Uuid::new_v4(),
+    }
+    .request(
+        store,
+        &file,
+        "container-open",
+        uuid::Uuid::new_v4(),
+        plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Transfer,
+    );
+    (media, request)
+}
+
+/// Any byte charged to the epoch grant is a byte that can wait out the rest
+/// of a five-second epoch, so opening a title must charge it none. Sized from
+/// the bitrate alone, the grant ran out inside this index and a session
+/// create slept up to five seconds per open.
+#[tokio::test]
+async fn opening_a_low_bitrate_title_never_waits_for_the_next_epoch() {
+    let (media, request) = low_bitrate_transfer_request().await;
+    let source = SourceFence::clone_current_held(media.as_file()).expect("held title");
+    let input = SourceInput::open_foreground_held(request, source, "container-open")
+        .await
+        .expect("registered input")
+        .without_prefetch();
+    for _demuxer in 0..2 {
+        let mut offset = 0;
+        while offset < HOUR_OF_MP4_INDEX {
+            offset += read_source(&input.state, offset, HOUR_OF_MP4_INDEX - offset)
+                .await
+                .expect("index read")
+                .len() as u64;
+        }
+    }
+    let budget = input.state.budget.lock().await;
+    assert_eq!(budget.operation_used, 2 * HOUR_OF_MP4_INDEX);
+    assert_eq!(budget.used, 0, "the index was charged to the epoch grant");
+    drop(budget);
+    input.close_and_wait().await.expect("close source");
+}
+
+/// The Linux probe reserves its own reads instead of using the bridge.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_strict_child_opens_a_low_bitrate_title_within_its_burst() {
+    let (media, request) = low_bitrate_transfer_request().await;
+    let reads = request
+        .register_child_reads(media.as_file(), "container-open")
+        .await
+        .expect("registered child");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for _ in 0..HOUR_OF_MP4_INDEX / 65_536 {
+        reads
+            .reserve_bytes(65_536, &cancel)
+            .await
+            .expect("index read");
+    }
+    assert_eq!(
+        reads.epoch_bytes_used().await,
+        0,
+        "the index was charged to the epoch grant"
+    );
+}

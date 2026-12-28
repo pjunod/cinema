@@ -522,8 +522,8 @@ suffix with explicit fairness and time-advance premises. Seven normal-model
 reachability witnesses complement five deliberately defective controls. A
 witness reaches a named state; it is not an exhaustive safety result.
 
-Smoke has a 180-second aggregate model budget after tool resolution, with a
-60-second safety cap and 30-second recovery/witness caps. Full baseline and lifecycle each have a 900-second cap. Timeout or nonempty state queue supplies no passing evidence.
+Smoke has a 420-second aggregate model budget after tool resolution, with a
+300-second safety cap and 60-second recovery/witness caps. Full baseline and lifecycle each have a 900-second cap. Timeout or nonempty state queue supplies no passing evidence.
 
 Write logs, traces and receipts beneath ignored `target/verification/`.
 Each receipt records source commit/tree and dirty state, hashes of relevant

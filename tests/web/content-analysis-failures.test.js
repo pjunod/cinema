@@ -41,8 +41,11 @@ test("content analysis failures retain distinct truthful operator guidance", () 
   // A clean-exit shortfall is a verdict about the file: the guidance offers no retry.
   assert.match(shortfall.next, /nothing to retry/i);
   assert.doesNotMatch(shortfall.next, /new generation/i);
+  const damaged = info("source_video_damaged");
+  assert.match(damaged.next, /nothing to retry/i);
+  assert.match(damaged.next, /replace the file/i);
   assert.match(legacy.detail, /did not preserve enough detail/i);
-  assert.equal(new Set([timeout.title, unverified.title, shortfall.title, legacy.title]).size, 4);
+  assert.equal(new Set([timeout.title, unverified.title, shortfall.title, damaged.title, legacy.title]).size, 5);
 });
 
 test("Analysis settings offer no analysis switch: Activity's pause is the one control", () => {

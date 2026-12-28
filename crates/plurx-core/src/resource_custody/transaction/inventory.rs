@@ -255,19 +255,22 @@ fn validate_member_phase(
     }
     Ok(())
 }
-pub(super) fn protected_paths(inventory: &ObligationInventory) -> Vec<PathBuf> {
-    match inventory {
-        ObligationInventory::LegacyV1 { manifest, .. } => manifest
-            .members
-            .iter()
-            .flat_map(|m| &m.protected_paths)
-            .map(PathBuf::from)
-            .collect(),
-        ObligationInventory::TypedV2 { manifest, .. } => manifest
-            .members
-            .iter()
-            .flat_map(v2::MemberPlan::protected_paths)
-            .map(PathBuf::from)
-            .collect(),
+impl ObligationInventory {
+    /// Every path the original plan declared it may own, before any effect.
+    pub(crate) fn protected_paths(&self) -> Vec<PathBuf> {
+        match self {
+            Self::LegacyV1 { manifest, .. } => manifest
+                .members
+                .iter()
+                .flat_map(|m| &m.protected_paths)
+                .map(PathBuf::from)
+                .collect(),
+            Self::TypedV2 { manifest, .. } => manifest
+                .members
+                .iter()
+                .flat_map(v2::MemberPlan::protected_paths)
+                .map(PathBuf::from)
+                .collect(),
+        }
     }
 }

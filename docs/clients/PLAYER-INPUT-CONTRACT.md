@@ -796,7 +796,6 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 
 | Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `Source read` | – | – | – | ✓ | text | grid | all | Diagnostics / Data availability | R T C L | Reserved: no client or server measures source read activity today, so every client lists it under Data availability and draws no row. Configured input pacing is not a measurement. |
 | `Ready on server` | – | ✓ | ✓ | ✓ | seconds | grid | all | Playback health | R T C L | Contiguous complete media beginning at the latest accepted absolute playhead or seek anchor. Missing is 0.0 s; unobservable or evicted coverage is no reading, so no row. |
 | `Ready state` | – | – | – | ✓ | text | grid | all | Playback health | R T C L | Folds into `Ready on server`. The server's Ready · Missing · Unavailable, read with Ready on server so unknown is never drawn as zero. |
 | `Ready anchor` | – | – | – | ✓ | millis | grid | all | Diagnostics / Ready window | R T C L |  |

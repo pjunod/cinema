@@ -1147,3 +1147,67 @@ fn a_commit_that_fails_after_the_removal_is_repeated_by_the_next_start() {
     job.close(owner.owner_id, &closure).unwrap();
     assert!(job.snapshot().obligations.is_empty());
 }
+
+/// The live extinction fact frees the producer slot only for this owner's own
+/// armed rolling copy outside a trial. The first case shows that the fact works
+/// on this row; every other case changes one thing and must stay refused.
+#[test]
+fn a_live_extinction_fact_exempts_only_this_owners_untrialed_rolling_copy() {
+    use crate::adaptive_resources::MemoryClaim;
+
+    let admits_another_producer = |copy, recorded, own, trial: bool, phase: &str| {
+        let mut job = Job::started(copy);
+        let row = job.handle.obligation_id();
+        let owner = job.fixture.owner;
+        let resources = ResourceVector {
+            cpu_ns_per_second: 1,
+            processes: 1,
+            hardware_slots: 0,
+            tuner_slots: 0,
+            ..vector(10)
+        };
+        let group = trial.then(|| Uuid::new_v4().as_bytes().to_vec());
+        let storage = &mut job.fixture.storage;
+        let changed = storage
+            .connection
+            .execute(
+                "UPDATE obligations
+                 SET memory_claim='unknown_producer',resources=?2,trial_group_id=?3,phase=?4
+                 WHERE obligation_id=?1 AND phase='acquisition_possible'",
+                params![row.as_bytes(), codec::vector_bytes(resources), group, phase],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the job is armed and unsettled");
+        if recorded {
+            assert!(storage.live_extinct_copies.record(row));
+        }
+        let extinct_copies = storage.live_extinct_copies.clone();
+        let live = LiveOwner {
+            id: if own { owner } else { Uuid::new_v4() },
+            extinct_copies: &extinct_copies,
+            ended: &storage.ended_obligations,
+        };
+        let tx = storage.connection.transaction().unwrap();
+        let incoming = [(MemoryClaim::UnknownProducerPeak, resources)];
+        match check_memory_claim_combination(&tx, live, incoming) {
+            Ok(()) => true,
+            Err(error) => {
+                assert_eq!(error.kind, ErrorKind::ProducerBusy);
+                false
+            }
+        }
+    };
+
+    let armed = "acquisition_possible";
+    assert!(admits_another_producer(true, true, true, false, armed));
+    for (copy, recorded, own, trial, phase, name) in [
+        (false, true, true, false, armed, "an encode"),
+        (true, false, true, false, armed, "a copy not proven extinct"),
+        (true, true, false, false, armed, "a copy of another owner"),
+        (true, true, true, true, armed, "a copy in a trial"),
+        (true, true, true, false, "prepared", "a copy never armed"),
+    ] {
+        let admitted = admits_another_producer(copy, recorded, own, trial, phase);
+        assert!(!admitted, "{name}");
+    }
+}

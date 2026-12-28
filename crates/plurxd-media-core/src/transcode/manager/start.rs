@@ -757,6 +757,169 @@ impl TranscodeManager {
         );
     }
 
+    /// A shutdown that lands between a copy's scratch retirement and its graph
+    /// settlement waits for the last alias, then settles the same obligation.
+    pub(crate) async fn selected_copy_shutdown_drain_regression(&self, file_id: i64) {
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let request = self.selected_copy_quota_request_fixture(file_id).await;
+        let application_bytes =
+            usize::try_from(request.application_owner_bytes).expect("actual application bytes");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        runtime
+            .refresh_admission_capacity(deadline)
+            .await
+            .expect("actual current capacity before original copy R");
+        assert!(!runtime.has_unsettled_copy());
+        let mut original = runtime
+            .prepare_copy_vod(request, deadline)
+            .await
+            .expect("actual original copy R");
+        let application = original
+            .take_application_lease(application_bytes)
+            .expect("actual original app lease");
+        let native = original
+            .prepare_retirement(true, deadline)
+            .await
+            .expect("scratch retired, graph sealed");
+        drop(original);
+        self.retired_copy_tickets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                uuid::Uuid::new_v4(),
+                SelectedCopyTerminalTicket {
+                    playback_lane: None,
+                    native,
+                    quota: None,
+                    actor: None,
+                },
+            );
+        self.drain_selected_copies_for_shutdown(
+            std::time::Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        .expect_err("a live application alias still holds the close");
+        assert!(runtime.has_unsettled_copy());
+        drop(application);
+        self.drain_selected_copies_for_shutdown(deadline)
+            .await
+            .expect("the shutdown drain settles the original close");
+        assert!(!runtime.has_unsettled_copy());
+        assert!(
+            self.retired_copy_tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "the settled ticket leaves the registry"
+        );
+    }
+
+    /// A shutdown retires a copy that still plays, and settles it and one that
+    /// was already retired long before either's grace ends.
+    pub(crate) async fn selected_copy_shutdown_sessions_regression(&self, file_id: i64) {
+        const GRACE_MS: i64 = 3_600_000;
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        for already_retired in [false, true] {
+            let session = self.playing_selected_copy_fixture(file_id, GRACE_MS).await;
+            let id = "shutdown-copy".to_owned();
+            self.register_session_for_test(&id, Arc::clone(&session))
+                .await;
+            if already_retired {
+                let (_, ticket) = spawn_rolling_retirement_owner(
+                    Arc::clone(&self.sessions),
+                    Arc::clone(&self.retired_presentations),
+                    Arc::clone(&self.active_session_count),
+                    Arc::clone(&self.store),
+                    Arc::clone(&self.recent_marker_ambiguities),
+                    id.clone(),
+                    Arc::clone(&session),
+                    None,
+                    "test_end",
+                );
+                tokio::time::timeout(Duration::from_secs(60), ticket.settlement.wait())
+                    .await
+                    .expect("the ordinary retirement finishes")
+                    .expect("the ordinary retirement succeeds");
+                assert!(self.sessions.lock().await.is_empty());
+                assert!(self.retired_presentations.lock().await.contains_key(&id));
+                assert!(
+                    session.retired_release.deadline().is_some_and(|until| until
+                        > Instant::now() + Duration::from_secs(GRACE_MS as u64 / 2_000)),
+                    "the retired copy is still inside its grace"
+                );
+            }
+            drop(session);
+            assert!(runtime.has_unsettled_copy());
+            self.drain_selected_copies_for_shutdown(
+                std::time::Instant::now() + Duration::from_secs(60),
+            )
+            .await
+            .expect("the shutdown drain does not wait for the grace");
+            assert!(!runtime.has_unsettled_copy());
+            assert!(self.sessions.lock().await.is_empty());
+            assert!(self.retired_presentations.lock().await.is_empty());
+        }
+    }
+
+    /// A session whose real copy has started and that advertises one segment
+    /// of `grace_ms`, so its retirement promises that long a grace.
+    async fn playing_selected_copy_fixture(&self, file_id: i64, grace_ms: i64) -> Arc<Session> {
+        let runtime = self.resource_runtime.as_ref().expect("actual runtime");
+        let request = self.selected_copy_quota_request_fixture(file_id).await;
+        let application_bytes =
+            usize::try_from(request.application_owner_bytes).expect("actual application bytes");
+        let client_bytes =
+            usize::try_from(request.output.client_state_bytes).expect("actual client partition");
+        let path = runtime
+            .copy_vod_output_path(&request.rendition_id)
+            .expect("configured same copy root");
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let (_, sample) = runtime
+            .refresh_admission_capacity_held(deadline)
+            .await
+            .expect("actual current capacity before original copy R");
+        let mut original = runtime
+            .prepare_copy_vod(request, deadline)
+            .await
+            .expect("actual original copy R");
+        drop(sample);
+        let application = original
+            .take_application_lease(application_bytes)
+            .expect("actual original app lease");
+        let actor_bytes = crate::playback_control::RollingActorAccounting::owner_bytes()
+            .expect("actual actor layout");
+        let (metadata, client) = original
+            .output()
+            .reserve_metadata_partitions(
+                actor_bytes,
+                client_bytes
+                    .checked_sub(actor_bytes)
+                    .expect("actor fits actual partition"),
+            )
+            .await
+            .expect("same original budget slices");
+        let accounting = crate::playback_control::RollingActorAccounting::new(metadata, client)
+            .expect("actual actor accounting");
+        let (control, registration) = crate::playback_control::RollingControlHandle::spawn_prepublication_producer_with_application(
+            "shutdown-copy-actor", application, accounting);
+        drop(registration);
+        original.start(deadline).await.expect("actual copy starts");
+        let mut session =
+            crate::transcode::test_support::test_session_with_optional_child(path, control, false);
+        session.selected_core_copy = true;
+        session.core_copy = Mutex::new(Some(original));
+        session.retirement_context = Some(self.rolling_retirement_context());
+        session.segments.lock().await.segs.push(SegmentMeta {
+            index: 0,
+            name: "seg00000.m4s".to_owned(),
+            start_ms: 0,
+            end_ms: grace_ms,
+            bytes: 4,
+            visibility: SegmentVisibility::Advertised,
+        });
+        Arc::new(session)
+    }
+
     pub(crate) async fn selected_copy_quota_refusal_regression(&self, file_id: i64) {
         let runtime = self.resource_runtime.as_ref().expect("actual runtime");
         let mut request = self.selected_copy_quota_request_fixture(file_id).await;
@@ -1253,10 +1416,13 @@ impl TranscodeManager {
         let application = planning
             .take_application_lease(application_bytes)
             .map_err(|error| format!("retaining rolling copy planning owner: {error}"))?;
-        planning
-            .prepare_inputs(deadline)
-            .await
-            .map_err(|error| format!("acquiring rolling copy planning inputs: {error}"))?;
+        planning.prepare_inputs(deadline).await.map_err(|error| {
+            rolling_journal_error(
+                "acquiring rolling copy planning inputs",
+                error.journal_refusal(),
+                &error,
+            )
+        })?;
         let report = planning
             .collect_and_refine(deadline)
             .await
@@ -4557,7 +4723,13 @@ impl TranscodeManager {
                     )
                     .await;
                     start_settlement.disarm();
-                    return Err(format!("selected copy root did not start: {error}"));
+                    // R's journal prepare resolves here, not at admission. The
+                    // session's ordinary close still owns its grant and charge.
+                    return Err(rolling_journal_error(
+                        "selected copy root did not start",
+                        error.journal_refusal(),
+                        &error,
+                    ));
                 }
                 if let Err(error) = spawn_core_copy_result_owner(
                     Arc::clone(&session),
@@ -5089,6 +5261,28 @@ fn rolling_admission_error(
     rolling_refusal_message(what, Some(refusal), before_reservation, error)
 }
 
+/// The custody journal admits a prepare after the ledger has. Its definite
+/// refusal for another unsettled producer committed nothing and entered
+/// nothing, so it is the same waitable busy capacity as a ledger refusal; any
+/// other failure at that step keeps its plain error.
+#[cfg(target_os = "linux")]
+fn rolling_journal_error(
+    what: &str,
+    journal_refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
+    error: &dyn std::fmt::Display,
+) -> String {
+    if let Some(refusal) = journal_refusal {
+        let (dimension, unknown) =
+            crate::cluster_features::classify_ledger_refusal(Some(refusal), None);
+        crate::cluster_features::record_admission_refusal(
+            crate::cluster_features::AdmissionPath::CopyVod,
+            dimension,
+            unknown,
+        );
+    }
+    rolling_refusal_message(what, journal_refusal, journal_refusal.is_some(), error)
+}
+
 /// A refused FFprobe image fails every source the same way until the operator
 /// configures a self-contained FFprobe, so it is answered as `unsupported_build`;
 /// any other collection failure (an I/O fault identifying the probe included)
@@ -5164,6 +5358,29 @@ mod rolling_admission_tests {
             let error = super::rolling_refusal_message("admitting", refusal, before, &"x");
             assert_eq!(error, "admitting: x", "{refusal:?} before={before}");
         }
+    }
+
+    /// The custody journal refusing a replacement for a producer that has not
+    /// settled is busy capacity (a retryable 503), not the internal error a
+    /// viewer restarting a stream used to get. Any other failure at the same
+    /// step is still a plain error.
+    #[test]
+    fn only_a_journal_refusal_for_another_producer_is_busy_capacity() {
+        let what = "acquiring rolling copy planning inputs";
+        let busy = super::rolling_journal_error(
+            what,
+            Some(AdmissionRefusal::InsufficientEvidence),
+            &"unknown producer peak conflicts with an active producer",
+        );
+        assert!(
+            matches!(
+                crate::transcode::capacity_refusal(&busy),
+                Some((crate::transcode::CapacityRefusal::Waitable { .. }, _))
+            ),
+            "{busy}"
+        );
+        let fault = super::rolling_journal_error(what, None, &"custody SQLite operation failed");
+        assert_eq!(fault, format!("{what}: custody SQLite operation failed"));
     }
 
     /// Only a refused FFprobe image is the terminal `unsupported_build` answer;

@@ -1,0 +1,47 @@
+# Every `cluster_` table a voter of the v0.12.0 release holds, one per line. A
+# membership table is followed by its columns. Read by cluster_activity.rs:
+# a table or column a later build adds is one this release does not have.
+# Taken from the v0.12.0 source. Replace it with a newer release's list when
+# v0.12.0 can no longer be upgraded from; never add a new table to it.
+cluster_artwork_repairs item_id owner_node_id leader_term generation
+cluster_cache_admin_revocation_lease_intents claim_id
+cluster_cache_admin_revocation_lease_releases claim_id
+cluster_cache_admin_revocation_leases singleton node_id claim_id expires_at retain_release_receipt
+cluster_cache_admin_revocation_release_watermark singleton expires_through
+cluster_credential_guard_activation singleton
+cluster_credential_mutation_intents singleton
+cluster_fragment_index_artifacts
+cluster_fragment_index_heads
+cluster_fragment_index_jobs
+cluster_fragment_index_locations
+cluster_fragment_index_sources
+cluster_join_tokens token_hash raft_id expires_at state node_id created_at redeemed_at role
+cluster_learner_join_intents token_hash
+cluster_live_tv_activation singleton enabled
+cluster_live_tv_join_intents token_hash
+cluster_membership_meta singleton schema_version
+cluster_meta
+cluster_node_activity_keys node_id public_key
+cluster_node_capabilities node_id capability last_seen_at
+cluster_node_heartbeat_intents node_id last_seen_at
+cluster_node_hostnames node_id hostname
+cluster_node_http node_id public_http_url
+cluster_node_http_claims node_id public_http_url
+cluster_node_join_staging node_id
+cluster_node_maintenance node_id requested_at acknowledged_at
+cluster_node_maintenance_heartbeat_intents node_id last_seen_at
+cluster_node_progress node_id current_term last_applied_index quorum_committed_index apply_lag_entries bounded_read_ready voter_storage_ready storage_headroom_bytes storage_probe_observed_at voter_role_persisted observed_at
+cluster_node_promotions node_id attempt_id barrier_index started_at
+cluster_node_removal_attempts node_id attempt_id
+cluster_node_removal_intents node_id attempt_id
+cluster_node_removals node_id started_at
+cluster_nodes node_id raft_id raft_address api_address last_seen_at removed_at role
+cluster_operation_lease_intents claim_id
+cluster_operation_lease_releases claim_id
+cluster_operation_leases singleton node_id operation claim_id expires_at
+cluster_sharing_join_declarations
+cluster_sharing_join_intents
+cluster_sharing_membership_generation
+cluster_sharing_membership_intents
+cluster_sharing_purpose_bootstrap_guard
+cluster_transport_recovery_image

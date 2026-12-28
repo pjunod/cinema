@@ -2896,10 +2896,9 @@ struct PlayerView: View {
     }
 
     static func soundLabel(_ track: AudioTrack) -> (mark: String, accessibilityLabel: String)? {
-        let title = track.title ?? ""
         let format: (mark: String, label: String)
-        if title.localizedCaseInsensitiveContains("atmos") {
-            format = ("ATMOS", "Dolby Atmos")
+        if let objects = track.objectAudioName {
+            format = (objects == "Dolby Atmos" ? "ATMOS" : objects, objects)
         } else {
             switch track.codec.lowercased() {
             case "eac3", "e-ac-3": format = ("DD+", "Dolby Digital Plus")

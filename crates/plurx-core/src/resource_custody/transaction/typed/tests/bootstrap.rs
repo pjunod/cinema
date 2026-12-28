@@ -191,20 +191,35 @@ fn observed_directory(
 }
 
 pub(in crate::resource_custody) fn frozen_source_fixture() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(false, false)
+    frozen_source_fixture_for_schema(false, Published::Nothing)
 }
 
 /// As the producer of finished output leaves it: one published file, and the
 /// configured parent still open.
 pub(in crate::resource_custody) fn frozen_output_fixture() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(false, true)
+    frozen_source_fixture_for_schema(false, Published::Output)
+}
+
+/// The same source with one published segment, so its output can be read.
+pub(in crate::resource_custody) fn frozen_source_fixture_with_segment() -> FrozenSourceFixture {
+    frozen_source_fixture_for_schema(false, Published::Segment)
 }
 
 pub(in crate::resource_custody) fn frozen_source_fixture_v6() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(true, false)
+    frozen_source_fixture_for_schema(true, Published::Nothing)
 }
 
-fn frozen_source_fixture_for_schema(v6: bool, output: bool) -> FrozenSourceFixture {
+/// What the source fixture has published when its directory is frozen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Published {
+    Nothing,
+    /// The init file, as the producer of finished output leaves it.
+    Output,
+    /// The first segment.
+    Segment,
+}
+
+fn frozen_source_fixture_for_schema(v6: bool, published: Published) -> FrozenSourceFixture {
     let mut f = bootstrap();
     if v6 {
         super::install_empty_v6_fixture(&mut f.storage);
@@ -217,8 +232,10 @@ fn frozen_source_fixture_for_schema(v6: bool, output: bool) -> FrozenSourceFixtu
     else {
         unreachable!()
     };
-    if output {
-        plan.limits.reader_leases = 2;
+    match published {
+        Published::Nothing => {}
+        Published::Output => plan.limits.reader_leases = 2,
+        Published::Segment => plan.limits.reader_leases = 1,
     }
     let member = slot.member_id;
     let slot = v2::MemberSlot {
@@ -393,7 +410,7 @@ fn frozen_source_fixture_for_schema(v6: bool, output: bool) -> FrozenSourceFixtu
             },
         },
     );
-    if output {
+    if published == Published::Output {
         let (io_id, file_id) = (id(), id());
         for (operation, event) in [
             (
@@ -449,6 +466,62 @@ fn frozen_source_fixture_for_schema(v6: bool, output: bool) -> FrozenSourceFixtu
             );
         }
     }
+    if published == Published::Segment {
+        let publish = id();
+        let observe = id();
+        fold = apply_event(
+            &mut f,
+            fold,
+            &handle,
+            member,
+            &plan,
+            publish.uuid(),
+            AssetEventV3::OutputV2 {
+                event: AssetEventV1::ArmIo {
+                    io_id: publish,
+                    operation: AssetIoV1::PublishNew {
+                        slot_id: FileSlotId(publish),
+                        output: OutputKey::Segment { index: 1 },
+                        logical_end: 4096,
+                        payload_capacity: 4096,
+                        copy_id: id(),
+                    },
+                },
+            },
+        );
+        let mut native_object = fold.state().asset.directory.unwrap().native_object;
+        native_object.file_type = v2::FileType::Regular;
+        fold = apply_event(
+            &mut f,
+            fold,
+            &handle,
+            member,
+            &plan,
+            observe.uuid(),
+            AssetEventV3::OutputV2 {
+                event: AssetEventV1::ObserveIo {
+                    io_id: publish,
+                    native_join_operation_id: id(),
+                    outcome: NativeOutcomeV1::Completed,
+                    observation: AssetObservationV1::File {
+                        observed: FileObservedV1 {
+                            file_id: observe,
+                            slot_id: FileSlotId(publish),
+                            creation_io_id: publish,
+                            native_object,
+                            temporary: false,
+                            published: Some(OutputKey::Segment { index: 1 }),
+                            logical_len: 4096,
+                            reported_allocated_bytes: v2::NativeValue::Known { value: 4096 },
+                            charged_bytes: plan.limits.storage_for(4096).unwrap(),
+                            held_copy_ids: vec![],
+                        },
+                        content_binding: Some("segment".into()),
+                    },
+                },
+            },
+        );
+    }
     let fence = Uuid::new_v4();
     fold = apply_event(
         &mut f,
@@ -479,7 +552,7 @@ fn frozen_source_fixture_for_schema(v6: bool, output: bool) -> FrozenSourceFixtu
         },
     );
 
-    if !output {
+    if published != Published::Output {
         let parent_copies = fold
             .state()
             .bootstrap
@@ -835,11 +908,12 @@ fn journal_keeps_unknown_peak_without_an_exact_rolling_copy_extinction() {
     let assert_producer_conflict = |storage: &mut storage::Storage| {
         let live = LiveOwner {
             id: owner,
+            extinct_copies: &storage.live_extinct_copies.clone(),
             ended: &storage.ended_obligations,
         };
         let tx = storage.connection.transaction().unwrap();
         let result = check_memory_claim_combination(&tx, live, incoming);
-        assert_eq!(result.unwrap_err().kind, ErrorKind::Conflict);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::ProducerBusy);
     };
     assert_producer_conflict(&mut f.storage);
 

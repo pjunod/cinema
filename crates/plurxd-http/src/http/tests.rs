@@ -1737,6 +1737,25 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         &Method::GET,
         &format!("{packets}/extra")
     ));
+    // The artwork peer directory offers learners, and a learner advertises
+    // the artwork it prepared: a peer's copy of one name must get in.
+    let artwork = images::peer_artwork_url("http://learner.invalid:32400", "variant-0123abcd")
+        .expect("peer artwork URL");
+    assert_eq!(
+        artwork.path(),
+        "/api/v1/cluster/artwork/variant-0123abcd",
+        "the caller and the route matrix name one path"
+    );
+    assert!(learner_route_eligible(&Method::GET, artwork.path()));
+    assert!(!learner_route_eligible(&Method::POST, artwork.path()));
+    for path in [
+        images::PEER_PATH_PREFIX,
+        "/api/v1/cluster/artwork",
+        "/api/v1/cluster/artwork/variant-0123abcd/extra",
+        "/api/v1/cluster/artwork/../settings",
+    ] {
+        assert!(!learner_route_eligible(&Method::GET, path), "{path}");
+    }
     // The prefix admits exactly one key and nothing deeper or emptier.
     for path in [
         crate::fragment_index_cluster::PEER_PATH_PREFIX,
@@ -10696,8 +10715,8 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
 #[tokio::test]
 async fn a_file_verdict_is_settled_and_never_retried() {
     // The indexer's refusal of the content, and a video that ends before its
-    // own declared duration on a clean exit.
-    for code in ["unsupported", "source_video_short"] {
+    // own declared duration on a clean exit, or holds units that do not parse.
+    for code in ["unsupported", "source_video_short", "source_video_damaged"] {
         file_verdict_is_settled_and_never_retried(code).await;
     }
 }

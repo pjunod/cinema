@@ -29,9 +29,12 @@
 //!    whole file is sent unchanged with [`Packaging::File`] and carries no
 //!    track descriptions.
 //!
-//! The selected audio track's `source_index` and `language` are the identity
-//! of the track being sent, not properties a copy or an encode changes, so a
-//! producer that knows which track it selected reports them for either action.
+//! The selected audio track's `source_index` and `language` are identity, not
+//! properties a copy or an encode changes, so a producer that knows which
+//! track it selected reports them for either action. A copy may carry another
+//! track of the same program in its place; the index still names the selected
+//! one, and `codec` and `channels` then say what is really sent.
+use crate::domain::{AudioStream, ObjectAudio};
 use serde::{Deserialize, Serialize};
 
 /// Where a value came from.
@@ -226,9 +229,13 @@ pub struct SentAudio {
     /// Target audio bitrate, bits per second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_bps: Option<Reading<u64>>,
-    /// The selected track's language tag as the source names it.
+    /// The carried track's language tag as the source names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<Reading<String>>,
+    /// Object audio the sent track carries, from its probed profile. Absent
+    /// when it carries none, as an encode never does, or when that is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_audio: Option<Reading<ObjectAudio>>,
 }
 
 impl SentAudio {
@@ -241,17 +248,16 @@ impl SentAudio {
             channels: None,
             bitrate_bps: None,
             language: None,
+            object_audio: None,
         }
     }
 
     /// The planned soundtrack of a typed audio delivery, or `None` when the
-    /// delivery sends no audio. `source_index` is the selected stream when
-    /// the delivery carries no companion index of its own; `language` is
-    /// looked up for whichever stream the delivery actually carries.
+    /// delivery sends no audio.
     pub fn planned_from_delivery(
         delivery: &super::audio::AudioDelivery,
         selected_index: Option<i64>,
-        language_of: impl FnOnce(i64) -> Option<String>,
+        streams: &[AudioStream],
     ) -> Option<Self> {
         let mut audio = match &delivery.action {
             super::audio::AudioAction::None => return None,
@@ -271,23 +277,47 @@ impl SentAudio {
                 ..Self::action(Reading::planned(TrackAction::Encode))
             },
         };
-        audio.set_track(delivery.source_index.or(selected_index), language_of);
+        audio.set_track(selected_index, delivery.source_index, streams);
         Some(audio)
     }
 
-    /// Record which source stream is sent and its language, when known.
+    /// Record the selected source stream, and what is known of the one that
+    /// is `carried`: another track of the same program sent in its place, or
+    /// `None` for the selected track itself.
     pub fn set_track(
         &mut self,
-        source_index: Option<i64>,
-        language_of: impl FnOnce(i64) -> Option<String>,
+        selected: Option<i64>,
+        carried: Option<i64>,
+        streams: &[AudioStream],
     ) {
-        let Some(index) = source_index.filter(|index| *index >= 0) else {
+        let Some(index) = selected.or(carried).filter(|index| *index >= 0) else {
             return;
         };
         self.source_index = Some(Reading::planned(index));
-        self.language = language_of(index)
-            .map(|language| language.trim().to_owned())
-            .filter(|language| !language.is_empty() && language != "und")
+        let carried = carried.unwrap_or(index);
+        let Some(stream) = streams.iter().find(|stream| stream.index == carried) else {
+            return;
+        };
+        self.language = stream
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|language| !language.is_empty() && *language != "und")
+            .map(|language| Reading::planned(language.to_owned()));
+        if self.action.value != TrackAction::Copy {
+            return;
+        }
+        if carried != index {
+            self.codec = Some(Reading::planned(stream.codec.clone()));
+            self.channels = stream
+                .channels
+                .and_then(|channels| u32::try_from(channels).ok())
+                .filter(|channels| *channels > 0)
+                .map(Reading::planned);
+        }
+        self.object_audio = stream
+            .object_audio()
+            .filter(|objects| *objects != ObjectAudio::None)
             .map(Reading::planned);
     }
 }
@@ -376,6 +406,14 @@ mod tests {
         }
     }
 
+    fn stream(index: i64, codec: &str, profile: Option<&str>, language: &str) -> AudioStream {
+        serde_json::from_value(json!({
+            "index": index, "codec": codec, "channels": 6, "profile": profile,
+            "language": language, "title": "Atmos", "default": false,
+        }))
+        .expect("audio stream")
+    }
+
     #[test]
     fn unknown_values_serialize_no_key() {
         let mut sent = SentStream::new(SentSessionKind::Hls, "session-1", Packaging::Hls);
@@ -454,7 +492,7 @@ mod tests {
                 None,
             ),
             Some(1),
-            |index| (index == 1).then(|| "eng".to_owned()),
+            &[stream(1, "eac3", None, "eng")],
         )
         .expect("copy sends audio");
         assert_eq!(
@@ -468,7 +506,40 @@ mod tests {
     }
 
     #[test]
-    fn an_encoded_soundtrack_carries_its_planned_format_from_the_carried_stream() {
+    fn a_sibling_copied_in_place_of_the_selected_track_says_what_is_sent() {
+        // The Atmos E-AC-3 of a film whose TrueHD is selected. The index stays
+        // the selected track's, or a client would take the description for
+        // another track's and drop it.
+        let audio = SentAudio::planned_from_delivery(
+            &delivery(
+                AudioAction::Copy {
+                    codec: "eac3".into(),
+                    channels: 6,
+                },
+                Some(1),
+            ),
+            Some(0),
+            &[
+                stream(0, "truehd", Some("Dolby TrueHD + Dolby Atmos"), "eng"),
+                stream(1, "eac3", Some("Dolby Digital Plus + Dolby Atmos"), "eng"),
+            ],
+        )
+        .expect("copy sends audio");
+        assert_eq!(
+            serde_json::to_value(&audio).expect("serialize"),
+            json!({
+                "action": {"value": "copy", "basis": "planned"},
+                "source_index": {"value": 0, "basis": "planned"},
+                "codec": {"value": "eac3", "basis": "planned"},
+                "channels": {"value": 6, "basis": "planned"},
+                "language": {"value": "eng", "basis": "planned"},
+                "object_audio": {"value": "eac3_joc", "basis": "planned"},
+            })
+        );
+    }
+
+    #[test]
+    fn an_encoded_soundtrack_carries_its_planned_format_and_no_objects() {
         let audio = SentAudio::planned_from_delivery(
             &delivery(
                 AudioAction::Encode {
@@ -481,21 +552,25 @@ mod tests {
                 Some(3),
             ),
             Some(1),
-            |index| (index == 3).then(|| "und".to_owned()),
+            &[stream(
+                3,
+                "truehd",
+                Some("Dolby TrueHD + Dolby Atmos"),
+                "und",
+            )],
         )
         .expect("encode sends audio");
         assert_eq!(audio.codec, Some(Reading::planned("aac".to_owned())));
         assert_eq!(audio.channels, Some(Reading::planned(2)));
         assert_eq!(audio.bitrate_bps, Some(Reading::planned(256_000)));
-        // The companion stream is the one carried, and `und` is no language.
-        assert_eq!(audio.source_index, Some(Reading::planned(3)));
+        assert_eq!(audio.source_index, Some(Reading::planned(1)));
+        // `und` is no language.
         assert_eq!(audio.language, None);
-        assert!(SentAudio::planned_from_delivery(
-            &delivery(AudioAction::None, None),
-            Some(0),
-            |_| { None }
-        )
-        .is_none());
+        assert_eq!(audio.object_audio, None);
+        assert!(
+            SentAudio::planned_from_delivery(&delivery(AudioAction::None, None), Some(0), &[],)
+                .is_none()
+        );
     }
 
     #[test]
