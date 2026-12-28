@@ -142,6 +142,10 @@ impl Pair {
 
     /// The same film, in a library of its own, on both stores.
     async fn film(&self) -> i64 {
+        self.film_under("/turns").await
+    }
+
+    async fn film_under(&self, root: &str) -> i64 {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
         let mut ids = Vec::new();
         for store in [
@@ -150,8 +154,8 @@ impl Pair {
         ] {
             let library = store
                 .create_library(&NewLibrary {
-                    name: "Turns".into(),
-                    paths: vec!["/turns".into()],
+                    name: root.into(),
+                    paths: vec![root.into()],
                     kind: LibraryKind::Movies,
                     anime: false,
                 })
@@ -171,7 +175,13 @@ impl Pair {
                 .expect("item");
             ids.push(
                 store
-                    .upsert_file(item, "/turns/film.mkv", 100, 1, &ProbeResult::default())
+                    .upsert_file(
+                        item,
+                        &format!("{root}/film.mkv"),
+                        100,
+                        1,
+                        &ProbeResult::default(),
+                    )
                     .await
                     .expect("file"),
             );
@@ -413,6 +423,18 @@ async fn scenario(root: &Path) {
     ))
     .await;
     pair.assert_viewer_waits(film, prepare.now_ms, true).await;
+    // A film on another disk is not in that viewer's way.
+    let elsewhere = pair.film_under("/elsewhere").await;
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        let wanted = store
+            .files_viewers_wait_for(vec![film, elsewhere], prepare.now_ms)
+            .await
+            .expect("viewer demand");
+        assert_eq!(wanted, [film]);
+    }
     for (backend, store) in [
         ("sqlite", &pair.sqlite as &dyn BackgroundJobStore),
         ("replicated", &pair.replica as &dyn BackgroundJobStore),

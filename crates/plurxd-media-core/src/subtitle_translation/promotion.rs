@@ -32,7 +32,8 @@
 //! parked prefixes, which other verifications never evict. Selection:
 //!
 //! - demanded assets first, and no undemanded hash starts while a demanded
-//!   one waits out a pause;
+//!   one waits out a pause, unless a viewer's stream or captions are what it
+//!   waits for: that can last a whole film, and concerns only its own disk;
 //! - within that, the source with the longest parked prefix, so a paused
 //!   hash resumes instead of starting another from zero;
 //! - a paused source keeps its place; only a failed source moves to the back
@@ -218,7 +219,8 @@ impl Promotions {
         }
     }
 
-    /// Hold back every asset on `source` while a viewer's work wants its disk.
+    /// Hold back every asset on `source` while a viewer's stream or work wants
+    /// its disk.
     /// Watching a title with captions can last the whole film, so unlike a
     /// pause this never keeps the hash of a title on another disk waiting.
     fn leave_to_viewer(&mut self, source: &Arc<VerifiedSource>) {
@@ -587,13 +589,15 @@ pub(super) async fn pass(worker: &LocalWorker<'_>) -> Result<(), StoreError> {
 }
 
 /// Hold back the entries that could start now but whose disk a viewer's work
-/// wants: one read for all of them, since this runs ahead of that work.
+/// wants: one read for all of them, since this runs ahead of that work. While
+/// a hash runs, also those whose disk a stream reads: they would displace it
+/// only to be refused.
 async fn leave_to_viewers(scope: Scope<'_>) {
-    let startable: Vec<(i64, Arc<VerifiedSource>)> = {
+    let (startable, running): (Vec<(i64, Arc<VerifiedSource>)>, bool) = {
         let promotions = scope.translation.promotions();
         let running = promotions.running.as_ref().map(|running| running.demanded);
         let now = Instant::now();
-        promotions
+        let startable = promotions
             .candidates()
             .iter()
             .zip(&promotions.queue)
@@ -606,7 +610,8 @@ async fn leave_to_viewers(scope: Scope<'_>) {
                     }
             })
             .map(|(_, entry)| (entry.promotion.file.id, Arc::clone(&entry.promotion.source)))
-            .collect()
+            .collect();
+        (startable, running.is_some())
     };
     if startable.is_empty() {
         return;
@@ -614,11 +619,25 @@ async fn leave_to_viewers(scope: Scope<'_>) {
     let mut files: Vec<i64> = startable.iter().map(|(file, _)| *file).collect();
     files.sort_unstable();
     files.dedup();
-    let wanted = scope
+    let now = crate::clock::clock_ms();
+    let mut wanted = scope
         .store
-        .files_viewers_wait_for(files.clone(), crate::clock::clock_ms())
+        .files_viewers_wait_for(files.clone(), now)
         .await
-        .unwrap_or(files);
+        .unwrap_or_else(|_| files.clone());
+    if running {
+        for file in files {
+            if !wanted.contains(&file)
+                && scope
+                    .store
+                    .foreground_source_pressure(file, now)
+                    .await
+                    .unwrap_or(true)
+            {
+                wanted.push(file);
+            }
+        }
+    }
     let mut promotions = scope.translation.promotions();
     for (file, source) in &startable {
         if wanted.contains(file) {
@@ -844,7 +863,7 @@ async fn start_next(worker: &LocalWorker<'_>) {
     if yield_to.waiting() {
         return;
     }
-    // Each pressured source is held back as paused and selection runs again;
+    // Each pressured source is left to its viewer and selection runs again;
     // the queue bounds the loop.
     let (promotion, demanded, demand_yield) = loop {
         let chosen = {
@@ -875,7 +894,7 @@ async fn start_next(worker: &LocalWorker<'_>) {
         if !pressured {
             break chosen;
         }
-        translation.promotions().hold_back(&chosen.0.source, false);
+        translation.promotions().leave_to_viewer(&chosen.0.source);
     };
     let limits = worker.reads.read_attestation_limits().await;
     let Some(lane) = translation.reads.try_hash_lane() else {
@@ -1048,6 +1067,22 @@ pub(super) fn clear(translation: &super::Runtime) {
     let mut promotions = translation.promotions();
     promotions.queue.clear();
     promotions.backoff.clear();
+}
+
+/// Whether an entry waits in a way that keeps undemanded ones waiting too.
+#[cfg(test)]
+pub(super) fn holds_others(translation: &super::Runtime) -> bool {
+    let now = Instant::now();
+    let candidates = translation.promotions().candidates();
+    candidates.iter().any(|candidate| candidate.pausing(now))
+}
+
+/// Whether every queued entry waits.
+#[cfg(test)]
+pub(super) fn all_wait(translation: &super::Runtime) -> bool {
+    let now = Instant::now();
+    let candidates = translation.promotions().candidates();
+    !candidates.is_empty() && candidates.iter().all(|candidate| !candidate.ready(now))
 }
 
 #[cfg(test)]

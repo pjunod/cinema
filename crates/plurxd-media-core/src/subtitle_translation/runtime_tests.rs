@@ -1894,7 +1894,7 @@ async fn promotion_leaves_the_disk_to_a_viewers_captions() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(!running.is_finished(), "nobody waits, so it reads on");
 
     // A viewer's preparation is claimed: the hash stops with its prefix.
@@ -1916,6 +1916,11 @@ async fn promotion_leaves_the_disk_to_a_viewers_captions() {
     assert!(!super::super::promotion::running(
         &state.subtitle_models.translation
     ));
+
+    // Its wait is its own: a finished title on another disk may be hashed.
+    let translation = &state.subtitle_models.translation;
+    assert!(super::super::promotion::all_wait(translation));
+    assert!(!super::super::promotion::holds_others(translation));
 
     // The captions are prepared: the hash runs to its end.
     assert!(prepare(&mut f).await, "the viewer's preparation bound");
