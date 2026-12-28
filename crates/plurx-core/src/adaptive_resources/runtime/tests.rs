@@ -628,6 +628,87 @@ fn rebooted_producers_are_charged_for_their_files_and_admit_a_new_producer() {
     let _new_work = ledger.reserve(demand()).expect("a new producer");
 }
 
+/// Every contained producer needs the native factory, whose support a running
+/// trial refuses. A trial that a reboot ended must not.
+#[test]
+fn a_rebooted_trial_refuses_only_another_trial() {
+    use crate::adaptive_resources::finalization_support::FinalizationSupportProfile;
+    let mut recovered = snapshot(&[Phase::UnknownHeld], true);
+    recovered.obligations[0].memory_claim =
+        crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let id = recovered.obligations[0].obligation_id;
+    let demand = |trial| WorkloadDemand {
+        resources: Metric::Known(vector(1)),
+        limit_epoch: 2,
+        trial,
+    };
+    for rebooted in [BTreeSet::new(), BTreeSet::from([id])] {
+        let cap = Metric::Known(vector(1 << 30));
+        let (ledger, _) = restore_accounting_after_exits(
+            2,
+            cap,
+            &recovered,
+            |_| false,
+            &BTreeSet::new(),
+            &rebooted,
+        )
+        .expect("restored");
+        ledger
+            .observe_pinned_capacity(cap.into())
+            .expect("fresh capacity");
+        assert!(ledger.snapshot().expect("accounting").trial_held);
+        let support = || {
+            ledger
+                .reserve_finalization_support(
+                    FinalizationSupportProfile::fixture(),
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    2,
+                    |_| Ok(()),
+                )
+                .err()
+        };
+        if rebooted.is_empty() {
+            assert_eq!(support(), Some(AdmissionRefusal::TrialAlreadyHeld));
+            assert!(ledger.reserve(demand(false)).is_err());
+        } else {
+            assert_eq!(
+                ledger.reserve(demand(true)).err(),
+                Some(AdmissionRefusal::TrialAlreadyHeld)
+            );
+            assert_eq!(support(), None);
+            let _new_work = ledger.reserve(demand(false)).expect("a new producer");
+        }
+    }
+}
+
+/// The proof about the copy itself is the narrower one, so it decides.
+#[test]
+fn a_rebooted_copy_that_is_also_proven_extinct_keeps_the_extinct_charge() {
+    let mut recovered = snapshot(&[Phase::Sealed], false);
+    let old = &mut recovered.obligations[0];
+    old.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    old.resources.processes = 1;
+    old.resources.hardware_slots = 0;
+    old.resources.tuner_slots = 0;
+    let (id, original) = (old.obligation_id, old.resources);
+    recovered.total = original;
+    let (ledger, _) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| true,
+        &BTreeSet::new(),
+        &BTreeSet::from([id]),
+    )
+    .expect("restored");
+    let used = ledger.snapshot().expect("accounting").used;
+    assert_eq!(used.peak_memory_bytes, original.peak_memory_bytes);
+    assert_eq!(used.handles, original.handles);
+    assert_eq!(used.scratch_bytes, original.scratch_bytes);
+    assert_eq!(used.processes, 0);
+}
+
 #[test]
 fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_holds() {
     let mut recovered = snapshot(&[Phase::Sealed], false);

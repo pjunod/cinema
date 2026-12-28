@@ -1107,23 +1107,32 @@ fn a_commit_that_fails_after_the_removal_is_repeated_by_the_next_start() {
     assert!(job.snapshot().obligations.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+const PRODUCER_CONFLICT: &str = "unknown producer peak conflicts with an active producer";
+
 /// The host rebooted while an encode or a rolling copy ran. No process of it is
 /// left, so it holds no producer slot, on this start or on any later one. Its
 /// output is still on disk, so the job stays recorded as it was.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_encode_left_by_an_earlier_boot_does_not_refuse_a_new_producer() {
-    left_by_an_earlier_boot_does_not_refuse_a_new_producer(false).await;
+    left_by_an_earlier_boot_does_not_refuse_a_new_producer(false, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_trial_encode_left_by_an_earlier_boot_does_not_refuse_a_new_producer() {
+    left_by_an_earlier_boot_does_not_refuse_a_new_producer(false, true).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_rolling_copy_left_by_an_earlier_boot_does_not_refuse_a_new_producer() {
-    left_by_an_earlier_boot_does_not_refuse_a_new_producer(true).await;
+    left_by_an_earlier_boot_does_not_refuse_a_new_producer(true, false).await;
 }
 
 #[cfg(target_os = "linux")]
-async fn left_by_an_earlier_boot_does_not_refuse_a_new_producer(copy: bool) {
+async fn left_by_an_earlier_boot_does_not_refuse_a_new_producer(copy: bool, trial: bool) {
     use super::planning::namespace_extinction::{
         on_another_boot, prepare_unknown_producer, reopen,
     };
@@ -1158,6 +1167,26 @@ async fn left_by_an_earlier_boot_does_not_refuse_a_new_producer(copy: bool) {
             storage,
             ..
         } = job.fixture;
+        if trial {
+            let group = Uuid::new_v4();
+            let changed = storage
+                .connection
+                .execute(
+                    "UPDATE obligations SET trial_group_id=?1",
+                    [group.as_bytes()],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            let changed = storage
+                .connection
+                .execute(
+                    r#"UPDATE operations SET result_json=replace(result_json,'"trial":null',?1)
+                       WHERE instr(result_json,'"trial":null')"#,
+                    [format!(r#""trial":"{group}""#)],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
         let before = row(&storage.connection);
         assert_eq!(before.1, "unknown_producer");
         drop(storage);
@@ -1172,8 +1201,8 @@ async fn left_by_an_earlier_boot_does_not_refuse_a_new_producer(copy: bool) {
                 prepare_unknown_producer(&journal, &owner)
                     .await
                     .unwrap_err()
-                    .kind,
-                ErrorKind::Conflict
+                    .message,
+                PRODUCER_CONFLICT
             );
             journal.drain().expect("journal closed");
         }
@@ -1211,8 +1240,8 @@ async fn a_job_left_on_the_same_boot_still_refuses_a_new_producer() {
             prepare_unknown_producer(&journal, &owner)
                 .await
                 .unwrap_err()
-                .kind,
-            ErrorKind::Conflict
+                .message,
+            PRODUCER_CONFLICT
         );
         journal.drain().expect("journal closed");
     }

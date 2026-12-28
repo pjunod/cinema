@@ -525,8 +525,25 @@ fn only_a_reboot_ends_the_processes_of_a_writer() {
 fn a_reboot_does_not_end_what_is_not_a_local_process() {
     let (container, current) = old_and_current();
     let old = earlier_boot(container);
-    let breaks: [fn(&mut ObligationRecord); 7] = [
-        |row| row.trial_group_id = Some(Uuid::new_v4()),
+    let breaks: [fn(&mut ObligationRecord); 8] = [
+        |row| {
+            let ObligationInventory::TypedV2 { manifest, .. } = &mut row.inventory else {
+                unreachable!()
+            };
+            manifest.owner_id = id();
+        },
+        |row| {
+            row.inventory = ObligationInventory::LegacyV1 {
+                manifest: Manifest {
+                    version: 1,
+                    graph_id: row.graph_id,
+                    owner_id: row.owner_id,
+                    attempt_id: None,
+                    members: vec![],
+                },
+                members: vec![],
+            }
+        },
         |row| row.resources.tuner_slots = 1,
         |row| row.graph_id = Uuid::new_v4(),
         // Output that is kept for reuse has no producer.
@@ -562,6 +579,32 @@ fn a_reboot_does_not_end_what_is_not_a_local_process() {
     }
 }
 
+/// A trial runs an ordinary encoder, and a hardware session ends with it.
+#[test]
+fn a_reboot_ends_a_trial_and_a_hardware_encode() {
+    let (container, current) = old_and_current();
+    let old = earlier_boot(container);
+    let mut journal = Journal::new(&[&old, &current], &current);
+    let trial = journal.produce(vod_writer(&old, true));
+    journal.row(trial).trial_group_id = Some(Uuid::new_v4());
+    let hardware = journal.produce(vod_writer(&old, true));
+    journal.row(hardware).resources.hardware_slots = 1;
+    assert_eq!(journal.rebooted(&[&old]), BTreeSet::from([trial, hardware]));
+}
+
+/// Without a boot ID nothing says that the host has rebooted.
+#[test]
+fn an_unknown_boot_ends_no_producer() {
+    let (container, current) = old_and_current();
+    let mut old = earlier_boot(container);
+    old.os_boot = BootIdentity::Unknown {
+        reason: "unreadable".into(),
+    };
+    let mut journal = Journal::new(&[&old, &current], &current);
+    journal.produce(vod_writer(&old, false));
+    assert!(journal.rebooted(&[&old]).is_empty());
+}
+
 /// A daemon of the same boot had taken the encode over before the reboot.
 #[test]
 fn a_reboot_ends_an_adopted_producer_unless_this_boot_adopted_it() {
@@ -578,4 +621,22 @@ fn a_reboot_ends_an_adopted_producer_unless_this_boot_adopted_it() {
     let holders = &mut journal.snapshot.recovered_r_holders;
     holders.push(holder(producer, &heir, &current));
     assert!(journal.rebooted(&[&old, &heir]).is_empty());
+
+    journal.snapshot.recovered_r_holders.clear();
+    for (holds_now, ends) in [(&heir, true), (&current, false)] {
+        journal.snapshot.recovered_s_holders = vec![RecoveredSHolder {
+            obligation_id: producer,
+            adoption_sequence: 1,
+            operation_id: Uuid::new_v4(),
+            previous_owner_id: old.owner_id,
+            current_owner_id: holds_now.owner_id,
+            original_s_sequence: 1,
+            head: v2::scratch::AssetEventRefV1 {
+                operation_id: id(),
+                revision: 1,
+            },
+            frozen_digest: String::new(),
+        }];
+        assert_eq!(!journal.rebooted(&[&old, &heir]).is_empty(), ends);
+    }
 }

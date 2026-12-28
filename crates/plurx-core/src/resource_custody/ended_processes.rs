@@ -122,6 +122,13 @@ fn local_members_only(manifest: &codec_v2::Manifest) -> bool {
 /// unlike the end of a daemon or of a container, a reboot spares none.
 ///
 /// An instance that took the producer over has to be of an earlier boot too.
+///
+/// A trial keeps its group: an older release refuses a journal with two, so no
+/// second trial starts while the first is unsettled. Only its processes ended.
+///
+/// No row here can also be imported by this instance, which would refund its
+/// full recorded vector: an import needs the last holder to be of this boot
+/// (`recovery::prove_previous_daemon_exit`).
 pub(super) fn rebooted_producers(
     recovered: &RecoverySnapshot,
     current: &OwnerIdentity,
@@ -145,7 +152,6 @@ pub(super) fn rebooted_producers(
             record.memory_claim.is_active_producer()
                 && record.resources.processes != 0
                 && record.resources.tuner_slots == 0
-                && record.trial_group_id.is_none()
                 && manifest.owner_id.uuid() == record.owner_id
                 && manifest.graph_id.uuid() == record.graph_id
                 && local_members_only(manifest)

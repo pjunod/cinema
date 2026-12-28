@@ -245,13 +245,23 @@ producer, and every instance that adopted it, ran on an earlier boot, the ledger
 now charges only the job's `scratch_bytes`. Its processes, CPU, memory,
 descriptors and hardware sessions ended with the boot. The journal's producer
 check skips the same rows, from the same set
-(`ended_processes::rebooted_producers`). A trial, a tuner, a remote attempt or a
-row of the older untyped format stays charged in full.
+(`ended_processes::rebooted_producers`). A tuner, a remote attempt or a row of
+the older untyped format stays charged in full. A rolling copy that is also
+proven extinct (amendment of 2026-12-20) keeps that rule's charge, with its
+memory and descriptors.
+
+A trial encode is treated the same, but keeps its trial group, because an older
+release refuses a journal with two. No new trial starts while the row is
+unsettled. The group no longer refuses the ledger's support reservations,
+without which no contained producer starts.
 
 The proof is process-local, as above: nothing is written, and an older release
 opens the journal. The row still counts as unreconciled custody. Its output
 stays on disk, protected and never served, because this start does not remove
-it (see the table below).
+it (see the table below). Each such reboot therefore adds a row and its scratch
+charge, towards the limit of 1,024 rows and the scratch limit. Startup warns with
+the count, and `resource_ownership.ended_custody.rebooted_producers` in the
+system report shows it.
 
 **Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
 container ended is removed at the next start.** An indexed copy counts as an

@@ -90,6 +90,10 @@ pub struct PlanningOwnershipDiagnostics {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct EndedCustodyDiagnostics {
     pub unsettled: usize,
+    /// Encodes and copies that a reboot ended. Unlike `unsettled` they are
+    /// unreconciled custody: their files stay on disk and charged as scratch.
+    /// They take journal rows too.
+    pub rebooted_producers: usize,
     pub active_limit: usize,
 }
 
@@ -220,9 +224,10 @@ impl NodeResourceRuntime {
                 unix_ms,
             )))
         };
-        // Start with unknown physical capacity and the validated journal. Only
-        // the exact extinct-copy proof can remove an old active producer from
-        // admission accounting, and only under the canonical scratch fence.
+        // Start with unknown physical capacity and the validated journal. An
+        // old active producer leaves admission accounting only by the exact
+        // extinct-copy proof, under the canonical scratch fence, or because the
+        // host has rebooted since (`ended_processes`).
         #[cfg(target_os = "linux")]
         let quarantined_extinct_copies: BTreeSet<_> = recovered
             .obligations
@@ -252,6 +257,16 @@ impl NodeResourceRuntime {
                 recovered = recovered.obligations.len(),
                 active_limit = crate::resource_custody::ACTIVE_OBLIGATION_LIMIT,
                 "ended work of earlier runs is not charged, but still takes journal rows; new work is refused when none is free"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        if !journal.rebooted_producers().is_empty() {
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                rebooted_producers = journal.rebooted_producers().len(),
+                recovered = recovered.obligations.len(),
+                active_limit = crate::resource_custody::ACTIVE_OBLIGATION_LIMIT,
+                "encodes or copies that a reboot ended refuse no new producer, but their files stay on disk and charged as scratch, and each takes a journal row"
             );
         }
         let (ledger, recovered_bindings) = restore_accounting_after_exits(
@@ -430,6 +445,10 @@ impl NodeResourceRuntime {
     pub fn ended_custody(&self) -> EndedCustodyDiagnostics {
         EndedCustodyDiagnostics {
             unsettled: self.ended_obligations.len(),
+            #[cfg(target_os = "linux")]
+            rebooted_producers: self.journal.rebooted_producers().len(),
+            #[cfg(not(target_os = "linux"))]
+            rebooted_producers: 0,
             active_limit: crate::resource_custody::ACTIVE_OBLIGATION_LIMIT,
         }
     }
@@ -477,8 +496,8 @@ impl NodeResourceRuntime {
 
     /// The daemon's startup step after open: reconcile every supported exact
     /// recovery. A recovered job that stays unreconciled never stops the
-    /// daemon: its obligation keeps its full ledger charge (admission cannot
-    /// reuse that capacity), its paths stay excluded from every sweeper through
+    /// daemon: its obligation keeps its ledger charge (admission cannot reuse
+    /// that capacity; after a reboot it is the files alone), its paths stay excluded from every sweeper through
     /// [`Self::protects_output_path`], and startup scratch cleanup preserves the
     /// managed scratch root while any recovered obligation exists. Only that
     /// job's own resources are withheld; everything else serves. Errors that
