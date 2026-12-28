@@ -93,7 +93,8 @@ final class EncoreTVDetails: ObservableObject {
     subscript(id: Int?) -> ItemDetail? { id.flatMap { loaded[$0] } }
 
     func load(_ id: Int, model: AppModel) async {
-        guard loaded[id] == nil, let detail = try? await model.itemDetail(id), !Task.isCancelled else { return }
+        // A shared title's page belongs to its own server, not to this number.
+        guard id > 0, loaded[id] == nil, let detail = try? await model.itemDetail(id), !Task.isCancelled else { return }
         loaded[id] = detail
     }
 }
@@ -540,11 +541,12 @@ struct EncoreTVMessage: View {
     let symbol: String
     let title: String
     var detail: String?
-    let button: String
-    let key: String
+    /// Nil for a page that offers nothing to do.
+    var button: String? = nil
+    var key = ""
     /// False where the viewer may be typing: the button is one Down away.
     var takesFocus = true
-    let action: () -> Void
+    var action: () -> Void = {}
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -560,12 +562,14 @@ struct EncoreTVMessage: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 1000)
             }
-            Button(button) { navigation.performPhysicalAction(action) }
-                .buttonStyle(MarqueeTVPillButtonStyle(height: 72, cornerRadius: 12, restingFill: true))
-                .focused($focused)
-                .accessibilityIdentifier(key)
-                .remoteControl(key, label: button, observesPhysicalActivation: false, activate: action)
-                .padding(.top, 12)
+            if let button {
+                Button(button) { navigation.performPhysicalAction(action) }
+                    .buttonStyle(MarqueeTVPillButtonStyle(height: 72, cornerRadius: 12, restingFill: true))
+                    .focused($focused)
+                    .accessibilityIdentifier(key)
+                    .remoteControl(key, label: button, observesPhysicalActivation: false, activate: action)
+                    .padding(.top, 12)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {

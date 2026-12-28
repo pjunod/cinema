@@ -207,7 +207,8 @@ enum EncoreShelf: String {
 
     @MainActor func items(_ model: AppModel) -> [Item] {
         switch self {
-        case .continueWatching: return model.hubs.continueWatching ?? []
+        // Other servers' are held under Encore only, the one layout with this page.
+        case .continueWatching: return SharedHomeMerge.merge(model.hubs.continueWatching ?? [], model.sharedContinue)
         case .nextUp: return model.hubs.nextUp ?? []
         case .recentlyAdded: return model.hubs.recentlyAdded ?? []
         case .watchlist: return model.watchlist

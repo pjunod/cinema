@@ -38,6 +38,7 @@ final class SharedItemsTests: XCTestCase {
                                         catalogueEpoch: "33333333-3333-4333-8333-333333333333", libraryId: "4"),
         name: "Films", sourceName: "Juniper", kind: "movie")
     private var windows: [UIWindow] = []
+    private let savedTheme = UserDefaults.standard.string(forKey: "plurx.theme")
 
     override func setUp() async throws {
         SharedItemsHTTP.lock.withLock { SharedItemsHTTP.asked = [] }
@@ -47,6 +48,7 @@ final class SharedItemsTests: XCTestCase {
         windows.forEach { $0.isHidden = true }
         windows = []
         SharedItemsHTTP.respond = nil
+        UserDefaults.standard.set(savedTheme, forKey: "plurx.theme")
         Session.shared.setCredentials(origin: "", token: nil)
     }
 
@@ -348,7 +350,10 @@ final class SharedItemsTests: XCTestCase {
     }
 
     private func show(items: [Item]) throws -> UIWindow {
+        // Encore is drawn in Marquee's colours, so progress is amber here.
+        UserDefaults.standard.set("marquee", forKey: "plurx.theme")
         let model = AppModel(startServices: false)
+        model.theme = .marquee
         let page = VStack(alignment: .leading, spacing: 30) {
             EncoreFrom(serverName: "Juniper")
             EncoreFrom(serverName: "Juniper", quiet: true)
