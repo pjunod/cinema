@@ -147,7 +147,7 @@ test("every field a kind offers is reachable on exactly one page", () => {
 
 test("Data availability lists what this session should have and does not, a whole group as one line", () => {
   const model = pi.playbackInfoModel({ kind: "L", methodKind: "T", state: "playing", values: { live_edge: "3.0 s" },
-    unsupported: { source_read: "No measurement exists", reception_strength: "This tuner reports no signal data",
+    unsupported: { reception_strength: "This tuner reports no signal data",
       reception_quality: "This tuner reports no signal data", reception_symbol_quality: "This tuner reports no signal data",
       device_audio: "Not reported by this browser" },
     failed: {}, notices: [{ label: "Audio route", reason: "Not reported by the browser" }], source: {}, sent: null });
@@ -155,7 +155,6 @@ test("Data availability lists what this session should have and does not, a whol
   deepEqual(group.rows.map((r) => [r.label, r.value]), [
     ["Reception", "This tuner reports no signal data"],
     ["Device audio output", "Not reported by this browser"],
-    ["Source read", "No measurement exists"],
     ["Audio route", "Not reported by the browser"],
   ].sort((a, b) => (a[0] === "Reception" ? -1 : b[0] === "Reception" ? 1 : 0)));
   // A reading that is present is never also listed as missing.

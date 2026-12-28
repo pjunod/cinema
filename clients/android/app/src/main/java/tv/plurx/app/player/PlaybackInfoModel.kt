@@ -245,8 +245,6 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "stalls" -> details.stalls?.coerceAtLeast(0)?.toString() to null
         "finding" -> details.finding?.let { "${FrameDropReading.SENTENCE}." } to details.finding?.suggestion
         "subtitles" -> details.subtitles to details.subtitlesShownBy
-        // Reserved: no measurement exists. Listed under Data availability, never drawn.
-        "source_read" -> null to null
         "server_ready" -> server(serverReadyValue(status)) to null
         "ready_state" -> status?.server_ready_state?.replaceFirstChar { it.uppercase() } to null
         "ready_anchor" -> status?.server_ready_anchor_ms?.let { "$it ms" } to null
@@ -866,8 +864,6 @@ private fun sameValue(a: String, b: String): Boolean =
 
 internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<String, String>> = buildList {
     val kind = details.kind
-    // Reserved in the contract; no measurement exists anywhere.
-    if (kind in PlaybackInfoFieldsById.getValue("source_read").appliesTo) add("Source read" to "No measurement exists")
     details.sentStreamGap?.let { add("Sent stream" to it) }
     // A copy or encode with no description of what is sent explains its
     // missing Sent column, once its status has answered without one or

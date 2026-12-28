@@ -146,6 +146,8 @@ final class PlaybackInfoModelTests: XCTestCase {
         }
         // The finding is a sentence: without one, nothing is missing.
         XCTAssertFalse(transcode.availability.contains { $0.id == "finding" })
+        // What nothing can ever measure is not a missing reading of this session.
+        XCTAssertFalse((transcode.availability + live.availability).contains { $0.id == "source_read" || $0.reason == "no measurement exists" })
 
         // A pending reading is not listed.
         let pending = PlaybackInfoModel.build(snapshot(.transcode, readings: [], absences: ["stalls": .pending]))

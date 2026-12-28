@@ -160,9 +160,9 @@ it; on the web it is never empty in practice, because Data availability
 always lists the audio route the browser does not report.
 
 **Data availability** lists each reading that should exist for this session
-and does not, with the reason: "Source read — no measurement exists",
-"Dropped frames — not exposed by this player", "Reception — this tuner
-reports no signal data".
+and does not, with the reason: "Dropped frames — not exposed by this player",
+"Reception — this tuner reports no signal data". What nothing can measure in
+any session is not listed.
 
 ### 2.7 Six states of a reading
 
@@ -382,7 +382,7 @@ values from one title never appear under the next.
 | Add `applies_to` (D R T C L O) to every field | Clients stop drawing Live TV rows on library playback and the reverse |
 | Remove the per-field flag that kept a row on screen without a value (done 2026-12-13) | It forced empty rows. Player picture's startup rule replaces it |
 | Replace the single top-level rule for drawing an absent reading with the six states in §2.7 (done 2026-12-13) | "Unavailable" was one word for four different situations |
-| Keep `source_read`, home Data availability | The ID stays reserved; no empty metric is drawn |
+| Remove `source_read` (done 2026-12-27; first kept as a reserved ID) | Nothing measures it, so its line said so on every session |
 | Fold `presentation` into `player_state`, `ready_state` into `server_ready`, `held` and `hold_reason` into `status` | Each pair is one reading shown twice today |
 | `method` is drawn with the badge's words; `status` is drawn with the suite's job words (§3.1). Stored values do not change. A client that names local playback differently today maps it to Offline where it builds the row. A cached transcode stays Transcode; it is never shown as Offline | One vocabulary across the badge, the panel and the operator screens |
 | Add four Live TV fields: `live_edge`, `reception_strength`, `reception_quality`, `reception_symbol_quality` (listed apart as `planned_fields` until the Live TV page draws them) | They are client-only rows outside the contract today |

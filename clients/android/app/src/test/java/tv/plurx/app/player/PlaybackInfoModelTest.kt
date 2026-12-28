@@ -304,7 +304,11 @@ class PlaybackInfoModelTest {
         val transcode = buildPlaybackInfo(rich.copy(reasons = emptyList()))
         assertNull("no sentence without the server's reason", transcode.reason)
         assertTrue(transcode.dataAvailability.any { it.first == "Reason" })
-        assertTrue(transcode.dataAvailability.any { it.first == "Source read" })
+        // What nothing can ever measure is not a missing reading of this session.
+        SessionKind.entries.forEach { kind ->
+            val listed = buildPlaybackInfo(rich.copy(kind = kind)).dataAvailability
+            assertTrue("$kind: $listed", listed.none { it.first == "Source read" || it.second == "No measurement exists" })
+        }
         val copy = buildPlaybackInfo(rich.copy(kind = SessionKind.DirectStream, sessionId = null, sentStream = null, sentStreamGap = "Not described"))
         assertTrue(copy.dataAvailability.contains("Sent stream" to "Not described"))
         val live = buildPlaybackInfo(rich.copy(kind = SessionKind.LiveTv, live = LiveReadings(liveEdgeMs = 1_000)))
