@@ -409,6 +409,64 @@ async fn scenario(root: &Path) {
     }
     pair.raw("DELETE FROM reader_turn_wants").await;
 
+    // Seek-bar pictures read beside one maintenance reader. They leave as soon
+    // as a viewer's job waits, so they do not hold the slot kept for it, while
+    // more maintenance still counts them.
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
+        .await;
+    pair.raw(&format!(
+        "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,
+           started_at_ms,renewed_at_ms,expires_at_ms)
+         VALUES('lease:scrub-read:node-a:0:1','lease','scrub-read:node-a:0',1,'node-a',
+           '{{\"kind\":\"read_attestation\",\"lease\":{{\"owner_node_id\":\"node-a\"}}}}','[\"source_io\"]','active',{},{},{})",
+        NOW - 1_000,
+        NOW - 1_000,
+        NOW + 60_000
+    ))
+    .await;
+    pair.assert_blocked(&claim(&job, 0, fragment), ClaimBlock::MaintenanceReader)
+        .await;
+    pair.hold_source(&holders[0]).await;
+    let watched = pair.job(23).await;
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{watched}'"
+    ))
+    .await;
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        let admitted = store
+            .claim_job_attempt(claim(&watched, 0, fragment))
+            .await
+            .expect("a viewer's claim");
+        assert!(
+            matches!(admitted.outcome, ClaimOutcome::Claimed { .. }),
+            "pictures never refuse a viewer: {:?}",
+            admitted.outcome
+        );
+    }
+    // Beside two viewers' jobs on a two-reader disk the pictures are the only
+    // background reader, but the disk is full for more maintenance.
+    pair.raw("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('jobs.source_readers_per_root','2',1)")
+        .await;
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
+        .await;
+    for file in [24, 25] {
+        let live = pair.job(file).await;
+        pair.raw(&format!(
+            "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{live}'"
+        ))
+        .await;
+        pair.hold_source(&live).await;
+    }
+    pair.assert_blocked(&claim(&job, 0, fragment), ClaimBlock::SourceHolders)
+        .await;
+    pair.raw("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('jobs.source_readers_per_root','1',1)")
+        .await;
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='lease'")
+        .await;
+
     // Admissible: both propose, and both win.
     pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
         .await;

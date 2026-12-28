@@ -1807,12 +1807,14 @@ impl TranscodeManager {
     /// a producer that re-takes the slot at each title boundary, so the finish
     /// queues for the next safe heavy turn as other queued maintenance does.
     /// Awaiting the turn holds no CPU reservation; live and offline demand
-    /// still win, both before queueing and when the turn is granted.
+    /// still win, both before queueing and when the turn is granted. So does
+    /// a watched text translation, whose later slices only try the slot once.
     pub(crate) async fn admit_background_progressive_speech_queued(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission> {
         if self.admissions.live_is_waiting()
+            || self.viewer_text_recent()
             || self
                 .offline_waiting
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1824,7 +1826,7 @@ impl TranscodeManager {
             () = cancel.cancelled() => return None,
             permit = self.queued_maintenance_turn() => permit?,
         };
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.viewer_text_recent() {
             return None;
         }
         self.admit_speech_with_heavy(heavy, 4).await
@@ -1969,7 +1971,6 @@ impl TranscodeManager {
     }
 
     /// A watched text translation asked for a slice within the last minute.
-    #[cfg(unix)]
     fn viewer_text_recent(&self) -> bool {
         self.viewer_text_asked
             .borrow()
