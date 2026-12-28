@@ -5569,7 +5569,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 16
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 72
+# The held-Body Start test waits for retirement's response barrier with one bounded timeout and one poll sleep (+2).
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 74
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
@@ -8530,7 +8531,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 91
+# The held-Body Start test reads its HTTP response status once; it launches no process (+1).
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 92
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
