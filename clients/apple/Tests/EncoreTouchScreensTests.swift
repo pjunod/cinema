@@ -1,0 +1,643 @@
+#if os(iOS)
+import XCTest
+import SwiftUI
+import UIKit
+@testable import plurx
+
+/// Answers by path: `/items/70` serves the item. Everything else is 404.
+private final class EncoreTouchHTTP: URLProtocol {
+    static var routes: [String: Data] = [:]
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let path = request.url?.path ?? ""
+        let body = Self.routes.first { path.hasSuffix($0.key) }?.value
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: body == nil ? 404 : 200, httpVersion: nil,
+                                                              headerFields: ["Content-Type": "application/json"])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body ?? Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private struct EncoreSettingsPreview: View {
+    @EnvironmentObject private var model: AppModel
+    @StateObject private var subtitles = EncoreSubtitleSettings()
+    let category: TVSettingsCategory
+    var body: some View {
+        EncoreSettingsPage(title: category.touchTitle) { EncoreSettingsPane(category: category, subtitles: subtitles) }
+            .background(Palette.bg.ignoresSafeArea())
+            .task { await subtitles.load(model) }
+    }
+}
+
+/// Encore's browse screens on iPhone and iPad, drawn by the shipping HomeView
+/// with fixture titles and no server. Set ENCORE_SNAPSHOT_DIR
+/// (TEST_RUNNER_ENCORE_SNAPSHOT_DIR for xcodebuild) to keep the pictures.
+@MainActor
+final class EncoreTouchScreensTests: XCTestCase {
+    private var windows: [UIWindow] = []
+    private var suites: [String] = []
+    private let savedTheme = UserDefaults.standard.string(forKey: "plurx.theme")
+    private let savedView = UserDefaults.standard.string(forKey: "plurx.libraryPresentation")
+    private static let origin = "https://encore-touch.test"
+
+    override func setUp() {
+        super.setUp()
+        Session.shared.setCredentials(origin: Self.origin, token: "fixture-bearer")
+        UserDefaults.standard.set("marquee", forKey: "plurx.theme")
+        UserDefaults.standard.removeObject(forKey: "plurx.libraryPresentation")
+    }
+
+    override func tearDown() {
+        windows.forEach { $0.isHidden = true }
+        windows = []
+        EncoreTouchHTTP.routes = [:]
+        Session.shared.setCredentials(origin: "", token: nil)
+        suites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
+        UserDefaults.standard.set(savedTheme, forKey: "plurx.theme")
+        UserDefaults.standard.set(savedView, forKey: "plurx.libraryPresentation")
+        UserDefaults.standard.removeObject(forKey: EncoreShellMetrics.sidebarKey)
+        UserDefaults.standard.removeObject(forKey: EncoreTouchSettingsView.categoryKey)
+    }
+
+    // MARK: Fixture
+
+    static let feature = Item(
+        id: 70, kind: "episode", title: "The Crossing", year: 2024,
+        overview: "The ferry strike strands Mara on the wrong side of the bay the night the harbor ledger goes missing.",
+        poster: "meridian-fixture:night:poster", backdrop: "meridian-fixture:night:backdrop",
+        seasonNumber: 2, episodeNumber: 4, showTitle: "Harbor Lights", runtimeMs: 3_120_000,
+        watch: Watch(positionMs: 1_680_000, durationMs: 3_120_000, watched: false))
+
+    static func film(_ id: Int, _ title: String, _ year: Int, _ resolution: Int?, art: String = "horizon", watch: Watch? = nil) -> Item {
+        Item(id: id, kind: "movie", title: title, year: year, poster: "meridian-fixture:\(art):poster",
+             backdrop: "meridian-fixture:\(art):backdrop", runtimeMs: 7_200_000, resolution: resolution, watch: watch)
+    }
+
+    static let films = [("Salt Road", 2026, 2160), ("The Quiet Orbit", 2026, 2160), ("Glasshouse", 2026, 1080),
+                        ("Low Winter Sun", 2025, 2160), ("Cartographers", 2025, 1080), ("Ninth Bell", 2025, 2160),
+                        ("Harvest Radio", 2024, 720), ("The Long Tide", 2024, 2160)].enumerated().map { index, film in
+        EncoreTouchScreensTests.film(90 + index, film.0, film.1, film.2, art: ["horizon", "signal", "night"][index % 3])
+    }
+
+    private func serve<Body: Encodable>(_ body: Body, at path: String) {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        EncoreTouchHTTP.routes[path] = try? encoder.encode(body)
+    }
+
+    static func file(_ id: Int, height: Int = 2160, hdr: String? = "dolby_vision") -> MediaFile {
+        MediaFile(id: id, filename: "fixture.mkv", size: 18_200_000_000, durationMs: 3_120_000, container: "mkv", videoCodec: "hevc",
+                  width: height * 16 / 9, height: height, hdr: hdr, hdrFormat: hdr == nil ? nil : "Dolby Vision", bitrate: 46_000_000,
+                  audioStreams: [AudioTrack(index: 1, codec: "eac3", channels: 6, language: "eng", title: "Atmos", default: true)],
+                  subtitleStreams: [SubtitleStream(index: 3, codec: "subrip", language: "eng", title: nil, default: false, forced: false)])
+    }
+
+    private func fixtureModel(size: PosterSize = .medium) -> AppModel {
+        if EncoreTouchHTTP.routes["/items/70"] == nil { serve(ItemDetail(item: Self.feature, files: [Self.file(700)]), at: "/items/70") }
+        let suite = "EncoreTouchScreensTests.\(UUID())"
+        suites.append(suite)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [EncoreTouchHTTP.self]
+        let transport = URLSession(configuration: configuration)
+        let model = AppModel(startServices: false, settings: SettingsStore(defaults: UserDefaults(suiteName: suite)!),
+                             makeAPI: { _ in PlurxAPI(origin: Self.origin, testTransport: transport) })
+        model.theme = .marquee
+        model.phase = .ready
+        model.homeLoading = false
+        model.layout = .encore
+        model.features = .all
+        model.hasSharedLibraries = false
+        model.appearance = .dark
+        model.posterSize = size
+        model.libraries = [Library(id: 1, name: "Movies", kind: "movie"), Library(id: 2, name: "Shows", kind: "show")]
+        model.libraryPreviews = [1: Self.films]
+        model.hubs = Hubs(
+            continueWatching: [
+                Self.feature,
+                Item(id: 71, kind: "episode", title: "Ice Road", poster: "meridian-fixture:signal:poster", backdrop: "meridian-fixture:signal:backdrop",
+                     seasonNumber: 1, episodeNumber: 7, showTitle: "Northfield", runtimeMs: 2_880_000,
+                     watch: Watch(positionMs: 1_020_000, durationMs: 2_880_000, watched: false)),
+                Self.film(72, "The Long Tide", 2024, 2160, watch: Watch(positionMs: 2_880_000, durationMs: 7_200_000, watched: false)),
+                Self.film(73, "Night Ferry", 2023, 1080, art: "night", watch: Watch(positionMs: 4_080_000, durationMs: 7_200_000, watched: false)),
+                Self.film(74, "Paper Lanterns", 2022, 2160, art: "signal", watch: Watch(positionMs: 6_120_000, durationMs: 7_200_000, watched: false))],
+            recentlyAdded: Self.films)
+        return model
+    }
+
+    // MARK: Drawing
+
+    private struct Screen { let model: AppModel; let navigation: RemoteNavigationCoordinator; let window: UIWindow }
+
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    /// `size` is a window of its own size, for the other orientation of an iPad.
+    private func show(_ tab: HomeTab = .home, model: AppModel, path: [Route] = [], size: CGSize? = nil,
+                      text: DynamicTypeSize? = nil) throws -> Screen {
+        let navigation = RemoteNavigationCoordinator()
+        navigation.paths[tab] = path
+        let home = HomeView(initialTab: tab).environmentObject(model)
+            .environmentObject(navigation)
+            .environmentObject(RemotePlaybackAdapter())
+            .environmentObject(RemoteClientModel())
+            .environmentObject(InvitationClientModel())
+        return try show(text.map { AnyView(home.dynamicTypeSize($0)) } ?? AnyView(home), model: model, navigation: navigation, size: size)
+    }
+
+    private func show(_ view: AnyView, model: AppModel, navigation: RemoteNavigationCoordinator? = nil,
+                      size: CGSize? = nil) throws -> Screen {
+        let controller = UIHostingController(rootView: view)
+        controller.overrideUserInterfaceStyle = .dark
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: size ?? scene.coordinateSpace.bounds.size)
+        window.windowLevel = .alert + 1
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        windows.append(window)
+        settle(2)
+        return Screen(model: model, navigation: navigation ?? RemoteNavigationCoordinator(), window: window)
+    }
+
+    private func settle(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+
+    /// Runs until `ready`; a loaded Mac can take many times the usual while.
+    private func wait(_ what: String, timeout: TimeInterval = 30, until ready: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !ready(), Date() < deadline { settle(0.1) }
+        XCTAssertTrue(ready(), what)
+    }
+
+    private func snapshot(_ screen: Screen, _ name: String) throws {
+        guard let directory = ProcessInfo.processInfo.environment["ENCORE_SNAPSHOT_DIR"], !directory.isEmpty else { return }
+        let window = screen.window
+        let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let url = URL(fileURLWithPath: directory).appendingPathComponent("\(isPad ? "ipad" : "ios")-\(name).png")
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try image.pngData()?.write(to: url)
+    }
+
+    private static let landscape = CGSize(width: 1210, height: 834)
+    private static let portrait = CGSize(width: 834, height: 1210)
+
+    // MARK: Home
+
+    func testHome() throws {
+        let screen = try show(model: fixtureModel(), size: isPad ? Self.landscape : nil)
+        try snapshot(screen, "home")
+        wait("The featured title can be played") { self.controls(screen)["home-feature:play"] != nil }
+        press("home-feature:details", on: screen)
+        XCTAssertEqual(screen.navigation.paths[.home], [.item(Self.feature.id)], "Details opens the featured title")
+        if isPad {
+            try snapshot(try show(model: fixtureModel(), size: Self.portrait), "home-portrait")
+            try snapshot(try show(model: fixtureModel(), size: CGSize(width: 390, height: 834)), "home-narrow")
+        } else {
+            try snapshot(try show(model: fixtureModel(), text: .xxLarge), "home-large-text")
+            try snapshot(try show(model: fixtureModel(), size: CGSize(width: 852, height: 393)), "home-landscape")
+        }
+    }
+
+    // MARK: Library
+
+    private static let library = LibraryCollection(id: "movie", title: "Movies", kind: "movie", libraries: [Library(id: 1, name: "Movies", kind: "movie")])
+
+    private func serveLibrary() {
+        let names = ["Afterglow", "Amber Station", "Backwater", "Cartographers", "Cold Harvest", "Driftwood", "Ember Season", "Fold Lines", "Glasshouse",
+                     "Harvest Radio", "Ice Road", "Juniper", "Kestrel", "Low Winter Sun", "Marrow", "Ninth Bell", "Open Water", "Paper Lanterns",
+                     "Quiet Orbit", "Rookery", "Salt Road", "Tin Stars", "Undertow", "Vespers", "Winterlong", "Yarrow", "Zephyr"]
+        let titles = names.enumerated().map { index, name in
+            Self.film(200 + index, name, 2026 - index % 8, [2160, 1080, 2160, 720][index % 4], art: ["night", "signal", "horizon"][index % 3])
+        }
+        serve(Page(items: titles, total: titles.count, offset: 0, limit: 200), at: "/libraries/1/items")
+    }
+
+    func testLibrary() throws {
+        serveLibrary()
+        let model = fixtureModel()
+        let screen = try show(.libraries, model: model, path: [.collection(Self.library)], size: isPad ? Self.landscape : nil)
+        wait("The first titles are on the page") { Self.titles(self.controls(screen)).contains("Afterglow") }
+        settle(1.5)
+        try snapshot(screen, "library")
+        if isPad {
+            try snapshot(try show(.libraries, model: model, path: [.collection(Self.library)], size: Self.portrait), "library-portrait")
+        } else {
+            try snapshot(try show(.libraries, model: model, path: [.collection(Self.library)], text: .xxLarge), "library-large-text")
+        }
+    }
+
+    // MARK: Title and show
+
+    private static let show = Item(id: 300, kind: "show", title: "Harbor Lights", year: 2022,
+        overview: "A harbor clerk inherits her father's debts, his boat, and the one ledger the whole town wants gone.",
+        poster: "meridian-fixture:night:poster", backdrop: "meridian-fixture:night:backdrop", resolution: 2160,
+        childCount: 3, rollup: WatchRollup(leaves: 24, watched: 11))
+
+    private static func season(_ number: Int, episodes: Int, watched: Int) -> Item {
+        Item(id: 300 + number, kind: "season", title: "Season \(number)", seasonNumber: number, childCount: episodes,
+             rollup: WatchRollup(leaves: episodes, watched: watched))
+    }
+
+    private static let episodes: [Item] = [
+        ("Low Water", 51, "Mara returns to the bay to close her father's office."), ("The Ledger", 49, "A page is missing, and so is the clerk."),
+        ("Slack Tide", 53, "The union votes. Nobody likes the count."), ("The Crossing", 52, "Mara is stranded across the bay the night the ledger vanishes."),
+        ("Leading Lights", 49, "Two range lamps go dark and a pilot boat steers by memory."), ("Dead Reckoning", 51, "The inquiry opens and nobody agrees on where the ship was."),
+        ("Slack Water", 48, "Someone relights the point after dark."), ("Undertow", 55, "Two boats leave. Only one files a plan.")
+    ].enumerated().map { index, episode in
+        Item(parentId: 302, id: 67 + index, kind: "episode", title: episode.0, year: 2024, overview: episode.2,
+             backdrop: "meridian-fixture:\(["signal", "horizon", "night"][index % 3]):backdrop", seasonNumber: 2, episodeNumber: index + 1,
+             showTitle: "Harbor Lights", runtimeMs: episode.1 * 60_000,
+             watch: index < 3 ? Watch(positionMs: 0, durationMs: episode.1 * 60_000, watched: true)
+                 : index == 3 ? Watch(positionMs: 1_680_000, durationMs: 3_120_000, watched: false) : nil)
+    }
+
+    private static let pilot = Item(parentId: 301, id: 61, kind: "episode", title: "Harbor", backdrop: "meridian-fixture:night:backdrop",
+                                    seasonNumber: 1, episodeNumber: 1, showTitle: "Harbor Lights", runtimeMs: 3_000_000)
+
+    private func serveTitles(seasons: Int = 3) {
+        let list = (1...seasons).map { Self.season($0, episodes: [8, 8, 6][($0 - 1) % 3], watched: [8, 3, 0][min($0 - 1, 2)]) }
+        serve(ItemDetail(item: Self.show, children: list), at: "/items/300")
+        for season in list {
+            serve(ItemDetail(item: season, children: season.id == 302 ? Self.episodes : season.id == 301 ? [Self.pilot] : [], ancestors: [Self.show]), at: "/items/\(season.id)")
+        }
+        var second = Self.file(701, height: 1080, hdr: nil)
+        second.available = true
+        serve(ItemDetail(item: Self.feature, files: [Self.file(700), second], ancestors: [Self.show, list[min(1, list.count - 1)]]), at: "/items/70")
+        serve(ItemAnnotations(watchlist: false, favorite: false), at: "/items/300/annotations")
+        serve(ItemAnnotations(watchlist: false, favorite: false), at: "/items/91/annotations")
+        var long = Self.file(710)
+        long.durationMs = Self.orbit.runtimeMs
+        serve(ItemDetail(item: Self.orbit, files: [long]), at: "/items/91")
+    }
+
+    private static let orbit = Item(id: 91, kind: "movie", title: "The Quiet Orbit", year: 2026,
+        overview: "The last two people on a survey station lose contact with home, then pick up a signal from a moon nobody has landed on. With one shuttle and nine days of air, they have to agree on which way to fly it.",
+        poster: "meridian-fixture:signal:poster", backdrop: "meridian-fixture:signal:backdrop", runtimeMs: 7_440_000,
+        watch: Watch(positionMs: 3_120_000, durationMs: 7_440_000, watched: false))
+
+    func testTitle() throws {
+        serveTitles()
+        let film = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(91)])
+        wait("A film resumes where it was left") { self.controls(film)["detail:play"]?.label.hasPrefix("Resume") == true }
+        XCTAssertNotNil(controls(film)["detail:selection"])
+        XCTAssertNotNil(controls(film)["detail:more"])
+        film.window.isHidden = true
+        if isPad {
+            try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(91)], size: Self.landscape), "detail")
+            try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(70)], size: Self.portrait), "detail-portrait")
+        } else {
+            try snapshot(try show(model: fixtureModel(), path: [.item(70)]), "detail")
+            try snapshot(try show(model: fixtureModel(), path: [.item(70)], text: .xxLarge), "detail-large-text")
+            try snapshot(try show(model: fixtureModel(), path: [.item(91)]), "detail-film")
+        }
+    }
+
+    func testShow() throws {
+        serveTitles()
+        let page = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(300)])
+        wait("The show opens on the season being watched") { self.controls(page)["detail:children:item:70"] != nil }
+        XCTAssertNil(controls(page)["detail:children:item:61"], "One season at a time")
+        page.window.isHidden = true
+        if isPad {
+            try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(300)], size: Self.landscape), "show")
+            try snapshot(try show(.libraries, model: fixtureModel(), path: [.item(300)], size: Self.portrait), "show-portrait")
+        } else {
+            try snapshot(try show(model: fixtureModel(), path: [.item(300)]), "show")
+            try snapshot(try show(model: fixtureModel(), path: [.item(302)]), "season")
+            try snapshot(try show(model: fixtureModel(), path: [.item(300)], text: .xxLarge), "show-large-text")
+        }
+    }
+
+    private static func titles(_ controls: [String: RemoteNavigationCoordinator.Entry]) -> Set<String> { Set(controls.values.map(\.label)) }
+
+    private func controls(_ screen: Screen) -> [String: RemoteNavigationCoordinator.Entry] {
+        typealias Entries = [String: [String: RemoteNavigationCoordinator.Entry]]
+        let entries = Mirror(reflecting: screen.navigation).children.first { $0.label == "entries" }?.value as? Entries
+        return entries?[screen.navigation.activeScope] ?? [:]
+    }
+
+    /// Runs what the page registered for a control. A test host is never given
+    /// native focus, so the companion remote's own path cannot be used here.
+    private func press(_ key: String, on screen: Screen) {
+        var entry: RemoteNavigationCoordinator.Entry?
+        wait("\(key) is on the page") {
+            entry = self.controls(screen)[key]
+            return entry != nil
+        }
+        entry?.activate()
+    }
+
+    /// The selection line and More open Encore's sheet or popover, and what is
+    /// chosen there shows on the page.
+    func testAudioAndSubtitlesAreChosenInTheSharedPanel() throws {
+        serveTitles()
+        let screen = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(isPad ? 91 : 70)], size: isPad ? Self.landscape : nil)
+        press("detail:selection", on: screen)
+        wait("The panel opens") { screen.window.rootViewController?.presentedViewController != nil }
+        settle(1.5)
+        try snapshot(screen, "tracks")
+        screen.navigation.closeModal()
+        wait("The panel closes") { screen.window.rootViewController?.presentedViewController == nil }
+        settle(1)
+        press("detail:more", on: screen)
+        wait("More opens") { screen.window.rootViewController?.presentedViewController != nil }
+        settle(1.5)
+        try snapshot(screen, "more")
+        press("choice:facts", on: screen)
+        wait("File details open once More has gone") {
+            screen.window.rootViewController?.presentedViewController.map { $0.popoverPresentationController == nil || !$0.isBeingDismissed } == true
+                && screen.navigation.activeScope.hasPrefix("item:") && !screen.navigation.hasOwnedModal
+        }
+        settle(2)
+        try snapshot(screen, "facts")
+    }
+
+    /// A season's page moves to another season of its show in place.
+    func testASeasonPageOpensItsOtherSeasons() throws {
+        serveTitles()
+        let screen = try show(model: fixtureModel(), path: [.item(302)])
+        press("detail:season:301", on: screen)
+        wait("Season 1's episode is listed") { self.controls(screen)["detail:children:item:61"] != nil }
+        XCTAssertNil(controls(screen)["detail:children:item:70"])
+        XCTAssertEqual(screen.navigation.paths[.home], [.item(302)])
+    }
+
+    /// Another season that cannot be read says so, and can be asked for again.
+    func testASeasonThatCannotBeReadCanBeAskedForAgain() throws {
+        serveTitles()
+        let screen = try show(model: fixtureModel(), path: [.item(302)])
+        wait("Season 2 is listed") { self.controls(screen)["detail:children:item:70"] != nil }
+        let answer = EncoreTouchHTTP.routes.removeValue(forKey: "/items/301")
+        press("detail:season:301", on: screen)
+        wait("The page offers another try") { self.controls(screen)["message:action"] != nil }
+        EncoreTouchHTTP.routes["/items/301"] = answer
+        press("message:action", on: screen)
+        wait("Season 1's episode is listed") { self.controls(screen)["detail:children:item:61"] != nil }
+        XCTAssertNil(controls(screen)["message:action"])
+    }
+
+    /// Marking the next episode watched moves the show's button to the one
+    /// after it, and leaves the season that is open where it is.
+    func testMarkingAnEpisodeWatchedMovesTheShowsPlayButton() throws {
+        serveTitles()
+        for episode in Self.episodes {
+            serve(ItemDetail(item: episode, files: [Self.file(episode.id + 1000)], ancestors: [Self.show, Self.season(2, episodes: 8, watched: 3)]),
+                  at: "/items/\(episode.id)")
+        }
+        serve(ItemDetail(item: Self.pilot, files: [Self.file(1061)]), at: "/items/61")
+        let screen = try show(isPad ? .libraries : .home, model: fixtureModel(), path: [.item(300)])
+        wait("The button names the episode being watched") { self.controls(screen)["detail:play"]?.label.contains("E4") == true }
+        var episodes = Self.episodes
+        episodes[3].watch = Watch(positionMs: 0, durationMs: 3_120_000, watched: true)
+        serve(ItemDetail(item: Self.season(2, episodes: 8, watched: 4), children: episodes, ancestors: [Self.show]), at: "/items/302")
+        screen.model.publishTitleChange(episodes[3])
+        wait("The button names the next episode") { self.controls(screen)["detail:play"]?.label.contains("E5") == true }
+        wait("The season stays open") { self.controls(screen)["detail:children:item:71"] != nil }
+    }
+
+    func testAShowOpensOnTheSeasonWithTheNextEpisode() {
+        let seasons = [Self.season(0, episodes: 2, watched: 0), Self.season(1, episodes: 8, watched: 8), Self.season(2, episodes: 8, watched: 3), Self.season(3, episodes: 6, watched: 0)]
+        let next = PlayContext(itemId: 1, fileId: 1, startMs: 0, durationMs: 1, title: "x", subtitle: "Harbor Lights  ·  S3 E1")
+        XCTAssertEqual(EncoreEpisodes.season(in: seasons, next: next), 303)
+        XCTAssertEqual(EncoreEpisodes.season(in: seasons, next: nil), 302, "the first that is not finished, never the specials")
+        XCTAssertEqual(DetailView.encoreSeriesPlayLabel(next), "Play S3 · E1")
+        XCTAssertNil(EncoreEpisodes.season(in: [], next: nil))
+    }
+
+    func testWatchedEpisodesFoldOnlyAtTheTopOfAnUnfinishedSeason() {
+        XCTAssertEqual(EncoreEpisodes.folded(Self.episodes), 3)
+        XCTAssertEqual(EncoreEpisodes.foldedLine(Self.episodes.prefix(3)), "Episodes 1 to 3 watched")
+        XCTAssertEqual(EncoreEpisodes.folded(Array(Self.episodes.prefix(3))), 0, "A finished season shows its episodes")
+        XCTAssertEqual(EncoreEpisodes.folded(Array(Self.episodes.dropFirst(2))), 0, "One is not worth folding")
+        XCTAssertEqual(EncoreEpisodes.watched(Self.episodes), "3 of 8 watched")
+    }
+
+    func testThePlayButtonAndTheSelectionLineSayWhatHappens() {
+        XCTAssertEqual(DetailView.encorePlayLabel(Self.feature, true, resumeMs: 1_680_000, durationMs: 3_120_000), "Resume · S2 · E4 · 24 min left")
+        XCTAssertEqual(DetailView.encorePlayLabel(Self.film(1, "Salt Road", 2026, nil), false, resumeMs: 0, durationMs: 7_200_000), "Play")
+        XCTAssertEqual(EncoreSelectionText.line(audio: "English 5.1", subtitles: "Off", version: "4K"), "English 5.1 · Subtitles off · 4K")
+        XCTAssertEqual(EncoreSelectionText.line(audio: nil, subtitles: "English", version: nil), "Subtitles English")
+    }
+
+    // MARK: Settings
+
+    func testSettings() throws {
+        serveSettings()
+        if isPad {
+            let screen = try show(.settings, model: fixtureModel(), size: Self.landscape)
+            try snapshot(screen, "settings-first")
+            screen.window.isHidden = true
+            UserDefaults.standard.set(TVSettingsCategory.appearance.rawValue, forKey: EncoreTouchSettingsView.categoryKey)
+            try snapshot(try show(.settings, model: fixtureModel(), size: Self.landscape), "settings")
+            try snapshot(try show(.settings, model: fixtureModel(), size: Self.portrait), "settings-portrait")
+        } else {
+            try snapshot(try show(model: fixtureModel(), path: [.page(.settings)]), "settings")
+            try snapshot(try show(model: fixtureModel(), path: [.page(.settings)], text: .xxLarge), "settings-large-text")
+        }
+    }
+
+    /// Each category on its own, at the width its page or pane has.
+    func testSettingsPanes() throws {
+        serveSettings()
+        for category in TVSettingsCategory.touchSettings + TVSettingsCategory.touchFacts {
+            for text in isPad ? [DynamicTypeSize.large] : [.large, .xxLarge] {
+                let model = fixtureModel()
+                let page = NavigationStack {
+                    EncoreSettingsPreview(category: category).toolbar(.hidden, for: .navigationBar)
+                }
+                .encoreEnvironment(true)
+                .environmentObject(model).environmentObject(RemoteNavigationCoordinator())
+                .environmentObject(RemoteClientModel())
+                .dynamicTypeSize(text)
+                let screen = try show(AnyView(page), model: model, size: isPad ? Self.landscape : nil)
+                try snapshot(screen, "settings-\(category.rawValue.lowercased().replacingOccurrences(of: " & ", with: "-").replacingOccurrences(of: " ", with: "-"))\(text == .large ? "" : "-large-text")")
+                screen.window.isHidden = true
+            }
+        }
+    }
+
+    /// A category is a page of its own with a way back.
+    func testACategoryOpensAsAPage() throws {
+        serveSettings()
+        guard !isPad else { throw XCTSkip("An iPad shows the category beside the list") }
+        let model = fixtureModel()
+        let screen = try show(settings(NavigationStack { EncoreTouchSettingsView(opened: .appearance) }, model), model: model)
+        try snapshot(screen, "settings-appearance-pushed")
+        let stack = try XCTUnwrap(navigationControllers(screen.window.rootViewController).first)
+        XCTAssertEqual(stack.viewControllers.count, 2)
+        XCTAssertTrue(stack.isNavigationBarHidden)
+    }
+
+    /// What was chosen is applied when the panel has closed, not before.
+    func testAChoiceAppliesWhenThePanelCloses() throws {
+        let model = fixtureModel()
+        let row = EncoreSettingChoice(title: "Poster size", help: "How large posters are in libraries and rows", id: "size",
+                                      current: model.posterSize, options: PosterSize.allCases.map { ($0, $0.label) },
+                                      apply: { model.setPosterSize($0) }, open: true, chosen: PosterSize.large)
+        let page = VStack { EncoreSettingsCard { row }.frame(maxWidth: 640).pageMargin().padding(.top, 200); Spacer() }
+            .frame(maxWidth: .infinity).background(Palette.bg.ignoresSafeArea())
+        let screen = try show(settings(page, model), model: model, size: isPad ? Self.landscape : nil)
+        wait("The sizes open") { screen.window.rootViewController?.presentedViewController != nil }
+        settle(1.5)
+        try snapshot(screen, "settings-choice")
+        XCTAssertEqual(model.posterSize, .medium)
+        screen.window.rootViewController?.dismiss(animated: false)
+        wait("The size applies") { model.posterSize == .large }
+    }
+
+    /// A paired remote may move around the app but not change its settings.
+    func testSettingsStayOutOfReachOfAPairedRemote() throws {
+        serveSettings()
+        let screen = isPad ? try show(.settings, model: fixtureModel(), size: Self.landscape)
+            : try show(model: fixtureModel(), path: [.page(.settings)])
+        XCTAssertEqual(screen.navigation.activeScope, "restricted")
+        XCTAssertFalse(allControls(screen).contains { $0.hasPrefix("settings") })
+    }
+
+    private func settings(_ page: some View, _ model: AppModel) -> AnyView {
+        AnyView(page.encoreEnvironment(true).environmentObject(model).environmentObject(RemoteNavigationCoordinator())
+            .environmentObject(RemoteClientModel()))
+    }
+
+    private func navigationControllers(_ controller: UIViewController?) -> [UINavigationController] {
+        guard let controller else { return [] }
+        return ((controller as? UINavigationController).map { [$0] } ?? []) + controller.children.flatMap { navigationControllers($0) }
+    }
+
+    private func allControls(_ screen: Screen) -> [String] {
+        let entries = Mirror(reflecting: screen.navigation).children.first { $0.label == "entries" }?.value
+        return (entries as? [String: [String: RemoteNavigationCoordinator.Entry]])?.values.flatMap(\.keys) ?? []
+    }
+
+    func testProfileMenu() throws {
+        guard #available(iOS 17.4, *) else { throw XCTSkip("Opening a menu from code needs iOS 17.4") }
+        let screen = try show(model: fixtureModel(), size: isPad ? Self.landscape : nil)
+        var buttons: [UIButton] = []
+        func collect(_ view: UIView) {
+            if let button = view as? UIButton, button.showsMenuAsPrimaryAction { buttons.append(button) }
+            view.subviews.forEach(collect)
+        }
+        collect(screen.window)
+        let profile = try XCTUnwrap(buttons.max { $0.convert($0.bounds, to: nil).midX < $1.convert($1.bounds, to: nil).midX })
+        profile.performPrimaryAction()
+        settle(2)
+        try snapshot(screen, "profile")
+    }
+
+    private func serveSettings() {
+        EncoreTouchHTTP.routes["/ai-subtitles/preferences"] = Data(#"{"language":"eng","mode":"off"}"#.utf8)
+        EncoreTouchHTTP.routes["/me"] = Data(#"{"id":1,"username":"mara","is_admin":true}"#.utf8)
+        EncoreTouchHTTP.routes["/ai-subtitles/settings"] = Data(#"{"version":1,"revision":"1","download_match":true,"translate_text":true,"from_audio":false,"ahead_of_time":false,"who":"everyone","quality":"balanced","readiness":{"summary":{"ready":1,"nodes":2},"nodes":[]}}"#.utf8)
+    }
+
+    func testACategorySaysWhatItIsSetTo() {
+        XCTAssertEqual(EncoreSettingsSummary.playback(quality: .original, autoplay: true), "Original quality · Next episode on")
+        XCTAssertEqual(EncoreSettingsSummary.subtitles(mode: "off", language: "English"), "Off")
+        XCTAssertEqual(EncoreSettingsSummary.subtitles(mode: "always", language: "English"), "Always · English")
+        XCTAssertEqual(EncoreSettingsSummary.remotes(on: true, paired: 2), "Can be controlled · 2 paired")
+        let listed = TVSettingsCategory.touchSettings + TVSettingsCategory.touchFacts
+        XCTAssertEqual(Set(listed).union([.sharing]), Set(TVSettingsCategory.allCases), "Shared libraries are under Account")
+    }
+
+    /// A page without a navigation bar still goes back from the left edge.
+    func testAPageThatHidesItsBarStillSwipesBack() throws {
+        serveLibrary()
+        let screen = try show(.libraries, model: fixtureModel(), path: [.collection(Self.library)])
+        var gesture: UIGestureRecognizer?
+        wait("The page takes the swipe") {
+            gesture = Self.navigation(under: screen.window.rootViewController, depth: 2)?.interactivePopGestureRecognizer
+            return gesture?.delegate is SwipeBack.Controller
+        }
+        XCTAssertEqual(gesture?.isEnabled, true)
+        XCTAssertEqual(gesture.flatMap { $0.delegate?.gestureRecognizerShouldBegin?($0) }, true)
+    }
+
+    /// The other layouts keep the system's own gesture on a library.
+    func testOnlyEncoreTakesTheSwipeOnALibrary() throws {
+        serveLibrary()
+        for layout in ViewerLayout.allCases where layout != .encore {
+            let model = fixtureModel()
+            model.layout = layout
+            let screen = try show(.libraries, model: model, path: [.collection(Self.library)])
+            var stack: UINavigationController?
+            wait("The library is open under \(layout)") {
+                stack = Self.navigation(under: screen.window.rootViewController, depth: 2)
+                return stack != nil
+            }
+            settle(1)
+            XCTAssertFalse(stack?.interactivePopGestureRecognizer?.delegate is SwipeBack.Controller, "\(layout)")
+            screen.window.isHidden = true
+        }
+    }
+
+    private static func navigation(under controller: UIViewController?, depth: Int) -> UINavigationController? {
+        guard let controller else { return nil }
+        if let navigation = controller as? UINavigationController, navigation.viewControllers.count >= depth { return navigation }
+        return controller.children.lazy.compactMap { navigation(under: $0, depth: depth) }.first
+    }
+
+    func testAnItemPageStillSwipesBack() throws {
+        serveTitles()
+        for layout in ViewerLayout.allCases {
+            let model = fixtureModel()
+            model.layout = layout
+            let screen = try show(model: model, path: [.item(70)])
+            var gesture: UIGestureRecognizer?
+            wait("pushed under \(layout)") {
+                gesture = Self.navigation(under: screen.window.rootViewController, depth: 2)?.interactivePopGestureRecognizer
+                return gesture != nil
+            }
+            wait("\(layout) can go back from the edge") {
+                gesture?.isEnabled == true && gesture.flatMap { $0.delegate?.gestureRecognizerShouldBegin?($0) } == true
+            }
+            screen.window.isHidden = true
+        }
+    }
+
+    func testALetterGoesToItsTitlesOrTheNextAlong() {
+        let groups = LibraryGroups.make([Self.film(1, "9 Days", 2020, nil), Self.film(2, "Backwater", 2020, nil), Self.film(3, "Marrow", 2020, nil)], sort: .title)
+        XCTAssertEqual(EncoreLetterScrubber.group(for: "#", in: groups)?.items.first?.id, 1)
+        XCTAssertEqual(EncoreLetterScrubber.group(for: "C", in: groups)?.items.first?.id, 3)
+        XCTAssertEqual(EncoreLetterScrubber.group(for: "Z", in: groups)?.items.first?.id, 3)
+        XCTAssertEqual(EncoreLetterScrubber.letter(at: 0, height: 270), "#")
+        XCTAssertEqual(EncoreLetterScrubber.letter(at: 400, height: 270), "Z")
+    }
+
+    func testTheLetterTouchedLastCanBeTouchedAgain() {
+        var touch = EncoreLetterScrubber.Touch()
+        XCTAssertTrue(touch.moves(to: "M"))
+        XCTAssertFalse(touch.moves(to: "M"), "Resting on a letter goes there once")
+        XCTAssertTrue(touch.moves(to: "N"))
+        touch.end()
+        XCTAssertTrue(touch.moves(to: "N"))
+    }
+
+    func testARowKeepsQualityOnTheArtworkAndProgressInTheLine() {
+        XCTAssertEqual(EncoreTouchLandscape.line(Self.feature), "S2 · E4 · 24 min left")
+        XCTAssertEqual(EncoreTouchLandscape.line(Item(id: 1, kind: "episode", title: "Ice Road", seasonNumber: 1, episodeNumber: 7, showTitle: "Northfield")),
+                       "S1 · E7 · Ice Road")
+        let film = Self.films[0]
+        XCTAssertEqual(EncoreTitleFacts.caption(film), "2026")
+        XCTAssertEqual(EncoreTitleFacts.posterBadge(film), "4K")
+    }
+
+    func testAPhoneHasThreeEvenColumnsAtMediumAndFillsItsWidth() {
+        let expected: [(PosterSize, Int)] = [(.small, 4), (.medium, 3), (.large, 2), (.extraLarge, 2)]
+        for (size, columns) in expected {
+            let grid = EncoreGridMetrics(width: 353, wide: false, size: size)
+            XCTAssertEqual(grid.columns, columns, size.label)
+            XCTAssertEqual(grid.cardWidth * CGFloat(columns) + grid.spacing * CGFloat(columns - 1), 353, accuracy: CGFloat(columns))
+        }
+        for width: CGFloat in [770, 858, 1130, 1302] {
+            for size in PosterSize.allCases {
+                let grid = EncoreGridMetrics(width: width, wide: true, size: size)
+                XCTAssertEqual(grid.cardWidth * CGFloat(grid.columns) + 20 * CGFloat(grid.columns - 1), width, accuracy: CGFloat(grid.columns))
+                XCTAssertEqual(grid.cardWidth, size.posterWidth, accuracy: size.posterWidth * 0.35, "\(size.label) at \(width)")
+            }
+        }
+        XCTAssertEqual(EncoreGridMetrics(width: 1130, wide: true, size: .medium).columns, 7, "As drawn")
+    }
+}
+#endif

@@ -73,7 +73,10 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
     // rather than shuffle regions that are already painted.
     if(name==="rows"&&page.homeReorder){
       page.homeReorder=false;
-      main.innerHTML=layoutView("home",page)||`<div class="empty">Nothing here yet.</div>`;
+      const whole=document.createElement("template");
+      whole.innerHTML=layoutView("home",page)||`<div class="empty">Nothing here yet.</div>`;
+      titleLogoKeep(main,whole.content);
+      main.replaceChildren(whole.content);
       wireRails();
       return;
     }
@@ -85,7 +88,7 @@ async function viewHome(generation=++PAGE_RENDER_GENERATION){
     for(const next of incoming){
       const slot=next.dataset.homeSlot;
       const old=main.querySelector(`[data-home-region="${name}"][data-home-slot="${slot}"]`);
-      if(old) old.replaceWith(next);
+      if(old){ titleLogoKeep(old,next); old.replaceWith(next); }
     }
     wireRails();
     if(content) setPagePhase(route,generation,"content");

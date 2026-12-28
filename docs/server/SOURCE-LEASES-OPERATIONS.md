@@ -53,7 +53,8 @@ the root or its domain, or while playback, viewer preparation or a job a viewer
 waits for wants the source. Queued maintenance does not refuse it. Only one exists per root. For a
 video a viewer opened, the sweep reads as viewer preparation instead (resource
 `scrub-read:<node>:0`): maintenance yields to it, it yields to every other
-viewer read, and other preparations are admitted as if it were not there.
+viewer read, and other preparations and the jobs a viewer waits for are
+admitted as if it were not there.
 It alone may also read beside a stream in `refill` that was seen in the last
 15 s with more than its low mark buffered.
 

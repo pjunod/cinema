@@ -1,0 +1,8 @@
+# Quick seeks on a box still holding the last sound output turned a 4K Dolby Vision film into a 1080p conversion.
+[[fixes]]
+id = "android.quick-seek-sound-output"
+commits = ["40746d92216015fe046824d331db637e7d267bba", "14a356667a8b42d3b1b56189f89cc51351f50d00"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/AudioOutputReleases.kt"
+source_anchor = "if (closed && releases.held(looper) == 0) thread.quitSafely()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioOutputReleasesTest.kt"
+test_anchor = "fun aSoundTrackRefusedOnceIsOpenedAgainAfterAnEarlierPlayerClosed()"
