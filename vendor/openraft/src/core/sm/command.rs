@@ -2,9 +2,8 @@ use std::fmt::Debug;
 use std::fmt::Formatter;
 
 use crate::core::raft_msg::ResultSender;
-use crate::display_ext::DisplaySlice;
+use crate::core::sm::ApplyRange;
 use crate::error::Infallible;
-use crate::log_id::RaftLogId;
 use crate::type_config::alias::SnapshotDataOf;
 use crate::RaftTypeConfig;
 use crate::Snapshot;
@@ -69,9 +68,10 @@ where C: RaftTypeConfig
         Command::new(payload)
     }
 
-    pub(crate) fn apply(entries: Vec<C::Entry>) -> Self {
-        let payload = CommandPayload::Apply { entries };
-        Command::new(payload)
+    /// Plurx patch 2: the worker reads the entries itself.
+    pub(crate) fn apply(range: ApplyRange<C::NodeId>) -> Self {
+        let seq = range.seq;
+        Command::new(CommandPayload::Apply { range }).with_seq(seq)
     }
 }
 
@@ -104,7 +104,7 @@ where C: RaftTypeConfig
 
     /// Apply the log entries to the state machine.
     Apply {
-        entries: Vec<C::Entry>,
+        range: ApplyRange<C::NodeId>,
     },
 }
 
@@ -121,7 +121,7 @@ where C: RaftTypeConfig
             CommandPayload::BeginReceivingSnapshot { .. } => {
                 write!(f, "BeginReceivingSnapshot")
             }
-            CommandPayload::Apply { entries } => write!(f, "Apply: {}", DisplaySlice::<_>(entries)),
+            CommandPayload::Apply { range } => write!(f, "Apply: [{}, {}]", range.since, range.upto),
         }
     }
 }
@@ -139,12 +139,7 @@ where C: RaftTypeConfig
                 CommandPayload::InstallFullSnapshot { snapshot: s1 },
                 CommandPayload::InstallFullSnapshot { snapshot: s2 },
             ) => s1.meta == s2.meta,
-            (CommandPayload::Apply { entries: entries1 }, CommandPayload::Apply { entries: entries2 }) => {
-                // Entry may not be `Eq`, we just compare log id.
-                // This would be enough for testing.
-                entries1.iter().map(|e| e.get_log_id().clone()).collect::<Vec<_>>()
-                    == entries2.iter().map(|e| e.get_log_id().clone()).collect::<Vec<_>>()
-            }
+            (CommandPayload::Apply { range: r1 }, CommandPayload::Apply { range: r2 }) => r1 == r2,
             _ => false,
         }
     }

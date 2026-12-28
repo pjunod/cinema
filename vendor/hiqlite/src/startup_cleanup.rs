@@ -15,6 +15,7 @@ pub(crate) struct SqliteStorageOwner {
     lifetime: tokio::sync::watch::Sender<()>,
     retirement: tokio::sync::watch::Sender<bool>,
     held_entries: tokio::sync::watch::Sender<bool>,
+    held: tokio::sync::watch::Sender<Option<crate::HeldEntry>>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -24,6 +25,7 @@ impl Default for SqliteStorageOwner {
             lifetime: tokio::sync::watch::channel(()).0,
             retirement: tokio::sync::watch::channel(false).0,
             held_entries: tokio::sync::watch::channel(false).0,
+            held: tokio::sync::watch::channel(None).0,
         }
     }
 }
@@ -35,7 +37,13 @@ impl SqliteStorageOwner {
             lifetime: self.lifetime.subscribe(),
             retirement: self.retirement.clone(),
             held_entries: self.held_entries.clone(),
+            held: self.held.subscribe(),
         }
+    }
+
+    /// Plurx patch 44: publish the entry this node's storage refuses.
+    pub(crate) fn hold(&self, entry: crate::HeldEntry) -> crate::held_entry::Holding {
+        crate::held_entry::Holding::new(&self.held, entry)
     }
 
     pub(crate) async fn retirement_requested(&self) {
@@ -65,10 +73,16 @@ pub(crate) struct SqliteStorageDrain {
     lifetime: tokio::sync::watch::Receiver<()>,
     retirement: tokio::sync::watch::Sender<bool>,
     held_entries: tokio::sync::watch::Sender<bool>,
+    held: tokio::sync::watch::Receiver<Option<crate::HeldEntry>>,
 }
 
 #[cfg(feature = "sqlite")]
 impl SqliteStorageDrain {
+    /// Plurx patch 44: the entry this node's storage refuses now, if any.
+    pub(crate) fn held(&self) -> tokio::sync::watch::Receiver<Option<crate::HeldEntry>> {
+        self.held.clone()
+    }
+
     /// Stop only work still waiting for snapshot storage admission. Accepted
     /// applies, installs, builds and publication retain their full lifetimes.
     pub(crate) fn request_retirement(&self) {

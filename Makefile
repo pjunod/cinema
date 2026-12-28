@@ -388,6 +388,15 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	  --lib -- --exact
 	PLURX_EXPECT_TEST_COUNT=14 $(CARGO) test --locked --manifest-path vendor/openraft/Cargo.toml \
 	  --features serde engine::tests::pre_vote_test:: --lib
+	PLURX_EXPECT_TEST_COUNT=6 $(CARGO) test --locked --manifest-path vendor/openraft/Cargo.toml \
+	  --features serde,storage-v2 core::sm:: --lib
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  proposal_gate::tests::a_closed_gate_admits_nothing_behind_a_proposal_that_never_ends \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite-wal/Cargo.toml \
+	  reader::tests::a_byte_limit_ends_the_read_and_the_next_one_continues_behind_it \
+	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::real_tls_tail_backpressure_completes_for_every_payload_direction \

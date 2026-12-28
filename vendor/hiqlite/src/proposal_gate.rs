@@ -16,6 +16,7 @@
 //! order: once the exclusive acquirer waits, later proposals queue behind it,
 //! so a steady stream of writers cannot starve it.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::time::Instant;
@@ -38,6 +39,18 @@ pub(crate) struct ProposalPermit {
 #[derive(Debug)]
 pub struct ProposalHold {
     _hold: OwnedRwLockWriteGuard<()>,
+}
+
+/// Plurx patch 44: while this lives, no new database proposal starts on this
+/// node, whether or not those in flight ever finish. It releases on drop.
+///
+/// A leader that cannot apply never finishes the proposals it has accepted, so
+/// it cannot take a [`ProposalHold`]. It does not need to: they are in its log.
+#[must_use]
+pub struct ProposalsClosed {
+    /// Queued ahead of every later proposal, and never polled again.
+    _queued: std::pin::Pin<Box<dyn std::future::Future<Output = ProposalHold> + Send>>,
+    _granted: Option<ProposalHold>,
 }
 
 /// Owned by a real local membership proposal, never an RPC observer.
@@ -158,6 +171,27 @@ impl ProposalGate {
     pub(crate) fn try_hold(&self) -> Option<ProposalHold> {
         let hold = Arc::clone(&self.lock).try_write_owned().ok()?;
         Some(ProposalHold { _hold: hold })
+    }
+
+    /// Plurx patch 44: let no further proposal start.
+    pub(crate) async fn close(&self) -> ProposalsClosed {
+        let lock = Arc::clone(&self.lock);
+        let mut queued = Box::pin(async move {
+            ProposalHold {
+                _hold: lock.write_owned().await,
+            }
+        });
+        let granted = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match queued.as_mut().poll(cx) {
+                std::task::Poll::Ready(hold) => Some(hold),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await;
+        ProposalsClosed {
+            _queued: queued,
+            _granted: granted,
+        }
     }
 
     /// Take the exclusive side by `deadline`, or not at all. A proposal that is
@@ -371,6 +405,22 @@ mod tests {
         assert!(later.is_err(), "a later proposal must not overtake the hold");
         drop(first);
         assert!(holder.await.expect("holder task"), "the hold is granted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_gate_admits_nothing_behind_a_proposal_that_never_ends() {
+        let gate = ProposalGate::default();
+        for in_flight in [None, Some(gate.permit().await)] {
+            let closed = gate.close().await;
+            tokio::time::timeout(Duration::from_secs(60), gate.permit())
+                .await
+                .expect_err("closed");
+            drop(closed);
+            let _next = tokio::time::timeout(Duration::from_secs(1), gate.permit())
+                .await
+                .expect("open again");
+            drop(in_flight);
+        }
     }
 
     #[tokio::test(start_paused = true)]
