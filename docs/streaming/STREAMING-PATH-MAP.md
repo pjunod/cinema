@@ -197,6 +197,13 @@ Ordered by measured cost.
    shorter window), so the window itself should not be shortened; the defect is that first
    plays reach it at all.
 
+   **Most of that wait was a read limit, not the window (found 2026-12-28).** The Apple and
+   Android apps do not declare film telemetry, so until their first control a rolling
+   start's source was held to three times the film's bitrate per five-second epoch.
+   48 s of film took 10 s or more from any disk. The web player declares telemetry and was
+   never limited. Rolling starts now read `playback.hls_burst_secs` of film at source speed
+   first (`rolling_source_request`), as indexed starts already did. The window is unchanged.
+
    A controlled reading on 2026-12-10 timed cold starts of unindexed 1080p
    SDR titles (H.264 and HEVC) from the create request to
    the first media playlist with a segment. Each title was started once, so no start could

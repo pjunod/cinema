@@ -988,6 +988,13 @@ Three details, each load-bearing:
   real time (`-readrate`, default 2×), while the disk is bounded by the
   ahead-window suspend below instead of by starving the viewer. An ffmpeg older
   than 5.1 has neither flag and falls back to `-re`.
+  The source input that feeds ffmpeg has its own limit, and it takes the same
+  head start. A client that declares `source_telemetry: "film-v1"` (the web
+  player) reads unpaced. Any other client (the Apple and Android apps) is held
+  to three times the title's average bitrate per five seconds until its first
+  playback control, which cannot come before the first playlist. The session's
+  source input therefore reads `playback.hls_burst_secs` of film (512 MiB at
+  most) at source speed first, as an indexed session's does.
 - **The ahead-window suspend.** Once a session is more than
   `playback.hls_ahead_max_secs` (default 180 s) of content ahead of the last
   segment the client fetched, the request-side flow controller SIGSTOPs its
