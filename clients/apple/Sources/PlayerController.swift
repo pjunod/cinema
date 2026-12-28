@@ -6434,7 +6434,6 @@ final class PlayerController: ObservableObject {
         }
         await selectAutoStallRecoveryCandidate(attempt: stallAttempt, deadline: deferralDeadline)
         guard attemptStillCurrent(stallAttempt, fence: .stallCandidateReturn), started, stallRecoveryStillEligible else { return }
-        selectRefusedStepDownForStall()
         var decision = sameDeliveryStallRecovery.next(for: event.kind)
         #if os(iOS)
         let hasOfflineAsset = offlineAssetURL != nil
@@ -6465,6 +6464,7 @@ final class PlayerController: ObservableObject {
                 return
             }
             #endif
+            selectRefusedStepDownForStall()
             await reopen(
                 at: event.positionMs,
                 intent: .sameDeliveryRepair
@@ -11549,7 +11549,8 @@ extension PlayerController {
     /// The evidence a refused step-down was asked on can expire during the
     /// stall it predicted. Reopening the same delivery then repeats it, so the
     /// step-down stands in when the stall's own evidence named no rung. Runs
-    /// in the caller's turn, behind the caller's own fence.
+    /// in the caller's turn, behind the caller's own fence, and only once a
+    /// reopen is certain: a recovery that stops must not spend it.
     private func selectRefusedStepDownForStall() {
         let now = PlaybackControlSession.monotonicMs()
         guard autoDesiredCandidate == nil || autoDesiredCandidate?.id == autoActiveCandidateId,
@@ -11571,13 +11572,13 @@ extension PlayerController {
         guard let sessionId, let item = player.currentItem,
               let cause = autoStepDownFallbackCause(verdict, producerPressure: producerPressure) else { return nil }
         return AutoRefusedStepDown(session: sessionId, attachment: ObjectIdentifier(item),
-            incumbentCandidate: current.id, viewerEpoch: viewerActionEpoch, candidate: chosen,
+            incumbentCandidate: current.id, candidate: chosen,
             cause: cause, severe: verdict.severe, askedAtMs: now)
     }
 
     private func isCurrentStepDown(_ stepDown: AutoRefusedStepDown, now: Int) -> Bool {
         stepDown.isCurrent(session: sessionId, attachment: player.currentItem.map(ObjectIdentifier.init),
-                           candidate: autoActiveCandidateId, viewerEpoch: viewerActionEpoch, nowMs: now)
+                           candidate: autoActiveCandidateId, nowMs: now)
     }
 
     /// An Auto preparation ended without a successor.

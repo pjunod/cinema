@@ -297,7 +297,7 @@ final class AutoDeclaredCostTests: XCTestCase {
 
     private func refused(_ rung: QualityCandidate, cause: AutoRecoveryCause = .link, severe: Bool = true) -> AutoRefusedStepDown {
         AutoRefusedStepDown(session: "s", attachment: ObjectIdentifier(self), incumbentCandidate: current.id,
-                            viewerEpoch: 1, candidate: rung, cause: cause, severe: severe, askedAtMs: 1_000)
+                            candidate: rung, cause: cause, severe: severe, askedAtMs: 1_000)
     }
 
     private func action(_ refused: AutoRefusedStepDown, verdict: AutoLinkPressureVerdict?, runway: Double?,
@@ -344,19 +344,20 @@ final class AutoDeclaredCostTests: XCTestCase {
                        .reopen(ladder[2]))
     }
 
-    func testARefusedStepDownBelongsToTheExactPresentationThatAsked() {
+    /// Not to the viewer's last press: a pause or a seek changes nothing the
+    /// link must carry, and the refused rung stays blocked through both.
+    func testARefusedStepDownBelongsToTheExactStreamThatAsked() {
         let kept = refused(ladder[2])
         let other = NSObject()
         func isCurrent(session: String? = "s", attachment: ObjectIdentifier? = nil, candidate: String? = nil,
-                       epoch: Int = 1, now: Int = 2_000) -> Bool {
+                       now: Int = 2_000) -> Bool {
             kept.isCurrent(session: session, attachment: attachment ?? ObjectIdentifier(self),
-                           candidate: candidate ?? current.id, viewerEpoch: epoch, nowMs: now)
+                           candidate: candidate ?? current.id, nowMs: now)
         }
         XCTAssertTrue(isCurrent())
         XCTAssertFalse(isCurrent(session: "other"))
         XCTAssertFalse(isCurrent(attachment: ObjectIdentifier(other)))
         XCTAssertFalse(isCurrent(candidate: ladder[1].id))
-        XCTAssertFalse(isCurrent(epoch: 2))
         XCTAssertFalse(isCurrent(now: 301_001))
     }
 
@@ -449,7 +450,12 @@ final class AutoDeclaredCostTests: XCTestCase {
         XCTAssertTrue(abandoned.contains("if reason == .failed { keepRefusedStepDown() } else { autoStepDown.began(nil) }"))
         let stall = try section("private func selectRefusedStepDownForStall()", "private func stepDownAsk(")
         XCTAssertFalse(stall.contains("await "), "it runs behind the caller's fence, in the caller's turn")
-        XCTAssertTrue(source.contains("fence: .stallCandidateReturn), started, stallRecoveryStillEligible else { return }\n        selectRefusedStepDownForStall()"))
+        // Spent only where the reopen is certain: a recovery that stops, or an
+        // offline reload, leaves it owed and the switch budget alone.
+        XCTAssertEqual(source.components(separatedBy: "selectRefusedStepDownForStall()").count, 3)
+        XCTAssertTrue(source.contains("            selectRefusedStepDownForStall()\n            await reopen("))
+        let identity = try section("private func isCurrentStepDown(", "private func keepRefusedStepDown(")
+        XCTAssertFalse(identity.contains("viewerActionEpoch"), "a pause or a seek must not discard the need")
         XCTAssertTrue(stall.contains("adoptRefusedStepDown(next)"))
         XCTAssertFalse(stall.contains("runwaySeconds:"), "the stall is decided on the real buffer")
         let adopt = try section("private func adoptRefusedStepDown(", "func playbackControlPlayerChanged()")

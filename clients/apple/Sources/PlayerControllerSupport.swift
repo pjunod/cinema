@@ -835,12 +835,13 @@ func autoStallRecoveryVerdict(current: QualityCandidate, candidates: [QualityCan
 /// A step-down Auto needed and the prepared path could not deliver: the server
 /// refused the stage, no offer came, or the staged successor failed. The
 /// incumbent still costs more than the link or the producer carries, so the
-/// need outlives the attempt. It belongs to the exact presentation that asked.
+/// need outlives the attempt. It belongs to the exact stream that asked, and
+/// outlives a pause or a seek inside it: neither changes what the link must
+/// carry, and the refused rung stays blocked for prepared asks through both.
 struct AutoRefusedStepDown: Equatable {
     let session: String
     let attachment: ObjectIdentifier
     let incumbentCandidate: String
-    let viewerEpoch: Int
     let candidate: QualityCandidate
     /// `.link` or `.encode`: which evidence can say the need is over.
     let cause: AutoRecoveryCause
@@ -850,10 +851,9 @@ struct AutoRefusedStepDown: Equatable {
     /// As long as the refused candidate stays blocked from another ask.
     static let validityMs = 300_000
 
-    func isCurrent(session: String?, attachment: ObjectIdentifier?, candidate: String?,
-                   viewerEpoch: Int, nowMs: Int) -> Bool {
+    func isCurrent(session: String?, attachment: ObjectIdentifier?, candidate: String?, nowMs: Int) -> Bool {
         self.session == session && self.attachment == attachment && incumbentCandidate == candidate &&
-            self.viewerEpoch == viewerEpoch && nowMs >= askedAtMs && nowMs - askedAtMs <= Self.validityMs
+            nowMs >= askedAtMs && nowMs - askedAtMs <= Self.validityMs
     }
 }
 
