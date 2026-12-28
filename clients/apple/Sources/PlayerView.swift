@@ -4823,10 +4823,10 @@ struct SharedPlayerView: View {
 
 struct SharedPlayerSessionView: View {
     let plan: SharedPlaybackPlan
-    var requiresExplicitPlay = false
-    var serverName: String? = nil
+    let requiresExplicitPlay: Bool
+    let serverName: String?
     let playNext: (SharedPlaybackPlan) -> Void
-    @StateObject private var controller = SharedPlayerController()
+    @StateObject private var controller: SharedPlayerController
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @EnvironmentObject private var remotePlayback: RemotePlaybackAdapter
@@ -4849,6 +4849,16 @@ struct SharedPlayerSessionView: View {
     @State private var retryFailed = false
     /// Closed, and on its way out.
     @State private var leaving = false
+    /// A test hands in a controller it has already attached to a playback.
+    @MainActor init(plan: SharedPlaybackPlan, requiresExplicitPlay: Bool = false, serverName: String? = nil,
+         controller: SharedPlayerController? = nil,
+         playNext: @escaping (SharedPlaybackPlan) -> Void) {
+        self.plan = plan
+        self.requiresExplicitPlay = requiresExplicitPlay
+        self.serverName = serverName
+        self.playNext = playNext
+        _controller = StateObject(wrappedValue: controller ?? SharedPlayerController())
+    }
     private var remoteScope: String {
         guard let reference = plan.subject.context.reference else { return "restricted" }
         return "playback:shared:" + [reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId, remoteOwner.uuidString].joined(separator: "|")

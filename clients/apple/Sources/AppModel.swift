@@ -1000,6 +1000,11 @@ final class AppModel: ObservableObject {
 
     /// Replaced by a test's own transport.
     var sharedLibraryClient: () throws -> SharedLibraryClient = { try SharedLibraryClient() }
+    /// The other two a shared start reads through; a test answers for them.
+    var sharedDecisionClient: () throws -> SharedDecisionClient = { try SharedDecisionClient() }
+    var sharedFileContext: (SharedPlaybackReference, String) async throws -> PlaybackFileContext = {
+        try await PlaybackFileContext.authenticatedDetail(reference: $0, fileId: $1)
+    }
 
     /// Mark a title from its card: save it, show it on every open screen, then
     /// refresh Home, where Continue Watching and Next Up depend on it.
@@ -1964,7 +1969,7 @@ final class AppModel: ObservableObject {
     func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, selection: PrePlaySelection = .none, continuing: SharedPlaybackContinuation? = nil, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
-            let catalogue = try SharedLibraryClient()
+            let catalogue = try sharedLibraryClient()
             let detail = try await catalogue.detail(reference); try catalogue.requireCurrent()
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
             let chosen: SharedLibraryFile?
@@ -1973,9 +1978,9 @@ final class AppModel: ObservableObject {
             guard detail.deliveryStatus == "available", let fileId = chosen?.fileId, chosen?.fileBase != nil else {
                 throw APIError.transport("Playback is unavailable for this Shared title.")
             }
-            let context = try await PlaybackFileContext.authenticatedDetail(reference: reference, fileId: fileId)
+            let context = try await sharedFileContext(reference, fileId)
             guard !Task.isCancelled, current?() ?? true, context.lifecycleGeneration == detail.lifecycleGeneration else { throw APIError.badURL }
-            let client = try SharedDecisionClient()
+            let client = try sharedDecisionClient()
             let ask = continuing.flatMap { $0.applies(to: context) ? $0.ask : nil } ?? SharedPlaybackAsk(selection: selection, quality: playbackQuality)
             let result = try await client.decision(context: context, selection: ask.selection, quality: ask.quality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }

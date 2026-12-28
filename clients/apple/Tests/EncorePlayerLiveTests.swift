@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import XCTest
 @testable import plurx
@@ -80,13 +81,63 @@ final class EncorePlayerLiveTests: XCTestCase {
 
 private final class SharedPlayerHTTP: URLProtocol {
     static var answer = Data()
+    /// Set by a test that plays: each route gets its own status and body.
+    static var respond: ((URLRequest) throws -> (Int, Data))?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Self.answer); client?.urlProtocolDidFinishLoading(self)
+        do {
+            let (status, body) = try Self.respond?(request) ?? (200, Self.answer)
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body); client?.urlProtocolDidFinishLoading(self)
+        } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
     override func stopLoading() {}
+}
+
+/// The player's clock in a test's hand: it looks once for each half second
+/// let past.
+@MainActor
+private final class Looks {
+    private(set) var waited: [Duration] = []
+    private(set) var shown: [EncoreSharedPhase] = []
+    private(set) var tryAgain: () -> Void = {}
+    private var parked: CheckedContinuation<Void, Never>?
+    private var over = false
+    var probe: EncoreSharedProbe {
+        // The player outlives its test a little: once this has gone, its looks end.
+        EncoreSharedProbe(wait: { [weak self] in
+                              guard let self else { throw CancellationError() }
+                              try await self.wait($0)
+                          },
+                          shown: { [weak self] in self?.shown.append($0); self?.tryAgain = $1 })
+    }
+    private func wait(_ duration: Duration) async throws {
+        if !over { await withCheckedContinuation { parked = $0; waited.append(duration) } }
+        if over { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+    func pass(_ count: Int) async throws {
+        for _ in 0..<count {
+            try await parkedAgain()
+            let next = parked; parked = nil
+            next?.resume()
+            try await parkedAgain()
+        }
+    }
+    private func parkedAgain() async throws {
+        for _ in 0..<5_000 where parked == nil { try await Task.sleep(for: .milliseconds(1)) }
+        try XCTUnwrap(parked != nil ? true : nil, "the player stopped looking")
+    }
+    func release() { over = true; parked?.resume(); parked = nil }
+}
+
+/// A server that has taken the request and sends nothing.
+private final class SilentLoader: NSObject, AVAssetResourceLoaderDelegate {
+    private var held: [AVAssetResourceLoadingRequest] = []
+    func resourceLoader(_ loader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
+        held.append(request); return true
+    }
 }
 
 /// Encore's player on a title from another server: what it says and offers,
@@ -96,8 +147,21 @@ final class EncoreSharedPlayerTests: XCTestCase {
     private let reference = SharedPlaybackReference(importId: "11111111-1111-4111-8111-111111111111", serverId: "22222222-2222-4222-8222-222222222222",
                                                     catalogueEpoch: "33333333-3333-4333-8333-333333333333", libraryId: "7", itemId: "12")
     private var fileBase: String { "/api/v1/shared/imports/\(reference.importId)/files/" + String(repeating: "L", count: 236) }
+    private let silence = SilentLoader()
+    private var looks: Looks?
+    private var windows: [UIWindow] = []
+    private var files: [URL] = []
+    private var suites: [String] = []
     override func setUp() async throws { Session.shared.setCredentials(origin: "https://b.test", token: "shared-player-bearer") }
-    override func tearDown() async throws { Session.shared.setCredentials(origin: "", token: nil) }
+    override func tearDown() async throws {
+        windows.forEach { $0.isHidden = true; $0.rootViewController = nil }
+        windows = []
+        looks?.release(); looks = nil
+        files.forEach { try? FileManager.default.removeItem(at: $0) }
+        suites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
+        SharedPlayerHTTP.respond = nil
+        Session.shared.setCredentials(origin: "", token: nil)
+    }
 
     private func plan(method: String = "remux", quality: PlaybackQuality = .auto, audio: Int? = nil, subtitle: Int? = nil,
                       resumeMs: Int64 = 0, revision: String = "a", asked: SharedPlaybackAsk? = nil) async throws -> SharedPlaybackPlan {
@@ -109,8 +173,18 @@ final class EncoreSharedPlayerTests: XCTestCase {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [SharedPlayerHTTP.self]
         let context = try await PlaybackFileContext.authenticatedDetail(reference: reference, fileId: "5", testTransport: URLSession(configuration: configuration))
+        let decision = try SharedDecision.decode(decisionJSON(method: method, revision: revision))
+        let subject = SharedPlaybackSubject(context: context, title: "The Long Tide", resumeMs: resumeMs, watchSequence: 0, asked: asked)
+        return try SharedPlaybackPlan.make(subject: subject, decision: decision, caps: Caps.snapshot(displayPeak: .auto).document,
+                                           quality: quality, audioIndex: audio, subtitleIndex: subtitle)
+    }
+
+    private func decisionJSON(method: String, revision: String = "a") throws -> Data {
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let binding: [String: Any] = ["item": try JSONSerialization.jsonObject(with: encoder.encode(reference)), "file_id": "5",
+                                      "revision": String(repeating: revision, count: 64), "lifecycle_generation": 3]
         let direct = method == "direct_play"
-        let decision = try SharedDecision.decode(JSONSerialization.data(withJSONObject: [
+        return try JSONSerialization.data(withJSONObject: [
             "file_id": "5", "reference": binding, "method": method, "play_url": fileBase + (direct ? "/direct" : "/hls/sessions"),
             "delivery": direct ? ["mode": "direct", "url": fileBase + "/direct"] : ["mode": method, "sessions_url": fileBase + "/hls/sessions"],
             "source": ["container": "mkv", "hdr": "hdr10", "video_codec": "hevc", "width": 3840, "height": 2160],
@@ -120,10 +194,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
             "subtitles": [["index": 3, "codec": "subrip", "language": "eng", "default": false, "forced": false, "text": true, "native": true],
                           ["index": 4, "codec": "subrip", "language": "eng", "title": "English SDH", "default": false, "forced": false, "text": true, "native": true],
                           ["index": 5, "codec": "hdmv_pgs_subtitle", "language": "fre", "default": false, "forced": false, "text": false, "native": false]],
-            "delivered_dynamic_range": "hdr10"] as [String: Any]))
-        let subject = SharedPlaybackSubject(context: context, title: "The Long Tide", resumeMs: resumeMs, watchSequence: 0, asked: asked)
-        return try SharedPlaybackPlan.make(subject: subject, decision: decision, caps: Caps.snapshot(displayPeak: .auto).document,
-                                           quality: quality, audioIndex: audio, subtitleIndex: subtitle)
+            "delivered_dynamic_range": "hdr10"] as [String: Any])
     }
 
     private func made(_ id: String) -> SharedCaptionAsset {
@@ -317,6 +388,211 @@ final class EncoreSharedPlayerTests: XCTestCase {
         same.removeObjects(forKeys: ["request_id", "playback_id"])
         XCTAssertGreaterThan(same.count, 1)
         return same
+    }
+
+    // MARK: Half a minute without a picture
+
+    /// Where the playing session begins in the film: the place it keeps.
+    private let placeMs = 1_684_000
+
+    private struct Playing {
+        let looks: Looks
+        let player: AVPlayer
+        let plan: SharedPlaybackPlan
+        let model: AppModel
+        let picture: AVPlayerItem
+        let again: () -> [SharedPlaybackPlan]
+    }
+
+    /// The shipping player, attached to a session of audio 2, subtitle 4 and
+    /// 720p, with a real picture running.
+    private func playing() async throws -> Playing {
+        let plan = try await plan(method: "transcode", quality: .p720, audio: 2, subtitle: 4, resumeMs: Int64(placeMs),
+                                  asked: SharedPlaybackAsk(selection: PrePlaySelection(audioIndex: 2, subtitleIndex: 4), quality: .p720))
+        let session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        let start = try JSONSerialization.data(withJSONObject: [
+            "session_id": session, "playlist_url": "/api/v1/hls/\(session)/master.m3u8", "vod": false,
+            "start_seconds": Double(placeMs) / 1000, "media_origin_ms": placeMs, "duration_ms": 7_440_000,
+            "control": ["protocol": "plurx-playback-control-v1", "url": "/api/v1/hls/\(session)/control",
+                        "generation": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "control_epoch": 4, "next_exchange_ms": 5_000, "lease_timeout_ms": 300_000]])
+        SharedPlayerHTTP.respond = { _ in (200, start) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SharedPlayerHTTP.self]
+        let client = try SharedDecisionClient(testConfiguration: configuration)
+        let started = try await client.start(context: plan.subject.context, request: plan.request)
+        SharedPlayerHTTP.respond = { _ in (404, Data()) }
+
+        let picture = AVPlayerItem(url: try await movie())
+        let controller = SharedPlayerController(testConfiguration: configuration)
+        try controller.seedCaptionPlaybackForTesting(plan: plan, playback: started, client: client, item: picture)
+
+        let suite = "EncoreSharedPlayerTests.\(UUID())"
+        suites.append(suite)
+        let model = AppModel(startServices: false, settings: SettingsStore(defaults: UserDefaults(suiteName: suite)!))
+        model.layout = .encore
+        let looks = Looks()
+        self.looks = looks
+        var again: [SharedPlaybackPlan] = []
+        let view = SharedPlayerSessionView(plan: plan, serverName: "Juniper", controller: controller) { again.append($0) }
+            .environment(\.encoreSharedProbe, looks.probe)
+            .environmentObject(model)
+            .environmentObject(RemoteNavigationCoordinator())
+            .environmentObject(RemotePlaybackAdapter())
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.windowLevel = .alert + 1
+        window.rootViewController = UIHostingController(rootView: view)
+        window.makeKeyAndVisible()
+        windows.append(window)
+        try await looks.pass(1)
+        controller.player.play()
+        try await until("the picture runs") { controller.player.timeControlStatus == .playing }
+        try await until("the player shows it") { looks.shown.last == .playing }
+        return Playing(looks: looks, player: controller.player, plan: plan, model: model, picture: picture, again: { again })
+    }
+
+    /// Two minutes of a plain small picture.
+    private func movie() async throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("shared-player-\(UUID()).mp4")
+        files.append(url)
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64])
+        let frames = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 64, kCVPixelBufferHeightKey as String: 64])
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, nil, &buffer)
+        let frame = try XCTUnwrap(buffer)
+        for second in 0..<120 {
+            try await until("the movie takes a frame") { input.isReadyForMoreMediaData }
+            XCTAssertTrue(frames.append(frame, withPresentationTime: CMTime(value: CMTimeValue(second), timescale: 1)))
+        }
+        input.markAsFinished()
+        writer.endSession(atSourceTime: CMTime(value: 120, timescale: 1))
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+        return url
+    }
+
+    /// The server stops sending: the player is left waiting for it.
+    private func goQuiet(_ playing: Playing) async throws {
+        let asset = AVURLAsset(url: URL(string: "silent://server/picture.mp4")!)
+        asset.resourceLoader.setDelegate(silence, queue: DispatchQueue(label: "silent-server"))
+        playing.player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
+        playing.player.play()
+        try await until("the player waits") { playing.player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
+    }
+
+    private func until(_ what: String, _ ready: () -> Bool) async throws {
+        for _ in 0..<1_000 where !ready() { try await Task.sleep(for: .milliseconds(10)) }
+        try XCTUnwrap(ready() ? true : nil, what)
+    }
+
+    /// Time for a state the looks have reached to be drawn.
+    private func noCard(_ playing: Playing, _ why: String) async throws {
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(playing.looks.shown.last, .playing, why)
+        XCTAssertFalse(playing.looks.shown.contains(.failed), why)
+    }
+
+    private func card(_ playing: Playing) async throws {
+        try await until("the card appears") { playing.looks.shown.last == .failed }
+    }
+
+    func testTheCardAppearsAfterHalfAMinuteWithoutAPictureAndNotBefore() async throws {
+        let playing = try await playing()
+        try await goQuiet(playing)
+        let before = playing.looks.waited.count
+        try await playing.looks.pass(59)
+        try await noCard(playing, "29 and a half seconds is not half a minute")
+        try await playing.looks.pass(1)
+        try await card(playing)
+        XCTAssertEqual(playing.looks.waited.dropFirst(before).reduce(.zero, +), .seconds(30))
+    }
+
+    func testNoCardWhileTheViewerHasPaused() async throws {
+        let playing = try await playing()
+        try await goQuiet(playing)
+        try await playing.looks.pass(59)
+        playing.player.pause()
+        try await playing.looks.pass(120)
+        try await noCard(playing, "a paused title is not waiting")
+        playing.player.play()
+        try await until("the player waits again") { playing.player.timeControlStatus == .waitingToPlayAtSpecifiedRate }
+        try await playing.looks.pass(59)
+        try await noCard(playing, "the half minute starts over")
+        try await playing.looks.pass(1)
+        try await card(playing)
+    }
+
+    func testNoCardWhileThePictureRunsOrAfterItReturnsInTime() async throws {
+        let playing = try await playing()
+        try await playing.looks.pass(120)
+        try await noCard(playing, "the picture is running")
+        try await goQuiet(playing)
+        try await playing.looks.pass(59)
+        playing.player.replaceCurrentItem(with: playing.picture)
+        playing.player.play()
+        try await until("the picture is back") { playing.player.timeControlStatus == .playing }
+        try await playing.looks.pass(120)
+        try await noCard(playing, "it came back in time")
+        try await goQuiet(playing)
+        try await playing.looks.pass(59)
+        try await noCard(playing, "the earlier wait is not counted")
+        try await playing.looks.pass(1)
+        try await card(playing)
+    }
+
+    func testTryAgainAfterADropInTheMiddleStartsOnceAtTheSavedPlaceWithTheSameChoices() async throws {
+        let playing = try await playing()
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let item = try JSONSerialization.jsonObject(with: encoder.encode(reference))
+        let detail = try JSONSerialization.data(withJSONObject: [
+            "item": ["source": "shared", "reference": item, "kind": "movie", "title": "The Long Tide", "genres": [String]()] as [String: Any],
+            "delivery_status": "available", "lifecycle_generation": 3,
+            "files": [["file_id": "5", "revision": String(repeating: "a", count: 64), "size": "1", "file_base": fileBase,
+                       "reference": ["item": item, "file_id": "5", "revision": String(repeating: "a", count: 64), "lifecycle_generation": 3] as [String: Any],
+                       "audio_streams": [], "subtitle_streams": []] as [String: Any]]])
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SharedPlayerHTTP.self]
+        let transport = URLSession(configuration: configuration)
+        playing.model.sharedLibraryClient = { try SharedLibraryClient(testTransport: transport) }
+        playing.model.sharedDecisionClient = { try SharedDecisionClient(testConfiguration: configuration) }
+        playing.model.sharedFileContext = { _, file in
+            XCTAssertEqual(file, "5", "the same version")
+            return playing.plan.subject.context
+        }
+        var decisions: [String] = []
+        let decision = try decisionJSON(method: "transcode")
+        SharedPlayerHTTP.respond = { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/decision") { decisions.append(request.url?.query ?? ""); return (200, decision) }
+            if path.hasSuffix("/items/12") { return (200, detail) }
+            return (204, Data())
+        }
+
+        try await goQuiet(playing)
+        try await playing.looks.pass(60)
+        try await card(playing)
+        let shown = playing.looks.shown.count
+        playing.looks.tryAgain()
+        playing.looks.tryAgain()
+        try await until("a fresh start is handed on") { !playing.again().isEmpty }
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertEqual(playing.looks.shown.dropFirst(shown).first, .starting, "the card goes")
+        XCTAssertEqual(playing.again().count, 1)
+        XCTAssertEqual(decisions.count, 1)
+        let fresh = try XCTUnwrap(playing.again().first)
+        XCTAssertEqual(fresh.subject.resumeMs, Int64(placeMs))
+        XCTAssertEqual(fresh.request.start, Double(placeMs) / 1000)
+        XCTAssertEqual(fresh.subject.context.sourceFileId, "5")
+        XCTAssertEqual(fresh.rawAudioIndex, 2)
+        XCTAssertEqual(fresh.rawSubtitleIndex, 4)
+        XCTAssertEqual(fresh.rawQuality, .p720)
+        XCTAssertEqual(fresh.subject.asked, playing.plan.subject.asked)
     }
 
     func testAPressMadeWhileThePlayerIsBusyIsDoneWhenItIsNot() async {

@@ -127,6 +127,25 @@ enum EncoreSharedStall {
     }
 }
 
+/// The half seconds between the player's looks and the state it comes to show:
+/// what a test drives instead of waiting.
+struct EncoreSharedProbe {
+    var wait: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    /// Each new state, with what that state's Try again does.
+    var shown: @MainActor (EncoreSharedPhase, _ tryAgain: @escaping () -> Void) -> Void = { _, _ in }
+}
+
+private struct EncoreSharedProbeKey: EnvironmentKey {
+    static var defaultValue: EncoreSharedProbe { EncoreSharedProbe() }
+}
+
+extension EnvironmentValues {
+    var encoreSharedProbe: EncoreSharedProbe {
+        get { self[EncoreSharedProbeKey.self] }
+        set { self[EncoreSharedProbeKey.self] = newValue }
+    }
+}
+
 /// The player's sentences, in the viewer's words.
 enum EncoreSharedWords {
     static func method(_ plan: SharedPlaybackPlan) -> MarqueePlaybackMethod {
@@ -352,6 +371,7 @@ struct EncoreSharedPlayerScreen: View {
 
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    @Environment(\.encoreSharedProbe) private var probe
     @StateObject private var intents = EncoreSharedIntents()
     @State private var heading: EncoreSharedHeading?
     @State private var started = false
@@ -542,12 +562,14 @@ struct EncoreSharedPlayerScreen: View {
         case .failed:
             let words = EncoreSharedWords.failure(server: facts.server, started: started, stillFailing: retryFailed, positionMs: placeMs)
             card(symbol: "wifi.slash", title: words.title, detail: words.detail,
-                 first: ("Try again", "arrow.clockwise", { tryAgain(placeMs) }), second: ("Close", close))
+                 first: ("Try again", "arrow.clockwise", tryFromHere), second: ("Close", close))
         default:
             card(symbol: nil, title: "Starting on \(facts.server)", detail: EncoreSharedWords.starting(plan, server: facts.server),
                  first: ("Stop", "xmark", close), second: nil)
         }
     }
+
+    private func tryFromHere() { tryAgain(placeMs) }
 
     private func card(symbol: String?, title: String, detail: String, first: (label: String, symbol: String, act: () -> Void),
                       second: (label: String, act: () -> Void)?) -> some View {
@@ -816,7 +838,7 @@ struct EncoreSharedPlayerScreen: View {
                     || (stalledTicks > 0 && controller.busy)
                 stalledTicks = stalled ? stalledTicks + 1 : 0
             }
-            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            do { try await probe.wait(.milliseconds(500)) } catch { return }
         }
     }
 
@@ -873,6 +895,7 @@ struct EncoreSharedPlayerScreen: View {
         }
         reveal()
         focusState()
+        probe.shown(phase, tryFromHere)
     }
 
     /// Puts the remote on the one control this state is about.
