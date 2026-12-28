@@ -4145,12 +4145,26 @@ struct MarqueePlayerHeader<Facts: View>: View {
 
 /// Lets white chrome read over a bright picture without boxing each label.
 struct PlayerControlsScrim: View {
+    @Environment(\.encoreLayout) private var encoreLayout
+
     var body: some View {
+        Group {
+            if encoreLayout {
+                // A fixed height stops at the safe area, which leaves a bright
+                // band under the controls. The shade is hung from the edge.
+                Color.clear.overlay(alignment: .bottom) { shade }
+            } else {
+                shade
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var shade: some View {
         LinearGradient(colors: [.clear, .black.opacity(0.55), .black.opacity(0.85)], startPoint: .top, endPoint: .bottom)
             .frame(height: 560)
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
     }
 }
 
