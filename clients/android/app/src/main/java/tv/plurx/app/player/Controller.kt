@@ -525,6 +525,12 @@ class Controller internal constructor(
     private var continuousUsed = false
     private var continuousFailedRequest: String? = null
     private var continuousAttachment: ContinuousAttachment? = null
+
+    /** A replaced continuous session's End, held while its commit is outstanding. */
+    private val predecessorEnd = PredecessorEnd(scope, expired = {
+        playbackTelemetry.report(event = "prepared_commit_unsettled", level = "warn",
+            message = "A prepared switch was not accepted in time; its predecessor is ended anyway.")
+    })
     private var continuousExecutedQuality = activeQuality
     private data class OwnedContinuous(val owner: ContinuousAttachment, val source: androidx.media3.exoplayer.source.MediaSource)
     private val continuousPending = LinkedHashMap<String, OwnedContinuous>()
@@ -4910,14 +4916,16 @@ class Controller internal constructor(
         playbackControlBootstrapFence.invalidate()
         pendingPreparedControlHandoff = null
         pendingPreparedControlPlayer = null
+        // A commit still owed is what the final exchange carries.
+        val endPredecessor = predecessorEnd.take()
         if (settling != null) {
-            playbackControl.endAfterFinalExchange(
-                vm.viewModelScope,
-                settling,
-                afterFinalExchange,
-            )
+            playbackControl.endAfterFinalExchange(vm.viewModelScope, settling) {
+                endPredecessor()
+                afterFinalExchange()
+            }
         } else {
             playbackControl.end()
+            endPredecessor()
             afterFinalExchange()
         }
     }
@@ -6059,6 +6067,8 @@ class Controller internal constructor(
      */
     private fun controlReportingGaveUp(failure: String) {
         surfaceOwner.logOnly(mediaMutationEpoch, "control reporting stopped ($failure)")
+        // No later exchange can carry the commit, so nothing is left to wait for.
+        predecessorEnd.release()
         // The item may still be attached and able to play out its buffer, but
         // the session behind it is gone: Play must open the replacement rather
         // than run into the playlist's 404.
@@ -6731,7 +6741,9 @@ class Controller internal constructor(
         if (retired === continuousPlayer) continuousAttachment?.closeAdmission()
         retired.release()
         if (retired === continuousPlayer) {
-            continuousAttachment?.finishAfterRelease()
+            continuousAttachment?.let { attachment ->
+                predecessorEnd.retire(commitOutstanding = commitOutstanding()) { attachment.finishAfterRelease() }
+            }
             continuousAttachment = null
         }
         val reopen = preparedRollbackReopen ?: return
@@ -6754,6 +6766,11 @@ class Controller internal constructor(
      * vanish.
      */
     private var pendingAcknowledgement: ActionAcknowledgement? = null
+
+    /** The successor is on screen and the server has not yet accepted that it is. */
+    private fun commitOutstanding(): Boolean = pendingAcknowledgement?.let {
+        it.state == AcknowledgementState.COMMITTED && pendingPreparedControlHandoff?.owns(it) == true
+    } ?: false
 
     /**
      * The server named a successor. Build the second pipeline and align it.
@@ -7800,6 +7817,7 @@ class Controller internal constructor(
                 !playbackControlBootstrapFence.isActive() || controlObservationIsClosed
             ) {
                 pendingAcknowledgement = null
+                predecessorEnd.release()
                 return
             }
             if (!handoff.receiptAccepted(value, response.delivery?.preparation,
@@ -7815,9 +7833,14 @@ class Controller internal constructor(
             // The server keeps the predecessor for a drain, and the successor's
             // control closed with it, until it hears that the viewer moved. Say
             // so on the predecessor's reporter and stop it, without sending
-            // End, then claim the successor that actually rendered.
-            if (switched != null) playbackControl.endAfterFinalExchange(vm.viewModelScope, switched) {}
-            else playbackControl.end()
+            // End, then claim the successor that actually rendered. A continuous
+            // predecessor's own End follows that report.
+            if (switched != null) {
+                playbackControl.endAfterFinalExchange(vm.viewModelScope, switched, predecessorEnd.take())
+            } else {
+                playbackControl.end()
+                predecessorEnd.release()
+            }
             playbackControlBootstrapFence.invalidate()
             effectiveProcessing = null
             effectiveProcessingGeneration = null
@@ -7838,6 +7861,7 @@ class Controller internal constructor(
             startPlaybackControl(bootstrap, claim)
         } else {
             pendingAcknowledgement = null
+            predecessorEnd.release()
         }
     }
 }
