@@ -96,6 +96,26 @@ class EncoreSharedLibrariesTest {
         assertTrue(rig.focused, rig.focused.startsWith("Films"))
     }
 
+    /** The server reads another one for a single request at a time, and refuses the rest. */
+    @Test fun everyLibraryOfOneServerIsReadAndSearched() {
+        SharedTitles.signIn()
+        servers["Juniper"].secondLibrary = "Series"
+        servers["Juniper"].titles = listOf(SharedServers.Title("1", "Paper Lanterns"))
+        read()
+        assertEquals(listOf("Films" to false, "Series" to false), shelves.value.values.first().map { it.name to it.offline })
+        var found = SharedSearch("")
+        runBlocking { readSharedSearch(SharedLibraryClient.forTest(servers.transport), "lanterns") { found = it } }
+        assertEquals(emptyList<String>(), found.failed)
+        assertEquals(2, found.items.size)
+    }
+
+    @Test fun aServerBeingReadForAnotherDeviceIsAskedAgain() {
+        SharedTitles.signIn()
+        servers["Juniper"].busyElsewhere = 1
+        read()
+        assertFalse(shelves.value.values.first().single().offline)
+    }
+
     @Test fun aServerNeverReachedIsOneCardInItsOwnName() {
         SharedTitles.signIn()
         servers["Juniper"].offline = true

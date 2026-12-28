@@ -3,7 +3,10 @@ package tv.plurx.app.data
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -19,7 +22,24 @@ import tv.plurx.app.BuildConfig
 /** Captures B authorization; no caller or response can choose a foreign origin. */
 internal class SharedLibraryClient private constructor(private val auth: Session.PlaybackAuthorization, private val transport: OkHttpClient) {
     fun requireCurrent() { require(Session.playbackAuthorization() == auth && !auth.token.isNullOrEmpty()) }
-    private suspend fun request(path: String, query: Map<String, String> = emptyMap(), enabled: Boolean? = null, post: JsonObject? = null): JsonObject = withContext(Dispatchers.IO) {
+    /**
+     * B reads one Source for one request at a time and refuses the rest as
+     * busy, so requests that reach the same Source take turns here, whichever
+     * screen sends them. Another device can still be in the way: a refusal is
+     * sent before anything is read or written, so it is asked again a second later.
+     */
+    private suspend fun request(path: String, query: Map<String, String> = emptyMap(), enabled: Boolean? = null, post: JsonObject? = null): JsonObject {
+        if (!path.startsWith("shared/imports/")) return send(path, query, enabled, post)
+        return turns.getOrPut(path.split('/')[2]) { Mutex() }.withLock {
+            repeat(BUSY_RETRIES) {
+                try { return@withLock send(path, query, enabled, post) }
+                catch (busy: RefusalException) { if (busy.code != "sharing_metadata_capacity") throw busy }
+                delay(1.seconds)
+            }
+            send(path, query, enabled, post)
+        }
+    }
+    private suspend fun send(path: String, query: Map<String, String>, enabled: Boolean?, post: JsonObject?): JsonObject = withContext(Dispatchers.IO) {
         requireCurrent()
         val builder = auth.origin.toHttpUrl().newBuilder().encodedPath("/api/v1/$path")
         query.forEach { (key, value) -> builder.addQueryParameter(key, value) }
@@ -184,6 +204,9 @@ internal class SharedLibraryClient private constructor(private val auth: Session
         private val json = Json { ignoreUnknownKeys = true }
         /** Sixty a page: a season of up to 1 200 rows, then a typed refusal rather than a walk. */
         private const val MAX_CHILD_PAGES = 20
+        private const val BUSY_RETRIES = 3
+        /** By import, for every client: each screen makes its own. */
+        private val turns = java.util.concurrent.ConcurrentHashMap<String, Mutex>()
         fun create(): SharedLibraryClient {
             val auth = Session.playbackAuthorization()
             require(Session.canonicalOrigin(auth.origin) != null && !auth.token.isNullOrEmpty())
