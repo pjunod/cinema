@@ -8,6 +8,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * A synthetic B for Shared playback tests: the actual authenticated client
@@ -21,19 +22,22 @@ internal class SharedFixture(itemId: String) {
     val base = "/api/v1/shared/imports/${reference.import_id}/files/${"L".repeat(236)}"
     val revision = "a".repeat(64)
     val file = "9223372036854775807"
-    /** Every request and renderer change, in the order it happened. */
-    val log = mutableListOf<String>()
-    val bodies = mutableListOf<Pair<String, String>>()
-    var starts = 0
+    /**
+     * Every request and renderer change, in the order it happened. Requests
+     * are answered on the client's own threads while a test reads these.
+     */
+    val log: MutableList<String> = CopyOnWriteArrayList()
+    val bodies: MutableList<Pair<String, String>> = CopyOnWriteArrayList()
+    @Volatile var starts = 0
     /** Answer for the n-th control exchange (1-based) given the request body. */
     var control: (Int, JsonObject) -> Pair<Int, String> = { _, body -> 200 to accepted(body) }
-    var controls = 0
+    @Volatile var controls = 0
     var startReply: (Int, JsonObject) -> String = { index, body -> if (body["presentation"]?.jsonPrimitive?.content == "direct") directReply(index) else hlsReply(index) }
     var decisionWire: (String) -> String = { decision("remux") }
     /** Status of the n-th Start (1-based); [startReply] is its body. */
     var startStatus: (Int) -> Int = { 200 }
     /** Each Start's `X-Plurx-Startup-Remaining-Ms`, in order (null = not sent). */
-    val startClocks = mutableListOf<String?>()
+    val startClocks: MutableList<String?> = CopyOnWriteArrayList()
 
     fun login() { Session.origin = "https://b.test"; Session.token = "shared-bearer" }
     fun session(index: Int) = "aaaaaaaa-aaaa-4aaa-8aaa-%012d".format(index)
