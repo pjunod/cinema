@@ -36,6 +36,13 @@ final class TVNavigationServer: @unchecked Sendable {
     private let playableEpisode: Bool
     private var failHome = false
     private var failConnection = false
+    /// The other server refuses to start its title.
+    private var failSharedStart = false
+    private var sharedDecisions: [String] = []
+    private var sharedStarts: [Double] = []
+    /// Every decision asked of the other server, and where each start began.
+    var sharedAsks: (decisions: [String], starts: [Double]) { queue.sync { (sharedDecisions, sharedStarts) } }
+    func setSharedStartFailure(_ value: Bool) { queue.sync { failSharedStart = value } }
     func setHomeFailure(_ value: Bool) { queue.sync { failHome = value } }
     func setConnectionFailure(_ value: Bool) { queue.sync { failConnection = value } }
 
@@ -119,6 +126,8 @@ final class TVNavigationServer: @unchecked Sendable {
             let requestBody = (try? JSONSerialization.jsonObject(with: data.suffix(length))) as? [String: Any] ?? [:]
             let plainPath = URLComponents(string: "http://fixture" + path)?.path ?? path
             self.requestCounts[plainPath, default: 0] += 1
+            if plainPath == sharedBase + "/decision" { self.sharedDecisions.append(URLComponents(string: "http://fixture" + path)?.query ?? "") }
+            if plainPath == sharedBase + "/hls/sessions" { self.sharedStarts.append(requestBody["start"] as? Double ?? 0) }
             self.requestCounts[String(request.prefix(while: { $0 != " " })) + " " + plainPath, default: 0] += 1
             if plainPath == "/fixture.mp4" || plainPath == sharedBase + "/direct" {
                 self.serveVideo(connection, headers: headers)
@@ -160,7 +169,7 @@ final class TVNavigationServer: @unchecked Sendable {
             default: break
             }
             let body = self.response(path, requestBody: requestBody)
-            let status = (plainPath == "/api/v1/search" && self.failSearch) || (plainPath == "/api/v1/hubs" && self.failHome) || (plainPath == "/api/v1/me" && self.failConnection) ? "500 Internal Server Error" : "200 OK"
+            let status = (plainPath == "/api/v1/search" && self.failSearch) || (plainPath == "/api/v1/hubs" && self.failHome) || (plainPath == "/api/v1/me" && self.failConnection) || (plainPath == sharedBase + "/hls/sessions" && self.failSharedStart) ? "500 Internal Server Error" : "200 OK"
             var response = Data("HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
             response.append(body)
             connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })

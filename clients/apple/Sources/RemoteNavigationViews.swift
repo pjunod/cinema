@@ -263,6 +263,8 @@ struct RemoteChoice: Identifiable {
     var section: String? = nil
     /// What the choice is set to now, at the end of its row: `On`, `Off`.
     var value: String? = nil
+    /// The panel stays up: the choice is one step of several, or adds rows.
+    var staysOpen = false
     let choose: () -> Void
 
     /// The heading to draw above `choice`: only where its section begins.
@@ -336,6 +338,8 @@ struct RemoteChoicePanel: View {
     let choices: [RemoteChoice]
     /// Encore on television: the segments this list is one of.
     var tabs: EncorePanelTabs? = nil
+    /// Encore: one plain sentence under the title. It takes no focus.
+    var note: String? = nil
     var admission: () -> RemoteNavigationCoordinator.Outcome? = { nil }
     @Environment(\.remoteChoiceBackdrop) private var backdrop
     #if os(tvOS)
@@ -362,7 +366,8 @@ struct RemoteChoicePanel: View {
             nativeChoice = key
         }
         .onAppear(perform: enterPanel)
-        .onChange(of: tabs?.selected) { _, _ in navigation.setOrder(scope: scope, keys: panelKeys, columns: 1) }
+        // Rows can arrive while the panel is up.
+        .onChange(of: panelKeys) { _, keys in navigation.setOrder(scope: scope, keys: keys, columns: 1) }
         .background(RemoteChoiceFocusReadiness(ready: nativePresentationReady).allowsHitTesting(false))
     }
     private var headingCount: Int { choices.filter { RemoteChoice.heading(before: $0, in: choices) != nil }.count }
@@ -376,7 +381,7 @@ struct RemoteChoicePanel: View {
         #else
         if encoreLayout {
             // The native sheet or popover is the card; this is its list.
-            EncoreChoiceList(title: title, tabs: tabs) {
+            EncoreChoiceList(title: title, note: note, tabs: tabs) {
                 if choices.isEmpty, let waiting = tabs?.waiting {
                     Text(waiting).foregroundStyle(Palette.muted).padding(20)
                 }
@@ -394,7 +399,7 @@ struct RemoteChoicePanel: View {
     #if os(tvOS)
     /// Encore has no Close row: Back closes the panel.
     @ViewBuilder private var encorePanel: some View {
-        let panel = EncoreSidePanel(title: title) {
+        let panel = EncoreSidePanel(title: title, note: note) {
             if let tabs { EncoreSidePanelTabs(tabs: tabs, focus: $nativeChoice, admission: admission) }
         } rows: {
             if choices.isEmpty, let waiting = tabs?.waiting {
@@ -585,6 +590,7 @@ struct RemoteChoicePanel: View {
         guard navigation.choiceActionAdmitted(scope: scope, key: "choice:" + choice.id) else { return }
         #endif
         choice.choose()
+        if choice.staysOpen { return }
         navigation.closeModal(returnFocus: choice.returnFocus)
     }
     private func nativePresentationReady() {

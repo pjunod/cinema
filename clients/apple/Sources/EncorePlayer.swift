@@ -67,13 +67,122 @@ enum EncorePlayerText {
     }
 }
 
+/// Something passing, in the corner over a picture that plays on. It takes no
+/// focus and no touches.
+struct EncorePlayerCapsule: View {
+    let text: String
+    var busy = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if busy { ProgressView().tint(.white) }
+            Text(text).font(Self.font).foregroundStyle(.white).lineLimit(2)
+        }
+        .padding(.horizontal, 18).padding(.vertical, 10)
+        .background(Palette.playerChrome.opacity(0.84), in: Capsule())
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(.top, Self.top).padding(.horizontal, Self.side)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+    }
+
+    #if os(tvOS)
+    private static let font = Font.system(size: MarqueeTVMetrics.secondary, weight: .semibold)
+    private static let top: CGFloat = 0
+    private static let side: CGFloat = 0
+    #else
+    private static let font = Font.footnote.weight(.semibold)
+    /// Under the title and its pills.
+    private static let top: CGFloat = 84
+    private static let side: CGFloat = 20
+    #endif
+}
+
+/// The player with no picture to show: what it waits for or what went wrong,
+/// and what can be done about it. No symbol means it is working on it.
+struct EncorePlayerState<Actions: View>: View {
+    let symbol: String?
+    let title: String
+    let detail: String
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(spacing: Self.gap) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: Self.mark * 0.4, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: Self.mark, height: Self.mark)
+                    .background(.white.opacity(0.12), in: Circle())
+                    .accessibilityHidden(true)
+            } else {
+                ProgressView().controlSize(.large).tint(Palette.accent)
+            }
+            VStack(spacing: Self.gap / 2) {
+                Text(title).font(Self.titleFont).foregroundStyle(.white)
+                Text(detail).font(Self.detailFont).foregroundStyle(.white.opacity(0.72))
+            }
+            .multilineTextAlignment(.center)
+            HStack(spacing: 16) { actions }
+                .modifier(EncorePlayerStateButtons())
+        }
+        .frame(maxWidth: Self.width)
+        .padding(.horizontal, 20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    #if os(tvOS)
+    private static var gap: CGFloat { 24 }
+    private static var mark: CGFloat { 96 }
+    private static var width: CGFloat { 1000 }
+    private static var titleFont: Font { .system(size: 40, weight: .semibold) }
+    private static var detailFont: Font { .system(size: MarqueeTVMetrics.body) }
+    #else
+    private static var gap: CGFloat { 16 }
+    private static var mark: CGFloat { 64 }
+    private static var width: CGFloat { 420 }
+    private static var titleFont: Font { .title3.bold() }
+    private static var detailFont: Font { .subheadline }
+    #endif
+}
+
+private struct EncorePlayerStateButtons: ViewModifier {
+    func body(content: Content) -> some View {
+        #if os(tvOS)
+        content.buttonStyle(MarqueeTVPillButtonStyle(height: 84, cornerRadius: 12, restingFill: true)).padding(.top, 16)
+        #else
+        content.buttonStyle(EncoreButtonStyle(fills: false)).padding(.top, 4)
+        #endif
+    }
+}
+
+#if os(tvOS)
+/// "From Juniper" among the player's pills.
+struct EncoreFromPill: View {
+    let serverName: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "person.2").accessibilityHidden(true)
+            Text("From \(serverName)")
+        }
+        .font(.system(size: MarqueeTVMetrics.secondary, weight: .semibold))
+        .lineLimit(1).fixedSize()
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14).padding(.vertical, 6)
+        .overlay { RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(.white.opacity(0.5), lineWidth: 2) }
+        .accessibilityElement(children: .combine)
+    }
+}
+#endif
+
 /// What Encore's More holds in the player, in the order it is drawn.
 enum EncorePlayerMore {
     struct State: Equatable {
         /// Only an episode has something to play next.
         var hasNext: Bool
         var autoplay: Bool
-        var keepsCopy: Bool
+        /// nil where the server keeps no copy: a title from another server.
+        var keepsCopy: Bool?
         var copyFailed: Bool
         /// nil where the device cannot do it.
         var pictureInPicture: Bool?
@@ -95,9 +204,11 @@ enum EncorePlayerMore {
         if let quality = state.quality {
             choices.append(RemoteChoice(id: "quality", label: "Quality", selected: false, section: "This playback", value: quality) { perform(.quality) })
         }
-        choices.append(RemoteChoice(id: "keep-copy", label: "Keep a reusable copy", selected: false,
-                                    detail: state.copyFailed ? "Could not update this playback. Playback continues." : nil,
-                                    section: "This playback", value: state.keepsCopy ? "On" : "Off") { perform(.keepCopy(!state.keepsCopy)) })
+        if let keeps = state.keepsCopy {
+            choices.append(RemoteChoice(id: "keep-copy", label: "Keep a reusable copy", selected: false,
+                                        detail: state.copyFailed ? "Could not update this playback. Playback continues." : nil,
+                                        section: "This playback", value: keeps ? "On" : "Off") { perform(.keepCopy(!keeps)) })
+        }
         if let active = state.pictureInPicture {
             choices.append(RemoteChoice(id: "pip", label: "Picture in Picture", selected: false, section: "This playback",
                                         value: active ? "On" : "Off") { perform(.pictureInPicture) })
@@ -123,7 +234,10 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
     let pills: [String]
     /// nil for a live channel, which has no Direct Play to report.
     let method: MarqueePlaybackMethod?
-    let onMethod: () -> Void
+    /// Opens Playback info; nil where the title has none.
+    let onMethod: (() -> Void)?
+    /// The other server a shared title comes from.
+    var from: String? = nil
     let time: (position: String, rest: String)?
     @ViewBuilder let close: Close
     @ViewBuilder let transport: Transport
@@ -157,7 +271,9 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
                 VStack(alignment: .leading, spacing: 8) { names; facts }
                 VStack(alignment: .leading, spacing: 8) {
                     names
-                    ScrollView(.horizontal, showsIndicators: false) { facts }
+                    ScrollView(.horizontal, showsIndicators: false) { ownFacts }
+                    // On a narrow phone the server keeps its own row, in sight.
+                    fromPill
                 }
             }
             .frame(minHeight: 44)
@@ -174,15 +290,26 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
     }
 
     private var facts: some View {
+        HStack(spacing: 6) { ownFacts; fromPill }
+    }
+
+    @ViewBuilder private var fromPill: some View {
+        if let from { EncoreTouchPill(text: "From \(from)", symbol: "person.2") }
+    }
+
+    private var ownFacts: some View {
         HStack(spacing: 6) {
             ForEach(pills, id: \.self) { EncoreTouchPill(text: $0) }
             if let method {
-                Button(action: onMethod) {
-                    EncoreTouchPill(text: method.label, symbol: method.symbol, tint: StatusPalette.onScrim(method.role))
+                let pill = EncoreTouchPill(text: method.label, symbol: method.symbol, tint: StatusPalette.onScrim(method.role))
+                if let onMethod {
+                    Button(action: onMethod) { pill }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Playback: \(method.label)")
+                        .accessibilityHint("Opens Playback info")
+                } else {
+                    pill.accessibilityElement(children: .ignore).accessibilityLabel("Playback: \(method.label)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Playback: \(method.label)")
-                .accessibilityHint("Opens Playback info")
             }
         }
     }

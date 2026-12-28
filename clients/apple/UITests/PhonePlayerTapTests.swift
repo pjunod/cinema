@@ -374,6 +374,74 @@ final class PhonePlayerTapTests: XCTestCase {
         expect("The row shows \(before) again", app) { quality.value as? String == before }
     }
 
+    /// A title from another server has the same player by touch.
+    func testASharedTitlePlaysInEncoresPlayer() throws {
+        continueAfterFailure = false
+        let server = try TVNavigationServer(playableShared: true)
+        let origin = try server.start()
+        defer { server.stop(); XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = .portrait
+        let app = launchEncore()
+        defer { app.terminate() }
+        signIn(app, origin: origin)
+        let notNow = app.buttons["Not Now"]
+        if notNow.waitForExistence(timeout: 8) {
+            for _ in 0..<4 where notNow.exists {
+                notNow.tap()
+                _ = notNow.waitForNonExistence(timeout: 3)
+            }
+        }
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        expect("The password sheet leaves", app) { !notNow.exists && libraries.isHittable }
+        Thread.sleep(forTimeInterval: 1.5)
+        libraries.tap()
+        let title = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture title")).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 15), app.debugDescription)
+        title.tap()
+        let play = app.buttons["detail:play"]
+        XCTAssertTrue(play.waitForExistence(timeout: 20), app.debugDescription)
+
+        server.setSharedStartFailure(true)
+        play.tap()
+        let again = app.buttons["shared-state-first"]
+        let failed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in again.exists && again.label == "Try again" }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [failed], timeout: 60), .completed, app.debugDescription)
+        XCTAssertTrue(app.buttons["shared-state-close"].isHittable, app.debugDescription)
+        keepScreenshot(app, "encore-shared-failed")
+        server.setSharedStartFailure(false)
+        again.tap()
+
+        let pause = app.buttons["player-play-pause"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 30), app.debugDescription)
+        if !pause.isHittable { app.tap() }
+        pause.tap()
+        expect("Playback paused", app) { pause.label == "Play" }
+        keepScreenshot(app, "encore-shared-player")
+        for (key, name) in [("player-subtitles", "Subtitles"), ("player-quality", "Quality"), ("player-more", "More")] {
+            if !app.buttons[key].exists { app.tap() }
+            app.buttons[key].tap()
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:'")).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+            Thread.sleep(forTimeInterval: 1)
+            keepScreenshot(app, "encore-shared-" + name.lowercased())
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+            expect("\(name) closes", app) { !row.exists }
+        }
+        // Turning the phone keeps the player and its place.
+        XCUIDevice.shared.orientation = .landscapeLeft
+        Thread.sleep(forTimeInterval: 2)
+        if !pause.exists { app.tap() }
+        XCTAssertTrue(pause.waitForExistence(timeout: 5) && pause.isHittable, app.debugDescription)
+        XCTAssertEqual(pause.label, "Play")
+        keepScreenshot(app, "encore-shared-player-landscape")
+        XCUIDevice.shared.orientation = .portrait
+        Thread.sleep(forTimeInterval: 2)
+        if !pause.exists { app.tap() }
+        app.buttons["Close"].firstMatch.tap()
+        expect("Close returns to the title", app) { play.exists && play.isHittable }
+    }
+
     private func expect(_ what: String, _ app: XCUIApplication, _ holds: @escaping () -> Bool) {
         let met = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in holds() }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [met], timeout: 10), .completed, "\(what): \(app.debugDescription)")

@@ -1959,7 +1959,9 @@ final class AppModel: ObservableObject {
     /// `fromStart` ignores this server's saved position, for Start over.
     /// `selection` is what the title page chose; with nothing chosen the
     /// request is the same as without it.
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, selection: PrePlaySelection = .none, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    /// `continuing` starts a playback that failed or dropped out again, from
+    /// its place and with the choices the viewer had made in it.
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, selection: PrePlaySelection = .none, continuing: SharedPlaybackContinuation? = nil, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
             let catalogue = try SharedLibraryClient()
@@ -1974,12 +1976,13 @@ final class AppModel: ObservableObject {
             let context = try await PlaybackFileContext.authenticatedDetail(reference: reference, fileId: fileId)
             guard !Task.isCancelled, current?() ?? true, context.lifecycleGeneration == detail.lifecycleGeneration else { throw APIError.badURL }
             let client = try SharedDecisionClient()
-            let result = try await client.decision(context: context, selection: selection, quality: playbackQuality, displayPeak: hdrDisplayPeak)
+            let ask = continuing.flatMap { $0.applies(to: context) ? $0.ask : nil } ?? SharedPlaybackAsk(selection: selection, quality: playbackQuality)
+            let result = try await client.decision(context: context, selection: ask.selection, quality: ask.quality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
-            let position = fromStart ? 0 : (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
-            let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
-            return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: playbackQuality,
-                                               audioIndex: selection.audioIndex, subtitleIndex: selection.subtitleIndex)
+            let position = fromStart ? 0 : continuing.map { Int64($0.positionMs) } ?? (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
+            let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0, asked: ask)
+            return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: ask.quality,
+                                               audioIndex: ask.selection.audioIndex, subtitleIndex: ask.selection.subtitleIndex)
         } catch { noteAuthFailure(error); throw error }
     }
 
