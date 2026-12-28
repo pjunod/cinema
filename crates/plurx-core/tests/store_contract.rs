@@ -35356,6 +35356,75 @@ async fn network_prior_contract_runs_through_dyn_store() {
     .await;
 }
 
+/// Every voter of a contract cluster, paused in place: requests reach them and
+/// nobody answers. Resumed on drop, so a failed assertion leaves none stopped.
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+struct StalledVoters(Vec<libc::pid_t>);
+
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+impl StalledVoters {
+    fn stall(cluster: &ContractCluster) -> Self {
+        let mut stalled = Self(Vec::new());
+        for node in &cluster._nodes {
+            let pid = libc::pid_t::try_from(node._child.id()).expect("voter pid");
+            // SAFETY: the fixture owns this live child until the cluster drops.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0, "pause voter");
+            stalled.0.push(pid);
+        }
+        stalled
+    }
+}
+
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+impl Drop for StalledVoters {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            // SAFETY: as above; the cluster outlives this guard.
+            unsafe { libc::kill(*pid, libc::SIGCONT) };
+        }
+    }
+}
+
+/// Startup initializes the replicated server name on every boot and ends the
+/// process when that fails. A cluster that answers nobody for longer than one
+/// store attempt, and then recovers, must therefore not fail it. The stalled
+/// write may have committed, so its replay has to keep the first winner.
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_setting_initialization_waits_out_a_stalled_cluster() {
+    // Longer than one three-second store attempt, shorter than the recovery
+    // window an idempotent write is given.
+    const STALL: Duration = Duration::from_secs(4);
+    let _case = HIQLITE_CASE.lock().await;
+    let (cluster, store) = open_empty_backend_contract_store().await;
+
+    for (seed, case) in [
+        ("first name", "an absent name"),
+        ("another node's name", "a name the cluster already has"),
+    ] {
+        let stalled = StalledVoters::stall(&cluster);
+        let resume = tokio::spawn(async move {
+            tokio::time::sleep(STALL).await;
+            drop(stalled);
+        });
+        let started = std::time::Instant::now();
+        let name = store
+            .get_or_init_setting(plurx_core::store::keys::SERVER_NAME, seed)
+            .await;
+        let waited = started.elapsed();
+        resume.await.expect("resume the voters");
+        assert_eq!(
+            name.unwrap_or_else(|error| panic!("{case}: {error}")),
+            "first name",
+            "{case}"
+        );
+        assert!(
+            waited >= STALL,
+            "{case}: answered in {waited:?}, so the cluster never stalled"
+        );
+    }
+}
+
 #[tokio::test]
 async fn settings_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {
