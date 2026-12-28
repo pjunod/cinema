@@ -210,6 +210,15 @@ internal fun EncoreWatchPane(
     }
 }
 
+/** The picture's place at the head of a watch pane. */
+@Composable
+internal fun EncoreWatchPicture(picture: @Composable () -> Unit) {
+    Box(
+        Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MaterialTheme.shapes.small).background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) { picture() }
+}
+
 /** A picture with what it shows under it and what to do about it beside that. */
 @Composable
 internal fun EncoreWatchFrame(
@@ -221,10 +230,7 @@ internal fun EncoreWatchFrame(
     actions: @Composable RowScope.() -> Unit,
 ) {
     Column(modifier) {
-        Box(
-            Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(MaterialTheme.shapes.small).background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) { picture() }
+        EncoreWatchPicture(picture)
         Row(
             Modifier.fillMaxWidth().padding(top = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -280,6 +286,10 @@ internal fun EncoreChannelRow(
     number: String? = null,
     logo: String? = null,
     couch: Boolean = true,
+    /** A poster in the number's place, for a channel that has no number. */
+    thumbnail: (@Composable () -> Unit)? = null,
+    /** A television's row with what is left at the end of the programme's line. */
+    leftBesideProgramme: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = if (couch) MaterialTheme.shapes.small else MaterialTheme.shapes.large
@@ -296,7 +306,12 @@ internal fun EncoreChannelRow(
             .clickable(enabled = enabled, role = Role.Button, onClick = onSelect)
             .alpha(if (enabled) 1f else 0.6f)
             .heightIn(min = if (couch) 56.dp else 64.dp)
-            .padding(horizontal = if (couch) 13.dp else 12.dp, vertical = 6.dp),
+            .padding(
+                start = if (thumbnail != null) 6.dp else if (couch) 13.dp else 12.dp,
+                end = if (couch) 13.dp else 12.dp,
+                top = if (thumbnail != null) 5.dp else 6.dp,
+                bottom = if (thumbnail != null) 5.dp else 6.dp,
+            ),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (couch) 11.dp else 10.dp),
     ) {
@@ -304,6 +319,7 @@ internal fun EncoreChannelRow(
             number, color = if (watching && !couch) encoreInk(focused, Accent) else quiet, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1,
             style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), modifier = Modifier.width(if (couch) 37.dp else 36.dp),
         )
+        thumbnail?.let { Box(Modifier.size(31.dp, 46.dp).clip(RoundedCornerShape(4.dp))) { it() } }
         logo?.let {
             LiveTvStationChip(
                 name = name.take(5), logo = it, width = 44.dp, height = 28.dp, style = LiveTvTypography.current().badge,
@@ -319,7 +335,10 @@ internal fun EncoreChannelRow(
                 }
                 if (!couch) left?.let { Text(it, color = quiet, fontSize = 12.sp, maxLines = 1) }
             }
-            Text(
+            if (leftBesideProgramme) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(programme, color = quiet, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                left?.let { Text(it, color = quiet, fontSize = 12.sp, lineHeight = 16.sp, maxLines = 1) }
+            } else Text(
                 programme,
                 color = quiet, fontSize = if (couch) 12.sp else 13.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
