@@ -99,6 +99,7 @@ JOB_SHARD = "Rust units shard {index}"
 JOB_VERDICT = "Rust units: verdict"
 JOB_GATE = "Rust unit verdict"
 SHARD_JOB = re.compile(r"Rust units shard [1-9][0-9]?")
+JOB_RECHECK = "Rust units: second run of failures"
 JOB_BASELINE = "Rust units: merge-base check of failures"
 ARTIFACT_RECEIPT = "rust-units-{crate}-{key}"
 ARTIFACT_SHARD = "rust-units-shard-{run}-{index}"
@@ -2167,6 +2168,43 @@ def command_baseline_filter(args):
     return 0
 
 
+def baseline_packages(tests, crates, excluded=()):
+    """The merge-base's workspace members that can hold `tests`, each a head test id.
+
+    The packages `merge_base_binary` would look in: the test's own, the one a
+    target move took it from, and the daemon for an HTTP test. One that is not
+    a member there is left out, since cargo refuses to select it.
+    """
+    wanted = set()
+    for test in tests:
+        binary = test.split(" ", 1)[0]
+        ids = {binary, RENAMED_BINARIES.get(binary, binary)}
+        if crate_of(binary) == HTTP_BINARY:
+            ids.add("plurxd")
+        wanted.update(crate_of(name) for name in ids)
+    return sorted((wanted & set(crates)) - set(excluded))
+
+
+def command_baseline_packages(args):
+    """Cargo arguments, one per line, that build only the failing tests' packages at the merge-base.
+
+    With the features the lane's workspace build gives them, as a targeted
+    development check has. No output means no package holds one of them.
+    """
+    failures = read_json(args.failures)["failures"]
+    tests = sorted(t for tests in failures.values() for t in tests)
+    require(tests, "no failures to check")
+    excluded = Config.load(Path(CONFIG).read_text(encoding="utf-8")).excluded
+    crates = workspace(Tree("HEAD", args.tree))
+    packages = baseline_packages(tests, crates, excluded)
+    features = devcheck_features(crates, packages, excluded) if packages else []
+    for option, values in (("--package", packages), ("--features", features)):
+        for value in values:
+            print(option)
+            print(value)
+    return 0
+
+
 # Long enough for every failing test of an ordinary red run at two threads; a
 # head that breaks more than this is not a machine question.
 HEAD_RERUN_SECONDS = 30 * 60
@@ -2191,7 +2229,7 @@ def run_logged(command, log, seconds):
 
 
 def command_head_rerun(args):
-    """Run the shards' failing tests again at the head, on the merge-base check's machine.
+    """Run the shards' failing tests again at the head, on the calling job's machine.
 
     From the run's own archive, so these are the binaries the shards ran. The
     result only tells `classify` whether the machine explains a failure: it
@@ -2299,6 +2337,40 @@ def command_classify(args):
     write_json(STATE / "classification.json", {"pre_existing": pre_existing, "environment_sensitive": environment,
                                                "new": new})
     return 1 if new or environment else 0
+
+
+def command_recheck(args):
+    """Say which of the shards' failures fail again at the head, on a second machine of a shard's size.
+
+    Diagnostics, like `classify`: the shard's failure stands and this command
+    fails whatever the second run says. Only when every failing test passed
+    does it emit `reproduced=false`, and then the merge-base is not built:
+    a test that passes at the head on a second try needs no other commit to
+    show that the machine, the load or a race decides it.
+    """
+    failures = read_json(args.failures)
+    outcomes, seconds = {}, {}
+    if Path(args.log).exists():
+        text = Path(args.log).read_text(encoding="utf-8", errors="replace")
+        outcomes, seconds = baseline_outcomes(text), logged_seconds(text)
+    tests = [(crate, test) for crate, names in sorted(failures["failures"].items()) for test in names]
+    require(tests, "no failures to check")
+    lines = [f"Rust units: failures run again at the head {failures['head'][:12]}."]
+    for crate, test in tests:
+        if outcomes.get(test) == "PASS":
+            lines.append(f"- ENVIRONMENT-SENSITIVE failure (`{crate}`, failed on its shard, passes when run again at the "
+                         f"head; {seconds.get(test, '?')} s): `{test}`")
+        else:
+            state = "fails again at the head" if test in outcomes else "was not run again"
+            lines.append(f"- `{crate}`, {state}; the merge-base check classifies it: `{test}`")
+    reproduced = any(outcomes.get(test) != "PASS" for _crate, test in tests)
+    if not reproduced:
+        lines.append("- Every failure passed on a second run, so the merge-base was not built. The shard's load may "
+                     "explain it, or the change may have added a flaky test or made one slower or racier. It is not a "
+                     "pass: each test still needs one on a shard.")
+    summarize(lines)
+    emit("reproduced", "true" if reproduced else "false")
+    return 1
 
 
 def command_check_graph(args):
@@ -2521,7 +2593,15 @@ def main(argv=None):
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.add_argument("--base-listing", help="the merge-base's `cargo nextest list --message-format json`")
     p.set_defaults(func=command_baseline_filter)
-    p = sub.add_parser("head-rerun", help="run the failures again at the head, beside the merge-base run")
+    p = sub.add_parser("baseline-packages", help="cargo arguments for the failing tests' packages at the merge-base")
+    p.add_argument("--failures", default=str(STATE / "failures.json"))
+    p.add_argument("--tree", required=True, help="the checkout whose HEAD is the merge-base")
+    p.set_defaults(func=command_baseline_packages)
+    p = sub.add_parser("recheck", help="which failures a second run at the head reproduces")
+    p.add_argument("--failures", default=str(STATE / "failures.json"))
+    p.add_argument("--log", required=True, help="the head-rerun output from the same job")
+    p.set_defaults(func=command_recheck)
+    p = sub.add_parser("head-rerun", help="run the failures again at the head")
     p.add_argument("--failures", default=str(STATE / "failures.json"))
     p.add_argument("--plan", default=str(STATE / "plan.json"))
     p.add_argument("--archive", required=True)

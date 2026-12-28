@@ -15,7 +15,17 @@ enum class ThemeId(val storageValue: String, val label: String) {
 }
 
 enum class ViewerLayout(val storageValue: String, val label: String) {
-    Standard("standard", "Standard"), Meridian("meridian", "Meridian"), Marquee("marquee", "Marquee");
+    Standard("standard", "Standard"), Meridian("meridian", "Meridian"), Marquee("marquee", "Marquee"),
+    Encore("encore", "Encore");
+
+    /**
+     * Whether this layout draws with Marquee's building blocks: its chrome,
+     * focus style and shared components (ENCORE-DESIGN-CONTRACT.md §2). Ask
+     * this wherever the block is shared, so a fix to it reaches both layouts;
+     * compare with [Marquee] or [Encore] only where the two differ.
+     */
+    val marqueeFamily: Boolean get() = this == Marquee || this == Encore
+
     companion object {
         fun fromStorage(value: String?): ViewerLayout = entries.firstOrNull { it.storageValue == value } ?: Standard
     }

@@ -37,6 +37,7 @@ internal class PreparedFrameRenderersFactory(
     private val videoDecoderEvidence: VideoDecoderEvidence? = null,
     /** Asked on the playback thread for each sound format a selection considers. */
     private val refusesTunneling: ((Format) -> Boolean)? = null,
+    private val playbackThread: PlaybackThread,
 ) : DefaultRenderersFactory(context) {
     override fun buildAudioRenderers(
         context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
@@ -82,7 +83,9 @@ internal class PreparedFrameRenderersFactory(
             .setEnableDurationToProgressUs(false)
         out.add(PreparedFrameVideoRenderer(builder, continuousOutput, videoDecoderEvidence))
     }
-    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink? {
+    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink? =
+        buildEvidenceSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)?.let(playbackThread::watch)
+    private fun buildEvidenceSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink? {
         val evidence = continuousOutput ?: return super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)
         val outputProvider = ContinuousAudioTrackProvider(evidence)
         val sink = DefaultAudioSink.Builder(context)
@@ -145,8 +148,8 @@ internal class RefusedTunnelingAudioRenderer(
 }
 
 /**
- * Every notice of [listener] passed on, with [released] run before a released
- * sound track is.
+ * Every notice of [listener] passed on, with [opened] run before an opened
+ * sound track is, and [released] before a released one.
  *
  * Each one is written out. `object : AudioSink.Listener by listener` forwards
  * only the interface's abstract members: Media3 declares the rest as Java
@@ -157,7 +160,11 @@ internal class RefusedTunnelingAudioRenderer(
  * advance, a change in what the output can play. Nothing failed; the app
  * never heard.
  */
-internal fun forwardingSinkListener(listener: AudioSink.Listener, released: () -> Unit): AudioSink.Listener =
+internal fun forwardingSinkListener(
+    listener: AudioSink.Listener,
+    opened: () -> Unit = {},
+    released: () -> Unit,
+): AudioSink.Listener =
     object : AudioSink.Listener {
         override fun onPositionDiscontinuity() = listener.onPositionDiscontinuity()
         override fun onPositionAdvancing(playoutStartSystemTimeMs: Long) =
@@ -170,8 +177,10 @@ internal fun forwardingSinkListener(listener: AudioSink.Listener, released: () -
         override fun onOffloadBufferFull() = listener.onOffloadBufferFull()
         override fun onAudioSinkError(audioSinkError: Exception) = listener.onAudioSinkError(audioSinkError)
         override fun onAudioCapabilitiesChanged() = listener.onAudioCapabilitiesChanged()
-        override fun onAudioTrackInitialized(audioTrackConfig: AudioSink.AudioTrackConfig) =
+        override fun onAudioTrackInitialized(audioTrackConfig: AudioSink.AudioTrackConfig) {
+            opened()
             listener.onAudioTrackInitialized(audioTrackConfig)
+        }
         override fun onAudioTrackReleased(audioTrackConfig: AudioSink.AudioTrackConfig) {
             released()
             listener.onAudioTrackReleased(audioTrackConfig)

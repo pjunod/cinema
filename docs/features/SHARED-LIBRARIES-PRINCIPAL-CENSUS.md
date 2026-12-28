@@ -1519,6 +1519,10 @@ Documentation index checks and validation catalog lint also passed.
 
 ### Source cold index — admitted preparation remains a physical obligation
 
+**Removed 2026-12-25.** A shared copy no longer reads the whole film first;
+the growing copy is the only one, on every platform. This section is kept as
+the record of the lane that was built.
+
 The first cold-index lane accepts H264 with bounded, stored completion evidence.
 It does not invoke live FFprobe, the ordinary Local index builder queue, HEVC
 packet probing, subtitle extraction or anonymous viewer demand. Missing or

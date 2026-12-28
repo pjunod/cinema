@@ -119,6 +119,8 @@ struct Account {
     token: Secret,
     api: String,
     refused: Mutex<Option<Refused>>,
+    /// The login of the user who owns the key, once asked; `None` if unknown.
+    login: tokio::sync::OnceCell<Option<String>>,
 }
 impl Account {
     fn new(state: &AppState, token: Secret) -> Self {
@@ -140,6 +142,7 @@ impl Account {
             token,
             api,
             refused: Mutex::new(None),
+            login: tokio::sync::OnceCell::new(),
         }
     }
     /// The refusal behind `code`, when the control API gave it.
@@ -150,14 +153,41 @@ impl Account {
             refused: refused.filter(|refused| refused.code == code),
         }
     }
-    /// Whether `code`, just returned, concerns the account or this server
-    /// rather than the one share asked about: nothing else would go better.
+    /// Whether `code`, just returned, concerns the account, this server or an
+    /// outage rather than the one share asked about: nothing else would go
+    /// better.
     fn stops(&self, code: &'static str) -> bool {
         code != INVALID_RESPONSE
             && matches!(
                 self.failed(code).refused.and_then(|refused| refused.status),
-                None | Some(401 | 429)
+                None | Some(401 | 429 | 500..)
             )
+    }
+    /// Whether the key's own user owns this device of the listing `rows`. Only
+    /// then is the device's list of invites taken as complete: another user of
+    /// the tailnet might be shown fewer.
+    ///
+    /// An unknown owner is `false`; an answer that [`Self::stops`] a pass is
+    /// an error.
+    async fn owns(&self, rows: &[Device], device: &str) -> Result<bool> {
+        let Some(user) = find_device(rows, device)
+            .filter(|d| !d.is_external && d.tags.as_ref().is_none_or(Vec::is_empty))
+            .and_then(|d| d.user.as_deref())
+        else {
+            return Ok(false);
+        };
+        let login = self.login.get_or_try_init(|| async {
+            if let Ok(login) = accept::key_login(self).await {
+                return Ok(Some(login));
+            }
+            let refused = self.refused.lock().expect("refusal").clone();
+            match refused.map(|refused| refused.code) {
+                Some(code) if self.stops(code) => Err(code),
+                _ => Ok(None),
+            }
+        });
+        let login = login.await?.as_deref();
+        Ok(login.is_some_and(|login| login.eq_ignore_ascii_case(user)))
     }
 }
 /// The provider's `message`, fit for the page: one bounded line
@@ -519,7 +549,41 @@ pub(crate) async fn authorization(state: &AppState, value: Secret) -> Result<()>
     let _guard = state.sharing.network_invite_lock.lock().await;
     let sealed = seal_authorization(state, &value).await?;
     let account = Account::new(state, value);
-    let owned = devices(&account).await?;
+    let tailnet = reaches_open_shares(state, &account, current)
+        .await
+        .inspect_err(|code| {
+            if let Some(refused) = account.failed(code).refused {
+                tracing::warn!(
+                    code,
+                    status = refused.status,
+                    route = refused.route,
+                    "the Tailscale API key could not be checked for saving"
+                );
+            }
+        })?;
+    // The key first, then the designation: a node is never designated without
+    // the key, and a key whose designation failed is discarded or claimed by
+    // the next pass.
+    write_authorization(state, &sealed, tailnet.as_deref())?;
+    if clustered(state) {
+        state
+            .store
+            .put_setting(HOLDER, &state.node_id)
+            .await
+            .map_err(|_| AUTHORITY)?;
+    }
+    verified(state, tailnet);
+    crate::sharing_handoff::forget_status(state).await;
+    Ok(())
+}
+/// Check that the key being saved reaches every share still open, and return
+/// its tailnet. `current` is the status under the key it replaces.
+async fn reaches_open_shares(
+    state: &AppState,
+    account: &Account,
+    current: Option<Value>,
+) -> Result<Option<String>> {
+    let owned = devices(account).await?;
     let tailnet = tailnet_in(&owned);
     let legacy = legacy_jobs(state)?;
     if !legacy.is_empty() {
@@ -553,28 +617,17 @@ pub(crate) async fn authorization(state: &AppState, value: Secret) -> Result<()>
             if find_device(&owned, &share.device).is_none() {
                 continue;
             }
-            let Some(record) = invite_record(&account, share).await? else {
-                continue;
+            let record = match invite(account, &owned, share).await? {
+                Invite::Open(record) => record,
+                Invite::Ended => continue,
+                Invite::Unproven => return Err(UNAVAILABLE),
             };
             if record.get("id").and_then(Value::as_str) != Some(share.id.as_str()) {
                 return Err("sharing_network_account_mismatch");
             }
         }
     }
-    // The key first, then the designation: a node is never designated without
-    // the key, and a key whose designation failed is discarded or claimed by
-    // the next pass.
-    write_authorization(state, &sealed, tailnet.as_deref())?;
-    if clustered(state) {
-        state
-            .store
-            .put_setting(HOLDER, &state.node_id)
-            .await
-            .map_err(|_| AUTHORITY)?;
-    }
-    verified(state, tailnet);
-    crate::sharing_handoff::forget_status(state).await;
-    Ok(())
+    Ok(tailnet)
 }
 /// Tailscale just accepted the key this node now acts with: what was known
 /// about the share records was known through another one.
@@ -646,8 +699,9 @@ pub(crate) struct AccountStatus {
 pub(crate) enum Reason {
     /// Its device belongs to another tailnet, or to an unknown one.
     OtherAccount,
-    /// Tailscale never answered whether it created a share for a device that
-    /// still exists.
+    /// Whether Tailscale still has a share of a device that exists cannot be
+    /// told: it never answered the creation, or neither shows the invite to
+    /// this key nor proves that it is gone.
     UnknownOutcome,
     /// The stored record cannot be decoded.
     Unreadable,
@@ -1752,13 +1806,18 @@ async fn finish(
             save(state, &mut job).await?;
         }
         let mut index = 0;
+        let mut unproven = 0;
         while index < job.shares.len() {
-            match end_share(state, account, &job.shares[index]).await {
-                Ok(true) => {
+            match end_share(state, account, rows, &job.shares[index]).await {
+                Ok(Fate::Over) => {
                     job.shares.remove(index);
                     save(state, &mut job).await?;
                 }
-                Ok(false) => index += 1,
+                Ok(Fate::Needed) => index += 1,
+                Ok(Fate::Unproven) => {
+                    unproven += 1;
+                    index += 1;
+                }
                 // One lost answer may be this share's; a second is the network.
                 Err(code) if account.stops(code) && (unanswered || code != UNANSWERED) => {
                     return Err(code);
@@ -1772,7 +1831,10 @@ async fn finish(
         }
         if job.finished() {
             remove(state, &job).await?;
-        } else if let Some(reason) = job.unfinishable(rows, tailnet.as_deref()) {
+        } else if let Some(reason) = job
+            .unfinishable(rows, tailnet.as_deref())
+            .or((unproven > 0 && unproven == job.shares.len()).then_some(Reason::UnknownOutcome))
+        {
             left.insert(job.invitation, (reason, job.names_in(rows)));
         }
     }
@@ -1784,17 +1846,32 @@ async fn finish(
         None => Ok(()),
     }
 }
-/// End one share at Tailscale. `false` keeps it: something else relies on it.
-async fn end_share(state: &AppState, account: &Account, share: &Share) -> Result<bool> {
-    let Some(record) = invite_record(account, share).await? else {
-        return Ok(true);
+/// What became of a share that should end.
+enum Fate {
+    Over,
+    /// Something else relies on it.
+    Needed,
+    /// See [`Invite::Unproven`].
+    Unproven,
+}
+/// End one share at Tailscale.
+async fn end_share(
+    state: &AppState,
+    account: &Account,
+    rows: &[Device],
+    share: &Share,
+) -> Result<Fate> {
+    let record = match invite(account, rows, share).await? {
+        Invite::Open(record) => record,
+        Invite::Ended => return Ok(Fate::Over),
+        Invite::Unproven => return Ok(Fate::Unproven),
     };
     if retain_other_authority(state, account, share, &record).await? {
-        return Ok(false);
+        return Ok(Fate::Needed);
     }
     let path = format!("device-invites/{}", share.id);
     match request(account, reqwest::Method::DELETE, &path, None).await {
-        Ok(_) | Err("sharing_network_not_found") => Ok(true),
+        Ok(_) | Err("sharing_network_not_found") => Ok(Fate::Over),
         Err(code) => Err(code),
     }
 }
@@ -1815,27 +1892,57 @@ async fn device_invites(account: &Account, device: &str) -> Result<Vec<(String, 
         })
         .collect()
 }
-/// What Tailscale has on a share, or `None` once it no longer exists. Its API
-/// answers some ended invites with an undocumented 400 instead of 404, which
-/// alone proves nothing: the device's own list then decides.
-async fn invite_record(account: &Account, share: &Share) -> Result<Option<Value>> {
+/// What Tailscale has on a share.
+enum Invite {
+    Open(Value),
+    Ended,
+    /// This key is not shown the invite, which does not prove that it is gone.
+    Unproven,
+}
+/// Look up the share of a device in the listing `rows`. Tailscale refused some
+/// ended invites with an undocumented 400 instead of 404, which alone proves
+/// nothing: the device's own list then decides, for a key whose user owns the
+/// device.
+async fn invite(account: &Account, rows: &[Device], share: &Share) -> Result<Invite> {
     let path = format!("device-invites/{}", share.id);
-    match request(account, reqwest::Method::GET, &path, None).await {
-        Ok(record) => Ok(Some(record)),
-        Err("sharing_network_not_found") => Ok(None),
-        Err(code) => {
-            let refused = account.failed(code).refused;
-            if refused.and_then(|refused| refused.status) != Some(400) {
-                return Err(code);
-            }
-            let rows = device_invites(account, &share.device).await?;
-            let found = rows.into_iter().find(|(id, _)| *id == share.id);
-            if found.is_none() {
-                tracing::info!("a Tailscale share is no longer among its device's shares");
-            }
-            Ok(found.map(|(_, record)| record))
+    let code = match request(account, reqwest::Method::GET, &path, None).await {
+        Ok(record) => return Ok(Invite::Open(record)),
+        Err("sharing_network_not_found") => return Ok(Invite::Ended),
+        Err(code) => code,
+    };
+    let refused = account.failed(code).refused;
+    let Some(refused) = refused.filter(|refused| refused.status == Some(400)) else {
+        return Err(code);
+    };
+    let invites = device_invites(account, &share.device).await?;
+    let found = invites.into_iter().find(|(id, _)| *id == share.id);
+    if let Some((_, record)) = found {
+        return Ok(Invite::Open(record));
+    }
+    let ended = account.owns(rows, &share.device).await?;
+    // Not the message itself, which may name a device or an account.
+    let said = refused.message.as_deref().unwrap_or("");
+    let said = said.to_ascii_lowercase();
+    tracing::info!(
+        ended,
+        said_invalid_invite = said.contains("invalid invite"),
+        "Tailscale refused a share's invite with 400 and does not list it for its device"
+    );
+    if ended {
+        return Ok(Invite::Ended);
+    }
+    // The refusal of the invite itself is what stands.
+    *account.refused.lock().expect("refusal") = Some(refused);
+    Ok(Invite::Unproven)
+}
+/// Whether no share of this record can be shown to exist or to have ended.
+async fn all_unproven(account: &Account, rows: &[Device], job: &Job) -> Result<bool> {
+    for share in &job.shares {
+        if !matches!(invite(account, rows, share).await?, Invite::Unproven) {
+            return Ok(false);
         }
     }
+    Ok(!job.shares.is_empty())
 }
 async fn remove(state: &AppState, job: &Job) -> Result<()> {
     state
@@ -1873,6 +1980,7 @@ pub(crate) async fn discard_here(state: &AppState, invitation: Uuid) -> Result<(
         if job
             .unfinishable(&rows, tailnet_in(&rows).as_deref())
             .is_none()
+            && !all_unproven(&account, &rows, &job).await?
         {
             return Err("sharing_network_not_stranded");
         }

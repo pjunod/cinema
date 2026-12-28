@@ -258,6 +258,11 @@ does not get added:
    viewer's subtitle language for every later launch. A harness may pass its
    overrides down as parameters; it may not put them through `SettingsStore`.
 
+One seam is not such a harness: `-plurx.uiForgetServer` clears the saved server
+before the first launch of an Apple TV UI journey, whose predecessor's fixture
+server is gone. It exists only in a tvOS DEBUG build for the simulator, where no
+viewer's settings are at stake.
+
 The same rule is recorded as a standing non-goal in
 [CLIENTS-REMEDIATION-PLAN.md](../../docs/clients/CLIENTS-REMEDIATION-PLAN.md) §10.
 

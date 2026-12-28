@@ -368,7 +368,7 @@ struct TrackFactsSection: View {
             Text(title)
                 .font(.system(size: 10, weight: .bold, design: .rounded))
                 .tracking(1.5)
-                .foregroundStyle(Palette.accent.opacity(0.9))
+                .modifier(FactHeadingColor())
 
             VStack(alignment: .leading, spacing: 0) {
                 if rows.isEmpty {
