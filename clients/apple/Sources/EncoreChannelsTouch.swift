@@ -21,6 +21,9 @@ struct EncoreChannelMenu {
     var favouritesOnly = false
     var muted = false
     var pictureInPicture = false
+    /// Set where the page has no On now | Guide switch of its own: whether the
+    /// guide is the view open now.
+    var guideOpen: Bool? = nil
 
     struct Actions {
         var watch: () -> Void = {}
@@ -34,6 +37,7 @@ struct EncoreChannelMenu {
         var favouritesOnly: () -> Void = {}
         var refresh: () -> Void = {}
         var report: () -> Void = {}
+        var toggleGuide: () -> Void = {}
     }
 
     func choices(_ actions: Actions, subtitles: [RemoteChoice] = []) -> [RemoteChoice] {
@@ -56,6 +60,7 @@ struct EncoreChannelMenu {
         if watching { add("stop", "Stop watching", section: section, actions.stop) }
         list += subtitles
         if !fullscreen {
+            if let guideOpen { add("guide", guideOpen ? "On now" : "Channel guide", section: "Channel list", actions.toggleGuide) }
             if phone { add("favorites-only", favouritesOnly ? "Show every channel" : "Favorites only", section: "Channel list", actions.favouritesOnly) }
             add("refresh", "Refresh channels", section: "Channel list", actions.refresh)
         }
@@ -127,6 +132,9 @@ struct EncoreChannelsTouchPage: View {
         EncoreChannelsState.phase(loaded: state.loaded, channels: controller.channels.count, message: controller.message)
     }
     private var guideOpen: Bool { state.showing == .guide }
+    /// Inside Live TV on a phone, whose own views already say On now and Guide,
+    /// the channel guide is under More.
+    private var guideInMore: Bool { switcher != nil && !wide }
     private var failure: EncoreChannelsState.Failure? { state.failure(controller: controller) }
 
     /// The channel the picture and its buttons are about.
@@ -410,8 +418,10 @@ struct EncoreChannelsTouchPage: View {
     }
 
     private func moreButton(_ channel: LibraryChannel) -> some View {
-        control("channel-more", "More", "ellipsis") { menuChannel = channel.id; open(.more) }
+        control("channel-more", "More", "ellipsis") { openMore(channel) }
     }
+
+    private func openMore(_ channel: LibraryChannel) { menuChannel = channel.id; open(.more) }
 
     // MARK: Views, count and New channel
 
@@ -431,7 +441,7 @@ struct EncoreChannelsTouchPage: View {
 
     private var countRow: some View {
         HStack(spacing: 8) {
-            views
+            if !guideInMore { views }
             ViewThatFits(in: .horizontal) {
                 Text(EncoreChannelText.status(message: controller.message, busy: controller.busy, channels: channels.count))
                     .font(.system(size: wide ? 14 : 13)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
@@ -439,6 +449,20 @@ struct EncoreChannelsTouchPage: View {
                 Color.clear.frame(width: 0, height: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            // A channel that cannot play has no More among its buttons; the
+            // guide still has to be within reach.
+            if guideInMore, failure != nil, let channel = shown {
+                Button { openMore(channel) } label: {
+                    Image(systemName: "ellipsis").font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg)
+                        .frame(width: 44, height: 44)
+                        .background(Palette.surface, in: Circle())
+                        .overlay { Circle().stroke(Palette.outline, lineWidth: 1) }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("More")
+                .accessibilityIdentifier("channel-more")
+                .remoteControl("channels:channel-more", label: "More", managesFocus: false) { openMore(channel) }
+            }
             newChannelButton
         }
     }
@@ -571,7 +595,8 @@ struct EncoreChannelsTouchPage: View {
         let watching = controller.watching?.id == channel.id
         return EncoreChannelMenu(channel: channel, watching: watching, shown: channel.id == shown?.id,
                                  joinable: status(channel).joinable, onNow: programme.map(state.name), phone: !wide,
-                                 favouritesOnly: state.favouritesOnly, muted: player.muted, pictureInPicture: pictureInPicture.isSupported)
+                                 favouritesOnly: state.favouritesOnly, muted: player.muted, pictureInPicture: pictureInPicture.isSupported,
+                                 guideOpen: guideInMore ? guideOpen : nil)
             .choices(.init(
                 watch: { watch(channel) },
                 fromStart: { after { if let programme { player.watchFromStart(programme, channel) } } },
@@ -583,7 +608,8 @@ struct EncoreChannelsTouchPage: View {
                 pictureInPicture: { after { pictureInPicture.toggle() } },
                 favouritesOnly: { state.favouritesOnly.toggle() },
                 refresh: { state.titles.refresh(); Task { await controller.refresh() } },
-                report: { after { DiagnosticReportModel.shared.open(category: "playback", owner: "root") } }),
+                report: { after { DiagnosticReportModel.shared.open(category: "playback", owner: "root") } },
+                toggleGuide: { state.showing = guideOpen ? .onNow : .guide }),
                      subtitles: watching ? encoreChannelSubtitleChoices(captions) : [])
     }
 
