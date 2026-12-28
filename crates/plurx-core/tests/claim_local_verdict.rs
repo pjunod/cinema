@@ -47,6 +47,32 @@ fn fragment_job(file_id: i64) -> EnqueueJob {
     }
 }
 
+fn prepare_job(file_id: i64) -> EnqueueJob {
+    EnqueueJob {
+        payload: JobPayload::TranscodePrepare {
+            file_id,
+            source_generation: format!("source:{file_id}"),
+            source_size: 100,
+            source_mtime: 1,
+            recipe_key: "c".repeat(64),
+            target_height: 720,
+            policy_generation: "policy:1".into(),
+            requirements: plurx_core::domain::PretranscodeRequirements {
+                version: 1,
+                decoder: "h264".into(),
+                acceptable_encoder_families: vec!["software".into()],
+                output_contract: "hls-v1".into(),
+                tone_map: false,
+                output_grade: "sdr".into(),
+                scratch_bytes: 1_024,
+            },
+            reason: "recent".into(),
+        },
+        dedupe_key: format!("prepare:{file_id}"),
+        ..fragment_job(file_id)
+    }
+}
+
 fn claim(job_id: &str, revision: i64, kind: JobKind) -> ClaimJob {
     ClaimJob {
         job_id: job_id.to_owned(),
@@ -81,7 +107,10 @@ impl Pair {
 
     /// One job enqueued identically on both stores.
     async fn job(&self, file_id: i64) -> String {
-        let job = fragment_job(file_id);
+        self.enqueue(fragment_job(file_id)).await
+    }
+
+    async fn enqueue(&self, job: EnqueueJob) -> String {
         self.sqlite
             .enqueue_job(job.clone())
             .await
@@ -351,6 +380,33 @@ async fn scenario(root: &Path) {
     .await;
     pair.assert_blocked(&claim(&turn, 0, fragment), ClaimBlock::Turn)
         .await;
+
+    // Output preparation has no turns, but it leaves the disk to a read that
+    // a viewer's start asked for. With a viewer of its own it does not.
+    let prepare = pair.enqueue(prepare_job(film)).await;
+    let prepare = claim(&prepare, 0, JobKind::TranscodePrepare);
+    pair.raw("UPDATE reader_turn_wants SET grp='soundtracks'")
+        .await;
+    pair.assert_blocked(&prepare, ClaimBlock::Turn).await;
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment' WHERE job_id='{}'",
+        prepare.job_id
+    ))
+    .await;
+    for (backend, store) in [
+        ("sqlite", &pair.sqlite as &dyn BackgroundJobStore),
+        ("replicated", &pair.replica as &dyn BackgroundJobStore),
+    ] {
+        let live = store
+            .claim_job_attempt(prepare.clone())
+            .await
+            .expect("live claim");
+        assert!(
+            matches!(live.outcome, ClaimOutcome::Claimed { .. }),
+            "{backend}: {:?}",
+            live.outcome
+        );
+    }
     pair.raw("DELETE FROM reader_turn_wants").await;
 
     // Admissible: both propose, and both win.

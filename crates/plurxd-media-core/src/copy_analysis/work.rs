@@ -426,6 +426,12 @@ impl PendingSources {
         let deferred = self.working.remove(&key).unwrap_or_default();
         match source {
             Some(mut source) if matches!(attempt, Attempt::Busy | Attempt::Retry(_)) => {
+                let retry = match attempt {
+                    Attempt::Busy => {
+                        retry.min(Duration::from_millis(BUSY_RETRY_MAX_MS.unsigned_abs()))
+                    }
+                    _ => retry,
+                };
                 source.retry_after = Some(Instant::now() + retry);
                 self.sources.insert(key, source);
             }
@@ -1067,7 +1073,8 @@ pub(super) fn publish_source<'a>(
 /// again. A charged attempt (a failed or refused step) backs off as every
 /// other analysis retry does, growing with the attempts the request has
 /// spent, so a short outage cannot spend the whole attempt limit; a source
-/// that was only busy is not charged and waits the base interval.
+/// that was only busy is not charged and waits the base interval, at most
+/// [`BUSY_RETRY_MAX_MS`].
 pub(super) fn retry_delay_ms(
     request_id: &str,
     attempts: i64,
@@ -1078,9 +1085,14 @@ pub(super) fn retry_delay_ms(
     if charged {
         plurx_core::store::analysis_backoff_ms(request_id, attempts, base_ms, max_ms)
     } else {
-        base_ms
+        base_ms.min(BUSY_RETRY_MAX_MS)
     }
 }
+
+/// The longest a busy source waits to try again. Each try renews its want
+/// for the reader, which lapses after a minute, so a long configured
+/// interval would lose the turn it waits for.
+const BUSY_RETRY_MAX_MS: i64 = plurx_core::store::reader_turns::WANT_REFRESH_MS;
 
 /// The copy-index step an attempt failed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
