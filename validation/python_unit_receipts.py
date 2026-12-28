@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 import urllib.parse
@@ -32,6 +33,13 @@ VERSION = 1
 MAX_BYTES = 4 * 1024 * 1024
 MAX_TESTS = 20000
 MAX_PAGES = 20
+MAX_REQUESTS = 200
+# One GET may be sent three times, which takes at most 48 s against a silent
+# forge. One API client may also spend only six retries in all, which add under
+# two minutes; qualification.py has no client and makes three GETs per binding.
+GET_TIMEOUT = 15
+GET_ATTEMPTS = 3
+MAX_RETRIES = 6
 SUITES = {"validation": "tests/validation", "operations": "tests/operations"}
 REVIEWED_SKIPS = Path(__file__).resolve().parents[1] / "tests/ci-image-skips.toml"
 JOB_PREFIX = "Python unit receipts"
@@ -118,6 +126,39 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ReceiptError("Receipt API redirect refused")
 
 
+def transient(error):
+    """Whether a GET got no usable answer, so that asking again may get one.
+
+    An HTTP status is an answer, and so is a refused certificate or redirect.
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead))
+
+
+def read_get(opener, url, headers, limit, may_retry=lambda: True):
+    """Read at most `limit` bytes of one GET, retrying only transient failures."""
+    for attempt in range(1, GET_ATTEMPTS + 1):
+        # A proxy handler rewrites the Request it is given, so never reuse one.
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(request, timeout=GET_TIMEOUT) as response:
+                data = response.read(limit)
+                missing = getattr(response, "length", None)
+            if missing and len(data) < limit:
+                # A sized read returns a cut Content-Length body without raising.
+                raise http.client.IncompleteRead(data, missing)
+            return data
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == GET_ATTEMPTS or not transient(error) or not may_retry():
+                raise
+            # Path only: a query, a reason or a header may carry a secret.
+            print(f"{type(error).__name__} at {urllib.parse.urlsplit(url).path}; "
+                  f"asking again ({attempt + 1} of {GET_ATTEMPTS})", file=sys.stderr)
+        time.sleep(attempt)
+
+
 class API:
     def __init__(self, root, repository, token):
         parsed = urllib.parse.urlsplit(root)
@@ -133,23 +174,29 @@ class API:
         self.token = token
         self.opener = urllib.request.build_opener(NoRedirect())
         self.requests = 0
+        self.retries = 0
+
+    def may_retry(self):
+        """Spend one retry, which is also one request of the budget."""
+        if self.retries >= MAX_RETRIES or self.requests >= MAX_REQUESTS:
+            return False
+        self.retries += 1
+        self.requests += 1
+        return True
 
     def bytes(self, path, query=None):
         self.requests += 1
-        require(self.requests <= 200, "Receipt request budget exhausted")
-        require((path == "" or path.startswith("/")) and ".." not in path
-                and len(path) <= 1024 and re.fullmatch(r"[A-Za-z0-9_./-]*", path),
+        require(self.requests <= MAX_REQUESTS, "Receipt request budget exhausted")
+        require((path == "" or path.startswith("/"))
+                and ".." not in urllib.parse.unquote(path) and len(path) <= 1024
+                and re.fullmatch(r"(?:[A-Za-z0-9_./-]|%[0-9A-F]{2})*", path),
                 "Unsafe API path")
         url = self.root + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        request = urllib.request.Request(url, headers={
-            "Authorization": "token " + self.token,
-            "Accept": "application/json",
-        })
+        headers = {"Authorization": "token " + self.token, "Accept": "application/json"}
         try:
-            with self.opener.open(request, timeout=15) as response:
-                data = response.read(MAX_BYTES + 1)
+            data = read_get(self.opener, url, headers, MAX_BYTES + 1, self.may_retry)
         except urllib.error.HTTPError as error:
             # Never include URL query, response body, headers, reason or token.
             raise ReceiptHTTPError(error.code, "/repos/" + self.repository + path) from None
@@ -204,6 +251,18 @@ class API:
             if len(batch) < 50:
                 return items
         raise ReceiptError("Evidence pagination limit reached")
+
+
+def branch_tip(api, branch):
+    """The live commit of one branch, or None when the forge has no such branch."""
+    try:
+        row = api.get("/branches/" + urllib.parse.quote(branch, safe=""))
+    except ReceiptHTTPError as error:
+        if error.status == 404:
+            return None
+        raise
+    require(row["name"] == branch, "Forge answered for another branch")
+    return sha(row["commit"]["id"])
 
 
 def artifact_json(data):

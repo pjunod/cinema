@@ -216,7 +216,7 @@ function theaterHeroHtml(pick){
     <div class="th-scrim" aria-hidden="true"></div>
     <div class="th-fg">
       <div class="th-kick">${esc(kick)}</div>
-      <h1 class="th-title">${esc(it.title)}</h1>
+      <h1 class="th-title">${itemTitleHtml(it)}</h1>
       <div class="th-meta">${bits.join("")}${left}</div>
       ${it.overview?`<p class="th-desc">${esc(it.overview)}</p>`:""}
       ${prog}

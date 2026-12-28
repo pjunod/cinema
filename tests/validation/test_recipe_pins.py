@@ -468,12 +468,12 @@ class MergeTests(unittest.TestCase):
     def test_two_reviews_of_one_recipe_conflict_even_when_its_text_merges(self):
         units = WORKFLOWS + 'rust-units.yml'
         raw = (self.repo / units).read_bytes()
-        last = raw[raw.index(b'\n  verdict:\n'):raw.index(b'\n  rust_units_baseline:\n')].rstrip(b'\n').rsplit(b'\n', 1)[1]
+        last = raw[raw.index(b'\n  verdict:\n'):raw.index(b'\n  rust_units_recheck:\n')].rstrip(b'\n').rsplit(b'\n', 1)[1]
         self.assertNotEqual(last.strip(), b'')
         done = self.merge(
             [(units, b'\n  verdict:\n', b'\n  verdict:\n    continue-on-error: false\n')],
-            [(units, last + b'\n\n  rust_units_baseline:\n' if last + b'\n\n  rust_units_baseline:\n' in raw
-              else last + b'\n  rust_units_baseline:\n', last + b'\n          echo right\n  rust_units_baseline:\n')],
+            [(units, last + b'\n\n  rust_units_recheck:\n' if last + b'\n\n  rust_units_recheck:\n' in raw
+              else last + b'\n  rust_units_recheck:\n', last + b'\n          echo right\n  rust_units_recheck:\n')],
             review=(['rust-units.yml/verdict'], ['rust-units.yml/verdict']))
         self.assertNotEqual(done.returncode, 0)
         self.assertEqual(self.git('diff', '--name-only', '--diff-filter=U').stdout.split(),

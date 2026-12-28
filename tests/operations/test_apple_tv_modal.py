@@ -15,7 +15,9 @@ class AppleTVModalWiringTests(unittest.TestCase):
         self.assertIn("RemoteChoiceExitAdapter(", tv)
         self.assertIn("modalPresentationDismissed(", tv)
         self.assertNotIn("fullScreenCover", phone)
-        self.assertIn("content.overlay", phone)
+        # Encore presents the choices itself; every other layout keeps the overlay.
+        self.assertIn(".overlay { if isPresented && !encoreLayout { panel() } }", phone)
+        self.assertIn(".encoreChoicePresentation(", phone)
 
     def test_choice_content_uses_selected_native_default_without_duplicate_back(self):
         panel = SOURCE.split("struct RemoteChoicePanel", 1)[1].split("struct RemoteOwnedPresentationProbe", 1)[0]
