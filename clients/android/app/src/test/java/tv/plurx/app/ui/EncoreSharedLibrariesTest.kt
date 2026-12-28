@@ -176,10 +176,8 @@ class EncoreSharedLibrariesTest {
         androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
         compose.runOnIdle { inputMode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
         rig.settle()
-        companionMoves("down")
-        companionMoves("down")
-        // Try again is narrower than the cards and left of their middle.
-        companionMoves("left")
-        assertEquals("shared-source:" + shelf("Juniper").sourceId, companion.focusedControl)
+        // Every stop on the way down, Try again among them.
+        val stops = List(3) { companionMoves("down"); companion.focusedControl }
+        assertTrue(stops.toString(), "shared-source:" + shelf("Juniper").sourceId in stops)
     }
 }

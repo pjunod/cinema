@@ -1507,6 +1507,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _sharedWatchChanges = MutableStateFlow(0L)
 
+    private var sharedStart: Pair<Long, Boolean>? = null
+
+    /** Home's Resume or Start over on a title from another server: its page starts it on arrival. */
+    internal fun startSharedOnArrival(itemId: Long, fromStart: Boolean) { sharedStart = itemId to fromStart }
+
+    /** The start waiting for [itemId], once: true is from the beginning, null is none. */
+    internal fun takeSharedStart(itemId: Long): Boolean? =
+        sharedStart?.takeIf { it.first == itemId }?.second?.also { sharedStart = null }
+
     /**
      * Moves each time this device has changed where the viewer is with a title
      * from another server: it was marked, or its player closed and stored its

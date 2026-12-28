@@ -154,6 +154,19 @@ class EncoreSharedHomeTest {
         this.vm = vm
     }
 
+    @Test fun leavingASharedPlayerRereadsHome() {
+        companionHome()
+        servers["Juniper"].continuing = listOf(SharedServers.Title("2", "Night Ferry", watchedAt = 500))
+        compose.runOnIdle { vm.sharedTitleStopped(tv.plurx.app.player.SharedPlayerController(compose.activity, vm)) }
+        compose.waitUntil(10_000) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            vm.home.value.sharedContinue.values.flatten().map { it.title } == listOf("Night Ferry")
+        }
+        rig.settle()
+        assertTrue(rig.shows("Night Ferry"))
+        assertFalse(rig.shows("The Long Tide"))
+    }
+
     private val tide get() = vm.home.value.sharedContinue.values.flatten().single()
 
     @Test fun aCompanionSelectsASharedContinueCardByTheKeyItAlwaysHad() {
