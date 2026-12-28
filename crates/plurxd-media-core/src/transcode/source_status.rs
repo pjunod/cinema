@@ -249,13 +249,8 @@ impl SourceViewerActor {
                 .manager
                 .upgrade()
                 .ok_or(SourceWorkerError::Unavailable)?;
-            #[cfg(unix)]
             let growing = actor.growing_backing();
-            #[cfg(unix)]
-            let frozen = growing.is_none();
-            #[cfg(not(unix))]
-            let frozen = true;
-            let publication = if frozen {
+            let publication = if growing.is_none() {
                 Some(
                     manager
                         .vod
@@ -266,7 +261,6 @@ impl SourceViewerActor {
             } else {
                 None
             };
-            #[cfg(unix)]
             let status = if let Some(backing) = &growing {
                 backing.status_info().await?
             } else {
@@ -278,14 +272,6 @@ impl SourceViewerActor {
                     .map_err(|_| SourceWorkerError::Unavailable)?
                     .clone()
             };
-            #[cfg(not(unix))]
-            let status = publication
-                .as_ref()
-                .ok_or(SourceWorkerError::Unavailable)?
-                .result
-                .as_ref()
-                .map_err(|_| SourceWorkerError::Unavailable)?
-                .clone();
             if status.id != response.session_id {
                 return Err(SourceWorkerError::Unavailable);
             }
@@ -333,25 +319,16 @@ impl SourceViewerActor {
                             &actor.0.assignment,
                         )
                         .await
+                } else if let Some(backing) = &growing {
+                    let _lifecycle = backing.lifecycle.lock().await;
+                    backing.is_live()
+                        && backing.session_id == response.session_id
+                        && backing.owners.contains_live_assignment(&actor.0.assignment)
+                        && actor
+                            .growing_backing()
+                            .is_some_and(|current| Arc::ptr_eq(&current, backing))
                 } else {
-                    #[cfg(unix)]
-                    {
-                        if let Some(backing) = &growing {
-                            let _lifecycle = backing.lifecycle.lock().await;
-                            backing.is_live()
-                                && backing.session_id == response.session_id
-                                && backing.owners.contains_live_assignment(&actor.0.assignment)
-                                && actor
-                                    .growing_backing()
-                                    .is_some_and(|current| Arc::ptr_eq(&current, backing))
-                        } else {
-                            false
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        false
-                    }
+                    false
                 }
             {
                 return Err(SourceWorkerError::Unavailable);
@@ -382,7 +359,6 @@ impl SourceViewerActor {
     }
 }
 
-#[cfg(unix)]
 impl SourceGrowingBacking {
     /// An advisory snapshot of committed range media, never a whole-title plan.
     pub(crate) async fn status_info(
@@ -500,7 +476,6 @@ impl SourceGrowingBacking {
 /// The produced range a viewer may be inside, from the range's one
 /// produced-end figure ([`crate::copyrange::ProducedRange`]), so Status,
 /// control and Start never disagree about where production stands.
-#[cfg(unix)]
 pub(super) fn growing_range_bounds(
     range: Option<crate::copyrange::ProducedRange>,
 ) -> Result<(i64, i64), SourceWorkerError> {
@@ -509,7 +484,7 @@ pub(super) fn growing_range_bounds(
         .ok_or(SourceWorkerError::Unavailable)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod growing_status_tests {
     use super::*;
     fn range(origin_ms: i64, produced_ms: f64) -> Option<crate::copyrange::ProducedRange> {

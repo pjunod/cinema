@@ -11,6 +11,10 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+## 2026-12-25 · One method for shared video copies
+
+- **2026-12-25 · One method for shared video copies:** Claude, E-45279CB676. The bounded copy builds for Windows and the whole-film copy is deleted. Next: a first real Windows playback run ([Windows port status](WINDOWS-PORT-STATUS.md)).
+
 ## 2026-11-07 · Pipeline contract v2 (cinema slice)
 
 Owner Claude (claude-opus-5-5, session 01BCWL9z). Built on `effort/pipeline-v2` as task PRs T1–T7 ([#1404](http://forge.lan:3000/noirr/plurx/pulls/1404)–[#1409](http://forge.lan:3000/noirr/plurx/pulls/1409) and T7 [#1463](http://forge.lan:3000/noirr/plurx/pulls/1463), the INTEGRATION.md rewrite); M0 merged to `main` as 29d61b824. The ledger is archived at [docs/archive/PIPELINE-V2-CINEMA-STATUS.md](../archive/PIPELINE-V2-CINEMA-STATUS.md); T1 is merged into the effort; what is left is review of T2–T7, the Main promotion gate and the qualification receipt.

@@ -155,7 +155,17 @@ impl ActivePhase {
             .await
         {
             Ok(Some(phase)) => phase,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                // The reader is taken. Ask for its next turn, or every
+                // release goes to work that asked and this never reads.
+                if let Err(error) = store
+                    .want_reader_for_analysis_coordination(attempted.claim, began_at_ms)
+                    .await
+                {
+                    tracing::debug!(%error, "copy index reader want not recorded");
+                }
+                return Ok(None);
+            }
             Err(error) => {
                 // No activation/Input was exposed. Resolve and retire only this
                 // UUID/sequence, retaining it across unavailable authoritative reads.

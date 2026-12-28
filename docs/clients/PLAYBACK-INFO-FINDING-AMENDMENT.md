@@ -234,22 +234,47 @@ at any playback speed. It posts a `picture_lag` client log:
 A reading with no new frame counts as unread, not as no lag. These numbers are
 starting points; the device checks settle them.
 
-**Before the sentence is drawn,** on an iPhone and an Apple TV:
+**Checked on an iPhone Air (iOS 27.3) on 2026-12-27,** with titles from a real
+library, a debug build, and every reading recorded. No reading reached 0.1
+seconds, none was unread, and none could have raised a `behind` line:
 
-- a real title the device cannot keep up with, for more than 2 minutes, to see
+| Title | Played | Readings | Furthest behind |
+| --- | --- | --- | --- |
+| 25 fps, 4K HDR10 | 30 min | 741 | 8 ms |
+| 50 fps, HD | 30 min | 729 | 8 ms |
+| 23.976 fps, 4K Dolby Vision profile 8 | 30 min | 737 | 42 ms |
+| 29.97 fps, HD, direct play | 30 min | 737 | 33 ms |
+| 23.976 fps, 4K Dolby Vision profile 7, 101 Mb/s | 5 min | 125 | 42 ms |
+| 4K Dolby Vision profile 5 | 3 min | 74 | 41 ms |
+| 4K HDR10+ | 3 min | 74 | 41 ms |
+
+- The output gives frames to read for HDR and Dolby Vision.
+- Pausing, seeking by 30 seconds, three seeks in a row, leaving the app and
+  picture in picture stopped the readings each time. They came back 4 to 5
+  seconds after playback was undisturbed again, at 3 to 32 ms.
+- Leaving the app always started picture in picture, so the background without
+  it was not seen.
+- A server restart in the middle of a title attached a new item, and the readings
+  started again without a false value.
+- Closing the player posted its `summary` to the server.
+
+**Still owed on the iPhone:** 59.94 fps, because no such title was found;
+variable frame rate; interlaced sources; AirPlay; a speed of 1.5, if the player
+offers one; and memory over long titles.
+
+**No real title has made this phone fall behind,** the 101 Mb/s one included. So
+the sentence is shown to stay quiet when it should, and not yet to appear when it
+should: only the made clips above did that.
+
+**Before the sentence is drawn:**
+
+- the same checks on an Apple TV, with its frame-rate matching;
+- a real title a device cannot keep up with, for more than 2 minutes, to see
   whether the lag levels off and whether the dropped count then rises;
-- 30 minutes each of normal 23.976, 25, 29.97, 50 and 59.94 fps titles, with no
-  `behind` line;
-- variable frame rate, interlaced sources and a speed of 1.5;
-- seeking, pausing, and coming back from the background, picture in picture and
-  AirPlay;
-- HDR and Dolby Vision, where the output may give no frame to read, and Apple
-  TV's frame-rate matching;
 - memory, in the app and in the system's display process, with and without the
   readings. On the iPhone Air this is done for 35 seconds of 4K at 60 fps SDR and
   24 fps HDR10: the display process peaked at 373 to 388 MB with the readings and
-  369 to 412 MB without. The long titles above still need it, and so does Apple
-  TV.
+  369 to 412 MB without. Apple TV still needs it.
 
 Auto's trigger on Apple still waits for dropped frames, so it does not see this
 either. The server also refuses decode evidence that names no dropped frames.

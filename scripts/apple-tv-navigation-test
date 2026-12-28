@@ -80,6 +80,7 @@ REQUIRED = [
     "TVEmptyHomeNavigationTests/testMarqueeLaunchOnAnEmptyHomeFocusesTheTopBar",
     "TVEmptyHomeNavigationTests/testEncoreLaunchOnAnEmptyHomeFocusesTheScreen",
     "TVConnectionNavigationTests/testSavedConnectionRecoveryReportAndRetryKeepCredentials",
+    "TVConnectionNavigationTests/testAnUnreachableSavedServerCanBeLeftForAnother",
     "TVConnectionNavigationTests/testSignInCanChooseAnotherServerAndReconnectWithNativeRemote",
     "TVFocusNavigationTests/testArrivalsInStandard",
     "TVFocusNavigationTests/testArrivalsInMeridian",

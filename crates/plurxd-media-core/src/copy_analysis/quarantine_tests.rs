@@ -1476,6 +1476,94 @@ async fn a_demand_makes_its_request_before_its_source_is_idle() {
     assert_eq!(pending.take_dropped(), vec![made[0].0.clone()]);
 }
 
+/// A demand whose disk is read by other background work asks for the reader's
+/// next turn, so that work does not get every release. While a viewer holds
+/// the disk it asks for nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_demand_refused_a_reader_asks_for_the_next_turn() {
+    let fixture = store_fixture().await;
+    let (namespace, source) = fixture.local_source().await;
+    let file = fixture
+        .context
+        .store
+        .get_file(100)
+        .await
+        .expect("file read")
+        .expect("file");
+    let video = plurx_core::transcode::CopyVideoOptions::from_probe(
+        &file,
+        None,
+        crate::ffmpeg::has_dovi_rpu().await,
+        false,
+    );
+    let demand = CopyIndexDemand::local(
+        &local_viewer(7),
+        Arc::new(file),
+        namespace,
+        source,
+        CopyRecipe {
+            video,
+            audio_index: None,
+            transcode_audio: false,
+            audio_delivery: None,
+        },
+    )
+    .expect("a local user's own playback");
+    // One background reader, so the holder below fills the disk.
+    fixture
+        .context
+        .store
+        .put_setting("jobs.source_readers_per_root", "1")
+        .await
+        .expect("setting");
+    let disk = format!("source_io:root/1/{}", hex::encode_upper("/films"));
+    let holds = |kind: &str| {
+        let sql = fixture.sql();
+        sql.execute("DELETE FROM source_leases", [])
+            .expect("no holder");
+        sql.execute(
+            "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,projection_json,started_at_ms,renewed_at_ms,expires_at_ms) VALUES('holder',?1,'holder',1,'node-a','{\"job_kind\":\"dv_title_scan\"}',json_array(?2),?3,'{}',?4,?4,?5)",
+            rusqlite::params![
+                kind,
+                disk,
+                if kind == "playback" { "startup" } else { "active" },
+                crate::clock::clock_ms(),
+                i64::MAX
+            ],
+        )
+        .expect("holder");
+    };
+    let wants = || {
+        fixture
+            .sql()
+            .prepare("SELECT resource_key,grp FROM reader_turn_wants")
+            .expect("statement")
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("wants")
+    };
+    let mut pending = PendingSources::default();
+    pending.fold(CopyAnalysisMessage::Demand(Box::new(demand)), NO_WAIT);
+    let (key, mut source) = pending
+        .start_ready(std::time::Instant::now())
+        .pop()
+        .expect("the unit");
+
+    holds("playback");
+    let attempt = publish_source(&fixture.context, &key, &mut source).await;
+    assert!(matches!(attempt, Attempt::Busy), "{attempt:?}");
+    assert_eq!(wants(), Vec::new(), "a viewer has the disk");
+
+    holds("job");
+    let attempt = publish_source(&fixture.context, &key, &mut source).await;
+    assert!(matches!(attempt, Attempt::Busy), "{attempt:?}");
+    assert_eq!(wants(), vec![(disk.clone(), "soundtracks".to_owned())]);
+}
+
 /// A charged copy step backs off like every other analysis retry: each wait
 /// is longer than the last, up to the cap, so the default five attempts take
 /// several times longer to spend than they did at the base interval. A busy
@@ -1507,5 +1595,8 @@ fn a_charged_copy_step_backs_off_and_a_busy_one_does_not() {
     assert_eq!(retry_delay_ms(request, 60, BASE, MAX, true), MAX);
     for attempts in [1, 5, 60] {
         assert_eq!(retry_delay_ms(request, attempts, BASE, MAX, false), BASE);
+        // A want for the reader lapses after a minute, so a busy source is
+        // back before that whatever interval is configured.
+        assert_eq!(retry_delay_ms(request, attempts, MAX, MAX, false), 20_000);
     }
 }
