@@ -645,9 +645,9 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // 136 with the queued binge joins (SQLite v172), 137 with the binge
     // start intents (SQLite v173), 138 with device sign-ins (SQLite v176),
     // 139 with their nearby-prompt opt-ins (SQLite v177).
-    // 140 with linked Plex accounts (v180; sealed token), 142 with Plex
-    // imports (v181; sealed token envelope) and sessions (v182), and
-    // 143 with Plex server epochs (v183).
+    // 140 with linked Plex accounts (v181; sealed token), 142 with Plex
+    // imports (v182; sealed token envelope) and sessions (v183), and
+    // 143 with Plex server epochs (v184).
     assert_eq!(names.len(), 143, "review every imported durable table");
     assert!(names.contains(&"watched_seq"));
     // The watch-signal object-set marker is installed by the target itself.

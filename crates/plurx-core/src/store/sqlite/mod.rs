@@ -80,43 +80,43 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
 /// The Plex tables' own migrations: a source older than one has no such
 /// table, which the Hiqlite import skips.
-pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 180;
+pub(crate) const PLEX_ACCOUNTS_TABLE_SCHEMA: i64 = 181;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNTS_TABLE_SCHEMA,
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
 ));
-pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 181;
+pub(crate) const SHARING_PLEX_IMPORTS_TABLE_SCHEMA: i64 = 182;
 const _: () = assert!(migration_is(
     SHARING_PLEX_IMPORTS_TABLE_SCHEMA,
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
 ));
-pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 182;
+pub(crate) const SHARING_PLEX_SESSIONS_TABLE_SCHEMA: i64 = 183;
 const _: () = assert!(migration_is(
     SHARING_PLEX_SESSIONS_TABLE_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
 ));
-pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 183;
+pub(crate) const PLEX_SERVER_EPOCHS_TABLE_SCHEMA: i64 = 184;
 const _: () = assert!(migration_is(
     PLEX_SERVER_EPOCHS_TABLE_SCHEMA,
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
 ));
-/// The Plex session player key (v184); an older source has none, which the
+/// The Plex session player key (v185); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 184;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 185;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v185); an older source has none, which the
+/// The Plex session predecessor (v186); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 185;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 186;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v186); an older source has
+/// The Plex session's playing account uuid (v187); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 186;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 187;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -313,6 +313,11 @@ const MAINTENANCE_INDEXES_VERSION: i64 = 168;
 const _: () = assert!(migration_is(
     MAINTENANCE_INDEXES_VERSION,
     super::background_job_maintenance_indexes::SCHEMA
+));
+const QUEUE_UPKEEP_VERSION: i64 = 180;
+const _: () = assert!(migration_is(
+    QUEUE_UPKEEP_VERSION,
+    super::background_queue_upkeep::SCHEMA
 ));
 const _: () = assert!(migration_is(
     super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
@@ -1688,19 +1693,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_engine_receipts_schema::SCHEMA,
     // v179: kinds of background work take turns at a full disk's readers.
     super::reader_turns::SCHEMA,
-    // v180: linked Plex accounts (Plex source connector).
+    // v180: the queue maintenance write visits only the rows a reader found.
+    super::background_queue_upkeep::SCHEMA,
+    // v181: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v181: Plex imports beside their sharing_imports rows.
+    // v182: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v182: Plex playback sessions.
+    // v183: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v183: each Plex server's durable catalogue epoch.
+    // v184: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v184: the viewer's player on each Plex session row.
+    // v185: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v185: the predecessor a make-before-break Plex successor names.
+    // v186: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v186: the Plex account a session plays as, under a user's own link.
+    // v187: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 

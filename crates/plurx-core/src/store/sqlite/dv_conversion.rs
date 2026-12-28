@@ -1898,18 +1898,21 @@ mod tests {
             // v179 adds the reader turn tables and their charge triggers. The
             // shared history sweep v3 rewind drops them before those three.
             "CREATE TABLE reader_turn_wants",
-            // v180–v182: the Plex accounts and the Plex import/session
+            // v180 adds the queue upkeep command. The shared history sweep v3
+            // rewind drops it first.
+            "CREATE TABLE queue_upkeep_commands",
+            // v181–v183: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v183: Plex server epochs, also dropped while empty.
+            // v184: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v184: the Plex session player key, dropped with its table.
+            // v185: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v185: the Plex session predecessor, dropped with its table.
+            // v186: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v186: the Plex session's playing account, dropped with its table.
+            // v187: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 
