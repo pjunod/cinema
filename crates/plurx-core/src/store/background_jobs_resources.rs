@@ -607,7 +607,11 @@ async fn charge_before_pause<T: QueueSql>(
         .queue_sql(
             format!(
                 "SELECT 'true' AS result_json FROM source_leases,json_each(source_leases.resource_keys_json) held_key
-                  JOIN reader_turn_wants want ON want.resource_key=held_key.value WHERE {lease} LIMIT 1"
+                  JOIN reader_turn_wants want ON want.resource_key=held_key.value AND want.grp!={group}
+                  WHERE {lease} LIMIT 1",
+                group = super::reader_turns::reader_turn_group!(
+                    "json_extract(source_leases.owner_json,'$.job_kind')"
+                ),
             ),
             body.clone(),
             false,
