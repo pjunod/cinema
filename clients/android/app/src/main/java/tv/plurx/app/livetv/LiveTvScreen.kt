@@ -3015,7 +3015,11 @@ private fun LiveTvOverlay(
         if (nextChannel != null) add("live-overlay:next")
     })
     val type = LiveTvTypography.current()
-    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
+    // The guide closes to the button that opened it, whatever was opened before it.
+    if (temporaryGuide) returnToInfo = false
+    // Not keyed on More: its menu is a window of its own and hands focus back
+    // to More, which asking again here took away.
+    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide)
     Column(
         Modifier
             .fillMaxSize()

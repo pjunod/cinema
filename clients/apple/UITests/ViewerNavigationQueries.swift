@@ -7,6 +7,9 @@ extension XCUIApplication {
     func viewerTab(_ title: String) -> XCUIElement {
         let meridian = buttons["viewer-tab-" + title]
         if meridian.exists { return meridian }
+        // Marquee's bar names every button in it after the bar.
+        let marquee = buttons.matching(identifier: "marquee-top-bar").matching(NSPredicate(format: "label == %@", title)).firstMatch
+        if marquee.exists { return marquee }
         let named = NSPredicate(format: "label == %@ OR label BEGINSWITH %@", title, title + " · ")
         let bar = tabBars.buttons.matching(named).firstMatch
         #if os(iOS)

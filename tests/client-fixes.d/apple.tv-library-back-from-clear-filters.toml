@@ -1,0 +1,8 @@
+# Back on Clear filters or Retry left the library in one press.
+[[fixes]]
+id = "apple.tv-library-back-from-clear-filters"
+commits = ["5c4066cf952ae6c1cd6719a12558a0f8ae9efa3c"]
+source = "clients/apple/Sources/LibraryView.swift"
+source_anchor = '// Around the preamble too: Back on Clear filters or Retry'
+test = "clients/apple/UITests/TVFocusNavigationTests.swift"
+test_anchor = 'func testBackFromClearFiltersReachesTheToolbar() throws {'

@@ -462,8 +462,9 @@ fun LiveTvGuideGrid(
         if (row == null) {
             focused = null
             pending = null
-        } else if (current.programmeStart != null && row.cells.none { it.programme.start == current.programmeStart }) {
-            val replacement = LiveTvGuideReducer.guideCellAt(row, anchorTime ?: current.programmeStart)
+        } else {
+            val replacement = LiveTvGuideReducer.keptFocus(row, current, anchorTime)
+            if (replacement == current) return@LaunchedEffect
             focused = replacement
             preserveAnchorFor = replacement
             // Paging from the header moves the programmes, not the remote.
