@@ -147,6 +147,8 @@ internal fun PosterCard(
     remoteId: String = item.id.toString(),
     /** Marks a title from another server, where such cards stand among this server's own. */
     markShared: Boolean = false,
+    /** The whole companion-remote id, for a card that has one of its own wherever it stands. */
+    remoteName: String? = null,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -167,7 +169,7 @@ internal fun PosterCard(
         modifier
             // Above its neighbours, or the next poster would cover the shadow.
             .zIndex(if (focused && marqueeFocus) 1f else 0f)
-            .remoteAction(LocalRemoteItemPrefix.current + ":" + remoteId, item.title, enabled = remoteEnabled) { remoteActivate?.invoke() ?: run { onClick(); RemoteOutcome.Applied } }
+            .remoteAction(remoteName ?: (LocalRemoteItemPrefix.current + ":" + remoteId), item.title, enabled = remoteEnabled) { remoteActivate?.invoke() ?: run { onClick(); RemoteOutcome.Applied } }
             .width(width)
             .scale(scale)
             // Offloaded: the files are gone, the title stays — dimmed, not hidden.
@@ -338,6 +340,8 @@ fun MediaRow(
     shown: (Item) -> Item = { it },
     /** As [PosterCard]'s. */
     markShared: Boolean = false,
+    /** As [PosterCard]'s. */
+    remoteName: (Item) -> String? = { null },
     onOpen: (Item) -> Unit,
 ) = MediaCardRow(
     title = title,
@@ -359,6 +363,7 @@ fun MediaRow(
     revealAtStart = revealAtStart,
     enterKey = enterItem?.toString(),
     markShared = markShared,
+    remoteName = remoteName,
     onOpen = onOpen,
 )
 
@@ -392,6 +397,7 @@ internal fun <T> MediaCardRow(
     revealAtStart: Boolean = false,
     enterKey: String? = null,
     markShared: Boolean = false,
+    remoteName: (T) -> String? = { null },
     onOpen: (T) -> Unit,
 ) {
     if (cards.isEmpty()) return
@@ -405,7 +411,7 @@ internal fun <T> MediaCardRow(
         if (index >= 0 && revealAtStart || index >= 0 && remoteRowState.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteRowState.scrollToItem(index)
     }
     RemoteRealizer { wanted ->
-        val index = cards.indexOfFirst { remotePrefix + ":" + key(it) == wanted }
+        val index = cards.indexOfFirst { (remoteName(it) ?: (remotePrefix + ":" + key(it))) == wanted }
         if (index >= 0) remoteScope.launch { remoteRowState.scrollToItem(index) }
     }
     val touch = LocalEncoreTouch.current
@@ -512,6 +518,7 @@ internal fun <T> MediaCardRow(
                     resolutionPlacement = resolutionPlacement,
                     landscape = landscape,
                     markShared = markShared,
+                    remoteName = remoteName(card),
                 ) { onOpen(card) }
             }
         }

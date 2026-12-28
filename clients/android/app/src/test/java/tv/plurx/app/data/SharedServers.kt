@@ -64,6 +64,13 @@ internal class SharedServers(vararg names: String) {
             })
         }.toString()
         val server = servers.firstOrNull { it.library.import_id in path } ?: throw IOException("Unknown route $path")
+        if (path.endsWith("/watched")) {
+            server.continuing = server.continuing.filterNot { "/items/${it.id}/" in "/$path" }
+            return 200 to buildJsonObject {
+                put("updated", 1)
+                put("watch", buildJsonObject { put("position_ms", 0); put("duration_ms", 6_000_000); put("watched", true); put("sequence", 2); put("updated_at_ms", 1_000_000) })
+            }.toString()
+        }
         if (path.endsWith("/continue-watching")) return 200 to buildJsonObject {
             scope(server); put("source_name", server.name); put("count", server.continuing.size)
             put("availability", if (server.offline) "unavailable" else "online")

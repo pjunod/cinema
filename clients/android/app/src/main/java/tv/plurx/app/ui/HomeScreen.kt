@@ -279,7 +279,7 @@ fun HomeScreen(
                         when (section) {
                             is HomeSection.CustomRow -> section.row.items.forEach { add("row:custom-" + section.id + ":item:" + it.id) }
                             is HomeSection.BuiltIn -> when (section.key) {
-                                "continue_watching" -> continueShelfItems.forEach { add("row:Continue watching:item:" + it.id) }
+                                "continue_watching" -> continueShelfItems.forEach { add(sharedContinueKey(it) ?: ("row:Continue watching:item:" + it.id)) }
                                 "next_up" -> state.hubs.next_up.forEach { add("row:Next up:item:" + it.id) }
                                 "binging" -> addAll(bingeRailRemoteKeys(state.binging))
                                 "watchlist" -> state.watchlist.forEach { add("row:Watchlist:item:" + it.id) }
@@ -392,6 +392,7 @@ fun HomeScreen(
                         resolutionPlacement = resolutionPlacement,
                         cardModifier = held("continue", "Continue watching", continueShelfItems),
                         markShared = true,
+                        remoteName = ::sharedContinueKey,
                         revealItem = theater?.reveal("continue"),
                         rowFocusRequester = shelfFocus["continue"],
                         previousRowFocusRequester = previousShelf("continue"),

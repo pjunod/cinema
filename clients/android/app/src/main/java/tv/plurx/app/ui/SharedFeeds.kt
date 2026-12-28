@@ -32,6 +32,9 @@ internal fun mergeContinueWatching(local: List<Item>, shared: Collection<List<It
     }
 }
 
+/** The companion-remote id of another server's title in Continue Watching. */
+internal fun sharedContinueKey(item: Item): String? = item.shared?.let { "shared-continue:" + it.reference }
+
 private val Item.watchedAt: Long get() = watch?.updated_at ?: 0L
 
 /**
@@ -78,6 +81,8 @@ class SharedShelf internal constructor(
     val total: Int? = null,
     val offline: Boolean = false,
 ) {
+    internal val sourceId: String get() = row?.identity?.sourceId ?: key.removePrefix("shared:")
+
     internal fun with(items: List<Item> = this.items, total: Int? = this.total, offline: Boolean = this.offline) =
         SharedShelf(key, name, serverName, kind, row, items, total, offline)
 }

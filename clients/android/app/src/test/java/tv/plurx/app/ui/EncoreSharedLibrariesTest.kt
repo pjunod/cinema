@@ -6,6 +6,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import kotlinx.coroutines.runBlocking
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Rect
+import tv.plurx.app.remote.LocalRemoteNavigation
+import tv.plurx.app.remote.LocalRemoteScope
+import tv.plurx.app.remote.RemoteAction
+import tv.plurx.app.remote.RemoteNavigationCoordinator
+import tv.plurx.app.remote.RemoteOutcome
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -35,23 +42,27 @@ class EncoreSharedLibrariesTest {
     private val shelves = mutableStateOf<Map<String, List<SharedShelf>>>(emptyMap())
     private val opened = mutableListOf<String>()
     private var retried = 0
+    private lateinit var inputMode: androidx.compose.ui.input.InputModeManager
 
     @After fun signOut() = SharedTitles.signOut()
 
     private fun read() = runBlocking { readSharedShelves(SharedLibraryClient.forTest(servers.transport), shelves.value) { shelves.value = it } }
 
-    private fun page(touch: Boolean) {
+    private fun page(touch: Boolean, remote: RemoteNavigationCoordinator? = null) {
         SharedTitles.signIn()
         servers["Juniper"].titles = listOf(SharedServers.Title("1", "Paper Lanterns"))
         servers["Lakehouse"].libraryName = "Documentaries"
         servers["Lakehouse"].total = null
         read()
         rig.host(touch = touch) {
-            MeridianLibraries(
-                listOf(Library(id = 3, name = "Movies", kind = "movie")), null, { opened += it.name },
-                totals = mapOf(3L to 840), shared = shelves.value.values.flatten(), onShared = { opened += it.name },
-                onRetryShared = { retried++; read() },
-            )
+            inputMode = androidx.compose.ui.platform.LocalInputModeManager.current
+            CompositionLocalProvider(LocalRemoteNavigation provides remote, LocalRemoteScope provides "page") {
+                MeridianLibraries(
+                    listOf(Library(id = 3, name = "Movies", kind = "movie")), null, { opened += it.name },
+                    totals = mapOf(3L to 840), shared = shelves.value.values.flatten(), onShared = { opened += it.name },
+                    onRetryShared = { retried++; read() },
+                )
+            }
         }
     }
 
@@ -112,5 +123,63 @@ class EncoreSharedLibrariesTest {
         assertEquals(1, retried)
         assertFalse(rig.shows("Can't reach Juniper"))
         assertTrue(rig.shows("Films, 312 movies, From Juniper"))
+    }
+
+    private val companion = RemoteNavigationCoordinator().apply { enter("page", "library") { false }; viewport = Rect(0f, 0f, 10_000f, 10_000f) }
+
+    private fun companionSelect() {
+        assertEquals(RemoteOutcome.Applied, companion.dispatch(RemoteAction("select"), companion.context))
+        rig.settle()
+    }
+
+    private fun companionMoves(direction: String) {
+        val to = kotlinx.serialization.json.JsonObject(mapOf("direction" to kotlinx.serialization.json.JsonPrimitive(direction)))
+        assertEquals(RemoteOutcome.Applied, companion.dispatch(RemoteAction("navigate", to), companion.context))
+        rig.settle()
+    }
+
+    private fun shelf(server: String) = shelves.value.values.flatten().single { it.serverName == server }
+
+    /** The old Shared libraries button and library rows: their cards are on this page. */
+    @Test fun aCompanionReachesASharedLibraryFromYourOwnAndOpensIt() {
+        page(touch = false, remote = companion)
+        assertEquals("libraries:3", companion.focusedControl)
+        companionMoves("right")
+        assertEquals("shared-library:" + shelf("Juniper").row!!.identity, companion.focusedControl)
+        companionSelect()
+        assertEquals(listOf("Films"), opened)
+    }
+
+    /** The old Refresh buttons: Try again, under the server's own key. */
+    @Test fun aCompanionRefreshesAnOfflineServer() {
+        page(touch = false, remote = companion)
+        servers["Juniper"].offline = true
+        read()
+        rig.settle()
+        companionMoves("right")
+        companionMoves("down")
+        assertEquals("shared-source:" + shelf("Juniper").sourceId, companion.focusedControl)
+        servers["Juniper"].offline = false
+        servers.asked.clear()
+        companionSelect()
+        rig.await("Paper Lanterns")
+        assertEquals(1, retried)
+        assertTrue("every server is read again", servers.asked.any { servers["Lakehouse"].library.import_id in it })
+    }
+
+    @Test @Config(qualifiers = PHONE) fun aCompanionRefreshesAnOfflineServerOnAPhone() {
+        page(touch = true, remote = companion)
+        servers["Juniper"].offline = true
+        read()
+        rig.settle()
+        // A companion drives by focus, which a window in touch mode does not give a button.
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        compose.runOnIdle { inputMode.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+        rig.settle()
+        companionMoves("down")
+        companionMoves("down")
+        // Try again is narrower than the cards and left of their middle.
+        companionMoves("left")
+        assertEquals("shared-source:" + shelf("Juniper").sourceId, companion.focusedControl)
     }
 }

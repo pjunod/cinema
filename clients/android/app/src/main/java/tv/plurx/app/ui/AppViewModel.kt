@@ -12,6 +12,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -1513,6 +1514,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A player of a shared title was left. Its page may be gone before the last position is stored, so this does not depend on it. */
     internal fun sharedTitleStopped(controller: tv.plurx.app.player.SharedPlayerController) {
         viewModelScope.launch { kotlinx.coroutines.withTimeoutOrNull(30_000) { controller.stop() }; _sharedWatchChanges.value++ }
+    }
+
+    // What Home and the Libraries page hold of other servers is read again in place.
+    init {
+        viewModelScope.launch {
+            sharedWatchChanges.drop(1).collect {
+                loadSharedContinue()
+                if (_home.value.sharedShelves.isNotEmpty()) loadSharedShelves()
+            }
+        }
     }
 
     suspend fun nextEpisode(itemId: Long): PlaybackTarget? = libraryNext(itemId)?.next?.playback

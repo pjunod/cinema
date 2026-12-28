@@ -155,6 +155,7 @@ private data class LibraryCardModel(
     val lastOpened: Boolean,
 ) {
     val key: String = shared?.key ?: library!!.id.toString()
+    val remoteName: String = shared?.row?.let { "shared-library:" + it.identity } ?: "libraries:$key"
     val name: String = shared?.name ?: library!!.name
     val kind: String = shared?.kind ?: library!!.kind
     val offline: Boolean = shared?.offline == true
@@ -192,6 +193,9 @@ internal fun MeridianLibraries(
     } + shared.map { shelf ->
         LibraryCardModel(null, shelf, shelf.items, shelf.total?.let { libraryCountLine(shelf.kind, it) }, fresh = null, lastOpened = false)
     }
+    // Try again asks one server: the first of its offline cards answers to the server's name.
+    val retries = cards.filter { it.offline }.groupBy { it.shared!!.sourceId }.values
+        .associate { it.first().key to "shared-source:" + it.first().shared!!.sourceId }
     val open: (LibraryCardModel) -> Unit = { card ->
         val shelf = card.shared
         when {
@@ -224,7 +228,7 @@ internal fun MeridianLibraries(
         }
         television -> TvLibraries(cards, header, open, onRetryShared, onOpenItem, lastOpened)
         else -> {
-            RemoteOrder(cards.map { "libraries:${it.key}" })
+            RemoteOrder(cards.map { retries[it.key] ?: it.remoteName })
             LazyVerticalGrid(
                 columns = if (formFactor == FormFactor.Compact) GridCells.Fixed(1) else GridCells.Adaptive(360.dp),
                 state = rememberLazyGridState(),
@@ -234,7 +238,7 @@ internal fun MeridianLibraries(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) { header(Modifier) }
-                items(cards, key = { it.key }) { card -> if (card.offline) OfflineLibraryCard(card, onRetryShared) else LibraryCard(card, open) }
+                items(cards, key = { it.key }) { card -> if (card.offline) OfflineLibraryCard(card, retries[card.key] ?: card.remoteName, onRetryShared) else LibraryCard(card, open) }
             }
         }
     }
@@ -246,7 +250,7 @@ private fun LibraryCardSurface(card: LibraryCardModel, onOpen: (LibraryCardModel
     val shape = MaterialTheme.shapes.large
     Box(
         modifier
-            .remoteAction("libraries:${card.key}", card.name) { onOpen(card); RemoteOutcome.Applied }
+            .remoteAction(card.remoteName, card.name) { onOpen(card); RemoteOutcome.Applied }
             .tvFocusRing(shape)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surface)
@@ -297,7 +301,7 @@ private fun CountLine(card: LibraryCardModel, style: androidx.compose.ui.text.Te
 
 /** A phone or tablet's card for a server that is away: Try again where the artwork was. */
 @Composable
-private fun OfflineLibraryCard(card: LibraryCardModel, onRetry: () -> Unit) {
+private fun OfflineLibraryCard(card: LibraryCardModel, remoteName: String, onRetry: () -> Unit) {
     val shape = MaterialTheme.shapes.large
     Column(
         Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surface).border(1.dp, Outline, shape).padding(16.dp),
@@ -310,7 +314,7 @@ private fun OfflineLibraryCard(card: LibraryCardModel, onRetry: () -> Unit) {
                 CountLine(card, MaterialTheme.typography.bodyMedium)
             }
         }
-        EncoreButton("Try again", onRetry, Modifier.remoteAction("libraries:${card.key}", "Try again") { onRetry(); RemoteOutcome.Applied })
+        EncoreButton("Try again", onRetry, Modifier.remoteAction(remoteName, "Try again") { onRetry(); RemoteOutcome.Applied })
     }
 }
 
@@ -408,12 +412,12 @@ private fun TvLibraries(
         reinforce = !returning,
         onFocusRequested = { arrived = true },
     )
+    val retryName = shown.shared?.takeIf { it.offline }?.let { "shared-source:" + it.sourceId }
     RemoteOrder(
-        cards.map { "libraries:${it.key}" } +
-            listOfNotNull("libraries:retry".takeIf { shown.offline }) +
+        cards.map { it.remoteName } + listOfNotNull(retryName) +
             shown.items.map { "row:libraries-latest:item:${it.id}" },
     ) { key ->
-        val index = ids.indexOfFirst { "libraries:$it" == key }
+        val index = cards.indexOfFirst { it.remoteName == key }
         if (index >= 0) scope.launch { rowState.scrollToItem(index) }
     }
 
@@ -470,7 +474,7 @@ private fun TvLibraries(
                             .focusRequester(latestFocus)
                             .focusProperties { up = cardFocus.getValue(shown.key) }
                             .onFocusChanged { if (it.hasFocus) inShelf = true }
-                            .remoteAction("libraries:retry", "Try again") { retry(); RemoteOutcome.Applied },
+                            .remoteAction(retryName!!, "Try again") { retry(); RemoteOutcome.Applied },
                         primary = true,
                     )
                 }

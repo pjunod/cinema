@@ -6,6 +6,13 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import kotlinx.coroutines.runBlocking
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.geometry.Rect
+import tv.plurx.app.remote.LocalRemoteNavigation
+import tv.plurx.app.remote.LocalRemoteScope
+import tv.plurx.app.remote.RemoteAction
+import tv.plurx.app.remote.RemoteNavigationCoordinator
+import tv.plurx.app.remote.RemoteOutcome
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -127,5 +134,53 @@ class EncoreSharedHomeTest {
         touchHome()
         assertTrue(bandSays("From Juniper"))
         assertTrue(rig.shows("Northfield"))
+    }
+
+    private val companion = RemoteNavigationCoordinator().apply { enter("page", "home") { false }; viewport = Rect(0f, 0f, 10_000f, 10_000f) }
+    private val opened = mutableListOf<Long>()
+
+    private fun companionHome() {
+        SharedTitles.signIn()
+        servers["Juniper"].continuing = listOf(SharedServers.Title("1", "The Long Tide", watchedAt = 200))
+        val vm = rig.viewModel { name, _ -> error(name) }
+        vm.sharedClient = { SharedLibraryClient.forTest(servers.transport) }
+        val local = listOf(own(1, "Northfield", 300), own(2, "Lanterns", 100))
+        rig.home(vm, HomeState(loading = false, hubsLanded = true, hubs = Hubs(continue_watching = local), sharedContinue = read()))
+        rig.host {
+            CompositionLocalProvider(LocalRemoteNavigation provides companion, LocalRemoteScope provides "page") {
+                HomeScreen(vm, onOpenItem = { opened += it }, onOpenCollection = { _, _ -> }, onSearch = {}, onOpenDownloads = {}, onOpenSettings = {})
+            }
+        }
+        this.vm = vm
+    }
+
+    private val tide get() = vm.home.value.sharedContinue.values.flatten().single()
+
+    @Test fun aCompanionSelectsASharedContinueCardByTheKeyItAlwaysHad() {
+        companionHome()
+        rig.press(Key.DirectionDown)
+        assertEquals("shared-continue:" + tide.shared!!.reference, companion.focusedControl)
+        assertEquals(RemoteOutcome.Applied, companion.dispatch(RemoteAction("select"), companion.context))
+        assertEquals(listOf(tide.id), opened)
+    }
+
+    @Test fun aMarkedSharedTitleLeavesTheRowAndFocusStaysWhereItWas() {
+        companionHome()
+        vm.loadSharedShelves()
+        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); vm.home.value.sharedShelves.values.flatten().size == 2 }
+        rig.press(Key.DirectionDown)
+        rig.press(Key.DirectionRight)
+        val focused = rig.focused
+        assertTrue(focused, focused.startsWith("Lanterns"))
+        val marked = tide
+        servers["Juniper"].total = 311
+        runBlocking { vm.markWatched(marked, true) }
+        compose.waitUntil(10_000) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            vm.home.value.sharedContinue.values.flatten().isEmpty() && vm.home.value.sharedShelves.values.flatten().first().total == 311
+        }
+        rig.settle()
+        assertFalse(rig.shows("The Long Tide"))
+        assertEquals(focused, rig.focused)
     }
 }
