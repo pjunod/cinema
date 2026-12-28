@@ -203,6 +203,43 @@ class EncoreLibraryChannelsTouchTest {
         assertTrue(shows("New channel"))
     }
 
+    private fun saysNothingOfThePlayers() = listOf("server-now", "boundary", "Rejoin", "Following live", "HTTP")
+        .forEach { assertFalse(it, shows(it)) }
+
+    private fun movedOn() {
+        rig.tap("Pause")
+        assertTrue(state.paused); saysNothingOfThePlayers()
+        state = state.copy(message = "The programme changed while paused. Resume to rejoin live.", problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, harbor))
+        rig.settle()
+        assertTrue(shows("Harbor Nights has moved on. Resume joins what is on now."))
+        saysNothingOfThePlayers()
+    }
+
+    @Test fun aPhoneSaysUnderThePictureThatAPausedChannelMovedOn() {
+        open(playing)
+        movedOn()
+    }
+
+    @Test @Config(qualifiers = TABLET) fun aTabletSaysUnderThePictureThatAPausedChannelMovedOn() {
+        open(playing)
+        movedOn()
+    }
+
+    @Test fun aJoinIsSaidAndAFailedOneNamesNothingOfThePlayers() {
+        open(idle.copy(busy = true, message = "8 scheduled channels · guide times come from the server"))
+        assertTrue(shows("Joining…")); assertFalse(shows("scheduled"))
+        state = idle.copy(message = "vod engine unattested (vod_engine_unattested, HTTP 503)", problem = ChannelProblem(ChannelProblem.Kind.JoinFailed, harbor))
+        rig.settle()
+        assertTrue(shows("Couldn't play The Long Tide")); assertTrue(shows("Try again"))
+        assertFalse(shows("vod")); saysNothingOfThePlayers()
+    }
+
+    @Test fun aListThatCannotBeReadSaysWhatToDo() {
+        open(LibraryChannelPlayerState(message = "Guide request failed (500)"))
+        assertTrue(shows("Can't load channels")); assertTrue(shows("Check that your server is on, then try again."))
+        assertFalse(shows("Guide request")); saysNothingOfThePlayers()
+    }
+
     @Test fun aLaterProgrammeFromTheScheduleOpensItsChoices() {
         open(idle)
         rig.tap("More")

@@ -137,6 +137,50 @@ class EncoreLibraryChannelsTest {
         assertNull(channelFailureReason("The scheduled programme could not start (HTTP 500)."))
         assertNull(channelFailureReason("HTTP 404 "))
         assertNull(channelFailureReason("Unable to resolve host"))
+        // The server's own words name its files and its schedule, so only the code is read.
+        assertEquals("Its file is missing or has changed.", channelFailureReason("the pinned file for this occurrence is missing or changed (scheduled_media_unavailable, HTTP 422)"))
+        assertNull(channelFailureReason("vod engine unattested (vod_engine_unattested, HTTP 503)"))
+    }
+
+    /** Nothing the player says to itself is on the page. */
+    private fun saysNothingOfThePlayers() = listOf("server-now", "boundary", "Rejoin", "Following live", "Paused.", "HTTP")
+        .forEach { assertTrue(it, nothingSays(it, exact = false)) }
+
+    @Test fun aPausedChannelSaysNothingUntilItsScheduleMovesOn() {
+        open(playing)
+        compose.runOnIdle { controller.togglePause() }; rig.settle()
+        assertTrue(state.paused); assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+        state = state.copy(message = "The programme changed while paused. Resume to rejoin live.", problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, harbor)); rig.settle()
+        assertTrue(rig.shows("Harbor Nights has moved on. Resume joins what is on now."))
+        assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+    }
+
+    @Test fun aProgrammeThatEndsEarlySaysWhatIsNext() {
+        open(playing.copy(message = "This programme ended early. Waiting for its scheduled boundary.", problem = ChannelProblem(ChannelProblem.Kind.EndedEarly, harbor)))
+        assertTrue(rig.shows("Next: Night Ferry at "))
+        assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+    }
+
+    @Test fun aJoinUnderWayIsTheOnlyThingSaidBesideTheViews() {
+        open(playing.copy(busy = true, message = "Joining Northfield Day…"))
+        assertTrue(rig.shows("Joining Northfield Day…"))
+        state = playing.copy(message = "Paused. Resume rejoins server-now if the programme changes.", paused = true); rig.settle()
+        assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+    }
+
+    /** The end of a programme joins the next one without the page asking. */
+    @Test fun aJoinThePlayerMadeThatFailsSaysSoInThePicturesPlace() {
+        open(playing)
+        field("api").set(controller, java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, _, _ -> throw java.io.IOException("Unable to resolve host \"nas\"") })
+        compose.runOnIdle { controller.tune(harbor) }; rig.settle()
+        assertFocus("Try again"); assertTrue(rig.shows("Couldn't play The Long Tide"))
+        assertTrue(nothingSays("resolve host", exact = false)); saysNothingOfThePlayers()
+    }
+
+    @Test fun aListThatCannotBeReadSaysWhatToDo() {
+        open(LibraryChannelPlayerState(message = "HTTP 503 "))
+        assertTrue(rig.shows("Can't load channels")); assertTrue(rig.shows("Check that your server is on, then try again."))
+        assertTrue(rig.shows("Try again")); saysNothingOfThePlayers()
     }
 
     @Test fun thePageArrivesOnThePlayingChannelAndWalksTheFocusMap() {
