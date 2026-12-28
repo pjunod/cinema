@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -103,9 +104,14 @@ internal fun libraryCountLine(kind: String, total: Int, locale: Locale = Locale.
 }
 
 /** Sums only the totals that have arrived, and says nothing about titles until one has. */
-internal fun librariesHeaderLine(libraries: List<Library>, totals: Map<Long, Int>, locale: Locale = Locale.getDefault()): String {
-    val count = counted(libraries.size, "library", "libraries", locale)
-    val known = libraries.mapNotNull { totals[it.id] }
+internal fun librariesHeaderLine(
+    libraries: List<Library>,
+    totals: Map<Long, Int>,
+    locale: Locale = Locale.getDefault(),
+    shared: List<SharedShelf> = emptyList(),
+): String {
+    val count = counted(libraries.size + shared.size, "library", "libraries", locale)
+    val known = libraries.mapNotNull { totals[it.id] } + shared.mapNotNull { it.total.takeUnless { _ -> it.offline } }
     return if (known.isEmpty()) count else count + " · " + counted(known.sum(), "title", "titles", locale)
 }
 
@@ -140,13 +146,22 @@ private fun libraryIcon(kind: String): ImageVector = when (kind) {
 }
 
 private data class LibraryCardModel(
-    val library: Library,
+    /** This server's library, or null for another server's, which is [shared]. */
+    val library: Library?,
+    val shared: SharedShelf?,
     val items: List<Item>,
     val count: String?,
     val fresh: String?,
     val lastOpened: Boolean,
 ) {
-    val phrase: String = listOfNotNull(library.name, count, fresh?.replaceFirstChar { it.lowercase() }, "last opened".takeIf { lastOpened }).joinToString(", ")
+    val key: String = shared?.key ?: library!!.id.toString()
+    val remoteName: String = shared?.row?.let { "shared-library:" + it.identity } ?: "libraries:$key"
+    val name: String = shared?.name ?: library!!.name
+    val kind: String = shared?.kind ?: library!!.kind
+    val offline: Boolean = shared?.offline == true
+    val from: String? = shared?.let { "From ${it.serverName}" }
+    val unreachable: String? = shared?.takeIf { it.offline }?.let { "Can't reach ${it.serverName}" }
+    val phrase: String = listOfNotNull(name, unreachable ?: count, from.takeIf { !offline }, fresh?.replaceFirstChar { it.lowercase() }, "last opened".takeIf { lastOpened }).joinToString(", ")
 }
 
 @Composable
@@ -160,26 +175,40 @@ internal fun MeridianLibraries(
     lastOpened: Set<Long> = emptySet(),
     onOpenItem: (Long) -> Unit = {},
     error: String? = null,
-    /** The way to libraries other Cinemas share, where the shell has no destination for them. */
-    onSharedLibraries: (() -> Unit)? = null,
+    /** Encore: other servers' libraries, after this server's own. */
+    shared: List<SharedShelf> = emptyList(),
+    onShared: (SharedShelf) -> Unit = {},
+    onRetryShared: () -> Unit = {},
 ) {
     val now = System.currentTimeMillis() / 1000
     val cards = libraries.map { library ->
         val latest = items[library.id].orEmpty()
         val total = totals[library.id]
         LibraryCardModel(
-            library, latest,
+            library, null, latest,
             count = total?.let { libraryCountLine(library.kind, it) },
             fresh = newThisWeekLine(latest, total, now),
             lastOpened = library.id in lastOpened,
         )
+    } + shared.map { shelf ->
+        LibraryCardModel(null, shelf, shelf.items, shelf.total?.let { libraryCountLine(shelf.kind, it) }, fresh = null, lastOpened = false)
+    }
+    // Try again asks one server: the first of its offline cards answers to the server's name.
+    val retries = cards.filter { it.offline }.groupBy { it.shared!!.sourceId }.values
+        .associate { it.first().key to "shared-source:" + it.first().shared!!.sourceId }
+    val open: (LibraryCardModel) -> Unit = { card ->
+        val shelf = card.shared
+        when {
+            shelf == null -> onLibrary(card.library!!)
+            shelf.offline -> onRetryShared()
+            else -> onShared(shelf)
+        }
     }
     val header: @Composable (Modifier) -> Unit = { modifier ->
         Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             if (LocalEncoreTouch.current) EncorePageTitle("Libraries") else Text("Libraries", style = MaterialTheme.typography.headlineMedium)
-            if (libraries.isNotEmpty()) Text(librariesHeaderLine(libraries, totals), color = Muted, style = MaterialTheme.typography.bodyMedium)
+            if (cards.isNotEmpty()) Text(librariesHeaderLine(libraries, totals, shared = shared), color = Muted, style = MaterialTheme.typography.bodyMedium)
             notice?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            onSharedLibraries?.let { SharedLibrariesEntry(it) }
         }
     }
     val formFactor = currentFormFactor()
@@ -197,9 +226,9 @@ internal fun MeridianLibraries(
             header(Modifier)
             if (loading) LibrarySkeletons(formFactor) else LibrariesEmpty(error)
         }
-        television -> TvLibraries(cards, header, onLibrary, onOpenItem, lastOpened)
+        television -> TvLibraries(cards, header, open, onRetryShared, onOpenItem, lastOpened)
         else -> {
-            RemoteOrder(cards.map { "libraries:${it.library.id}" })
+            RemoteOrder(cards.map { retries[it.key] ?: it.remoteName })
             LazyVerticalGrid(
                 columns = if (formFactor == FormFactor.Compact) GridCells.Fixed(1) else GridCells.Adaptive(360.dp),
                 state = rememberLazyGridState(),
@@ -209,7 +238,7 @@ internal fun MeridianLibraries(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) { header(Modifier) }
-                items(cards, key = { it.library.id }) { card -> LibraryCard(card, onLibrary) }
+                items(cards, key = { it.key }) { card -> if (card.offline) OfflineLibraryCard(card, retries[card.key] ?: card.remoteName, onRetryShared) else LibraryCard(card, open) }
             }
         }
     }
@@ -217,16 +246,16 @@ internal fun MeridianLibraries(
 
 /** The one focusable, clickable surface of a library; [content] is read as [LibraryCardModel.phrase]. */
 @Composable
-private fun LibraryCardSurface(card: LibraryCardModel, onLibrary: (Library) -> Unit, modifier: Modifier, content: @Composable () -> Unit) {
+private fun LibraryCardSurface(card: LibraryCardModel, onOpen: (LibraryCardModel) -> Unit, modifier: Modifier, content: @Composable () -> Unit) {
     val shape = MaterialTheme.shapes.large
     Box(
         modifier
-            .remoteAction("libraries:${card.library.id}", card.library.name) { onLibrary(card.library); RemoteOutcome.Applied }
+            .remoteAction(card.remoteName, card.name) { onOpen(card); RemoteOutcome.Applied }
             .tvFocusRing(shape)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surface)
             .border(1.dp, Outline, shape)
-            .clickable { onLibrary(card.library) }
+            .clickable { onOpen(card) }
             .semantics { contentDescription = card.phrase },
     ) {
         Box(Modifier.clearAndSetSemantics {}) { content() }
@@ -251,26 +280,65 @@ private fun Artwork(item: Item?, landscape: Boolean, modifier: Modifier) {
     ItemArtwork(if (landscape) item?.wideArt else item?.posterArt, modifier.background(SurfaceHi))
 }
 
+/** "312 movies · From Juniper", the share mark before "From"; "Can't reach Juniper" for a server that is away. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LibraryCard(card: LibraryCardModel, onLibrary: (Library) -> Unit) {
-    val landscape = card.library.kind == "home"
-    LibraryCardSurface(card, onLibrary, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+private fun CountLine(card: LibraryCardModel, style: androidx.compose.ui.text.TextStyle, stacked: Boolean = false) {
+    val unreachable = card.unreachable
+    val from = card.from
+    when {
+        unreachable != null -> Text(unreachable, color = Muted, style = style)
+        from != null -> FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+            // A television's card is too narrow for one line, and a line's end is no place for a dot.
+            card.count?.let { Text(if (stacked) it else "$it ·", color = Muted, style = style, modifier = if (stacked) Modifier.fillMaxWidth() else Modifier) }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Icon(Icons.Outlined.Group, contentDescription = null, tint = Muted, modifier = Modifier.size(14.dp))
+                Text(from, color = Muted, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+/** A phone or tablet's card for a server that is away: Try again where the artwork was. */
+@Composable
+private fun OfflineLibraryCard(card: LibraryCardModel, remoteName: String, onRetry: () -> Unit) {
+    val shape = MaterialTheme.shapes.large
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surface).border(1.dp, Outline, shape).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            KindTile(card.kind, 40.dp)
+            Column(Modifier.weight(1f)) {
+                Text(card.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                CountLine(card, MaterialTheme.typography.bodyMedium)
+            }
+        }
+        EncoreButton("Try again", onRetry, Modifier.remoteAction(remoteName, "Try again") { onRetry(); RemoteOutcome.Applied })
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LibraryCard(card: LibraryCardModel, onOpen: (LibraryCardModel) -> Unit) {
+    val landscape = card.kind == "home"
+    LibraryCardSurface(card, onOpen, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
         Column(Modifier.fillMaxWidth().padding(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(
                 Modifier.padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                KindTile(card.library.kind, 40.dp)
+                KindTile(card.kind, 40.dp)
                 Column(Modifier.weight(1f)) {
                     // Wraps the mark under the name rather than squeezing the name.
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(card.library.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.alignByBaseline())
+                        Text(card.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.alignByBaseline())
                         if (card.lastOpened) LastOpenedMark(Modifier.alignByBaseline())
                     }
                     val line = listOfNotNull(card.count, card.fresh).joinToString(" · ")
-                    if (line.isNotEmpty()) Text(line, color = Muted, style = MaterialTheme.typography.bodyMedium)
+                    if (card.shared != null) CountLine(card, MaterialTheme.typography.bodyMedium)
+                    else if (line.isNotEmpty()) Text(line, color = Muted, style = MaterialTheme.typography.bodyMedium)
                 }
                 Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = Muted)
             }
@@ -304,8 +372,10 @@ private fun LibraryCard(card: LibraryCardModel, onLibrary: (Library) -> Unit) {
  *   left from).
  * - Up from a poster returns to the card the row belongs to, never a diagonal
  *   neighbour. The row has no View all: its card opens the library.
- * - Up from a card reaches Shared libraries under the title when the page has
- *   it (Encore), then the shell's tab pill.
+ * - Another server's libraries are cards after this one's own (Encore). When
+ *   its server is away, Down from the card reaches Try again in the shelf's
+ *   place.
+ * - Up from a card reaches the shell's tab pill.
  * - Select opens; focus alone only changes which library the Latest row shows.
  * - Back is never consumed here: it goes to the NavHost.
  */
@@ -313,17 +383,17 @@ private fun LibraryCard(card: LibraryCardModel, onLibrary: (Library) -> Unit) {
 private fun TvLibraries(
     cards: List<LibraryCardModel>,
     header: @Composable (Modifier) -> Unit,
-    onLibrary: (Library) -> Unit,
+    onOpen: (LibraryCardModel) -> Unit,
+    onRetry: () -> Unit,
     onOpenItem: (Long) -> Unit,
     lastOpened: Set<Long>,
 ) {
     val side = rowSide()
-    val libraries = cards.map { it.library }
-    val start = defaultLibraryIndex(libraries, lastOpened)
-    var focusedId by rememberSaveable { mutableStateOf<Long?>(null) }
-    val shownIndex = libraries.indexOfFirst { it.id == focusedId }.takeIf { it >= 0 } ?: start
+    val start = defaultLibraryIndex(cards.mapNotNull { it.library }, lastOpened)
+    var focusedId by rememberSaveable { mutableStateOf<String?>(null) }
+    val shownIndex = cards.indexOfFirst { it.key == focusedId }.takeIf { it >= 0 } ?: start
     val shown = cards[shownIndex]
-    val ids = libraries.map { it.id }
+    val ids = cards.map { it.key }
     val cardFocus = remember(ids) { ids.associateWith { FocusRequester() } }
     val latestFocus = remember { FocusRequester() }
     val rowState = rememberLazyListState(initialFirstVisibleItemIndex = shownIndex)
@@ -332,21 +402,22 @@ private fun TvLibraries(
     // Whether focus was last in the shelf, so a return from a title goes back there.
     var inShelf by rememberSaveable { mutableStateOf(false) }
     // The library whose shelf is attached: Down must not aim at one still being composed.
-    var shelfOf by remember { mutableStateOf<Long?>(null) }
+    var shelfOf by remember { mutableStateOf<String?>(null) }
     var arrived by remember { mutableStateOf(false) }
     val returning = focusedId != null
     RequestInitialFocus(
-        if (inShelf && shelfOf == shown.library.id) latestFocus else cardFocus.getValue(shown.library.id),
-        enabled = !arrived && (!inShelf || shown.items.isEmpty() || shelfOf == shown.library.id),
+        if (inShelf && shelfOf == shown.key) latestFocus else cardFocus.getValue(shown.key),
+        enabled = !arrived && (!inShelf || shown.items.isEmpty() && !shown.offline || shelfOf == shown.key),
         // The second request is for the first arrival; on a return it would undo a press.
         reinforce = !returning,
         onFocusRequested = { arrived = true },
     )
+    val retryName = shown.shared?.takeIf { it.offline }?.let { "shared-source:" + it.sourceId }
     RemoteOrder(
-        cards.map { "libraries:${it.library.id}" } +
+        cards.map { it.remoteName } + listOfNotNull(retryName) +
             shown.items.map { "row:libraries-latest:item:${it.id}" },
     ) { key ->
-        val index = ids.indexOfFirst { "libraries:$it" == key }
+        val index = cards.indexOfFirst { it.remoteName == key }
         if (index >= 0) scope.launch { rowState.scrollToItem(index) }
     }
 
@@ -358,10 +429,10 @@ private fun TvLibraries(
             contentPadding = PaddingValues(horizontal = side, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            itemsIndexed(cards, key = { _, card -> card.library.id }) { _, card ->
-                val id = card.library.id
+            itemsIndexed(cards, key = { _, card -> card.key }) { _, card ->
+                val id = card.key
                 LibraryCardSurface(
-                    card, onLibrary,
+                    card, onOpen,
                     Modifier
                         .width(240.dp)
                         .focusRequester(cardFocus.getValue(id))
@@ -377,18 +448,48 @@ private fun TvLibraries(
                 ) { TvCardContent(card) }
             }
         }
-        val title = "Latest in ${shown.library.name}"
-        if (shown.items.isEmpty()) {
+        // Another server gives its first titles, not its newest.
+        val title = if (shown.shared == null) "Latest in ${shown.name}" else "In ${shown.name}"
+        if (shown.offline) {
+            androidx.compose.runtime.key(shown.key) {
+                androidx.compose.runtime.DisposableEffect(Unit) {
+                    shelfOf = shown.key
+                    onDispose { shelfOf = null }
+                }
+                val server = shown.shared!!.serverName
+                Row(
+                    Modifier.padding(horizontal = side, vertical = 12.dp).fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.large).border(1.dp, Outline, MaterialTheme.shapes.large).padding(20.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Can't reach $server", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Its libraries come back when $server is online again. Your place in every title is kept here.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    // Its card holds focus while the answer is on its way: this button may not be here when it lands.
+                    val retry = { runCatching { cardFocus.getValue(shown.key).requestFocus() }; inShelf = false; onRetry() }
+                    EncoreButton(
+                        "Try again", retry,
+                        Modifier
+                            .focusRequester(latestFocus)
+                            .focusProperties { up = cardFocus.getValue(shown.key) }
+                            .onFocusChanged { if (it.hasFocus) inShelf = true }
+                            .remoteAction(retryName!!, "Try again") { retry(); RemoteOutcome.Applied },
+                        primary = true,
+                    )
+                }
+            }
+        } else if (shown.items.isEmpty()) {
             Column(Modifier.padding(horizontal = side, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(title, style = MaterialTheme.typography.titleMedium)
-                Text("Nothing loaded for ${shown.library.name} yet.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+                Text("Nothing loaded for ${shown.name} yet.", color = Muted, style = MaterialTheme.typography.bodyMedium)
             }
         } else {
-            val landscape = shown.library.kind == "home"
+            val landscape = shown.kind == "home"
             // A new library starts its shelf at the beginning.
-            androidx.compose.runtime.key(shown.library.id) {
+            androidx.compose.runtime.key(shown.key) {
                 androidx.compose.runtime.DisposableEffect(Unit) {
-                    shelfOf = shown.library.id
+                    shelfOf = shown.key
                     onDispose { shelfOf = null }
                 }
                 Box(Modifier.onFocusChanged { if (it.hasFocus) inShelf = true }) { MediaRow(
@@ -398,7 +499,7 @@ private fun TvLibraries(
                     posterWidth = if (landscape) 140.dp else 88.dp,
                     landscape = landscape,
                     rowFocusRequester = latestFocus,
-                    previousRowFocusRequester = cardFocus.getValue(shown.library.id),
+                    previousRowFocusRequester = cardFocus.getValue(shown.key),
                     remoteKey = "libraries-latest",
                     onOpen = { onOpenItem(it.id) },
                 ) }
@@ -409,12 +510,13 @@ private fun TvLibraries(
 
 @Composable
 private fun TvCardContent(card: LibraryCardModel) {
-    val landscape = card.library.kind == "home"
+    val landscape = card.kind == "home"
     Row(Modifier.fillMaxWidth().heightIn(min = 135.dp).padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            KindTile(card.library.kind, 32.dp)
-            Text(card.library.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            card.count?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelMedium) }
+            KindTile(card.kind, 32.dp)
+            Text(card.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (card.shared != null) CountLine(card, MaterialTheme.typography.labelMedium, stacked = true)
+            else card.count?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelMedium) }
             card.fresh?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelMedium) }
             if (card.lastOpened) LastOpenedMark()
         }

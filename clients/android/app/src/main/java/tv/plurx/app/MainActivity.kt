@@ -269,6 +269,11 @@ internal fun MainNav(
         nav.navigatePrimary(destination.route, destinations.map { it.route }, within = "live-tv".takeIf { encore })
         selectedPrimary = destination.id
     }
+    // A shared library's card. The one place that opens it: until the grid
+    // takes a shared library, this is the shared libraries page.
+    fun openSharedLibrary(@Suppress("UNUSED_PARAMETER") shelf: tv.plurx.app.ui.SharedShelf) {
+        nav.navigate("shared-libraries")
+    }
     fun selectSource(ids: String, name: String) {
         // Already on this library's page, or on something opened from it. A
         // title opened from the overview's Latest shelf is neither.
@@ -427,12 +432,16 @@ internal fun MainNav(
         navigation(startDestination = "home", route = "viewer") {
         composable("libraries") { entry ->
             ViewerPage(nav, entry, behindBar = true) {
+            // Encore lists other servers' libraries among its own.
+            LaunchedEffect(encore, features.shared_libraries) { if (encore) vm.loadSharedShelves() }
             MeridianLibraries(
                 home.libraries, sourceNotice, { selectSource(it.id.toString(), it.name) },
                 items = home.libraryItems, totals = home.libraryTotals, loading = home.loading, error = home.error,
                 lastOpened = tv.plurx.app.ui.lastOpenedIds(selectedSource),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onSharedLibraries = if (encore && features.shared_libraries) ({ nav.navigate("shared-libraries") }) else null,
+                shared = if (encore) home.sharedShelves.values.flatten() else emptyList(),
+                onShared = ::openSharedLibrary,
+                onRetryShared = vm::loadSharedShelves,
             )
             }
         }
@@ -612,7 +621,11 @@ internal fun MainNav(
         composable("sharing-settings") { entry ->
             ViewerPage(nav, entry) {
             SharedSharingSettingsScreen(onBack = { back(entry) },
-                onLibraries = { nav.navigate("shared-libraries") })
+                onLibraries = {
+                    // Encore's shared libraries are on its Libraries page.
+                    val libraries = destinations.firstOrNull { it.id == "libraries" }
+                    if (encore && libraries != null) selectPrimary(libraries) else nav.navigate("shared-libraries")
+                })
             }
         }
         composable("settings") { entry ->

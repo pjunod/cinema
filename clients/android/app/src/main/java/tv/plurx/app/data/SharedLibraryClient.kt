@@ -1,6 +1,9 @@
 package tv.plurx.app.data
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -24,7 +27,10 @@ internal class SharedLibraryClient private constructor(private val auth: Session
         val request = Request.Builder().url(url).header("Authorization", "Bearer ${auth.token}")
         if (enabled != null) request.put(buildJsonObject { put("enabled", enabled) }.toString().toRequestBody("application/json".toMediaType()))
         if (post != null) { require(enabled == null); request.post(post.toString().toRequestBody("application/json".toMediaType())) }
-        transport.newCall(request.build()).execute().use { response ->
+        val call = transport.newCall(request.build())
+        // A caller that moves on, such as a search whose words changed, takes its request with it.
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
+        try { call.execute().use { response ->
             requireCurrent(); require(response.request.url == url)
             val source = requireNotNull(response.body).source()
             source.request(4_194_305)
@@ -33,7 +39,7 @@ internal class SharedLibraryClient private constructor(private val auth: Session
             val text = bytes.toString(Charsets.UTF_8)
             if (!response.isSuccessful) throw (parseRefusal(response.code, text) ?: IllegalStateException("Server returned ${response.code}"))
             Json.parseToJsonElement(text).jsonObject
-        }
+        } } finally { watcher.cancel() }
     }
     suspend fun assignments(): List<SharedLibraryAssignment> {
         val rows = request("shared/libraries").getValue("libraries").jsonArray

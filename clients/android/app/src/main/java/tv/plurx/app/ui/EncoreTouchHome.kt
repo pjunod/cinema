@@ -94,6 +94,7 @@ internal fun EncoreTouchFeature(feature: EncoreFeature, onPlay: () -> Unit, onDe
             }
             Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(if (feature.inProgress) encoreContinueCaption(item) else encoreMeta(item), color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                item.shared?.let { EncoreFrom(it.serverName) }
                 episodeProgress(item)?.let { EncoreTrack(it, Modifier.fillMaxWidth()) }
                 Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) { play(Modifier.weight(1f)); details(Modifier.weight(1f)) }
             }
@@ -113,7 +114,7 @@ internal fun EncoreTouchFeature(feature: EncoreFeature, onPlay: () -> Unit, onDe
             EncoreHeadline(item.show_title ?: item.title, 52)
             encoreEpisodeLine(item)?.let { Text(it, color = OnBg, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             Text(encoreMeta(item), color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (pills.isNotEmpty()) EncoreFactsLine("", pills)
+            if (pills.isNotEmpty() || item.shared != null) EncoreFactsLine("", pills, from = item.shared?.serverName)
             episodeProgress(item)?.let { EncoreProgress(it, encoreRemaining(item), Modifier.padding(top = 12.dp)) }
             Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) { play(Modifier.width(184.dp)); details(Modifier.width(128.dp)) }
         }
