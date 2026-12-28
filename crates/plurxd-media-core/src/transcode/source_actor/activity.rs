@@ -1,7 +1,7 @@
 //! What Activity shows of the sessions this node serves over a share.
 //!
 //! The Source registry is the one place that owns every shared session: an
-//! indexed VOD, a range-bound growing copy and a direct play. The ordinary
+//! encoded VOD, a range-bound growing copy and a direct play. The ordinary
 //! delivery registries hold only the first of those, under placeholder names,
 //! so the page's shared rows are projected from here.
 use super::*;
@@ -98,7 +98,6 @@ impl SourceViewerPayload {
             (SourceSharedKind::Direct, idle)
         } else {
             match &current.backing {
-                #[cfg(unix)]
                 SourceBacking::Growing(backing) => {
                     (SourceSharedKind::Growing, backing.idle_at(now))
                 }

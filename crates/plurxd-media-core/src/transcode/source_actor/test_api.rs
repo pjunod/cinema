@@ -3,7 +3,6 @@
 use super::*;
 
 pub use crate::transcode::source_subtitles::SourceNativeTracks;
-pub use crate::vodserve::AdmittedSourceVodRendition;
 #[cfg(target_os = "linux")]
 pub use control::SourceSettlementSqlFault;
 pub use resource::SourceResourceJobPause;
@@ -38,10 +37,6 @@ impl SourceViewerActor {
 }
 
 impl TranscodeManager {
-    pub fn source_index_hooks_for_test(&self) -> &crate::fragindex::SourceIndexHookOwner {
-        &self.source_workers.index_hooks
-    }
-
     pub fn source_probe_hooks_for_test(
         &self,
     ) -> &super::super::source_preparation::SourceProbeHookOwner {

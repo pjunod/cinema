@@ -491,8 +491,21 @@ async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, St
         }))
 }
 
+/// Which jobs a text pass runs. A viewer's lane never waits behind work
+/// nobody is watching; see `subtitle_translation::manager::worker_pass`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Translations a viewer waits on.
+    Viewer,
+    /// Model operations and translations whose viewer has left.
+    Background,
+}
+
+/// Runs the first job of `lane` that can run. Returns whether to look again
+/// soon: a job ran, or a viewer's slice was refused its turn.
 pub async fn worker_pass(
     state: &TextWorker<'_>,
+    lane: Lane,
     shutdown: &CancellationToken,
 ) -> Result<bool, StoreError> {
     let authority = std::sync::Arc::clone(&state.local.authority);
@@ -512,6 +525,7 @@ pub async fn worker_pass(
             admissible_only: false,
         })
         .await?;
+    let mut viewer_refused = false;
     for candidate in candidates.jobs {
         let source = candidate.supported_payload()?;
         if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
@@ -526,6 +540,11 @@ pub async fn worker_pass(
             Some(_) => viewer_waiting(state, &candidate.id).await?,
             None => false,
         };
+        if viewer != (lane == Lane::Viewer)
+            || (!viewer && file_id.is_some() && state.local.models.translation.viewer_is_running())
+        {
+            continue;
+        }
         let ttfc = &state.local.models.translation.ttfc;
         let fresh = first_slice(&candidate);
         let mut waited = std::time::Duration::ZERO;
@@ -554,7 +573,10 @@ pub async fn worker_pass(
             }
             match admitted {
                 Some(admission) => Some(Arc::new(admission)),
-                None => continue,
+                None => {
+                    viewer_refused |= viewer;
+                    continue;
+                }
             }
         } else {
             None
@@ -663,7 +685,7 @@ pub async fn worker_pass(
         active.finish().await;
         return Ok(true);
     }
-    Ok(false)
+    Ok(viewer_refused)
 }
 /// How an attempt of job `id` that ended with `reason` settles. An
 /// interrupted attempt, or one waiting for playback capacity, goes back to

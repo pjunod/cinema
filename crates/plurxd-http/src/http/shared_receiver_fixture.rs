@@ -354,7 +354,7 @@ async fn sharing_receiver_fixture_uses_actual_factories_login_and_genuine_source
     // the separate CGNAT fixture must exercise the actual pinned TLS transport.
     let fixture = real_receiver_fixture(
         "100.127.89.2".parse().expect("fixture address"),
-        SourceFixtureMode::Copy,
+        SourceFixtureMode::RangeCopy,
     )
     .await;
     let tls = plurx_core::sharing_tls::LiveNodeTls::open(
@@ -450,7 +450,7 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
             Box::pin(actual_pinned_playback(
                 address,
                 h2,
-                SourceFixtureMode::Copy,
+                SourceFixtureMode::RangeCopy,
                 None,
                 false,
                 fixture_body_budget,
@@ -466,7 +466,7 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
         Box::pin(actual_pinned_playback(
             address,
             false,
-            SourceFixtureMode::Copy,
+            SourceFixtureMode::RangeCopy,
             Some(false),
             false,
             fixture_body_budget,
@@ -481,7 +481,7 @@ async fn sharing_receiver_real_pinned_source_h1_b_h1_h2_start_resources_and_conf
         Box::pin(actual_pinned_playback(
             address,
             false,
-            SourceFixtureMode::Copy,
+            SourceFixtureMode::RangeCopy,
             Some(true),
             false,
             fixture_body_budget,
@@ -499,7 +499,10 @@ async fn sharing_receiver_real_pinned_source_encoded_and_native_lanes_through_b(
         .parse()
         .expect("fixture IP");
     assert!(plurx_core::sharing::is_tailnet_address(address));
-    for mode in [SourceFixtureMode::Encoded, SourceFixtureMode::NativeCopy] {
+    for mode in [
+        SourceFixtureMode::Encoded,
+        SourceFixtureMode::RangeNativeCopy,
+    ] {
         for h2 in [false, true] {
             let fixture_body_budget =
                 crate::transcode::TranscodeManager::source_fixture_body_budget().await;
@@ -534,7 +537,7 @@ async fn sharing_receiver_real_pinned_caption_reuses_session_admission() {
         Box::pin(actual_pinned_playback(
             address,
             true,
-            SourceFixtureMode::NativeCopy,
+            SourceFixtureMode::RangeNativeCopy,
             None,
             true,
             budget,
@@ -822,7 +825,7 @@ async fn actual_pinned_playback(
     // closure. None of these creates a session on either side.
     if matches!(
         mode,
-        SourceFixtureMode::NativeCopy | SourceFixtureMode::NativeEncoded
+        SourceFixtureMode::RangeNativeCopy | SourceFixtureMode::NativeEncoded
     ) {
         let (status, headers, bytes) = b_request(
             b_address,
@@ -1462,10 +1465,9 @@ async fn actual_pinned_playback(
 /// Source its slot back, and the Source logs the stage that start ended in,
 /// once. The client sends its start clock and is answered a typed not-yet;
 /// it never retries. When the attempt's rejoin window ends B's owner sends
-/// the Source an End. The Source start is held mid-preparation (its cold
-/// index scan has spawned) when the End arrives: the scan is not cancelled,
-/// it completes and persists for the next play, and only then does the
-/// start end at its stage boundary and free its slot.
+/// the Source an End. The Source start is held mid-preparation (its copy
+/// is admitted) when the End arrives: that stage runs to its end, and only
+/// then does the start end at its boundary and free its slot.
 // One thread, unlike its siblings: the log capture is thread-local, and this
 // fixture sends no control exchange for the other server to stall.
 #[tokio::test]
@@ -1483,7 +1485,7 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
         crate::transcode::TranscodeManager::source_fixture_body_budget().await;
     let fixture = build_receiver_fixture(
         address,
-        SourceFixtureMode::ColdCopy,
+        SourceFixtureMode::RangeCopy,
         None,
         fixture_body_budget,
     )
@@ -1590,10 +1592,10 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
         }
     };
     assert!(!indexed().await, "the fixture title starts cold");
-    // Keep a running scan held beyond the normal 20 s viewer window and
-    // re-post grace. Observe its spawn before awaiting the caller's answer;
+    // Keep an admitted copy held beyond the normal 20 s viewer window and
+    // re-post grace. Observe it before awaiting the caller's answer;
     // a 1 s clock could retire the attempt before this precondition existed.
-    let pause = transcode.pause_source_index_after_spawn(std::time::Duration::from_secs(40));
+    let pause = transcode.pause_source_copy_after_admission(std::time::Duration::from_secs(40));
     let client = tokio::spawn({
         let path = format!("{base}/hls/sessions");
         let login = fixture.original_login.clone();
@@ -1639,7 +1641,7 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
     };
     let bound = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     // B's owner ends the attempt when the window ends, and the End reaches
-    // the Source while its scan is still held.
+    // the Source while its copy is still held.
     while ends.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         assert!(
             tokio::time::Instant::now() < bound,
@@ -1650,7 +1652,7 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(
         terminal().is_empty(),
-        "the End does not cancel a running index scan"
+        "the End does not abandon a stage half-done"
     );
     assert_eq!(source_http_starts.live_entries(), 1);
     held.release();
@@ -1666,13 +1668,15 @@ async fn sharing_receiver_real_pinned_abandoned_start_settles_the_source_entry_a
     let ended = terminal();
     assert_eq!(ended.len(), 1, "exactly one terminal stage: {ended:?}");
     assert!(
-        ended[0].message.contains("stage=\"recipe_preparation\"")
+        ended[0]
+            .message
+            .contains("stage=\"growing.retirement_requested\"")
             && ended[0].message.contains("retirement_requested=true"),
         "{ended:?}"
     );
     assert!(
-        indexed().await,
-        "the abandoned start's cold index persisted for the next play"
+        !indexed().await,
+        "a shared start never reads the whole film"
     );
     assert_eq!(fixture.source.active_source_sessions().await, 0);
 
@@ -1957,7 +1961,7 @@ impl PinnedPair {
         // Both pinned-pair tests reopen or hand off into a 144-row encode.
         let fixture = build_receiver_fixture_with_custody(
             address,
-            SourceFixtureMode::Copy,
+            SourceFixtureMode::RangeCopy,
             None,
             fixture_body_budget,
             true,
@@ -2893,7 +2897,7 @@ async fn actual_pinned_not_yet(
     use std::time::{Duration, Instant};
     let fixture = build_receiver_fixture(
         address,
-        SourceFixtureMode::ColdCopy,
+        SourceFixtureMode::RangeCopy,
         None,
         fixture_body_budget,
     )
@@ -3058,8 +3062,8 @@ async fn actual_pinned_not_yet(
             .and_then(|value| value["code"].as_str().map(str::to_owned))
             .unwrap_or_default()
     };
-    // Park a running scan, after its fresh pre-spawn authority was checked.
-    // Holding before spawn across the 10 s answer would expire the 5 s
+    // Park an admitted copy, whose generation observes its authority afresh
+    // before it spawns. Holding a checked observation across the 10 s answer would expire the 5 s
     // membership proof and test an authority refusal instead of a rejoin.
     // The web client's preparation owner has 20 s; the first answer comes
     // at the local create's 10 s cap.
@@ -3067,7 +3071,7 @@ async fn actual_pinned_not_yet(
         .source
         .state
         .transcode
-        .pause_source_index_after_spawn(Duration::from_secs(40));
+        .pause_source_copy_after_admission(Duration::from_secs(40));
     let began = Instant::now();
     let (status, headers, bytes) = start(20_000).await;
     assert_eq!(
@@ -3091,7 +3095,7 @@ async fn actual_pinned_not_yet(
     );
     assert!(
         pause.was_reached(),
-        "the Source Start is parked at its index"
+        "the Source Start is parked at its copy"
     );
     if unassigned {
         // Before B's re-post (one `Retry-After` after the Source's answer).
