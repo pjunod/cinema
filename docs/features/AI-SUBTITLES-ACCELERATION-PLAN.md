@@ -623,7 +623,7 @@ file limit and the shader cache were checked on Iris Xe through a harness
 - **The hash that follows a captioned title shut every other title out.** Once
   a title has its first captions, the daemon hashes the whole film so the
   finished track can be kept. That hash runs under the read-preparation class,
-  which outranks jobs, although nobody waits for it. Until it ended, each caption job
+  which outranks jobs, although local captions do not wait for it. Until it ended, each caption job
   on the same disk was claimed, refused its bytes and claimed again a second
   later. Measured on the build with the fixes above (2026-12-28, nobody
   watching, a 77 Mb/s film): the next title's first caption took 121 s, 108 s

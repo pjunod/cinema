@@ -787,20 +787,27 @@ pub(super) async fn foreground_pressure<T: QueueSql>(
         .map(|value| value.unwrap_or(false))
 }
 
-/// Whether a viewer waits for a job or an analysis that reads this file's
-/// source: [`viewer_demand`] for a read that has not taken its lease yet.
-pub(super) async fn viewer_waits_for_source<T: QueueSql>(
+/// The files among `file_ids` whose disk a viewer's job or analysis wants:
+/// [`viewer_demand`] for reads that have not taken their lease yet. Files share
+/// a few disks, so the live waiters are looked through once per disk.
+pub(super) async fn files_viewers_wait_for<T: QueueSql>(
     store: &T,
-    file_id: i64,
+    file_ids: Vec<i64>,
     now_ms: i64,
-) -> Result<bool, StoreError> {
-    if file_id <= 0 || now_ms < 0 {
+) -> Result<Vec<i64>, StoreError> {
+    if now_ms < 0 || file_ids.iter().any(|id| *id <= 0) {
         return Err(StoreError::Task("invalid source demand query".into()));
     }
-    let waits = viewer_demand("required.resource_key");
-    let rows = store.queue_sql(format!("SELECT 'true' AS result_json WHERE EXISTS(SELECT 1 FROM (SELECT resource_key FROM source_lease_file_resources WHERE file_id=json_extract($1,'$.file_id')) required WHERE required.resource_key LIKE 'source_io%' AND {waits})"),
-        encode(&serde_json::json!({"file_id":file_id,"now_ms":now_ms}))?,false,true).await?;
-    Ok(!rows.is_empty())
+    if file_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let waits = viewer_demand("disk.resource_key");
+    let rows = store.queue_sql(format!("WITH asked AS MATERIALIZED (SELECT file_id,resource_key FROM source_lease_file_resources WHERE file_id IN (SELECT value FROM json_each($1,'$.file_ids')) AND resource_key LIKE 'source_io%'),
+          disk AS MATERIALIZED (SELECT DISTINCT resource_key FROM asked),
+          wanted AS MATERIALIZED (SELECT resource_key FROM disk WHERE {waits})
+        SELECT DISTINCT CAST(file_id AS TEXT) AS result_json FROM asked WHERE resource_key IN (SELECT resource_key FROM wanted)"),
+        encode(&serde_json::json!({"file_ids":file_ids,"now_ms":now_ms}))?,false,true).await?;
+    rows.iter().map(|row| decode(row)).collect()
 }
 
 /// Canonical SQLite definitions, used by the replicated extension installer.
@@ -2991,14 +2998,20 @@ mod source_tests {
                 .await
                 .expect("authority"));
         }
-        assert!(!viewer_waits_for_source(&store, 1, 1001)
-            .await
-            .expect("demand"));
+        assert_eq!(
+            files_viewers_wait_for(&store, vec![1], 1001)
+                .await
+                .expect("demand"),
+            [0_i64; 0]
+        );
         store.0.lock().expect("connection").execute_batch("INSERT INTO analysis_requests(request_id,state,updated_at_ms,file_id,component) VALUES('awaited','queued',1000,1,'fragment_index');
             INSERT INTO background_job_waiters(request_scope,request_id,state,job_id,deadline_ms) VALUES('playback-analysis','viewer','pending','awaited',5000);").expect("awaited analysis");
-        assert!(viewer_waits_for_source(&store, 1, 1002)
-            .await
-            .expect("demand"));
+        assert_eq!(
+            files_viewers_wait_for(&store, vec![1], 1002)
+                .await
+                .expect("demand"),
+            [1]
+        );
         assert!(!background_may_continue(&store, promotion.clone(), 1002)
             .await
             .expect("promotion authority"));
@@ -3009,9 +3022,12 @@ mod source_tests {
         assert!(background_may_continue(&store, reader, 1002)
             .await
             .expect("reader authority"));
-        assert!(!viewer_waits_for_source(&store, 1, 5001)
-            .await
-            .expect("demand"));
+        assert_eq!(
+            files_viewers_wait_for(&store, vec![1], 5001)
+                .await
+                .expect("demand"),
+            [0_i64; 0]
+        );
         assert!(background_may_continue(&store, promotion, 5001)
             .await
             .expect("promotion authority"));

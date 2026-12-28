@@ -13,6 +13,7 @@ use plurx_core::store::background_jobs::{
     BackgroundJobStore, CandidateQuery, ClaimBlock, ClaimJob, ClaimOutcome, ClaimPath, EnqueueJob,
     JobKind, JobPayload, JobRequest, MAX_PAGE_SIZE,
 };
+use plurx_core::store::background_jobs_resources::SUBTITLE_PROMOTION_SLOT;
 use plurx_core::store::{HiqliteAuthStore, SqliteStore};
 use std::{borrow::Cow, path::Path, time::Duration};
 
@@ -118,10 +119,10 @@ impl Pair {
         ] {
             assert_eq!(
                 store
-                    .viewer_waits_for_source(file_id, now_ms)
+                    .files_viewers_wait_for(vec![file_id], now_ms)
                     .await
                     .expect("viewer demand"),
-                expected,
+                if expected { vec![file_id] } else { vec![] },
                 "{backend}"
             );
         }
@@ -465,6 +466,42 @@ async fn scenario(root: &Path) {
             admitted.outcome
         );
     }
+    // Nor does the subtitle promotion hash, which leaves the same way. A read
+    // attestation a reader waits for is counted.
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
+        .await;
+    pair.hold_source(&holders[0]).await;
+    let captions = pair.job(26).await;
+    pair.raw(&format!(
+        "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{captions}'"
+    ))
+    .await;
+    pair.raw(
+        "UPDATE source_leases SET work_id='subtitle-read-attest:node-a:6' WHERE owner_kind='lease'",
+    )
+    .await;
+    pair.assert_blocked(&claim(&captions, 0, fragment), ClaimBlock::SourceHolders)
+        .await;
+    pair.raw(&format!(
+        "UPDATE source_leases SET work_id='subtitle-read-attest:node-a:{SUBTITLE_PROMOTION_SLOT}' WHERE owner_kind='lease'"
+    ))
+    .await;
+    for store in [
+        &pair.sqlite as &dyn BackgroundJobStore,
+        &pair.replica as &dyn BackgroundJobStore,
+    ] {
+        let admitted = store
+            .claim_job_attempt(claim(&captions, 0, fragment))
+            .await
+            .expect("a viewer's claim");
+        assert!(
+            matches!(admitted.outcome, ClaimOutcome::Claimed { .. }),
+            "the hash never refuses a viewer: {:?}",
+            admitted.outcome
+        );
+    }
+    pair.raw("UPDATE source_leases SET work_id='scrub-read:node-a:0' WHERE owner_kind='lease'")
+        .await;
     // Beside two viewers' jobs on a two-reader disk the pictures are the only
     // background reader, but the disk is full for more maintenance.
     pair.raw("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('jobs.source_readers_per_root','2',1)")

@@ -61,7 +61,8 @@ It alone may also read beside a stream in `refill` that was seen in the last
 **Subtitle promotion hash.** `subtitle-read-attest:<node>:63` reads a whole film
 after its captions started, so the finished track can be kept. Work nobody waits
 for yields to it. It stops, and does not start, while a viewer waits for a job
-or an analysis on the same disk, and resumes from where it stopped.
+or an analysis on the same disk, whose claim does not count it. It resumes from
+where it stopped, except after a restart or when more than eight are waiting.
 
 The expanded lease catalog is forward-only. The origin/main binary at
 32fa rejects its rewritten pause/resume SQL during the exact

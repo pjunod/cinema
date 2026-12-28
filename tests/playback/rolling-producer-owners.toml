@@ -3233,6 +3233,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # PR3095: +1 test-only RollingControlHandle::spawn_for_test, aborted by its test.
 # Viewer captions before unwatched work (#3164): http/subtitle_translation_tests.rs +1, test-only: the worker
 # runs beside the test, which cancels and joins it. The production lanes are joined futures, not tasks.
+# AI subtitle promotion hash gives way (E-26E588CD7F): test only, in subtitle_translation/runtime_tests.rs: +1 spawned hash that its test awaits: 0 -> 1.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3528,6 +3529,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 1
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 3
 "crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 2
+"crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 1
 "crates/plurxd-media-core/src/subtitles.rs" = 11
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 12
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 4
@@ -5364,6 +5366,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # background lane, a sleep in the joined worker future that a wake or shutdown ends early; no timer task.
 # Test-only: http/subtitle_translation_tests.rs 2 -> 5 (one settle wait, one deadline and its 20 ms poll),
 # subtitle_translation/manager.rs 8 -> 9 (one deadline).
+# AI subtitle promotion hash gives way (E-26E588CD7F): test only, in subtitle_translation/runtime_tests.rs: +3 bounded waits (lease poll, a short read-on window, the hash's end): 7 -> 10.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5721,7 +5724,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The cancellation regression waits for the decoder fixture to signal startup.
 "crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 13
 # Two waits use the same deadline for the owned phase and clock reads. A test bounds slot reuse.
-"crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 7
+"crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 10
 "crates/plurxd-media-core/src/subtitles.rs" = 9
 # The shared-flight test waits, bounded, for the detached flight to publish its sidecar.
 "crates/plurxd-media-core/src/subtitles/tests.rs" = 12

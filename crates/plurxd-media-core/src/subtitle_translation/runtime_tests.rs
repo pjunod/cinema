@@ -1823,31 +1823,24 @@ async fn a_waiting_reader_preempts_promotion_and_the_hash_parks_its_prefix() {
 
 /// The hash outranks background jobs, so while it read a finished title a
 /// viewer's captions on the same disk were claimed and refused their bytes
-/// until the whole film was hashed. It must not start, or go on, beside them.
-#[tokio::test]
+/// until the whole film was hashed. It must not go on, or start, beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn promotion_leaves_the_disk_to_a_viewers_captions() {
     use super::super::read_attestation::{promotion_resource, HashScope, Hashed, Work};
     let mut f = registered_fixture().await;
     let (held, _asset) = provisional(&mut f).await;
     let state = f.state.clone();
-    retarget(&mut f, &state).await;
-    let now = crate::clock::clock_ms();
-    assert!(
-        state
+    let waiting = || async {
+        !state
             .store
-            .viewer_waits_for_source(f.file.id, now)
+            .files_viewers_wait_for(vec![f.file.id], crate::clock::clock_ms())
             .await
-            .expect("demand"),
-        "the viewer's preparation is claimed and not done"
-    );
-    super::super::promotion::pass(&state.local_worker())
-        .await
-        .expect("promotion pass");
-    assert!(!super::super::promotion::running(
-        &state.subtitle_models.translation
-    ));
+            .expect("demand")
+            .is_empty()
+    };
+    assert!(!waiting().await, "the preparation is done");
 
-    // A hash that was already running stops with its prefix.
+    // A hash that takes far longer than this test, and nobody waiting.
     let limits = state.transcode.read_attestation_limits().await;
     let permit = state
         .transcode
@@ -1856,8 +1849,16 @@ async fn promotion_leaves_the_disk_to_a_viewers_captions() {
     let fence = open_source_playback_fence(&f.file, Some(held.object_version()))
         .await
         .expect("independent description");
-    let hash = SourceHash::new(fence.handle.try_clone().expect("held"), held.identity())
-        .expect("source hash");
+    let film_size = 64 << 30;
+    let film = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(f.root.path().join("long-film"))
+        .expect("sparse film");
+    film.set_len(film_size).expect("sparse length");
+    let identity = plurx_core::media_io::identity(&film).await.expect("film");
+    let hash = SourceHash::new(film, identity).expect("source hash");
     let scope = HashScope {
         store: Arc::clone(&state.store),
         transcode: state.transcode.clone(),
@@ -1873,12 +1874,48 @@ async fn promotion_leaves_the_disk_to_a_viewers_captions() {
         yield_demand: None,
     };
     let lane = state.subtitle_models.translation.reads.hash_lane();
-    match super::super::read_attestation::custodied_hash(scope, Work { fence, hash }, lane, permit)
+    let running = tokio::spawn(super::super::read_attestation::custodied_hash(
+        scope,
+        Work { fence, hash },
+        lane,
+        permit,
+    ));
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while state
+        .store
+        .source_io_holders(crate::clock::clock_ms())
         .await
+        .expect("holders")
+        .is_empty()
     {
-        Hashed::Paused(work) => assert!(work.hash.bytes < f.file.size as u64),
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the hash took its lease"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!running.is_finished(), "nobody waits, so it reads on");
+
+    // A viewer's preparation is claimed: the hash stops with its prefix.
+    retarget(&mut f, &state).await;
+    match tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the hash leaves")
+        .expect("hash task")
+    {
+        Hashed::Paused(work) => {
+            assert!(work.hash.bytes > 0 && work.hash.bytes < film_size);
+        }
         _ => panic!("the promotion hash must leave the disk to the viewer"),
     }
+    // Nor does one start.
+    super::super::promotion::pass(&state.local_worker())
+        .await
+        .expect("promotion pass");
+    assert!(!super::super::promotion::running(
+        &state.subtitle_models.translation
+    ));
 
     // The captions are prepared: the hash runs to its end.
     assert!(prepare(&mut f).await, "the viewer's preparation bound");
