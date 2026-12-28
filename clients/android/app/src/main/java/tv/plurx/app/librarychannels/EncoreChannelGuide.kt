@@ -27,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -36,6 +37,7 @@ import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.LibraryChannel
 import tv.plurx.app.data.LibraryChannelProgramme
 import tv.plurx.app.livetv.LiveTvChannel
+import tv.plurx.app.livetv.LiveTvGridDimensions
 import tv.plurx.app.livetv.LiveTvGridLayout
 import tv.plurx.app.livetv.LiveTvGridMetrics
 import tv.plurx.app.livetv.LiveTvGuide
@@ -160,6 +162,10 @@ internal fun EncoreChannelGuide(
     onChannel: (LibraryChannel) -> Unit,
     onProgramme: (LibraryChannel, LibraryChannelProgramme) -> Unit,
     modifier: Modifier = Modifier,
+    /** A remote walks the guide; a finger scrolls it. */
+    dpad: Boolean = true,
+    /** The rows' sizes for a guide this wide. */
+    sizes: (Dp) -> LiveTvGridDimensions = ::encoreGuideDimensions,
 ) {
     val now = schedule.now / 1000
     val window = times.window(now)
@@ -184,7 +190,7 @@ internal fun EncoreChannelGuide(
     val rows = rememberLazyListState()
     details.WantVisible(rows) { id -> programmes.filter { it.channel_id == id && it.ends_at_ms - it.starts_at_ms >= LOOKED_UP_FROM_MS }.map { it.item_id } }
     BoxWithConstraints(modifier) {
-        val dimensions = encoreGuideDimensions(maxWidth)
+        val dimensions = sizes(maxWidth)
         LiveTvGuideGrid(
             layout = channelGuideLayout(
                 channels, programmes, schedule, window, dimensions.slotWidth.value,
@@ -201,7 +207,7 @@ internal fun EncoreChannelGuide(
                 val programme = programmes.firstOrNull { it.channel_id == row.id && it.starts_at_ms / 1000 == tile.start }
                 if (channel != null && programme != null) onProgramme(channel, programme)
             },
-            dpadNavigation = true,
+            dpadNavigation = dpad,
             navigationTarget = times.at,
             navigationAnchorTime = times.anchor,
             onNavigationState = { at, anchor -> times.at = at; times.anchor = anchor },

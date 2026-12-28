@@ -111,27 +111,23 @@ fun LibraryChannelsScreen(
     }
     DisposableEffect(controller) { onDispose { controller.stop() } }
 
-    if (tv.plurx.app.ui.LocalEncoreTv.current) {
+    val encoreTelevision = tv.plurx.app.ui.LocalEncoreTv.current
+    if (encoreTelevision || LocalEncoreTouch.current) {
         val home by vm.home.collectAsStateWithLifecycle()
-        EncoreLibraryChannels(
+        val libraryName: (Long) -> String? = { id -> home.libraries.firstOrNull { it.id == id }?.name }
+        if (encoreTelevision) EncoreLibraryChannels(
             controller, state, onWatchFromStart, detail = vm::itemDetail, guide = vm::libraryChannelGuide,
-            libraryName = { id -> home.libraries.firstOrNull { it.id == id }?.name }, onOpenTitle = onOpenItem,
+            libraryName = libraryName, onOpenTitle = onOpenItem,
+        ) else EncoreLibraryChannelsTouch(
+            controller, state, onWatchFromStart, detail = vm::itemDetail, guide = vm::libraryChannelGuide,
+            onNew = { creating = true }, onEdit = { editor = it }, libraryName = libraryName, onOpenTitle = onOpenItem,
         )
     } else Column(
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
-        val touch = LocalEncoreTouch.current && switcher != null
-        if (touch && switcher != null) {
-            // A phone's other views stand under the same heading; a tablet's have none.
-            if (currentFormFactor() == FormFactor.Compact) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                tv.plurx.app.ui.EncorePageTitle("Live TV", Modifier.weight(1f))
-                ChannelButton("Make a channel", { creating = true })
-            }
-            tv.plurx.app.livetv.LiveTvViewSwitcher(switcher, tv.plurx.app.ui.LiveTvView.Channels)
-            if (currentFormFactor() != FormFactor.Compact) ChannelButton("Make a channel", { creating = true })
-        } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             if (switcher != null) {
                 // Its own view is where focus arrives, so the page never opens with none.
                 val focus = remember { androidx.compose.ui.focus.FocusRequester() }
@@ -157,8 +153,7 @@ fun LibraryChannelsScreen(
                 }
             }
         }
-        // Encore's switcher already says Channels.
-        if (!touch) Text("Library channels", style = MaterialTheme.typography.headlineMedium)
+        Text("Library channels", style = MaterialTheme.typography.headlineMedium)
         Text(state.message, style = MaterialTheme.typography.bodySmall)
         if (television) {
             when (tvLayout) {
@@ -222,7 +217,7 @@ private fun LibraryChannelPlayerPane(
                 state.resolved?.let { resolved ->
                     ChannelButton("Watch from start", { controller.stop(); onWatchFromStart(resolved.item_id, resolved.file_id, channel.id) })
                 }
-                if (LocalEncoreTouch.current) ChannelButton("Stop", { controller.stop() }) else TextButton(onClick = { controller.stop() }) { Text("Stop") }
+                TextButton(onClick = { controller.stop() }) { Text("Stop") }
             }
         }
     }
@@ -267,7 +262,7 @@ private fun LibraryChannelList(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(channel.name, style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = { controller.setFavourite(channel) }) {
-                        Text(if (channel.favourite) "★" else "☆", color = if (LocalEncoreTouch.current) MaterialTheme.colorScheme.onSurface else Color.Unspecified)
+                        Text(if (channel.favourite) "★" else "☆")
                     }
                 }
                 if (channel.description.isNotBlank()) Text(channel.description, style = MaterialTheme.typography.bodySmall)
@@ -289,7 +284,7 @@ private fun LibraryChannelList(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChannelButton(if (channel.enabled) "Watch live" else "Disabled", { controller.tune(channel) }, enabled = channel.enabled)
                     if (authoring && channel.can_edit) {
-                        if (LocalEncoreTouch.current) ChannelButton("Edit", { onEdit(channel) }) else TextButton(onClick = { onEdit(channel) }) { Text("Edit") }
+                        TextButton(onClick = { onEdit(channel) }) { Text("Edit") }
                     }
                 }
             }
@@ -297,11 +292,10 @@ private fun LibraryChannelList(
     }
 }
 
-/** An action of this page. Encore draws them all alike off the television: with one on every channel, none is the main one. */
+/** An action of this page. */
 @Composable
 private fun ChannelButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, maxLines: Int = Int.MAX_VALUE) {
-    if (LocalEncoreTouch.current) tv.plurx.app.ui.EncoreButton(label, { if (enabled) onClick() }, modifier, busy = !enabled, compact = true)
-    else Button(onClick = onClick, modifier = modifier, enabled = enabled) { Text(label, maxLines = maxLines) }
+    Button(onClick = onClick, modifier = modifier, enabled = enabled) { Text(label, maxLines = maxLines) }
 }
 
 private fun stateIdentity(

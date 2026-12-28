@@ -2,6 +2,8 @@ package tv.plurx.app.librarychannels
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -48,6 +50,7 @@ import tv.plurx.app.livetv.liveTvTime
 import tv.plurx.app.remote.RemoteChoice
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.ui.ImmersiveSurface
+import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.QualityPill
 import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.qualityFacts
@@ -80,6 +83,7 @@ internal fun EncoreChannelFullscreen(
     onLeave: () -> Unit,
 ) {
     ImmersiveSurface(active = true)
+    val touch = LocalEncoreTouch.current
     var controls by remember { mutableStateOf(true) }
     var panel by remember { mutableStateOf<EncoreOverlayPanel?>(null) }
     var presses by remember { mutableIntStateOf(0) }
@@ -108,6 +112,7 @@ internal fun EncoreChannelFullscreen(
     fun neighbour(step: Int): LibraryChannel? = LiveTvGuideReducer.adjacent(channels.map { it.id }, (going ?: watching).id, step)?.let { id -> channels.firstOrNull { it.id == id } }
     fun go(step: Int) { neighbour(step)?.takeIf { it.id != (going ?: watching).id }?.let { going = it; said = true } }
 
+    // A finger's Back button leaves; the system's Back hides the controls first, as Live TV's does.
     BackHandler {
         when {
             panel != null -> panel = null
@@ -117,7 +122,7 @@ internal fun EncoreChannelFullscreen(
     }
     val alone = !controls && panel == null
     val pictureFocus = remember { FocusRequester() }
-    RequestInitialFocus(pictureFocus, enabled = alone, reinforce = false)
+    RequestInitialFocus(pictureFocus, enabled = alone && !touch, reinforce = false)
     Box(
         Modifier.fillMaxSize().background(Color.Black)
             .liveTvInputAdapter(enabled = true) { input ->
@@ -132,7 +137,13 @@ internal fun EncoreChannelFullscreen(
                 }
                 true
             }
-            .focusRequester(pictureFocus).focusProperties { canFocus = alone }.focusable(),
+            .then(
+                // A tap on the picture shows the controls and puts them away.
+                if (touch) Modifier.clickable(remember { MutableInteractionSource() }, indication = null) {
+                    presses++
+                    if (panel == null) controls = !controls
+                } else Modifier.focusRequester(pictureFocus).focusProperties { canFocus = alone }.focusable(),
+            ),
     ) {
         picture()
         if (alone && !said) return@Box
@@ -142,11 +153,17 @@ internal fun EncoreChannelFullscreen(
         val onNow = schedule.onNow(channel.id)
         val airing = joined?.let { LiveTvProgramme(it.starts_at_ms / 1000, it.ends_at_ms / 1000, state.title ?: channel.name) } ?: onNow?.asAiring()
         val now = schedule.now / 1000
+        val word = if (going != null || state.busy) "Joining" else if (state.paused) "Paused" else "On now"
+        val pause = if (state.paused) "Resume live" else "Pause"
+        val pauseIcon = if (state.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause
         EncorePictureOverlay(
             status = {
+                if (touch) Text("${channel.name} · $word", color = EncoreOverPicture, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                else {
                 Icon(encoreIcon("library-channels"), contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
                 Text(channel.name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                Text(if (going != null || state.busy) "Joining" else if (state.paused) "Paused" else "On now", color = EncoreOverPicture, fontSize = 14.sp, maxLines = 1)
+                Text(word, color = EncoreOverPicture, fontSize = 14.sp, maxLines = 1)
+                }
             },
             title = airing?.title ?: channel.name,
             facts = {
@@ -157,8 +174,13 @@ internal fun EncoreChannelFullscreen(
                 airing, (joined?.let { schedule.from(channel.id, it.ends_at_ms) } ?: schedule.next(channel.id))?.asAiring(),
                 airing?.let { (now - it.start).toFloat() / it.seconds.coerceAtLeast(1) },
             ),
-            actions = if (alone) emptyList() else listOfNotNull(
-                EncoreOverlayAction("playing", if (state.paused) "Resume live" else "Pause", if (state.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, act = onTogglePause),
+            actions = if (alone) emptyList() else if (touch) listOfNotNull(
+                EncoreOverlayAction("playing", pause, pauseIcon, round = true, filled = true, act = onTogglePause),
+                onWatchFromStart?.let { EncoreOverlayAction("start", "From start", Icons.Filled.Replay, act = it) },
+                EncoreOverlayAction("channels", "Channels", Icons.Filled.Tv, end = true, act = onLeave),
+                EncoreOverlayAction("more", "More", Icons.Filled.MoreHoriz, round = true) { panel = EncoreOverlayPanel.More },
+            ) else listOfNotNull(
+                EncoreOverlayAction("playing", pause, pauseIcon, act = onTogglePause),
                 onWatchFromStart?.let { EncoreOverlayAction("start", "Watch from start", Icons.Filled.Replay, act = it) },
                 EncoreOverlayAction("guide", "Guide", Icons.Filled.CalendarMonth) { panel = EncoreOverlayPanel.Guide },
                 EncoreOverlayAction("channels", "Channels", Icons.Filled.Tv, act = onLeave),
@@ -176,7 +198,9 @@ internal fun EncoreChannelFullscreen(
                 choice("report", "Report a problem") { tv.plurx.app.diagnostics.openDiagnosticReport("playback", null, null) }
             },
             onDismissMore = { panel = null },
-            place = airing?.let { "${liveTvTime(now)} · ${encoreDuration((it.end - now) * 1000)} left" },
+            // A finger reads the bar; only a remote goes up to it.
+            place = airing?.takeIf { !touch }?.let { "${liveTvTime(now)} · ${encoreDuration((it.end - now) * 1000)} left" },
+            onBack = onLeave.takeIf { touch },
         )
     }
 }

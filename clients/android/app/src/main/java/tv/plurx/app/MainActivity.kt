@@ -685,7 +685,8 @@ internal fun MainNav(
                 navArgument("seedTitle") { type = NavType.StringType; nullable = true },
             ),
         ) { entry ->
-            ViewerPage(nav, entry) {
+            // Encore's phone page runs behind the floating bar, as Live TV does.
+            ViewerPage(nav, entry, behindBar = encore && !television) {
             LibraryChannelsScreen(
                 vm = vm,
                 seedItemId = entry.arguments?.getLong("seedId")?.takeIf { it > 0 },
