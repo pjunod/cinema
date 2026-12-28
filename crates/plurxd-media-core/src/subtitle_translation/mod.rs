@@ -53,6 +53,11 @@ pub struct Runtime {
     pub cue_leases: cue_lease::CueLeases,
     operation_cursor: RwLock<Option<String>>,
     candidate_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
+    /// The background lane's own place in the same candidates.
+    finish_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
+    /// Held while the viewer lane waits for or runs a job, so that no finish
+    /// takes the heavy turn between two of a viewer's ranges.
+    viewer_running: tokio::sync::Mutex<()>,
     turn: std::sync::atomic::AtomicUsize,
     maintenance_at: std::sync::atomic::AtomicI64,
 }
@@ -102,6 +107,8 @@ impl Runtime {
             failed_accelerators: std::sync::Mutex::default(),
             operation_cursor: RwLock::new(None),
             candidate_cursor: RwLock::new(None),
+            finish_cursor: RwLock::new(None),
+            viewer_running: tokio::sync::Mutex::new(()),
             turn: std::sync::atomic::AtomicUsize::new(0),
             maintenance_at: std::sync::atomic::AtomicI64::new(0),
             wake: Notify::new(),

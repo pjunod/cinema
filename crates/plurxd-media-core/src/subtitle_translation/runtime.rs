@@ -59,12 +59,9 @@ pub struct Execution<'a> {
 const RATE: i64 = 16_000;
 #[cfg(unix)]
 const MAX_PCM_BYTES: u64 = 4 * 1024 * 1024;
-// Retain both source and resampled clock records for a 40 s window plus
-// 2 s preroll. DTS at 48 kHz emits a frame every 512 samples and already
-// exceeds 1 MiB. Budget up to 96 kHz at that cadence: 42 s × 188 frames/s
-// × 2 filters × about 256 bytes per record fits in 4 MiB.
+/// The decoder writes nothing to stdout; its log is read line by line.
 #[cfg(unix)]
-const MAX_DECODE_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DECODE_STDOUT_BYTES: usize = 64 * 1024;
 
 /// The whole private attempt stays reserved until TempDir has removed it.
 /// Catalog coverage is durable; only these disposable execution files evict.
@@ -177,8 +174,7 @@ fn log_integer(line: &str, key: &str) -> Option<i64> {
 
 /// FFmpeg logs frame records and side-data continuations under the same
 /// ashowinfo instance. Only records beginning with `n:` carry clock evidence.
-/// Select them before the byte cap so metadata cannot displace the window's
-/// final timestamps. Malformed frame records remain selected and fail parsing.
+/// Malformed frame records remain selected and fail parsing.
 #[cfg(unix)]
 fn clock_frame_record(line: &[u8]) -> bool {
     let instance = [
@@ -194,106 +190,134 @@ fn clock_frame_record(line: &[u8]) -> bool {
             .is_some_and(|end| line[end + 2..].starts_with(b"n:"))
 }
 
+/// The clock of one decoded window, read from the decoder's log one line at a
+/// time. A codec with short frames logs far more than is worth keeping
+/// (TrueHD's 40-sample frames make 1,200 records per second of audio at each
+/// filter), and the clock only needs the running totals.
 #[cfg(unix)]
-#[cfg(test)]
-fn observe_clock(log: &[u8], begin: i64, end: i64) -> Result<ClockObservation, StoreError> {
-    observe_source_clock(log, begin, end, 0, 1)
-}
-#[cfg(unix)]
-fn observe_source_clock(
-    log: &[u8],
+struct ClockObserver {
     begin: i64,
     end: i64,
-    audio_start: i64,
     input_tolerance_samples: i64,
-) -> Result<ClockObservation, StoreError> {
-    let log = std::str::from_utf8(log).map_err(|_| failure("decode_failed"))?;
-    let mut raw_first = None;
-    let mut raw_previous: Option<(i64, i64, i64)> = None;
-    let mut raw_samples = 0_i128;
-    let mut anchor = None;
-    let mut next = None;
-    let mut samples = 0_i64;
-    for line in log
-        .lines()
-        .filter(|line| clock_frame_record(line.as_bytes()))
-    {
+    raw_first: Option<i64>,
+    raw_previous: Option<(i64, i64, i64)>,
+    raw_samples: i128,
+    anchor: Option<i64>,
+    next: Option<i64>,
+    samples: i64,
+    /// The first line that refused the window; later lines change nothing.
+    refused: Option<&'static str>,
+}
+
+#[cfg(unix)]
+impl ClockObserver {
+    fn new(begin: i64, end: i64, input_tolerance_samples: i64) -> Self {
+        Self {
+            begin,
+            end,
+            input_tolerance_samples,
+            raw_first: None,
+            raw_previous: None,
+            raw_samples: 0,
+            anchor: None,
+            next: None,
+            samples: 0,
+            refused: None,
+        }
+    }
+
+    fn line(&mut self, line: &[u8]) {
+        if self.refused.is_none() && clock_frame_record(line) {
+            self.refused = self.record(line).err();
+        }
+    }
+
+    fn record(&mut self, line: &[u8]) -> Result<(), &'static str> {
+        const UNSUPPORTED: &str = "source_clock_unsupported";
+        let line = std::str::from_utf8(line).map_err(|_| "decode_failed")?;
         // asettb is explicitly1/16000 before either observed filter. Raw
         // source rate may differ; its pts already uses this declared timebase.
         if line.contains("Parsed_ashowinfo_1 ") {
-            let pts =
-                log_integer(line, " pts:").ok_or_else(|| failure("source_clock_unsupported"))?;
+            let pts = log_integer(line, " pts:").ok_or(UNSUPPORTED)?;
             let count = log_integer(line, " nb_samples:")
                 .filter(|n| (1..=1_000_000).contains(n))
-                .ok_or_else(|| failure("source_clock_unsupported"))?;
+                .ok_or(UNSUPPORTED)?;
             let rate = log_integer(line, " rate:")
                 .filter(|n| (8_000..=384_000).contains(n))
-                .ok_or_else(|| failure("source_clock_unsupported"))?;
+                .ok_or(UNSUPPORTED)?;
             if !(-14_400_000 * 16..=14_400_000 * 16).contains(&pts) {
-                return Err(failure("source_clock_unsupported"));
+                return Err(UNSUPPORTED);
             }
-            let first = *raw_first.get_or_insert(pts);
-            if let Some((previous, previous_count, previous_rate)) = raw_previous {
+            let first = *self.raw_first.get_or_insert(pts);
+            if let Some((previous, previous_count, previous_rate)) = self.raw_previous {
                 let rate_scale = i128::from(rate);
-                let tolerance = i128::from(input_tolerance_samples) * rate_scale;
+                let tolerance = i128::from(self.input_tolerance_samples) * rate_scale;
                 let step = i128::from(pts - previous) * rate_scale;
                 let expected_step = i128::from(previous_count) * i128::from(RATE);
                 let elapsed = i128::from(pts - first) * rate_scale;
-                let expected_elapsed = raw_samples * i128::from(RATE);
+                let expected_elapsed = self.raw_samples * i128::from(RATE);
                 // A coarse container clock can alternate between neighboring
                 // ticks. Bound both the jump and its cumulative error so a run
                 // of individually small gaps cannot drift away from the audio.
                 if rate != previous_rate
                     || step < 0
                     || (step - expected_step).abs() > tolerance
-                    || (input_tolerance_samples > 1
+                    || (self.input_tolerance_samples > 1
                         && (elapsed - expected_elapsed).abs() > tolerance)
                 {
-                    return Err(failure("source_clock_unsupported"));
+                    return Err(UNSUPPORTED);
                 }
             }
-            raw_samples += i128::from(count);
-            raw_previous = Some((pts, count, rate));
+            self.raw_samples += i128::from(count);
+            self.raw_previous = Some((pts, count, rate));
         }
         if !line.contains("Parsed_ashowinfo_4 ") {
-            continue;
+            return Ok(());
         }
-        let pts = log_integer(line, " pts:").ok_or_else(|| failure("source_clock_unsupported"))?;
+        let pts = log_integer(line, " pts:").ok_or(UNSUPPORTED)?;
         let count = log_integer(line, " nb_samples:")
             .filter(|n| *n > 0)
-            .ok_or_else(|| failure("source_clock_unsupported"))?;
+            .ok_or(UNSUPPORTED)?;
         if log_integer(line, " rate:") != Some(RATE)
-            || pts < begin
-            || pts >= end
-            || next.is_some_and(|expected| pts != expected)
+            || pts < self.begin
+            || pts >= self.end
+            || self.next.is_some_and(|expected| pts != expected)
+        {
+            return Err(UNSUPPORTED);
+        }
+        self.anchor.get_or_insert(pts);
+        self.samples = self.samples.checked_add(count).ok_or("decode_failed")?;
+        self.next = Some(pts.checked_add(count).ok_or("decode_failed")?);
+        Ok(())
+    }
+
+    fn finish(&self, audio_start: i64) -> Result<ClockObservation, StoreError> {
+        if let Some(reason) = self.refused {
+            return Err(failure(reason));
+        }
+        let (begin, end) = (self.begin, self.end);
+        let raw_first = self
+            .raw_first
+            .ok_or_else(|| failure("source_clock_unsupported"))?;
+        let anchor = self.anchor.ok_or_else(|| failure("decode_failed"))?;
+        // Never manufacture missing speech by padding an input seek that started
+        // after the requested window. Only the selected stream's verified leading
+        // delay can justify padding; its rational source anchor stays authoritative.
+        // Padding is legitimate only before the selected stream's measured start.
+        // A later input seek overshoot is still refused, as are gaps/overlaps above.
+        let delayed_start = begin < audio_start && (raw_first - audio_start).abs() <= 1;
+        if (raw_first > begin && !delayed_start)
+            || anchor != begin
+            || self.next.is_none_or(|n| n > end)
         {
             return Err(failure("source_clock_unsupported"));
         }
-        anchor.get_or_insert(pts);
-        samples = samples
-            .checked_add(count)
-            .ok_or_else(|| failure("decode_failed"))?;
-        next = Some(
-            pts.checked_add(count)
-                .ok_or_else(|| failure("decode_failed"))?,
-        );
+        Ok(ClockObservation {
+            raw_first_sample: raw_first,
+            anchor_sample: anchor,
+            samples: self.samples,
+        })
     }
-    let raw_first = raw_first.ok_or_else(|| failure("source_clock_unsupported"))?;
-    let anchor = anchor.ok_or_else(|| failure("decode_failed"))?;
-    // Never manufacture missing speech by padding an input seek that started
-    // after the requested window. Only the selected stream's verified leading
-    // delay can justify padding; its rational source anchor stays authoritative.
-    // Padding is legitimate only before the selected stream's measured start.
-    // A later input seek overshoot is still refused, as are gaps/overlaps above.
-    let delayed_start = begin < audio_start && (raw_first - audio_start).abs() <= 1;
-    if (raw_first > begin && !delayed_start) || anchor != begin || next.is_none_or(|n| n > end) {
-        return Err(failure("source_clock_unsupported"));
-    }
-    Ok(ClockObservation {
-        raw_first_sample: raw_first,
-        anchor_sample: anchor,
-        samples,
-    })
 }
 
 #[cfg(unix)]
@@ -1333,12 +1357,23 @@ async fn decode_window(
         Purpose::Range => Duration::from_secs(120),
         Purpose::TranslationSelfTest => Duration::from_secs(30),
     };
-    let decoding = plurx_core::process::bounded::output_command_clean_env_selected_stderr(
+    let clock = Arc::new(std::sync::Mutex::new(ClockObserver::new(
+        begin_sample,
+        end_sample,
+        window.input_tolerance_samples,
+    )));
+    let observed = Arc::clone(&clock);
+    let decoding = plurx_core::process::bounded::output_command_clean_env_folding_stderr_lines(
         &mut decode,
         wall,
-        MAX_DECODE_OUTPUT_BYTES,
+        MAX_DECODE_STDOUT_BYTES,
         plurx_core::process::ChildWork::background("progressive subtitle translation"),
-        clock_frame_record,
+        Box::new(move |line| {
+            observed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .line(line);
+        }),
     );
     tokio::pin!(decoding);
     let source_budget = if matches!(window.purpose, Purpose::Range) {
@@ -1370,13 +1405,10 @@ async fn decode_window(
             decoded.status
         )));
     }
-    let clock = observe_source_clock(
-        &decoded.stderr,
-        begin_sample,
-        end_sample,
-        window.audio_start_samples,
-        window.input_tolerance_samples,
-    )?;
+    let clock = clock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .finish(window.audio_start_samples)?;
     let pcm = plurx_core::fs_secure::open_read_nofollow(&wav)
         .await
         .map_err(|_| failure("decode_failed"))?
@@ -2362,6 +2394,24 @@ mod tests {
         assert!(inference_budget(invalid_core).is_err());
     }
 
+    fn observe_clock(log: &[u8], begin: i64, end: i64) -> Result<ClockObservation, StoreError> {
+        observe_source_clock(log, begin, end, 0, 1)
+    }
+
+    fn observe_source_clock(
+        log: &[u8],
+        begin: i64,
+        end: i64,
+        audio_start: i64,
+        tolerance: i64,
+    ) -> Result<ClockObservation, StoreError> {
+        let mut clock = ClockObserver::new(begin, end, tolerance);
+        for line in log.split_inclusive(|byte| *byte == b'\n') {
+            clock.line(line);
+        }
+        clock.finish(audio_start)
+    }
+
     fn frame(filter: u8, pts: i64, samples: i64) -> String {
         format!(
             "[Parsed_ashowinfo_{filter} @0] n:0 pts:{pts} pts_time:0 fmt:s16 channels:1 rate:16000 nb_samples:{samples}\n"
@@ -2937,17 +2987,30 @@ mod tests {
 
     #[tokio::test]
     async fn actual_multichannel_decoder_keeps_clock_frames_past_side_data_log_budget() {
-        decode_surround_window("eac3", "5.1", "640k").await;
+        decode_surround_window("eac3", "5.1", "640k", 1).await;
     }
 
     #[tokio::test]
     async fn full_dts_surround_window_retains_every_clock_frame() {
         // 512 samples per frame at 48 kHz produce three times as many
         // clock records as E-AC-3, even with all side data filtered out.
-        decode_surround_window("dca", "5.1(side)", "768k").await;
+        decode_surround_window("dca", "5.1(side)", "768k", 1).await;
     }
 
-    async fn decode_surround_window(codec: &str, layout: &str, bitrate: &str) {
+    #[tokio::test]
+    async fn full_truehd_window_reads_a_clock_log_too_long_to_keep() {
+        // 40 samples per frame at 48 kHz: over 100,000 clock records for one
+        // window, more than 10 MiB of log. Matroska's 1 ms clock rounds the
+        // 0.83 ms frames, hence the measured container allowance.
+        decode_surround_window("truehd", "5.1(side)", "0", 33).await;
+    }
+
+    async fn decode_surround_window(
+        codec: &str,
+        layout: &str,
+        bitrate: &str,
+        input_tolerance_samples: i64,
+    ) {
         let root = tempfile::tempdir().expect("owned surround fixture");
         let root = root.path().canonicalize().expect("canonical fixture root");
         let source_path = root.join("surround.mkv");
@@ -2999,7 +3062,7 @@ mod tests {
                 core_end_ms: 37_000,
                 audio_index: 0,
                 audio_start_samples: 0,
-                input_tolerance_samples: 1,
+                input_tolerance_samples,
                 source_end_ms: None,
             },
             &scratch,

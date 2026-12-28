@@ -568,6 +568,35 @@ async fn settings_models_and_options_project_saved_preferences_without_qualifyin
 }
 
 #[tokio::test]
+async fn finishing_starts_nothing_while_a_viewers_job_can_run() {
+    use crate::subtitle_translation::{manager::FinishPass, profile, TEST_WORKER_OBSERVATIONS};
+    let f = fixture().await;
+    let profile_id = profile::selected_profile().id().expect("profile");
+    let pass = || {
+        TEST_WORKER_OBSERVATIONS.scope(
+            vec![json!({"capabilities":[{"status":"verified","profile_id":profile_id}]})],
+            async {
+                crate::subtitle_translation_app::finish_pass(&f.state, &f.state.shutdown)
+                    .await
+                    .expect("finish pass")
+            },
+        )
+    };
+    assert_eq!(pass().await, FinishPass::Idle);
+    let (_, receipt) = seed_operation(&f, "de").await;
+    let job = receipt["job_id"].as_str().expect("preparation job");
+    assert_eq!(pass().await, FinishPass::Blocked);
+    let waiting = f
+        .state
+        .store
+        .background_job(job)
+        .await
+        .expect("job read")
+        .expect("the viewer's job");
+    assert_eq!(waiting.fence, 0, "left for the viewer lane: {waiting:?}");
+}
+
+#[tokio::test]
 async fn create_replays_before_source_or_settings_changes_but_rechecks_current_admin_authority() {
     let f = fixture().await;
     let (request, receipt) = seed_operation(&f, "de").await;

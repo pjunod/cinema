@@ -1179,15 +1179,18 @@ macro_rules! claim_foreground_admission {
 }
 
 /// Per-root and explicit-domain holder caps, plus the unchanged provider
-/// slots. A claimant excludes only its own job's prior fences; other jobs
+/// slots. A claimant excludes its own job's prior fences; other jobs
 /// still count those leases through expiry plus grace, so a reader that may
 /// still be running stays charged while its successor starts (a05011f26).
+/// It also excludes seek-bar picture reads: nobody waits for those, they leave
+/// at their next look once a viewer's job waits, and counted here they would
+/// hold the one slot kept for that job. Maintenance still counts them.
 macro_rules! claim_holder_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key LIKE 'source_io%' AND ",
         claim_source_holders!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')",
-            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")),
+            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND held.work_id LIKE 'scrub-read:%')")),
         ") AND NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key NOT LIKE 'source_io%' AND (SELECT COUNT(*) FROM background_job_reservations held WHERE held.resource_key=required.resource_key AND held.expires_at_ms>json_extract($1,'$.now_ms') AND held.job_id!=background_jobs.id)>=2)") };
 }
