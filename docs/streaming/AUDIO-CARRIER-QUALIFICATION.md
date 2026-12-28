@@ -2,9 +2,9 @@
 
 **Status:** open. Qualified so far: encoded FLAC 7.1 and side 5.1 at 48 kHz on the
 muxed remux and its rolling copy fallback for AVPlayer on tvOS (receipts
-below, effort E-292F8E56AD), and for WebKit on macOS. Only
-the tvOS build and the web player in Safari on macOS declare it, so no other
-player receives it.
+below, effort E-292F8E56AD), for WebKit on macOS, for AVPlayer on iPhone and
+iPad, and for Media3 on Android. The Apple apps, the Android app and the web
+player in Safari on macOS declare it; no other player receives it.
 
 Effort E-7C1CCB6AAD, brief
 [AUDIO-TRANSPORT-PARITY-PLAN.md](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1.
@@ -103,7 +103,7 @@ MSE, mpv/libavformat (version).
 | encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
 | muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at a verified speaker layout | standard 7.1 refused, see below |
-| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build; also WebKit on macOS 27.3.1 (receipt below), declared by the web player in Safari; progressive and other players not run |
+| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build; also WebKit on macOS 27.3.1 (receipt below), declared by the web player in Safari; Media3 1.10.1 on Android, HLS and progressive, and AVPlayer on iOS 26.5 and 27.2 (receipts below), declared by those apps; other players not run |
 | muxed remux | object render, `pcm_s24le` 7.1.4 (`ipcm`) | muxed HLS | TrueHD Atmos heights on a 12+ channel route (plan 3.2, rank 2b) | 48 kHz on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; other players, 9.1.6 and E-AC-3 JOC sources not run |
 
 The encoded companion reuses the split audio writer alongside projected
@@ -146,19 +146,19 @@ only when both hold:
 
 A client that decodes FLAC but declares nothing keeps the lossy ladder, so a
 cell's receipt never extends to a player it did not cover. Today the Apple
-tvOS build and the web player in Safari 27.3 or later on macOS declare
-`5.1(side)` and `7.1` on FLAC (receipts below). iOS, Android, other browsers
-and the Linux player declare none. Media pool
+apps (tvOS, iPhone, iPad), the Android app and the web player in Safari 27.3 or
+later on macOS declare `5.1(side)` and `7.1` on FLAC (receipts below). Other
+browsers and the Linux player declare none. Media pool
 protocol 29 carries the field (`media_pool.rs`, with its rollback note).
 
 The cells name the muxed remux, which both the HLS muxed copy and the
-progressive `stream.mp4` use. The tvOS client sends its claim only with HLS
+progressive `stream.mp4` use. The Apple client sends its claim only with HLS
 session requests and decisions, never on `stream.mp4`, and a request
 without a claim never reaches the lossless rank. Its declaration therefore
 covers exactly the HLS route the receipt ran on. The web player likewise adds
 its layouts only to an HLS create, for native HLS and hls.js. A client that declares a
 layout and also requests progressive audio with its claim needs its own
-progressive receipt first.
+progressive receipt first. Android does, and has one.
 
 ### Receipt: encoded FLAC on the muxed remux, AVPlayer tvOS (2026-12-17)
 
@@ -235,6 +235,50 @@ HEVC and hls.js for H.264. Both were run.
   there too), long play, stereo outputs (they keep the lossy
   answer), iPhone and iPad. An H.264 film with several audio tracks uses split
   audio, which re-encodes to AAC and has no lossless form.
+- **Result:** pass for the player half.
+
+### Receipt: encoded FLAC in Media3 on Android (2026-12-28)
+
+Effort E-7C1CCB6AAD. HLS and progressive fragmented MP4.
+
+- **Player:** Media3 1.10.1 in a test app, on an API 37 arm64 emulator. The FLAC
+  decoder was Android's own (`c2.android.flac.decoder`, 8 channels).
+- **Sources (synthetic, 60 s, HEVC 720p):** `pcm_s24le` 7.1 and TrueHD
+  `5.1(side)`, one tone per channel in turn over independent noise. FFmpeg 9.1
+  encoded them with the server's FLAC arguments.
+- **First run failed.** A fragmented MP4 states no sample size, so the decoder
+  kept its 32 KiB input buffer. A 7.1 block was 64 KB and a 5.1 block 48 KB:
+  `InsufficientCapacityException`. The app's sound renderer now sizes the buffer
+  from the FLAC header (`flacMaxInputSize`).
+- **Samples:** with that, all four streams played to the end. Every decoded sample
+  equals the source's top 16 bits, on its own channel. Android's decoder gives
+  16-bit sound unless asked for float, which the app does not ask for, so the
+  low 8 bits do not reach the output. FFmpeg's HLS muxer placed the first block
+  before zero and Media3 skipped it; the progressive stream lost nothing.
+- **Seeks:** three on HLS at each layout, exact, 0.03 to 0.11 s. A progressive
+  seek is a new request, as in the app.
+- **Output:** channel masks 7.1 surround and 5.1. The emulator folded both to
+  stereo; the recorded output had every 7.1 channel, LFE included, on its side.
+- **Not covered:** a physical television or receiver (declined, A-62081754),
+  tunnelled playback, a vendor's own FLAC decoder, segments from plurxd, long
+  play. The app claims no more channels than the device's decoders report.
+- **Result:** pass for the player half.
+
+### Receipt: encoded FLAC on iPhone and iPad (2026-12-28)
+
+Effort E-7C1CCB6AAD. Muxed HLS, the only route the Apple client claims it on.
+
+- **Player:** AVPlayer in the iPhone 17 Pro (iOS 27.2 and 26.5) and iPad Pro
+  11-inch (iPadOS 27.2) simulators, with the same media as the Android receipt.
+- **Playback:** both layouts reported `fLaC` at 8 and 6 channels, played at normal
+  speed and did three exact seeks (41.3, 9.7 and 50.2 s) in 0.06 to 0.09 s, with no
+  stalls and no errors.
+- **Samples:** `AVAssetReader` returned all 2,880,000 frames equal to the source at
+  24 bits, with every channel in place.
+- **Not covered:** a physical iPhone or iPad (declined, A-62081754). The simulator
+  uses the Mac's decoders. The physical Apple TV receipt above ran the same player
+  on the same family of chip. The fold to stereo or to spatial headphones was not
+  recorded.
 - **Result:** pass for the player half.
 
 ### Receipt: encoded FLAC on the rolling copy fallback, AVPlayer tvOS (2026-12-26)
