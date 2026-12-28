@@ -605,15 +605,16 @@ file limit and the shader cache were checked on Iris Xe through a harness
   (`subtitle_translation_app/worker.rs`): scheduling and viewer work in one;
   finishes, text finishes, model operations and retirement in the other. A
   waiting viewer registers at once, and the running finish stops within its
-  250 ms capacity look. The finish starts nothing while a viewer's job
-  runs or can run, or while a watched text translation keeps asking for turns,
-  and its interrupted range runs again later.
+  250 ms capacity look. A speech finish does not start
+  while a viewer's job runs or can run, or while a watched text translation
+  keeps asking for turns. Its interrupted range runs again later. A viewer's
+  job that playback of its own title holds back does not stop a finish.
 - **A refused finish retried every second**, taking and releasing the heavy
   turn each time. It now waits five seconds when a disk reader is what it lacks.
 - **Seek-bar pictures held the viewer's disk slot.** A one-reader disk has one
   slot for maintenance and one for viewers. A `scrub-read` lease leaves when a
-  viewer's job waits, but the job's claim counted it and was refused. The claim
-  no longer does; maintenance still counts it.
+  viewer's job waits, but the job's claim counted it and was refused. A
+  claim for a viewer no longer does; other claims still count it.
 - **TrueHD titles always failed.** The source clock is read from two ffmpeg log
   lines per frame. TrueHD frames are 40 samples, so one 40 s window logs
   17.8 MB, and the daemon kept at most 4 MiB. It now reads the log as it

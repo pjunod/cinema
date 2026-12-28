@@ -3,7 +3,8 @@ use super::{artifacts, profile, runtime, Manager, StoreError, TranslationQuery, 
 use crate::background_jobs::{ActiveBackgroundJob, JobFence};
 use plurx_core::store::{
     background_jobs::{
-        CandidateQuery, ClaimJob, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
+        CandidateQuery, ClaimBlock, ClaimJob, EnqueueJob, JobKind, JobPayload, JobRequest,
+        JobSettlement,
     },
     subtitle_translation::{RangeRecipe, SourceProofKind, SourceRevision, TranslationProfile},
     subtitle_translation_mutation::{TranslationAction, TranslationMutation},
@@ -686,6 +687,7 @@ pub(super) async fn schedule_operations(
     }
     if let Some((recipe, preparation_job, revision)) = finish {
         queue_range(state, recipe, preparation_job, revision, 0).await?;
+        state.worker.models.translation.background_wake.notify_one();
     }
     Ok(demanded)
 }
@@ -1239,6 +1241,9 @@ pub async fn worker_pass(
         else {
             continue;
         };
+        if !may_ask_for_a_turn(reader_block(state, &candidate, &source).await?) {
+            continue;
+        }
         let _running = state.worker.models.translation.viewer_running.lock().await;
         let waited = std::time::Instant::now();
         let admission = state
@@ -1311,7 +1316,7 @@ pub async fn finish_pass(
     state: &Manager<'_>,
     shutdown: &CancellationToken,
 ) -> Result<FinishPass, StoreError> {
-    if viewer_is_running(state) {
+    if state.worker.models.translation.viewer_is_running() {
         return Ok(FinishPass::Blocked);
     }
     let authority = Arc::clone(&state.worker.authority);
@@ -1323,19 +1328,9 @@ pub async fn finish_pass(
         else {
             continue;
         };
-        let block = state
-            .worker
-            .store
-            .claim_verdict(
-                &candidate.id,
-                source.kind(),
-                state.worker.node_id,
-                crate::clock::clock_ms(),
-            )
-            .await?
-            .and_then(|v| v.block);
+        let block = reader_block(state, &candidate, &source).await?;
         match demand {
-            SpeechDemand::Viewer if block.is_none() => return Ok(FinishPass::Blocked),
+            SpeechDemand::Viewer if may_ask_for_a_turn(block) => return Ok(FinishPass::Blocked),
             SpeechDemand::Viewer => {}
             SpeechDemand::Finish => {
                 if block.is_some() {
@@ -1358,25 +1353,37 @@ pub async fn finish_pass(
     finish_on_heavy_turn(state, shutdown, &authority, candidate).await
 }
 
-/// Whether the viewer lane waits for or runs a job right now.
-fn viewer_is_running(state: &Manager<'_>) -> bool {
-    state
+/// What refuses this job's claim now, by this node's own copy of the store.
+async fn reader_block(
+    state: &Manager<'_>,
+    candidate: &plurx_core::store::background_jobs::BackgroundJob,
+    source: &JobPayload,
+) -> Result<Option<ClaimBlock>, StoreError> {
+    Ok(state
         .worker
-        .models
-        .translation
-        .viewer_running
-        .try_lock()
-        .is_err()
+        .store
+        .claim_verdict(
+            &candidate.id,
+            source.kind(),
+            state.worker.node_id,
+            crate::clock::clock_ms(),
+        )
+        .await?
+        .and_then(|verdict| verdict.block))
+}
+
+/// Whether a viewer's job with this block asks for the heavy turn, which stops
+/// the background work that has it. A full disk is no reason to hold back: the
+/// reader may be that very work. Any other block would refuse the job after
+/// the work had stopped for it, again at every pass.
+fn may_ask_for_a_turn(block: Option<ClaimBlock>) -> bool {
+    matches!(block, None | Some(ClaimBlock::SourceHolders))
 }
 
 /// Keep the first reader-blocked finish in the heavy FIFO if nothing
 /// else can run. The current heavy owner may release that very reader.
 /// Admission is always checked again after the wait.
-fn consider_finish<T>(
-    choice: &mut Option<(bool, T)>,
-    candidate: T,
-    block: Option<plurx_core::store::background_jobs::ClaimBlock>,
-) {
+fn consider_finish<T>(choice: &mut Option<(bool, T)>, candidate: T, block: Option<ClaimBlock>) {
     use plurx_core::store::background_jobs::ClaimBlock;
     match block {
         None => *choice = Some((true, candidate)),
@@ -1488,7 +1495,8 @@ async fn finish_on_heavy_turn(
         );
         return Ok(FinishPass::Ran);
     };
-    if matches!(demand, SpeechDemand::Viewer) || viewer_is_running(state) {
+    if matches!(demand, SpeechDemand::Viewer) || state.worker.models.translation.viewer_is_running()
+    {
         // Its viewer came back during the wait and the viewer lane runs it,
         // or another viewer's job took the lane.
         return Ok(FinishPass::Blocked);
@@ -2081,6 +2089,18 @@ mod tests {
         assert!(!demand_wants(&b, 0, 30000));
         assert!(demand_wants(&b, 4, 30000));
         assert!([&a, &b].iter().any(|d| demand_wants(d, 0, 30000)));
+    }
+
+    #[test]
+    fn a_viewers_job_stops_background_work_only_when_that_can_help() {
+        for block in ClaimBlock::ALL {
+            assert_eq!(
+                may_ask_for_a_turn(Some(block)),
+                block == ClaimBlock::SourceHolders,
+                "{block:?}"
+            );
+        }
+        assert!(may_ask_for_a_turn(None));
     }
 
     /// Why finishing has a lane of its own: a viewer who asks while a finish

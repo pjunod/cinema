@@ -160,8 +160,8 @@ boundary; their current check results live on the pull request.
    on a full root a viewer's own index job no longer waits up to 90 s on its
    own ghost. The old row is not deleted and keeps charging every other claim
    until its grace, so the orphan-reader protection is unchanged. The holder
-   count (not the maintenance count) also leaves out `scrub-read` leases: they
-   leave once a viewer's job waits, so they cannot hold its slot. No trigger,
+   count of a job a viewer waits for also leaves out `scrub-read` leases: they
+   leave once it waits, so they cannot hold its slot. No trigger,
    no migration, and no "same node, different boot" shortcut.
 7. **Retention.** Besides the two triggers, the Rust `MAINTENANCE_SQL` and the
    `ENQUEUE_SQL` queue-full check also lose the custody clause (v85/v86 text).

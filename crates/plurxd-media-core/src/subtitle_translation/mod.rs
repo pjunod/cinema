@@ -46,7 +46,11 @@ pub struct Runtime {
     /// model. The retried job runs on the CPU engine until the model is
     /// verified again, or until the CPU engine reproduces the failure.
     failed_accelerators: std::sync::Mutex<FailedAccelerators>,
+    /// Wakes the viewer lane, which also schedules.
     pub wake: Notify,
+    /// Wakes the background lane: a finish range or a text model operation
+    /// was queued.
+    pub background_wake: Notify,
     /// Time to first cue of this boot's viewer work, audio and text.
     pub ttfc: ttfc::Ttfc,
     /// Cue read leases this node holds, reused across a viewer's polls.
@@ -56,7 +60,7 @@ pub struct Runtime {
     /// The background lane's own place in the same candidates.
     finish_cursor: RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
     /// Held while the viewer lane waits for or runs a job, so that no finish
-    /// takes the heavy turn between two of a viewer's ranges.
+    /// queues behind it and takes the heavy turn the moment it ends.
     viewer_running: tokio::sync::Mutex<()>,
     turn: std::sync::atomic::AtomicUsize,
     maintenance_at: std::sync::atomic::AtomicI64,
@@ -94,6 +98,11 @@ pub(crate) fn recognizer_stage_error(
 }
 
 impl Runtime {
+    /// Whether the viewer lane waits for or runs a job right now.
+    pub(crate) fn viewer_is_running(&self) -> bool {
+        self.viewer_running.try_lock().is_err()
+    }
+
     pub fn try_borrow_read_preparation_slot(&self) -> Option<ReadPreparationSlot> {
         self.reads.try_borrow_slot()
     }
@@ -112,6 +121,7 @@ impl Runtime {
             turn: std::sync::atomic::AtomicUsize::new(0),
             maintenance_at: std::sync::atomic::AtomicI64::new(0),
             wake: Notify::new(),
+            background_wake: Notify::new(),
             ttfc: ttfc::Ttfc::default(),
             cue_leases: cue_lease::CueLeases::default(),
         }

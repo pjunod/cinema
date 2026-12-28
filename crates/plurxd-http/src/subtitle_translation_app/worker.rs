@@ -94,6 +94,11 @@ async fn background_lane(state: &AppState, shutdown: &CancellationToken) {
                 FinishPass::Blocked
             }
         };
+        let translation = &state.subtitle_models.translation;
+        if finish == FinishPass::Ran {
+            // The viewer lane schedules the title's next range.
+            translation.wake.notify_one();
+        }
         let translating_text = text_pass(state, Lane::Background, shutdown).await;
         if tokio::time::Instant::now() >= slow_due {
             if let Err(error) = boxed_worker_pass(|| model_pass(state, shutdown)).await {
@@ -115,6 +120,7 @@ async fn background_lane(state: &AppState, shutdown: &CancellationToken) {
         );
         tokio::select! {
             () = shutdown.cancelled() => return,
+            () = translation.background_wake.notified() => {}
             () = tokio::time::sleep(pause) => {}
         }
     }
@@ -141,7 +147,8 @@ const PASS_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Wait between background passes: a second after work, so a title keeps
 /// moving; five while a finish waits for a disk reader, which nothing here
-/// can hurry; otherwise until the model pass is due.
+/// can hurry; otherwise until the model pass is due. Newly queued work ends
+/// the wait (`background_wake`).
 fn background_pause(finish: FinishPass, translating_text: bool, slow: Duration) -> Duration {
     let wanted = match finish {
         FinishPass::Ran => Duration::from_secs(1),

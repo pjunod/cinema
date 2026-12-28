@@ -390,6 +390,24 @@ async fn scenario(root: &Path) {
             admitted.outcome
         );
     }
+    // Beside two viewers' jobs on a two-reader disk the pictures are the only
+    // background reader, but the disk is full for more maintenance.
+    pair.raw("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('jobs.source_readers_per_root','2',1)")
+        .await;
+    pair.raw("DELETE FROM source_leases WHERE owner_kind='job'")
+        .await;
+    for file in [24, 25] {
+        let live = pair.job(file).await;
+        pair.raw(&format!(
+            "UPDATE background_job_waiters SET consumer_kind='playback_fragment', deadline_ms=NULL WHERE job_id='{live}'"
+        ))
+        .await;
+        pair.hold_source(&live).await;
+    }
+    pair.assert_blocked(&claim(&job, 0, fragment), ClaimBlock::SourceHolders)
+        .await;
+    pair.raw("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES('jobs.source_readers_per_root','1',1)")
+        .await;
     pair.raw("DELETE FROM source_leases WHERE owner_kind='lease'")
         .await;
 

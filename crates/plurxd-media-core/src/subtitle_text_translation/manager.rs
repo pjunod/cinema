@@ -540,7 +540,9 @@ pub async fn worker_pass(
             Some(_) => viewer_waiting(state, &candidate.id).await?,
             None => false,
         };
-        if viewer != (lane == Lane::Viewer) {
+        if viewer != (lane == Lane::Viewer)
+            || (!viewer && file_id.is_some() && state.local.models.translation.viewer_is_running())
+        {
             continue;
         }
         let ttfc = &state.local.models.translation.ttfc;
