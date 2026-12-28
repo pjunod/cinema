@@ -92,6 +92,8 @@ class SharedTitlePageTest {
         var position: Long = 0, var watched: Boolean = false, val runtime: Long = 3_120_000, val year: Int? = null, val overview: String? = null, val genre: String = "Drama",
         /** Language and channels of each audio track. */
         val audio: List<Pair<String, Int>> = listOf("en" to 6), val files: Int = 1,
+        /** The series as the server itself names it on an episode; older ones send nothing. */
+        val show: String? = null,
     )
 
     private val names = listOf("Neap Tide", "The Pilot's Wife", "Night Pilot", "The Crossing", "Low Water", "The Ledger", "Slack Tide", "Breakwater")
@@ -102,6 +104,9 @@ class SharedTitlePageTest {
         Title("10", "show", "Harbor Lights", year = 2024),
         Title("11", "season", "Season 1", parent = "10", number = 1), Title("12", "season", "Season 2", parent = "10", number = 2),
         Title("111", "episode", "Landfall", parent = "11", number = 1, season = 1, watched = true),
+        // Episodes whose season cannot be read: only their own answer can name the series.
+        Title("131", "episode", "Ebb", parent = "99", number = 1, season = 3, show = "Harbor Lights"),
+        Title("132", "episode", "Flood", parent = "99", number = 2, season = 3),
     ) + names.mapIndexed { at, name ->
         Title("${121 + at}", "episode", name, parent = "12", number = at + 1, season = 2, watched = at < 3, position = if (at == 3) 1_680_000 else 0, year = 2024,
             overview = "The ferry strike strands Mara on the wrong side of the bay the night the harbor ledger goes missing. Ansel bargains with the pilots for one crossing.")
@@ -141,7 +146,7 @@ class SharedTitlePageTest {
     }
 
     private fun detail(title: Title) = buildJsonObject {
-        put("item", JsonObject(wire(title) - "watch" + ("presentation" to buildJsonObject { put("runtime_ms", title.runtime) })))
+        put("item", JsonObject(wire(title) - "watch" + ("presentation" to buildJsonObject { put("runtime_ms", title.runtime) }) + listOfNotNull(title.show?.let { "show_title" to kotlinx.serialization.json.JsonPrimitive(it) })))
         val plays = title.kind == "movie" || title.kind == "episode"
         put("files", buildJsonArray {
             if (plays) fileIds(title).forEachIndexed { at, file ->
@@ -302,6 +307,19 @@ class SharedTitlePageTest {
         rig.press(Key.Enter)
         until("the page is whole again") { rig.shows("Resume") }
         assertEquals(emptyList<String>(), decisions)
+    }
+
+    @Test fun anEpisodeWhoseSeasonCannotBeReadIsStillHeadedByItsSeries() {
+        app()
+        open("131")
+        awaits("Harbor Lights")
+    }
+
+    @Test fun anEpisodeNoServerNamesASeriesForIsHeadedByItsOwnName() {
+        app()
+        open("132")
+        awaits("Flood")
+        assertFalse(rig.shows("Harbor Lights"))
     }
 
     @Test fun chosenTracksAndVersionReachTheStart() {

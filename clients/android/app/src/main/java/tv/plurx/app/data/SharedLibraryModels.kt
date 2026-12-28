@@ -43,6 +43,8 @@ internal data class SharedItemPresentation(val runtime_ms: Long? = null, val air
 internal data class SharedLibraryItem(val source: String, val reference: SharedPlaybackReference, val parent: SharedPlaybackReference? = null,
     val title: String, val kind: String, val year: Int? = null, val overview: String? = null, val genres: List<String> = emptyList(),
     val season_number: Int? = null, val episode_number: Int? = null,
+    /** An episode's series, on Continue Watching and item detail only; absent when that server cannot say. */
+    val show_title: String? = null,
     val art: List<SharedArtworkDescriptor>? = null, val poster_url: String? = null, val backdrop_url: String? = null,
     /** Every item of a current server; absent from older ones. */
     val sort_title: String? = null,

@@ -136,12 +136,65 @@ class EncoreSharedHomeTest {
         assertTrue(rig.shows("Northfield"))
     }
 
+    private fun lowWater(show: String?, watchedAt: Long = 900) =
+        SharedServers.Title("4", "Low Water", watchedAt = watchedAt, season = 2, episode = 4, show = show)
+
+    private fun says(text: String) = compose.onAllNodes(hasText(text, substring = true), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+
+    @Test fun aSharedEpisodeInTheRowAndTheBandReadsAsALocalOne() {
+        servers["Juniper"].continuing = listOf(lowWater("Harbor Lights"))
+        home()
+        arrive()
+        rig.press(Key.DirectionDown)
+        assertTrue(rig.focused, rig.focused.startsWith("Harbor Lights"))
+        assertTrue(says("S2 · E4 · Low Water"))
+        assertTrue(says("S2 · E4 · " + encoreRemaining(tide)))
+    }
+
+    @Test fun aSharedEpisodeWithNoSeriesNameReadsAsItDid() {
+        servers["Juniper"].continuing = listOf(lowWater(null))
+        home()
+        arrive()
+        rig.press(Key.DirectionDown)
+        assertTrue(rig.focused, rig.focused.startsWith("Low Water"))
+        assertTrue(says("S2 · E4 · " + encoreRemaining(tide)))
+        assertFalse(says("S2 · E4 · Low Water"))
+        assertFalse(says("Harbor Lights"))
+    }
+
+    @Test @Config(qualifiers = "w412dp-h892dp-port-xhdpi") fun aPhonesFeaturedEpisodeIsHeadedByItsSeries() {
+        SharedTitles.signIn()
+        servers["Juniper"].continuing = listOf(lowWater("Harbor Lights"))
+        val vm = rig.viewModel { name, _ -> error(name) }
+        rig.home(vm, HomeState(loading = false, hubsLanded = true, hubs = Hubs(continue_watching = listOf(own(1, "Northfield", 300))), sharedContinue = read()))
+        rig.host(touch = true) { HomeScreen(vm, onOpenItem = {}, onOpenCollection = { _, _ -> }, onSearch = {}, onOpenDownloads = {}, onOpenSettings = {}) }
+        assertTrue(says("Harbor Lights"))
+        assertTrue(says("S2 · E4 · "))
+    }
+
+    @Test fun aSharedEpisodeKeepsItsSeriesWhenHomeIsReadAgain() {
+        servers["Juniper"].continuing = listOf(lowWater("Harbor Lights", watchedAt = 200))
+        companionHomeOf()
+        servers["Juniper"].continuing = listOf(lowWater("Harbor Lights", watchedAt = 500))
+        compose.runOnIdle { vm.sharedTitleStopped(tv.plurx.app.player.SharedPlayerController(compose.activity, vm)) }
+        compose.waitUntil(10_000) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            tide.watch?.updated_at == 500L
+        }
+        rig.settle()
+        assertTrue(rig.shows("Harbor Lights"))
+    }
+
     private val companion = RemoteNavigationCoordinator().apply { enter("page", "home") { false }; viewport = Rect(0f, 0f, 10_000f, 10_000f) }
     private val opened = mutableListOf<Long>()
 
     private fun companionHome() {
-        SharedTitles.signIn()
         servers["Juniper"].continuing = listOf(SharedServers.Title("1", "The Long Tide", watchedAt = 200))
+        companionHomeOf()
+    }
+
+    private fun companionHomeOf() {
+        SharedTitles.signIn()
         val vm = rig.viewModel { name, _ -> error(name) }
         vm.sharedClient = { SharedLibraryClient.forTest(servers.transport) }
         val local = listOf(own(1, "Northfield", 300), own(2, "Lanterns", 100))

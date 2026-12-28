@@ -111,6 +111,20 @@ class SharedItemsTest {
         assertEquals(detail.item.watch, row.watch)
     }
 
+    @Test fun anEpisodesSeriesIsNamedWhenItsServerNamesItAndStaysOnItsCard() {
+        val named = SharedTitles.detail("42", kind = "episode", watch = SharedTitles.watch(1_500_000)) { put("show_title", "Harbor Lights") }
+        assertEquals("Harbor Lights", named.asItemDetail("Juniper").item.show_title)
+        val row = SharedContinueEntry(named.item, checkNotNull(named.watch)).asItem("Juniper")
+        assertEquals("Harbor Lights", row.show_title)
+        // A season's list does not name it: the list's row is as sent, the card keeps the name.
+        val listed = SharedTitles.item("42", kind = "episode").asItem("Juniper")
+        assertNull(listed.show_title)
+        assertEquals("Harbor Lights", SharedItems.card(listed.id)?.show_title)
+        // An older server sends nothing, and an empty name is no name.
+        assertNull(SharedTitles.item("43", kind = "episode").asItem("Juniper").show_title)
+        assertNull(SharedTitles.item("44", kind = "episode") { put("show_title", " ") }.asItem("Juniper").show_title)
+    }
+
     @Test fun onlyWhatWorksForASharedTitleIsOffered() {
         for (kind in listOf("movie", "show", "season", "episode")) {
             val shared = SharedTitles.item("42", kind).asItem("Juniper").capabilities

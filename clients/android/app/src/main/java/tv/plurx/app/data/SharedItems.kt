@@ -103,7 +103,9 @@ internal object SharedItems {
             val known = current()
             require(artwork.generation == owner?.generation && !owner?.token.isNullOrEmpty()) { "The account changed" }
             check(known[card.id].let { it == null || it.link.reference == link.reference })
-            known[card.id] = Entry(link, card)
+            // A season's list does not name the series: the card keeps what it knew.
+            val show = card.show_title ?: known[card.id]?.card?.show_title
+            known[card.id] = Entry(link, card.copy(show_title = show))
             parent?.let { known.putIfAbsent(id(it.reference), Entry(it, null)) }
         }
     }
@@ -182,6 +184,7 @@ internal fun SharedLibraryItem.asItem(
         overview = overview,
         season_number = season_number,
         episode_number = episode_number,
+        show_title = show_title?.takeIf { it.isNotBlank() },
         air_date = presentation?.air_date,
         tags = genres,
         runtime_ms = presentation?.runtime_ms,
