@@ -104,6 +104,7 @@ enum Op {
     Keep,
     Remove,
     Issue,
+    Reshare,
     Status,
     Discard,
     AcceptKey,
@@ -118,7 +119,7 @@ impl Op {
     fn interval(self) -> Option<Duration> {
         match self {
             Op::Join | Op::Keep | Op::Remove => Some(REQUEST_INTERVAL),
-            Op::Issue | Op::Discard | Op::Accept => Some(OWNER_INTERVAL),
+            Op::Issue | Op::Reshare | Op::Discard | Op::Accept => Some(OWNER_INTERVAL),
             // No Tailscale call, and only a member's own last keys are kept.
             Op::AcceptKey => None,
             Op::Status | Op::Node => None,
@@ -129,7 +130,7 @@ impl Op {
         match self {
             Op::Join | Op::Keep | Op::Remove | Op::Discard | Op::Accept | Op::AcceptKey => 4 * 1024,
             Op::Node => 16 * 1024,
-            Op::Issue => 32 * 1024,
+            Op::Issue | Op::Reshare => 32 * 1024,
             Op::Status => 512 * 1024,
         }
     }
@@ -234,6 +235,10 @@ struct Envelope {
 const JOIN_KEY: Envelope = Envelope {
     info: b"plurx sharing own-node join key v1",
     max: 2048,
+};
+const RESHARE: Envelope = Envelope {
+    info: b"plurx sharing member device links v1",
+    max: 24 * 1024,
 };
 const INVITATION: Envelope = Envelope {
     info: b"plurx sharing member invitation v1",
@@ -512,6 +517,8 @@ fn reply_code(body: &[u8]) -> &'static str {
         "sharing_network_not_stranded",
         "sharing_invalid_request",
         "sharing_not_found",
+        "sharing_endpoints_unavailable",
+        "sharing_generation_conflict",
     ];
     KNOWN
         .iter()
@@ -623,6 +630,33 @@ pub(crate) async fn issue(state: &AppState, holder: &str, invite: &Invitation) -
         serde_json::from_slice(&body).map_err(|_| "sharing_network_invalid_response")?;
     let combined = opener.open(&INVITATION, &reply, &state.node_id, &holder)?;
     combine(invite, &combined)
+}
+
+/// Have `holder` share the current devices with an existing recipient.
+pub(crate) async fn reshare(
+    state: &AppState,
+    holder: &str,
+    invitation: uuid::Uuid,
+) -> Result<crate::sharing_network::Reshared> {
+    let opener = Opener::new()?;
+    let request = Request {
+        public_key: Some(STANDARD.encode(&opener.public)),
+        invitation_id: Some(invitation),
+        ..Request::new(Op::Reshare)
+    };
+    let reply = ask(state, Some(holder), &request, TIMEOUT, HOLDER_UNREACHABLE).await;
+    forget_status(state).await;
+    let (holder, body) = reply?;
+    let reply: Sealed =
+        serde_json::from_slice(&body).map_err(|_| "sharing_network_invalid_response")?;
+    let links = opener.open(&RESHARE, &reply, &state.node_id, &holder)?;
+    let links: crate::sharing_network::Reshared =
+        serde_json::from_str(links.expose()).map_err(|_| "sharing_network_invalid_response")?;
+    for link in &links.shares {
+        plurx_core::sharing::validate_network_invite_url(&link.invite_url)
+            .map_err(|_| "sharing_network_invalid_response")?;
+    }
+    Ok(links)
 }
 
 /// Have `holder` forget one stranded record.
@@ -1048,6 +1082,31 @@ async fn act(state: &AppState, member: &str, body: &[u8]) -> (StatusCode, Value)
                 Err(code) => refusal(StatusCode::INTERNAL_SERVER_ERROR, code),
             }
         }
+        Op::Reshare => {
+            // Checked first: links made for a key that cannot be sealed to
+            // would replace the recipient's and then be lost.
+            let Some(public) = request.public_key.as_deref().and_then(member_public_key) else {
+                return refusal(StatusCode::BAD_REQUEST, "sharing_handoff_invalid_request");
+            };
+            let invitation = request.invitation_id.unwrap_or_default();
+            let links = match crate::sharing_network::reshare_here(state, invitation).await {
+                Ok(links) => links,
+                Err(code) => return refusal(failure_status(code), code),
+            };
+            let links = match serde_json::to_string(&links) {
+                Ok(links) => Secret::from_cleartext(links),
+                Err(_) => {
+                    return refusal(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "sharing_handoff_crypto_failed",
+                    )
+                }
+            };
+            match seal(&RESHARE, &links, &public, member, &state.node_id) {
+                Ok(sealed) => (StatusCode::OK, json!(sealed)),
+                Err(code) => refusal(StatusCode::INTERNAL_SERVER_ERROR, code),
+            }
+        }
         Op::Discard => {
             let invitation = request.invitation_id.unwrap_or_default();
             match crate::sharing_network::discard_here(state, invitation).await {
@@ -1156,6 +1215,7 @@ impl Request {
             Op::Join => named == (Some(true), None, None, false),
             Op::Keep | Op::Remove => named == (None, Some(true), None, false),
             Op::Issue => named == (Some(true), None, Some(true), false),
+            Op::Reshare => named == (Some(true), None, None, true),
             Op::Discard => named == (None, None, None, true),
             Op::Accept => named == (Some(true), None, None, true),
             Op::Status | Op::Node | Op::AcceptKey => named == (None, None, None, false),

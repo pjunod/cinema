@@ -45,8 +45,9 @@ and the player says so out loud in `/decision`.
 Copied HEVC normally requires a complete original-header proof showing one
 unchanged VPS/SPS/PPS configuration, bound to the source held by VOD. Removing
 changed headers can alter decoded colors even though the video is copied.
-Unverified or changing configurations return typed errors instead of falling
-back to rolling copy. Progressive and rolling HEVC copy are unverified routes.
+An unverified or changing configuration is a typed refusal of the indexed copy;
+the start then falls back to the rolling copy unless it is index-only or live
+recovery is off. Progressive and rolling HEVC copy are unverified routes.
 
 Settings → Developer → **Enable HEVC copy** provides an unrestricted
 **Enable unverified HEVC copy** override. Readiness is advisory and never

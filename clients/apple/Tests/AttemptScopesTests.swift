@@ -129,6 +129,7 @@ final class AttemptScopesTests: XCTestCase {
         .autoCatalogRefresh: [.lifecycle, .viewerAction],
         .autoMissingCostCatalogRefresh: [.lifecycle, .viewerAction],
         .autoQualityOffer: [.lifecycle, .viewerAction],
+        .autoStepDownReopen: [.lifecycle, .viewerAction],
         // Rollback keeps the viewer's newer transport intent, so it answers
         // to the title, the attachment and a seek, never to a Pause.
         .preparedPipelineRollback: [.lifecycle, .open, .seek],
@@ -260,6 +261,7 @@ final class AttemptScopesTests: XCTestCase {
             .autoCatalogRefresh: .lifecycle,
             .autoMissingCostCatalogRefresh: .lifecycle,
             .autoQualityOffer: .lifecycle,
+            .autoStepDownReopen: .viewerAction,
             .preparedPipelineRollback: .lifecycle,
             .preparedCommit: .viewerAction,
             .retainedQualityRestart: .viewerAction,

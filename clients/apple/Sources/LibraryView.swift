@@ -38,6 +38,10 @@ struct LibraryView: View {
     @State private var contentBookmark: String?
     @State private var toolbarReturn: String?
     @State private var contentOwnedFocus = false
+    #if os(tvOS)
+    @State private var toolbarFocus: String?
+    @State private var titleFocused = false
+    #endif
     @State private var preparingJump = false
     @State private var jumpGroups: [LibraryGroup] = []
     @State private var searchNonce = UUID()
@@ -186,9 +190,23 @@ struct LibraryView: View {
             }
             .onChange(of: rows) { _, _ in updateRemoteOrder() }
             .onChange(of: gridColumns) { _, _ in updateRemoteOrder() }
+            #if os(tvOS)
+            // Rows shows its titles after the page has taken focus, so the
+            // platform had already started on View. Encore arrives by itself.
+            .modifier(ArrivalFocus(landing: toolbarFocus, inContent: titleFocused || encoreTV, ready: !visibleItems.isEmpty) {
+                guard let key = contentBookmark ?? visibleItems.first.map({ "item:\($0.id)" }) else { return false }
+                updateRemoteOrder()
+                return remoteNavigation.focusControl(scope: remoteScope, key: key)
+            })
+            #endif
             .onRemoteFocusChange(remoteNavigation) {
-                guard remoteNavigation.activeScope == remoteScope,
-                      let key = remoteNavigation.focusedKey else { return }
+                guard remoteNavigation.activeScope == remoteScope else { return }
+                #if os(tvOS)
+                // Also when nothing here holds focus, such as on the rail.
+                titleFocused = remoteNavigation.focusedKey?.hasPrefix("item:") == true
+                toolbarFocus = titleFocused ? nil : remoteNavigation.focusedKey
+                #endif
+                guard let key = remoteNavigation.focusedKey else { return }
                 contentOwnedFocus = key.hasPrefix("item:")
                 guard key.hasPrefix("item:"),
                       let id = Int(key.dropFirst(5)) else { return }
@@ -258,8 +276,12 @@ struct LibraryView: View {
                             .padding(.top, EncoreTVBrowseMetrics.contentGap)
                             .padding(.bottom, 60)
                     } else {
-                    tvPreamble
-                    stateContent.padding(.bottom, 36)
+                        // Around the preamble too: Back on Clear filters or Retry
+                        // left the library.
+                        VStack(alignment: .leading, spacing: 12) {
+                            tvPreamble
+                            stateContent.padding(.bottom, 36)
+                        }
                         .remoteContentBack(to: "library:view") {
                             // Where Back left the content; Down returns there.
                             toolbarReturn = contentBookmark
