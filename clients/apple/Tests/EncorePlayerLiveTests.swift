@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import plurx
 
@@ -144,6 +145,41 @@ final class EncoreSharedPlayerTests: XCTestCase {
         XCTAssertEqual(phase(started: false, attached: false, dry: true), .starting)
         XCTAssertEqual(phase(ended: true, dry: true), .over)
     }
+
+    #if os(tvOS)
+    /// The shade hangs behind controls that stay in the safe area, as both
+    /// players place it. The iPhone and iPad players draw no such shade.
+    func testTheShadeUnderTheControlsReachesTheScreenEdge() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.windowLevel = .alert + 1
+        window.rootViewController = UIHostingController(rootView: ZStack {
+            Color.white.ignoresSafeArea()
+            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(alignment: .bottom) { PlayerControlsScrim() }
+        }.environment(\.encoreLayout, true))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        RunLoop.main.run(until: Date().addingTimeInterval(1))
+        XCTAssertGreaterThan(window.safeAreaInsets.bottom, 0, "without a margin there is no band to find")
+
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1
+        let picture = try XCTUnwrap(UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }.cgImage)
+        let width = picture.width, height = picture.height
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let context = try XCTUnwrap(CGContext(data: &bytes, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+        func brightness(_ x: Int, _ y: Int) -> Int { Int(bytes[(y * width + x) * 4]) }
+        XCTAssertGreaterThan(brightness(width / 2, 100), 250, "the picture above the shade is untouched")
+        for x in [0, width / 2, width - 1] {
+            XCTAssertLessThan(brightness(x, height - 1), 60, "a bright band is left under the controls at column \(x)")
+        }
+    }
+    #endif
 
     func testEveryWayPlaybackCanBeHasAScreen() {
         XCTAssertEqual(phase(), .playing)
