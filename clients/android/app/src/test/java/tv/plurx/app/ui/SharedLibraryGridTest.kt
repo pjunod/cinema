@@ -253,6 +253,13 @@ class SharedLibraryGridTest {
 
     private fun grid() = compose.onNode(hasScrollToIndexAction() and androidx.compose.ui.test.hasAnyDescendant(hasTestTag("poster-artwork")), useUnmergedTree = true)
     private fun scrollTo(index: Int) { grid().performScrollToIndex(index); rig.settle() }
+    private fun count(text: String) = compose.onAllNodes(hasText(text) and hasClickAction()).fetchSemanticsNodes().size
+    /** Nothing stands after the titles. */
+    private fun healthy() = listOf("Load more", "Refresh list", "Try again", "Couldn't load").none { rig.shows(it) }
+    /** Reads the whole list, as scrolling through it does. */
+    private fun toTheEnd() = listOf(59, 119, 179, 239, 299, 311).forEach { at ->
+        until("title ${at + 1}") { runCatching { scrollTo(at) }.isSuccess && rig.shows("Film %03d".format(at + 1)) }
+    }
     private fun ticks() = compose.onAllNodes(hasTestTag("poster-watched"), useUnmergedTree = true).fetchSemanticsNodes().size
     private fun opens(text: String) = compose.onAllNodes(hasText(text) and hasClickAction()).fetchSemanticsNodes().isNotEmpty()
 
@@ -381,9 +388,47 @@ class SharedLibraryGridTest {
         val tried = lists.size
         scrollTo(40); scrollTo(59)
         assertEquals("not asked again by scrolling", tried, lists.size)
+        assertTrue(rig.shows("Couldn't load the rest of Films"))
+        assertTrue("the count is still the library's", rig.shows("312 movies"))
+        assertEquals("said once", 1, count("Try again"))
+        rig.focus("Film 060")
+        rig.press(Key.DirectionDown)
+        assertEquals("Try again", rig.focused)
+        rig.press(Key.Enter)
+        until("still away") { lists.size > tried && rig.shows("Can't reach Juniper") }
+        assertEquals("Try again", rig.focused)
+        keep("gtv-shared-library-stopped")
         refusal = null
-        rig.tap("Try again")
-        until("the list goes on") { "GET list cursor=60" in lists && !rig.shows("Can't reach Juniper") }
+        rig.press(Key.Enter)
+        until("the next titles take focus") { "Film 061" in rig.focused }
+        assertTrue(healthy())
+    }
+
+    @Test fun rowsThatStopPartWayGoOnFromTryAgain() {
+        app(presentation = LibraryPresentation.Rows)
+        until("rows") { lists.isNotEmpty() && rig.shows("loaded") }
+        assertTrue(healthy())
+        refusal = 503 to "sharing_source_unavailable"
+        val rows = compose.onAllNodes(hasScrollToIndexAction()).onFirst()
+        until("the end of what was read") { rows.performScrollToIndex(rows.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.CollectionInfo].rowCount.coerceAtLeast(1) - 1); rig.shows("Try again") }
+        assertEquals(1, count("Try again"))
+        rig.focus("Try again")
+        refusal = null
+        rig.press(Key.Enter)
+        until("a title takes focus") { "Film" in rig.focused }
+        assertFalse(rig.shows("Try again"))
+    }
+
+    @Test fun aListThatEndsHasNothingAfterItsLastTitle() {
+        library()
+        toTheEnd()
+        assertTrue(healthy())
+        rig.focus("Film 312")
+        rig.press(Key.DirectionDown)
+        assertTrue(rig.focused, "Film 312" in rig.focused)
+        keep("gtv-shared-library-end")
+        rig.press(Key.DirectionUp)
+        assertTrue(rig.focused, "Film 30" in rig.focused)
     }
 
     @Test fun aCursorThatExpiredBehindAFilmIsReplacedInPlace() {
@@ -398,7 +443,7 @@ class SharedLibraryGridTest {
         until("read over, then on") { "GET list cursor=120" in lists.drop(1) }
         assertEquals("the old cursor, then the list from its start", listOf("GET list cursor=120", "GET list ", "GET list cursor=60", "GET list cursor=120"), lists)
         assertTrue("under the poster in focus", "Film 116" in rig.focused)
-        scrollTo(130)
+        until("the third page's titles") { runCatching { scrollTo(130) }.isSuccess }
         assertFalse(rig.shows("Couldn't load"))
         assertTrue(rig.shows("312 movies"))
     }
@@ -576,10 +621,11 @@ class SharedLibraryGridTest {
         until("arrived") { "Paper Lanterns" in rig.focused }
         // Reading on by itself is stopped by a failure; the control goes on from there.
         refusal = 503 to "sharing_source_unavailable"
-        scrollTo(60)
+        scrollTo(59)
         awaits("Can't reach Juniper")
         refusal = null
         asked.clear()
+        assertFalse("not before it is asked for", rig.shows("Refresh list"))
         select("shared:more")
         until("the next titles take focus") { "Film 061" in rig.focused }
         assertEquals("GET list cursor=60", lists.first())
@@ -595,7 +641,81 @@ class SharedLibraryGridTest {
         until("read again from its start") { "GET list " in lists && ticks() == before + 1 && "Paper Lanterns" in rig.focused }
     }
 
+    private fun move(direction: String) {
+        val outcome = compose.runOnIdle { remote.dispatch(RemoteAction("navigate", buildJsonObject { put("direction", direction) }), remote.context) }
+        assertEquals(RemoteOutcome.Applied, outcome)
+        rig.settle()
+    }
+
+    @Test fun theCompanionGoesOnPastTheLastTitle() {
+        library()
+        until("arrived") { "Paper Lanterns" in rig.focused }
+        held = java.util.concurrent.CountDownLatch(1)
+        scrollTo(59)
+        rig.focus("Film 060")
+        var pressed = 0
+        compose.runOnIdle { remote.onPhysicalInput = { pressed++ } }
+        move("down")
+        assertTrue("focus waits on a title", "Film 060" in rig.focused)
+        assertTrue("and nothing is drawn for it", healthy())
+        held?.countDown(); held = null
+        until("the next title") { "Film 061" in rig.focused && remote.requestedFocus == null }
+        assertEquals("shared-item:" + SharedTitles.reference("61"), remote.focusedControl)
+        assertEquals("the companion did it, not the viewer", 0, pressed)
+        assertTrue(healthy())
+    }
+
+    @Test fun theCompanionFindsTryAgainWhereThePageFailed() {
+        library()
+        until("arrived") { "Paper Lanterns" in rig.focused }
+        held = java.util.concurrent.CountDownLatch(1)
+        scrollTo(59)
+        rig.focus("Film 060")
+        move("down")
+        refusal = 503 to "sharing_source_unavailable"
+        held?.countDown(); held = null
+        until("Try again") { rig.focused == "Try again" && remote.focusedControl == "shared:more" }
+        move("up")
+        assertTrue(rig.focused, "Film 0" in rig.focused)
+    }
+
+    @Test fun theCompanionsRefreshIsThereOnlyWhileItIsOnIt() {
+        library()
+        toTheEnd()
+        rig.focus("Film 312")
+        move("down")
+        until("asked for") { rig.focused == "Refresh list" && remote.focusedControl == "shared:refresh" }
+        move("up")
+        until("back on a title") { "Film 3" in rig.focused }
+        assertTrue(healthy())
+        rig.focus("Film 312")
+        move("down")
+        until("asked for again") { rig.focused == "Refresh list" && remote.requestedFocus == null }
+        asked.clear()
+        assertEquals(RemoteOutcome.Applied, compose.runOnIdle { remote.dispatch(RemoteAction("select"), remote.context) })
+        until("read again") { "GET list " in lists && "Paper Lanterns" in rig.focused }
+        assertTrue(healthy())
+    }
+
     // ---- phone and tablet ----
+
+    private fun stopsAndGoesOnByTouch() {
+        library(touch = true)
+        assertTrue(healthy())
+        refusal = 503 to "sharing_source_unavailable"
+        scrollTo(59)
+        until("the page failed") { runCatching { scrollTo(60) }.isSuccess && rig.shows("Couldn't load the rest of Films") }
+        assertEquals(1, count("Try again"))
+        keep(if (compose.activity.resources.configuration.smallestScreenWidthDp < 600) "and-shared-library-stopped" else "and-tab-shared-library-stopped")
+        refusal = null
+        rig.tap("Try again")
+        toTheEnd()
+        assertTrue(healthy())
+    }
+
+    @Test @Config(qualifiers = PHONE) fun aPhoneGoesOnFromWhereItStopped() = stopsAndGoesOnByTouch()
+
+    @Test @Config(qualifiers = TABLET) fun aTabletGoesOnFromWhereItStopped() = stopsAndGoesOnByTouch()
 
     @Test @Config(qualifiers = PHONE) fun onAPhone() {
         title("Paper Lanterns").position = 2_700_000

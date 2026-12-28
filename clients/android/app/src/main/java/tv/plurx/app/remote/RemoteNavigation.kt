@@ -203,9 +203,10 @@ internal class RemoteNavigationCoordinator {
     private fun spatial(from: String, direction: String): String? {
         val current = entries[scope]?.get(from)?.frame?.takeUnless { it.isEmpty } ?: return null
         val center = current.center
+        // Cards of one row differ by a pixel in height, which does not put one below another.
         return entries[scope].orEmpty().filter { (key, entry) ->
             if (key == from || entry.frame.isEmpty || key !in orders[scope].orEmpty()) false
-            else when (direction) { "left" -> entry.frame.center.x < center.x; "right" -> entry.frame.center.x > center.x; "up" -> entry.frame.center.y < center.y; else -> entry.frame.center.y > center.y }
+            else when (direction) { "left" -> entry.frame.center.x < center.x - 1; "right" -> entry.frame.center.x > center.x + 1; "up" -> entry.frame.center.y < center.y - 1; else -> entry.frame.center.y > center.y + 1 }
         }.minWithOrNull(compareBy<Map.Entry<String, Entry>> { (_, entry) ->
             val dx = kotlin.math.abs(entry.frame.center.x - center.x); val dy = kotlin.math.abs(entry.frame.center.y - center.y)
             if (direction in setOf("left", "right")) dx + dy * 4 else dy + dx * 4
