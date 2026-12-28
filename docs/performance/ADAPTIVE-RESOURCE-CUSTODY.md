@@ -273,7 +273,7 @@ memory and descriptors.
 
 A trial encode is treated the same, but keeps its trial group, because an older
 release refuses a journal with two. No new trial starts while the row is
-unsettled. The group no longer refuses the ledger's support reservations,
+unsettled: a request gets no trial permit and uses ordinary admission. The group no longer refuses the ledger's support reservations,
 without which no contained producer starts.
 
 The proof is process-local, as above: nothing is written, and an older release

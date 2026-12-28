@@ -672,6 +672,11 @@ fn a_rebooted_trial_refuses_only_another_trial() {
             assert_eq!(support(), Some(AdmissionRefusal::TrialAlreadyHeld));
             assert!(ledger.reserve(demand(false)).is_err());
         } else {
+            // Without a permit the request uses ordinary admission.
+            assert_eq!(
+                ledger.contained_incumbents(None),
+                Err(AdmissionRefusal::TrialAlreadyHeld)
+            );
             assert_eq!(
                 ledger.reserve(demand(true)).err(),
                 Some(AdmissionRefusal::TrialAlreadyHeld)
