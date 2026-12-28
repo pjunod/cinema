@@ -271,7 +271,9 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
                 VStack(alignment: .leading, spacing: 8) { names; facts }
                 VStack(alignment: .leading, spacing: 8) {
                     names
-                    ScrollView(.horizontal, showsIndicators: false) { facts }
+                    ScrollView(.horizontal, showsIndicators: false) { ownFacts }
+                    // On a narrow phone the server keeps its own row, in sight.
+                    fromPill
                 }
             }
             .frame(minHeight: 44)
@@ -288,6 +290,14 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
     }
 
     private var facts: some View {
+        HStack(spacing: 6) { ownFacts; fromPill }
+    }
+
+    @ViewBuilder private var fromPill: some View {
+        if let from { EncoreTouchPill(text: "From \(from)", symbol: "person.2") }
+    }
+
+    private var ownFacts: some View {
         HStack(spacing: 6) {
             ForEach(pills, id: \.self) { EncoreTouchPill(text: $0) }
             if let method {
@@ -301,7 +311,6 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
                     pill.accessibilityElement(children: .ignore).accessibilityLabel("Playback: \(method.label)")
                 }
             }
-            if let from { EncoreTouchPill(text: "From \(from)", symbol: "person.2") }
         }
     }
 

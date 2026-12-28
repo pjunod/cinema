@@ -131,8 +131,18 @@ final class EncoreSharedPlayerTests: XCTestCase {
     }
 
     private func phase(ended: Bool = false, retrying: Bool = false, failed: Bool = false, waits: Bool = false, planned: Bool = true,
-                       started: Bool = true, attached: Bool = true, lost: Bool = false) -> EncoreSharedPhase {
-        .resolve(ended: ended, retrying: retrying, failed: failed, waitsForPlay: waits, planned: planned, started: started, attached: attached, lost: lost)
+                       started: Bool = true, attached: Bool = true, lost: Bool = false, dry: Bool = false) -> EncoreSharedPhase {
+        .resolve(ended: ended, retrying: retrying, failed: failed, waitsForPlay: waits, planned: planned, started: started, attached: attached, lost: lost, dry: dry)
+    }
+
+    func testAServerThatGoesQuietIsToldFromOneThatIsSending() {
+        XCTAssertFalse(EncoreSharedStall.starved(at: 100, loaded: [90...400]))
+        XCTAssertFalse(EncoreSharedStall.starved(at: 400.5, loaded: [90...400]), "the edge is still on screen")
+        XCTAssertTrue(EncoreSharedStall.starved(at: 4_041, loaded: [3_704...3_704]), "the clock runs on over a still picture")
+        XCTAssertFalse(EncoreSharedStall.starved(at: 0, loaded: []), "nothing is known yet")
+        XCTAssertEqual(phase(dry: true), .failed)
+        XCTAssertEqual(phase(started: false, attached: false, dry: true), .starting)
+        XCTAssertEqual(phase(ended: true, dry: true), .over)
     }
 
     func testEveryWayPlaybackCanBeHasAScreen() {

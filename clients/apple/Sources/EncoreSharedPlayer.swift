@@ -95,7 +95,7 @@ enum EncoreSharedPhase: Equatable {
     case over
 
     static func resolve(ended: Bool, retrying: Bool, failed: Bool, waitsForPlay: Bool, planned: Bool,
-                        started: Bool, attached: Bool, lost: Bool) -> EncoreSharedPhase {
+                        started: Bool, attached: Bool, lost: Bool, dry: Bool = false) -> EncoreSharedPhase {
         if ended { return .over }
         if retrying { return .starting }
         if failed { return .failed }
@@ -104,7 +104,26 @@ enum EncoreSharedPhase: Equatable {
         // A sign-out or another owner released the session: nothing plays, and
         // the viewer is told so instead of being left on a black picture.
         // A natural end releases it too, a moment before it says so.
-        return attached ? .playing : lost ? .failed : .over
+        // The player itself waits for ever for a server that has gone.
+        return attached ? (dry ? .failed : .playing) : lost ? .failed : .over
+    }
+}
+
+/// Whether the player has run past everything the other server sent. It can
+/// say that it is playing while it does.
+enum EncoreSharedStall {
+    @MainActor static func starved(_ player: AVPlayer) -> Bool {
+        guard player.timeControlStatus == .playing, !player.isExternalPlaybackActive, let item = player.currentItem else { return false }
+        return starved(at: item.currentTime().seconds, loaded: item.loadedTimeRanges.map {
+            let range = $0.timeRangeValue
+            return range.start.seconds...max(range.start.seconds, range.end.seconds)
+        })
+    }
+
+    /// A second either way: the last picture is still up at the very edge.
+    static func starved(at seconds: Double, loaded: [ClosedRange<Double>]) -> Bool {
+        guard seconds.isFinite, !loaded.isEmpty else { return false }
+        return !loaded.contains { $0.lowerBound - 1 <= seconds && seconds <= $0.upperBound + 1 }
     }
 }
 
@@ -340,7 +359,11 @@ struct EncoreSharedPlayerScreen: View {
     @State private var lost = false
     @State private var positionMs = 0
     @State private var durationMs = 0
+    /// Half seconds in which no picture has come.
     @State private var stalledTicks = 0
+    /// Half a minute without a picture: the viewer is offered a way out. The
+    /// player goes on trying, and the picture takes over again if it comes.
+    private static let dryTicks = 60
     @State private var chromeVisible = true
     @State private var hideGeneration = 0
     @State private var panel: Panel?
@@ -370,7 +393,7 @@ struct EncoreSharedPlayerScreen: View {
     }
     private var phase: EncoreSharedPhase {
         .resolve(ended: ended, retrying: retrying, failed: controller.failure != nil && !controller.starting, waitsForPlay: waitsForPlay,
-                 planned: controller.plan != nil, started: started, attached: controller.playback != nil, lost: lost)
+                 planned: controller.plan != nil, started: started, attached: controller.playback != nil, lost: lost, dry: stalledTicks >= Self.dryTicks)
     }
     private var playing: Bool { intents.playTarget ?? controller.playing }
     private var shownMs: Int { intents.seekTarget ?? positionMs }
@@ -544,6 +567,7 @@ struct EncoreSharedPlayerScreen: View {
         #else
         EncorePlayerState(symbol: symbol, title: title, detail: detail) {
             Button { navigation.performPhysicalAction(first.act) } label: { Label(first.label, systemImage: first.symbol) }
+                .buttonStyle(EncoreButtonStyle(primary: true, fills: false))
                 .accessibilityIdentifier("shared-state-first")
             if let second {
                 Button(second.label) { navigation.performPhysicalAction(second.act) }
@@ -780,12 +804,16 @@ struct EncoreSharedPlayerScreen: View {
     /// The controller publishes no clock, so the player is read twice a second.
     private func keepTime() async {
         while !Task.isCancelled {
-            if phase == .playing {
-                positionMs = controller.currentPositionMs()
+            if phase == .playing || stalledTicks > 0 {
+                let starved = EncoreSharedStall.starved(controller.player)
+                // With nothing to show the player's clock can run on alone.
+                if !starved { positionMs = controller.currentPositionMs() }
                 let item = controller.player.currentItem?.duration.seconds ?? .nan
                 if let length = controller.playback?.durationMs { durationMs = Int(clamping: length) }
                 else if item.isFinite, item > 0 { durationMs = Int(item * 1000) }
-                let stalled = controller.player.timeControlStatus == .waitingToPlayAtSpecifiedRate || intents.seekTarget != nil
+                let stalled = starved || controller.player.timeControlStatus == .waitingToPlayAtSpecifiedRate || intents.seekTarget != nil
+                    // A seek the server never answers is still being waited for.
+                    || (stalledTicks > 0 && controller.busy)
                 stalledTicks = stalled ? stalledTicks + 1 : 0
             }
             do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
