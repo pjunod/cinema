@@ -233,6 +233,9 @@ internal fun upNextRefreshed(status: BingeStatus?, viewer: BingeViewer, shown: U
     return if (next?.missing == true && next.episode.id == shown.episode.id) next.copy(landed = landed) else next
 }
 
+/** The shared routes take at most 512 bytes of words. */
+private const val SHARED_QUERY_CHARS = 128
+
 /** How long the end of the library's episodes waits for the plan's read. */
 private const val UP_NEXT_PLAN_WAIT_MS = 3_000L
 
@@ -1340,6 +1343,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun search(query: String): List<Item> = api().search(query.trim()).results
+
+    /** The shared libraries' answers to [query], published as they arrive. Cancelling it cancels their requests. */
+    internal suspend fun searchShared(query: String, publish: (SharedSearch) -> Unit) {
+        if (!features.value.shared_libraries) return publish(SharedSearch(query, done = true))
+        // This server cannot say which libraries are shared: nothing was searched.
+        catchingUnlessCancelled { readSharedSearch(sharedClient(), query.trim().take(SHARED_QUERY_CHARS)) { publish(it.copy(query = query)) } }
+            .onFailure { publish(SharedSearch(query, done = true)) }
+    }
 
     // ---- one title or file of this server ------------------------------------
     //

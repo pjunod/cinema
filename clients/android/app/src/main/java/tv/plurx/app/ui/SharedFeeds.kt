@@ -125,3 +125,38 @@ private fun offlineShelves(source: String, assigned: List<SharedLibraryAssignmen
     val name = sharedServerName(assigned.first().source_name)
     return listOf(SharedShelf("shared:$source", name, name, "", null, offline = true))
 }
+
+/** What the shared libraries have answered for [query] so far. */
+internal data class SharedSearch(
+    val query: String,
+    /** In the order each library answered, so that nothing already drawn moves. */
+    val items: List<Item> = emptyList(),
+    /** The servers asked, and those that did not answer. */
+    val searched: List<String> = emptyList(),
+    val failed: List<String> = emptyList(),
+    val done: Boolean = false,
+)
+
+/** The first page of every shared library for [query], published as each answers. */
+internal suspend fun readSharedSearch(client: SharedLibraryClient, query: String, publish: (SharedSearch) -> Unit) {
+    val assigned = client.assignments()
+    var found = SharedSearch(query, searched = assigned.map { sharedServerName(it.source_name) }.distinct().sorted())
+    coroutineScope {
+        assigned.forEach { library ->
+            launch {
+                val name = sharedServerName(library.source_name)
+                val items = catchingUnlessCancelled {
+                    client.page(library.identity, q = query).items.map { it.asItem(library.source_name) }
+                }.getOrNull()
+                client.requireCurrent()
+                found = if (items == null) found.copy(failed = (found.failed + name).distinct().sorted())
+                else found.copy(items = (found.items + items).distinctBy { it.id })
+                publish(found)
+            }
+        }
+    }
+    publish(found.copy(done = true))
+}
+
+internal fun serverList(names: List<String>): String =
+    if (names.size < 2) names.joinToString() else names.dropLast(1).joinToString(", ") + " and " + names.last()

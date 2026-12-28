@@ -25,6 +25,8 @@ internal class SharedServers(vararg names: String) {
         )
         var libraryName = "Films"
         var offline = false
+        /** Holds this server's answers until counted down. */
+        var held: java.util.concurrent.CountDownLatch? = null
         /** Null from a server that does not count. */
         var total: Int? = 312
         var titles = emptyList<Title>()
@@ -40,6 +42,7 @@ internal class SharedServers(vararg names: String) {
     val transport: OkHttpClient = OkHttpClient.Builder().addInterceptor { chain ->
         val url = chain.request().url
         asked += url.encodedPath + url.encodedQuery?.let { "?$it" }.orEmpty()
+        servers.firstOrNull { it.library.import_id in url.encodedPath }?.held?.await()
         val (code, body) = answer(url.encodedPath.removePrefix("/api/v1/"), url.queryParameter("q").orEmpty())
         Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message("fixture")
             .body(body.toResponseBody("application/json".toMediaType())).build()
