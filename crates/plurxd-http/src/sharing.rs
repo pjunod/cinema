@@ -6,7 +6,7 @@ use plurx_core::{
     config::{SharingEgressConfig, SharingNetworkConfig},
     error::StoreError,
     secrets::CredentialKey,
-    sharing_tls::{LiveNodeTls, PinnedEgress, SharingTlsListener},
+    sharing_tls::{LiveNodeTls, NodeSocket, PinnedEgress, SharingTlsListener},
     store::{keys as setting_keys, stored_switch, Store},
 };
 use serde::Serialize;
@@ -114,11 +114,11 @@ pub(crate) struct SharingManager {
     /// container), so connection checks can consult this host's netmap.
     native_host: std::sync::atomic::AtomicBool,
     automatic_egress: RwLock<Option<std::net::IpAddr>>,
-    /// Set when this Cinema runs its own Tailscale node: that node's control
-    /// socket. Its sockets then have no route but the node.
-    own_node_socket: RwLock<Option<PathBuf>>,
-    /// The own node's SOCKS listener, published only while setup is ready.
-    own_node_route: RwLock<Option<std::net::SocketAddr>>,
+    /// Which Tailscale carries sharing: Cinema's own node or the host's.
+    /// Changed only at startup and under [`Self::own_node_lock`].
+    route: RwLock<(crate::sharing_route::Route, crate::sharing_route::Saved)>,
+    /// The way out through the own node, published only while setup is ready.
+    own_node_route: RwLock<Option<NodeSocket>>,
     /// Held by whoever changes the own node: the setup loop or its removal.
     pub(crate) own_node_lock: tokio::sync::Mutex<()>,
     key_directory: PathBuf,
@@ -535,7 +535,7 @@ impl SharingManager {
             key,
             key_directory,
             automatic_egress: RwLock::new(None),
-            own_node_socket: RwLock::new(None),
+            route: RwLock::default(),
             own_node_route: RwLock::new(None),
             own_node_lock: tokio::sync::Mutex::new(()),
             status: RwLock::new(SharingStatus {
@@ -627,20 +627,21 @@ impl SharingManager {
         lifetime.as_ref().expect("new sharing lifetime").clone()
     }
     pub fn egress(&self) -> PinnedEgress {
-        if self
-            .own_node_socket
-            .read()
-            .expect("own node socket")
-            .is_some()
-        {
-            // A container's only private route is its own node. Until that
-            // node is ready, no socket source exists: never the bridge.
-            return match *self.own_node_route.read().expect("own node route") {
-                Some(proxy) => PinnedEgress::OwnNode(proxy),
-                None => PinnedEgress::LocalAddress(std::net::IpAddr::V4(
-                    std::net::Ipv4Addr::UNSPECIFIED,
-                )),
-            };
+        let nowhere =
+            PinnedEgress::LocalAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        match self.carrier() {
+            crate::sharing_route::Route::Host => {}
+            crate::sharing_route::Route::Unresolved => return nowhere,
+            // Until Cinema's own node is ready, no socket source exists:
+            // never the host's network or a container's bridge.
+            crate::sharing_route::Route::OwnNode => {
+                return self
+                    .own_node_route
+                    .read()
+                    .expect("own node route")
+                    .clone()
+                    .map_or(nowhere, PinnedEgress::OwnNode)
+            }
         }
         // The historical default names a Linux interface. Native non-Linux
         // hosts discover their own Tailnet source address instead; explicit
@@ -673,15 +674,43 @@ impl SharingManager {
             .expect("node TLS directory parent")
             .join("sharing-node")
     }
-    pub(crate) fn observe_own_node(&self, socket: PathBuf) {
-        *self.own_node_socket.write().expect("own node socket") = Some(socket);
+    /// The directory that holds this server's own files.
+    pub(crate) fn data_directory(&self) -> &std::path::Path {
+        self.key_directory
+            .parent()
+            .expect("node TLS directory parent")
     }
-    /// The own node's control socket, when this Cinema runs one.
+    pub(crate) fn set_route(&self, saved: crate::sharing_route::Saved) {
+        *self.route.write().expect("sharing route") = (saved.route(), saved);
+        if saved.route() != crate::sharing_route::Route::OwnNode || saved.joining {
+            *self.own_node_route.write().expect("own node route") = None;
+        }
+    }
+    /// The saved choice could not be read: nothing is dialled until the
+    /// owner chooses again.
+    pub(crate) fn route_unresolved(&self) {
+        *self.route.write().expect("sharing route") = (
+            crate::sharing_route::Route::Unresolved,
+            crate::sharing_route::Saved::HOST,
+        );
+    }
+    pub(crate) fn route(&self) -> (crate::sharing_route::Route, crate::sharing_route::Saved) {
+        *self.route.read().expect("sharing route")
+    }
+    /// What carries sharing now: during a switch that is still the host,
+    /// until Cinema's own node has been ready once.
+    pub(crate) fn carrier(&self) -> crate::sharing_route::Route {
+        match self.route() {
+            (crate::sharing_route::Route::OwnNode, saved) if saved.joining => {
+                crate::sharing_route::Route::Host
+            }
+            (route, _) => route,
+        }
+    }
+    /// The own node's control socket, when that node carries sharing.
     pub(crate) fn own_node_socket(&self) -> Option<PathBuf> {
-        self.own_node_socket
-            .read()
-            .expect("own node socket")
-            .clone()
+        (self.carrier() == crate::sharing_route::Route::OwnNode)
+            .then(|| self.own_node_directory().join("tailscaled.sock"))
     }
     pub(crate) fn observe_native_host(&self, native: bool) {
         self.native_host
@@ -694,7 +723,7 @@ impl SharingManager {
         &self,
         setup: crate::sharing_host::SetupStatus,
         ip: Option<std::net::IpAddr>,
-        own_node_route: Option<std::net::SocketAddr>,
+        own_node_route: Option<NodeSocket>,
     ) {
         *self.own_node_route.write().expect("own node route") = own_node_route;
         *self
