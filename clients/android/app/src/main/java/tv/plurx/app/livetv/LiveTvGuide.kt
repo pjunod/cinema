@@ -441,6 +441,33 @@ object LiveTvGuideReducer {
         )
     }
 
+    /** The row's cell at [at], or the nearest one; the row itself when the guide has nothing for it. */
+    fun guideCellAt(row: LiveTvGridRow, at: Long): LiveTvGuideFocusTarget = LiveTvGuideFocusTarget(
+        row.channel.id,
+        (row.cells.firstOrNull { it.programme.start <= at && at < it.programme.end }
+            ?: row.cells.minByOrNull { kotlin.math.abs(programmeMidpoint(it.programme) - at) })?.programme?.start,
+    )
+
+    /**
+     * Where a remote enters the guide: the cell it was [left] on, or what now
+     * fills that hour; for a first visit, what is on the channel being watched,
+     * or on the first channel.
+     */
+    fun guideArrival(
+        layout: LiveTvGridLayout,
+        left: LiveTvGuideFocusTarget?,
+        anchorTime: Long?,
+        watchingChannelId: String?,
+    ): LiveTvGuideFocusTarget? {
+        layout.rows.firstOrNull { it.channel.id == left?.channelId }?.let { row ->
+            val start = left?.programmeStart
+            return if (start == null || row.cells.any { it.programme.start == start }) left else guideCellAt(row, anchorTime ?: start)
+        }
+        val row = layout.rows.firstOrNull { it.channel.id == watchingChannelId } ?: layout.rows.firstOrNull() ?: return null
+        val cell = row.cells.firstOrNull { it.airing } ?: row.cells.firstOrNull()
+        return LiveTvGuideFocusTarget(row.channel.id, cell?.programme?.start)
+    }
+
     private fun programmeMidpoint(programme: LiveTvProgramme): Long =
         programme.start + (programme.end - programme.start).coerceAtLeast(1) / 2
 }

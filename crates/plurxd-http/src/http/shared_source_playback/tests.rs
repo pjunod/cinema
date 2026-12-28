@@ -6123,22 +6123,55 @@ async fn actual_source_http_start() {
             .len(),
         1
     );
-    // Hold the actual returned HTTP Body, not an invented publication
-    // flag. The actor cannot settle physical/body/SQL obligations while
-    // the complete Start transport still owns this response guard.
-    let held = Box::pin(fixture_start(
+    // Hold the production handler's own response with its Body unread, not
+    // an invented publication flag. `fixture_start` cannot supply it: it
+    // reads the whole answer and drains its server, so no guard is left. The
+    // connection that carried this one is already closed, so once retirement
+    // has closed the replays' connection only this Body is still owed.
+    let connection = crate::SharingConnectionCancellation::new();
+    let held = Box::pin(start(
         axum::extract::State((*fixture.state).clone()),
-        rotated.clone(),
+        rotated.clone().into(),
         axum::extract::Path((
             fixture.reference.item_id.as_str().to_owned(),
             fixture.reference.file_id.as_str().to_owned(),
         )),
+        Some(axum::Extension(connection.clone())),
+        None,
         axum::body::Body::from(fixture.request.clone()),
     ))
     .await
     .expect("actual guarded HTTP response");
+    assert_eq!(held.status(), StatusCode::OK);
+    connection.writer_closed();
+    assert_eq!(
+        owned.actor.source_body_count_for_test(),
+        1,
+        "the actor counts the unread Start Body"
+    );
     let retiring = owned.actor.clone();
     let retirement = tokio::spawn(async move { retiring.retire_for_test().await });
+    // Settlement ends the durable route, then waits for its responses. Wait
+    // for that point, so the hold is judged where the Body is the barrier
+    // and not while retirement still has other work to do.
+    let incarnation = decoded.incarnation_id().to_string();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let ended = fixture
+                .state
+                .store
+                .media_session_route_by_incarnation(&incarnation)
+                .await
+                .expect("actual route read")
+                .is_some_and(|route| route.state == "ended");
+            if ended && owned.actor.source_writer_count_for_test() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("retirement reached its response barrier");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !retirement.is_finished(),
@@ -6159,12 +6192,23 @@ async fn actual_source_http_start() {
         .await
         .expect("revoked retry");
     assert!(!revoked.status().is_success());
+    assert_eq!(owned.actor.source_body_count_for_test(), 1);
+    assert_eq!(
+        fixture.held_source_bindings().await,
+        1,
+        "the durable release waits for the held Start Body"
+    );
+    assert!(
+        !retirement.is_finished(),
+        "revocation cannot settle past the held Start Body"
+    );
     drop(held);
     tokio::time::timeout(Duration::from_secs(15), retirement)
         .await
         .expect("physical settlement deadline")
         .expect("detached retirement task")
         .expect("actual physical/body/SQL settlement");
+    assert_eq!(fixture.held_source_bindings().await, 0);
     assert_eq!(owned.actor.settlement_status(), Some(Ok(())));
     assert_eq!(fixture.state.transcode.test_software_threads_in_use(), 0);
     let _ = stop.send(());

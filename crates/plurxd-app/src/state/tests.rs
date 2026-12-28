@@ -6044,6 +6044,7 @@ async fn a_viewer_preparation_is_queued_when_background_work_fills_the_ceiling()
             node_id: "node-a",
             jobs: None,
             peers: None,
+            build: "test",
         },
     )
     .await

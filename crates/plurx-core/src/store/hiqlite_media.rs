@@ -440,6 +440,20 @@ struct ArtworkFilenameRow {
     filename: String,
 }
 
+struct TitleLogoRow {
+    item_id: i64,
+    filename: String,
+}
+
+impl From<&mut Row<'_>> for TitleLogoRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            item_id: row.get("item_id"),
+            filename: row.get("filename"),
+        }
+    }
+}
+
 impl From<&mut Row<'_>> for ArtworkFilenameRow {
     fn from(row: &mut Row<'_>) -> Self {
         Self {
@@ -1251,6 +1265,28 @@ impl HiqliteAuthStore {
             .into_iter()
             .next()
             .map(|row| row.filename))
+    }
+
+    pub(super) async fn local_title_logos(
+        &self,
+        ids: &[i64],
+    ) -> Result<HashMap<i64, String>, StoreError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = ids_json(ids)?;
+        Ok(self
+            .client()
+            .query_map::<TitleLogoRow, _>(
+                "local_title_logos",
+                crate::store::title_logos::CURRENT_FOR_ITEMS,
+                params!(ids),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| (row.item_id, row.filename))
+            .collect())
     }
 
     pub(super) async fn local_get_item_children(
@@ -2598,6 +2634,26 @@ impl MediaStore for HiqliteAuthStore {
             .into_iter()
             .next()
             .map(|row| row.filename))
+    }
+
+    async fn title_logos(&self, ids: &[i64]) -> Result<HashMap<i64, String>, StoreError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = ids_json(ids)?;
+        Ok(self
+            .client()
+            // authority: the fallback when the bounded replica is not proven fresh.
+            .query_consistent_map::<TitleLogoRow, _>(
+                "title_logos",
+                crate::store::title_logos::CURRENT_FOR_ITEMS,
+                params!(ids),
+            )
+            .await
+            .map_err(database_error)?
+            .into_iter()
+            .map(|row| (row.item_id, row.filename))
+            .collect())
     }
 
     async fn title_logo_candidates(
