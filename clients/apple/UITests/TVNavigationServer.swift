@@ -38,6 +38,10 @@ final class TVNavigationServer: @unchecked Sendable {
     private var failConnection = false
     /// The other server refuses to start its title.
     private var failSharedStart = false
+    private var sharedDecisions: [String] = []
+    private var sharedStarts: [Double] = []
+    /// Every decision asked of the other server, and where each start began.
+    var sharedAsks: (decisions: [String], starts: [Double]) { queue.sync { (sharedDecisions, sharedStarts) } }
     func setSharedStartFailure(_ value: Bool) { queue.sync { failSharedStart = value } }
     func setHomeFailure(_ value: Bool) { queue.sync { failHome = value } }
     func setConnectionFailure(_ value: Bool) { queue.sync { failConnection = value } }
@@ -122,6 +126,8 @@ final class TVNavigationServer: @unchecked Sendable {
             let requestBody = (try? JSONSerialization.jsonObject(with: data.suffix(length))) as? [String: Any] ?? [:]
             let plainPath = URLComponents(string: "http://fixture" + path)?.path ?? path
             self.requestCounts[plainPath, default: 0] += 1
+            if plainPath == sharedBase + "/decision" { self.sharedDecisions.append(URLComponents(string: "http://fixture" + path)?.query ?? "") }
+            if plainPath == sharedBase + "/hls/sessions" { self.sharedStarts.append(requestBody["start"] as? Double ?? 0) }
             self.requestCounts[String(request.prefix(while: { $0 != " " })) + " " + plainPath, default: 0] += 1
             if plainPath == "/fixture.mp4" || plainPath == sharedBase + "/direct" {
                 self.serveVideo(connection, headers: headers)

@@ -99,7 +99,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
     override func tearDown() async throws { Session.shared.setCredentials(origin: "", token: nil) }
 
     private func plan(method: String = "remux", quality: PlaybackQuality = .auto, audio: Int? = nil, subtitle: Int? = nil,
-                      resumeMs: Int64 = 0, revision: String = "a") async throws -> SharedPlaybackPlan {
+                      resumeMs: Int64 = 0, revision: String = "a", asked: SharedPlaybackAsk? = nil) async throws -> SharedPlaybackPlan {
         let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
         let binding: [String: Any] = ["item": try JSONSerialization.jsonObject(with: encoder.encode(reference)), "file_id": "5",
                                       "revision": String(repeating: revision, count: 64), "lifecycle_generation": 3]
@@ -120,7 +120,7 @@ final class EncoreSharedPlayerTests: XCTestCase {
                           ["index": 4, "codec": "subrip", "language": "eng", "title": "English SDH", "default": false, "forced": false, "text": true, "native": true],
                           ["index": 5, "codec": "hdmv_pgs_subtitle", "language": "fre", "default": false, "forced": false, "text": false, "native": false]],
             "delivered_dynamic_range": "hdr10"] as [String: Any]))
-        let subject = SharedPlaybackSubject(context: context, title: "The Long Tide", resumeMs: resumeMs, watchSequence: 0)
+        let subject = SharedPlaybackSubject(context: context, title: "The Long Tide", resumeMs: resumeMs, watchSequence: 0, asked: asked)
         return try SharedPlaybackPlan.make(subject: subject, decision: decision, caps: Caps.snapshot(displayPeak: .auto).document,
                                            quality: quality, audioIndex: audio, subtitleIndex: subtitle)
     }
@@ -230,12 +230,47 @@ final class EncoreSharedPlayerTests: XCTestCase {
         let playing = try await plan(method: "transcode", quality: .p720, audio: 2, subtitle: 4)
         let kept = SharedPlaybackContinuation(after: playing, positionMs: 1_684_000)
         XCTAssertEqual(kept.positionMs, 1_684_000)
-        XCTAssertEqual(kept.quality, .p720)
-        XCTAssertEqual(kept.audioIndex, 2)
-        XCTAssertEqual(kept.subtitleIndex, 4)
+        XCTAssertEqual(kept.ask, SharedPlaybackAsk(selection: PrePlaySelection(audioIndex: 2, subtitleIndex: 4), quality: .p720))
         XCTAssertTrue(kept.applies(to: playing.subject.context))
         let replaced = try await plan(revision: "b")
         XCTAssertFalse(kept.applies(to: replaced.subject.context), "track numbers of another file mean nothing")
+    }
+
+    /// Start over, a version and tracks chosen on the title page, and nothing
+    /// chosen at all: each is asked for again exactly as it was.
+    func testARetriedStartSendsTheSameSelectionAndPositionAsTheFirst() async throws {
+        let choices: [(PrePlaySelection, PlaybackQuality)] = [
+            (.none, .auto), (PrePlaySelection(audioIndex: 2, subtitleIndex: 4), .p720),
+            (PrePlaySelection(audioIndex: nil, subtitleIndex: PrePlaySelection.subtitleOff), .auto),
+            // Drawn into the picture: the plan does not list it as a track.
+            (PrePlaySelection(audioIndex: 2, subtitleIndex: 5), .auto),
+        ]
+        for method in ["direct_play", "transcode"] {
+            for (selection, quality) in choices where method == "transcode" || selection.isEmpty {
+                for place: Int64 in [0, 3_130_000] {
+                    let asked = SharedPlaybackAsk(selection: selection, quality: quality)
+                    let first = try await plan(method: method, quality: quality, audio: selection.audioIndex, subtitle: selection.subtitleIndex,
+                                               resumeMs: place, asked: asked)
+                    let retry = SharedPlaybackContinuation(retrying: first)
+                    XCTAssertEqual(retry.ask, asked, "the same decision is asked for")
+                    XCTAssertEqual(retry.fileId, first.subject.context.sourceFileId, "the same version")
+                    XCTAssertEqual(Int64(retry.positionMs), place, "Start over stays at the start")
+                    let second = try await plan(method: method, quality: retry.ask.quality, audio: retry.ask.selection.audioIndex,
+                                                subtitle: retry.ask.selection.subtitleIndex, resumeMs: Int64(retry.positionMs), asked: retry.ask)
+                    XCTAssertEqual(try started(second), try started(first), "the same start is sent")
+                }
+            }
+        }
+    }
+
+    /// What a Start sends, without the two ids that are new every time.
+    private func started(_ plan: SharedPlaybackPlan) throws -> NSDictionary {
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let body = try JSONSerialization.jsonObject(with: encoder.encode(plan.request)) as? NSDictionary
+        let same = NSMutableDictionary(dictionary: try XCTUnwrap(body))
+        same.removeObjects(forKeys: ["request_id", "playback_id"])
+        XCTAssertGreaterThan(same.count, 1)
+        return same
     }
 
     func testAPressMadeWhileThePlayerIsBusyIsDoneWhenItIsNot() async {

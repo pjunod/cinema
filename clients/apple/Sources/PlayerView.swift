@@ -4859,7 +4859,7 @@ struct SharedPlayerSessionView: View {
         if controller.remoteRetryRequiresPreparation {
             guard let reference = plan.subject.context.reference else { return .unavailable }
             do {
-                selected = try await model.prepareSharedPlayback(reference: reference, fileId: plan.subject.context.sourceFileId, current: permit)
+                selected = try await model.prepareSharedPlayback(reference: reference, fileId: plan.subject.context.sourceFileId, continuing: SharedPlaybackContinuation(retrying: plan), current: permit)
             } catch { return .unavailable }
             guard permit(), controller.remoteStartAvailable else { return .unavailable }
         } else { selected = plan }

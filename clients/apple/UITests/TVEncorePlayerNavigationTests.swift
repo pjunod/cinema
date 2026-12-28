@@ -98,6 +98,11 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         let pause = app.buttons["player-play-pause"]
         XCTAssertTrue(pause.waitForExistence(timeout: 30), "\(server.requests) \(app.debugDescription)")
         assertFocus(pause, in: app, context: "Shared player opens on Pause", timeout: 10)
+        let asks = server.sharedAsks
+        XCTAssertEqual(asks.decisions.count, 2, "One decision for each try: \(asks)")
+        XCTAssertEqual(Set(asks.decisions).count, 1, "Try again asks for the same thing: \(asks)")
+        XCTAssertEqual(asks.starts.count, 2, "One start for each try: \(asks)")
+        XCTAssertEqual(Set(asks.starts).count, 1, "and from the same place: \(asks)")
         remote.press(.select)
         waitUntil("Playback paused", app: app, timeout: 5) { pause.label == "Play" }
         for old in ["shared-play-pause", "shared-more", "shared-published-captions"] {

@@ -11,26 +11,25 @@ struct SharedPlaybackContinuation {
     let fileId: String
     let revision: String?
     let positionMs: Int
-    let quality: PlaybackQuality
-    let audioIndex: Int?
-    let subtitleIndex: Int?
+    let ask: SharedPlaybackAsk
+
+    /// A start that failed, asked for again exactly as it was.
+    init(retrying plan: SharedPlaybackPlan) {
+        self.init(after: plan, positionMs: Int(plan.subject.resumeMs))
+    }
 
     init(after plan: SharedPlaybackPlan, positionMs: Int) {
         fileId = plan.subject.context.sourceFileId
         revision = plan.subject.context.revision
         self.positionMs = max(0, positionMs)
-        quality = plan.rawQuality
-        audioIndex = plan.rawAudioIndex
-        subtitleIndex = plan.rawSubtitleIndex
+        ask = plan.subject.asked ?? SharedPlaybackAsk(
+            selection: PrePlaySelection(audioIndex: plan.rawAudioIndex, subtitleIndex: plan.rawSubtitleIndex ?? PrePlaySelection.subtitleOff),
+            quality: plan.rawQuality)
     }
 
     /// Track numbers mean nothing in a file that has been replaced.
     func applies(to context: PlaybackFileContext) -> Bool {
         context.sourceFileId == fileId && context.revision == revision
-    }
-
-    var selection: PrePlaySelection {
-        PrePlaySelection(audioIndex: audioIndex, subtitleIndex: subtitleIndex ?? PrePlaySelection.subtitleOff)
     }
 }
 
