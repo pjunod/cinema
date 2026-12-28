@@ -6172,7 +6172,8 @@ async fn actual_source_http_start() {
         )),
         Some(axum::Extension(connection.clone())),
         None,
-        axum::body::Body::from(fixture.request.clone()),
+        // The handler sees the recipe as its receiver step left it.
+        axum::body::Body::from(fixture.received(&fixture.request)),
     ))
     .await
     .expect("actual guarded HTTP response");
