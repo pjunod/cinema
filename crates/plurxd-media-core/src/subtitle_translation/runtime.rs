@@ -458,6 +458,7 @@ async fn child_output(
 
 /// [`child_output`] for a recognizer run, adding what its device needs to the
 /// otherwise empty environment.
+#[cfg(unix)]
 async fn child_output_on(
     command: &mut tokio::process::Command,
     device: RecognizerDevice,
@@ -1750,7 +1751,7 @@ pub(crate) async fn detect_spoken_language(
     _execution: Execution<'_>,
     _file: &MediaFile,
     _source: &VerifiedSource,
-    _probe: LanguageProbe,
+    _probe: LanguageProbe<'_>,
     _spec: &artifacts::CatalogModel,
     _fence: &JobFence,
     _cancel: &CancellationToken,
