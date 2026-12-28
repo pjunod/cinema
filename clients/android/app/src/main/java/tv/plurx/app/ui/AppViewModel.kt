@@ -1425,6 +1425,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (shared == null) { setWatched(item.id, watched); return }
         require(item.capabilities.markWatched) { "Only a movie or an episode from another server can be marked." }
         SharedLibraryClient.create().setWatched(shared.reference, watched)
+        _sharedWatchChanges.value++
+    }
+
+    private val _sharedWatchChanges = MutableStateFlow(0L)
+
+    /**
+     * Moves each time this device has changed where the viewer is with a title
+     * from another server: it was marked, or its player closed and stored its
+     * last position. Whatever lists such titles reads them again when this is
+     * not the number it last read under.
+     */
+    internal val sharedWatchChanges: StateFlow<Long> = _sharedWatchChanges
+
+    /** A player of a shared title was left. Its page may be gone before the last position is stored, so this does not depend on it. */
+    internal fun sharedTitleStopped(controller: tv.plurx.app.player.SharedPlayerController) {
+        viewModelScope.launch { kotlinx.coroutines.withTimeoutOrNull(30_000) { controller.stop() }; _sharedWatchChanges.value++ }
     }
 
     suspend fun nextEpisode(itemId: Long): PlaybackTarget? = libraryNext(itemId)?.next?.playback
@@ -1706,7 +1722,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** A Shared Start from fresh B details. A null [fileId] takes the first
      * launchable file of those details (the next episode); either way the
      * context, decision and playback id are new, never inherited. */
-    internal suspend fun prepareSharedPlayback(reference: SharedPlaybackReference, fileId: String?, permitted: () -> Boolean = { true }): SharedPlaybackPlan {
+    internal suspend fun prepareSharedPlayback(reference: SharedPlaybackReference, fileId: String?,
+        fromStart: Boolean = false, audio: Int? = null, subtitle: Int? = null, permitted: () -> Boolean = { true }): SharedPlaybackPlan {
         check(permitted())
         val catalogue = SharedLibraryClient.create()
         val detail = catalogue.detail(reference); catalogue.requireCurrent(); check(permitted())
@@ -1715,11 +1732,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val fileId: String = chosen
         val context = PlaybackFileContext.authenticatedDetail(reference, fileId)
         require(context.lifecycleGeneration == detail.lifecycle_generation)
-        val selection = tv.plurx.app.data.SharedSelection(_preferences.value.playbackQuality)
+        val selection = tv.plurx.app.data.SharedSelection(_preferences.value.playbackQuality, audio, subtitle)
         check(permitted())
         val result = SharedDecisionClient.create().decision(context, getApplication<Application>(), selection.decisionQuery())
         check(permitted())
-        val position = detail.watch?.let { if (it.watched) 0 else it.position_ms } ?: 0
+        val position = detail.watch?.takeUnless { fromStart }?.let { if (it.watched) 0 else it.position_ms } ?: 0
         val subject = SharedPlaybackSubject(context, detail.item.title, position, detail.watch?.sequence ?: 0)
         // Direct play when the Source's decision says these caps take the file
         // as it is; Copy or encoded HLS otherwise.
@@ -1737,7 +1754,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val next = catalogue.nextEpisode(current) ?: return null
         check(permitted())
         catalogue.requireCurrent()
-        return next to prepareSharedPlayback(next, null, permitted)
+        return next to prepareSharedPlayback(next, null, permitted = permitted)
     }
 
     suspend fun createHlsSession(fileId: Long, body: CreateSessionReq, fileContext: PlaybackFileContext = PlaybackFileContext.local(fileId), linkReceipt: String? = null): HlsStart {
