@@ -150,6 +150,13 @@ A source that was only busy (`copy_index_busy`) is not charged and waits the
 base interval. While other background work holds its reader, it asks for the
 reader's next turn ([READER-TURNS-BUILD.md](../server/READER-TURNS-BUILD.md) §2.2).
 
+A read that began at the title's start and met a segment longer than 16
+seconds ends the request at once as `copy_target_exceeded`: the file's
+keyframes are too far apart, and every read stops at the same place. A later
+play does not queue it again. It is no verdict in the sense below, because a
+retry still releases it. After a seek the same answer is only a failed
+attempt, since the landing may have caused it.
+
 The `analysis/reopen` response says what stopped it.
 `skipped_unavailable` counts rows whose
 successor could not be created: the request stopped being runnable since the

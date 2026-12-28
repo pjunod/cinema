@@ -467,6 +467,9 @@ pub(super) enum Attempt {
     Retry(String),
     /// The observations can never seal this source as they are.
     Discard(String),
+    /// No copy index can hold this revision of the file: its request ends
+    /// with this code, and a later play does not ask again.
+    Unindexable(&'static str),
     /// This generation's coordinator already ended; nothing will claim it
     /// again, so the source is dropped. Expected for a title asked for again
     /// after its build failed, and not worth a warning each time.
@@ -575,6 +578,9 @@ pub async fn work_copy_observations(
                         Attempt::Discard(reason) => {
                             tracing::warn!(%reason, "copy observations cannot seal this source");
                         }
+                        Attempt::Unindexable(code) => {
+                            tracing::info!(%code, "no copy index can hold this file");
+                        }
                     }
                     sources.settle(key, Some(source), &attempt, retry);
                 }
@@ -682,7 +688,7 @@ impl Drop for AbortOnDrop {
 
 /// Retire the queued requests of demands that were dropped. Best-effort: a
 /// request that stays is retired as stranded by the next process.
-async fn retire_dropped(context: &CopyAnalysisContext, dropped: Vec<String>) {
+pub(super) async fn retire_dropped(context: &CopyAnalysisContext, dropped: Vec<String>) {
     for request_id in dropped {
         if let Err(error) = context
             .store
@@ -1014,46 +1020,73 @@ pub(super) fn publish_source<'a>(
             Ok(()) => Attempt::Done,
             Err((step, attempt)) => {
                 if !lost.is_cancelled() {
-                    let now = crate::clock::clock_ms();
-                    // A generation is used once (enqueue refuses a second request
-                    // for it), so a refused seal is retried under the same request.
-                    // Busy is not charged; a failed or refused step is, so a
-                    // persistent fault reaches the existing attempt limit and the
-                    // request becomes terminal, as a legacy index build does.
-                    let code = match &attempt {
-                        Attempt::Discard(_) => "copy_observation_refused",
-                        Attempt::Busy => "copy_index_busy",
-                        _ => step.retry_code(),
-                    };
-                    let charged = !matches!(attempt, Attempt::Busy);
-                    let delay_ms = retry_delay_ms(
-                        &claimed.request_id,
-                        claimed.attempts,
-                        context.retry_ms,
-                        context.retry_max_ms,
-                        charged,
-                    );
-                    // Best effort: a refused retry leaves the claim to the
-                    // store's own lease expiry, which returns it to the queue.
-                    crate::store_result::observe(
-                        crate::store_result::Operation::RetryCopyAnalysisAfterAttempt,
-                        crate::store_result::Discard::BestEffort,
-                        context
-                            .store
-                            .retry_analysis_request(
-                                &claimed,
-                                code,
-                                now,
-                                now.saturating_add(delay_ms),
-                                charged,
-                            )
-                            .await,
-                    );
+                    settle_failed_claim(context, &claimed, step, &attempt).await;
                 }
                 attempt
             }
         }
     })
+}
+
+/// Give back, or end, the claim of an attempt that did not publish.
+///
+/// A generation is used once (enqueue refuses a second request for it), so a
+/// refused seal is retried under the same request. Busy is not charged; a
+/// failed or refused step is, so a persistent fault reaches the existing
+/// attempt limit and the request becomes terminal, as a legacy index build
+/// does. A title no copy index can hold ends its request at once: retired as
+/// stranded it would leave the generation free, and every later play would
+/// read the file to the same place again.
+pub(super) async fn settle_failed_claim(
+    context: &CopyAnalysisContext,
+    claimed: &AnalysisRequest,
+    step: CopyStep,
+    attempt: &Attempt,
+) {
+    let now = crate::clock::clock_ms();
+    if let Attempt::Unindexable(code) = attempt {
+        // Best effort, as the retry below: a claim that was not ended lapses
+        // to the queue, and the next read answers the same.
+        match context
+            .store
+            .fail_analysis_request(
+                &claimed.request_id,
+                &claimed.owner_node_id,
+                claimed.fence,
+                code,
+                now,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!("the copy index claim was gone before it was ended"),
+            Err(error) => tracing::warn!(%error, "the copy index request was not ended"),
+        }
+        return;
+    }
+    let code = match attempt {
+        Attempt::Discard(_) => "copy_observation_refused",
+        Attempt::Busy => "copy_index_busy",
+        _ => step.retry_code(),
+    };
+    let charged = !matches!(attempt, Attempt::Busy);
+    let delay_ms = retry_delay_ms(
+        &claimed.request_id,
+        claimed.attempts,
+        context.retry_ms,
+        context.retry_max_ms,
+        charged,
+    );
+    // Best effort: a refused retry leaves the claim to the store's own lease
+    // expiry, which returns it to the queue.
+    crate::store_result::observe(
+        crate::store_result::Operation::RetryCopyAnalysisAfterAttempt,
+        crate::store_result::Discard::BestEffort,
+        context
+            .store
+            .retry_analysis_request(claimed, code, now, now.saturating_add(delay_ms), charged)
+            .await,
+    );
 }
 
 /// How long a copy coordinator's request waits before it may be claimed
@@ -1432,6 +1465,7 @@ pub(super) async fn quarantine_defect(
         Ok(()) => Ok(true),
         Err(Attempt::Busy) => Ok(false),
         Err(Attempt::Retry(reason) | Attempt::Discard(reason)) => Err(reason),
+        Err(Attempt::Unindexable(code)) => Err(code.into()),
         Err(Attempt::Done | Attempt::Ended) => Ok(false),
     }
 }
@@ -1549,6 +1583,7 @@ async fn fill_gaps(
             CopyGapFillError::Contradicted(reason) | CopyGapFillError::Refused(reason) => {
                 Attempt::Discard(reason)
             }
+            CopyGapFillError::Unindexable(code) => Attempt::Unindexable(code),
         })?;
         let observed = rows.rows.len();
         pending

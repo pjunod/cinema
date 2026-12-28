@@ -23,8 +23,9 @@
 //!   VOD start emits the demand here.
 use super::work::{
     coordination_request, forget_settled, publish_source, quarantine_defect, reconcile_demand,
-    reconcile_with_head, recover_demands, work_copy_observations, Attempt, Coordination,
-    CopyIndexCacheOwner, HeadDecision, PendingSources,
+    reconcile_with_head, recover_demands, retire_dropped, settle_failed_claim,
+    work_copy_observations, Attempt, Coordination, CopyIndexCacheOwner, CopyStep, HeadDecision,
+    PendingSources,
 };
 use super::*;
 use crate::playback_cache::{CacheCandidate, CacheOwner};
@@ -1150,6 +1151,72 @@ async fn an_ended_generation_is_told_apart_from_a_busy_one() {
         panic!("a stranded generation is coordinated again");
     };
     assert_ne!(replacement.request_id, request.request_id);
+}
+
+/// A title no copy index can hold ends its request, so a later play does not
+/// read the file again. A refusal of the observations alone does not: that
+/// request is queued again, and retired as stranded when its demand is dropped.
+#[tokio::test]
+async fn a_title_no_copy_index_can_hold_is_not_queued_again() {
+    for (attempt, ended) in [
+        (Attempt::Unindexable("copy_target_exceeded"), true),
+        (Attempt::Discard("refused".into()), false),
+    ] {
+        let fixture = store_fixture().await;
+        let source = source();
+        let Coordination::Queued(request) =
+            coordination_request(&fixture.context, &source, uuid::Uuid::new_v4().to_string())
+                .await
+                .expect("coordination")
+        else {
+            panic!("a fresh generation is queued");
+        };
+        let now = crate::clock::clock_ms();
+        let claim = fixture
+            .context
+            .store
+            .claim_analysis_coordination(
+                &request.request_id,
+                source.clone(),
+                NODE,
+                request.fence,
+                now,
+                now + 600_000,
+            )
+            .await
+            .expect("claim")
+            .expect("metadata claim");
+        let claimed = fixture
+            .context
+            .store
+            .analysis_request(&claim.request_id)
+            .await
+            .expect("read")
+            .expect("claimed request");
+        settle_failed_claim(&fixture.context, &claimed, CopyStep::FillGaps, &attempt).await;
+
+        let settled = fixture
+            .context
+            .store
+            .analysis_request(&claim.request_id)
+            .await
+            .expect("read")
+            .expect("settled request");
+        assert_eq!(
+            (settled.state.as_str(), settled.last_error_code.as_str()),
+            if ended {
+                ("failed", "copy_target_exceeded")
+            } else {
+                ("queued", "copy_observation_refused")
+            }
+        );
+        retire_dropped(&fixture.context, vec![claim.request_id.clone()]).await;
+        let again =
+            coordination_request(&fixture.context, &source, uuid::Uuid::new_v4().to_string())
+                .await
+                .expect("coordination");
+        assert_eq!(matches!(again, Coordination::Ended), ended, "{again:?}");
+    }
 }
 
 /// A sealed-init mismatch bans its blob, so the engine that built the
