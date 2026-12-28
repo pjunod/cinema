@@ -30,6 +30,7 @@ import org.robolectric.annotation.Config
 import tv.plurx.app.data.SubTrack
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
 
 /** Runs the real Media3 merge: a hand-built track list hid that it renames every format. */
 @RunWith(RobolectricTestRunner::class)
@@ -96,7 +97,8 @@ class DirectPlaySidecarCaptionTest {
         val deadline = System.nanoTime() + 30_000_000_000L
         while (!ready() && System.nanoTime() < deadline) {
             failure()?.let { throw AssertionError("player failed waiting for $what", it) }
-            shadowOf(Looper.getMainLooper()).idle()
+            // The player schedules its next pass on this clock, which only the test moves.
+            shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.MILLISECONDS)
             Thread.sleep(5)
         }
         assertTrue("timed out waiting for $what", ready())
