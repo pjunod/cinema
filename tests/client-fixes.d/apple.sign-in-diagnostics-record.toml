@@ -1,0 +1,9 @@
+# A sign-in whose account was not known yet wrote its requests to the
+# signed-out diagnostics record and read that record back as its own.
+[[fixes]]
+id = "apple.sign-in-diagnostics-record"
+commits = ["5be7f2461dd670039008dbf7df9077f1b9dc11df"]
+source = "clients/apple/Sources/DiagnosticRecorder.swift"
+source_anchor = "namespace != \"anonymous\" || Session.shared.playbackAuthorization.token == nil"
+test = "clients/apple/Tests/DiagnosticRequestTests.swift"
+test_anchor = "func testASignInWithNoAccountYetSharesNothingWithTheSignedOutRecord()"
