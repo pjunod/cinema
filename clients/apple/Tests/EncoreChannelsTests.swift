@@ -120,6 +120,81 @@ final class EncoreChannelsTests: XCTestCase {
         XCTAssertEqual(phase(false, 3, ""), .ready)
     }
 
+    // MARK: The guide's hours, the later programme and full screen
+
+    func testTheGuideReadsItsHoursBeforeItShowsThemAndStaysWithinADay() async {
+        let now = Int(start / 1_000), schedule = EncoreChannelsSchedule(now: now), first = LiveTvGridMetrics.window(now: now).start
+        var asked: [Int64] = []
+        schedule.connect { _, from, _ in
+            asked.append(from)
+            XCTAssertEqual(schedule.start, first, "The hours on show wait for the answer")
+            return [self.programme("Later", item: 9, from: (from - self.start) / 60_000)]
+        }
+        await schedule.page(by: 1, now: now, ids: ["harbor"])
+        XCTAssertEqual(schedule.start, first + EncoreChannelsSchedule.spanSeconds)
+        XCTAssertEqual(asked, [Int64(schedule.start) * 1_000])
+        XCTAssertFalse(schedule.followsNow)
+        XCTAssertEqual(schedule.programmes.map(\.title), ["Later"])
+        schedule.connect { _, _, _ in [] }
+        for _ in 0..<30 { await schedule.page(by: 1, now: now, ids: ["harbor"]) }
+        XCTAssertEqual(schedule.start, first + EncoreChannelsSchedule.reachSeconds)
+        XCTAssertFalse(schedule.canPage(by: 1, now: now))
+        await schedule.returnToNow(now, ids: ["harbor"])
+        XCTAssertEqual(schedule.start, first)
+        XCTAssertTrue(schedule.followsNow)
+    }
+
+    func testARebuiltScheduleReplacesTheOldOneOnlyWhereTheyOverlap() {
+        let schedule = EncoreChannelsSchedule(now: Int(start / 1_000))
+        schedule.merge([programme("Old", item: 1, minutes: 60), programme("Kept", item: 2, minutes: 60, from: 60),
+                        programme("Other channel", item: 3, minutes: 60, channel: "kids")])
+        schedule.merge([programme("New", item: 4, minutes: 60)])
+        XCTAssertEqual(schedule.programmes.map(\.title), ["New", "Kept", "Other channel"])
+        schedule.merge([])
+        XCTAssertEqual(schedule.programmes.count, 3)
+    }
+
+    func testALaterProgrammeOffersPlayingItWatchingTheChannelAndItsPage() {
+        var chosen: [String] = []
+        func choices(onNow: String?, playable: Bool) -> [RemoteChoice] {
+            EncoreChannelText.laterChoices(name: "Tin Stars", channel: channel(), onNow: onNow, left: "9 min left", library: "Movies", playable: playable,
+                                           play: { chosen.append("play") }, watch: { chosen.append("watch") }, open: { chosen.append("open") })
+        }
+        let all = choices(onNow: "Salt Road", playable: true)
+        XCTAssertEqual(all.map(\.label), ["Play now", "Watch Harbor Nights", "Open Tin Stars"])
+        XCTAssertEqual(all.map(\.detail), ["It is in your library, so there is no wait", "On now: Salt Road · 9 min left", "Its page in Movies"])
+        all.forEach { $0.choose() }
+        XCTAssertEqual(chosen, ["play", "watch", "open"])
+        XCTAssertEqual(choices(onNow: nil, playable: false).map(\.id), ["open"], "Nothing is offered that cannot be done")
+    }
+
+    #if os(tvOS)
+    func testFullScreenOffersNoRecordAndItsBarDoesNotSeek() {
+        func row(fromStart: Bool) -> [EncoreChannelControl] {
+            EncoreChannelControl.row(LibraryChannelCapabilities(joinSchedule: true, watchFromStart: fromStart, seekWhileFollowing: false, record: true))
+        }
+        XCTAssertEqual(row(fromStart: true), [.playPause, .fromStart, .guide, .channels, .more])
+        XCTAssertEqual(row(fromStart: false), [.playPause, .guide, .channels, .more])
+        XCTAssertTrue(EncoreChannelInput.bar(.down))
+        for input in [LiveTvContractInput.left, .right, .up, .select] { XCTAssertFalse(EncoreChannelInput.bar(input), "The bar only shows the time") }
+    }
+
+    func testUpAndDownChangeChannelWhileTheControlsAreHidden() {
+        XCTAssertEqual(EncoreChannelInput.hidden(.up), .step(-1))
+        XCTAssertEqual(EncoreChannelInput.hidden(.down), .step(1))
+        for input in [LiveTvContractInput.left, .right, .select] { XCTAssertEqual(EncoreChannelInput.hidden(input), .reveal) }
+        XCTAssertEqual(EncoreChannelInput.hidden(.back), .none)
+        let channels = [channel(id: "a"), channel(enabled: false, id: "b"), channel(generation: nil, id: "c"), channel(id: "d")]
+        func step(_ from: String?, _ delta: Int) -> String? {
+            EncoreChannelInput.channel(from: from, by: delta, among: channels, programmes: [], nowMs: start)?.id
+        }
+        XCTAssertEqual(step("a", 1), "d", "Channels that cannot be watched are passed over")
+        XCTAssertEqual(step("d", 1), "a")
+        XCTAssertEqual(step("a", -1), "d")
+        XCTAssertNil(EncoreChannelInput.channel(from: "a", by: 1, among: [channels[0]], programmes: [], nowMs: start), "The only channel is not joined again")
+    }
+    #endif
+
     // MARK: Looking titles up
 
     /// Answers when told to, and counts who asked.

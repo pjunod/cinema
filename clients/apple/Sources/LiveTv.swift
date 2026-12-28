@@ -51,7 +51,7 @@ struct LiveTvChannel: Codable, Identifiable, Equatable, Sendable {
         sourceFormat = (try? values.decodeIfPresent(LiveTvSourceFormat.self, forKey: .sourceFormat)) ?? nil
     }
     var watchable: Bool { !drm && support == "ready" }
-    var title: String { "\(guideNumber) · \(guideName)" }
+    var title: String { guideNumber.isEmpty ? guideName : "\(guideNumber) · \(guideName)" }
     var formatBadges: [String] {
         var badges = [String]()
         if let pictureClass { badges.append(pictureClass) }

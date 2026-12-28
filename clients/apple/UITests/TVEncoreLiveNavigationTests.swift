@@ -7,7 +7,7 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
     /// `view` fixes the view Live TV opens on; without it the saved one opens.
     private func openLiveTv(_ server: TVNavigationServer, view: String? = "list") throws -> XCUIApplication {
         let app = openSignIn(origin: try server.start(), layout: .encore, liveTvView: view,
-                             defaults: ["plurx.theme": "marquee"])
+                             defaults: ["plurx.theme": "marquee", "plurx.channelsView": "on_now"])
         signInToFixture(in: app)
         enterLiveTv(app)
         return app
@@ -215,6 +215,154 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         remote.press(.select)
         assertFocus(app.buttons["choice:refresh"], in: app, context: "Encore Channels More panel", timeout: 10)
         press(.menu, reaches: more, "Encore Back restores Channels More", in: app)
+    }
+
+    /// The guide, a later programme's panel, and a channel in full screen.
+    func testTheChannelsGuideALaterProgrammeAndFullScreenReturnWhereTheyBegan() throws {
+        executionTimeAllowance = 420
+        let server = try TVNavigationServer(homeTitles: true, showcase: true, liveLineup: true, channelLineup: .full)
+        let app = try openLiveTv(server)
+        defer { server.stop(); app.terminate() }
+        let view = app.buttons["channels-view"]
+        func row(_ id: String) -> XCUIElement { app.buttons["channel-row:" + id] }
+        func button(_ id: String) -> XCUIElement { app.buttons["channel-player-" + id] }
+        openChannels(app)
+        assertFocus(row("harbor"), in: app, context: "Encore Channels before the guide", timeout: 15)
+        press(.up, reaches: app.buttons["live-view-channels"], "Encore Channels segment before View", in: app)
+        press(.right, reaches: view, "Encore Channels View", in: app)
+        remote.press(.select)
+        assertFocus(app.buttons["choice:on_now"], in: app, context: "Encore View panel", timeout: 10)
+        press(.down, reaches: app.buttons["choice:guide"], "Encore View Guide", in: app)
+        remote.press(.select)
+        assertFocus(view, in: app, context: "Encore choosing Guide returns to View", timeout: 10)
+
+        // Arrival in the grid, along the timeline, and out by the channel's name.
+        let onNow = control("live-guide-programme:harbor:", in: app)
+        press(.left, reaches: app.buttons["live-view-channels"], "Encore Left from View", in: app)
+        // Opening Channels again opens the view it was left in.
+        reachForSetup(app.buttons["live-view-on-now"], in: app, limit: 4)
+        remote.press(.select)
+        openChannels(app)
+        waitUntil("The guide opens on the first channel's programme", app: app, timeout: 10) { onNow.exists && onNow.label.contains("Harbor of Glass") }
+        let first = onNow.identifier
+        capture("Encore Channels guide", in: app)
+        remote.press(.left)
+        waitUntil("Left at the start reaches the channel's name", app: app, timeout: 5) {
+            app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Harbor Nights' AND hasFocus == true")).firstMatch.exists
+        }
+        remote.press(.right)
+        waitUntil("Right returns to the programme on now", app: app, timeout: 5) { onNow.exists && onNow.identifier == first }
+        remote.press(.right)
+        waitUntil("Right reaches the programme after it", app: app, timeout: 5) { onNow.exists && onNow.identifier != first }
+        let later = onNow.identifier
+
+        // The panel, and back to the cell that opened it.
+        remote.press(.select)
+        let play = app.buttons["choice:play"], watch = app.buttons["choice:watch"], open = app.buttons["choice:open"]
+        assertFocus(play, in: app, context: "Encore later programme opens on Play now", timeout: 10)
+        Thread.sleep(forTimeInterval: 1)
+        capture("Encore Channels later programme", in: app)
+        press(.down, reaches: watch, "Encore later programme Watch channel", in: app)
+        press(.down, reaches: open, "Encore later programme Open page", in: app)
+        press(.menu, reaches: app.buttons[later], "Encore Back returns to the programme", in: app)
+
+        // Watching from the panel starts the channel in full screen.
+        remote.press(.select)
+        assertFocus(play, in: app, context: "Encore later programme again", timeout: 10)
+        press(.down, reaches: watch, "Encore Watch channel again", in: app)
+        remote.press(.select)
+        assertFocus(button("play"), in: app, context: "Encore channel full screen opens on Pause", timeout: 15)
+        waitUntil("The channel is on", app: app, timeout: 10) { button("play").label.contains("Pause") }
+        capture("Encore channel full screen", in: app)
+        press(.right, reaches: button("from-start"), "Encore full-screen Watch from start", in: app)
+        press(.right, reaches: button("guide"), "Encore full-screen Guide", in: app)
+        press(.right, reaches: button("channels"), "Encore full-screen Channels", in: app)
+        press(.right, reaches: button("more"), "Encore full-screen channel More", in: app)
+        XCTAssertFalse(app.buttons["live-player-record"].exists, "A made channel is never recorded")
+
+        // The bar takes focus, shows the time, and does not move.
+        let bar = button("bar")
+        press(.up, reaches: bar, "Encore Up reaches the bar", in: app)
+        let place = bar.value as? String
+        capture("Encore channel full screen bar", in: app)
+        press(.right, reaches: bar, "Encore Right on the bar does nothing", in: app)
+        press(.left, reaches: bar, "Encore Left on the bar does nothing", in: app)
+        XCTAssertEqual(bar.value as? String, place)
+        press(.down, reaches: button("more"), "Encore Down returns to the control", in: app)
+
+        remote.press(.select)
+        assertFocus(app.buttons["choice:favorite"], in: app, context: "Encore channel More panel", timeout: 10)
+        press(.menu, reaches: button("more"), "Encore Back restores channel More", in: app)
+
+        // The guide over the picture.
+        press(.left, reaches: button("channels"), "Encore full-screen Channels again", in: app)
+        press(.left, reaches: button("guide"), "Encore full-screen Guide again", in: app)
+        remote.press(.select)
+        waitUntil("The guide opens over the channel", app: app, timeout: 10) { onNow.exists }
+        capture("Encore channel guide over the picture", in: app)
+        press(.menu, reaches: button("guide"), "Encore Back closes the channel's guide", in: app)
+
+        // Hidden controls: Down changes channel, Select brings them back.
+        let tunes = server.requestCount("/api/v1/library-channels/northfield/sessions")
+        remote.press(.menu)
+        waitUntil("Back hides the channel's controls", app: app, timeout: 5) { !button("play").exists }
+        remote.press(.down)
+        waitUntil("Down joins the next channel", app: app, timeout: 10) {
+            server.requestCount("/api/v1/library-channels/northfield/sessions") == tunes + 1
+        }
+        XCTAssertFalse(button("play").exists, "Changing channel leaves the controls hidden")
+        press(.select, reaches: button("play"), "Encore Select shows the controls", in: app)
+        XCTAssertEqual(app.staticTexts["channel-player-name"].label, "Lantern Day")
+        remote.press(.menu)
+        waitUntil("Back hides them again", app: app, timeout: 5) { !button("play").exists }
+        remote.press(.menu)
+        waitUntil("Back again returns to the channel in the guide", app: app, timeout: 10) { self.control("live-guide-programme:northfield:", in: app).exists }
+    }
+
+    /// Watch from start is the title in the ordinary player; leaving it joins
+    /// the channel again, in full screen as before.
+    func testWatchFromStartOpensTheTitleAndComesBackToTheChannel() throws {
+        let server = try TVNavigationServer(homeTitles: true, showcase: true, liveLineup: true, channelLineup: .full)
+        let app = try openLiveTv(server)
+        defer { server.stop(); app.terminate() }
+        let row = app.buttons["channel-row:harbor"], pause = app.buttons["channel-player-play"], sessions = "/api/v1/library-channels/harbor/sessions"
+        openChannels(app)
+        assertFocus(row, in: app, context: "Encore Channels before Watch from start", timeout: 15)
+        remote.press(.select)
+        assertFocus(pause, in: app, context: "Encore channel before Watch from start", timeout: 15)
+        waitUntil("The channel starts", app: app, timeout: 10) { server.requestCount(sessions) == 1 }
+        press(.right, reaches: app.buttons["channel-player-from-start"], "Encore Watch from start in full screen", in: app)
+        remote.press(.select)
+        waitUntil("The title is asked for as a title", app: app, timeout: 15) { server.requestCount("/api/v1/files/801/decision") >= 1 }
+        waitUntil("Full screen has gone", app: app, timeout: 5) { !pause.exists }
+        Thread.sleep(forTimeInterval: 3)
+        capture("Encore Watch from start", in: app)
+        for _ in 0..<4 where !pause.exists { remote.press(.menu); Thread.sleep(forTimeInterval: 2) }
+        assertFocus(pause, in: app, context: "Encore returns to the channel in full screen", timeout: 15)
+        waitUntil("The channel is joined again", app: app, timeout: 10) { server.requestCount(sessions) == 2 }
+        remote.press(.menu)
+        waitUntil("Back hides the controls after returning", app: app, timeout: 5) { !pause.exists }
+        press(.menu, reaches: row, "Encore Back returns to the channel's row", in: app)
+        capture("Encore Channels watching", in: app)
+    }
+
+    /// A programme with no file says so, and offers the two things left to do.
+    func testAChannelThatCannotPlaySaysWhyAndKeepsItsRow() throws {
+        let server = try TVNavigationServer(homeTitles: true, showcase: true, liveLineup: true, channelLineup: .full)
+        let app = try openLiveTv(server)
+        defer { server.stop(); app.terminate() }
+        let docs = app.buttons["channel-row:docs"], retry = app.buttons["channel-retry"], open = app.buttons["channel-open-title"]
+        openChannels(app)
+        assertFocus(app.buttons["channel-row:harbor"], in: app, context: "Encore Channels before a failure", timeout: 15)
+        reach(docs, pressing: .down, in: app)
+        remote.press(.select)
+        assertFocus(app.buttons["channel-player-retry"], in: app, context: "Encore channel that cannot play offers Try again", timeout: 20)
+        press(.right, reaches: app.buttons["channel-player-open-title"], "Encore channel that cannot play offers the title", in: app)
+        capture("Encore channel cannot play full screen", in: app)
+        press(.menu, reaches: retry, "Encore Back from the failure keeps it on the page", in: app)
+        Thread.sleep(forTimeInterval: 1)
+        capture("Encore Channels cannot play", in: app)
+        press(.right, reaches: open, "Encore the page offers the title too", in: app)
     }
 
     func testNoChannelsYetStaysOnTheSwitcher() throws {

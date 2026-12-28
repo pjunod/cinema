@@ -1390,6 +1390,13 @@ struct LiveTvGuideGrid: View {
     var encore = false
     /// Encore on touch: the same grid, on the page edge, without codec names.
     var encoreTouch = false
+    /// A fuller name for a programme than the guide's own. It changes the words
+    /// in the cell and never which cell it is, so focus stays through it.
+    var cellTitle: ((String, LiveTvProgramme) -> String?)? = nil
+    /// What a row with no programmes says, where that is not Live TV's answer.
+    var emptyCell: ((LiveTvChannel) -> (title: String, detail: String?)?)? = nil
+    /// The programme whose panel is open keeps an outline.
+    var openCell: (channelId: String, start: Int)? = nil
     @State private var scrollOrigin = CGPoint.zero
     @State private var anchorTime: Int?
     @State private var focusCoordinator = LiveTvGuideFocusCoordinator()
@@ -1695,7 +1702,7 @@ struct LiveTvGuideGrid: View {
             onFuture(row.channel, cell.programme)
         } label: {
             #if os(tvOS)
-            if encore { encoreCell(cell).dvrCellMark(mark, now: now) }
+            if encore { encoreCell(cell, channelId: row.channel.id).dvrCellMark(mark, now: now) }
             else { programmeCell(cell, channelId: row.channel.id).dvrCellMark(mark, now: now) }
             #else
             programmeCell(cell, channelId: row.channel.id).dvrCellMark(mark, now: now)
@@ -1732,11 +1739,12 @@ struct LiveTvGuideGrid: View {
         Button { onAiring(row.channel) } label: {
             #if os(tvOS)
             if encore {
-                EncoreGuideCell(title: "No programme information", detail: "Watch live",
+                let words = emptyCell?(row.channel) ?? ("No programme information", "Watch live")
+                EncoreGuideCell(title: words.title, detail: words.detail,
                                 width: max(layout.totalWidth - 6, 120), airing: false, progress: nil)
-            } else { emptyCell }
+            } else { plainEmptyCell }
             #else
-            emptyCell
+            plainEmptyCell
             #endif
         }
         #if os(tvOS)
@@ -1778,7 +1786,7 @@ struct LiveTvGuideGrid: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
-    private var emptyCell: some View {
+    private var plainEmptyCell: some View {
         Text("No programme information · Watch live")
             .font(LiveTvType.cell).lineLimit(1)
             .padding(.horizontal, 8)
@@ -1866,14 +1874,19 @@ struct LiveTvGuideGrid: View {
         }
     }
 
-    private func encoreCell(_ cell: LiveTvGridCell) -> some View {
+    private func encoreCell(_ cell: LiveTvGridCell, channelId: String) -> some View {
         let width = max(cell.width - 8, 24)
         return EncoreGuideCell(
-            title: cell.programme.title,
+            title: cellTitle?(channelId, cell.programme) ?? cell.programme.title,
             detail: "\(liveTvTime(cell.programme.start)) – \(liveTvTime(cell.programme.end))",
             width: width, airing: cell.airing,
             // Ends where the now line crosses the cell.
             progress: cell.airing ? layout.nowX.map { ($0 - cell.left) / width } : nil)
+            .overlay {
+                if let openCell, openCell == (channelId, cell.programme.start) {
+                    RoundedRectangle(cornerRadius: EncoreLiveMetrics.radius, style: .continuous).strokeBorder(MarqueeTVFocus.fill, lineWidth: 4)
+                }
+            }
     }
 
     /// Earlier · Now · Later and the day, then the times.
@@ -3401,6 +3414,7 @@ struct LiveTvView: View {
     private static func channelsTarget(_ tool: EncoreChannelsTool) -> FocusTarget {
         switch tool {
         case .segment: .libraryChannels
+        case .view: .layout
         case .favourites: .favorites
         case .more: .more
         }

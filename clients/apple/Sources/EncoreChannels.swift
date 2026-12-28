@@ -197,7 +197,12 @@ final class EncoreChannelTitles: ObservableObject {
 /// players. It asks the controller to play and remembers what came of it.
 @MainActor
 final class EncoreChannelsState: ObservableObject {
-    enum Panel: Equatable { case more }
+    /// The two ways the page shows its channels.
+    enum Showing: String, CaseIterable {
+        case onNow = "on_now", guide
+        var label: String { self == .onNow ? "On now" : "Guide" }
+    }
+    enum Panel: Equatable { case view, more, later(LibraryChannelProgramme) }
     /// The page in the order it is judged: nothing is empty until it has loaded.
     enum Phase: Equatable { case loading, unavailable, empty, ready }
     struct Failure: Equatable {
@@ -206,6 +211,10 @@ final class EncoreChannelsState: ObservableObject {
         let title: String
     }
 
+    @Published var showing = Showing(rawValue: UserDefaults.standard.string(forKey: showingKey) ?? "") ?? .onNow {
+        didSet { UserDefaults.standard.set(showing.rawValue, forKey: Self.showingKey) }
+    }
+    static let showingKey = "plurx.channelsView"
     @Published var favouritesOnly = false
     @Published private(set) var panel: Panel?
     /// The panel that is open or was last, so focus can go back where it came from.
@@ -215,6 +224,10 @@ final class EncoreChannelsState: ObservableObject {
     /// The channel the list was last on.
     @Published var heldChannelId: String?
     let titles = EncoreChannelTitles()
+    let schedule = EncoreChannelsSchedule()
+    #if os(tvOS)
+    @Published var guidePosition = EncoreChannelsGuidePosition()
+    #endif
     private var titleChanges: AnyCancellable?
     private var attempt = 0
     static let panelScope = "library-channels:panel"
@@ -277,6 +290,12 @@ final class EncoreChannelsState: ObservableObject {
                        title: titles[itemId]?.name ?? controller.title ?? channel.name)
     }
 
+    func failureDetail(_ failure: Failure, controller: LibraryChannelPlayerController, nowMs: Int64) -> String {
+        let next = Self.next(failure.channel, in: controller.programmes, afterMs: nowMs)
+        return EncoreChannelText.failure(channel: failure.channel.name, fileMissing: titles[failure.itemId]?.fileMissing ?? false,
+                                         next: next.map(name), at: next?.startsAtMs)
+    }
+
     static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1_000) }
 
     nonisolated static func onNow(_ channel: LibraryChannel, in programmes: [LibraryChannelProgramme], nowMs: Int64) -> LibraryChannelProgramme? {
@@ -316,7 +335,7 @@ struct EncoreChannelFailureMessage<Actions: View>: View {
 
 #if os(tvOS)
 /// Where the header can take focus back from the page.
-enum EncoreChannelsTool: Hashable { case segment, favourites, more }
+enum EncoreChannelsTool: Hashable { case segment, view, favourites, more }
 
 /// The Channels tools at the end of Live TV's header, and how many there are.
 struct EncoreChannelsTools<Key: Hashable>: View {
@@ -346,6 +365,15 @@ struct EncoreChannelsTools<Key: Hashable>: View {
             }
             Spacer(minLength: 8)
             if phase == .ready {
+                Button { state.open(.view, navigation: navigation) } label: {
+                    HStack(spacing: 10) {
+                        Text("View:").opacity(0.7)
+                        Text(state.showing.label)
+                    }
+                }
+                .encoreLiveTool()
+                .focused(focus, equals: key(.view)).modifier(input(.view))
+                .accessibilityIdentifier("channels-view")
                 Button { state.favouritesOnly.toggle() } label: {
                     Label("Favorites", systemImage: state.favouritesOnly ? "star.fill" : "star")
                 }
@@ -375,12 +403,14 @@ struct EncoreChannelsPage: View {
     @Binding var fullscreen: Bool
     let pictureInPicture: PictureInPictureController
     let watchFromStart: (LibraryChannelProgramme, LibraryChannel) -> Void
+    let openTitle: (Int) -> Void
     let focusHeader: (EncoreChannelsTool) -> Void
 
     @FocusState private var focus: Focus?
     @State private var now = EncoreChannelsState.nowMs()
     @State private var arriving = false
     @State private var arrival = 0
+    @State private var guideRequest = 0
     @State private var afterPanel: (() -> Void)?
     private let tick = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
@@ -407,7 +437,10 @@ struct EncoreChannelsPage: View {
         .onChange(of: arrivalFacts) { _, _ in now = EncoreChannelsState.nowMs(); arrive() }
         .onChange(of: focus) { _, value in if case .row(let id) = value { state.heldChannelId = id } }
         .remoteChoicePresentation(isPresented: Binding(get: { state.panel != nil && !fullscreen }, set: { if !$0 { state.closePanel() } }),
-                                  scope: EncoreChannelsState.panelScope, onDismiss: panelClosed) { panel }
+                                  scope: EncoreChannelsState.panelScope, onDismiss: panelClosed) {
+            EncoreChannelsPanel(state: state, controller: controller, nowMs: now, fullscreen: false, after: { afterPanel = $0 },
+                                play: watchFromStart, watch: join, openTitle: openTitle, stop: { focusHeader(.more) }, report: report)
+        }
     }
 
     @ViewBuilder private func content(width: CGFloat) -> some View {
@@ -421,6 +454,10 @@ struct EncoreChannelsPage: View {
                 Button("Try again") { Task { await controller.refresh() } }.encoreLiveAction()
                     .focused($focus, equals: .page).accessibilityIdentifier("channels-retry")
             }
+        case .ready where state.showing == .guide && !channels.isEmpty:
+            EncoreChannelsGuide(state: state, controller: controller, nowMs: now, width: width, focusRequest: guideRequest, join: join,
+                                openLater: { state.open(.later($0), navigation: navigation) }, onTop: { focusHeader(.segment) })
+                .contentMargins(.bottom, MarqueeTVMetrics.safeArea.bottom, for: .scrollContent)
         case .ready:
             HStack(alignment: .top, spacing: EncoreLiveMetrics.columnGap) {
                 if channels.isEmpty { noFavourites.frame(width: listWidth) } else { list.frame(width: listWidth) }
@@ -442,12 +479,24 @@ struct EncoreChannelsPage: View {
         case .loading: break
         case .empty: focusHeader(.segment)
         case .unavailable: focus = .page
+        case .ready where state.showing == .guide && !channels.isEmpty: arriveInGuide()
         case .ready:
-            if state.failure(controller: controller) != nil { focus = .retry; return }
+            if state.failure(controller: controller) != nil { Task { await settle(on: .retry) }; return }
             guard let target = arrivalChannel else { focus = .page; return }
             state.heldChannelId = target.id
             arrival &+= 1
         }
+    }
+
+    /// The cell the guide was left on, or what is on now on the channel being
+    /// watched.
+    private func arriveInGuide() {
+        let left = state.guidePosition.channelId
+        if left == nil || !channels.contains(where: { $0.id == left }) || (controller.watching != nil && controller.watching?.id != left),
+           let channel = arrivalChannel {
+            state.guidePosition = .init(channelId: channel.id, programmeStart: onNow(channel).map { Int($0.startsAtMs / 1_000) }, anchor: Int(now / 1_000))
+        }
+        guideRequest &+= 1
     }
 
     private var arrivalChannel: LibraryChannel? {
@@ -461,12 +510,18 @@ struct EncoreChannelsPage: View {
     private func settleArrival(_ scroll: ScrollViewProxy) async {
         guard arrival > 0, let id = state.heldChannelId else { return }
         scroll.scrollTo(id)
+        await settle(on: .row(id))
+    }
+
+    /// The system puts focus back somewhere of its own as full screen closes,
+    /// so one write can be lost.
+    private func settle(on target: Focus) async {
         for _ in 0..<10 {
             await Task.yield()
             guard !Task.isCancelled else { return }
-            focus = .row(id)
+            focus = target
             do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return }
-            if focus == .row(id) { return }
+            if focus == target { return }
         }
     }
 
@@ -567,7 +622,7 @@ struct EncoreChannelsPage: View {
     @ViewBuilder private func detail(width: CGFloat) -> some View {
         let height = (width * 9 / 16).rounded()
         if let failure = state.failure(controller: controller) {
-            EncoreChannelFailureMessage(title: failure.title, detail: failureDetail(failure)) { failureActions(failure) }
+            EncoreChannelFailureMessage(title: failure.title, detail: state.failureDetail(failure, controller: controller, nowMs: now)) { failureActions(failure) }
                 .frame(width: width, height: height)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .task(id: failure.itemId) { await state.titles.hold(controller.programmes.first { $0.itemId == failure.itemId }) }
@@ -641,13 +696,6 @@ struct EncoreChannelsPage: View {
 
     // MARK: States
 
-    private func failureDetail(_ failure: EncoreChannelsState.Failure) -> String {
-        let next = EncoreChannelsState.next(failure.channel, in: controller.programmes, afterMs: now)
-        return EncoreChannelText.failure(channel: failure.channel.name,
-                                         fileMissing: state.titles[failure.itemId]?.fileMissing ?? false,
-                                         next: next.map(state.name), at: next?.startsAtMs)
-    }
-
     @ViewBuilder private func failureActions(_ failure: EncoreChannelsState.Failure) -> some View {
         let targets: [Focus] = [.retry] + (failure.itemId == nil ? [] : [.openTitle])
         Button { Task { await state.watch(failure.channel, controller: controller); recoverFocus() } } label: {
@@ -657,7 +705,7 @@ struct EncoreChannelsPage: View {
         .focused($focus, equals: .retry).modifier(detailInput(.retry, among: targets))
         .accessibilityIdentifier("channel-retry")
         if let itemId = failure.itemId {
-            Button("Open \(failure.title)") { navigation.navigate(to: .item(itemId)) }
+            Button("Open \(failure.title)") { openTitle(itemId) }
                 .encoreLiveAction()
                 .focused($focus, equals: .openTitle).modifier(detailInput(.openTitle, among: targets))
                 .accessibilityIdentifier("channel-open-title")
@@ -696,36 +744,15 @@ struct EncoreChannelsPage: View {
         }
     }
 
-    // MARK: More
-
-    @ViewBuilder private var panel: some View {
-        RemoteChoicePanel(scope: EncoreChannelsState.panelScope, title: "More", choices: moreChoices)
-    }
-
-    private var moreChoices: [RemoteChoice] {
-        var choices: [RemoteChoice] = []
-        if controller.watching != nil {
-            if let itemId = controller.resolved?.itemId {
-                let name = state.titles[itemId]?.name ?? controller.title ?? "this title"
-                choices.append(RemoteChoice(id: "open", label: "Open \(name)", selected: false, section: "This channel") {
-                    afterPanel = { navigation.navigate(to: .item(itemId)) }
-                })
-            }
-            choices.append(RemoteChoice(id: "stop", label: "Stop watching", selected: false, section: "This channel") {
-                Task { await state.stop(controller: controller) }
-            })
-        }
-        choices.append(RemoteChoice(id: "refresh", label: "Refresh channels", selected: false, section: "Channel list") {
-            state.titles.refresh()
-            Task { await controller.refresh() }
-        })
-        choices.append(RemoteChoice(id: "report", label: "Report a problem", selected: false, section: "Help") { afterPanel = report })
-        return choices
-    }
+    // MARK: Panels
 
     private func panelClosed() {
         if let next = afterPanel { afterPanel = nil; next(); return }
-        focusHeader(.more)
+        switch state.lastPanel {
+        case .later: guideRequest &+= 1
+        case .view: focusHeader(.view)
+        case .more, nil: focusHeader(.more)
+        }
     }
 
     private func report() {

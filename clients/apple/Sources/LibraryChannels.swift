@@ -893,6 +893,9 @@ struct LibraryChannelsView: View {
     @StateObject private var ownEncoreState = EncoreChannelsState()
     @FocusState private var ownHeaderFocus: EncoreChannelsTool?
     @State private var encoreReturn = 0
+    /// What the viewer asked for from full screen, which has to close first.
+    @State private var afterFullscreen: (() -> Void)?
+    @State private var returnsToFullscreen = false
     private var encore: EncoreChannelsState { encoreState ?? ownEncoreState }
     #endif
     @State private var fullscreen = false
@@ -978,7 +981,11 @@ struct LibraryChannelsView: View {
                 returnChannel = nil
                 Task {
                     #if os(tvOS)
-                    if encoreLayout { await encore.watch(channel, controller: controller); return }
+                    if encoreLayout {
+                        if returnsToFullscreen { returnsToFullscreen = false; fullscreen = true }
+                        await encore.watch(channel, controller: controller)
+                        return
+                    }
                     #endif
                     await controller.tune(channel)
                 }
@@ -996,13 +1003,13 @@ struct LibraryChannelsView: View {
             ).environmentObject(model)
         }
         .fullScreenCover(isPresented: $fullscreen) {
-            channelFullscreenSurface
+            fullscreenSurface
                 .remoteScope("library-channel-player")
                 .background(RemoteOwnedPresentationProbe(navigation: channelNavigation, token: channelCoverOwner, scope: "library-channel-player"))
                 .onDisappear {
                     channelNavigation.detachPresentation(channelCoverOwner)
                     #if os(tvOS)
-                    encoreReturn += 1
+                    if let next = afterFullscreen { afterFullscreen = nil; next() } else { encoreReturn += 1 }
                     #endif
                 }
                 .diagnosticReportHost(owner: "channel-player")
@@ -1043,11 +1050,11 @@ struct LibraryChannelsView: View {
         #endif
         .task {
             #if os(tvOS)
-            encore.titles.connect { [weak model] itemId in
-                guard let model else { throw CancellationError() }
-                return try await model.itemDetail(itemId)
-            }
+            encore.titles.connect { [model] itemId in try await model.itemDetail(itemId) }
             encore.titles.refresh()
+            encore.schedule.connect { [model] ids, from, to in
+                try await model.requireAPI().libraryChannelGuide(ids: ids, from: from, to: to)
+            }
             #endif
             await controller.load(model: model)
             #if os(tvOS)
@@ -1084,7 +1091,7 @@ struct LibraryChannelsView: View {
                 .focusSection()
             }
             EncoreChannelsPage(state: encore, controller: controller, focusRequest: focusRequest + encoreReturn, fullscreen: $fullscreen,
-                               pictureInPicture: channelPictureInPicture, watchFromStart: watchFromStart,
+                               pictureInPicture: channelPictureInPicture, watchFromStart: watchFromStart, openTitle: openTitle,
                                focusHeader: focusEncoreHeader ?? { ownHeaderFocus = $0 == .segment ? .favourites : $0 })
         }
     }
@@ -1092,12 +1099,24 @@ struct LibraryChannelsView: View {
     /// The local title from its beginning, in the ordinary player. A channel
     /// that was playing is joined again afterwards, where it has got to.
     private func watchFromStart(_ programme: LibraryChannelProgramme, on channel: LibraryChannel) {
+        if fullscreen {
+            returnsToFullscreen = controller.watching != nil
+            afterFullscreen = { watchFromStart(programme, on: channel) }
+            fullscreen = false
+            return
+        }
         returnChannel = controller.watching
         let title = encore.titles[programme.itemId]
         personalPlayback = PlayContext(itemId: programme.itemId, fileId: programme.fileId, startMs: 0,
                                        durationMs: Int(programme.endsAtMs - programme.startsAtMs), title: encore.name(programme),
                                        overview: title?.item.overview ?? "Started from \(channel.name).")
         Task { await encore.stop(controller: controller) }
+    }
+
+    /// The title's own page. Channels stops as the page takes its place.
+    private func openTitle(_ itemId: Int) {
+        let open = { channelNavigation.navigate(to: .item(itemId)) }
+        if fullscreen { afterFullscreen = open; fullscreen = false } else { open() }
     }
 
     /// The programme that is on, on the channel being watched or the first one.
@@ -1162,6 +1181,18 @@ struct LibraryChannelsView: View {
             }
             Text(controller.message).font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    @ViewBuilder private var fullscreenSurface: some View {
+        #if os(tvOS)
+        if encoreLayout {
+            EncoreChannelFullScreen(state: encore, controller: controller, pictureInPicture: channelPictureInPicture,
+                                    close: { fullscreen = false }, play: watchFromStart, openTitle: openTitle)
+                .marqueeDarkGround()
+        } else { channelFullscreenSurface }
+        #else
+        channelFullscreenSurface
+        #endif
     }
 
     private var channelFullscreenSurface: some View {
