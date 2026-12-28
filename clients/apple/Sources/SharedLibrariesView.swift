@@ -378,6 +378,7 @@ private struct SharedLibraryCard: View {
 
 struct SharedLibraryItemsView: View {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    @Environment(\.encoreLayout) private var encoreLayout
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     #endif
@@ -417,7 +418,12 @@ struct SharedLibraryItemsView: View {
         return wide ? 12 : 18
         #endif
     }
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if encoreLayout { SharedEncoreLibraryView(library: library, parent: parent, title: title) }
+        else { standardPage }
+    }
+
+    private var standardPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 #if os(tvOS)
@@ -596,6 +602,580 @@ struct SharedLibraryItemsView: View {
         } catch { if generation == requestGeneration, !Task.isCancelled { self.error = error.localizedDescription } }
         if generation == requestGeneration { loading = false }
     }
+}
+
+// MARK: - Encore
+
+/// The choices and pages of one shared list under Encore. The page that owns it
+/// stays beneath the title it opens, so Sort, Show and the titles already read
+/// are there on the way back.
+@MainActor
+final class SharedLibraryGridState: ObservableObject {
+    @Published var query = ""
+    @Published var sort: SharedLibrarySort = .title
+    @Published var show: SharedLibraryShow = .all
+    @Published private(set) var items: [Item] = []
+    /// The server's count: only for the whole list, or a search of it.
+    @Published private(set) var total: Int?
+    /// The orders the newest first page named; nil before one has arrived.
+    @Published private(set) var offeredSorts: [SharedLibrarySort]?
+    @Published private(set) var loading = false
+    @Published private(set) var failure: Failure?
+
+    struct Failure: Equatable {
+        /// The other server did not answer, rather than refused.
+        let unreachable: Bool
+        let message: String
+    }
+
+    enum SortControl: Equatable {
+        case chip
+        /// One order only: said, with nothing to open.
+        case text
+        case none
+    }
+
+    let library: SharedLibraryRow
+    let parent: SharedPlaybackReference?
+    private var browse = SharedBrowseAccumulator()
+    private var started = false
+    private var listed: String?
+    private var generation = UUID()
+    private var client: () throws -> SharedLibraryClient = { try SharedLibraryClient() }
+
+    init(library: SharedLibraryRow, parent: SharedPlaybackReference?) {
+        self.library = library
+        self.parent = parent
+    }
+
+    /// Seasons and episodes have one order and no filter.
+    var choosable: Bool { parent == nil }
+    /// What a request depends on; a change starts the list again.
+    var key: String { [query, sort.rawValue, show.rawValue].joined(separator: "\u{1f}") }
+    var hasMore: Bool { browse.nextCursor != nil }
+    /// Nothing to show yet, and more may come.
+    var pending: Bool { items.isEmpty && failure == nil && (loading || !started || hasMore) }
+    var shownTotal: Int? { choosable && show == .all ? total : nil }
+    var sortControl: SortControl {
+        guard choosable, show == .all || show == .unwatched else { return .none }
+        guard let offeredSorts else { return started ? .text : .chip }
+        return offeredSorts.count > 1 ? .chip : .text
+    }
+    var sortChoices: [SharedLibrarySort] { offeredSorts ?? [] }
+
+    /// Reads the list the choices name. The same list is left as it stands, so
+    /// returning to the page keeps its place.
+    func load(using client: @escaping () throws -> SharedLibraryClient) async {
+        self.client = client
+        // A read cancelled with the page may not have finished unwinding.
+        generation = UUID()
+        loading = false
+        if listed != key { reset() }
+        if !started || items.isEmpty && hasMore { await fill() }
+    }
+
+    func reload() async {
+        listed = nil
+        await load(using: client)
+    }
+
+    /// The next page, when the viewer nears the end of what is shown.
+    func more() async {
+        guard !loading, failure == nil, hasMore, listed == key else { return }
+        await fill()
+    }
+
+    func retry() async {
+        guard !loading else { return }
+        failure = nil
+        await fill()
+    }
+
+    /// A title marked from its card. The next read brings the server's own.
+    func apply(_ item: Item) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index] = item
+    }
+
+    private func reset() {
+        listed = key
+        browse = SharedBrowseAccumulator()
+        started = false
+        items = []
+        total = nil
+        failure = nil
+    }
+
+    /// Reads until there is another title to show or the list ends: an
+    /// Unwatched page can be short or empty and still have more behind it.
+    private func fill() async {
+        let generation = generation
+        func current() -> Bool { generation == self.generation && !Task.isCancelled }
+        loading = true
+        failure = nil
+        defer { if generation == self.generation { loading = false } }
+        let before = items.count
+        do {
+            let client = try client()
+            repeat {
+                let cursor = browse.nextCursor
+                let page = try await client.page(library.identity, parent: parent, q: query,
+                                                 sort: choosable && sort != .title ? sort : nil,
+                                                 show: choosable && show != .all ? show : nil, cursor: cursor)
+                try client.requireCurrent()
+                guard current() else { return }
+                let known = browse.items.count
+                try browse.append(page, requestedCursor: cursor, library: library.identity)
+                if !started {
+                    started = true
+                    total = browse.total
+                    if choosable, show == .all || show == .unwatched { offeredSorts = browse.offeredSorts ?? [.title] }
+                }
+                items += browse.items.dropFirst(known).compactMap { SharedItems.shared.item($0, in: library) }
+            } while items.count == before && hasMore
+        } catch {
+            guard current() else { return }
+            let status = (error as? APIError)?.httpStatus
+            failure = Failure(unreachable: error is URLError || (status ?? 0) >= 500 || status == 429,
+                              message: error.localizedDescription)
+        }
+    }
+}
+
+extension SharedLibrarySort {
+    var encoreLabel: String {
+        switch self {
+        case .title: return "Title"
+        case .added: return "Recently added"
+        case .year: return "Year"
+        case .resolution: return "Resolution"
+        }
+    }
+}
+
+extension SharedLibraryShow {
+    var label: String {
+        switch self {
+        case .all: return "All"
+        case .unwatched: return "Unwatched"
+        case .inprogress: return "In progress"
+        case .watched: return "Watched"
+        }
+    }
+}
+
+/// A shared library, or a shared show's seasons or episodes, on the grid and
+/// toolbar of a local library. It has no letter strip: the titles arrive a page
+/// at a time.
+struct SharedEncoreLibraryView: View {
+    let title: String
+    @StateObject private var grid: SharedLibraryGridState
+    private let route: Route
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    @State private var choiceMenu: String?
+    @State private var searchNonce = UUID()
+    #if os(tvOS)
+    @FocusState private var focusedItem: Int?
+    @State private var arrived = false
+    @State private var typing = false
+    @State private var bookmark: Int?
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    @Environment(\.pageMargin) private var margin
+    @Environment(\.dismiss) private var dismissPage
+    @State private var pageWidth: CGFloat = 0
+    @State private var scrolledPastTitle = false
+    #endif
+
+    init(library: SharedLibraryRow, parent: SharedPlaybackReference? = nil, title: String? = nil) {
+        self.title = title ?? library.name
+        route = .sharedLibrary(library, parent: parent, title: title)
+        _grid = StateObject(wrappedValue: SharedLibraryGridState(library: library, parent: parent))
+    }
+
+    private var serverName: String { SharedLibraryCopy.sourceName(grid.library.sourceName) }
+    private var scope: String { RemoteNavigationCoordinator.routeScope(route) }
+    /// Episodes and tracks are wide pictures; everything else is a poster.
+    private var landscape: Bool {
+        !grid.choosable && !grid.items.isEmpty && grid.items.allSatisfy { ["episode", "track"].contains($0.kind.lowercased()) }
+    }
+    private var count: String? {
+        grid.shownTotal.map { "\($0) " + EncoreLibraryCount.noun(kind: grid.library.kind, count: $0) }
+    }
+
+    #if os(tvOS)
+    private var columnCount: Int {
+        landscape ? EncoreTVGrid.landscapeColumnCount(model.posterSize) : EncoreTVGrid.columnCount(model.posterSize)
+    }
+    private var cardWidth: CGFloat {
+        landscape ? EncoreTVGrid.landscapeWidth(model.posterSize) : EncoreTVGrid.width(model.posterSize)
+    }
+    private var columns: [GridItem] { EncoreTVGrid.columns(model.posterSize, landscape: landscape) }
+    private var rowSpacing: CGFloat { EncoreTVGrid.rowSpacing }
+    #else
+    private var metrics: EncoreGridMetrics {
+        EncoreGridMetrics(width: max(1, pageWidth - margin * 2), wide: shelfStyle.wide, size: model.posterSize, landscape: landscape)
+    }
+    private var columnCount: Int { metrics.columns }
+    private var cardWidth: CGFloat { metrics.cardWidth }
+    private var columns: [GridItem] { metrics.items }
+    private var rowSpacing: CGFloat { 24 }
+    #endif
+
+    var body: some View {
+        page
+            .background(Palette.bg.ignoresSafeArea())
+            .remoteChoicePresentation(isPresented: Binding(get: { choiceMenu != nil }, set: { if !$0 { choiceMenu = nil } }),
+                                      scope: scope + ":" + (choiceMenu ?? "view")) {
+                if let menu = choiceMenu {
+                    RemoteChoicePanel(scope: scope + ":" + menu, title: menuTitle(menu), choices: choices(menu))
+                }
+            }
+            .onAppear {
+                updateOrder()
+                navigation.setSearch(scope: scope, nonce: searchNonce) { grid.query = $0 }
+            }
+            .onDisappear { navigation.removeSearch(scope: scope, nonce: searchNonce) }
+            .onTitleChange { grid.apply($0) }
+            .onChange(of: grid.items.map(\.id)) { _, _ in updateOrder() }
+            .onChange(of: columnCount) { _, _ in updateOrder() }
+            .task(id: grid.key) { await grid.load(using: model.sharedLibraryClient) }
+    }
+
+    private var cards: some View {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: rowSpacing) {
+            ForEach(Array(grid.items.enumerated()), id: \.element.id) { index, item in
+                NavigationLink(value: item.route) { card(item) }
+                    .posterButtonStyle()
+                    .titleQuickActions(item)
+                    .id(item.id)
+                    .accessibilityIdentifier("shared:item:\(item.id)")
+                    #if os(tvOS)
+                    .focused($focusedItem, equals: item.id)
+                    #endif
+                    .remoteControl("item:\(item.id)", label: item.title) { navigation.navigate(to: item.route) }
+                    .onAppear {
+                        if index >= grid.items.count - columnCount * 2 { Task { await grid.more() } }
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder private func card(_ item: Item) -> some View {
+        if landscape {
+            #if os(tvOS)
+            MarqueeTVLandscapeCard(item: item, width: cardWidth)
+            #else
+            EncoreTouchLandscape(item: item, width: cardWidth)
+            #endif
+        } else {
+            PosterCard(item: item, width: cardWidth)
+        }
+    }
+
+    /// Where the posters will be.
+    private var skeleton: some View {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: rowSpacing) {
+            ForEach(0..<columnCount * 3, id: \.self) { _ in
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Palette.surface)
+                    .frame(width: cardWidth, height: cardWidth * 1.5)
+                    // The room a card's two lines will take.
+                    .padding(.bottom, Self.captionHeight)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading \(title)")
+        .accessibilityIdentifier("shared:loading")
+    }
+
+    #if os(tvOS)
+    private static let captionHeight: CGFloat = 76
+    #else
+    private static let captionHeight: CGFloat = 42
+    #endif
+
+    private struct Message {
+        let symbol: String
+        let title: String
+        var detail: String?
+        let button: String
+        let action: () -> Void
+    }
+
+    /// What a page with no titles says, and the one thing to do about it.
+    private var message: Message {
+        if let failure = grid.failure {
+            if failure.unreachable {
+                return Message(symbol: "wifi.slash", title: "Can't reach \(serverName)",
+                               detail: "Your place in every title is kept here.", button: "Try again") { Task { await grid.retry() } }
+            }
+            return Message(symbol: "exclamationmark.triangle", title: "Couldn't load \(title)", detail: failure.message,
+                           button: "Try again") { Task { await grid.retry() } }
+        }
+        if !grid.query.isEmpty {
+            return Message(symbol: "magnifyingglass", title: "No matching titles", detail: "Nothing here is called that.",
+                           button: "Clear search") { grid.query = "" }
+        }
+        let showAll = { grid.show = .all }
+        switch grid.choosable ? grid.show : .all {
+        case .unwatched:
+            return Message(symbol: "checkmark.circle", title: "Nothing left to watch here",
+                           detail: "You have watched everything in \(title).", button: "Show all", action: showAll)
+        case .inprogress:
+            return Message(symbol: "rectangle.stack", title: "Nothing in progress",
+                           detail: "You have not left anything part-way in \(title).", button: "Show all", action: showAll)
+        case .watched:
+            return Message(symbol: "rectangle.stack", title: "Nothing watched yet",
+                           detail: "You have not finished anything in \(title).", button: "Show all", action: showAll)
+        case .all:
+            return Message(symbol: "rectangle.stack", title: "Nothing here yet", detail: "There are no titles to show.",
+                           button: "Check again") { Task { await grid.reload() } }
+        }
+    }
+
+    // MARK: Choices
+
+    private func menuTitle(_ menu: String) -> String { menu == "filter" ? "Show" : menu.capitalized }
+
+    private func value(_ menu: String) -> String {
+        switch menu {
+        case "sort": return grid.sort.encoreLabel
+        case "filter": return grid.show.label
+        default: return "Grid"
+        }
+    }
+
+    private var menus: [String] {
+        guard grid.choosable else { return [] }
+        return (grid.sortControl == .none ? [] : ["sort"]) + ["filter", "view"]
+    }
+
+    private func opens(_ menu: String) -> Bool { menu != "sort" || grid.sortControl == .chip }
+
+    private func openChoices(_ menu: String) {
+        guard !choices(menu).isEmpty else { return }
+        let panel = scope + ":" + menu
+        navigation.openModal(scope: panel, opener: "library:" + menu) { choiceMenu = nil }
+        if navigation.activeScope == panel { choiceMenu = menu }
+    }
+
+    private func choices(_ menu: String) -> [RemoteChoice] {
+        switch menu {
+        case "sort": return grid.sortChoices.map { option in
+            RemoteChoice(id: option.rawValue, label: option.encoreLabel, selected: grid.sort == option) { grid.sort = option }
+        }
+        case "filter": return SharedLibraryShow.allCases.map { option in
+            RemoteChoice(id: option.rawValue, label: option.label, selected: grid.show == option) { grid.show = option }
+        }
+        // A grid is the one layout a paged list has; its size is the choice.
+        default: return PosterSize.allCases.map { size in
+            RemoteChoice(id: size.rawValue, label: size.label, selected: model.posterSize == size) { model.setPosterSize(size) }
+        }
+        }
+    }
+
+    private func updateOrder() {
+        let tools = ["library:search"] + menus.filter(opens).map { "library:" + $0 }
+        let titles = grid.items.map { "item:\($0.id)" }
+        if titles.isEmpty && grid.pending { return }
+        navigation.setOrder(scope: scope, keys: (titles.isEmpty ? ["library:recover"] : []) + titles + tools, columns: columnCount)
+        #if os(tvOS)
+        arrive()
+        #endif
+    }
+
+    #if os(tvOS)
+    // MARK: Apple TV
+
+    private var bookmarked: Int? { bookmark ?? grid.items.first?.id }
+
+    /// Opening the page lands on its first title. A viewer who has already
+    /// moved, or is coming back, is left where they are.
+    private func arrive() {
+        guard !arrived, navigation.activeScope == scope, let id = bookmarked else { return }
+        arrived = true
+        if navigation.focusedKey?.hasPrefix("item:") != true { navigation.focusControl(scope: scope, key: "item:\(id)") }
+    }
+
+    private var page: some View {
+        ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 0) {
+                toolbar
+                    .remoteContentReturn(to: bookmarked.map { "item:\($0)" }) { }
+                ScrollView {
+                    content
+                        .padding(.top, EncoreTVBrowseMetrics.contentGap)
+                        .padding(.bottom, 60)
+                }
+                .encorePageScroll()
+                .accessibilityIdentifier("library-results")
+                .focusSection()
+            }
+            .pageMargin()
+            .modifier(EncoreTVPageEntry(focus: $focusedItem, target: bookmarked))
+            .onChange(of: focusedItem) { _, id in if let id { bookmark = id } }
+            .onChange(of: navigation.focusRequestRevision) { _, _ in
+                guard navigation.activeScope == scope, let key = navigation.requestedFocus, key.hasPrefix("item:"),
+                      let id = Int(key.dropFirst(5)) else { return }
+                proxy.scrollTo(id, anchor: .center)
+            }
+            .navigationTitle("")
+        }
+    }
+
+    private var toolbar: some View {
+        EncoreTVToolbar(title: title, count: count, from: serverName) {
+            let search = { typing = true }
+            Button(action: search) {
+                HStack(spacing: 12) {
+                    Image(systemName: "magnifyingglass")
+                    if !grid.query.isEmpty { Text(grid.query).lineLimit(1).frame(maxWidth: 220).fixedSize() }
+                }
+            }
+            .buttonStyle(EncoreTVChipStyle(round: grid.query.isEmpty))
+            .accessibilityLabel("Find a title")
+            .accessibilityValue(grid.query)
+            .accessibilityIdentifier("library:search")
+            .remoteControl("library:search", label: "Find a title", activate: search)
+            ForEach(menus, id: \.self) { menu in
+                if opens(menu) {
+                    Button { openChoices(menu) } label: { EncoreTVValueLabel(name: menuTitle(menu), value: value(menu)) }
+                        .buttonStyle(EncoreTVChipStyle())
+                        .accessibilityIdentifier("library:" + menu)
+                        .remoteControl("library:" + menu, label: menuTitle(menu)) { openChoices(menu) }
+                } else {
+                    EncoreTVValueLabel(name: menuTitle(menu), value: value(menu))
+                        .font(.system(size: EncoreTVBrowseMetrics.chipText))
+                        .foregroundStyle(Palette.muted)
+                        .padding(.horizontal, 12)
+                        .accessibilityIdentifier("library:" + menu)
+                }
+            }
+        }
+        .encoreTVKeyboard(isPresented: $typing, text: $grid.query, prompt: "Find a title")
+    }
+
+    @ViewBuilder private var content: some View {
+        if grid.pending {
+            skeleton
+        } else if grid.items.isEmpty {
+            let message = message
+            EncoreTVMessage(symbol: message.symbol, title: message.title, detail: message.detail, button: message.button,
+                            key: "library:recover", action: message.action)
+                .padding(.top, 140)
+        } else {
+            VStack(alignment: .leading, spacing: 32) {
+                cards
+                if let failure = grid.failure {
+                    HStack(spacing: 24) {
+                        Text(failure.unreachable ? "Can't reach \(serverName)" : failure.message)
+                            .font(.system(size: MarqueeTVMetrics.secondary, weight: .medium))
+                            .foregroundStyle(Palette.muted)
+                        Button("Try again") { Task { await grid.retry() } }.buttonStyle(EncoreTVChipStyle())
+                    }
+                    .focusSection()
+                } else if grid.loading {
+                    ProgressView().tint(Palette.accent).frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+    #else
+    // MARK: iPhone and iPad
+
+    private var page: some View {
+        VStack(spacing: 0) {
+            EncoreLibraryBar(title: title, showsTitle: scrolledPastTitle && !shelfStyle.wide, wide: shelfStyle.wide,
+                             count: count, from: serverName, back: { dismissPage() })
+            if shelfStyle.wide { tools }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !shelfStyle.wide {
+                        EncoreLibraryTitle(title: title, count: count, from: serverName).pageMargin()
+                            .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).maxY < 6 } action: { scrolledPastTitle = $0 }
+                        tools
+                    }
+                    content
+                        .padding(.horizontal, margin)
+                        .padding(.top, 8).padding(.bottom, 24)
+                }
+            }
+            .accessibilityIdentifier("library-results")
+            .refreshable { await grid.reload() }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pageWidth = $0 }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+        // Encore draws the title, count and Back itself.
+        .toolbar(.hidden, for: .navigationBar)
+        .swipeBack(true)
+    }
+
+    private var tools: some View {
+        let field = EncoreSearchField(prompt: "Search \(title)", text: $grid.query)
+            .remoteControl("library:search", label: "Find a title") {}
+        return Group {
+            if shelfStyle.wide {
+                HStack(spacing: 8) { chips; Spacer(minLength: 12); field.frame(maxWidth: 260) }
+                    .pageMargin().padding(.vertical, 8)
+            } else {
+                VStack(spacing: 0) {
+                    field.pageMargin().padding(.top, 8)
+                    if !menus.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) { chips }.pageMargin()
+                        }
+                        .padding(.top, 6)
+                    }
+                }
+            }
+        }
+    }
+
+    private var chips: some View {
+        ForEach(menus, id: \.self) { menu in
+            if opens(menu) {
+                EncoreValueChip(name: menuTitle(menu), value: value(menu),
+                                active: menu == "filter" && grid.show != .all) { openChoices(menu) }
+                    .accessibilityIdentifier("library:" + menu)
+                    .remoteControl("library:" + menu, label: menuTitle(menu)) { openChoices(menu) }
+            } else {
+                Text(menuTitle(menu) + " " + value(menu))
+                    .font(.subheadline).foregroundStyle(Palette.muted)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("library:" + menu)
+            }
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if grid.pending {
+            skeleton
+        } else if grid.items.isEmpty {
+            let message = message
+            EncoreTouchMessage(symbol: message.symbol, title: message.title, detail: message.detail, button: message.button,
+                               action: message.action)
+                .frame(maxWidth: .infinity)
+        } else {
+            VStack(alignment: .leading, spacing: 16) {
+                cards
+                if let failure = grid.failure {
+                    HStack {
+                        Text(failure.unreachable ? "Can't reach \(serverName)" : failure.message)
+                            .font(.subheadline).foregroundStyle(Palette.muted)
+                        Spacer()
+                        Button("Try again") { Task { await grid.retry() } }.frame(minHeight: 44)
+                    }
+                } else if grid.loading {
+                    ProgressView().tint(Palette.tint).frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+    #endif
 }
 
 struct SharedLibraryDetailView: View {

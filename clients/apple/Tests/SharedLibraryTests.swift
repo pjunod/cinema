@@ -320,4 +320,98 @@ final class SharedLibraryTests: XCTestCase {
         XCTAssertNil(file.hdr); XCTAssertNil(file.dolbyVision); XCTAssertNil(file.audioStreams); XCTAssertNil(file.subtitleStreams)
         XCTAssertNil(file.chapters); XCTAssertNil(file.skipRegions); XCTAssertNil(detail.item.presentation)
     }
+
+    // MARK: The Encore grid
+
+    private func row(_ source: SharedLibraryIdentity) -> SharedLibraryRow {
+        SharedLibraryRow(identity: source, name: "Films", sourceName: "Juniper", kind: "movie")
+    }
+    private func wireTitles(_ ids: ClosedRange<Int>) throws -> [[String: Any]] {
+        try ids.map { try wireItem(first, id: String($0)) }
+    }
+
+    @MainActor
+    func testTheGridSendsItsSortAndShowAndKeepsTheFirstPagesCount() async throws {
+        SharedBrowseHTTP.respond = { request in
+            let query = self.queryItems(request)
+            if query["cursor"] != nil { return (200, self.pageReply(try self.wireTitles(3...4))) }
+            let extra: [String: Any] = query["show"] == "watched" ? [:] : ["total": 4, "sorts": ["title", "added", "year", "resolution"]]
+            return (200, self.pageReply(try self.wireTitles(1...2), extra.merging(["next_cursor": "c1"]) { $1 }))
+        }
+        let api = try client()
+        let grid = SharedLibraryGridState(library: row(first), parent: nil)
+        await grid.load(using: { api })
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests[0]), ["q": "", "limit": "60"])
+        XCTAssertEqual(grid.sortControl, .chip); XCTAssertEqual(grid.sortChoices, SharedLibrarySort.allCases)
+        XCTAssertEqual(grid.shownTotal, 4)
+        await grid.more()
+        XCTAssertEqual(grid.items.count, 4); XCTAssertEqual(grid.shownTotal, 4, "a later page has no count")
+
+        // Coming back to the page asks for nothing and keeps the list.
+        let asked = SharedBrowseHTTP.requests.count, shown = grid.items.map(\.id)
+        await grid.load(using: { api })
+        XCTAssertEqual(SharedBrowseHTTP.requests.count, asked); XCTAssertEqual(grid.items.map(\.id), shown)
+
+        grid.sort = .year; grid.show = .unwatched
+        await grid.load(using: { api })
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests.last!)["sort"], "year")
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests.last!)["show"], "unwatched")
+        XCTAssertNil(grid.shownTotal, "a filtered list has no count")
+        XCTAssertEqual(grid.sortControl, .chip)
+
+        grid.show = .watched
+        await grid.load(using: { api })
+        XCTAssertEqual(grid.sortControl, .none); XCTAssertNil(grid.shownTotal)
+    }
+
+    @MainActor
+    func testTheGridReadsPastEmptyPagesBeforeItCallsAListEmpty() async throws {
+        SharedBrowseHTTP.respond = { request in
+            switch self.queryItems(request)["cursor"] {
+            case nil: return (200, self.pageReply([], ["next_cursor": "c1"]))
+            case "c1": return (200, self.pageReply([], ["next_cursor": "c2"]))
+            default: return (200, self.pageReply(try self.wireTitles(1...1)))
+            }
+        }
+        let api = try client()
+        let grid = SharedLibraryGridState(library: row(first), parent: nil)
+        grid.show = .unwatched
+        XCTAssertTrue(grid.pending)
+        await grid.load(using: { api })
+        XCTAssertEqual(SharedBrowseHTTP.requests.count, 3); XCTAssertEqual(grid.items.count, 1); XCTAssertFalse(grid.pending)
+
+        SharedBrowseHTTP.respond = { request in
+            (200, self.pageReply([], self.queryItems(request)["cursor"] == nil ? ["next_cursor": "c1"] : [:]))
+        }
+        await grid.reload()
+        XCTAssertEqual(SharedBrowseHTTP.requests.count, 5); XCTAssertTrue(grid.items.isEmpty); XCTAssertFalse(grid.pending)
+        XCTAssertNil(grid.failure)
+    }
+
+    @MainActor
+    func testAnOlderServersOneOrderIsSaidAndSeasonsOfferNeither() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, self.pageReply(try self.wireTitles(1...1), ["sorts": ["title"]])) }
+        let api = try client()
+        let older = SharedLibraryGridState(library: row(first), parent: nil)
+        await older.load(using: { api })
+        XCTAssertEqual(older.sortControl, .text)
+
+        let seasons = SharedLibraryGridState(library: row(first), parent: first.reference("5"))
+        seasons.sort = .year; seasons.show = .watched
+        await seasons.load(using: { api })
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests.last!), ["q": "", "limit": "60"])
+        XCTAssertEqual(seasons.sortControl, .none); XCTAssertFalse(seasons.choosable)
+    }
+
+    @MainActor
+    func testAServerThatDoesNotAnswerIsToldApartAndCanBeTriedAgain() async throws {
+        SharedBrowseHTTP.respond = { _ in (503, ["code": "sharing_source_unavailable", "message": "Source unavailable"]) }
+        let api = try client()
+        let grid = SharedLibraryGridState(library: row(first), parent: nil)
+        await grid.load(using: { api })
+        XCTAssertEqual(grid.failure?.unreachable, true); XCTAssertFalse(grid.pending)
+        SharedBrowseHTTP.respond = { _ in (200, self.pageReply(try self.wireTitles(1...2))) }
+        await grid.retry()
+        XCTAssertNil(grid.failure); XCTAssertEqual(grid.items.count, 2)
+    }
 }
