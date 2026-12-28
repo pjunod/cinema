@@ -538,6 +538,10 @@ pub struct JobManager {
     /// Content jobs this node cannot currently read. These exclusions remain
     /// node-local so another voter can claim the row immediately.
     fragment_index_refusals: Mutex<HashMap<String, i64>>,
+    /// Where the searches for a build and for a subtitle job to ask for a
+    /// reader with stand on each full disk.
+    fragment_reader_search: crate::background_jobs::ReaderSearch,
+    pub(crate) subtitle_reader_search: crate::background_jobs::ReaderSearch,
     /// Copy-video identities this executor found it cannot emit for another
     /// node's fragment-index request, with when it found that. The claim
     /// leaves other nodes' rows naming one of them alone, so an idle node
@@ -2260,6 +2264,8 @@ async fn fragment_index_video_identities(
     ))
 }
 
+pub use crate::fragindex::fragment_index_video_identity_options;
+
 /// The one pipeline a caller that can only carry one should work on.
 ///
 /// The durable analysis request (`POST /files/{id}/analysis`) is admin-issued,
@@ -2275,37 +2281,7 @@ async fn fragment_index_video_identities(
 /// Dolby Vision title it would re-derive the pipeline that already exists.
 /// The file would sit at `partial` through every click of a button that ran a
 /// whole-file hash to change nothing.
-/// Every copy-video identity this node would build for a file, paired with the
-/// argv fingerprint that names it.
-pub async fn fragment_index_video_identity_options(
-    store: &dyn Store,
-    file: &MediaFile,
-    have_dovi: bool,
-    convert: bool,
-) -> Result<Vec<(plurx_core::transcode::CopyVideoOptions, String)>, StoreError> {
-    let probe_json = store.get_file_probe_json(file.id).await?;
-    let refit = crate::dv_refit_serving::index_digest(store, file, convert)
-        .await
-        .map_err(StoreError::Task)?;
-    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
-        .await
-        .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_transforms(
-        file,
-        probe_json.as_deref(),
-        have_dovi,
-        convert,
-        refit,
-        hdr10plus,
-    )
-    .into_iter()
-    .map(|video| {
-        let fingerprint = crate::fragindex::identity_for(file, video).argv_fingerprint;
-        (video, fingerprint)
-    })
-    .collect())
-}
-
+///
 /// Which identity a request is asking for.
 ///
 /// A request that names one gets exactly that: three requests with distinct
@@ -2551,6 +2527,8 @@ impl JobManager {
             producing_title: std::sync::Mutex::new(None),
             pretranscode_refusals: Mutex::new(HashMap::new()),
             fragment_index_refusals: Mutex::new(HashMap::new()),
+            fragment_reader_search: Default::default(),
+            subtitle_reader_search: Default::default(),
             analysis_executor_refusals: std::sync::Mutex::new(HashMap::new()),
             shared_pass_marks: Mutex::new(HashMap::new()),
             last_pretranscode_cache_sweep_ms: AtomicI64::new(0),
@@ -2618,6 +2596,7 @@ impl JobManager {
             node_id: self.coordinator.node_id(),
             jobs: self.reconciliation.as_ref(),
             peers: self.peer_activity.as_deref(),
+            build: plurxd_version::version::BUILD,
         };
         let report = match crate::background_jobs::analysis_reconcile::reconcile_retired(
             ctx,
@@ -2645,6 +2624,7 @@ impl JobManager {
             tracing::info!(
                 scanned = report.scanned,
                 retired = report.retired,
+                retired_recipe = report.retired_recipe,
                 absent_target = report.absent_target,
                 replaced = report.replaced,
                 skipped_unfresh = report.skipped_unfresh,
@@ -10803,6 +10783,7 @@ impl JobManager {
                 &node_id,
                 &excluded,
                 &worker.pipeline(),
+                &self.fragment_reader_search,
             )
             .await
             {

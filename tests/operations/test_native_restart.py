@@ -12,6 +12,10 @@ from validation.python_unit_receipts import ReceiptError
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# What CI Fleet reads as a repository file (LOCAL_SCRIPT in its cifleet/vm_content.py). It refuses a
+# run that names one its policy does not pin, and takes a shell path such as "$bin/cargo" for one.
+FLEET_LOCAL_REFERENCE = re.compile(
+    r"(?<![\w/.-])(?:\./)?((?:scripts|tools|bin|ci|deploy|\.github|\.forgejo)/[\w./-]+)")
 HEAD = "a" * 40
 RUN = {"id": 7, "commit_sha": HEAD, "workflow_id": "sharing-restart-native.yml", "status": "success",
        "trigger_event": "workflow_dispatch", "prettyref": "main", "repository": {"id": 1}}
@@ -97,7 +101,7 @@ class NativeRestartCase(unittest.TestCase):
         self.assertIn("PLURX_EXPECT_TEST_COUNT=1", workflow)
         # The fleet policy pins exactly these files, so the job may use no others.
         self.assertNotRegex(workflow, r"uses: \./|\bmake\b")
-        self.assertEqual(set(re.findall(r"scripts/[\w-]+", workflow)),
+        self.assertEqual(set(FLEET_LOCAL_REFERENCE.findall(workflow)),
                          {"scripts/require-test-count", "scripts/sharing-restart-native"})
         self.assertLess(workflow.index("Prove the guest can run"), workflow.index("cargo test"))
         self.assertIn('_RUNNER="$PWD/scripts/sharing-restart-native"', workflow)

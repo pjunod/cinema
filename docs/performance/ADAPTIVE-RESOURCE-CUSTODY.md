@@ -70,7 +70,8 @@ those owner rows and their registration order and checks the request
 fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
-held. A changed boot is not used. Native cgroup leaves are not P members; the
+held. A changed boot is not used to settle them; it only stops them from being
+charged or counted ([amendment of 2026-12-23](#current-refusal-and-platform-behavior)). Native cgroup leaves are not P members; the
 native factory's clean-parent check fences them. A start removes only the empty
 ones. The startup gate is unchanged.
 
@@ -230,10 +231,15 @@ Startup proves that an earlier daemon has ended when it was init of a destroyed
 PID namespace (above) or ran on an earlier boot. It then charges nothing for
 that daemon's direct sources and read domains, which were only its own
 descriptors and threads. After a reboot the same holds for its fixed planning
-graphs. The change is ledger-only (`resource_custody/ended_processes.rs`): the
+graphs. The proof is process-local (`resource_custody/ended_processes.rs`): the
 journal keeps those rows unsettled and every start derives the answer again,
 because an older release refuses a journal that settles with a proof it does not
-know. They still count toward the journal's limit of 1,024 active obligations.
+know. The journal's own producer check skips the same rows: a planning graph
+that a reboot ended holds no producer slot, so it cannot refuse a producer that
+the ledger admits. (Until 2026-12-26 only the ledger skipped them. One leftover
+planning graph of unknown peak then made the journal refuse every new process
+producer, on every start.) They still count toward the journal's limit of 1,024
+active obligations.
 At that limit the journal refuses new work; it always opens. Startup warns with
 the count and the limit, and `resource_ownership.ended_custody` in the system
 report shows both, because `unreconciled_custody` leaves these rows out.
