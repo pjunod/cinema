@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -43,6 +44,7 @@ class EncoreLibraryChannelsTest {
     private val rig = EncoreTvRig(compose)
     private val asked = mutableListOf<Long>()
     private val opened = mutableListOf<Long>()
+    private var episodes = emptySet<Long>()
     private val now = System.currentTimeMillis()
 
     private fun channel(id: String, name: String, enabled: Boolean = true, generation: String? = "g", favourite: Boolean = false) =
@@ -82,7 +84,8 @@ class EncoreLibraryChannelsTest {
                     detail = { id ->
                         asked += id
                         ItemDetail(
-                            Item(id = id, kind = "movie", title = "t$id"),
+                            if (id in episodes) Item(id = id, kind = "episode", title = "Frost Line", show_title = "Northfield", season_number = 1, episode_number = 7)
+                            else Item(id = id, kind = "movie", title = "t$id"),
                             files = listOf(MediaFileDto(id = id, filename = "f", width = 3840, height = 2160)),
                         )
                     },
@@ -145,13 +148,50 @@ class EncoreLibraryChannelsTest {
         assertEquals(1, full)
     }
 
-    @Test fun onlyTheChannelInFocusAndTheOnePlayingAreAskedAbout() {
+    /** Forty channels, each with a programme of its own. */
+    private val many = (0 until 40).map { channel("m$it", "Channel $it") }
+    private val manyOn = many.mapIndexed { i, it -> programme(it.id, 100L + i, "Programme $i", now - 60_000) }
+
+    @Test fun everyRowOnScreenIsAskedAboutOnceAndNoOther() {
+        open(LibraryChannelPlayerState(many, manyOn, message = scheduledChannels(40)))
+        val first = asked.toList()
+        // A television shows some eight rows of the forty.
+        assertTrue("$first", first.size in 6..10)
+        assertEquals((100L until 100L + first.size).toList(), first)
+        rig.press(Key.DirectionDown, 12); rig.press(Key.DirectionUp, 12); rig.press(Key.DirectionDown, 12)
+        assertEquals(asked.distinct(), asked)
+        assertTrue("$asked", asked.size in 12..24)
+    }
+
+    @Test fun aRowTakesItsPosterAndItsShowFromTheSameReply() {
+        episodes = setOf(3L)
         open(playing)
-        assertEquals(listOf(1L), asked)
-        rig.press(Key.DirectionDown, 2); assertFocus("Northfield Day")
-        assertEquals(listOf(1L, 3L), asked)
-        rig.press(Key.DirectionUp, 2); rig.press(Key.DirectionDown, 2)
-        assertEquals(listOf(1L, 3L), asked)
+        assertTrue(rig.shows("Northfield · S1 · E7"))
+        assertEquals(listOf(1L, 3L, 5L), asked.sorted())
+    }
+
+    @Test fun threeAreAskedAboutAtOnceAndARowThatLeavesGivesItsPlaceUp() = kotlinx.coroutines.test.runTest {
+        val put = mutableListOf<Long>()
+        val answers = mutableMapOf<Long, kotlinx.coroutines.CompletableDeferred<ItemDetail>>()
+        val lookup = ProgrammeLookup(backgroundScope) { id -> put += id; answers.getOrPut(id) { kotlinx.coroutines.CompletableDeferred() }.await() }
+        val rows = (1L..6L).map { id -> launch { lookup.want(id) } }
+        testScheduler.runCurrent()
+        assertEquals(listOf(1L, 2L, 3L), put)
+        // The first is under way, so it finishes; the fourth has not started, so it never does.
+        rows[0].cancel(); rows[3].cancel()
+        answers.getValue(1).complete(ItemDetail(Item(id = 1, kind = "movie", title = "t")))
+        answers.getValue(2).completeExceptionally(IllegalStateException("no"))
+        testScheduler.runCurrent()
+        assertEquals(listOf(1L, 2L, 3L, 5L, 6L), put)
+        assertEquals("t", lookup[1]?.item?.title)
+        lookup.want(1); lookup.want(2); testScheduler.runCurrent()
+        assertEquals(listOf(1L, 2L, 3L, 5L, 6L), put)
+        // Refreshing the page is what lets the one that failed be asked about again.
+        answers.values.forEach { it.complete(ItemDetail(Item(id = 9, kind = "movie", title = "t"))) }
+        answers.remove(2)
+        testScheduler.runCurrent()
+        lookup.retry(); lookup.want(1); lookup.want(2); testScheduler.runCurrent()
+        assertEquals(listOf(1L, 2L, 3L, 5L, 6L, 2L), put)
     }
 
     @Test fun aChannelThatIsNotReadyIsReachedAndNotStarted() {

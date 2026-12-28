@@ -37,7 +37,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -60,7 +59,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import tv.plurx.app.data.ItemDetail
@@ -207,23 +205,13 @@ internal fun EncoreLibraryChannels(
     }
     RequestInitialFocus(retryFocus, enabled = failure != null, token = failure, reinforce = false) {}
 
-    // Only the channel in focus and the one playing are asked about, once each.
-    val details = remember { mutableStateMapOf<Long, ItemDetail>() }
+    // Every row on screen is asked about, and what is playing wherever its row is.
+    val details = rememberProgrammeLookup(detail)
     val watching = state.watching
     val shown = watching ?: listed.firstOrNull { it.id == target }
     val programme = shown?.let { onNow(it.id) }
-    val playingItem = state.resolved?.item_id ?: watching?.let { onNow(it.id)?.item_id }
-    val focusedItem = target?.let { onNow(it)?.item_id }
-    LaunchedEffect(playingItem, focusedItem) {
-        suspend fun ask(id: Long?) {
-            if (id == null || id in details) return
-            try { details[id] = detail(id) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) {}
-        }
-        ask(playingItem)
-        // A list being scrolled through is not asked about row by row.
-        delay(250)
-        ask(focusedItem)
-    }
+    details.Want(state.resolved?.item_id ?: programme?.item_id)
+    details.WantVisible(rows) { id -> listOfNotNull(onNow(id as String)?.item_id) }
     val count = "${state.channels.size} ${if (state.channels.size == 1) "channel" else "channels"}"
     val status = when {
         loading -> ""
@@ -238,7 +226,7 @@ internal fun EncoreLibraryChannels(
         val choices = buildList {
             fun add(key: String, label: String, act: () -> Unit) = add(RemoteChoice(key, label) { act(); RemoteOutcome.Applied })
             if (watching != null) add("stop", "Stop") { moreOpen = false; controller.stop() }
-            add("refresh", "Refresh channels") { moreOpen = false; controller.refresh() }
+            add("refresh", "Refresh channels") { moreOpen = false; details.retry(); controller.refresh() }
         }
         EncorePanel("Channels", listOf(EncorePanelTab("Channels", choices)), onClose = { moreOpen = false })
     }
@@ -259,7 +247,7 @@ internal fun EncoreLibraryChannels(
             empty -> NoChannels()
             state.channels.isEmpty() -> Column(
                 Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
-            ) { EncoreButton("Try again", controller::refresh, icon = Icons.Filled.Refresh) }
+            ) { EncoreButton("Try again", { details.retry(); controller.refresh() }, icon = Icons.Filled.Refresh) }
             else -> Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 // Search by position finds no row beside a control that stands below the last of them.
                 val toList = if (listed.isEmpty()) FocusRequester.Default else rowFocus
@@ -278,7 +266,7 @@ internal fun EncoreLibraryChannels(
                     }
                     if (failed == null && shown != null) {
                         val why = unready(shown)
-                        val facts = programme?.let { details[it.item_id] }
+                        val facts = details[programme?.item_id]
                         ChannelCaption(
                             title = (if (watching != null) state.title else null) ?: programme?.title ?: shown.name,
                             facts = facts?.files?.firstOrNull { it.id == programme?.file_id }?.let(::qualityFacts).orEmpty(),
@@ -336,8 +324,7 @@ internal fun EncoreLibraryChannels(
                             val airing = onNow(channel.id)
                             val coming = next(channel.id)
                             val why = channelUnready(channel, airing, coming)
-                            // Only rows that have been in focus or playing have facts.
-                            val known = airing?.let { details[it.item_id] }
+                            val known = details[airing?.item_id]
                             val playing = airing?.takeIf { why == null }
                             EncoreChannelRow(
                                 name = channel.name,
