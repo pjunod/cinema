@@ -62,8 +62,8 @@ muxed fMP4. It is a channel render, not object carriage
 "7.1.4 PCM (object render)", never Dolby Atmos. It is admitted only for
 a 48 kHz TrueHD Atmos source, a `pcm_s24le` sink that decodes 12
 channels on a route of at least 12 and declares
-`object_render_layouts: ["7.1.4"]` (the tvOS build, from its device
-receipt), and the `OBJECT_RENDER_CELLS` carrier cell. The render is live
+`object_render_layouts: ["7.1.4"]` (the tvOS build and Safari on macOS over
+native HLS, each from its own receipt), and the `OBJECT_RENDER_CELLS` carrier cell. The render is live
 only: about forty times realtime on one core, fed to the producer on
 fd 9 by a second demux of the source; a stored output withholds the
 declaration (`AudioClaim::profile_without_object_render`) and keeps the FLAC bed,

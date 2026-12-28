@@ -284,6 +284,19 @@ function browserLosslessLayouts(transport){
     return qualified?["5.1(side)","7.1"]:[];
   }catch(e){ return []; }
 }
+// The server's 7.1.4 PCM render of an Atmos track's objects, for Safari on
+// macOS (same receipt document, its own entry). Native HLS only: that is what
+// was tested. WebKit takes the 12 channels and macOS places them on the
+// output, heights included where it has them (a Studio Display reports 8
+// channels: 5.1 and two heights) and folded into the bed where it does not. So
+// the claim is the 12 channels this route takes, not the 8 it reports. An
+// output under 8 keeps the answer it had.
+function browserHeightSinks(transport, channels){
+  if(transport!=="native"||channels<8||!browserLosslessLayouts(transport).length) return [];
+  return [{codec:"pcm_s24le", max_channels:12, passthrough:false, sample_rates_hz:[48000],
+    evidence:{decode:true, offload:false, passthrough:false, objects:false,
+      decode_max_channels:12, object_render_layouts:["7.1.4"]}}];
+}
 // `transport` is the HLS engine the claim is for, or absent for a decision or
 // a progressive file.
 function browserAudioSinks(acodec, outputChannels, transport){
@@ -297,7 +310,8 @@ function browserAudioSinks(acodec, outputChannels, transport){
     .map(codec=>({codec, max_channels:Math.min(channels,codec==="mp3"?2:codec==="ac3"?6:8),
       passthrough:false, sample_rates_hz:[44100,48000],
       evidence:{decode:true, offload:false, passthrough:false, objects:false,
-        ...losslessEvidence(codec)}}));
+        ...losslessEvidence(codec)}}))
+    .concat(transport?browserHeightSinks(transport,channels):[]);
 }
 // The decision and progressive query describe <video src>. Only an HLS
 // create can rely on the selected HLS engine. Raw FLAC and WebM/Ogg Opus

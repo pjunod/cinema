@@ -320,6 +320,31 @@ Effort E-292F8E56AD. Cell `(MuxedRemux, pcm_s24le, 7.1.4, 48000)` in
   never planned there), a full-length film.
 - **Result:** pass.
 
+### Receipt: object render layout 7.1.4 PCM in WebKit on macOS (2026-12-28)
+
+Effort E-7C1CCB6AAD. Same cell as the tvOS receipt above; this one covers the
+player's `object_render_layouts` claim for Safari 27.3 and later on macOS, on
+native HLS, on an output that reports at least 8 channels
+(`browserHeightSinks`).
+
+- **Media:** synthetic, written by FFmpeg: 12-channel 48 kHz 24-bit `ipcm` at
+  7.1.4 beside HEVC (HLS, fMP4) or H.264 (MP4). Not the server's own render of a
+  title.
+- **WebKit engine** (macOS 27.3.1, WKWebView, muted): the HLS form played at
+  1.0x with no waits; three seeks took under 0.05 s each, with no errors.
+- **Listener:** in Safari on a Studio Display XDR, a 12-second MP4 alternated
+  the front pair with the four height channels alone. The heights sounded higher
+  than the fronts. On MacBook Pro speakers both were heard.
+- **Outputs:** the Studio Displays report 8 channels, which CoreAudio labels
+  5.1 plus top-middle left and right. CoreAudio's mix map sends the 7.1.4
+  heights to those two, and folds them into the front and rear channels on a
+  plain 7.1 output. Safari reports only the count, so both get the render.
+- **Not covered:** a real Atmos title, segments from plurxd, HLS in the Safari
+  application, a real 7.1 output (mix map only), hls.js, outputs under 8
+  channels (they keep the answer they had), iPhone and iPad. A 5.1.2 `ipcm` file
+  was silent in Safari on the display; the server never sends that layout.
+- **Result:** pass for the layout claim.
+
 ## 3. Receipt template
 
 One block per (cell, player build, rendition kind):

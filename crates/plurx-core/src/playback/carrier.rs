@@ -138,7 +138,8 @@ pub fn carries_lossless_encode(packager: Packager, codec: &str, layout: &str, ra
 pub const OBJECT_RENDER_CELLS: &[(Packager, &str, &str, u32)] = &[
     // 7.1.4 ipcm on the muxed fMP4 remux, the route Apple sessions take:
     // AVPlayer (tvOS 27, Apple TV 4K to Sonos Arc) receipt in
-    // AUDIO-CARRIER-QUALIFICATION.md, effort E-292F8E56AD.
+    // AUDIO-CARRIER-QUALIFICATION.md, effort E-292F8E56AD. Safari on macOS has
+    // its own receipt there (E-7C1CCB6AAD).
     (MuxedRemux, "pcm_s24le", "7.1.4", 48_000),
 ];
 
