@@ -590,3 +590,90 @@ async fn analysis_requests_take_turns_and_a_viewer_does_not_wait_on_every_backen
     })
     .await;
 }
+
+/// A job that paused for a viewer gave its reader up. It asks for it back
+/// often, so without a turn it would always beat a queued job of another kind.
+#[tokio::test]
+async fn a_paused_job_waits_its_turn_to_go_on_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "paused-turns").await;
+        let store = store.as_ref();
+        let scan = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let next_scan = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let index = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let later = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let pause = |token: &JobToken, now_ms: i64| {
+            let token = token.clone();
+            async move {
+                assert!(store
+                    .pause_background_source(token, now_ms)
+                    .await
+                    .expect("pause"));
+            }
+        };
+        let resume = |token: &JobToken, now_ms: i64| {
+            let token = token.clone();
+            async move {
+                store
+                    .resume_background_source(token, now_ms)
+                    .await
+                    .expect("resume")
+            }
+        };
+
+        let mut now = START;
+        let scanning = claim(store, &scan, now).await.expect("reader");
+        assert!(want(store, &index, now).await, "{backend}");
+        now += 20_000;
+        let mut scanning = renew(store, scanning, now).await;
+        pause(&scanning, now).await;
+        let mut building = claim(store, &index, now + 1).await.expect("its turn");
+
+        assert!(!resume(&scanning, now + 2).await, "{backend}: taken");
+        assert!(
+            !want(store, &next_scan, now + 2).await,
+            "{backend}: the paused job already asked for its group"
+        );
+        for _ in 0..3 {
+            now += 20_000;
+            scanning = renew(store, scanning, now).await;
+            assert!(!resume(&scanning, now).await, "{backend}: taken");
+            building = renew(store, building, now).await;
+        }
+        assert!(want(store, &later, now).await, "{backend}: more index work");
+        release(store, building, now).await;
+        assert!(
+            claim(store, &later, now + 1).await.is_none(),
+            "{backend}: a reader taken while a paused job waits is charged"
+        );
+        assert!(resume(&scanning, now + 1).await, "{backend}: its turn");
+        assert!(
+            resume(&scanning, now + 2).await,
+            "{backend}: a lost answer can be asked again"
+        );
+
+        // Reading on, the scan's group is soon the one charged more.
+        for _ in 0..4 {
+            now += 20_000;
+            assert!(want(store, &later, now).await, "{backend}");
+            scanning = renew(store, scanning, now).await;
+        }
+        let wanted_at = now;
+        pause(&scanning, now + 1).await;
+        assert!(
+            !resume(&scanning, now + 2).await,
+            "{backend}: the reader is free, but it is the index build's turn"
+        );
+        // The index worker went away: the reader is not kept for it.
+        while now < wanted_at + WANT_MS - 20_000 {
+            now += 20_000;
+            scanning = renew(store, scanning, now).await;
+            assert!(!resume(&scanning, now).await, "{backend}: {now}");
+        }
+        assert!(
+            resume(&scanning, wanted_at + WANT_MS).await,
+            "{backend}: a want lapses"
+        );
+    })
+    .await;
+}

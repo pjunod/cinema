@@ -56,12 +56,20 @@ already interrupt Dolby Vision work, so it is outside too.
    last renewal at each renewal. When no group wants the key, its service
    records are cleared.
 3. **Turn.** A background claim by group G on a key is refused (`turn`) while
-   another group wants that key and has been charged less than G.
+   another group wants that key and has been charged less than G. The same
+   holds when a paused job of G asks for its reader back (rule 5).
 4. **Slice.** A full `dv_refit` that has held its lease for 20 minutes yields
    when it is another group's turn, once it has kept at least one new scene.
    It resumes from there. The kept scenes are on that node's disk, so for two
    hours after any interruption that kept some, the other nodes leave the job
    to it. No other kind is interrupted.
+5. **Paused work.** A job that stops for a viewer gives its reader up and keeps
+   its process, its claim and its node's heavy lane. Once no viewer is in its
+   way it asks for the reader back, about four times a second. While the reader
+   is taken, or it is another group's turn, it stays paused and its group wants
+   the key, as a queued job's does. A refusal is decided on the node's own copy
+   of the store and writes nothing but that want. Going on is not a start, so
+   it is not charged one.
 
 Work a viewer is waiting on ignores the rule. A job an administrator moved to
 the front is still background work and waits its turn, within the bounds
@@ -106,6 +114,7 @@ the job's own wall limit.
 | Turn unit | milliseconds of reader time per key |
 | Turn bound | a wanting group gets the next free reader for which it is the least-served; the wait is the longest running hold (a 20-minute slice plus one scene, or one unsliced job) per group ahead of it, plus one poll of at most 30 s |
 | Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking or cannot use it. That includes a job that needs a second key which stays full, possible only where a root allows fewer readers than its domain |
+| Paused wait | a paused job goes on once the wanting groups that were charged less reach its group's charge: at most the 30-minute lead and one running hold for each. It waits at most 60 s for a group that has stopped asking |
 | Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |
 | Failed start | a start that fails is charged 10 s and any renewals it reached; it renews its want only if a capacity refusal is again its only obstacle |
 | Writes | at most one small write per group, key and 20 s, and only while a reader is contended |
@@ -130,6 +139,8 @@ The generic `source_io` key overlaps every root and is exempt.
 
 **Rolling upgrade.** Older binaries are charged, because the trigger runs for
 any writer. They neither record wants nor obey turns until they are upgraded.
+Binaries from before rule 5 obey turns on a claim, but take a reader back
+without one and record no want for paused work.
 A voter installs the tables when it starts on the new binary. A learner that
 starts on it first refuses to open the store until a voter has, as it does for
 the HDR10+ extension.

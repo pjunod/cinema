@@ -314,12 +314,12 @@ fn join_level_sql() -> String {
 }
 
 #[derive(serde::Deserialize)]
-struct Blocked {
-    key: String,
-    grp: String,
+pub(super) struct Blocked {
+    pub(super) key: String,
+    pub(super) grp: String,
     /// [`starts_uncharged_wait`].
     #[serde(default)]
-    joins: bool,
+    pub(super) joins: bool,
 }
 
 /// Record the wants `sql` finds. It is a read of this node's own rows
@@ -336,6 +336,15 @@ pub(super) async fn record<T: QueueSql + ?Sized>(
         .iter()
         .map(|row| decode::<Blocked>(row))
         .collect::<Result<Vec<_>, _>>()?;
+    write_wants(store, &blocked, now_ms).await
+}
+
+/// Write a want for each of `blocked`; false when there is none.
+pub(super) async fn write_wants<T: QueueSql + ?Sized>(
+    store: &T,
+    blocked: &[Blocked],
+    now_ms: i64,
+) -> Result<bool, StoreError> {
     if blocked.is_empty() {
         return Ok(false);
     }
