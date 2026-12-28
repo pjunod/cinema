@@ -195,9 +195,16 @@ async fn upgrade_outlook(
             // A start is placed on a peer only while the media pool is on, and
             // the owner alone runs the upgrade: an owner without the encoder
             // declines instead of handing it over. The roster is the cached
-            // one; nothing is asked of a peer here.
+            // one; nothing is asked of a peer here. The switch only words this
+            // row, so it comes from the applied view; if it cannot be read, the
+            // row does not call the work impossible.
             let pool = crate::media_pool::MediaPoolDeps::from(state);
-            let peer_may_own = state.media_pool.remote_placement_ready(&pool, None).await
+            let may_place = state
+                .applied
+                .setting(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED)
+                .await
+                .map_or(true, |value| value.as_deref() == Some("1"));
+            let peer_may_own = may_place
                 && !state
                     .media_pool
                     .adaptive_fel_workers(&pool, true)
