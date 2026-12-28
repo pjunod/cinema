@@ -208,6 +208,12 @@ internal fun SharedDetailScreen(vm: AppViewModel, itemId: Long, onOpenItem: (Lon
         }
         reading = false
     }
+    LaunchedEffect(load) {
+        val read = load ?: return@LaunchedEffect
+        val fromStart = vm.takeSharedStart(itemId) ?: return@LaunchedEffect
+        // A page that could not be read says so instead.
+        if (read.problem == null) playback.play(SharedStartRequest(title.reference, null, fromStart))
+    }
 
     if (playback.Screen()) return
     val now = load

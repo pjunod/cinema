@@ -464,6 +464,25 @@ class SharedTitlePageTest {
         assertEquals("Start over starts at the beginning", 0.0, sessions.first(), 0.0)
     }
 
+    @Test fun resumeAndStartOverOnAFeaturedSharedTitleStartIt() {
+        starts = true
+        app()
+        val featured = card("1").copy(watch = tv.plurx.app.data.Watch(3_120_000, 7_440_000, updated_at = 900))
+        rig.home(vm, HomeState(loading = false, hubsLanded = true, libraries = libraries(), sharedContinue = mapOf("juniper" to listOf(featured))))
+        rig.settle()
+        for ((button, start) in listOf("Resume" to 3_120.0, "Start over" to 0.0)) {
+            sessions.clear()
+            rig.focus(button); rig.press(Key.Enter)
+            until("$button asks for a session") { sessions.isNotEmpty() }
+            assertEquals(button, start, sessions.first(), 0.0)
+            // Back from the player is the title's page; back again is Home.
+            rig.pressBack()
+            until("the title page") { rig.shows("Mark watched") }
+            rig.pressBack()
+            until("Home") { rig.nav.currentDestination?.route == "home" && rig.shows(button) }
+        }
+    }
+
     /** The companion's Select prepares; the viewer confirms on the screen that follows. */
     @Test fun aCompanionsSelectPreparesAndWaitsForTheViewer() {
         starts = true

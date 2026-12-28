@@ -464,6 +464,12 @@ internal fun MainNav(
         composable("home") { entry ->
             // Plays the featured title from where it was left, or from its start.
             fun playFeatured(id: Long, startOver: Boolean) {
+                // Another server's title is started by its own page.
+                if (tv.plurx.app.data.SharedItems.isShared(id)) {
+                    vm.startSharedOnArrival(id, startOver)
+                    nav.navigate("detail/$id")
+                    return
+                }
                 val owner = entry.id
                 val authorization = Session.playbackAuthorization()
                 dvrScope.launch {
