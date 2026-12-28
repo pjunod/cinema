@@ -1,0 +1,8 @@
+# Diagnostics listed "Source read: No measurement exists" on every session, in every app.
+[[fixes]]
+id = "clients.no-unmeasurable-reading"
+commits = ["a01cf5a16a1dbe373c5effb92dbaa62d3364027d"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "internal fun dataAvailability(details: PlaybackInfoDetails)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "listed.none { it.first == \"Source read\" || it.second == \"No measurement exists\" }"

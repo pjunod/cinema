@@ -674,10 +674,6 @@ enum PlaybackInfoModel {
         for field in applePlaybackInfoFields where field.applies(to: kind) && field.foldsInto == nil {
             if drawn.contains(field.id) { continue }
             if receptionIds.contains(field.id) { continue }
-            if field.id == "source_read" {
-                availability.append(.init(id: field.id, label: field.label, reason: "no measurement exists"))
-                continue
-            }
             if !field.measuredHere {
                 // Unsupported here; listed when its home is a reading page. The
                 // finding is a sentence, so its absence is not a missing reading.
