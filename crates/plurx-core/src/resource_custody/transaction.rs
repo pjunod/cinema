@@ -1357,7 +1357,7 @@ pub(super) fn execute(
 }
 
 /// The journal's current owner, with the earlier daemons' obligations that it
-/// has proven to hold nothing. Prepares are decided for the two together.
+/// has proven to have no producer. Prepares are decided for the two together.
 #[derive(Clone, Copy)]
 struct LiveOwner<'a> {
     id: Uuid,
@@ -1369,8 +1369,8 @@ struct LiveOwner<'a> {
 /// actually retained resident row carries no active producer claim, and a
 /// processless known role (a direct read) has no native peak, as in the
 /// ledger. Its bytes stay in the aggregate. An obligation that ended with its
-/// daemon has no producer at all, whatever it claimed; the ledger charges
-/// nothing for it on the same proof.
+/// daemon, or whose processes a reboot ended, has no producer at all, whatever
+/// it claimed; the ledger counts none for it on the same proof.
 fn check_memory_claim_combination(
     tx: &Transaction<'_>,
     live: LiveOwner<'_>,

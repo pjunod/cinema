@@ -260,6 +260,10 @@ impl NodeResourceRuntime {
             &recovered,
             |id| quarantined_extinct_copies.contains(&id),
             &ended_obligations,
+            #[cfg(target_os = "linux")]
+            journal.rebooted_producers(),
+            #[cfg(not(target_os = "linux"))]
+            &BTreeSet::new(),
         )?;
         let affected_owners = super::owner_inventory::OwnerInventory::new();
         let recovered_inventory = affected_owners
@@ -721,17 +725,26 @@ fn restore_accounting_with_extinct_copies(
     recovered: &RecoverySnapshot,
     is_extinct_copy: impl Fn(Uuid) -> bool,
 ) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
-    restore_accounting_after_exits(epoch, cap, recovered, is_extinct_copy, &BTreeSet::new())
+    restore_accounting_after_exits(
+        epoch,
+        cap,
+        recovered,
+        is_extinct_copy,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
 }
 
 /// An `ended` obligation gets a binding but no entry, exactly as if it had
-/// been refunded: whatever asks for its charge finds none.
+/// been refunded: whatever asks for its charge finds none. A `rebooted`
+/// producer keeps an entry for its files alone.
 fn restore_accounting_after_exits(
     epoch: u64,
     cap: Metric<ResourceVector>,
     recovered: &RecoverySnapshot,
     is_extinct_copy: impl Fn(Uuid) -> bool,
     ended: &BTreeSet<Uuid>,
+    rebooted: &BTreeSet<Uuid>,
 ) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
     let invalid = AdmissionRefusal::Unavailable;
     if recovered.journal_id.is_nil()
@@ -850,6 +863,12 @@ fn restore_accounting_after_exits(
                 // The old process has exited. Its scratch, memory and handles
                 // stay charged while the original output remains protected.
                 resources = charge;
+                memory_claim = super::MemoryClaim::KnownBounded {
+                    active_producer: false,
+                };
+            } else if rebooted.contains(&record.obligation_id) {
+                // The host has rebooted since. Only the files are left.
+                resources = crate::resource_custody::rebooted_producer_capacity(resources);
                 memory_claim = super::MemoryClaim::KnownBounded {
                     active_producer: false,
                 };

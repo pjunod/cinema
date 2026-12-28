@@ -80,6 +80,16 @@ pub(crate) fn extinct_rolling_copy_capacity(
     Some(resources)
 }
 
+/// What a producer still takes once the host has rebooted: the disk space of
+/// its files. Its processes, memory, descriptors and hardware sessions ended
+/// with the boot (`ended_processes::rebooted_producers`).
+pub(crate) fn rebooted_producer_capacity(resources: ResourceVector) -> ResourceVector {
+    ResourceVector {
+        scratch_bytes: resources.scratch_bytes,
+        ..ResourceVector::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {

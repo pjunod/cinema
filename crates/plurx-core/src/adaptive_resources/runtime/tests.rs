@@ -587,6 +587,47 @@ fn recovered_unknown_peak_keeps_full_charge_and_excludes_new_producers() {
     );
 }
 
+/// Two producers of an earlier boot would exclude each other, and every new one.
+#[test]
+fn rebooted_producers_are_charged_for_their_files_and_admit_a_new_producer() {
+    let unknown = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let mut recovered = snapshot(&[Phase::Sealed, Phase::UnknownHeld], false);
+    for record in &mut recovered.obligations {
+        record.memory_claim = unknown;
+    }
+    let rebooted: BTreeSet<_> = recovered
+        .obligations
+        .iter()
+        .map(|record| record.obligation_id)
+        .collect();
+    let restore = |rebooted: &BTreeSet<Uuid>| {
+        let cap = Metric::Known(vector(100));
+        restore_accounting_after_exits(2, cap, &recovered, |_| false, &BTreeSet::new(), rebooted)
+            .expect("restored")
+            .0
+    };
+    let demand = || WorkloadDemand {
+        resources: Metric::Known(vector(1)),
+        limit_epoch: 2,
+        trial: false,
+    };
+    assert!(restore(&BTreeSet::new()).reserve(demand()).is_err());
+
+    let ledger = restore(&rebooted);
+    let accounting = ledger.snapshot().expect("restored accounting");
+    assert_eq!(
+        accounting.used,
+        ResourceVector {
+            scratch_bytes: recovered.total.scratch_bytes,
+            ..ResourceVector::default()
+        }
+    );
+    assert_eq!(accounting.unknown_held, 2);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(accounting.unknown_task_peak_producers, 0);
+    let _new_work = ledger.reserve(demand()).expect("a new producer");
+}
+
 #[test]
 fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_holds() {
     let mut recovered = snapshot(&[Phase::Sealed], false);
@@ -716,6 +757,7 @@ fn an_ended_obligation_restores_without_a_charge_and_leaves_the_others_held() {
         &recovered,
         |_| false,
         &BTreeSet::from([ended]),
+        &BTreeSet::new(),
     )
     .expect("restore beside an unrelated hold");
     let accounting = ledger.snapshot().expect("effective capacity");
@@ -735,6 +777,7 @@ fn an_ended_obligation_restores_without_a_charge_and_leaves_the_others_held() {
         &recovered,
         |_| false,
         &BTreeSet::from([ended, held]),
+        &BTreeSet::new(),
     )
     .expect("restore when nothing is held");
     let _new_work = ledger

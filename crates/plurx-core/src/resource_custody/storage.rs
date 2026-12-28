@@ -65,8 +65,9 @@ pub(super) struct Witness {
 pub(super) struct Storage {
     pub connection: Connection,
     pub witness: Witness,
-    /// Earlier daemons' obligations that hold nothing any more, as proven by
-    /// this open (`ended_processes`). Never written to the journal.
+    /// Earlier daemons' obligations that have no producer any more, as proven
+    /// by this open (`ended_processes`): those that hold nothing, and those of
+    /// which a reboot left only files. Never written to the journal.
     pub ended_obligations: std::collections::BTreeSet<Uuid>,
     #[cfg(test)]
     pub fail_after_commit_once: bool,

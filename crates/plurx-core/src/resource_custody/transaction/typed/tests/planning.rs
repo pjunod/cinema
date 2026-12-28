@@ -202,7 +202,7 @@ fn v7_typed_prepare_persists_complete_planning_adapter_inventory() {
 /// still Prepared. Every daemon was PID 1 of a private PID namespace on one
 /// boot; a later daemon recorded the SAME namespace token.
 #[cfg(target_os = "linux")]
-mod namespace_extinction {
+pub(super) mod namespace_extinction {
     use super::*;
     use crate::adaptive_resources::MemoryClaim;
     use crate::resource_custody::planning_exit::tests::init_owner;
@@ -631,14 +631,17 @@ mod namespace_extinction {
     }
 
     /// The next daemon on this data directory, opened as production opens it.
-    fn reopen(root: &std::path::Path, owner: &OwnerIdentity) -> CustodyJournal {
+    pub(in super::super) fn reopen(
+        root: &std::path::Path,
+        owner: &OwnerIdentity,
+    ) -> CustodyJournal {
         CustodyJournal::open(options(root, owner.clone(), InstallationContext::Existing))
             .expect("the next daemon opens the journal")
             .0
     }
 
     /// Prepare one new planning producer whose native peak is unknown.
-    async fn prepare_unknown_producer(
+    pub(in super::super) async fn prepare_unknown_producer(
         journal: &CustodyJournal,
         owner: &OwnerIdentity,
     ) -> Result<Uuid, CustodyError> {
@@ -693,7 +696,7 @@ mod namespace_extinction {
         result.map(|_| obligation)
     }
 
-    fn on_another_boot(marker: u64) -> OwnerIdentity {
+    pub(in super::super) fn on_another_boot(marker: u64) -> OwnerIdentity {
         let mut owner = init_owner(OTHER_NAMESPACE, marker);
         owner.os_boot = BootIdentity::Known {
             value: Uuid::new_v4(),
