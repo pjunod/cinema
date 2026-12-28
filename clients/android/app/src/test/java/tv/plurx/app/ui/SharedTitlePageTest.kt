@@ -117,6 +117,8 @@ class SharedTitlePageTest {
     @Volatile private var delivery = "available"
     /** Whether a start is agreed to; the session after it never is, so no media is needed. */
     @Volatile private var starts = false
+    /** Held shut, a session is asked for and not answered. */
+    @Volatile private var held = java.util.concurrent.CountDownLatch(0)
     private var server: HttpServer? = null
 
     private val imports = "/api/v1/shared/imports/${SharedTitles.library.import_id}"
@@ -196,6 +198,7 @@ class SharedTitlePageTest {
         val called = if (rest.startsWith("files/")) rest.substringAfterLast('/') + exchange.requestURI.query?.let { "?$it" }.orEmpty() else rest
         if (called == "sessions") sessions += Json.parseToJsonElement(body).let { it as JsonObject }.getValue("start").toString().toDouble()
         asked += "${exchange.requestMethod} $called"
+        if (called == "sessions") held.await(20, java.util.concurrent.TimeUnit.SECONDS)
         refusal?.let { (status, code) -> return exchange.reply(status, """{"code":"$code","message":"No"}""".toByteArray()) }
         val parts = rest.split("/")
         val wanted = parts.getOrNull(1)?.let { id -> titles.firstOrNull { it.id == id } }
@@ -462,6 +465,45 @@ class SharedTitlePageTest {
         rig.focus("Start over"); rig.press(Key.Enter)
         until("Start over asks for a session") { sessions.isNotEmpty() }
         assertEquals("Start over starts at the beginning", 0.0, sessions.first(), 0.0)
+    }
+
+    @Test fun stopDuringASlowStartGoesBackToThePage() {
+        starts = true
+        held = java.util.concurrent.CountDownLatch(1)
+        app()
+        open("1")
+        awaits("Resume")
+        val before = vm.sharedWatchChanges.value
+        rig.press(Key.Enter)
+        awaits("Starting on Juniper")
+        assertEquals("Stop", rig.focused)
+        rig.press(Key.DirectionCenter)
+        awaits("Start over")
+        assertEquals("Resume", rig.focused)
+        assertFalse(rig.shows("Starting on Juniper"))
+        held.countDown()
+        until("the page reads the place again") { vm.sharedWatchChanges.value > before }
+    }
+
+    @Test fun aStartThatFailsOffersTryAgainAndCloseGoesBackToThePage() {
+        starts = true
+        app()
+        open("1")
+        awaits("Resume")
+        val before = vm.sharedWatchChanges.value
+        rig.press(Key.Enter)
+        awaits("Juniper couldn't start this")
+        assertTrue(rig.shows("Try again carries on from 52:00."))
+        assertEquals("Try again", rig.focused)
+        sessions.clear()
+        rig.press(Key.DirectionCenter)
+        until("it asks again") { sessions.isNotEmpty() }
+        assertEquals("from the same place", 3_120.0, sessions.first(), 0.0)
+        until("and says so again") { rig.shows("Juniper couldn't start this") && rig.focused == "Try again" }
+        rig.press(Key.DirectionRight); rig.press(Key.DirectionCenter)
+        awaits("Start over")
+        assertEquals("Resume", rig.focused)
+        until("the page reads the place again") { vm.sharedWatchChanges.value > before }
     }
 
     /** The companion's Select prepares; the viewer confirms on the screen that follows. */
