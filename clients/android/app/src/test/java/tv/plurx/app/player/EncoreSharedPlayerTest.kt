@@ -249,6 +249,8 @@ class EncoreSharedPlayerTest {
         File(dir, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
+    private fun pill(text: String) = compose.onNode(androidx.compose.ui.test.hasText(text), useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+
     // ---- playing ----
 
     @Test fun itIsTheNormalPlayerAndSaysWhereTheTitleIsFrom() {
@@ -420,6 +422,9 @@ class EncoreSharedPlayerTest {
         open(touch = true)
         for (text in listOf("Harbor Lights", "From Juniper", "Direct Stream", "Audio and subtitles", "Quality", "More")) assertTrue(text, rig.shows(text))
         assertFalse(rig.shows("Playback info"))
+        // The last of the heading's pills: on their line, or the next one when that is full.
+        val (method, from) = pill("Direct Stream") to pill("From Juniper")
+        assertTrue("$method $from", from.top < method.bottom + 16 * compose.density.density && from.center.y >= method.center.y - 1)
         keep("and-shared-player", still = true)
         rig.tap("Quality")
         assertTrue(rig.shows("Original"))
@@ -430,7 +435,9 @@ class EncoreSharedPlayerTest {
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-mdpi") fun aTabletHasTheSamePlayer() {
         open(touch = true)
-        assertTrue(rig.shows("From Juniper"))
+        val (method, from) = pill("Direct Stream") to pill("From Juniper")
+        assertEquals("on the pills' own line", method.center.y, from.center.y, 2f)
+        assertTrue("after them", from.left > method.right)
         keep("and-tab-shared-player", still = true)
     }
 

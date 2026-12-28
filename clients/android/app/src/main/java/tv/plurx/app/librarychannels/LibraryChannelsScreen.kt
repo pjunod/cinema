@@ -322,6 +322,9 @@ private fun LibraryChannelEditor(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val home by vm.home.collectAsStateWithLifecycle()
+    val encore = LocalEncoreTouch.current
+    /** The other layouts print what was thrown; Encore says it in plain words. */
+    fun said(error: Throwable, plain: String): String? = if (encore) editorFailure(error, plain) else error.message
     val draftKey = "library-channel-draft-v2:${vm.serverInstanceId}:${vm.currentUserId}:${channel?.id ?: "new"}"
     val preferences = remember(draftKey) { context.getSharedPreferences("library-channel-drafts", android.content.Context.MODE_PRIVATE) }
     val restored = remember(draftKey) { preferences.getString(draftKey, null)?.let { runCatching { Json.decodeFromString<LibraryChannelDefinition>(it) }.getOrNull() } }
@@ -432,7 +435,7 @@ private fun LibraryChannelEditor(
                 if (result.complete || result.state in listOf("failed", "cancelled", "superseded")) break
                 delay(if (result.state == "waiting_for_provider") 10000L else 2000L)
             } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { if (subjectCursor != null) subjectCursor = null; message = error.message; delay(10000) }
+            catch (error: Exception) { if (subjectCursor != null) subjectCursor = null; message = said(error, "Couldn't check for matches. Trying again."); delay(10000) }
         }
     }
     SideEffect {
@@ -484,7 +487,7 @@ private fun LibraryChannelEditor(
                 scope.launch {
                     runCatching { vm.api().search(searchText.trim(), 30).results }
                         .onSuccess { searchResults = it.filter { item -> item.kind in setOf("movie", "show", "episode") } }
-                        .onFailure { message = it.message }
+                        .onFailure { message = said(it, "Couldn't search your library. Try again.") }
                 }
             }) { Text("Search") }
         }
@@ -523,14 +526,14 @@ private fun LibraryChannelEditor(
                     }
                     message = null
                 }
-                catch (error: Exception) { message = error.message }
+                catch (error: Exception) { message = said(error, "Couldn't preview the matches. Try again.") }
                 finally { busy = false }
             }
         }) { Text("Preview matches") }
         subjectPreview?.let { result ->
             Text("${result.matched} matches; checked ${result.processed} of ${result.total}")
-            Text(if (result.complete) "Scan complete" else "Partial selection · ${result.state}")
-            result.error?.let { Text(it) }
+            Text(if (result.complete) "Scan complete" else if (encore) "Still looking for matches" else "Partial selection · ${result.state}")
+            result.error?.let { Text(if (encore) "Matching stopped. Preview the matches again." else it) }
             Row { listOf("match" to "Matched", "uncertain" to "Uncertain", "no_match" to "Excluded").forEach { (value, label) -> TextButton(onClick = { subjectFilter = value; subjectCursor = null }) { Text(label) } } }
             result.rows.forEach { row ->
                 Text(row.title); Text(row.reason, style = MaterialTheme.typography.bodySmall)
@@ -570,14 +573,14 @@ private fun LibraryChannelEditor(
                 scope.launch {
                     runCatching { vm.api().rebuildLibraryChannel(existing.id, LibraryChannelRebuild(existing.revision, activation = "next_programme")) }
                         .onSuccess { message = "The new schedule will begin after this programme." }
-                        .onFailure { message = it.message }
+                        .onFailure { message = said(it, "Couldn't change the schedule. Try again.") }
                 }
             }) { Text("Apply after this programme") }
             Button(enabled = !busy, onClick = {
                 scope.launch {
                     runCatching { vm.api().rebuildLibraryChannel(existing.id, LibraryChannelRebuild(existing.revision, activation = "next_rotation", reshuffle = true)) }
                         .onSuccess { message = "The next rotation was reshuffled." }
-                        .onFailure { message = it.message }
+                        .onFailure { message = said(it, "Couldn't reshuffle. Try again.") }
                 }
             }) { Text("Reshuffle next rotation") }
             TextButton(enabled = !busy, onClick = {
@@ -586,7 +589,7 @@ private fun LibraryChannelEditor(
                         .onSuccess {
                             preferences.edit().remove(draftKey).remove("$draftKey:step").remove("$draftKey:subjectJob").remove("$draftKey:subjectRecipe").remove("$draftKey:saveAttempt").apply()
                             onSaved()
-                        }.onFailure { message = it.message }
+                        }.onFailure { message = said(it, "Couldn't delete this channel. Try again.") }
                 }
             }) { Text("Delete channel") }
         }
@@ -612,7 +615,7 @@ private fun LibraryChannelEditor(
                         ))
                         preferences.edit().remove(draftKey).remove("$draftKey:step").remove("$draftKey:subjectJob").remove("$draftKey:subjectRecipe").remove("$draftKey:saveAttempt").apply()
                         onSaved()
-                    } catch (error: Exception) { message = error.message; busy = false }
+                    } catch (error: Exception) { message = said(error, "Couldn't save this channel. Check that your server is on, then try again."); busy = false }
                 }
             }) { Text("Save") }
         }
@@ -622,5 +625,17 @@ private fun LibraryChannelEditor(
             TextButton(onClick = onCancel) { Text("Cancel") }
         }
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    }
+}
+
+/** A refused change to a channel, by the server's code where it gives one a viewer can act on; else [plain]. */
+internal fun editorFailure(error: Throwable, plain: String): String {
+    val refused = error as? retrofit2.HttpException ?: return plain
+    val body = runCatching { refused.response()?.errorBody()?.string() }.getOrNull()
+    return when (libraryChannelStartFailure(refused.code(), body).code) {
+        "channel_limit_exceeded" -> "You have as many channels as your server allows. Delete one first."
+        "channel_revision_changed" -> "This channel was changed somewhere else. Close this and open it again."
+        "channel_empty" -> "Nothing in your libraries matches. Change what belongs and try again."
+        else -> plain
     }
 }

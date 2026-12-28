@@ -92,7 +92,11 @@ private fun encoreChannelName(channel: LiveTvChannel): String = "${channel.guide
 
 /** What is on, over the foot of a phone's picture. */
 @Composable
-internal fun BoxScope.EncorePictureTitle(channel: LiveTvChannel?, programme: LiveTvProgramme?, recording: String?) {
+internal fun BoxScope.EncorePictureTitle(
+    channel: LiveTvChannel?, programme: LiveTvProgramme?, recording: String?,
+    /** Something to tell, in the second line's place. */
+    line: String? = null,
+) {
     val scrim = MaterialTheme.colorScheme.scrim
     Column(
         Modifier.align(Alignment.BottomStart).fillMaxWidth()
@@ -101,8 +105,8 @@ internal fun BoxScope.EncorePictureTitle(channel: LiveTvChannel?, programme: Liv
     ) {
         Text(programme?.title ?: channel?.guide_name ?: "Live TV", color = Color.White, fontSize = 22.sp, lineHeight = 27.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Text(
-            listOfNotNull(channel?.let(::encoreChannelName), programme?.let(::encoreAiringTimes), recording).joinToString(" · "),
-            color = Color.White, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            line ?: listOfNotNull(channel?.let(::encoreChannelName), programme?.let(::encoreAiringTimes), recording).joinToString(" · "),
+            color = Color.White, fontSize = 14.sp, lineHeight = 19.sp, maxLines = if (line == null) 1 else 2, overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -165,15 +169,20 @@ internal fun EncoreLiveControls(
 
 /** What is on and what follows it, beside a tablet's channel list. */
 @Composable
-internal fun EncoreUpNext(channel: LiveTvChannel?, programme: LiveTvProgramme?, following: List<LiveTvProgramme>, recording: String?, now: Long, onProgramme: (LiveTvProgramme) -> Unit) {
+internal fun EncoreUpNext(
+    channel: LiveTvChannel?, programme: LiveTvProgramme?, following: List<LiveTvProgramme>, recording: String?, now: Long,
+    /** Something to tell, in the second line's place. */
+    line: String? = null,
+    onProgramme: (LiveTvProgramme) -> Unit,
+) {
     Column(Modifier.fillMaxWidth()) {
         Text(
             programme?.title ?: channel?.guide_name ?: "Live TV", color = OnBg, fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         Text(
-            listOfNotNull(channel?.let { encoreAiringLine(encoreChannelName(it), programme, now) }, recording).joinToString(" · "),
-            color = Muted, fontSize = 14.sp, lineHeight = 20.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp, bottom = 14.dp),
+            line ?: listOfNotNull(channel?.let { encoreAiringLine(encoreChannelName(it), programme, now) }, recording).joinToString(" · "),
+            color = Muted, fontSize = 14.sp, lineHeight = 20.sp, maxLines = if (line == null) 1 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 3.dp, bottom = 14.dp),
         )
         following.forEach { next ->
             HorizontalDivider(color = Outline)

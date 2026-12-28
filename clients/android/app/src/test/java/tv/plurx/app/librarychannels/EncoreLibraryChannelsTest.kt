@@ -114,7 +114,124 @@ class EncoreLibraryChannelsTest {
         }
     }
 
-    @org.junit.After fun leaveNothingPlaying() { field("api").set(controller, null); controller.stop(clearProfile = true) }
+    @org.junit.After fun leaveNothingPlaying() { field("api").set(controller, null); controller.stop(clearProfile = true); picturesServed?.stop(0) }
+
+    // ---- captures: set PLURX_CHANNELS_CAPTURE_DIR to keep a picture of the whole app ----
+
+    private var picturesServed: com.sun.net.httpserver.HttpServer? = null
+
+    /** A sun over water, in a colour of its title's own. */
+    private fun picture(name: String): ByteArray {
+        val (width, height) = if (name.startsWith("b")) 780 to 439 else 300 to 450
+        val hue = (name.drop(1).toInt() * 47 + 130) % 360f
+        val image = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        android.graphics.Canvas(image).run {
+            paint.color = android.graphics.Color.HSVToColor(floatArrayOf(hue, 0.55f, 0.34f)); drawPaint(paint)
+            paint.color = android.graphics.Color.rgb(243, 184, 128); drawCircle(width * 0.66f, height * 0.42f, height * 0.17f, paint)
+            paint.color = android.graphics.Color.HSVToColor(floatArrayOf(hue, 0.6f, 0.18f)); drawRect(0f, height * 0.42f, width * 1f, height * 1f, paint)
+        }
+        return java.io.ByteArrayOutputStream().also { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
+    }
+
+    /** Seven channels as gtv-channels-states draws them. */
+    private fun drawn(gettingReady: Boolean): LibraryChannelPlayerState {
+        val names = listOf("Harbor Nights", "Saturday Matinee", "Northfield Day", "Short Docs", "Kids' Corner", "Late Noir", "Space Docs")
+        val titles = listOf("The Long Tide", "Glasshouse", "Northfield", "Salt Road", "Paper Lanterns", "Night Ferry", "The Quiet Orbit")
+        val all = names.mapIndexed { i, name ->
+            channel("s$i", name, enabled = !(gettingReady && i == 3), generation = if (gettingReady && i == 1) null else "g", favourite = i == 0 || i == 2)
+        }
+        val on = all.indices.filter { !(gettingReady && (it == 1 || it == 3)) }.map { programme("s$it", it + 1L, titles[it], now - 3_180_000, 3_180_000 + 4_320_000L - it * 540_000L) } +
+            programme("s0", 9, "Night Ferry", now + 4_320_000)
+        return LibraryChannelPlayerState(all, on, message = scheduledChannels(all.size))
+    }
+
+    private fun capture(name: String, from: LibraryChannelPlayerState, then: () -> Unit = {}) {
+        val dir = System.getenv("PLURX_CHANNELS_CAPTURE_DIR") ?: return
+        val http = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0).apply {
+            createContext("/art/") { exchange ->
+                val bytes = picture(exchange.requestURI.path.substringAfterLast('/'))
+                exchange.responseHeaders.add("Content-Type", "image/png")
+                exchange.sendResponseHeaders(200, bytes.size.toLong()); exchange.responseBody.use { it.write(bytes) }
+            }
+            start()
+        }
+        picturesServed = http
+        val origin = "http://127.0.0.1:${http.address.port}"
+        val vm = rig.viewModel { method, arguments ->
+            if (method != "item") kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED else (arguments[0] as Long).let { id ->
+                ItemDetail(
+                    if (id == 3L) Item(id = id, library_id = 7, kind = "episode", title = "Frost Line", show_title = "Northfield", season_number = 1, episode_number = 7, poster = "/art/p$id")
+                    else Item(id = id, library_id = 7, kind = "movie", title = "t$id", poster = "/art/p$id", backdrop = "/art/b$id"),
+                    files = listOf(MediaFileDto(id = id, filename = "f", width = 3840, height = 2160)),
+                )
+            }
+        }
+        tv.plurx.app.ui.AppViewModel::class.java.getDeclaredField("origin").apply { isAccessible = true }.set(vm, origin)
+        tv.plurx.app.data.Session.origin = origin; tv.plurx.app.data.Session.token = "viewer"
+        // The page loads the player for this origin; it already is.
+        field("api").set(controller, java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, _, _ -> kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED })
+        field("profileOrigin").set(controller, origin)
+        state = from
+        androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        compose.setContent {
+            val input = androidx.compose.ui.platform.LocalInputModeManager.current
+            androidx.compose.runtime.SideEffect { input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+            rig.nav = androidx.navigation.compose.rememberNavController()
+            tv.plurx.app.ui.theme.PlurxTheme(tv.plurx.app.data.ThemeId.Marquee, tv.plurx.app.data.Appearance.Dark) {
+                androidx.compose.material3.Surface(color = androidx.compose.material3.MaterialTheme.colorScheme.background) {
+                    tv.plurx.app.MainNav(vm, MutableStateFlow(null), {}, MutableStateFlow(null), {}, controller = rig.nav)
+                }
+            }
+        }
+        rig.settle()
+        val libraries = listOf("Movies" to "movies", "More movies" to "movies", "Shows" to "shows").mapIndexed { i, (title, kind) -> tv.plurx.app.data.Library(id = 7L + i, name = title, kind = kind) }
+        rig.home(vm, tv.plurx.app.ui.HomeState(loading = false, hubsLanded = true, libraries = libraries))
+        compose.runOnIdle { rig.nav.navigate("live-tv") }
+        rig.settle()
+        compose.runOnIdle { rig.nav.navigate("library-channels") }
+        rig.settle()
+        state = from
+        rig.settle()
+        // Titles are asked about three at a time and their pictures fade in.
+        fun landed() = repeat(12) { Thread.sleep(100); org.robolectric.shadows.ShadowLooper.idleMainLooper(500, java.util.concurrent.TimeUnit.MILLISECONDS); compose.waitForIdle() }
+        landed()
+        then()
+        landed()
+        val root = compose.activity.window.decorView
+        // Nothing decodes here: a picture stands in for the channel's.
+        fun film(view: android.view.View) {
+            if (view is androidx.media3.ui.PlayerView) {
+                val still = picture("b1").let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
+                view.overlayFrameLayout?.background = android.graphics.drawable.BitmapDrawable(view.resources, android.graphics.Bitmap.createScaledBitmap(still, view.width, view.height, true))
+            }
+            if (view is android.view.ViewGroup) (0 until view.childCount).forEach { film(view.getChildAt(it)) }
+        }
+        fun drawnNow() = android.graphics.Bitmap.createBitmap(root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888).also { root.draw(android.graphics.Canvas(it)) }
+        film(root)
+        // A picture's fade starts when it is first drawn.
+        drawnNow(); landed()
+        val image = drawnNow()
+        java.io.File(dir, "$name.png").outputStream().use { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    @Test fun captureLoading() = capture("gtv-channels-state-loading", LibraryChannelPlayerState())
+    @Test fun captureNone() = capture("gtv-channels-state-none", LibraryChannelPlayerState(message = "No Library channels yet. An administrator can make the first one."))
+    @Test fun captureGettingReady() = drawn(gettingReady = true).let { from ->
+        val watched = from.copy(
+            watching = from.channels[0],
+            resolved = playing.resolved!!.copy(channel_id = "s0", starts_at_ms = now - 3_180_000, ends_at_ms = now + 4_320_000),
+            title = "The Long Tide", message = "Following live · seeking and watch history are off",
+        )
+        capture("gtv-channels-state-getting-ready", watched) { rig.press(Key.DirectionDown) }
+    }
+    @Test fun captureCannotPlay() = drawn(gettingReady = false).let { from ->
+        capture("gtv-channels-state-cannot-play", from) {
+            rig.press(Key.DirectionCenter)
+            state = state.copy(busy = false, message = "its file is missing (file_missing, HTTP 409)")
+            rig.settle()
+        }
+    }
 
     private fun assertFocus(text: String) = assertTrue("focus is on '${rig.focused}', not '$text'", text in rig.focused)
 
@@ -137,6 +254,50 @@ class EncoreLibraryChannelsTest {
         assertNull(channelFailureReason("The scheduled programme could not start (HTTP 500)."))
         assertNull(channelFailureReason("HTTP 404 "))
         assertNull(channelFailureReason("Unable to resolve host"))
+        // The server's own words name its files and its schedule, so only the code is read.
+        assertEquals("Its file is missing or has changed.", channelFailureReason("the pinned file for this occurrence is missing or changed (scheduled_media_unavailable, HTTP 422)"))
+        assertNull(channelFailureReason("vod engine unattested (vod_engine_unattested, HTTP 503)"))
+    }
+
+    /** Nothing the player says to itself is on the page. */
+    private fun saysNothingOfThePlayers() = listOf("server-now", "boundary", "Rejoin", "Following live", "Paused.", "HTTP")
+        .forEach { assertTrue(it, nothingSays(it, exact = false)) }
+
+    @Test fun aPausedChannelSaysNothingUntilItsScheduleMovesOn() {
+        open(playing)
+        compose.runOnIdle { controller.togglePause() }; rig.settle()
+        assertTrue(state.paused); assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+        state = state.copy(message = "The programme changed while paused. Resume to rejoin live.", problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, harbor)); rig.settle()
+        assertTrue(rig.shows("Harbor Nights has moved on. Resume joins what is on now."))
+        assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+    }
+
+    @Test fun aProgrammeThatEndsEarlySaysWhatIsNext() {
+        open(playing.copy(message = "This programme ended early. Waiting for its scheduled boundary.", problem = ChannelProblem(ChannelProblem.Kind.EndedEarly, harbor)))
+        assertTrue(rig.shows("Next: Night Ferry at "))
+        assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+    }
+
+    @Test fun aJoinUnderWayIsTheOnlyThingSaidBesideTheViews() {
+        open(playing.copy(busy = true, message = "Joining Northfield Day…"))
+        assertTrue(rig.shows("Joining Northfield Day…"))
+        state = playing.copy(message = "Paused. Resume rejoins server-now if the programme changes.", paused = true); rig.settle()
+        assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+    }
+
+    /** The end of a programme joins the next one without the page asking. */
+    @Test fun aJoinThePlayerMadeThatFailsSaysSoInThePicturesPlace() {
+        open(playing)
+        field("api").set(controller, java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, _, _ -> throw java.io.IOException("Unable to resolve host \"nas\"") })
+        compose.runOnIdle { controller.tune(harbor) }; rig.settle()
+        assertFocus("Try again"); assertTrue(rig.shows("Couldn't play The Long Tide"))
+        assertTrue(nothingSays("resolve host", exact = false)); saysNothingOfThePlayers()
+    }
+
+    @Test fun aListThatCannotBeReadSaysWhatToDo() {
+        open(LibraryChannelPlayerState(message = "HTTP 503 "))
+        assertTrue(rig.shows("Can't load channels")); assertTrue(rig.shows("Check that your server is on, then try again."))
+        assertTrue(rig.shows("Try again")); saysNothingOfThePlayers()
     }
 
     @Test fun thePageArrivesOnThePlayingChannelAndWalksTheFocusMap() {

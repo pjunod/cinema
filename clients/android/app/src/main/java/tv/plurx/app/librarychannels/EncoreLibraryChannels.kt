@@ -134,8 +134,6 @@ import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
 import tv.plurx.app.ui.theme.SurfaceHi
 
-private const val STEADY_MESSAGE = "Following live · seeking and watch history are off"
-
 /** Whether a channel can be joined, and if not, what its row says. */
 internal fun channelUnready(channel: LibraryChannel, onNow: LibraryChannelProgramme?, next: LibraryChannelProgramme?): String? = when {
     !channel.enabled -> "Switched off"
@@ -153,13 +151,6 @@ internal fun channelRowLine(channel: LibraryChannel, onNow: LibraryChannelProgra
         next != null -> "${next.title} at ${liveTvTime(next.starts_at_ms / 1000)}"
         else -> "Nothing scheduled"
     }
-
-/** The server's own words for why a start was refused, without its codes; null when it gave none. */
-internal fun channelFailureReason(message: String): String? {
-    val said = Regex("""^(.*) \((?:[a-z0-9_]+, )?HTTP \d+\)$""").find(message)?.groupValues?.get(1)?.trim()
-    if (said.isNullOrEmpty() || said.startsWith("The scheduled programme could not start")) return null
-    return said.replaceFirstChar { it.uppercase() }.let { if (it.last() in ".!?") it else "$it." }
-}
 
 /** [full] goes to the whole screen once it plays, for a start made where there is no picture. */
 private class Attempt(val channel: LibraryChannel, val full: Boolean)
@@ -210,6 +201,14 @@ private fun rememberChannelTuning(controller: LibraryChannelPlayer, state: Libra
         controller.player.addListener(listener)
         onDispose { controller.player.removeListener(listener) }
     }
+    // A join the player made by itself, at the end of a programme, fails in the same place.
+    LaunchedEffect(state.problem) {
+        val problem = state.problem?.takeIf { it.kind == ChannelProblem.Kind.JoinFailed } ?: return@LaunchedEffect
+        val channel = problem.channel ?: return@LaunchedEffect
+        if (tuning.attempt != null || tuning.failure != null) return@LaunchedEffect
+        tuning.failure = Failure(channel, channelFailureReason(state.message))
+        if (state.watching != null) controller.stop()
+    }
     // A later programme that plays takes the failure with it.
     LaunchedEffect(state.resolved?.occurrence, state.watching?.id) {
         if (state.watching != null && !state.busy && controller.player.playerError == null) tuning.failure = null
@@ -217,18 +216,39 @@ private fun rememberChannelTuning(controller: LibraryChannelPlayer, state: Libra
     return tuning
 }
 
-/** What the page says beside its channels: how many there are, or what the player has to tell. */
-private fun channelStatus(state: LibraryChannelPlayerState, loading: Boolean, empty: Boolean, failed: Boolean): String {
-    val count = "${state.channels.size} ${if (state.channels.size == 1) "channel" else "channels"}"
-    return when {
-        loading -> ""
-        empty -> "No channels"
-        state.channels.isEmpty() -> state.message
-        failed || state.message == STEADY_MESSAGE || state.message == scheduledChannels(state.channels.size) ||
-            state.message == LibraryChannelPlayerState().message -> count
-        else -> state.message
+/**
+ * What the page says beside its channels: how many there are. The player's own
+ * messages are for the other layouts; only a join under way is said here.
+ */
+private fun channelStatus(state: LibraryChannelPlayerState, loading: Boolean, empty: Boolean): String = when {
+    loading -> ""
+    empty -> "No channels"
+    // The page's own message says the list did not load.
+    state.channels.isEmpty() -> ""
+    state.busy && state.message.startsWith("Joining ") -> state.message
+    else -> channelCount(state.channels.size)
+}
+
+private fun channelCount(count: Int) = "$count ${if (count == 1) "channel" else "channels"}"
+
+/** What a viewer is told under the picture's title, when there is something to tell. */
+private fun channelNote(state: LibraryChannelPlayerState, schedule: ChannelSchedule): String? {
+    val problem = state.problem ?: return null
+    val name = problem.channel?.name ?: return null
+    return when (problem.kind) {
+        ChannelProblem.Kind.MovedOnWhilePaused -> "$name has moved on. Resume joins what is on now.".takeIf { state.paused }
+        ChannelProblem.Kind.EndedEarly -> schedule.next(problem.channel.id)?.let { "Next: ${it.title} at ${liveTvTime(it.starts_at_ms / 1000)}" }
+            ?: "$name carries on shortly."
+        ChannelProblem.Kind.FavoriteNotSaved -> "Couldn't save your favorite. Try again."
+        // Said in the picture's place.
+        ChannelProblem.Kind.JoinFailed -> null
     }
 }
+
+/** The whole page, when the list could not be read at all. */
+@Composable
+private fun CannotLoad(onRetry: () -> Unit) =
+    EncoreMessage("Can't load channels\nCheck that your server is on, then try again.", "Try again", onRetry, arrives = false)
 
 private fun loadingChannels(state: LibraryChannelPlayerState): Boolean =
     state.channels.isEmpty() && state.message == LibraryChannelPlayerState().message
@@ -371,7 +391,7 @@ internal fun EncoreLibraryChannels(
     }
     RequestInitialFocus(retryFocus, enabled = failure != null && !guideOpen, token = failure, reinforce = false) {}
 
-    val status = channelStatus(state, loading, empty, failure != null)
+    val status = channelStatus(state, loading, empty)
 
     if (moreOpen) {
         val choices = buildList {
@@ -396,9 +416,7 @@ internal fun EncoreLibraryChannels(
         when {
             loading -> ChannelSkeleton()
             empty -> NoChannels()
-            state.channels.isEmpty() -> Column(
-                Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
-            ) { EncoreButton("Try again", { details.retry(); controller.refresh() }, icon = Icons.Filled.Refresh) }
+            state.channels.isEmpty() -> CannotLoad { details.retry(); controller.refresh() }
             guideOpen && listed.isEmpty() -> Text("No favorite channels yet.", color = Muted, fontSize = 14.sp)
             guideOpen -> EncoreChannelGuide(
                 listed, state.programmes, schedule, times, guide, details, watching?.id,
@@ -428,7 +446,8 @@ internal fun EncoreLibraryChannels(
                             title = (if (watching != null) state.title else null) ?: programme?.title ?: shown.name,
                             facts = facts?.files?.firstOrNull { it.id == programme?.file_id }?.let(::qualityFacts).orEmpty(),
                             next = next(shown.id).takeIf { why == null },
-                            line = why?.let { "${shown.name} · $it" } ?: encoreAiringLine(shown.name, programme?.asAiring(), now / 1000),
+                            line = channelNote(state, schedule) ?: why?.let { "${shown.name} · $it" }
+                                ?: encoreAiringLine(shown.name, programme?.asAiring(), now / 1000),
                         )
                         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             // One button throughout, so focus stays on it as what it does changes.
@@ -634,7 +653,7 @@ internal fun EncoreLibraryChannelsTouch(
 
     val loading = loadingChannels(state)
     val empty = noChannelsYet(state)
-    val status = channelStatus(state, loading, empty, failure != null)
+    val status = channelStatus(state, loading, empty)
     val newChannel: @Composable () -> Unit = { EncoreChip("New channel", onNew, icon = Icons.Filled.Add) }
     val views: @Composable (Modifier) -> Unit = { at ->
         if (rail) EncoreSegments(
@@ -654,7 +673,7 @@ internal fun EncoreLibraryChannelsTouch(
             when {
                 loading -> Text("Loading channels…", color = Muted, fontSize = 14.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(32.dp))
                 empty -> NoChannels(onNew)
-                else -> EncoreMessage(state.message, "Try again", { details.retry(); controller.refresh() }, arrives = false)
+                else -> CannotLoad { details.retry(); controller.refresh() }
             }
             return@Column
         }
@@ -663,6 +682,7 @@ internal fun EncoreLibraryChannelsTouch(
             LiveTvProgramme(it.starts_at_ms / 1000, it.ends_at_ms / 1000, state.title ?: programme?.title.orEmpty())
         } ?: programme?.asAiring() else null
         val why = shown?.let(unready)
+        val note = channelNote(state, schedule)
 
         /** The picture's place: the channel being watched, or the artwork of what is on the one in view. */
         val picture: @Composable (Modifier, Boolean) -> Unit = { at, titled ->
@@ -676,7 +696,7 @@ internal fun EncoreLibraryChannelsTouch(
                         onRetry = {}, onOpen = null, toList = FocusRequester.Default, buttons = false,
                     )
                     watching != null -> LibraryChannelPicture(controller)
-                    state.busy -> Text(state.message, color = Color.White, fontSize = 15.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(24.dp))
+                    state.busy -> Text(state.message.takeIf { it.startsWith("Joining ") } ?: "Joining…", color = Color.White, fontSize = 15.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(24.dp))
                     else -> details[programme?.item_id]?.item?.let { it.backdrop ?: it.poster }?.let { NetworkImage(imageUrl(it), Modifier.fillMaxSize()) }
                 }
                 if (failure == null) {
@@ -684,6 +704,7 @@ internal fun EncoreLibraryChannelsTouch(
                     if (titled && shown != null) EncorePictureTitle(
                         shown.asLiveTvChannel(why == null), airing,
                         why ?: airing?.takeIf { it.end > now / 1000 }?.let { "${encoreDuration(it.end * 1000 - now)} left" },
+                        line = note,
                     )
                 }
             }
@@ -804,12 +825,12 @@ internal fun EncoreLibraryChannelsTouch(
                 newChannel()
             }
             // The count is the list's own; only what the player has to tell is said.
-            if (status.isNotEmpty() && status != "${state.channels.size} ${if (state.channels.size == 1) "channel" else "channels"}") {
+            if (status.isNotEmpty() && status != channelCount(state.channels.size)) {
                 Text(status, color = Muted, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
             }
             val following = shown?.let { channel -> state.programmes.filter { it.channel_id == channel.id && it.starts_at_ms > now }.take(3) }.orEmpty()
             val caption: @Composable (List<LibraryChannelProgramme>) -> Unit = { later ->
-                EncoreUpNext(shown?.asLiveTvChannel(why == null), airing, later.map { it.asAiring() }, why, now / 1000) { next ->
+                EncoreUpNext(shown?.asLiveTvChannel(why == null), airing, later.map { it.asAiring() }, why, now / 1000, line = note) { next ->
                     val at = later.firstOrNull { it.starts_at_ms / 1000 == next.start }
                     if (shown != null && at != null) choose(shown, at)
                 }
