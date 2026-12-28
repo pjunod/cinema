@@ -115,6 +115,29 @@ final class DiagnosticRequestTests: XCTestCase {
         XCTAssertTrue(try requests().isEmpty)
     }
 
+    /// Until its account is known a sign-in shares the signed-out record's
+    /// name, but neither may be read back as the other's.
+    func testASignInWithNoAccountYetSharesNothingWithTheSignedOutRecord() async throws {
+        let recorder = DiagnosticRecorder.shared, store = DiagnosticStore.shared
+        func bind() async { await recorder.bind(namespace: "anonymous", generation: Session.shared.playbackAuthorization.generation) }
+        await store.activate("anonymous"); await store.clearRing("anonymous")
+        refuse(409, #"{"code":"drm_unsupported","message":"m"}"#); try? await startMovie()
+        XCTAssertEqual(try requests().count, 1)
+        await recorder.save(recorder.freeze())
+        let kept = await store.recoverRing("anonymous").events
+        XCTAssertFalse(kept.contains { $0.domain == "network" }, "a signed-in request was filed as signed out")
+
+        Session.shared.setCredentials(origin: "https://media.test", token: nil)
+        recorder.record("network", "request", ["route": .text("auth"), "method": .text("GET"), "status": .number(200)])
+        await recorder.save(recorder.freeze())
+        let signedOut = await store.recoverRing("anonymous").events
+        XCTAssertTrue(signedOut.contains { $0.domain == "network" }, "the signed-out record is still saved")
+        Session.shared.setCredentials(origin: "https://media.test", token: UUID().uuidString)
+        await bind()
+        XCTAssertTrue(try requests().isEmpty, "a new sign-in starts an empty record")
+        await store.clearRing("anonymous")
+    }
+
     func testRoutesMatchTheWebClassifier() {
         for (path, route) in Self.routes { XCTAssertEqual(DiagnosticRequest.route(for: "/api/v1" + path), route, path) }
     }

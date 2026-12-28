@@ -136,6 +136,14 @@ final class DiagnosticRecorder: @unchecked Sendable {
         lossLock.lock(); contention = 0; lossLock.unlock(); lock.unlock()
     }
 
+    /// The saved "anonymous" ring is what was recorded signed out. A sign-in
+    /// whose account is not known yet uses the same name, but it must neither
+    /// add to that ring nor recover it. A sign-in or sign-out after this answer
+    /// changes the generation, which every caller checks again.
+    private static func ownsSavedRing(_ namespace: String) -> Bool {
+        namespace != "anonymous" || Session.shared.playbackAuthorization.token == nil
+    }
+
     func bind(namespace value: String, generation auth: UInt64, erasePrevious: Bool = false) async {
         guard Session.shared.playbackAuthorization.generation == auth else { return }
         let binding = lock.withLock { () -> (String, Bool, Bool)? in
@@ -148,7 +156,8 @@ final class DiagnosticRecorder: @unchecked Sendable {
         guard let (previous, changed, recover) = binding else { return }
         if erasePrevious && changed { await DiagnosticStore.shared.clear(previous) }
         if recover {
-            let restored = await DiagnosticStore.shared.recoverRing(value)
+            let restored = Self.ownsSavedRing(value) ? await DiagnosticStore.shared.recoverRing(value)
+                : DiagnosticStore.Ring(events: [], dropped: 0, persistence: "memory_only", interrupted: false)
             lock.withLock {
                 if namespace == value && generation == auth && Session.shared.playbackAuthorization.generation == auth {
                     let current = rows; rows = []; bytes = 0
@@ -251,10 +260,11 @@ final class DiagnosticRecorder: @unchecked Sendable {
     func background() { _ = stopReproduction(reason: "interrupted"); record("lifecycle", "state", ["state": .text("background")]); flush() }
     private func flush() {
         let capture = freeze(); lock.lock(); flushing = false; lock.unlock()
-        Task {
-            let result = await DiagnosticStore.shared.saveRing(capture)
-            lock.withLock { if namespace == capture.namespace && generation == capture.generation { persistence = result } }
-        }
+        Task { await save(capture) }
+    }
+    func save(_ capture: DiagnosticCapture) async {
+        let result = Self.ownsSavedRing(capture.namespace) ? await DiagnosticStore.shared.saveRing(capture) : "memory_only"
+        lock.withLock { if namespace == capture.namespace && generation == capture.generation { persistence = result } }
     }
 }
 
