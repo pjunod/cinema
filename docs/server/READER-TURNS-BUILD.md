@@ -120,7 +120,7 @@ the job's own wall limit.
 | Paused wait | a paused job goes on once the wanting groups that were charged less reach its group's charge: at most the 30-minute lead and one running hold for each. It waits at most 60 s for a group that has stopped asking. Its node's heavy lane does no other work meanwhile; giving the lane up would throw away what the job has read |
 | Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |
 | Failed start | a start that fails is charged 10 s and any renewals it reached; it renews its want only if a capacity refusal is again its only obstacle |
-| Writes | at most one small write per group, key and 20 s, and only while a reader is contended |
+| Writes | at most one small write per group, key and 20 s, and one for each pause to charge its read, and only while a reader is contended |
 
 A kind that is paused, not due, has no demand, or has no worker able to run it
 records no want and so reserves nothing.

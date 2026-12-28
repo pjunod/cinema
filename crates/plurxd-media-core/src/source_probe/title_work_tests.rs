@@ -2436,6 +2436,7 @@ async fn a_scan_refused_its_reader_for_longer_than_its_budget_still_finishes() {
     let admission = Arc::new(manager.admit_fragment(1).await.expect("admission"));
     let cancel = CancellationToken::new();
     let shutdown = CancellationToken::new();
+    let controller = std::sync::OnceLock::new();
     let scan = super::super::run_source_admitted_probe(
         &manager,
         &admission,
@@ -2446,6 +2447,7 @@ async fn a_scan_refused_its_reader_for_longer_than_its_budget_still_finishes() {
         || async { true },
         async {
             let control = bounded::source_pause_controller().expect("pause controller");
+            assert!(controller.set(control.clone()).is_ok(), "one scan");
             let output = bounded::output(
                 "/bin/sh",
                 // Still running when the viewer arrives, on a slow host too.
@@ -2489,12 +2491,20 @@ async fn a_scan_refused_its_reader_for_longer_than_its_budget_still_finishes() {
         })
         .await
         .expect("the scan stops for the viewer");
-        // Longer than the child's whole 5 s active budget.
-        tokio::time::sleep(Duration::from_millis(6500)).await;
-        store
+        let control = controller.get().expect("the scan started");
+        // Longer than the child's whole 5 s active budget, however much of
+        // the wait a slow host spends asking.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while control.paused_duration() < Duration::from_millis(5500) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the refused wait is credited");
+        assert!(store
             .release_foreground_source(watching, crate::clock::clock_ms())
             .await
-            .expect("the viewer leaves");
+            .expect("the viewer leaves"));
     };
     let (output, ()) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(scan, viewer)

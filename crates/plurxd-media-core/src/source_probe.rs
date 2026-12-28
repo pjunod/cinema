@@ -1660,6 +1660,11 @@ where
                 && control.quota_waiters() != 0
                 && !cancel.is_cancelled()
             {
+                // This pass asks for no reader, so an earlier refusal earns
+                // nothing more. A parked job is still held by the viewer.
+                if !admission.is_parked() {
+                    control.end_capacity_hold();
+                }
                 let pressure = crate::source_custody::source_pressure_changed();
                 if finite_hold_only && finite_hold_pressure_revision == Some(pressure.revision()) {
                     control.confirm_pause_slot(observation.revision);
