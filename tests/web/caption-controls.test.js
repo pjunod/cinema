@@ -252,7 +252,7 @@ test("an ordinal change in place during fetch cannot reapply the old speech fit"
 
 test("only a completed producer retains its own final encode speed", () => {
   const {ctx} = harness();
-  Object.assign(ctx, {pbTotalSec:()=>60, pbShownSec:()=>20, buildLabel:()=>"fixture",
+  Object.assign(ctx, {pbTotalSec:()=>60, pbShownSec:()=>20, buildLabel:()=>"fixture", objectAudioName:()=>null,
     playbackOwnsAttachedMedia:()=>false, playerEnhancementRow:()=>null});
   const p = ctx.PLAYER;
   p.sessionId = "first";

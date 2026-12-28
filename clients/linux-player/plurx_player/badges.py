@@ -291,7 +291,42 @@ def pending_enhancement(session):
     return {"stage": status["stage"], "label": f"Enhancement · {PENDING_STAGES[status['stage']]}", "waits": waits}
 
 
-def video_facts(decision, session, mapper, target_nits=None):
+OBJECT_AUDIO = {"truehd_atmos": "Dolby Atmos", "eac3_joc": "Dolby Atmos", "dts_x": "DTS:X"}
+
+
+def audio_facts(decision, session, audio=None):
+    """What the server found in the sound tracks, or what it delivers of the selected one.
+
+    ``objects``: for a direct play, each source track's object audio in file
+    order ("" when it has none or the server does not say). ``delivered``: for
+    a session, its `delivered_audio` spelled out, while the track it was
+    opened for (``opened_audio``) is still the one playing. Track titles are
+    never read: they are only what someone typed.
+    """
+    tracks = (decision or {}).get("audio")
+    tracks = [track for track in tracks if isinstance(track, dict)] if isinstance(tracks, list) else []
+    names = {track.get("index"): OBJECT_AUDIO.get(_text(track.get("object_audio"), 32), "") for track in tracks}
+    if not isinstance(session, dict):
+        return {"objects": list(names.values())} if names else None
+    delivery = session.get("delivered_audio")
+    action = delivery.get("action") if isinstance(delivery, dict) else None
+    kind = action.get("kind") if isinstance(action, dict) else None
+    opened = session.get("opened_audio")
+    carried = delivery.get("source_index") if kind else None
+    # A sibling sent for the opened track is that track's delivery, not a switch.
+    ours = opened is None or audio is None or audio in (opened, carried)
+    if kind not in ("copy", "encode") or not ours:
+        return None
+    carried = carried if type(carried) is int else audio
+    objects = names.get(carried, "") if kind == "copy" else ""
+    codec, channels = _text(action.get("codec"), 32), _count(action.get("channels"), 64)
+    parts = [kind.capitalize(), codec and codec.upper(), channels and f"{channels} ch", objects]
+    return {"delivered": " · ".join(part for part in parts if part), "reason": _text(delivery.get("reason"), 512),
+            "playing": objects}
+
+
+def video_facts(decision, session, mapper, target_nits=None, audio=None):
     return {"source": source_facts(decision), "enhancement": server_enhancement(session),
             "pending": pending_enhancement(session),
-            "renderer": renderer_facts(mapper, target_nits), "provenance": provenance_facts(session)}
+            "renderer": renderer_facts(mapper, target_nits), "provenance": provenance_facts(session),
+            "audio": audio_facts(decision, session, audio)}
