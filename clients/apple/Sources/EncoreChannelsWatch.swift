@@ -169,6 +169,59 @@ struct EncoreChannelProgrammeSummary: View {
     }
 }
 
+extension EncoreChannelsSchedule {
+    /// A channel made from the library as the grid's station: a name, no number.
+    static func station(_ channel: LibraryChannel) -> LiveTvChannel {
+        LiveTvChannel(id: channel.id, guideNumber: "", guideName: channel.name, favorite: channel.favourite, drm: false, support: "ready",
+                      hd: nil, videoCodec: nil, audioCodec: nil)
+    }
+
+    static func guide(_ channels: [LibraryChannel], programmes: [LibraryChannelProgramme], window: LiveTvGuideWindow) -> LiveTvGuide {
+        let rows = Dictionary(grouping: programmes, by: \.channelId)
+        let listed: [LiveTvGuideChannel] = channels.map { channel in
+            let programmes: [LiveTvProgramme] = channel.enabled ? (rows[channel.id] ?? []).map(Self.programme) : []
+            return LiveTvGuideChannel(id: channel.id, guideNumber: "", affiliate: nil, imageUrl: nil, programmes: programmes)
+        }
+        return LiveTvGuide(source: "library", freshness: "fresh", ageSeconds: 0, fetchedAt: nil, window: window, refreshError: nil,
+                           matchedChannels: nil, lineupChannels: nil, channels: listed)
+    }
+
+    static func programme(_ row: LibraryChannelProgramme) -> LiveTvProgramme {
+        LiveTvProgramme(start: Int(row.startsAtMs / 1_000), end: Int(row.endsAtMs / 1_000), title: row.title)
+    }
+}
+
+/// A programme that is not on now: what it is and what can be done with it.
+struct EncoreChannelLaterPanel: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject var state: EncoreChannelsState
+    @ObservedObject var controller: LibraryChannelPlayerController
+    let programme: LibraryChannelProgramme
+    let nowMs: Int64
+    /// Runs once the panel has gone: a player or a page cannot open under it.
+    let after: (@escaping () -> Void) -> Void
+    let play: (LibraryChannelProgramme, LibraryChannel) -> Void
+    let watch: (LibraryChannel) -> Void
+    let openTitle: (Int) -> Void
+
+    var body: some View {
+        if let channel = controller.channels.first(where: { $0.id == programme.channelId }) {
+            let title = state.titles[programme.itemId]
+            let onNow = EncoreChannelsState.onNow(channel, in: controller.programmes, nowMs: nowMs)
+            RemoteChoicePanel(
+                scope: EncoreChannelsState.panelScope, title: state.name(programme),
+                choices: EncoreChannelText.laterChoices(
+                    name: state.name(programme), channel: channel, onNow: channel.enabled ? onNow.map(state.name) : nil,
+                    left: onNow.flatMap { EncoreChannelText.timeLeft(endsAtMs: $0.endsAtMs, nowMs: nowMs) },
+                    library: title.flatMap { model.libraryName(for: $0.item) }, playable: title?.fileMissing != true,
+                    play: { after { play(programme, channel) } }, watch: { after { watch(channel) } },
+                    open: { after { openTitle(programme.itemId) } }),
+                heading: AnyView(EncoreChannelProgrammeSummary(channel: channel.name, programme: programme, title: title)))
+                .task(id: programme.itemId) { await state.titles.hold(programme) }
+        }
+    }
+}
+
 #if os(tvOS)
 /// Where the guide was left, kept while a panel or a player lies over it.
 struct EncoreChannelsGuidePosition: Equatable {
@@ -212,12 +265,12 @@ struct EncoreChannelsGuide: View {
     }
 
     var body: some View {
-        let stations = channels.map(Self.station)
+        let stations = channels.map(EncoreChannelsSchedule.station)
         let window = LiveTvGridMetrics.window(start: schedule.start)
         let dimensions = EncoreLiveMetrics.guideDimensions(contentWidth: width)
         let ids = channels.map(\.id)
         LiveTvGuideGrid(
-            layout: LiveTvGuideReducer.gridLayout(guide: guide(window: window), channels: stations, window: window, now: now,
+            layout: LiveTvGuideReducer.gridLayout(guide: EncoreChannelsSchedule.guide(channels, programmes: schedule.programmes, window: window), channels: stations, window: window, now: now,
                                                   slotSeconds: LiveTvGridMetrics.slotSeconds, pxPerSlot: dimensions.slotWidth),
             dimensions: dimensions,
             slots: LiveTvGuideReducer.gridSlots(window: window, slotSeconds: LiveTvGridMetrics.slotSeconds),
@@ -273,25 +326,6 @@ struct EncoreChannelsGuide: View {
     private func channel(_ id: String) -> LibraryChannel? { channels.first { $0.id == id } }
     private func programme(_ channelId: String, start: Int) -> LibraryChannelProgramme? {
         schedule.programmes.first { $0.channelId == channelId && Int($0.startsAtMs / 1_000) == start }
-    }
-
-    private static func station(_ channel: LibraryChannel) -> LiveTvChannel {
-        LiveTvChannel(id: channel.id, guideNumber: "", guideName: channel.name, favorite: channel.favourite, drm: false, support: "ready",
-                      hd: nil, videoCodec: nil, audioCodec: nil)
-    }
-
-    private func guide(window: LiveTvGuideWindow) -> LiveTvGuide {
-        let rows = Dictionary(grouping: schedule.programmes, by: \.channelId)
-        let listed: [LiveTvGuideChannel] = channels.map { channel in
-            let programmes: [LiveTvProgramme] = channel.enabled ? (rows[channel.id] ?? []).map(Self.programme) : []
-            return LiveTvGuideChannel(id: channel.id, guideNumber: "", affiliate: nil, imageUrl: nil, programmes: programmes)
-        }
-        return LiveTvGuide(source: "library", freshness: "fresh", ageSeconds: 0, fetchedAt: nil, window: window, refreshError: nil,
-                           matchedChannels: nil, lineupChannels: nil, channels: listed)
-    }
-
-    private static func programme(_ row: LibraryChannelProgramme) -> LiveTvProgramme {
-        LiveTvProgramme(start: Int(row.startsAtMs / 1_000), end: Int(row.endsAtMs / 1_000), title: row.title)
     }
 }
 
@@ -709,25 +743,10 @@ struct EncoreChannelsPanel: View {
             RemoteChoice(id: view.rawValue, label: view.label, selected: state.showing == view) { state.showing = view }
         })
         case .more: RemoteChoicePanel(scope: EncoreChannelsState.panelScope, title: "More", choices: more)
-        case .later(let programme): later(programme)
+        case .later(let programme):
+            EncoreChannelLaterPanel(state: state, controller: controller, programme: programme, nowMs: nowMs, after: after,
+                                    play: play, watch: watch, openTitle: openTitle)
         case nil: EmptyView()
-        }
-    }
-
-    @ViewBuilder private func later(_ programme: LibraryChannelProgramme) -> some View {
-        if let channel = controller.channels.first(where: { $0.id == programme.channelId }) {
-            let title = state.titles[programme.itemId]
-            let onNow = EncoreChannelsState.onNow(channel, in: controller.programmes, nowMs: nowMs)
-            RemoteChoicePanel(
-                scope: EncoreChannelsState.panelScope, title: state.name(programme),
-                choices: EncoreChannelText.laterChoices(
-                    name: state.name(programme), channel: channel, onNow: channel.enabled ? onNow.map(state.name) : nil,
-                    left: onNow.flatMap { EncoreChannelText.timeLeft(endsAtMs: $0.endsAtMs, nowMs: nowMs) },
-                    library: title.flatMap { model.libraryName(for: $0.item) }, playable: title?.fileMissing != true,
-                    play: { after { play(programme, channel) } }, watch: { after { watch(channel) } },
-                    open: { after { openTitle(programme.itemId) } }),
-                heading: AnyView(EncoreChannelProgrammeSummary(channel: channel.name, programme: programme, title: title)))
-                .task(id: programme.itemId) { await state.titles.hold(programme) }
         }
     }
 

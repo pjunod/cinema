@@ -2,6 +2,7 @@
 import XCTest
 import SwiftUI
 import UIKit
+import AVFoundation
 @testable import plurx
 
 /// Answers by path: `/items/70` serves the item. Everything else is 404.
@@ -59,6 +60,8 @@ final class EncoreTouchScreensTests: XCTestCase {
         UserDefaults.standard.set(savedView, forKey: "plurx.libraryPresentation")
         UserDefaults.standard.removeObject(forKey: EncoreShellMetrics.sidebarKey)
         UserDefaults.standard.removeObject(forKey: EncoreTouchSettingsView.categoryKey)
+        UserDefaults.standard.removeObject(forKey: "plurx.channelsView")
+        LiveTvBrowseView.testingStart = nil
     }
 
     // MARK: Fixture
@@ -124,6 +127,231 @@ final class EncoreTouchScreensTests: XCTestCase {
                 Self.film(74, "Paper Lanterns", 2022, 2160, art: "signal", watch: Watch(positionMs: 6_120_000, durationMs: 7_200_000, watched: false))],
             recentlyAdded: Self.films)
         return model
+    }
+
+    // MARK: Channels
+
+    private static func channel(_ id: String, _ name: String, favourite: Bool = false, canEdit: Bool = false,
+                                enabled: Bool = true, generation: String? = "g") -> LibraryChannel {
+        var channel = LibraryChannel(id: id, ownerUserId: 1, name: name, description: "", visibility: .shared, enabled: enabled, revision: 1,
+                                     recipe: LibraryChannelRecipe(), seed: [], activeGenerationId: generation, activeEpochMs: nil,
+                                     pendingGenerationId: nil, pendingEpochMs: nil, favourite: favourite, createdAtMs: 0, updatedAtMs: 0)
+        channel.canEdit = canEdit
+        return channel
+    }
+
+    private var harborEndsMs: Int64 = 0
+
+    /// The drawing's seven channels. `broken` gives it its two that cannot be
+    /// joined and a first film whose file has gone.
+    private func serveChannels(broken: Bool = false) -> [LibraryChannel] {
+        let channels = [
+            Self.channel("harbor", "Harbor Nights", favourite: true, canEdit: true),
+            Self.channel("matinee", "Saturday Matinee", generation: broken ? nil : "g"),
+            Self.channel("northfield", "Northfield Day", favourite: true),
+            Self.channel("docs", "Short Docs", enabled: !broken),
+            Self.channel("kids", "Kids' Corner"),
+            Self.channel("noir", "Late Noir"),
+            Self.channel("space", "Space Docs"),
+        ]
+        serve(channels, at: "/library-channels")
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        // Item, title, minutes left, minutes long.
+        let onNow: [String: (Int, String, Int64, Int64)] = [
+            "harbor": (501, "The Long Tide", 72, 125), "matinee": (502, "Glasshouse", 34, 110), "northfield": (503, "Ice Road", 18, 48),
+            "docs": (504, "Salt Road", 9, 40), "kids": (505, "Paper Lanterns", 12, 30), "noir": (506, "Night Ferry", 52, 66),
+            "space": (507, "The Quiet Orbit", 100, 115),
+        ]
+        var programmes: [LibraryChannelProgramme] = []
+        func add(_ channel: String, _ item: Int, _ title: String, _ from: Int64, _ to: Int64, _ ordinal: UInt32) {
+            programmes.append(LibraryChannelProgramme(source: "local", channelId: channel, generationId: "g", cycle: 0, ordinal: ordinal,
+                                                      startsAtMs: from, endsAtMs: to, itemId: item, fileId: item, title: title))
+        }
+        harborEndsMs = now + 72 * 60_000
+        for (id, on) in onNow where !(broken && ["matinee", "docs"].contains(id)) {
+            let ends = now + on.2 * 60_000
+            add(id, on.0, on.1, ends - on.3 * 60_000, ends, 1)
+            add(id, 508, "Night Ferry", ends, ends + 112 * 60_000, 2)
+            add(id, 509, "Ninth Bell", ends + 112 * 60_000, ends + 220 * 60_000, 3)
+        }
+        serve(programmes, at: "/library-channels/guide")
+        for (id, title, art) in [(501, "The Long Tide", "horizon"), (502, "Glasshouse", "signal"), (503, "Ice Road", "night"),
+                                 (504, "Salt Road", "night"), (505, "Paper Lanterns", "signal"), (506, "Night Ferry", "horizon"),
+                                 (507, "The Quiet Orbit", "signal"), (508, "Night Ferry", "horizon"), (509, "Ninth Bell", "night")] {
+            var file = Self.file(id)
+            file.available = !(broken && id == 501)
+            serve(ItemDetail(item: Self.film(id, title, 2024, 2160, art: art), files: [file]), at: "/items/\(id)")
+        }
+        return channels
+    }
+
+    private func choices(_ screen: Screen) -> Set<String> { Self.titles(controls(screen)) }
+
+    private var channelsSize: CGSize? { isPad ? CGSize(width: 1280, height: 800) : nil }
+
+    /// The iPhone's page is Live TV's Channels; an iPad's is its own tab.
+    private func showChannels(_ model: AppModel, size: CGSize? = nil) throws -> Screen {
+        if isPad { return try show(.libraryChannels, model: model, size: size ?? channelsSize) }
+        LiveTvBrowseView.testingStart = .channels
+        return try show(.liveTv, model: model, size: size)
+    }
+
+    private func stopChannel() {
+        var stopped = false
+        Task { await LibraryChannelPlayerController.shared.stop(); stopped = true }
+        wait("The channel is stopped") { stopped }
+    }
+
+    func testChannels() throws {
+        stopChannel()
+        _ = serveChannels()
+        let screen = try showChannels(fixtureModel())
+        wait("The channels are listed") { self.controls(screen)["channels:row:harbor"] != nil }
+        settle(2)
+        try snapshot(screen, "channels")
+        let page = controls(screen)
+        XCTAssertNotNil(page["channels:new"], "New channel is there for everyone")
+        XCTAssertNotNil(page["channels:channels-view-on-now"])
+        XCTAssertEqual(page["channels:channel-watch"]?.label, "Watch")
+        XCTAssertNotNil(page["channels:channel-from-start"])
+        press("channels:channel-more", on: screen)
+        wait("More opens") { screen.navigation.activeScope == EncoreChannelsState.panelScope && self.choices(screen).contains("Refresh channels") }
+        XCTAssertTrue(choices(screen).isSuperset(of: ["Edit channel", "Open The Long Tide", "Remove from favorites", "Report a problem"]))
+        screen.window.rootViewController?.dismiss(animated: false)
+        wait("More closes") { screen.navigation.activeScope != EncoreChannelsState.panelScope }
+        press("channels:channels-view-guide", on: screen)
+        settle(3)
+        try snapshot(screen, "channels-guide")
+        XCTAssertEqual(UserDefaults.standard.string(forKey: "plurx.channelsView"), "guide")
+        if !isPad {
+            // The phone's own Channels tab, and the page on its side.
+            screen.window.isHidden = true
+            UserDefaults.standard.removeObject(forKey: "plurx.channelsView")
+            let tab = try show(.libraryChannels, model: fixtureModel())
+            wait("The tab lists the channels") { self.controls(tab)["channels:row:harbor"] != nil }
+            XCTAssertNotNil(controls(tab)["channels:new"])
+            settle(1.5)
+            try snapshot(tab, "channels-tab")
+            tab.window.frame = CGRect(x: 0, y: 0, width: 874, height: 402)
+            settle(2)
+            try snapshot(tab, "channels-sideways")
+        }
+    }
+
+    func testAChannelNobodyMayEditIsNotOfferedEditing() throws {
+        stopChannel()
+        _ = serveChannels()
+        serve([Self.channel("harbor", "Harbor Nights")], at: "/library-channels")
+        let screen = try showChannels(fixtureModel())
+        press("channels:channel-more", on: screen)
+        wait("More opens") { self.choices(screen).contains("Refresh channels") }
+        XCTAssertFalse(choices(screen).contains("Edit channel"))
+        XCTAssertNotNil(choices(screen).firstIndex(of: "Add to favorites"))
+    }
+
+    func testAPlayingChannel() throws {
+        stopChannel()
+        let channels = serveChannels()
+        let screen = try showChannels(fixtureModel())
+        wait("The channels are listed") { self.controls(screen)["channels:row:harbor"] != nil }
+        settle(1)
+        watchHarbor(channels[0])
+        wait("The page follows the channel") { self.controls(screen)["channels:channel-full"] != nil }
+        XCTAssertEqual(controls(screen)["channels:channel-play"]?.label, "Pause")
+        XCTAssertNotNil(controls(screen)["channels:channel-more"])
+        settle(1.5)
+        standInForVideo(screen.window)
+        try snapshot(screen, "channels-playing")
+        if !isPad {
+            // Full screen is drawn with the phone on its side.
+            screen.window.frame = CGRect(x: 0, y: 0, width: 874, height: 402)
+            settle(1)
+        }
+        press("channels:channel-full", on: screen)
+        wait("Full screen opens") { screen.window.rootViewController?.presentedViewController != nil && self.controls(screen)["channels:player-play"] != nil }
+        XCTAssertEqual(controls(screen)["channels:player-play"]?.label, "Pause")
+        XCTAssertNil(controls(screen)["channels:player-record"])
+        settle(1)
+        standInForVideo(screen.window)
+        try snapshot(screen, "channel-playing")
+        press("channels:player-more", on: screen)
+        wait("Full screen's More opens") { self.choices(screen).contains("Stop watching") }
+        XCTAssertFalse(choices(screen).contains("Edit channel"))
+        XCTAssertFalse(choices(screen).contains { $0 == "Automatic" || $0 == "Off" }, "No subtitle tracks, so no subtitle choices")
+        stopChannel()
+    }
+
+    /// A Max phone turned on its side reads as a wide window, and an iPad's
+    /// window can be made narrow. Neither may end the channel.
+    func testAPlayingChannelOutlastsItsWidthChanging() throws {
+        stopChannel()
+        let channels = serveChannels()
+        let screen = try showChannels(fixtureModel())
+        wait("The channels are listed") { self.controls(screen)["channels:row:harbor"] != nil }
+        watchHarbor(channels[0])
+        wait("The page follows the channel") { self.controls(screen)["channels:channel-full"] != nil }
+        let other: UIUserInterfaceSizeClass = isPad ? .compact : .regular
+        for width in [other, isPad ? .regular : .compact] {
+            screen.window.rootViewController?.traitOverrides.horizontalSizeClass = width
+            settle(1.5)
+            XCTAssertNotNil(LibraryChannelPlayerController.shared.watching, "width class \(width.rawValue)")
+        }
+        press("channels:channel-full", on: screen)
+        wait("Full screen opens") { self.controls(screen)["channels:player-play"] != nil }
+        screen.window.rootViewController?.traitOverrides.horizontalSizeClass = other
+        settle(1.5)
+        XCTAssertNotNil(LibraryChannelPlayerController.shared.watching)
+        XCTAssertNotNil(screen.window.rootViewController?.presentedViewController, "Full screen stays")
+        stopChannel()
+    }
+
+    private func watchHarbor(_ channel: LibraryChannel) {
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        LibraryChannelPlayerController.shared.testingWatch(channel, resolved: LibraryChannelResolved(
+            source: "local", channelId: "harbor", definitionRevision: 1, generationId: "g",
+            occurrence: LibraryChannelOccurrence(cycle: 0, ordinal: 1), serverNowMs: now,
+            startsAtMs: harborEndsMs - 125 * 60_000, endsAtMs: harborEndsMs, itemId: 501, fileId: 501, positionMs: 53 * 60_000,
+            capabilities: LibraryChannelCapabilities(joinSchedule: true, watchFromStart: true, seekWhileFollowing: false, record: false)),
+            title: "The Long Tide")
+    }
+
+    /// A simulator's snapshot has no video in it: the fixture art stands where
+    /// the player's layer is.
+    private func standInForVideo(_ window: UIWindow) {
+        func visit(_ view: UIView) {
+            if view.layer is AVPlayerLayer || view.layer.sublayers?.contains(where: { $0 is AVPlayerLayer }) == true {
+                view.subviews.forEach { $0.removeFromSuperview() }
+                let still = UIImageView(image: MeridianFixtureArtwork.image(path: "meridian-fixture:horizon:backdrop"))
+                still.frame = view.bounds
+                still.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                still.contentMode = .scaleAspectFill
+                still.clipsToBounds = true
+                view.addSubview(still)
+            }
+            view.subviews.forEach(visit)
+        }
+        visit(window)
+        settle(0.5)
+    }
+
+    func testAProgrammeThatCannotPlay() throws {
+        stopChannel()
+        _ = serveChannels(broken: true)
+        let screen = try showChannels(fixtureModel())
+        press("channels:channel-watch", on: screen)
+        wait("The failure is on the page") { self.controls(screen)["channels:channel-retry"] != nil }
+        XCTAssertEqual(controls(screen)["channels:channel-open-title"]?.label, "Open The Long Tide")
+        settle(1.5)
+        try snapshot(screen, "states-channels-cannot-play")
+    }
+
+    func testNoChannelsYet() throws {
+        stopChannel()
+        serve([LibraryChannel](), at: "/library-channels")
+        let screen = try showChannels(fixtureModel())
+        wait("The page says there are none") { self.controls(screen)["channels:new"]?.label == "Make a channel" }
+        settle(1)
+        try snapshot(screen, "states-channels-none")
     }
 
     // MARK: Drawing

@@ -723,7 +723,7 @@ actor AuthImageDiskCache {
 #if DEBUG
 /// Original, deterministic artwork for simulator evidence; never fetched from
 /// a third-party catalogue and never compiled into Release image loading.
-private enum MeridianFixtureArtwork {
+enum MeridianFixtureArtwork {
     @MainActor static func image(path: String) -> UIImage {
         let poster = path.contains("poster")
         let size = poster ? CGSize(width: 600, height: 900) : CGSize(width: 1600, height: 900)

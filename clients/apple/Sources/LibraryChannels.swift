@@ -316,6 +316,17 @@ final class LibraryChannelPlayerController: ObservableObject {
         return controller
     }
 
+    #if DEBUG
+    /// Stands a screen test on a playing channel without a server's session.
+    /// No playback path runs; `stop()` clears it.
+    func testingWatch(_ channel: LibraryChannel, resolved: LibraryChannelResolved, title: String) {
+        watching = channel
+        self.resolved = resolved
+        self.title = title
+        message = "Following live · seeking and watch history are off"
+    }
+    #endif
+
     @Published private(set) var channels: [LibraryChannel] = []
     @Published private(set) var programmes: [LibraryChannelProgramme] = []
     @Published private(set) var watching: LibraryChannel? {
@@ -883,25 +894,43 @@ struct LibraryChannelsView: View {
     @State private var channelMore = false
     @State private var chromeGeneration = 0
     @StateObject private var channelPictureInPicture = PictureInPictureController()
-    #if os(tvOS)
-    @State private var channelControl: String?
-    /// An arrival asked for before the guide had loaded.
-    @State private var arrivalPending = false
     /// Encore's page, whose header Live TV may already be drawing.
     var encoreState: EncoreChannelsState?
-    var focusEncoreHeader: ((EncoreChannelsTool) -> Void)?
     @StateObject private var ownEncoreState = EncoreChannelsState()
-    @FocusState private var ownHeaderFocus: EncoreChannelsTool?
-    @State private var encoreReturn = 0
     /// What the viewer asked for from full screen, which has to close first.
     @State private var afterFullscreen: (() -> Void)?
     @State private var returnsToFullscreen = false
     private var encore: EncoreChannelsState { encoreState ?? ownEncoreState }
+    #if os(iOS)
+    /// Live TV's views, which Encore's phone page draws under the picture.
+    var switcher: AnyView?
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var channelCaptions = LiveTvCaptions()
+    @State private var channelMuted = false
+    @State private var onScreen = false
+    #endif
+    #if os(tvOS)
+    @State private var channelControl: String?
+    /// An arrival asked for before the guide had loaded.
+    @State private var arrivalPending = false
+    var focusEncoreHeader: ((EncoreChannelsTool) -> Void)?
+    @FocusState private var ownHeaderFocus: EncoreChannelsTool?
+    @State private var encoreReturn = 0
     #endif
     @State private var fullscreen = false
     @AppStorage(LibraryChannelLayout.key) private var tvLayout = LibraryChannelLayout.standard
 
-    var body: some View {
+    /// Encore on iPhone and iPad draws a page of its own, edge to edge.
+    @ViewBuilder private var page: some View {
+        #if os(iOS)
+        if encoreLayout { encoreTouchPage } else { arrangements }
+        #else
+        arrangements
+        #endif
+    }
+
+    private var arrangements: some View {
         GeometryReader { proxy in
             let wide = proxy.size.width >= 900
             Group {
@@ -951,14 +980,25 @@ struct LibraryChannelsView: View {
             }
             .encorePagePadding()
         }
+    }
+
+    var body: some View {
+        page
         #if os(tvOS)
         .buttonStyle(TVReadableButtonStyle(prominent: false))
         #endif
-        .navigationTitle(embedded ? "Live TV" : "Library channels")
+        .navigationTitle(embedded ? "Live TV" : encoreLayout ? "Channels" : "Library channels")
+        #if os(iOS)
+        // An iPad's page has its own heading row, as Live TV's does.
+        .toolbar(encoreLayout && !embedded && horizontalSizeClass == .regular ? .hidden : .automatic, for: .navigationBar)
+        .navigationBarTitleDisplayMode(encoreLayout ? .inline : .automatic)
+        #endif
         .toolbar {
             #if os(iOS)
-            ToolbarItem(placement: .primaryAction) {
-                Button { creating = true } label: { Label("Make a channel", systemImage: "plus") }
+            if !encoreLayout {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { creating = true } label: { Label("Make a channel", systemImage: "plus") }
+                }
             }
             EncoreProfileToolbarItem(encore: encoreLayout && !embedded, root: .libraryChannels)
             #endif
@@ -980,13 +1020,11 @@ struct LibraryChannelsView: View {
             if let channel = returnChannel {
                 returnChannel = nil
                 Task {
-                    #if os(tvOS)
                     if encoreLayout {
                         if returnsToFullscreen { returnsToFullscreen = false; fullscreen = true }
                         await encore.watch(channel, controller: controller)
                         return
                     }
-                    #endif
                     await controller.tune(channel)
                 }
             }
@@ -1010,6 +1048,8 @@ struct LibraryChannelsView: View {
                     channelNavigation.detachPresentation(channelCoverOwner)
                     #if os(tvOS)
                     if let next = afterFullscreen { afterFullscreen = nil; next() } else { encoreReturn += 1 }
+                    #else
+                    if let next = afterFullscreen { afterFullscreen = nil; next() }
                     #endif
                 }
                 .diagnosticReportHost(owner: "channel-player")
@@ -1049,17 +1089,13 @@ struct LibraryChannelsView: View {
         .onChange(of: controller.programmes.map(\.id)) { _, _ in arrive() }
         #endif
         .task {
-            #if os(tvOS)
             encore.titles.connect { [model] itemId in try await model.itemDetail(itemId) }
             encore.titles.refresh()
             encore.schedule.connect { [model] ids, from, to in
                 try await model.requireAPI().libraryChannelGuide(ids: ids, from: from, to: to)
             }
-            #endif
             await controller.load(model: model)
-            #if os(tvOS)
             encore.finishedLoading()
-            #endif
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
                 await controller.refresh()
@@ -1070,9 +1106,30 @@ struct LibraryChannelsView: View {
             #if os(tvOS)
             if !fullscreen { Task { await encore.stop(controller: controller) } }
             #else
-            if !fullscreen { Task { await controller.stop() } }
+            onScreen = false
+            if !encoreLayout { if !fullscreen { Task { await controller.stop() } } }
+            else if !fullscreen && mayRelease { Task { await encore.stop(controller: controller) } }
             #endif
         }
+        #if os(iOS)
+        .onAppear { onScreen = true; channelMuted = controller.player.isMuted }
+        // Encore leaves the app as Live TV does: a channel stops unless
+        // picture in picture is carrying it.
+        .onChange(of: scenePhase) { _, phase in
+            guard encoreLayout, phase == .background, mayRelease, controller.watching != nil || controller.busy else { return }
+            Task { await encore.stop(controller: controller) }
+        }
+        .onChange(of: channelPictureInPicture.isActive) { _, active in
+            guard encoreLayout, !active, !onScreen, controller.watching != nil else { return }
+            Task { await encore.stop(controller: controller) }
+        }
+        .onChange(of: controller.player.currentItem.map(ObjectIdentifier.init), initial: true) { _, _ in
+            guard encoreLayout else { return }
+            if let item = controller.player.currentItem {
+                channelCaptions.attach(item: item, player: controller.player, captionsAdvertised: false)
+            } else { channelCaptions.detach() }
+        }
+        #endif
     }
 
     #if os(tvOS)
@@ -1095,6 +1152,17 @@ struct LibraryChannelsView: View {
                                focusHeader: focusEncoreHeader ?? { ownHeaderFocus = $0 == .segment ? .favourites : $0 })
         }
     }
+
+    /// The programme that is on, on the channel being watched or the first one.
+    private func arrive() {
+        guard arrivalPending, let channel = controller.watching ?? controller.channels.first else { return }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        let guide = controller.programmes.filter { $0.channelId == channel.id }
+        guard let target = guide.first(where: { $0.isOnNow(atMs: now) }) ?? guide.first else { return }
+        arrivalPending = false
+        focusedProgrammeId = target.id
+    }
+    #endif
 
     /// The local title from its beginning, in the ordinary player. A channel
     /// that was playing is joined again afterwards, where it has got to.
@@ -1119,14 +1187,20 @@ struct LibraryChannelsView: View {
         if fullscreen { afterFullscreen = open; fullscreen = false } else { open() }
     }
 
-    /// The programme that is on, on the channel being watched or the first one.
-    private func arrive() {
-        guard arrivalPending, let channel = controller.watching ?? controller.channels.first else { return }
-        let now = Int64(Date().timeIntervalSince1970 * 1_000)
-        let guide = controller.programmes.filter { $0.channelId == channel.id }
-        guard let target = guide.first(where: { $0.isOnNow(atMs: now) }) ?? guide.first else { return }
-        arrivalPending = false
-        focusedProgrammeId = target.id
+    #if os(iOS)
+    private var mayRelease: Bool { !channelPictureInPicture.isActive && !channelPictureInPicture.isStarting }
+
+    private var touchPlayer: EncoreChannelTouchPlayer {
+        EncoreChannelTouchPlayer(
+            pictureInPicture: channelPictureInPicture, captions: channelCaptions, muted: channelMuted,
+            toggleMute: { channelMuted.toggle(); controller.player.isMuted = channelMuted },
+            watchFromStart: watchFromStart, openTitle: openTitle)
+    }
+
+    private var encoreTouchPage: some View {
+        EncoreChannelsTouchPage(state: encore, controller: controller, captions: channelCaptions,
+                                pictureInPicture: channelPictureInPicture, fullscreen: $fullscreen, player: touchPlayer,
+                                switcher: switcher, newChannel: { creating = true }, edit: { editing = $0 })
     }
     #endif
 
@@ -1191,7 +1265,11 @@ struct LibraryChannelsView: View {
                 .marqueeDarkGround()
         } else { channelFullscreenSurface }
         #else
-        channelFullscreenSurface
+        if encoreLayout {
+            EncoreChannelTouchFullScreen(state: encore, controller: controller, captions: channelCaptions,
+                                         pictureInPicture: channelPictureInPicture, player: touchPlayer, close: { fullscreen = false })
+                .marqueeDarkGround()
+        } else { channelFullscreenSurface }
         #endif
     }
 

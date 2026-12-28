@@ -125,6 +125,8 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
     let method: MarqueePlaybackMethod?
     let onMethod: () -> Void
     let time: (position: String, rest: String)?
+    /// A line at the far end of the header: what comes next on a channel.
+    var aside: Text? = nil
     @ViewBuilder let close: Close
     @ViewBuilder let transport: Transport
     @ViewBuilder let marker: Marker
@@ -162,6 +164,7 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
             }
             .frame(minHeight: 44)
             Spacer(minLength: 0)
+            if let aside { aside.font(.system(size: 13, weight: .medium)).lineLimit(1).frame(minHeight: 44) }
         }
     }
 

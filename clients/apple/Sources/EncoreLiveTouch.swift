@@ -66,12 +66,14 @@ struct EncoreLiveTouchSegmentStyle: ButtonStyle {
     let active: Bool
     /// Four names across a phone.
     var compact = false
+    /// Sharing a phone's row with a count and a button.
+    var tight = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: compact ? 14 : 15, weight: .semibold))
             .lineLimit(1).fixedSize()
             .foregroundStyle(active ? Palette.tint : Palette.muted)
-            .padding(.horizontal, compact ? 12 : 18)
+            .padding(.horizontal, tight ? 9 : compact ? 12 : 18)
             .frame(minHeight: 44)
             .background { if active { Capsule().fill(Palette.surfaceHi) } }
             .contentShape(Capsule())
@@ -84,6 +86,8 @@ struct EncoreLiveTouchSegmentStyle: ButtonStyle {
 struct EncoreLiveTouchActionStyle: ButtonStyle {
     var primary = false
     var stacked = false
+    /// One of a row of buttons that share its width, however many there are.
+    var fill = false
     @Environment(\.isEnabled) private var isEnabled
     func makeBody(configuration: Configuration) -> some View {
         Group {
@@ -92,8 +96,9 @@ struct EncoreLiveTouchActionStyle: ButtonStyle {
                     .frame(maxWidth: .infinity, minHeight: 56)
             } else {
                 configuration.label
-                    .font(.system(size: 16, weight: .semibold)).lineLimit(1).fixedSize()
-                    .padding(.horizontal, 17).frame(minWidth: 48, minHeight: 48)
+                    .font(.system(size: 16, weight: .semibold)).lineLimit(1).minimumScaleFactor(fill ? 0.75 : 1)
+                    .fixedSize(horizontal: !fill, vertical: true)
+                    .padding(.horizontal, fill ? 6 : 17).frame(minWidth: 48, maxWidth: fill ? .infinity : nil, minHeight: stacked ? 56 : 48)
             }
         }
         .foregroundStyle(primary ? Palette.onAccent : Palette.onBg)
@@ -114,13 +119,42 @@ private struct EncoreStackedLabelStyle: LabelStyle {
     }
 }
 
+/// Earlier, Now and Later for a guide drawn in the page.
+struct EncoreTouchGuideTime: View {
+    let canEarlier: Bool
+    let canLater: Bool
+    let earlier: () -> Void
+    let now: () -> Void
+    let later: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: earlier) { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
+                .disabled(!canEarlier)
+                .accessibilityLabel("Earlier")
+            Button(action: now) { Text("Now").font(.subheadline.weight(.semibold)).frame(minWidth: 48, minHeight: 44) }
+                .accessibilityLabel("Guide time, now")
+            Button(action: later) { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
+                .disabled(!canLater)
+                .accessibilityLabel("Later")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Palette.onBg)
+    }
+}
+
 /// On a page that is playing, or paused.
 struct EncoreLiveTouchBadge: View {
     let paused: Bool
+    /// What a channel made from the library says instead, without the red dot:
+    /// it is a schedule, not a broadcast.
+    var words: String? = nil
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(paused ? .white.opacity(0.5) : StatusPalette.color(.danger)).frame(width: 7, height: 7)
-            Text(paused ? "PAUSED" : "LIVE").font(.system(size: 12, weight: .bold))
+            if words == nil {
+                Circle().fill(paused ? .white.opacity(0.5) : StatusPalette.color(.danger)).frame(width: 7, height: 7)
+            }
+            Text(paused ? "PAUSED" : (words ?? "LIVE")).font(.system(size: 12, weight: .bold))
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 9).frame(height: 24)
@@ -201,8 +235,34 @@ struct EncoreLiveTouchRow: View {
 /// The programmes after this one, as equal cards.
 struct EncoreLiveUpNext: View {
     let programmes: [LiveTvProgramme]
+    /// Lines under a rule, one below the other, instead of cards side by side.
+    var stacked = false
     let open: (LiveTvProgramme) -> Void
     var body: some View {
+        if stacked { lines } else { cards }
+    }
+
+    private var lines: some View {
+        VStack(spacing: 0) {
+            ForEach(programmes) { programme in
+                Divider().overlay(Palette.outline)
+                Button { open(programme) } label: {
+                    HStack(spacing: 16) {
+                        Text(liveTvTime(programme.start)).font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted)
+                            .frame(width: 72, alignment: .leading)
+                        Text(programme.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg)
+                        Spacer(minLength: 0)
+                    }
+                    .lineLimit(1)
+                    .frame(minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var cards: some View {
         HStack(spacing: 12) {
             ForEach(programmes) { programme in
                 Button { open(programme) } label: {

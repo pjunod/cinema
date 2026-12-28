@@ -168,6 +168,32 @@ final class EncoreChannelsTests: XCTestCase {
         XCTAssertEqual(choices(onNow: nil, playable: false).map(\.id), ["open"], "Nothing is offered that cannot be done")
     }
 
+    func testMoreOffersWhatTheChannelAndItsViewerAllow() {
+        var chosen: [String] = []
+        let actions = EncoreChannelMenu.Actions(watch: { chosen.append("watch") }, favourite: { chosen.append("favorite") },
+                                                edit: { chosen.append("edit") }, stop: { chosen.append("stop") })
+        func ids(_ menu: EncoreChannelMenu) -> [String] { menu.choices(actions).map(\.id) }
+        XCTAssertEqual(ids(EncoreChannelMenu(channel: channel(), shown: true, joinable: true, onNow: "Salt Road")),
+                       ["favorite", "open", "refresh", "report"])
+        var mine = channel()
+        mine.canEdit = true
+        let held = EncoreChannelMenu(channel: mine, joinable: true, onNow: "Salt Road", phone: true)
+        XCTAssertEqual(ids(held), ["watch", "from-start", "favorite", "open", "edit", "favorites-only", "refresh", "report"])
+        held.choices(actions).filter { ["watch", "favorite", "edit"].contains($0.id) }.forEach { $0.choose() }
+        XCTAssertEqual(chosen, ["watch", "favorite", "edit"])
+        XCTAssertEqual(ids(EncoreChannelMenu(channel: mine, watching: true, shown: true, joinable: true, onNow: "Salt Road",
+                                             fullscreen: true, pictureInPicture: true)),
+                       ["mute", "pip", "favorite", "open", "stop", "report"], "Full screen edits nothing")
+    }
+
+    func testOnlyNewsFromThePlayerIsShown() {
+        for routine in ["", "Choose a channel to join its schedule.", "Joining Harbor Nights…",
+                        "Following live · seeking and watch history are off", "7 scheduled channels · guide times come from the server"] {
+            XCTAssertNil(EncoreChannelText.notice(routine), routine)
+        }
+        XCTAssertEqual(EncoreChannelText.notice("Paused — audio interrupted"), "Paused — audio interrupted")
+    }
+
     #if os(tvOS)
     func testFullScreenOffersNoRecordAndItsBarDoesNotSeek() {
         func row(fromStart: Bool) -> [EncoreChannelControl] {

@@ -746,7 +746,15 @@ enum LiveTvBrowseView: String, CaseIterable, Identifiable {
     // unprefixed key in the client, so it is spelled the house way here.)
     private static let defaultsKey = "plurx.liveTvView"
 
+    #if DEBUG
+    /// Opens a screen test's page on a view that is never the saved one.
+    static var testingStart: Self?
+    #endif
+
     static func persisted(_ defaults: UserDefaults = .standard) -> Self {
+        #if DEBUG
+        if let testingStart { return testingStart }
+        #endif
         guard let raw = defaults.string(forKey: defaultsKey), let view = Self(rawValue: raw),
               view != .channels
         else { return .list }
@@ -1742,9 +1750,9 @@ struct LiveTvGuideGrid: View {
                 let words = emptyCell?(row.channel) ?? ("No programme information", "Watch live")
                 EncoreGuideCell(title: words.title, detail: words.detail,
                                 width: max(layout.totalWidth - 6, 120), airing: false, progress: nil)
-            } else { plainEmptyCell }
+            } else { plainEmptyCell(row.channel) }
             #else
-            plainEmptyCell
+            plainEmptyCell(row.channel)
             #endif
         }
         #if os(tvOS)
@@ -1770,7 +1778,7 @@ struct LiveTvGuideGrid: View {
     }
 
     private func programmeCell(_ cell: LiveTvGridCell, channelId: String) -> some View {
-        Text(cell.programme.title)
+        Text(cellTitle?(channelId, cell.programme) ?? cell.programme.title)
             .font(LiveTvType.cell).lineLimit(1)
             .padding(.horizontal, 8)
             .frame(width: max(cell.width - 6, 24),
@@ -1786,8 +1794,10 @@ struct LiveTvGuideGrid: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
-    private var plainEmptyCell: some View {
-        Text("No programme information · Watch live")
+    private func plainEmptyCell(_ channel: LiveTvChannel) -> some View {
+        let words = emptyCell?(channel)
+        return Text(words.map { [$0.title, $0.detail].compactMap { $0 }.joined(separator: " · ") }
+             ?? "No programme information · Watch live")
             .font(LiveTvType.cell).lineLimit(1)
             .padding(.horizontal, 8)
             .frame(width: max(layout.totalWidth - 6, 120),
@@ -1813,10 +1823,16 @@ struct LiveTvGuideGrid: View {
                 )
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text(row.channel.guideNumber).font(LiveTvType.secondary.weight(.semibold))
-                    .foregroundStyle(encoreTouch && row.channel.id == playingChannelId ? AnyShapeStyle(Palette.tint) : AnyShapeStyle(.primary))
+                // A channel made from the library has a name and no number.
+                if !row.channel.guideNumber.isEmpty {
+                    Text(row.channel.guideNumber).font(LiveTvType.secondary.weight(.semibold))
+                        .foregroundStyle(encoreTouch && row.channel.id == playingChannelId ? AnyShapeStyle(Palette.tint) : AnyShapeStyle(.primary))
+                }
                 Text(row.channel.guideName).font(LiveTvType.badge)
-                    .foregroundStyle(Palette.muted).lineLimit(1)
+                    .foregroundStyle(row.channel.guideNumber.isEmpty
+                                     ? AnyShapeStyle(encoreTouch && row.channel.id == playingChannelId ? Palette.tint : Palette.onBg)
+                                     : AnyShapeStyle(Palette.muted))
+                    .lineLimit(row.channel.guideNumber.isEmpty ? 2 : 1)
                 #if !os(tvOS)
                 if !encoreTouch { LiveTvFormatBadges(channel: row.channel).fixedSize() }
                 #endif
@@ -3673,24 +3689,8 @@ struct LiveTvView: View {
 
     /// Earlier, Now and Later for the guide in the page.
     private var touchGuideTime: some View {
-        HStack(spacing: 0) {
-            Button { pageGuide(by: -1) } label: {
-                Image(systemName: "chevron.left").frame(width: 44, height: 44)
-            }
-            .disabled(!canPageGuide(by: -1))
-            .accessibilityLabel("Earlier")
-            Button { returnGuideToNow() } label: {
-                Text("Now").font(.subheadline.weight(.semibold)).frame(minWidth: 48, minHeight: 44)
-            }
-            .accessibilityLabel("Guide time, now")
-            Button { pageGuide(by: 1) } label: {
-                Image(systemName: "chevron.right").frame(width: 44, height: 44)
-            }
-            .disabled(!canPageGuide(by: 1))
-            .accessibilityLabel("Later")
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Palette.onBg)
+        EncoreTouchGuideTime(canEarlier: canPageGuide(by: -1), canLater: canPageGuide(by: 1),
+                             earlier: { pageGuide(by: -1) }, now: { returnGuideToNow() }, later: { pageGuide(by: 1) })
     }
     #endif
 
@@ -4008,14 +4008,25 @@ struct LiveTvView: View {
     /// iPhone: the picture and its controls over one switcher and the open
     /// view. iPad: a heading, then the picture beside the list or the guide.
     @ViewBuilder private func encoreTouchPage(in geometry: GeometryProxy) -> some View {
-        if horizontalSizeClass == .regular {
+        if browse == .channels {
+            // One place for Channels whatever the width, so a phone turning
+            // or a window resizing never rebuilds it and stops its channel.
+            VStack(spacing: horizontalSizeClass == .regular ? 20 : 0) {
+                if horizontalSizeClass == .regular {
+                    encoreTabletHeader(width: geometry.size.width).pageMargin().padding(.top, 8)
+                }
+                // It has a picture of its own, and a phone's views go under it.
+                LibraryChannelsView(embedded: true,
+                                    switcher: horizontalSizeClass == .regular ? nil : AnyView(encoreTouchSwitcher))
+            }
+        } else if horizontalSizeClass == .regular {
             VStack(spacing: 20) {
                 encoreTabletHeader(width: geometry.size.width)
                 encoreTabletContent(width: geometry.size.width - 2 * EncoreMetrics.pageMargin)
             }
             .pageMargin()
             .padding(.top, 8)
-        } else if geometry.size.width > geometry.size.height, holdsPicture, !fullscreen, browse != .channels {
+        } else if geometry.size.width > geometry.size.height, holdsPicture, !fullscreen {
             // A phone on its side: under the picture there is no room for a list.
             HStack(alignment: .top, spacing: 16) {
                 encorePhonePicture.frame(width: geometry.size.width * 0.44)
@@ -4026,7 +4037,7 @@ struct LiveTvView: View {
             }
         } else {
             VStack(spacing: 0) {
-                if holdsPicture, !fullscreen, browse != .channels { encorePhonePicture }
+                if holdsPicture, !fullscreen { encorePhonePicture }
                 Group { if showingSearch { encorePhoneFind } else { encoreTouchSwitcher } }
                     .pageMargin().padding(.vertical, 10)
                 encorePhoneContent
@@ -4152,7 +4163,9 @@ struct LiveTvView: View {
         case .list: encoreChannelList(tile: false)
         case .guide: VStack(alignment: .leading, spacing: 4) { encoreGuideTime.pageMargin(); guideGrid.padding(.leading, EncoreMetrics.pageMargin) }
         case .recordings: DvrRecordingsPanel(dvr: dvr, now: now).pageMargin()
-        case .channels: LibraryChannelsView(embedded: true)
+        // Beside a picture that is on its side there is no room; the portrait
+        // page draws Channels itself.
+        case .channels: EmptyView()
         }
     }
 
@@ -4213,10 +4226,13 @@ struct LiveTvView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         Text("Live TV").font(.system(size: 28, weight: .bold)).foregroundStyle(Palette.onBg)
                             .accessibilityAddTraits(.isHeader)
-                        Text(encoreChannelCount).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted)
+                        if browse != .channels {
+                            Text(encoreChannelCount).font(.system(size: 15, weight: .medium)).foregroundStyle(Palette.muted)
+                        }
                     }
                     .lineLimit(1).fixedSize()
                     Spacer(minLength: 0)
+                    if browse != .channels {
                     Button { favoritesOnly.toggle() } label: {
                         Image(systemName: favoritesOnly ? "star.fill" : "star").font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(favoritesOnly ? Palette.tint : Palette.onBg)
@@ -4228,6 +4244,7 @@ struct LiveTvView: View {
                     .accessibilityLabel("Favorites only")
                     .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
                     encoreFindField(width: 196)
+                    }
                 }
                 if wide { encoreTouchSwitcher.fixedSize() }
             }
@@ -4274,7 +4291,8 @@ struct LiveTvView: View {
 
     @ViewBuilder private func encoreTabletContent(width: CGFloat) -> some View {
         switch browse {
-        case .channels: LibraryChannelsView(embedded: true)
+        // Drawn by the page itself.
+        case .channels: EmptyView()
         case .recordings:
             VStack(spacing: 16) {
                 // The picture stays while a channel plays, beside its programme.
