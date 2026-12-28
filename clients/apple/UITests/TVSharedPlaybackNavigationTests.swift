@@ -79,5 +79,122 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
         let start = "/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/files/" + String(repeating: "L", count: 236) + "/hls/sessions"
         XCTAssertEqual(server.requestCount("POST " + start), 1)
     }
+
+    private static let decision = "/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/files/" + String(repeating: "L", count: 236) + "/decision"
+
+    /// The shared library's grid on Encore, on its first title.
+    private func openEncoreGrid(_ server: TVNavigationServer) throws -> (app: XCUIApplication, first: XCUIElement) {
+        let app = openSignIn(origin: try server.start(), layout: .encore, posterSize: "m", theme: "marquee")
+        signInToFixture(in: app)
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        // An empty Home takes focus once it has loaded; leave after that.
+        assertFocus(app.buttons["home:retry"], in: app, context: "Encore empty Home arrival", timeout: 15, captureOnSuccess: false)
+        remote.press(.up)
+        remote.press(.right)
+        assertFocus(libraries, in: app, context: "Encore Libraries tab", captureOnSuccess: false)
+        remote.press(.select)
+        let entry = app.buttons["shared-libraries-entry"]
+        if entry.waitForExistence(timeout: 5) {
+            reachForSetup(entry, in: app, limit: 12)
+            remote.press(.select)
+        }
+        let library = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture movies")).firstMatch
+        reachForSetup(library, in: app, limit: 12)
+        remote.press(.select)
+        let first = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'shared:item:' AND label CONTAINS %@", "Shared fixture title")).firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 15), app.debugDescription)
+        assertFocus(first, in: app, context: "Encore shared grid arrival", captureOnSuccess: false)
+        return (app, first)
+    }
+
+    func testEncoreSharedTitleFollowsTheRemoteAndReturnsToItsCard() throws {
+        executionTimeAllowance = 240
+        let server = try TVNavigationServer(sharedFilms: true)
+        defer { server.stop() }
+        let (app, first) = try openEncoreGrid(server)
+        defer { app.terminate() }
+        remote.press(.select)
+        let play = app.buttons["detail:play"]
+        XCTAssertTrue(play.waitForExistence(timeout: 15), app.debugDescription)
+        assertFocus(play, in: app, context: "Encore shared title opens on Resume")
+        for key in ["start-over", "watched", "more"] {
+            remote.press(.right)
+            assertFocus(app.buttons["detail:" + key], in: app, context: "Encore shared title " + key, captureOnSuccess: false)
+        }
+        for _ in 0..<3 { remote.press(.left) }
+        assertFocus(play, in: app, context: "Encore shared title back on Resume", captureOnSuccess: false)
+        remote.press(.up)
+        assertFocus(play, in: app, context: "Encore shared title Up stays", captureOnSuccess: false)
+        remote.press(.down)
+        let selection = app.buttons["detail:selection"]
+        assertFocus(selection, in: app, context: "Encore shared title selection line")
+        remote.press(.down)
+        let related = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared film 2")).firstMatch
+        assertFocus(related, in: app, context: "Encore shared title More in the library")
+        remote.press(.up)
+        assertFocus(selection, in: app, context: "Encore shared title Up from More in", captureOnSuccess: false)
+        XCTAssertEqual(server.requestCount(Self.decision), 0, "Reading the page plays nothing")
+        remote.press(.menu)
+        assertFocus(first, in: app, context: "Encore shared title Back restores its card", timeout: 10)
+
+        server.setSharedUnavailable(true)
+        remote.press(.select)
+        let retry = app.buttons["detail:retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 15), app.debugDescription)
+        assertFocus(retry, in: app, context: "Encore shared title opens on Try again")
+        remote.press(.right)
+        assertFocus(app.buttons["detail:watched"], in: app, context: "Encore unavailable Mark watched", captureOnSuccess: false)
+        remote.press(.right)
+        assertFocus(app.buttons["detail:more"], in: app, context: "Encore unavailable More", captureOnSuccess: false)
+        remote.press(.down)
+        waitUntil("Down reaches More in", app: app, timeout: 5) {
+            app.buttons.matching(NSPredicate(format: "hasFocus == true AND label CONTAINS 'Shared film'")).firstMatch.exists
+        }
+        for _ in 0..<3 where !retry.hasFocus { remote.press(towardActions(in: app)) }
+        assertFocus(retry, in: app, context: "Encore unavailable back on Try again", captureOnSuccess: false)
+        server.setSharedUnavailable(false)
+        remote.press(.select)
+        assertFocus(play, in: app, context: "Try again leaves focus on Resume", timeout: 10)
+        remote.press(.menu)
+        assertFocus(first, in: app, context: "Encore unavailable Back restores its card", timeout: 10)
+    }
+
+    private func towardActions(in app: XCUIApplication) -> XCUIRemote.Button {
+        app.buttons.matching(NSPredicate(format: "hasFocus == true AND identifier BEGINSWITH 'detail:'")).firstMatch.exists ? .left : .up
+    }
+
+    func testEncoreSharedChoiceReachesTheStart() throws {
+        executionTimeAllowance = 240
+        let server = try TVNavigationServer(sharedFilms: true)
+        defer { server.stop() }
+        let (app, _) = try openEncoreGrid(server)
+        defer { app.terminate() }
+        remote.press(.select)
+        let play = app.buttons["detail:play"]
+        XCTAssertTrue(play.waitForExistence(timeout: 15), app.debugDescription)
+        assertFocus(play, in: app, context: "Encore shared title before a choice", captureOnSuccess: false)
+        remote.press(.down)
+        let selection = app.buttons["detail:selection"]
+        assertFocus(selection, in: app, context: "Encore shared selection line", captureOnSuccess: false)
+        remote.press(.select)
+        let french = app.buttons["choice:2"]
+        XCTAssertTrue(french.waitForExistence(timeout: 5), app.debugDescription)
+        reachForSetup(french, in: app, limit: 6)
+        assertFocus(french, in: app, context: "Encore shared audio choice")
+        remote.press(.select)
+        assertFocus(selection, in: app, context: "Encore shared choice restores the line", timeout: 8)
+        XCTAssertTrue(selection.label.contains("French"), selection.label)
+        // The longer line now sits under Start over as well, so Up may land there.
+        remote.press(.up)
+        waitUntil("Up leaves the line", app: app, timeout: 5) { !selection.hasFocus }
+        if !play.hasFocus { remote.press(.left) }
+        assertFocus(play, in: app, context: "Encore shared Resume after a choice", captureOnSuccess: false)
+        remote.press(.select)
+        waitUntil("The start carries the choice", app: app, timeout: 20) { server.sharedChoice.audio != nil }
+        XCTAssertEqual(server.sharedChoice.audio, 2)
+        XCTAssertEqual(server.sharedChoice.decision["audio"], "2")
+        XCTAssertEqual(server.sharedChoice.decision["subtitle"], "-1")
+    }
 }
 #endif
