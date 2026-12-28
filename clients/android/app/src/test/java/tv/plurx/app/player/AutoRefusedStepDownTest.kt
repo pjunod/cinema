@@ -25,12 +25,12 @@ class AutoRefusedStepDownTest {
     private val player = Any()
 
     private fun refused(candidate: QualityCandidate = high, severe: Boolean = true, cause: AutoStepDownCause = AutoStepDownCause.Link) =
-        AutoRefusedStepDown("s", player, current.id, candidate, cause, severe, 1_000L)
+        AutoRefusedStepDown("s", player, current.id, candidate, cause, severe, 1_000L, mutationEpoch = 7L)
 
     private fun action(refused: AutoRefusedStepDown = refused(), link: Double? = null, runway: Long = 4_850L,
         rate: Float = 1f, rejected: Set<String> = emptySet(), budget: Boolean = true, producer: Boolean = false,
-        candidates: List<QualityCandidate> = ladder) =
-        autoRefusedStepDownAction(refused, current, candidates, rejected, link, 71_000_000.0, producer, runway, rate, budget)
+        candidates: List<QualityCandidate> = ladder, needsFreshLink: Boolean = false) =
+        autoRefusedStepDownAction(refused, current, candidates, rejected, link, 71_000_000.0, producer, runway, rate, budget, needsFreshLink)
 
     @Test fun aRefusedStepDownReopensTheLowerRungBeforeTheBufferRunsOut() {
         assertEquals(AutoRefusedStepDownAction.KeepPlaying, action(runway = 10_000L))
@@ -43,6 +43,14 @@ class AutoRefusedStepDownTest {
     @Test fun freshEvidencePicksTheRungAgainOrEndsTheNeed() {
         assertEquals(AutoRefusedStepDownAction.Reopen(low), action(link = 9_000_000.0))
         assertEquals(AutoRefusedStepDownAction.Recovered, action(link = 80_000_000.0))
+    }
+
+    /** A seek empties a full buffer, and the full buffer hid any recovery of the link. */
+    @Test fun afterASeekOnlyAFreshDeficitReopens() {
+        assertEquals(AutoRefusedStepDownAction.KeepPlaying, action(runway = 2_000L, needsFreshLink = true))
+        assertEquals(AutoRefusedStepDownAction.Reopen(low), action(link = 9_000_000.0, runway = 2_000L, needsFreshLink = true))
+        assertEquals(AutoRefusedStepDownAction.Reopen(high),
+            action(refused(cause = AutoStepDownCause.Encode), producer = true, runway = 2_000L, needsFreshLink = true))
     }
 
     @Test fun aProducersNeedLastsOnlyWhileTheProducerIsBehind() {
@@ -138,6 +146,8 @@ class AutoRefusedStepDownTest {
         val reopen = section("private fun reopenForRefusedStepDown(", "private fun selectRefusedStepDownForStall(")
         assertTrue(reopen.indexOf("if (!refused.confirmed ||") in 0 until reopen.indexOf("adoptRefusedStepDown("))
         assertTrue(source.contains("failAutoPreparation(confirmed = cancelProven)"))
+        assertTrue(section("private fun selectRefusedStepDownForStall(", "private fun adoptRefusedStepDown(").contains("stalled = true"))
+        assertTrue(section("private fun resetAutoQualityBudgetForViewer(", "\n    }\n").contains("autoStepDown.reset()"))
         assertTrue(section("private fun adoptRefusedStepDown(", "\n    }\n").contains("autoSwitchTimes.add(now)"))
     }
 }

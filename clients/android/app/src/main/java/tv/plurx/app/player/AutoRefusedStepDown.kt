@@ -22,6 +22,11 @@ internal data class AutoRefusedStepDown(
     val severe: Boolean,
     val askedAtMs: Long,
     /**
+     * The media mutation it was asked under. Not identity: it only says
+     * whether low runway since then is the link's doing or a seek's.
+     */
+    val mutationEpoch: Long,
+    /**
      * False when the switch was given up without proof that it was cancelled.
      * It may still be a moment from arriving, so only a stall acts on it.
      */
@@ -68,6 +73,9 @@ internal class AutoStepDownLedger {
     }
 
     fun settled() { refused = null }
+
+    /** The viewer chose a quality: whatever Auto owed before is void. */
+    fun reset() { ask = null; refused = null }
 }
 
 /**
@@ -95,6 +103,10 @@ internal sealed interface AutoRefusedStepDownAction {
  * gives up the chance of a prepared switch or a recovering link. [freshLink] is
  * fresh evidence or null; evidence that merely expired is not a recovery. A
  * producer's need lasts only while the producer is still behind.
+ *
+ * After a seek ([needsFreshLink]) the buffer is low because it was emptied, not
+ * because the link drained it, and a full buffer before it hid any recovery:
+ * then only a fresh deficit, or a stall, is worth the interruption.
  */
 internal fun autoRefusedStepDownAction(
     refused: AutoRefusedStepDown,
@@ -107,10 +119,13 @@ internal fun autoRefusedStepDownAction(
     runwayMs: Long,
     playbackRate: Float,
     switchBudgetOpen: Boolean,
+    needsFreshLink: Boolean = false,
 ): AutoRefusedStepDownAction {
     val link = freshLink.takeIf { refused.cause == AutoStepDownCause.Link }
     if (link != null && cost != null && link >= cost) return AutoRefusedStepDownAction.Recovered
     if (refused.cause == AutoStepDownCause.Encode && !producerPressure) return AutoRefusedStepDownAction.KeepPlaying
+    if (refused.cause == AutoStepDownCause.Link && needsFreshLink && (link == null || cost == null))
+        return AutoRefusedStepDownAction.KeepPlaying
     if (runwayMs >= AutoRefusedStepDown.REOPEN_RUNWAY_MS * maxOf(1f, playbackRate)) return AutoRefusedStepDownAction.KeepPlaying
     val severe = refused.severe || link != null && cost != null && link < cost * 0.7
     if (!severe && !switchBudgetOpen) return AutoRefusedStepDownAction.KeepPlaying

@@ -5196,6 +5196,7 @@ class Controller internal constructor(
     }
 
     private fun resetAutoQualityBudgetForViewer() {
+        autoStepDown.reset()
         optionalAutoAttempt = null
         autoSwitchTimes.clear()
         autoLastSwitchMs = null
@@ -5713,7 +5714,7 @@ class Controller internal constructor(
     private fun stepDownAsk(chosen: tv.plurx.app.data.QualityCandidate, current: tv.plurx.app.data.QualityCandidate,
         cause: AutoStepDownCause?, severe: Boolean, now: Long): AutoRefusedStepDown? {
         val session = sessionId ?: return null
-        return AutoRefusedStepDown(session, player, current.id, chosen, cause ?: return null, severe, now)
+        return AutoRefusedStepDown(session, player, current.id, chosen, cause ?: return null, severe, now, mediaMutationEpoch)
     }
 
     private fun isCurrentStepDown(stepDown: AutoRefusedStepDown, now: Long): Boolean =
@@ -5730,11 +5731,12 @@ class Controller internal constructor(
 
     private fun refusedStepDownAction(refused: AutoRefusedStepDown, current: tv.plurx.app.data.QualityCandidate,
         candidates: List<tv.plurx.app.data.QualityCandidate>, link: Double?, cost: Double?,
-        producerPressure: Boolean, now: Long): AutoRefusedStepDownAction {
+        producerPressure: Boolean, stalled: Boolean, now: Long): AutoRefusedStepDownAction {
         autoSwitchTimes.removeAll { now - it >= 3_600_000L }
         return autoRefusedStepDownAction(refused, current, candidates, autoDecoderRejected, link, cost, producerPressure,
             runwayMs = player.bufferedPosition - player.currentPosition, playbackRate = player.playbackParameters.speed,
-            switchBudgetOpen = autoSwitchTimes.size < 6 && autoLastSwitchMs?.let { now - it < 60_000L } != true)
+            switchBudgetOpen = autoSwitchTimes.size < 6 && autoLastSwitchMs?.let { now - it < 60_000L } != true,
+            needsFreshLink = !stalled && refused.mutationEpoch != mediaMutationEpoch)
     }
 
     /** True when the evaluation reopened, so it asks for nothing else. Its own gate already holds. */
@@ -5746,7 +5748,7 @@ class Controller internal constructor(
         // The outgoing selection is not this player's until its handoff
         // settles, and a reopen that cannot start must not spend the need.
         if (!refused.confirmed || pendingPreparedControlHandoff != null || !playbackControlBootstrapFence.isActive()) return false
-        return when (val action = refusedStepDownAction(refused, current, candidates, link, cost, producerPressure, now)) {
+        return when (val action = refusedStepDownAction(refused, current, candidates, link, cost, producerPressure, stalled = false, now)) {
             AutoRefusedStepDownAction.KeepPlaying -> false
             AutoRefusedStepDownAction.Recovered -> { autoStepDown.settled(); false }
             is AutoRefusedStepDownAction.Reopen -> {
@@ -5775,7 +5777,7 @@ class Controller internal constructor(
         val current = candidates.firstOrNull { it.hasValidIdentity && it.id == autoActiveCandidateId } ?: return
         val action = refusedStepDownAction(refused, current, candidates, link = null, cost = null,
             producerPressure = autoActiveProductionPressure(sessionStatus, sessionStatusAgeMs?.let { now - it }, now,
-                sessionId, current.id, player.bufferedPosition - player.currentPosition), now)
+                sessionId, current.id, player.bufferedPosition - player.currentPosition), stalled = true, now)
         if (action !is AutoRefusedStepDownAction.Reopen) return
         adoptRefusedStepDown(action.candidate, now)
         surfaceOwner.logOnly(mediaMutationEpoch, "auto_quality_recovery:refused_step_down:${action.candidate.id}")
