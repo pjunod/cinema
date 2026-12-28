@@ -3423,7 +3423,6 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/https/admin.rs" = 2
 "crates/plurxd-http/src/https/transport.rs" = 7
 # The ownerless-attempt sweep waits for serving authority; background shutdown ends it.
-# So does the Plex session sweep, one task on the same shutdown.
 "crates/plurxd-http/src/lib.rs" = 71
 "crates/plurxd-http/src/plex_source/account.rs" = 1
 "crates/plurxd-http/src/plex_source/playback.rs" = 2

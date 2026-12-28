@@ -9,6 +9,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * A synthetic B for Shared playback tests: the actual authenticated client
@@ -28,10 +29,12 @@ internal class SharedFixture(itemId: String) {
      */
     val log: MutableList<String> = CopyOnWriteArrayList()
     val bodies: MutableList<Pair<String, String>> = CopyOnWriteArrayList()
-    @Volatile var starts = 0
+    private val startCount = AtomicInteger()
+    val starts get() = startCount.get()
     /** Answer for the n-th control exchange (1-based) given the request body. */
     var control: (Int, JsonObject) -> Pair<Int, String> = { _, body -> 200 to accepted(body) }
-    @Volatile var controls = 0
+    private val controlCount = AtomicInteger()
+    val controls get() = controlCount.get()
     var startReply: (Int, JsonObject) -> String = { index, body -> if (body["presentation"]?.jsonPrimitive?.content == "direct") directReply(index) else hlsReply(index) }
     var decisionWire: (String) -> String = { decision("remux") }
     /** Status of the n-th Start (1-based); [startReply] is its body. */
@@ -102,11 +105,11 @@ internal class SharedFixture(itemId: String) {
         when {
             name == "start" -> {
                 startClocks += request.header("X-Plurx-Startup-Remaining-Ms")
-                val index = ++starts
+                val index = startCount.incrementAndGet()
                 response(request, startReply(index, Json.parseToJsonElement(text).jsonObject), startStatus(index))
             }
             name.startsWith("decision") -> response(request, decisionWire(request.url.query ?: ""))
-            name.startsWith("control") -> control(++controls, Json.parseToJsonElement(text).jsonObject).let { (status, reply) -> response(request, reply, status) }
+            name.startsWith("control") -> control(controlCount.incrementAndGet(), Json.parseToJsonElement(text).jsonObject).let { (status, reply) -> response(request, reply, status) }
             name.startsWith("status") -> response(request, status(starts))
             name == "progress" -> response(request, "{}")
             name.startsWith("delete") -> response(request, "", 204)
