@@ -64,7 +64,7 @@ pub struct AnalysisCoordinationClaim {
     pub fence: i64,
 }
 impl AnalysisCoordinationClaim {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         super::fragment_index_cluster::analysis_request_id_is_valid(&self.request_id)
             && identifier(&self.node_id)
             && self.fence > 0
@@ -136,7 +136,7 @@ fn source_match(role: &str) -> String {
     .collect::<Vec<_>>()
     .join(" AND ")
 }
-fn owned_request() -> &'static str {
+pub(super) fn owned_request() -> &'static str {
     "request.request_id=json_extract($1,'$.claim.request_id') AND request.owner_node_id=json_extract($1,'$.claim.node_id') AND request.fence=json_extract($1,'$.claim.fence') AND request.state='running' AND request.cancel_requested=0 AND request.lease_expires_ms>json_extract($1,'$.now_ms') AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||request.owner_node_id)"
 }
 const OBSERVATION: &str = "SELECT json_object('request_id',request_id,'source',json_object('file_id',file_id,'source_size',source_size,'source_mtime',source_mtime,'origin_node_id',origin_node_id,'object_version',object_version,'video_identity',video_identity,'contract_version',contract_version,'requested_generation',requested_generation),'phase_sequence',phase_sequence,'active_custody_id',active_custody_id,'physical_node_id',physical_node_id,'physical_fence',physical_fence) AS result_json FROM analysis_coordination_roles";
@@ -294,7 +294,7 @@ pub(super) async fn begin_phase<T: QueueSql>(
     let body = encode(
         &serde_json::json!({"claim":claim,"source":source,"expected_sequence":expected_sequence,"custody_id":lease_id,"now_ms":now_ms,"owner":owner,"owner_key":owner_key}),
     )?;
-    let capacity = super::fragment_index_cluster::analysis_source_capacity_clause(
+    let capacity = super::fragment_index_cluster::coordination_source_capacity_clause(
         "json_extract($1,'$.now_ms')",
         "json_extract($1,'$.claim.node_id')",
     );
@@ -303,12 +303,16 @@ pub(super) async fn begin_phase<T: QueueSql>(
     let reserve=format!("INSERT INTO analysis_source_reservations(request_id,resource_key,fence,expires_at_ms) SELECT role.request_id,required.resource_key,role.physical_fence,request.lease_expires_ms FROM analysis_coordination_roles role JOIN analysis_requests request ON request.request_id=role.request_id JOIN analysis_required_resources required ON required.request_id=role.request_id WHERE {current} AND {} ON CONFLICT(request_id,resource_key) DO UPDATE SET fence=excluded.fence,expires_at_ms=excluded.expires_at_ms",owned_request());
     let register=format!("INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,started_at_ms,renewed_at_ms,expires_at_ms) SELECT role.active_custody_id,'analysis',role.request_id,role.physical_fence,role.physical_node_id,json_extract($1,'$.owner'),(SELECT json_group_array(resource_key) FROM analysis_source_reservations held WHERE held.request_id=role.request_id AND held.fence=role.physical_fence),'active',json_extract($1,'$.now_ms'),json_extract($1,'$.now_ms'),request.lease_expires_ms FROM analysis_coordination_roles role JOIN analysis_requests request ON request.request_id=role.request_id WHERE {current} AND role.phase_registered=0 AND {} AND EXISTS(SELECT 1 FROM analysis_source_reservations held WHERE held.request_id=role.request_id AND held.fence=role.physical_fence) ON CONFLICT(lease_id) DO NOTHING",owned_request());
     let registered = format!("UPDATE analysis_coordination_roles AS role SET phase_registered=1 WHERE {current} AND EXISTS(SELECT 1 FROM source_leases lease WHERE lease.lease_id=role.active_custody_id)");
+    // The read uses up the want that let it in. Left to lapse, the want would
+    // also let in the next play's index when this read is a short one.
+    let served = format!("DELETE FROM reader_turn_wants WHERE grp={} AND resource_key IN (SELECT held_key.value FROM analysis_coordination_roles role JOIN source_leases lease ON lease.lease_id=role.active_custody_id,json_each(lease.resource_keys_json) held_key WHERE {current} AND role.phase_registered=1)", super::reader_turns::SOUNDTRACK_GROUP);
     let attempt = store
         .queue_transaction(vec![
             (start, body.clone()),
             (reserve, body.clone()),
             (register, body.clone()),
             (registered, body.clone()),
+            (served, body.clone()),
         ])
         .await;
     let rows=store.queue_sql(format!("SELECT json_object('custody_id',custody.lease_id,'owner',json(custody.owner_json)) AS result_json FROM analysis_coordination_roles role JOIN analysis_requests request ON request.request_id=role.request_id JOIN source_leases custody ON custody.lease_id=role.active_custody_id AND custody.lease_id=json_extract($1,'$.custody_id') WHERE {current} AND {} AND {}",source_match("role"),owned_request()),body,false,true).await?;

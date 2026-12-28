@@ -56,6 +56,7 @@ class RegistryPushCase(unittest.TestCase):
             # Unconfigured image sharing: no verdict, so docker-up builds.
             (root / "scripts/shared-image").write_text("pass\n")
             (root / "scripts/plurxd-variant").write_text('print("standalone")\n')
+            (root / "scripts/replace-server").write_text("pass\n")
             docker = root / "docker"
             docker.write_text('#!/bin/sh\nprintf "%s\\n" "$PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT" "$*"\n')
             docker.chmod(0o755)
@@ -71,7 +72,7 @@ class RegistryPushCase(unittest.TestCase):
                     result = subprocess.run(["make", "--no-print-directory", "docker-up"],
                                             cwd=root, env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(public + "\ncompose up -d --build", result.stdout)
+                    self.assertIn(public + "\ncompose build", result.stdout)
                     build = subprocess.run(["make", "--no-print-directory", "-n", "docker"],
                                            cwd=root, env=env, capture_output=True, text=True)
                     self.assertEqual(build.returncode, 0, build.stderr)
@@ -81,7 +82,7 @@ class RegistryPushCase(unittest.TestCase):
                                      "PLURX_MEDIA_RUNTIME_REPOSITORY=" + mirror],
                                     cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(mirror + "\ncompose up -d --build", result.stdout)
+            self.assertIn(mirror + "\ncompose build", result.stdout)
             compose = (source / "deploy/docker-compose.yml").read_text()
             self.assertIn("PLURX_MEDIA_RUNTIME_REPOSITORY: ${PLURX_MEDIA_RUNTIME_REPOSITORY:-"
                           "${PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT:-" + public + "}}", compose)

@@ -14,6 +14,9 @@ const vm = require("node:vm");
 const web = path.resolve(__dirname, "../../crates/plurxd/src/web");
 const contract = require("../playback/playback-info-fields.json");
 const stats = fs.readFileSync(path.join(web, "player/stats.js"), "utf8");
+// The object-audio classification the player pages share.
+const dynamicRange = fs.readFileSync(path.join(web, "detail/dynamic-range.js"), "utf8");
+const objectAudio = dynamicRange.slice(dynamicRange.indexOf("function objectAudioName("), dynamicRange.indexOf("function premiumAudio("));
 const liveTvPage = fs.readFileSync(path.join(web, "pages/live-tv.js"), "utf8");
 const PlurxLiveTv = require(path.join(web, "live-tv.js"));
 
@@ -29,7 +32,7 @@ function playbackInfo(extra = {}) {
     localStorage: { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
     console, ...extra,
   });
-  vm.runInContext(`${stats.slice(0, end)}
+  vm.runInContext(`${objectAudio}${stats.slice(0, end)}
     this.api={STATS_ROWS,PLAYBACK_INFO_PAGES,playbackInfoModel,playbackInfoSentStream,playbackInfoComparison,
       playbackInfoPanelHtml,playbackInfoStripHtml,playbackInfoReport,playbackInfoStoredMode,playbackInfoOpeningPage,
       playbackInfoModeFor,playbackInfoRemember,playbackInfoForm,playbackInfoMethod,playbackInfoState,playbackInfoJob,
@@ -38,6 +41,24 @@ function playbackInfo(extra = {}) {
 }
 
 const pi = playbackInfo();
+
+test("a copied sibling is what is sent, with its object audio, and an encode carries none", () => {
+  const key = { kind: "hls", id: "s-1", audioIndex: 0 };
+  const read = (audio) => pi.playbackInfoComparison("R",
+    { audio: { codec: "TrueHD", channels: "7.1", objects: "Dolby Atmos" } },
+    pi.playbackInfoSentStream({ session: { kind: "hls", id: "s-1" }, packaging: { value: "hls", basis: "planned" },
+      audio: Object.fromEntries(Object.entries(audio).map(([k, value]) => [k, { value, basis: "planned" }])) }, key));
+  const row = (table, id) => table.audio.rows.find((r) => r.id === id);
+  // The film's own Atmos E-AC-3 in place of the selected TrueHD.
+  const sibling = read({ action: "copy", source_index: 0, codec: "eac3", channels: 6, object_audio: "eac3_joc" });
+  assert.equal(row(sibling, "codec").sent, "E-AC-3");
+  assert.equal(row(sibling, "objects").sent, "Dolby Atmos");
+  assert.equal(row(sibling, "objects").changed, false);
+  const encode = read({ action: "encode", source_index: 0, codec: "eac3", channels: 6 });
+  assert.equal(row(encode, "objects").sent, "Not carried");
+  // The selected track itself: one column, nothing claimed twice.
+  deepEqual(read({ action: "copy", source_index: 0, object_audio: "truehd_atmos" }).audio.columns, ["Track, sent unchanged"]);
+});
 
 test("rolling and VOD jobs use the producer state even while the viewer is playing", () => {
   const ctx = vm.createContext({ playbackInfoJob: pi.playbackInfoJob });
@@ -509,7 +530,7 @@ function playerReadings(p, video, { telemetry = {}, now = 10000 } = {}) {
     PlaybackPolicy: { surfaceEntersFailedRouting: () => false }, performance: { now: () => now },
     hdrLabel: (h) => h, langName: (code) => code,
   });
-  vm.runInContext(`${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
+  vm.runInContext(`${objectAudio}${stats.slice(0, top)}\n${stats.slice(from, to)}\nthis.read=playbackInfoPlayerReadings;`, ctx);
   return ctx.read();
 }
 const availability = (readings) => pi.playbackInfoModel(readings).pages.find((page) => page.id === "diagnostics")

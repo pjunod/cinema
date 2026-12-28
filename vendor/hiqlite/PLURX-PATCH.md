@@ -1,9 +1,9 @@
 # Vendored Hiqlite 0.14.0
 
 This directory is the crates.io `hiqlite` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries forty-one patches for clustered deployments. An
+Apache-2.0. Plurx carries forty-two patches for clustered deployments. An
 upstream release can retire the thirteen generic bugs and the one dependency-only
-constraint. Twenty-seven patches encode Plurx policies.
+constraint. Twenty-eight patches encode Plurx policies.
 
 **Owner:** Paul Junod (repository owner). `pending M6` means the generic fix
 still needs a public upstream issue or pull request; it is deliberately not a
@@ -52,6 +52,7 @@ made-up URL and prevents the fork from being declared fully tracked.
 | 39 | 64 MiB page cache on the replicated writer | plurx policy | — | Never; use an upstream writer-only cache configuration once it exists. |
 | 40 | Stage timing on the slow-apply warning | plurx policy | — | Never; Plurx attributes slow applies from production logs. Retire it once upstream reports prepare, execute and recompile figures per applied entry. |
 | 41 | Settle answers owed by the old leader or a refusing proxy across a handoff | generic bug | pending M6 | Upstream client keeps the old leader's or proxy's stream until it has answered, instead of failing accepted requests when any one of them is forwarded. |
+| 42 | A retained voter's stop does not wait behind its own client queue | plurx policy | — | Never; it corrects the retained-startup drain Plurx added. |
 
 - `NodeConfig` selects the local node by `Node::id` and rejects duplicate ids.
   Raft ids are durable identities, so a roster such as `1, 3` is valid when an
@@ -769,12 +770,20 @@ patch description remains the historical/local contract; row 19 stays
   `stopping_the_manager_settles_and_joins_its_retired_streams` tests cover it,
   and `plurx-cluster-check leader-shutdown` covers it with concurrent writers.
   Source is `src/client/stream.rs`.
+- `shutdown_retained_startup` queued `ClientStreamReq::Shutdown` for
+  each client stream before raising `stream_shutdown`. The queue holds one
+  request and a reconnecting stream does not read it, so a voter that stopped
+  after its peers waited without a limit: the store was closed and the process
+  never exited. The signal alone stops the streams and fails what is queued.
+  `upgraded_voters_start_on_the_previous_releases_cluster_tables` in
+  `crates/plurxd/tests/cluster_activity.rs` stops two voters together.
+  File: `src/client/mgmt.rs`.
 
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 8, 9, 10, 11, 17, 18, 19, 26, 28, 32, 34, 36 and 41: the
 `generic bug` and `dependency-only` kinds) have met their drop conditions in
 releases Plurx has upgraded to. Second, none of the `plurx policy` rows
-(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39 and 40)
+(rows 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 20, 21, 22, 23, 24, 25, 27, 29, 30, 31, 33, 35, 37, 38, 39, 40 and 42)
 still needs a patch. Their drop condition is `Never` by design (ARCHITECTURE §7 decision 10), so no
 upstream release retires them on its own: a policy row leaves only when
 upstream offers a way to express it without patching this source, or when the

@@ -366,6 +366,12 @@ schemes:
           selectedTests:
             - TVNavigationTests
             - TVMeridianNavigationTests
+            - TVEncoreNavigationTests
+            - TVEncoreBrowseNavigationTests
+            - TVMarqueeNavigationTests
+            - TVEncoreLiveNavigationTests
+            - TVEncorePlayerNavigationTests
+            - TVEmptyHomeNavigationTests
             - TVSecondaryNavigationTests
             - TVPlaybackNavigationTests
             - TVLiveNavigationTests
@@ -386,6 +392,12 @@ schemes:
           skippedTests:
             - TVNavigationTests
             - TVMeridianNavigationTests
+            - TVEncoreNavigationTests
+            - TVEncoreBrowseNavigationTests
+            - TVMarqueeNavigationTests
+            - TVEncoreLiveNavigationTests
+            - TVEncorePlayerNavigationTests
+            - TVEmptyHomeNavigationTests
             - TVSecondaryNavigationTests
             - TVPlaybackNavigationTests
             - TVLiveNavigationTests

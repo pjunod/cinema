@@ -479,9 +479,35 @@ private struct TVDiagnosticReportExitAdapter: ViewModifier {
     let close: () -> Void
     func body(content: Content) -> some View { content.onExitCommand(perform: close) }
 }
+private struct LeaveRootPageKey: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+extension EnvironmentValues {
+    /// Moves focus from a tab's first page to the shell's own top bar; nil
+    /// where the platform's tab bar does it.
+    var leaveRootPage: (() -> Void)? {
+        get { self[LeaveRootPageKey.self] }
+        set { self[LeaveRootPageKey.self] = newValue }
+    }
+}
+
+private struct TVRootPageExit: ViewModifier {
+    @Environment(\.leaveRootPage) private var leave
+    func body(content: Content) -> some View { content.onExitCommand(perform: leave) }
+}
+
 extension View {
     func tvDiagnosticReportExit(_ close: @escaping () -> Void) -> some View {
         modifier(TVDiagnosticReportExitAdapter(close: close))
+    }
+
+    /// Menu on the first page of a tab. It is attached inside the tab's
+    /// navigation stack, under the page's own handlers: one outside the stack
+    /// would take the press before a page or a panel could.
+    func tvRootPageExit() -> some View { modifier(TVRootPageExit()) }
+
+    /// Menu on a page that has somewhere to go back to. With no action the
+    /// press goes on to whatever is outside this view.
+    func tvPageExit(_ back: (() -> Void)?) -> some View {
+        onExitCommand(perform: back)
     }
 
     /// The viewer navigation panel owns Menu only while its caller is expanded.

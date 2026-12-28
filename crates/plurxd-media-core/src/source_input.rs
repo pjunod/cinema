@@ -963,7 +963,6 @@ impl SourceInput {
         self.observer_publication = Some(publication);
         Some(update)
     }
-    #[cfg(unix)]
     pub(crate) fn has_background_budget(&self, expected: Arc<dyn SourceBudget>) -> bool {
         self.state
             .background_budget
@@ -1238,10 +1237,11 @@ async fn read_source(
                     .map_err(std::io::Error::other)?,
             );
         }
-        if !observer.rolling_policy() && startup_burst_left == 0 {
+        if !observer.rolling_policy() {
             if let Some(grant) = &budget.grant {
                 let now = source_fence::unix_ms();
-                if budget.used >= grant.foreground_bytes && now < grant.expires_at_ms {
+                let spent = startup_burst_left == 0 && budget.used >= grant.foreground_bytes;
+                if spent && now < grant.expires_at_ms {
                     paced_to_grant_expiry = true;
                     observer.idle().await.map_err(std::io::Error::other)?;
                     tokio::select! {biased;
@@ -1250,9 +1250,11 @@ async fn read_source(
                         ()=tokio::time::sleep(std::time::Duration::from_millis((grant.expires_at_ms-now) as u64))=>{},
                     }
                 }
+                // A burst that outlives its epoch renews the grant too. It
+                // spends none of it, but without a published grant background
+                // work on this source is refused instead of sharing it.
                 if !observer.rolling_policy()
-                    && (budget.used >= grant.foreground_bytes
-                        || source_fence::unix_ms() >= grant.expires_at_ms)
+                    && (spent || source_fence::unix_ms() >= grant.expires_at_ms)
                 {
                     observer.refill().await.map_err(std::io::Error::other)?;
                     budget.grant = Some(

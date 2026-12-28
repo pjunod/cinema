@@ -9534,6 +9534,19 @@ final class AppleClientTests: XCTestCase {
         ))
     }
 
+    /// Atmos and DTS:X marks are the server's probe fact, never the title.
+    func testObjectAudioMarksComeFromTheProbeFactAndNeverTheTitle() {
+        func mark(_ codec: String, title: String?, objects: String?) -> String? {
+            PlayerView.soundLabel(AudioTrack(index: 0, codec: codec, channels: 8, language: "eng", title: title,
+                                             default: true, objectAudio: objects))?.mark
+        }
+        XCTAssertEqual(mark("truehd", title: nil, objects: "truehd_atmos"), "ATMOS 7.1")
+        XCTAssertEqual(mark("eac3", title: nil, objects: "eac3_joc"), "ATMOS 7.1")
+        XCTAssertEqual(mark("dts", title: nil, objects: "dts_x"), "DTS:X 7.1")
+        XCTAssertEqual(mark("dts", title: "Dolby Atmos", objects: "none"), "DTS 7.1")
+        XCTAssertEqual(mark("truehd", title: "Atmos", objects: nil), "TRUEHD 7.1")
+    }
+
     /// The badge row as a whole: the dynamic-range chip is the only one this
     /// pass may touch. Resolution and audio stay source-only by design
     /// (MEDIA-BADGES-PLAN §9), and the defaulted arguments keep every
@@ -9547,7 +9560,7 @@ final class AppleClientTests: XCTestCase {
         )
         let audio = AudioTrack(
             index: 0, codec: "truehd", channels: 8,
-            language: "eng", title: "Atmos", default: true
+            language: "eng", title: "English", default: true, objectAudio: "truehd_atmos"
         )
 
         XCTAssertEqual(
@@ -10024,7 +10037,7 @@ final class AppleClientTests: XCTestCase {
          "bitrate":48200000,
          "audio_streams":[
            {"index":0,"codec":"truehd","channels":8,"language":"eng",
-            "title":"Dolby Atmos","default":true},
+            "title":"English","default":true,"object_audio":"truehd_atmos"},
            {"index":1,"codec":"aac","channels":2,"language":"jpn",
             "default":false}
          ]}
