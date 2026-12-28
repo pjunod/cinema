@@ -5475,9 +5475,10 @@ async fn a_retry_playlist_names_the_lead_its_first_segment_shows() {
     assert_eq!(other.served_picture_lead_ms(playlist).await, 0);
 }
 
-/// A rolling copy of a film scanned at 8 Mb/s, from a client that has not declared
-/// film telemetry, as the Apple and Android apps start one.
-async fn undeclared_rolling_copy(
+/// A rolling copy or encode of a film scanned at 8 Mb/s, from a client that has
+/// not declared film telemetry, as the Apple and Android apps start one.
+async fn undeclared_rolling_start(
+    encode: bool,
     burst_secs: Option<&str>,
     source: &std::path::Path,
 ) -> (Arc<TranscodeManager>, String, Arc<Session>, tempfile::TempDir) {
@@ -5518,7 +5519,12 @@ async fn undeclared_rolling_copy(
         )
         .with_source_identity("node".into(), uuid::Uuid::new_v4()),
     );
-    let info = manager
+    let info = if encode {
+        manager
+            .start(file_id, 120, 0.0, None, None, "viewer", "undeclared")
+            .await
+    } else {
+        manager
         .start_copy(
             file_id,
             0.0,
@@ -5534,7 +5540,8 @@ async fn undeclared_rolling_copy(
             "undeclared",
         )
         .await
-        .expect("rolling copy starts");
+    }
+    .expect("rolling session starts");
     let session = Arc::clone(
         manager
             .sessions
@@ -5557,8 +5564,14 @@ async fn an_undeclared_rolling_start_reads_its_opening_at_source_speed() {
     let source = media.path().join("film.mp4");
     write_real_video(&source, 4);
     // Seconds of film each configuration may read before epoch pacing.
-    for (setting, seconds) in [(None, 90), (Some("30"), 30), (Some("0"), 0)] {
-        let (manager, session_id, session, _work) = undeclared_rolling_copy(setting, &source).await;
+    for (encode, setting, seconds) in [
+        (false, None, 90),
+        (false, Some("30"), 30),
+        (false, Some("0"), 0),
+        (true, None, 90),
+        (true, Some("30"), 30),
+    ] {
+        let (manager, session_id, session, _work) = undeclared_rolling_start(encode, setting, &source).await;
         let observer = session
             .source_request
             .clone()
@@ -5571,7 +5584,7 @@ async fn an_undeclared_rolling_start_reads_its_opening_at_source_speed() {
         assert_eq!(
             observer.startup_burst_bytes(),
             seconds * 1_000_000 + 16 * 1024 * 1024,
-            "HLS_BURST_SECS={setting:?}"
+            "encode={encode} HLS_BURST_SECS={setting:?}"
         );
         manager.stop_session(&session_id, "test_done").await;
     }
