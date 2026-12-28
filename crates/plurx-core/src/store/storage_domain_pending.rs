@@ -28,7 +28,7 @@ pub(crate) fn statements() -> Vec<String> {
 }
 
 #[cfg(any(test, feature = "hiqlite-store"))]
-fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError> {
+pub(super) fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError> {
     let mut query = conn.prepare(SHAPE_SQL)?;
     let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect::<Result<Vec<_>, _>>()
@@ -38,15 +38,15 @@ fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError
 /// Views depend on the full queue catalogue, so derive the exact shape from
 /// a freshly migrated SQLite catalogue rather than a partial fixture.
 #[cfg(any(test, feature = "hiqlite-store"))]
-static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+static SHAPE: LazyLock<Vec<(String, String)>> =
     // The shape this extension installs: the catalogue before the
     // source-lease expand rewrote it (`source_leases::accepts_extension_shape`
     // admits the expanded and contracted forms of the same objects).
-    let conn =
-        super::sqlite::SqliteStore::open_migrated_through(super::source_leases::PRE_LEASE_VERSION)
-            .expect("storage domain pending catalogue");
-    rows(&conn).expect("storage domain pending shape")
-});
+    LazyLock::new(|| {
+        super::source_leases::GENERATIONS
+            .storage_domain_pending
+            .clone()
+    });
 
 /// An entirely absent extension can be installed; every nonempty partial or
 /// incompatible shape is refused, including objects left without a marker.

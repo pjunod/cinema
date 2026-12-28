@@ -604,6 +604,7 @@ const MEDIA_METHODS: &[&str] = &[
     "artwork_filename_is_referenced",
     "referenced_artwork_filenames",
     "title_logo",
+    "title_logos",
     "title_logo_candidates",
     "put_title_logo",
     "forget_title_logo",
@@ -851,6 +852,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_refit_demands",
     "publish_dv_refit_job",
     "dv_refit_curves",
+    "dv_refit_title",
     "dv_refit_curves_by_digest",
     "rebind_dv_refit",
     "prune_dv_refit",
@@ -859,6 +861,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     // request and by creating key, and the later report/waiting writes. All
     // six run on every backend in store_contract/scan_request_v2.rs.
     "enqueue_library_work_v2",
+    // The DVR sweep's repeated offers: store_contract/background_jobs.rs.
+    "offer_library_work",
     "scan_request_v2",
     "scan_request_by_key",
     "set_scan_request_waiting_on",
@@ -994,6 +998,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "jobs_waiting_for_reader",
     "want_reader_for_jobs",
     "want_reader_for_analysis",
+    "want_reader_for_analysis_coordination",
     "reader_turn_is_over",
     "explain_job_claim",
     "claim_artifact_job",
@@ -24416,7 +24421,26 @@ fn contract_inventory_matches_every_store_method() {
     // SETTINGS_METHODS, covered on both backends by
     // prefixed_settings_are_listed_and_removed_by_key. No new trait or
     // supertrait of `Store`.
-    assert_eq!(declared.len(), 720, "review the Store method count");
+    // 720 -> 721: `dv_refit_title` reads a title's current F+ record without
+    // its scenes, for the pairing record a FEL receipt cites. Named in
+    // BACKGROUND_JOB_METHODS, covered on both backends by the supersession
+    // case in store_contract/dv_refit_jobs.rs.
+    // No new trait or supertrait of `Store`.
+    // 721 -> 722: `offer_library_work` admits the scan request every node's DVR
+    // sweep repeats, once per interval. Named in BACKGROUND_JOB_METHODS, covered
+    // on both backends by
+    // background_library_offers_from_every_node_run_once_per_interval. No new
+    // trait or supertrait of `Store`.
+    // 722 -> 723: `title_logos` reads the logos of a whole page of titles in
+    // one statement, for Home. Named in MEDIA_METHODS, covered on both
+    // backends by title_logos_follow_the_current_match_and_are_asked_once.
+    // No new trait or supertrait of `Store`.
+    // 723 -> 724: `want_reader_for_analysis_coordination` asks for a reader
+    // for the copy index a viewer's start wants. Named in
+    // BACKGROUND_JOB_METHODS, covered on both backends by
+    // reader_turns::a_plays_copy_index_gets_the_next_reader_on_every_backend.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 724, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -24519,6 +24543,12 @@ async fn title_logos_follow_the_current_match_and_are_asked_once() {
             "{backend}"
         );
         assert_eq!(store.title_logo(newer).await.expect("read"), None);
+        assert_eq!(
+            store.title_logos(&[newer, older]).await.expect("page read"),
+            std::collections::HashMap::from([(older, file.to_owned())]),
+            "{backend}: only the title that has one"
+        );
+        assert!(store.title_logos(&[]).await.expect("no items").is_empty());
         assert!(due(100, 10).await.is_empty(), "{backend}: both answered");
         assert_eq!(
             ids(&due(100 + ABSENT_RETRY_SECS, 10).await),
@@ -24567,6 +24597,7 @@ async fn title_logos_follow_the_current_match_and_are_asked_once() {
         // and a failure for the new one does not resurrect the file.
         matched(older, 11).await;
         assert_eq!(store.title_logo(older).await.expect("read"), None);
+        assert!(store.title_logos(&[older]).await.expect("read").is_empty());
         assert!(!store
             .artwork_filename_is_referenced(file)
             .await
@@ -35331,6 +35362,75 @@ async fn network_prior_contract_runs_through_dyn_store() {
     .await;
 }
 
+/// Every voter of a contract cluster, paused in place: requests reach them and
+/// nobody answers. Resumed on drop, so a failed assertion leaves none stopped.
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+struct StalledVoters(Vec<libc::pid_t>);
+
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+impl StalledVoters {
+    fn stall(cluster: &ContractCluster) -> Self {
+        let mut stalled = Self(Vec::new());
+        for node in &cluster._nodes {
+            let pid = libc::pid_t::try_from(node._child.id()).expect("voter pid");
+            // SAFETY: the fixture owns this live child until the cluster drops.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0, "pause voter");
+            stalled.0.push(pid);
+        }
+        stalled
+    }
+}
+
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+impl Drop for StalledVoters {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            // SAFETY: as above; the cluster outlives this guard.
+            unsafe { libc::kill(*pid, libc::SIGCONT) };
+        }
+    }
+}
+
+/// Startup initializes the replicated server name on every boot and ends the
+/// process when that fails. A cluster that answers nobody for longer than one
+/// store attempt, and then recovers, must therefore not fail it. The stalled
+/// write may have committed, so its replay has to keep the first winner.
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_setting_initialization_waits_out_a_stalled_cluster() {
+    // Longer than one three-second store attempt, shorter than the recovery
+    // window an idempotent write is given.
+    const STALL: Duration = Duration::from_secs(4);
+    let _case = HIQLITE_CASE.lock().await;
+    let (cluster, store) = open_empty_backend_contract_store().await;
+
+    for (seed, case) in [
+        ("first name", "an absent name"),
+        ("another node's name", "a name the cluster already has"),
+    ] {
+        let stalled = StalledVoters::stall(&cluster);
+        let resume = tokio::spawn(async move {
+            tokio::time::sleep(STALL).await;
+            drop(stalled);
+        });
+        let started = std::time::Instant::now();
+        let name = store
+            .get_or_init_setting(plurx_core::store::keys::SERVER_NAME, seed)
+            .await;
+        let waited = started.elapsed();
+        resume.await.expect("resume the voters");
+        assert_eq!(
+            name.unwrap_or_else(|error| panic!("{case}: {error}")),
+            "first name",
+            "{case}"
+        );
+        assert!(
+            waited >= STALL,
+            "{case}: answered in {waited:?}, so the cluster never stalled"
+        );
+    }
+}
+
 #[tokio::test]
 async fn settings_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {
@@ -35836,6 +35936,36 @@ async fn bounded_catalogue_reader_matches_authority_and_falls_back_exactly_once(
         Some(r#"{"streams":[]}"#),
         "probe parity must exercise a non-null JSON payload"
     );
+    authority_store
+        .apply_metadata(
+            20,
+            &plurx_core::domain::MetadataPatch {
+                tmdb_id: Some(1399),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("match the show");
+    assert!(authority_store
+        .put_title_logo(
+            &plurx_core::store::title_logos::TitleLogoCandidate {
+                item_id: 20,
+                kind: ItemKind::Show,
+                tmdb_id: 1399,
+            },
+            &plurx_core::store::title_logos::TitleLogoOutcome::Stored("20-logo.png".to_owned()),
+            1,
+        )
+        .await
+        .expect("seed the logo"));
+    assert_eq!(
+        authority
+            .title_logos(&[10, 20])
+            .await
+            .expect("Authority logo seed"),
+        std::collections::HashMap::from([(20, "20-logo.png".to_owned())]),
+        "logo parity must exercise a stored logo"
+    );
 
     macro_rules! assert_catalogue_parity {
         ($label:literal, $method:ident($($arg:expr),* $(,)?)) => {{
@@ -35890,6 +36020,7 @@ async fn bounded_catalogue_reader_matches_authority_and_falls_back_exactly_once(
     assert_catalogue_parity!("files for item", files_for_item(10));
     assert_catalogue_parity!("child counts", child_counts(&[10, 20]));
     assert_catalogue_parity!("item max heights", item_max_heights(&[10, 20]));
+    assert_catalogue_parity!("title logos", title_logos(&[10, 20]));
     assert_catalogue_parity!("item media facts", item_media_facts(&[10, 20]));
     assert_catalogue_parity!("media shape", media_shape());
     assert_catalogue_parity!("probe JSON", get_file_probe_json(30));

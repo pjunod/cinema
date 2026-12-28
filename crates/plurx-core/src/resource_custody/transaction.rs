@@ -384,7 +384,7 @@ pub(super) fn snapshot(
             if let Some(group) = trial {
                 trials.insert(group);
             }
-            protected.extend(inventory::protected_paths(&inventory));
+            protected.extend(inventory.protected_paths());
             obligations.push(ObligationRecord {
                 obligation_id: id,
                 graph_id: graph,
@@ -1137,6 +1137,7 @@ fn execute_tracked(
         let live = LiveOwner {
             id: owner,
             extinct_copies: &live_extinct,
+            ended: &storage.ended_obligations,
         };
         let result = match &operation.command {
             Command::PrepareTyped {
@@ -1387,11 +1388,13 @@ fn execute_tracked(
 }
 
 /// The journal's current owner, with the copies this process has proven
-/// extinct live. Prepares are decided for the two together.
+/// extinct live and the earlier daemons' obligations that it has proven to
+/// hold nothing. Prepares are decided for the three together.
 #[derive(Clone, Copy)]
 struct LiveOwner<'a> {
     id: Uuid,
     extinct_copies: &'a LiveExtinctCopies,
+    ended: &'a BTreeSet<Uuid>,
 }
 
 /// A numeric memory vector covers known allocations only. One unknown
@@ -1399,7 +1402,9 @@ struct LiveOwner<'a> {
 /// actually retained resident row carries no active producer claim, and a
 /// processless known role (a direct read) has no native peak, as in the
 /// ledger. Its bytes stay in the aggregate. A copy whose process tree is
-/// proven extinct, live or by restart, owns no live peak either.
+/// proven extinct, live or by restart, owns no live peak either. An obligation
+/// that ended with its daemon has no producer at all, whatever it claimed; the
+/// ledger charges nothing for it on the same proof.
 fn check_memory_claim_combination(
     tx: &Transaction<'_>,
     live: LiveOwner<'_>,
@@ -1460,6 +1465,9 @@ fn check_memory_claim_combination(
             ) {
                 return Err(codec::invalid());
             }
+        }
+        if live.ended.contains(&id) {
+            continue;
         }
         #[cfg(target_os = "linux")]
         if claim == MemoryClaim::UnknownProducerPeak

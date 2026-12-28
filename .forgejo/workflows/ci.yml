@@ -10,7 +10,7 @@ on:
     inputs:
       measure_coverage:
         type: boolean
-        description: Measure Rust coverage during a fresh full promotion qualification
+        description: Measure Rust coverage during a fresh full qualification of main
         required: false
         default: false
       coverage_main_sha:
@@ -234,6 +234,15 @@ jobs:
             exit 1
           fi
           echo 'measure=true' >> "$GITHUB_OUTPUT"
+      # The campaign's container cannot run the separate-daemon sharing restart
+      # test, so a VM workflow runs it at this exact commit. Refuse before the
+      # campaign spends hours if none has passed or is under way; the report
+      # job requires it to have passed.
+      - name: Require the native sharing restart run before measuring
+        if: steps.coverage.outputs.measure == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.native_restart
       - name: Select the Rust partitions for this kind of run
         id: rust_matrix
         env:
@@ -604,6 +613,20 @@ jobs:
         run: |
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  # Off until the change that turns it on lands. The CI Fleet scheduler takes a
+  # VM job's size from main's workflows, so a branch can run this fan-out from
+  # ci.yml only once main's ci.yml calls it.
+  rust_units:
+    name: Rust unit fan-out
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (false)
+    uses: ./.forgejo/workflows/rust-units.yml
+    with:
+      base: ${{ github.sha }}
+      scope: workspace
+      adopt: false
+    secrets: inherit
 
   check:
     name: Rust unit and SQLite contracts
@@ -3089,6 +3112,10 @@ jobs:
         run: >-
           python3 -m validation.coverage_report target/coverage-parts
           target/coverage-report target/coverage-store/cluster-store-shard-aggregate.json
+      - name: Record the native sharing restart run in the receipt
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m validation.native_restart target/coverage-report/receipt.json
       - name: Keep the complete coverage receipt
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:

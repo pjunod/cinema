@@ -265,6 +265,7 @@ impl JobManager {
             self.coordinator.node_id(),
             filter,
             &pipeline,
+            &self.subtitle_reader_search,
         )
         .await
         {
@@ -351,6 +352,9 @@ impl JobManager {
             Err(AnalysisResolutionError::Terminal(code)) => Some(JobSettlement::Fail {
                 error_code: code.into(),
             }),
+            Err(AnalysisResolutionError::BuildEnded(code)) => {
+                Some(JobSettlement::Fail { error_code: code })
+            }
             Err(AnalysisResolutionError::Retry {
                 code,
                 charge_attempt: true,

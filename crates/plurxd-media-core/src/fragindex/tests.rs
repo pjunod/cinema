@@ -479,6 +479,15 @@ fn dvh1_completeness_revision_retries_only_affected_copy_indexes() {
             affected,
             "{format} preserve={preserve} retain={retain}"
         );
+        // Refusals cached before header-only sources were repaired must retry.
+        old_recipe.insert(
+            old_recipe.len() - 2,
+            "--plurx-dvh1-completeness=1".to_owned(),
+        );
+        assert_ne!(
+            identity_for(&file, video).argv_fingerprint,
+            plurx_core::segplan::argv_fingerprint(&old_recipe)
+        );
     }
 }
 
@@ -1107,6 +1116,210 @@ async fn a_short_source_tap_is_a_transient_failure_never_a_stored_refusal() {
         panic!("{outcome:?}")
     };
     assert!(failure.transient_allowlisted, "{failure:?}");
+}
+
+fn shortfall_for_guard() -> IndexOutcome {
+    IndexOutcome::Failed(Box::new(IndexFailure::new(
+        IndexFailureCode::IndexVideoShortfall,
+        "covered 1 ticks below the selected-video expectation 2/1 seconds",
+        7,
+    )))
+}
+
+/// A video shortfall is stored as a verdict about the file, so it stands only
+/// on a pass whose reads are vouched for. FFmpeg exits successfully after a
+/// damaged read (there is no `-xerror`), and that read can be why the video
+/// stopped early: the pass then failed, as a built index would, and is run
+/// again.
+#[tokio::test]
+async fn a_shortfall_with_a_read_fault_is_a_failed_run_not_a_verdict_on_the_file() {
+    let code = |outcome: &IndexOutcome| match outcome {
+        IndexOutcome::Failed(failure) => (failure.code, failure.transient_allowlisted),
+        other => panic!("{other:?}"),
+    };
+    // Clean reads to the end of stderr: the shortfall is the file's own.
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        false,
+        Some(Default::default()),
+        None,
+        &proof_expectation(),
+    );
+    assert_eq!(code(&outcome), (IndexFailureCode::SourceVideoShort, false));
+
+    // A damaged read was reported: the classification a built index gets.
+    let faulted = || async {
+        let (_, _, faults) = read_stderr_tail(
+            &b"[in#0/matroska,webm @ 0x1] Error during demuxing: Input/output error\n"[..],
+            None,
+            Some(plurx_core::hevc_configuration::SourceFaults::default()),
+        )
+        .await;
+        assert!(
+            faults.as_ref().and_then(|faults| faults.fault()).is_some(),
+            "the fixture line is one the damaged-read scan matches"
+        );
+        faults
+    };
+    let mut built = built_for_proof();
+    finish_header_scan(
+        &mut built,
+        false,
+        faulted().await,
+        None,
+        &proof_expectation(),
+    );
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        false,
+        faulted().await,
+        None,
+        &proof_expectation(),
+    );
+    assert_eq!(code(&outcome), code(&built));
+    assert_eq!(code(&outcome).0, IndexFailureCode::IndexProcessFailed);
+    let IndexOutcome::Failed(failure) = &outcome else {
+        unreachable!()
+    };
+    assert_eq!(failure.rows, 7);
+    assert!(
+        failure.reason.contains("damaged source packet"),
+        "{failure:?}"
+    );
+
+    // Stderr was not read to its end: nothing vouches for the reads, whatever
+    // the codec, so the pass is transient and stores no verdict.
+    for hevc in [false, true] {
+        let mut outcome = shortfall_for_guard();
+        finish_header_scan(&mut outcome, hevc, None, None, &proof_expectation());
+        assert_eq!(
+            code(&outcome),
+            (IndexFailureCode::IndexProcessFailed, true),
+            "hevc {hevc}"
+        );
+    }
+
+    // An HEVC pass whose source tap broke off is no evidence either.
+    let tap = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
+    );
+    let short = read_source_tap(Some(&tap[..tap.len() - 100]), false).await;
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        true,
+        Some(Default::default()),
+        short,
+        &proof_expectation(),
+    );
+    assert_eq!(code(&outcome), (IndexFailureCode::IndexProcessFailed, true));
+    // With the tap read whole, the HEVC shortfall stands.
+    let whole = read_source_tap(Some(&tap[..]), false).await;
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        true,
+        Some(Default::default()),
+        whole,
+        &proof_expectation(),
+    );
+    assert_eq!(code(&outcome), (IndexFailureCode::SourceVideoShort, false));
+    // A tap the scan refused as unsound vouches for nothing: no verdict.
+    let mut unsound = plurx_core::hevc_configuration::Scan::for_copy(false);
+    unsound.configuration_record(&[0]);
+    assert!(unsound.refusal().is_some() && !unsound.refused_configuration());
+    let mut outcome = shortfall_for_guard();
+    finish_header_scan(
+        &mut outcome,
+        true,
+        Some(Default::default()),
+        Some(Ok(unsound)),
+        &proof_expectation(),
+    );
+    assert_eq!(
+        code(&outcome),
+        (IndexFailureCode::IndexVideoShortfall, false)
+    );
+
+    // Any other failure is left as it is.
+    let mut outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+        IndexFailureCode::IndexOutputMalformed,
+        "3 bytes left mid-fragment",
+        7,
+    )));
+    finish_header_scan(&mut outcome, true, None, None, &proof_expectation());
+    assert_eq!(
+        code(&outcome),
+        (IndexFailureCode::IndexOutputMalformed, false)
+    );
+}
+
+/// Units FFmpeg read and could not parse are the file's own damage, whether
+/// the index covers the duration or not. A read error in the same pass, or a
+/// tap or log not read to its end, leaves the run at fault instead.
+#[tokio::test]
+async fn unparsed_video_content_is_a_verdict_on_the_file_only_on_a_whole_read() {
+    const UNPARSED: &str = "[filter_units @ 0x5fee869bce80] Failed to parse header of NALU (type 16): \"Invalid data found when processing input\". Skipping NALU.\n";
+    let code = |outcome: &IndexOutcome| match outcome {
+        IndexOutcome::Failed(failure) => (failure.code, failure.transient_allowlisted),
+        other => panic!("{other:?}"),
+    };
+    let scan = |text: String| async move {
+        read_stderr_tail(
+            text.as_bytes(),
+            None,
+            Some(plurx_core::hevc_configuration::SourceFaults::default()),
+        )
+        .await
+        .2
+    };
+    let tap = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
+    );
+    // The tap's own scan meets the same broken units, so a refusal there
+    // does not speak against the verdict.
+    let unsound = || {
+        let mut scan = plurx_core::hevc_configuration::Scan::for_copy(false);
+        scan.configuration_record(&[0]);
+        assert!(scan.refusal().is_some() && !scan.refused_configuration());
+        Some(Ok(scan))
+    };
+    for build in [shortfall_for_guard as fn() -> IndexOutcome, built_for_proof] {
+        let damaged = (IndexFailureCode::SourceVideoDamaged, false);
+        let whole = read_source_tap(Some(&tap[..]), false).await;
+        for (hevc, evidence) in [(false, None), (true, whole), (true, unsound())] {
+            let mut outcome = build();
+            let faults = scan(UNPARSED.to_owned()).await;
+            finish_header_scan(&mut outcome, hevc, faults, evidence, &proof_expectation());
+            assert_eq!(code(&outcome), damaged, "hevc {hevc}");
+        }
+
+        let mut outcome = build();
+        let faults = scan(format!("{UNPARSED}in.mkv: Input/output error\n")).await;
+        finish_header_scan(&mut outcome, false, faults, None, &proof_expectation());
+        assert_eq!(code(&outcome).0, IndexFailureCode::IndexProcessFailed);
+
+        // A shared pass cannot say whose output it was.
+        let mut shared = [build(), built_for_proof()];
+        let faults = scan(UNPARSED.to_owned()).await;
+        finish_header_scans(&mut shared, false, faults, None, &proof_expectation());
+        for outcome in &shared {
+            assert_eq!(code(outcome).0, IndexFailureCode::IndexProcessFailed);
+        }
+
+        // An HEVC tap that broke off, or never finished.
+        for evidence in [
+            read_source_tap(Some(&tap[..tap.len() - 100]), false).await,
+            None,
+        ] {
+            let mut outcome = build();
+            let faults = scan(UNPARSED.to_owned()).await;
+            finish_header_scan(&mut outcome, true, faults, evidence, &proof_expectation());
+            assert_eq!(code(&outcome).0, IndexFailureCode::IndexProcessFailed);
+        }
+    }
 }
 
 #[test]
@@ -2957,7 +3170,7 @@ exec /bin/sleep 60
 }
 
 #[test]
-fn source_index_accepts_a_dolby_vision_converting_pass() {
+fn a_converting_pass_rewrites_the_dolby_vision_record() {
     let mut profile7 = hevc_file(
         Some("dolby_vision"),
         Some("Dolby Vision · Profile 7 (HDR10-compatible)"),
@@ -2967,20 +3180,7 @@ fn source_index_accepts_a_dolby_vision_converting_pass() {
     profile7.dolby_vision.bl_compat_id = Some(6);
     profile7.dolby_vision.el_present = Some(true);
     profile7.dolby_vision.rpu_present = Some(true);
-    let mut profile8 = hevc_file(
-        Some("dolby_vision"),
-        Some("Dolby Vision · Profile 8.1 (HDR10-compatible)"),
-    );
-    profile8.dolby_vision.profile = Some(8);
-    profile8.dolby_vision.bl_compat_id = Some(1);
-    for file in [&profile7, &profile8] {
-        assert!(
-            source_index_admits(file),
-            "a Source may index a Dolby Vision copy: {:?}",
-            file.hdr_format
-        );
-    }
-    // The Source's own pass over its held descriptor: the converting
+    // A pass over a held descriptor: the converting
     // identity indexes the rewritten bytes and declares the 8.1 record.
     let converting =
         transcode::CopyVideoOptions::new(true, true).with_dolby_vision_conversion(true);
@@ -2997,7 +3197,7 @@ fn source_index_accepts_a_dolby_vision_converting_pass() {
         },
         None,
     )
-    .expect("a converting Source pass");
+    .expect("a converting pass");
     assert!(pass.args.iter().any(|arg| arg == "/dev/fd/3"));
     let [output] = pass.outputs.as_slice() else {
         panic!("one converting output");

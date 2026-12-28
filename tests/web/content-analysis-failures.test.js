@@ -30,7 +30,7 @@ test("content analysis failures retain distinct truthful operator guidance", () 
   const info = new Function(`${shippedFunction("analysisErrorInfo")}\nreturn analysisErrorInfo;`)();
   const timeout = info("index_budget_exceeded");
   const unverified = info("index_completion_unverified");
-  const shortfall = info("index_video_shortfall");
+  const shortfall = info("source_video_short");
   const legacy = info("truncated");
 
   assert.match(timeout.title, /timed out/i);
@@ -38,8 +38,14 @@ test("content analysis failures retain distinct truthful operator guidance", () 
   assert.match(unverified.detail, /could not prove/i);
   assert.doesNotMatch(unverified.detail, /damaged|corrupt/i);
   assert.match(shortfall.detail, /process exited successfully/i);
+  // A clean-exit shortfall is a verdict about the file: the guidance offers no retry.
+  assert.match(shortfall.next, /nothing to retry/i);
+  assert.doesNotMatch(shortfall.next, /new generation/i);
+  const damaged = info("source_video_damaged");
+  assert.match(damaged.next, /nothing to retry/i);
+  assert.match(damaged.next, /replace the file/i);
   assert.match(legacy.detail, /did not preserve enough detail/i);
-  assert.equal(new Set([timeout.title, unverified.title, shortfall.title, legacy.title]).size, 4);
+  assert.equal(new Set([timeout.title, unverified.title, shortfall.title, damaged.title, legacy.title]).size, 5);
 });
 
 test("Analysis settings offer no analysis switch: Activity's pause is the one control", () => {

@@ -109,9 +109,20 @@ fn set_of(init: &Arc<Init>, rows: &[IndexRow], eof: bool) -> CopyObservationSet 
         time_base_den: timescale,
     };
     let promotion = PromotionInputs::default();
-    let mut set =
-        CopyObservationSet::empty(NAMESPACE, &source(), init, timescale, origin, 0, &promotion)
-            .expect("an empty set of this source");
+    let mut set = CopyObservationSet::empty(
+        NAMESPACE,
+        &source(),
+        ObservedInits {
+            raw: init,
+            served: init,
+        },
+        timescale,
+        origin,
+        0,
+        &promotion,
+        false,
+    )
+    .expect("an empty set of this source");
     let row_inspections = inspections(rows);
     let inspection = plurx_core::hevc_configuration::RangeInspection {
         packets: 2 * rows.len() as u64,
@@ -134,6 +145,98 @@ fn set_of(init: &Arc<Init>, rows: &[IndexRow], eof: bool) -> CopyObservationSet 
     })
     .expect("observed rows");
     set
+}
+
+/// Asserts that a set whose copies observed the muxer's init under the `head`
+/// promotion seals the init a generation planned from the index serves: the
+/// muxer's own init promoted once. `head` must be one that a second promotion
+/// of the observed init does not reproduce.
+fn assert_seals_the_muxer_init_promoted_once(
+    hdr10: &plurx_core::fmp4::Hdr10IndexMetadata,
+    head: PromotionInputs,
+) {
+    let raw = muxer_init();
+    assert!(!raw.video().expect("video track").dolby_vision_config);
+    let mut observed = (*raw).clone();
+    crate::copy_normalization::normalize_init(&mut observed, &head).expect("observed init");
+    let observed = Arc::new(observed);
+    let timescale = raw.video().expect("video track").timescale;
+    let origin = SourceTimestamp {
+        dts: 0,
+        time_base_num: 1,
+        time_base_den: timescale,
+    };
+    let set = CopyObservationSet::empty(
+        NAMESPACE,
+        &source(),
+        ObservedInits {
+            raw: &raw,
+            served: &observed,
+        },
+        timescale,
+        origin,
+        0,
+        &head,
+        false,
+    )
+    .expect("an empty set of this source");
+
+    let index = PromotionInputs {
+        hdr10_sei: hdr10.promotion_nals(),
+        indexed_hdr10_metadata: true,
+        ..head
+    };
+    let served = |init: &Init| {
+        crate::copy_normalization::served_init_contract_sha256(init, &index).expect("contract")
+    };
+    assert_eq!(
+        set.sealed_init_contract(&index).expect("sealed contract"),
+        served(&raw)
+    );
+    assert_ne!(
+        served(&observed),
+        served(&raw),
+        "the fixture has the shape that a second promotion changes"
+    );
+}
+
+fn hdr10_facts() -> plurx_core::fmp4::Hdr10IndexMetadata {
+    plurx_core::fmp4::Hdr10IndexMetadata::from_parts(Some((0..24).collect()), Some([1_000, 400]))
+        .expect("HDR10 facts")
+}
+
+/// A Profile 7 film that keeps its RPUs in a track of their own gives the
+/// muxer a picture with no Dolby Vision record; the first promotion adds it.
+/// Promoting the observed init again put the HDR10 boxes behind the record,
+/// so every indexed start was refused.
+#[test]
+fn a_seal_promises_the_init_of_a_picture_whose_rpus_were_in_another_track() {
+    let hdr10 = hdr10_facts();
+    let head = PromotionInputs {
+        hdr10_sei: hdr10.promotion_nals(),
+        dolby_vision: Some(
+            plurx_core::fmp4::DolbyVisionRecord::new(8, 6, false, true, true, 1).expect("record"),
+        ),
+        ..PromotionInputs::default()
+    };
+    assert_seals_the_muxer_init_promoted_once(&hdr10, head);
+}
+
+/// An encoder can put its HDR10 messages and an unrelated one in a single SEI
+/// NAL. The head's promotion copies that NAL whole, and promoting the observed
+/// init again kept the unrelated message, which no served init carries.
+#[test]
+fn a_seal_leaves_out_what_shared_a_nal_with_the_hdr10_metadata() {
+    let mut nal = vec![0x4e, 0x01, 137, 24];
+    nal.extend(0..24);
+    nal.extend([144, 4, 0x03, 0xe8, 0x01, 0x90]);
+    // An active parameter sets message, then the RBSP stop bit.
+    nal.extend([129, 1, 0x40, 0x80]);
+    let head = PromotionInputs {
+        hdr10_sei: vec![nal],
+        ..PromotionInputs::default()
+    };
+    assert_seals_the_muxer_init_promoted_once(&hdr10_facts(), head);
 }
 
 /// The index a seal of `rows` publishes, with `slices` in its HEVC proof.
@@ -375,6 +478,43 @@ fn observations_contradict_a_published_index_only_where_they_differ() {
     assert_eq!(adopted.source().requested_generation, hex64('9'));
     assert_eq!(adopted.observed_rows(), 2, "the rows stay");
     assert_eq!(adopted.contradiction(&published), None);
+}
+
+/// Rows of a copy that keeps changing parameter sets seal the refusal the
+/// index pass writes for such a film. A proof here would let another recipe
+/// delete those sets.
+#[test]
+fn a_set_that_keeps_changing_parameter_sets_never_seals_a_proof() {
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let source = source();
+    let attestation = physical::VerifiedFullSource::LegacyFull(
+        plurx_core::store::FragmentIndexSourceObservation {
+            node_id: source.origin_node_id.clone(),
+            file_id: source.file_id,
+            object_version: format!(
+                "{}{}",
+                crate::fragment_index_cluster::FULL_COPY_PREFIX,
+                source.object_version
+            ),
+            source_size: source.source_size,
+            source_mtime: source.source_mtime,
+            source_sha256: SOURCE_SHA256.into(),
+            observed_at_ms: NOW,
+        },
+    );
+    for retains in [false, true] {
+        let mut set = set_of(&init, &all, true);
+        set.retains_parameter_sets = retains;
+        let sealed = set.seal(&attestation).expect("a complete set seals");
+        let proof = sealed
+            .index
+            .promotion
+            .hevc_configuration
+            .expect("an HEVC configuration record");
+        assert_eq!(proof.refusal.is_some(), retains);
+        assert_eq!(proof.permits(&source.object_version), !retains);
+    }
 }
 
 /// The head decision of a set of observations, against a real store and the
@@ -1375,6 +1515,94 @@ async fn a_demand_makes_its_request_before_its_source_is_idle() {
     assert_eq!(pending.take_dropped(), vec![made[0].0.clone()]);
 }
 
+/// A demand whose disk is read by other background work asks for the reader's
+/// next turn, so that work does not get every release. While a viewer holds
+/// the disk it asks for nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_demand_refused_a_reader_asks_for_the_next_turn() {
+    let fixture = store_fixture().await;
+    let (namespace, source) = fixture.local_source().await;
+    let file = fixture
+        .context
+        .store
+        .get_file(100)
+        .await
+        .expect("file read")
+        .expect("file");
+    let video = plurx_core::transcode::CopyVideoOptions::from_probe(
+        &file,
+        None,
+        crate::ffmpeg::has_dovi_rpu().await,
+        false,
+    );
+    let demand = CopyIndexDemand::local(
+        &local_viewer(7),
+        Arc::new(file),
+        namespace,
+        source,
+        CopyRecipe {
+            video,
+            audio_index: None,
+            transcode_audio: false,
+            audio_delivery: None,
+        },
+    )
+    .expect("a local user's own playback");
+    // One background reader, so the holder below fills the disk.
+    fixture
+        .context
+        .store
+        .put_setting("jobs.source_readers_per_root", "1")
+        .await
+        .expect("setting");
+    let disk = format!("source_io:root/1/{}", hex::encode_upper("/films"));
+    let holds = |kind: &str| {
+        let sql = fixture.sql();
+        sql.execute("DELETE FROM source_leases", [])
+            .expect("no holder");
+        sql.execute(
+            "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,projection_json,started_at_ms,renewed_at_ms,expires_at_ms) VALUES('holder',?1,'holder',1,'node-a','{\"job_kind\":\"dv_title_scan\"}',json_array(?2),?3,'{}',?4,?4,?5)",
+            rusqlite::params![
+                kind,
+                disk,
+                if kind == "playback" { "startup" } else { "active" },
+                crate::clock::clock_ms(),
+                i64::MAX
+            ],
+        )
+        .expect("holder");
+    };
+    let wants = || {
+        fixture
+            .sql()
+            .prepare("SELECT resource_key,grp FROM reader_turn_wants")
+            .expect("statement")
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .expect("rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("wants")
+    };
+    let mut pending = PendingSources::default();
+    pending.fold(CopyAnalysisMessage::Demand(Box::new(demand)), NO_WAIT);
+    let (key, mut source) = pending
+        .start_ready(std::time::Instant::now())
+        .pop()
+        .expect("the unit");
+
+    holds("playback");
+    let attempt = publish_source(&fixture.context, &key, &mut source).await;
+    assert!(matches!(attempt, Attempt::Busy), "{attempt:?}");
+    assert_eq!(wants(), Vec::new(), "a viewer has the disk");
+
+    holds("job");
+    let attempt = publish_source(&fixture.context, &key, &mut source).await;
+    assert!(matches!(attempt, Attempt::Busy), "{attempt:?}");
+    assert_eq!(wants(), vec![(disk.clone(), "soundtracks".to_owned())]);
+}
+
 /// A charged copy step backs off like every other analysis retry: each wait
 /// is longer than the last, up to the cap, so the default five attempts take
 /// several times longer to spend than they did at the base interval. A busy
@@ -1406,5 +1634,8 @@ fn a_charged_copy_step_backs_off_and_a_busy_one_does_not() {
     assert_eq!(retry_delay_ms(request, 60, BASE, MAX, true), MAX);
     for attempts in [1, 5, 60] {
         assert_eq!(retry_delay_ms(request, attempts, BASE, MAX, false), BASE);
+        // A want for the reader lapses after a minute, so a busy source is
+        // back before that whatever interval is configured.
+        assert_eq!(retry_delay_ms(request, attempts, MAX, MAX, false), 20_000);
     }
 }

@@ -90,11 +90,14 @@ pub(super) fn for_rendition(rendition: &Rendition) -> Option<StreamFormat> {
 ///
 /// `audio` is the rendition that carries the session's soundtrack: the
 /// primary itself, or the split presentation's default soundtrack
-/// ([`default_soundtrack`]).
+/// ([`default_soundtrack`]). `companion_of` is the viewer's own track when
+/// that rendition carries the one track sent beside an encoded picture
+/// (`EncodedCompanionV1`), which can be another track of the same program.
 pub(super) fn sent_stream(
     session_id: &str,
     primary: &Rendition,
     audio: Option<&Rendition>,
+    companion_of: Option<i64>,
 ) -> plurx_core::playback::sent_stream::SentStream {
     use plurx_core::playback::sent_stream::{
         Packaging, Reading, SentContainer, SentSessionKind, SentStream,
@@ -104,7 +107,7 @@ pub(super) fn sent_stream(
     // Every VOD rendition is an fMP4 init plus fragments.
     sent.container = Some(Reading::planned(SentContainer::Fmp4));
     sent.video = sent_video(primary);
-    sent.audio = audio.and_then(sent_audio);
+    sent.audio = audio.and_then(|audio| sent_audio(audio, companion_of));
     sent
 }
 
@@ -237,20 +240,20 @@ fn vod_sent_hdr10plus(
     delivered_hdr10plus(plurx_core::playback::is_hdr10plus(file), delivery)
 }
 
-fn sent_audio(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream::SentAudio> {
+fn sent_audio(
+    rendition: &Rendition,
+    companion_of: Option<i64>,
+) -> Option<plurx_core::playback::sent_stream::SentAudio> {
     use plurx_core::playback::sent_stream::{Reading, SentAudio, TrackAction};
     let recipe = &rendition.recipe;
     if recipe.audio_excluded || recipe.file.audio_streams.is_empty() {
         return None;
     }
-    let language_of = |index: i64| {
-        recipe
-            .file
-            .audio_streams
-            .iter()
-            .find(|stream| stream.index == index)
-            .and_then(|stream| stream.language.clone())
-    };
+    let streams = &recipe.file.audio_streams;
+    // A request that names no track means the first one, as the resolver reads it.
+    let selected = recipe
+        .audio_index
+        .or_else(|| streams.first().map(|stream| stream.index));
     // A split soundtrack's own recipe says what it sends. Its request's
     // audio delivery was the provisional AAC plan, which a prepared source
     // copy (or a prepared TrueHD copy) replaces.
@@ -276,15 +279,13 @@ fn sent_audio(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream
             }
         };
         // The master names this soundtrack by its recipe's stream
-        // (`split_copy_presentation`); the shared recipe was built for it.
-        audio.set_track(
-            recipe.audio_index.or(Some(shared.audio_index())),
-            language_of,
-        );
+        // (`split_copy_presentation`). Clients compare the description with
+        // their selection, so a companion is described as sent for it.
+        audio.set_track(companion_of.or(selected), selected, streams);
         return Some(audio);
     }
     if let Some(delivery) = recipe.audio_delivery.as_ref() {
-        return SentAudio::planned_from_delivery(delivery, recipe.audio_index, language_of);
+        return SentAudio::planned_from_delivery(delivery, selected, streams);
     }
     // Without a typed delivery an encoded recipe does not say what it makes
     // of the audio here; leave it out rather than guess.
@@ -299,7 +300,7 @@ fn sent_audio(rendition: &Rendition) -> Option<plurx_core::playback::sent_stream
     } else {
         SentAudio::action(Reading::planned(TrackAction::Copy))
     };
-    audio.set_track(recipe.audio_index, language_of);
+    audio.set_track(selected, None, streams);
     Some(audio)
 }
 

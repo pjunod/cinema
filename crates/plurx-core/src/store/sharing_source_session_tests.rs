@@ -541,10 +541,14 @@ async fn sharing_source_ingress_seal_retries_accounting_races_without_losing_clo
 
 #[tokio::test]
 async fn sharing_source_ingress_supersession_requires_a_current_replacement_heartbeat() {
-    use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+    use crate::cluster::timing::membership::{
+        NODE_REACHABLE_WINDOW_MS, SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+    };
     use crate::sharing_ingress_custody::IngressRegistration;
     use crate::store::sharing_source_ingress_custody::SourceCustodyWrite;
 
+    // Heartbeat ages are measured to the exact bound, never on runner load.
+    let _clock = super::super::sharing::LogicalClock::install();
     let store = SqliteStore::open_in_memory().expect("actual Store");
     let (grant, credential) = setup(&store).await;
     install_fixture_ingress_context(&store).await;
@@ -609,7 +613,6 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
         .await
         .expect("read")
         .expect("held ledger");
-    let observed = now_ms().expect("heartbeat clock");
     let old_boot = format!("sharing_ingress_boot_v1:{}", first.boot_id);
     let replacement = format!("sharing_ingress_boot_v1:{}", Uuid::new_v4());
     for (case, age, marker_delta, marker, retain_old, should_apply) in [
@@ -632,9 +635,27 @@ async fn sharing_source_ingress_supersession_requires_a_current_replacement_hear
             false,
             false,
         ),
-        ("fresh replacement", 0, 0, Some(&replacement), false, true),
+        (
+            "clock running ahead",
+            // Past the bound by more than the clock reads of one write.
+            -(SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS + 1_000),
+            0,
+            Some(&replacement),
+            false,
+            false,
+        ),
+        // The write samples its clock before it commits, so a member's next
+        // heartbeat can land first with a later stamp.
+        (
+            "fresh replacement committed after the write's clock sample",
+            -SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+            0,
+            Some(&replacement),
+            false,
+            true,
+        ),
     ] {
-        let node_time = observed - age;
+        let node_time = now_ms().expect("heartbeat clock") - age;
         let marker_time = node_time + marker_delta;
         let mut heartbeat = vec![
             ("UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![node_time.into()]),
@@ -3402,7 +3423,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             panic!("current authority")
         };
         assert!(store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("current preactivation permission"));
         assert_eq!(
@@ -3427,7 +3448,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             None
         );
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("changed witness refusal"));
         store
@@ -3438,21 +3459,21 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             .await
             .expect("restore exact file evidence");
         assert!(store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("exact witness"));
         let resource = format!("session:{}", binding.incarnation_id);
         store.sharing_txn(vec![("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES($1,'foreign-node',7,9,1,1)".into(),vec![resource.clone().into()])])
             .await.expect("foreign retained physical lineage");
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("foreign lease refuses preparation"));
         assert_eq!(count(&store, "job_leases").await, 1);
         store.sharing_txn(vec![("DELETE FROM job_leases WHERE resource=$1".into(),vec![resource.into()]),("UPDATE media_session_requests SET request_fingerprint=$1 WHERE incarnation_id=$2".into(),vec!["e".repeat(64).into(),binding.incarnation_id.into()])])
             .await.expect("request lineage corruption");
         assert!(!store
-            .authorize_source_index_preparation(&authority)
+            .authorize_source_media_preparation(&authority)
             .await
             .expect("foreign fingerprint refuses"));
         assert_eq!(count(&store, "media_sessions").await, 0);
@@ -3466,7 +3487,7 @@ async fn sharing_source_index_permission_and_bounded_evidence_preserve_lineage()
             .expect("actual schema fault");
         assert!(
             store
-                .authorize_source_index_preparation(&authority)
+                .authorize_source_media_preparation(&authority)
                 .await
                 .is_err(),
             "genuine database failure must not become an authority refusal"

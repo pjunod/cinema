@@ -228,23 +228,29 @@ release-build, and container checks run as parallel jobs only when the diff can
 affect their contracts. Ready pull requests run the unit suite in the fast Rust
 lane. After the current-head and base gate passes, it publishes the PR gate
 badge; the PR lint badge updates when that PR also ran the Rust lane. Coverage
-comes from an explicitly enrolled full Forgejo promotion. Set
-`measure_coverage=true` when dispatching [ci.yml](../.forgejo/workflows/ci.yml)
-on the promotion head with its PR, head and base fields. The bounded coverage
+comes from an explicitly enrolled full Forgejo run on `main`. First dispatch
+[sharing-restart-native.yml](../.forgejo/workflows/sharing-restart-native.yml)
+on `main`, then at once dispatch
+[ci.yml](../.forgejo/workflows/ci.yml) at the same commit with
+`measure_coverage=true` and that commit as `coverage_main_sha`. The coverage
+report fails unless the native run has passed by then. An unmerged
+promotion head cannot be measured, because the native run is admitted only
+from `main`. The bounded coverage
 job replaces the usual workspace unit invocation and VOD restart tests in
-that run and covers the ignored sharing and remaining augmented suites. The
+that run and covers the ignored sharing suites, except the daemon restart test
+that the native run supplies, and the remaining augmented suites. The
 existing Store shards, schema lineage and daemon test jobs contribute their
 own profiles. The final job unions executable and hit lines across those
 reports. Formatting, Clippy, doctests and ordinary requested PR tests keep
 their normal build flags.
 
 The coverage job retains its line report and receipt as Forgejo artifacts.
-After merge, [coverage.yml](../.forgejo/workflows/coverage.yml) checks the
-qualification run, the artifact's originating job and the landed Git tree.
+After the run succeeds, dispatch [coverage.yml](../.forgejo/workflows/coverage.yml)
+on `main` with its Forgejo API ID as `main_run_id`. It checks the run, the
+artifact's originating job and the landed Git tree without running Rust tests.
 Only a complete matching report updates Forgejo's dated badge. The
-[build status page](ci/BUILD-STATUS.md) uses the mirrored GitHub SVG. A merge without matching evidence keeps the
-previous measurement date. Manually dispatch `coverage.yml` on current
-`main` to retry publication without running Rust tests.
+[build status page](ci/BUILD-STATUS.md) uses the mirrored GitHub SVG. Without a new measured run, the badge keeps the
+previous measurement date.
 [CI_TEST_OVERHAUL_PLAN.md](ci/CI_TEST_OVERHAUL_PLAN.md)
 records the measured failure history and the remaining suite-splitting,
 invalidation, rebase-evidence, and telemetry milestones.

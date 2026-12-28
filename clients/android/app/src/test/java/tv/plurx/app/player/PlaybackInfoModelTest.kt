@@ -259,6 +259,47 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun theFindingIsDrawnForLibraryPlaybackOnlyAndNeverAsAnEmptyRow() {
+        val sentence = "Frames keep dropping during playback"
+        SessionKind.entries.forEach { kind ->
+            val applies = kind in PlaybackInfoFieldsById.getValue("finding").appliesTo
+            for (finding in listOf(null, FrameDropReading(lowerQualityOffered = false), FrameDropReading(lowerQualityOffered = true))) {
+                val info = buildPlaybackInfo(rich.copy(kind = kind, finding = finding))
+                val name = "${kind.name} $finding"
+                val drawn = applies && finding != null
+                val topics = info.pages.first().groups.single().lines.filterIsInstance<InfoLine.Topic>()
+                assertEquals(name, if (drawn) listOf(sentence) else emptyList<String>(), topics.mapNotNull { it.finding })
+                // Televisions keep the line on every kind it applies to, found or not.
+                assertEquals(name, if (applies) listOf("Playback health") else emptyList(), topics.filter { it.findingSpace != null }.map { it.title })
+                val leads = info.pages.flatMap { page -> page.groups.mapIndexedNotNull { g, group -> group.lead?.let { Triple(page.page, g, it) } } }
+                assertEquals(name, if (drawn) listOf(InfoPage.Health to 0) else emptyList<Any>(), leads.map { it.first to it.second })
+                leads.forEach { (_, _, lead) ->
+                    assertEquals(name, "$sentence.", lead.text)
+                    assertEquals(name, finding?.suggestion, lead.note)
+                }
+                assertEquals(name, drawn, "Playback finding" in info.report)
+            }
+        }
+        // Original quality, sent as stored: where the suggestion helps most.
+        val original = buildPlaybackInfo(rich.copy(kind = SessionKind.DirectPlay, finding = FrameDropReading(lowerQualityOffered = true)))
+        assertTrue("Playback finding: $sentence. (Try a lower quality.)" in original.report)
+    }
+
+    @Test
+    fun theHealthRowIsSpokenAsOnePhrase() {
+        fun phrase(details: PlaybackInfoDetails) = topicPhrase(
+            buildPlaybackInfo(details).pages.first().groups.single().lines.filterIsInstance<InfoLine.Topic>().single { it.title == "Playback health" },
+        )
+        val dropping = rich.copy(clientLoadedSeconds = 28.4, stalls = 0, finding = FrameDropReading(lowerQualityOffered = true))
+        assertEquals("Playback health, 28.4 seconds buffered, 0 interruptions, warning, frames keep dropping during playback", phrase(dropping))
+        assertEquals("Playback health, 28.4 seconds buffered, 0 interruptions", phrase(dropping.copy(finding = null)))
+        assertEquals(
+            "Playback health, warning, buffering, 0.0 seconds buffered, 1 interruption, warning, frames keep dropping during playback",
+            phrase(dropping.copy(phase = InfoPhase.Buffering, clientLoadedSeconds = 0.0, stalls = 1)),
+        )
+    }
+
+    @Test
     fun dataAvailabilityListsWhatIsMissingAndWhy() {
         val transcode = buildPlaybackInfo(rich.copy(reasons = emptyList()))
         assertNull("no sentence without the server's reason", transcode.reason)
@@ -282,6 +323,8 @@ class PlaybackInfoModelTest {
                 val expected = field.label !in drawn && (field.id != "dv_refit" || rich.source?.range?.startsWith("dolby") == true)
                 assertEquals(field.id, expected, transcode.dataAvailability.any { it.first == field.label })
             }
+        // The finding is a sentence: without one, nothing is missing.
+        assertFalse(transcode.dataAvailability.any { it.first == "Playback finding" })
         val dolby = buildPlaybackInfo(rich.copy(source = rich.source?.copy(range = "dolby_vision", dolbyVisionProfile = 8)))
         assertTrue(dolby.dataAvailability.any { it.first == "F+ curves" })
         // A copy or encode with no description of what is sent says why its
@@ -474,6 +517,32 @@ class PlaybackInfoModelTest {
         val unknownAudio = unknown.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().firstOrNull { it.title == "Audio" }
         assertNull("no reading, no row", unknownAudio)
         assertFalse(unknown.strip.map { it.text }.toString(), unknown.strip.any { "TrueHD" in it.text || "English" in it.text })
+    }
+
+    @Test
+    fun aCopiedSiblingIsWhatIsSentWithItsObjectAudio() {
+        fun lines(json: String): Map<String, InfoLine.Compare> {
+            val details = PlaybackInfoDetails(
+                kind = SessionKind.DirectStream, title = "Fixture", phase = InfoPhase.Playing,
+                sourceAudio = SourceAudioTrack(index = 0, codec = "truehd", channels = 8, bitrateBps = 4_000_000, language = "eng", objectAudio = "truehd_atmos"),
+                sentStream = SentStream.fromJson(kotlinx.serialization.json.Json.parseToJsonElement(
+                    """{"session":{"kind":"hls","id":"s"},"audio":$json}""")),
+            )
+            return audioComparison(details)!!.group!!.lines.filterIsInstance<InfoLine.Compare>().associateBy { it.label }
+        }
+        fun value(v: String) = """{"value":$v,"basis":"planned"}"""
+        // The film's own Atmos E-AC-3, sent in place of the selected TrueHD.
+        val sibling = lines("""{"action":${value("\"copy\"")},"source_index":${value("0")},"codec":${value("\"eac3\"")},"channels":${value("6")},"object_audio":${value("\"eac3_joc\"")}}""")
+        assertEquals("5.1", sibling.getValue("Channels").sent)
+        assertTrue(sibling.getValue("Codec").changed)
+        assertEquals("Dolby Atmos", sibling.getValue("Object audio").sent)
+        assertFalse(sibling.getValue("Object audio").changed)
+        assertNull("the TrueHD's bitrate is not the sibling's", sibling.getValue("Bitrate").sent)
+        // An encode of an Atmos track carries no objects.
+        val encode = lines("""{"action":${value("\"encode\"")},"source_index":${value("0")},"codec":${value("\"eac3\"")},"channels":${value("6")}}""")
+        assertEquals("Not carried", encode.getValue("Object audio").sent)
+        // A copy of the selected track keeps the source's values.
+        assertEquals("7.1", lines("""{"action":${value("\"copy\"")},"source_index":${value("0")}}""").getValue("Channels").sent)
     }
 
     @Test

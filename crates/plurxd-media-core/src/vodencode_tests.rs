@@ -1027,11 +1027,12 @@ async fn sent_stream_names_the_split_default_soundtrack_from_its_own_recipe() {
     };
     let english = child("soundtrack-eng", 1, &encoded).await;
     let french = child("soundtrack-fre", 0, &copied).await;
-    for (session, requested, expected) in [
+    for (session, requested, companion, expected) in [
         (
             // Nothing requested: the master's default is the first soundtrack.
             "split-default",
             None,
+            false,
             serde_json::json!({
                 "action": planned("encode".into()),
                 "source_index": planned(1.into()),
@@ -1046,9 +1047,25 @@ async fn sent_stream_names_the_split_default_soundtrack_from_its_own_recipe() {
             // the provisional AAC plan is not what it sends.
             "split-requested",
             Some(0),
+            false,
             serde_json::json!({
                 "action": planned("copy".into()),
                 "source_index": planned(0.into()),
+                "language": planned("fre".into()),
+            }),
+        ),
+        (
+            // English requested beside an encoded picture, and its verified
+            // French-tagged sibling copied: described for the request, with
+            // what is really sent.
+            "companion",
+            Some(1),
+            true,
+            serde_json::json!({
+                "action": planned("copy".into()),
+                "source_index": planned(1.into()),
+                "codec": planned("ac3".into()),
+                "channels": planned(6.into()),
                 "language": planned("fre".into()),
             }),
         ),
@@ -1062,7 +1079,25 @@ async fn sent_stream_names_the_split_default_soundtrack_from_its_own_recipe() {
             let mut sessions = serve.shared.sessions.lock().await;
             let parent = sessions.get_mut(session).expect("parent fixture");
             parent.requested_audio_index = requested;
-            for soundtrack in [&english, &french] {
+            let soundtracks = if companion {
+                parent.vod_copy_layout =
+                    Some(plurx_core::transcode::VodCopyLayout::EncodedCompanionV1 {
+                        producer_id: "a".repeat(64),
+                        video_rendition_id: "b".repeat(64),
+                        video_init_id: "c".repeat(64),
+                        soundtrack: plurx_core::transcode::VodSoundtrackIdentity {
+                            source_index: 0,
+                            rendition_id: "d".repeat(64),
+                            init_id: "e".repeat(64),
+                            source_copy: true,
+                            prepared_truehd: None,
+                        },
+                    });
+                vec![&french]
+            } else {
+                vec![&english, &french]
+            };
+            for soundtrack in soundtracks {
                 parent.children.push(ParentMediaReader {
                     versioned_family: true,
                     companion_bootstrap: false,

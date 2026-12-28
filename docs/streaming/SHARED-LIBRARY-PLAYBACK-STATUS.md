@@ -22,7 +22,9 @@ owned abandonment, and startup clocks and retries across the relay. Main
 HDR and queued-analysis custody repairs from #1475–#1478.
 
 S5's Source-owned caption windows and the fixture Start503 landed in
-[#1490](SHARED-SUBTITLE-CUSTODY-AND-START-503.md). S1–S3, S8 and S9 remain A1 work. Native Apple/Android startup headers
+[#1490](SHARED-SUBTITLE-CUSTODY-AND-START-503.md). S1–S3, S8 and S9 remain A1 work, except that the
+Source's whole-file cold index (part of S1) was deleted on 2026-12-25: every
+shared video copy, Windows included, is the growing copy. Native Apple/Android startup headers
 require a client release. RX-ring sizing is built in the host baseline
 (2026-11-12) and was applied on 2026-11-13 with the persistent rule included
 in every installed kernel boot image. Post-reboot and physical playback

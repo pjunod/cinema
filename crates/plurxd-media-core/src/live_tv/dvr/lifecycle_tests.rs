@@ -470,3 +470,155 @@ async fn recovery_records_worker_loss_once_and_keeps_attempts_when_storage_is_un
         .expect("authority lookup")
         .is_none());
 }
+
+/// Every node runs the recordings sweep. Two nodes sweeping at once make one
+/// library, and one finished recording is one library request however many
+/// nodes ask for it.
+#[tokio::test]
+async fn two_nodes_sweeping_one_recording_ask_for_it_once() {
+    use plurx_core::store::background_jobs_library::{
+        LibraryWorkInput, LibraryWorkQuery, NewLibraryWork,
+    };
+    use plurx_core::store::keys;
+
+    let f = Fixture::new().await;
+    let store = Arc::clone(&f.manager.store);
+    let root = f.root.path().join("dvr");
+    std::fs::create_dir_all(&root).expect("DVR root");
+    let path = root.join("programme.ts");
+    std::fs::write(&path, b"recorded").expect("finished file");
+    for (key, value) in [
+        (keys::DVR_ENABLED, "1"),
+        (keys::DVR_ROOT, root.to_str().expect("utf-8 root")),
+    ] {
+        store.put_setting(key, value).await.expect("DVR setting");
+    }
+    let now = crate::live_tv::unix_seconds();
+    f.rule(DvrKeepMode::All, 0).await;
+    let mut row = f.row("finished", now - 120, DvrState::Done);
+    row.path = Some(path.to_string_lossy().into_owned());
+    row.finished_at_ms = Some(now * 1_000);
+    f.insert(&row).await;
+
+    let applied = AppliedView::authority(Arc::clone(&store));
+    let queue_scan = |library_id, path, interval: std::time::Duration| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .offer_library_work(
+                    NewLibraryWork {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        library_id,
+                        input: LibraryWorkInput::Targeted {
+                            path,
+                            ids: None,
+                            book: None,
+                            correlation_id: None,
+                            source: Some("dvr".to_owned()),
+                        },
+                        now_ms: now * 1_000,
+                    },
+                    i64::try_from(interval.as_millis()).expect("interval"),
+                )
+                .await
+                .map(|_| ())
+                .map_err(TargetError::Store)
+        }
+    };
+    // Both nodes find no library: the unique name lets one create it, and the
+    // other finds it on its next sweep.
+    let (one, two) = tokio::join!(
+        sweep_recordings_library(store.as_ref(), &applied, &queue_scan),
+        sweep_recordings_library(store.as_ref(), &applied, &queue_scan),
+    );
+    assert!(one.is_ok() || two.is_ok(), "{one:?} {two:?}");
+    for _node in ["node-a", "node-b"] {
+        sweep_recordings_library(store.as_ref(), &applied, &queue_scan)
+            .await
+            .expect("later sweep");
+    }
+    assert_eq!(store.list_libraries().await.expect("libraries").len(), 1);
+    let pending = store
+        .library_work_requests(LibraryWorkQuery {
+            pending_only: true,
+            limit: 256,
+            ..Default::default()
+        })
+        .await
+        .expect("requests");
+    assert_eq!(pending.len(), 1, "one recording is one standing request");
+}
+
+/// A recording the scanner cannot place is asked for ever less often: the
+/// sweep passes an interval that grows with the time since it finished.
+#[tokio::test]
+async fn an_unlinked_recording_is_asked_for_less_often_as_it_ages() {
+    use plurx_core::store::keys;
+
+    let f = Fixture::new().await;
+    let store = Arc::clone(&f.manager.store);
+    let root = f.root.path().join("dvr");
+    std::fs::create_dir_all(&root).expect("DVR root");
+    for (key, value) in [
+        (keys::DVR_ENABLED, "1"),
+        (keys::DVR_ROOT, root.to_str().expect("utf-8 root")),
+    ] {
+        store.put_setting(key, value).await.expect("DVR setting");
+    }
+    f.rule(DvrKeepMode::All, 0).await;
+    let now = crate::live_tv::unix_seconds();
+    for (id, age_s) in [
+        ("fresh", 10),
+        ("hours", 2 * 3600),
+        ("old", 23 * 3600),
+        ("expired", UNLINKED_SCAN_WINDOW_S + 60),
+    ] {
+        let path = root.join(format!("{id}.ts"));
+        std::fs::write(&path, b"recorded").expect("finished file");
+        let mut row = f.row(id, now - age_s - 120, DvrState::Done);
+        row.path = Some(path.to_string_lossy().into_owned());
+        row.finished_at_ms = Some((now - age_s) * 1_000);
+        f.insert(&row).await;
+    }
+    let offered = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    sweep_recordings_library(
+        store.as_ref(),
+        &AppliedView::authority(Arc::clone(&store)),
+        &|_, path: PathBuf, interval| {
+            let name = path
+                .file_stem()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned();
+            offered
+                .lock()
+                .expect("offers")
+                .insert(name, interval.as_secs());
+            std::future::ready(Ok(()))
+        },
+    )
+    .await
+    .expect("sweep");
+    let offered = offered.into_inner().expect("offers");
+    assert_eq!(offered.len(), 3, "{offered:?}");
+    assert_eq!(offered["fresh"], 60);
+    // The sweep reads its own clock, so allow the seconds this test took.
+    assert!((1_800..1_860).contains(&offered["hours"]), "{offered:?}");
+    assert_eq!(offered["old"], 3_600);
+
+    // The whole window, swept once a minute as the cluster does: a request
+    // stands for its interval, so 1,440 sweeps make a few dozen requests.
+    let mut requests = 0;
+    let mut last = None;
+    for age_s in (60..UNLINKED_SCAN_WINDOW_S).step_by(60) {
+        let interval = i64::try_from(unlinked_scan_interval(age_s).as_secs()).expect("interval");
+        if last.is_none_or(|last| age_s - last >= interval) {
+            requests += 1;
+            last = Some(age_s);
+        }
+    }
+    assert!(
+        (30..=50).contains(&requests),
+        "{requests} requests in a day"
+    );
+}

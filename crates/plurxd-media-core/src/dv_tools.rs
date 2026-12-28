@@ -63,7 +63,9 @@ pub struct ToolSet {
 /// pooling, statistics and resume rules (`refit_mode.h`) and the composition
 /// it measures (`refit_compose.h`). Bump it whenever either changes what a
 /// run prints; [`REFIT_MODE_SOURCES`] makes a change to them fail a test
-/// until it is bumped and re-pinned.
+/// until it is bumped and re-pinned. Bump it too when the rule that pairs the
+/// two layers changes, there or in `segment_decode_render.c`: a stored pass
+/// names only this version as the rule it proved a title's pairing under.
 pub const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// Source hash reviewed for [`REFIT_MODE_VERSION`], computed over
 /// `refit_mode.h`, `refit_compose.h`, then `refit_picture.h`. The v3 mapping cross-check
@@ -190,6 +192,14 @@ pub(crate) const TITLE_SCANNER_PREDECESSORS: &[&str] = &[
     // (`84523fa5…` on amd64), so the digest is unchanged and binding at
     // generation 4 keeps each title's revision without a reread.
 ];
+/// [`TITLE_SCANNER_PREDECESSORS`] as the store's carry-forward takes it. Every
+/// caller that may rotate a title to this scanner carries these first.
+pub fn title_scanner_predecessors() -> Vec<String> {
+    TITLE_SCANNER_PREDECESSORS
+        .iter()
+        .map(|digest| (*digest).to_owned())
+        .collect()
+}
 /// One sha256 per generation, oldest first, of the scanner's whole input:
 /// `scan_title.c` and every local header it compiles in (`m7_title_census.h`,
 /// `coded_au.h`, `m7_limits.h`, `movie_source_io.h`, `title_constants.h`),

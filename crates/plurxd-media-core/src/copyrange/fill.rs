@@ -79,6 +79,8 @@ fn failure(reason: String) -> CopyGapFillError {
         | "copy_fill_landed_late"
         // The muxer wrote a second init: the decoder contract changed.
         | "copy_init_contract_changed"
+        // The head needs more of the file than the census may read.
+        | "copy_head_source_ceiling"
         // The source's fragments outgrow the copy's in-memory pairing hold.
         | "copy_range_input_limit"
         // The child's output pipes fell out of step: its protocol, not this
@@ -115,6 +117,7 @@ struct FillBatch<'a> {
     seek_bootstrap: &'a SourceSeekBootstrap,
     wanted_ms: i64,
     max_rows: usize,
+    raw_init: Option<Arc<Init>>,
     init: Option<Arc<Init>>,
     rows: Vec<IndexRow>,
     row_inspections: Vec<CopyRowInspection>,
@@ -123,7 +126,12 @@ impl FillBatch<'_> {
     fn apply(&mut self, events: Vec<CopyMuxEvent>) -> Result<(), String> {
         for event in events {
             match event {
-                CopyMuxEvent::Init { canonical, .. } => {
+                CopyMuxEvent::Init {
+                    raw_canonical,
+                    canonical,
+                    ..
+                } => {
+                    self.raw_init = Some(raw_canonical);
                     if self.init.replace(canonical).is_some() {
                         return Err("copy_init_contract_changed".into());
                     }
@@ -299,6 +307,7 @@ where
         seek_bootstrap: &seek_bootstrap,
         wanted_ms,
         max_rows: fill.max_rows,
+        raw_init: None,
         init: None,
         rows: Vec::new(),
         row_inspections: Vec::new(),
@@ -374,11 +383,13 @@ where
         FillEnd::NextObservedRow | FillEnd::Yielded => (false, None),
     };
     let FillBatch {
+        raw_init,
         init,
         rows,
         row_inspections,
         ..
     } = batch;
+    let raw_init = raw_init.ok_or_else(|| Failed("copy_init_missing".into()))?;
     let init = init.ok_or_else(|| Failed("copy_init_missing".into()))?;
     let first = rows
         .first()
@@ -391,6 +402,7 @@ where
     }
     let begins_title = first == fill.canonical_title_start;
     Ok(AnalysisCopyRows {
+        raw_init,
         init,
         source_origin: census.first_dts,
         canonical_title_start: fill.canonical_title_start,
@@ -399,6 +411,7 @@ where
         inspection,
         row_inspections,
         promotion: contract.promotion().clone(),
+        retains_parameter_sets: video.retains_hevc_parameter_sets(),
     })
 }
 

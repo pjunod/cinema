@@ -769,6 +769,7 @@ fn journal_keeps_unknown_peak_without_an_exact_rolling_copy_extinction() {
         let live = LiveOwner {
             id: owner,
             extinct_copies: &storage.live_extinct_copies.clone(),
+            ended: &storage.ended_obligations,
         };
         let tx = storage.connection.transaction().unwrap();
         let result = check_memory_claim_combination(&tx, live, incoming);

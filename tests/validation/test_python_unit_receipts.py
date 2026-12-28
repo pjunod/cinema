@@ -96,6 +96,37 @@ class PythonReceiptCase(unittest.TestCase):
         self.assertEqual(events, ["bad", "new"])
         self.assertEqual(state["passes"]["validation:good"], old)
 
+    def test_a_failed_run_ends_by_naming_the_failed_tests(self):
+        """A first-suite failure is not left above the second suite's `OK`."""
+        class Parts(unittest.TestCase):
+            def test_parts(self):
+                for part in range(3):
+                    with self.subTest(part=part):
+                        self.fail("each part")
+
+            @unittest.expectedFailure
+            def test_surprise(self):
+                pass
+
+        def last_line(validation, operations):
+            output = io.StringIO()
+            with tempfile.TemporaryDirectory() as root, \
+                    patch("sys.stderr", new=output), patch("sys.stdout", new=output):
+                receipts.execute(journal(), Path(root) / "receipt.json",
+                                 {"validation": validation, "operations": operations})
+            return output.getvalue().rstrip().rpartition("\n")[2]
+
+        self.assertEqual(last_line([Fake("bad", [], "fail"), Fake("good", [])], [Fake("ops", [])]),
+                         "Python units failed: 1: validation:bad")
+        parts, surprise = Parts("test_parts"), Parts("test_surprise")
+        self.assertEqual(last_line([parts, surprise], [Fake("unreviewed", [], "skip")]),
+                         "Python units failed: 3: operations:unreviewed, "
+                         f"validation:{parts.id()}, validation:{surprise.id()}")
+        self.assertEqual(last_line([Fake(f"bad{n}", [], "fail") for n in range(7)], [Fake("ops", [])]),
+                         "Python units failed: 7: validation:bad0, validation:bad1, validation:bad2, "
+                         "validation:bad3, validation:bad4 and 2 more")
+        self.assertNotIn("Python units failed", last_line([Fake("good", [])], [Fake("ops", [])]))
+
     def test_current_applicability_rejects_changed_bodies_and_retains_bound_candidates(self):
         """ONE fake-source control; never execute the repository test inventory."""
         import hashlib
@@ -473,6 +504,41 @@ class Case(unittest.TestCase):
             "operations": [Fake("ops", events)]}), 1)
         self.assertNotIn("validation:skip", state["passes"])
 
+    def test_only_a_skip_reviewed_for_the_ci_image_is_not_a_failure(self):
+        """An effort run failed with 2616 tests run, none failed and one reviewed skip."""
+        self.assertIn("operations:test_dv_two_track_reader.TwoTrackReader.test_transport_stream",
+                      receipts.reviewed_skips())
+        with patch.object(receipts, "reviewed_skips", return_value={"operations:meant"}):
+            for validation, operations, expected in (
+                    ("pass", "skip", 0),   # reviewed
+                    ("skip", "skip", 1),   # the validation skip of the same name is not
+                    ("fail", "skip", 1)):  # a reviewed skip hides no failure
+                with self.subTest(validation=validation):
+                    state, events = journal(), []
+                    suites = {"validation": [Fake("meant", events, validation)],
+                              "operations": [Fake("meant", events, operations)]}
+                    self.assertEqual(self.execute(state, suites), expected)
+                    # Never a pass, so the next run tries it again.
+                    self.assertNotIn("operations:meant", state["passes"])
+                    self.assertTrue(state["complete"])
+
+    def test_a_skip_of_the_numpy_control_fails_although_the_image_probe_expects_it(self):
+        from validation import selected_python_dependencies as dependencies
+
+        control = dependencies.CASE.split(":", 1)[1]
+        self.assertIn("operations:" + control, receipts.reviewed_skips())
+        for outcome, expected in (("skip", 1), ("pass", 0)):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root, \
+                    patch.object(receipts, "SourceApplicability"), \
+                    patch.object(receipts, "discover", side_effect={
+                        "validation": [Fake("val", [])], "operations": [Fake(control, [])]}.__getitem__), \
+                    patch.object(dependencies, "requirements_for_operations"), \
+                    patch.object(dependencies, "stage"), patch.object(dependencies, "verify_staged"), \
+                    patch.object(dependencies, "IsolatedRgb16Case", return_value=Fake(control, [], outcome)), \
+                    patch("sys.stderr", new=io.StringIO()), patch("sys.stdout", new=io.StringIO()):
+                state = {**journal(), "applicability_commit": COMMIT}
+                self.assertEqual(receipts.execute(state, Path(root) / "receipt.json"), expected)
+
     def test_isolation_corruption_and_incomplete_refuse(self):
         state = journal()
         state["complete"] = True
@@ -546,7 +612,9 @@ class Case(unittest.TestCase):
             def get(self, path):
                 return {"id": 7}
 
-            def pages(self, *args, **kwargs):
+            def pages(self, path, query=None):
+                # The unfiltered list takes the forge longer than the request timeout.
+                assert (path, query) == ("/pulls", {"state": "open", "head": "codex/fix"})
                 return self.pulls
         valid = {"number": 42, "head": {"ref": "codex/fix", "sha": COMMIT,
                                           "repo": {"id": 7}},
@@ -680,6 +748,120 @@ class Case(unittest.TestCase):
             with self.assertRaises(receipts.ReceiptError):
                 api.get(unsafe)
         self.assertEqual(len(calls), 1)
+
+    def scripted_api(self, *answers):
+        """A real client whose opener gives these answers, then repeats the last."""
+        api = receipts.API("https://forge.example.test/api/v1", "owner/repo", "fixture-token")
+        calls = []
+        class FakeOpener:
+            def open(self, request, timeout):
+                answer = answers[min(len(calls), len(answers) - 1)]
+                calls.append((request.full_url, timeout))
+                if isinstance(answer, Exception):
+                    raise answer
+                return io.BytesIO(answer)
+        api.opener = FakeOpener()
+        return api, calls
+
+    def test_one_slow_or_dropped_answer_does_not_refuse_the_job(self):
+        import http.client
+        import urllib.error
+        for failure in (TimeoutError("read timed out"), urllib.error.URLError(TimeoutError("connect timed out")),
+                        ConnectionResetError("reset"), http.client.RemoteDisconnected("closed"),
+                        http.client.IncompleteRead(b"partial")):
+            api, calls = self.scripted_api(failure, b'{"id":7}')
+            with self.subTest(failure=repr(failure)), patch("time.sleep") as pause, \
+                    patch("sys.stderr", new=io.StringIO()) as log:
+                self.assertEqual(api.get("", {"secret-query": "secret-value"}), {"id": 7})
+                self.assertEqual(log.getvalue(), f"{type(failure).__name__} at /api/v1/repos/owner/repo; "
+                                                 "asking again (2 of 3)\n")
+                self.assertEqual((len(calls), api.requests, pause.call_count), (2, 2, 1))
+
+    def test_a_retry_through_a_proxy_keeps_the_https_scheme(self):
+        import urllib.request
+        schemes = []
+        class Transport(urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                schemes.append(request.type)
+                raise TimeoutError("down")
+            def http_open(self, request):
+                schemes.append(request.type)
+                raise TimeoutError("down")
+        api = receipts.API("https://forge.example.test/api/v1", "owner/repo", "fixture-token")
+        api.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"https": "http://proxy.example.test:8080"}), Transport())
+        with patch("time.sleep"), patch.object(urllib.request, "proxy_bypass", return_value=False), \
+                self.assertRaisesRegex(receipts.ReceiptError, "TimeoutError"):
+            api.get("")
+        self.assertEqual(schemes, ["https"] * 3)
+
+    def test_a_short_body_is_asked_for_again(self):
+        class Short(io.BytesIO):
+            length = 4  # what http.client says is still missing
+        short = Short(b'{"id"')
+        api, _ = self.scripted_api(b"")
+        answers = iter([short, io.BytesIO(b'{"id":7}')])
+        api.opener.open = lambda request, timeout: next(answers)
+        with patch("time.sleep"):
+            self.assertEqual(api.get(""), {"id": 7})
+        self.assertEqual(api.requests, 2)
+
+    def test_answers_are_never_retried(self):
+        import ssl
+        import urllib.error
+        def status(code):
+            return urllib.error.HTTPError("https://forge.example.test", code, "reason", {}, io.BytesIO())
+        for answer in (status(403), status(404), status(429), status(500),
+                       urllib.error.URLError(ssl.SSLCertVerificationError("untrusted")),
+                       receipts.ReceiptError("Receipt API redirect refused"),
+                       b"x" * (receipts.MAX_BYTES + 1), b"not json"):
+            api, calls = self.scripted_api(answer, b"{}")
+            with self.subTest(answer=repr(answer)[:60]), patch("time.sleep") as pause:
+                with self.assertRaises((receipts.ReceiptError, ValueError)):
+                    api.get("")
+                self.assertEqual((len(calls), pause.call_count), (1, 0))
+
+    def test_retries_are_bounded_per_request_per_client_and_by_the_request_budget(self):
+        api, calls = self.scripted_api(TimeoutError("down"))
+        sent = []
+        with patch("time.sleep"):
+            for _ in range(5):
+                before = len(calls)
+                with self.assertRaisesRegex(receipts.ReceiptError, "TimeoutError at /repos/owner/repo"):
+                    api.get("")
+                sent.append(len(calls) - before)
+            self.assertEqual(sent, [3, 3, 3, 1, 1])
+            self.assertEqual(api.requests, len(calls))
+            api, calls = self.scripted_api(TimeoutError("down"))
+            api.requests = receipts.MAX_REQUESTS - 1
+            with self.assertRaisesRegex(receipts.ReceiptError, "TimeoutError"):
+                api.get("")
+            with self.assertRaisesRegex(receipts.ReceiptError, "budget exhausted"):
+                api.get("")
+        self.assertEqual(len(calls), 1)
+
+    def test_branch_tip_reads_one_encoded_branch(self):
+        api, calls = self.scripted_api(json.dumps({"name": "codex/a+b", "commit": {"id": OLD}}).encode())
+        self.assertEqual(receipts.branch_tip(api, "codex/a+b"), OLD)
+        self.assertEqual([url for url, _ in calls],
+                         ["https://forge.example.test/api/v1/repos/owner/repo/branches/codex%2Fa%2Bb"])
+        with self.assertRaisesRegex(receipts.ReceiptError, "another branch"):
+            receipts.branch_tip(api, "codex/other")
+        for unsafe in ("/branches/%2E%2E%2Fescape", "/branches/.%2E", "/branches/%2", "/branches/%zz", "/a?b"):
+            with self.subTest(path=unsafe), self.assertRaisesRegex(receipts.ReceiptError, "Unsafe API path"):
+                api.get(unsafe)
+        self.assertEqual(len(calls), 2)
+
+    def test_branch_tip_is_none_only_when_the_forge_says_it_is_missing(self):
+        class FakeAPI:
+            def __init__(self, status):
+                self.status = status
+            def get(self, path):
+                raise receipts.ReceiptHTTPError(self.status, path)
+        self.assertIsNone(receipts.branch_tip(FakeAPI(404), "codex/gone"))
+        for status in (401, 403, 500):
+            with self.subTest(status=status), self.assertRaises(receipts.ReceiptHTTPError):
+                receipts.branch_tip(FakeAPI(status), "codex/gone")
 
     def test_post_success_class_fixture_skip_is_not_silently_green(self):
         events, state = [], journal()
@@ -974,7 +1156,7 @@ class ReceiptHistoryCase(unittest.TestCase):
                     return io.BytesIO(json.dumps(body).encode())
             api = receipts.API("https://forge.example.test/api/v1", "owner/repo", "fixture-token")
             api.opener = Opener()
-            with self.subTest(failure=type(failure).__name__):
+            with self.subTest(failure=type(failure).__name__), patch("time.sleep"):
                 restored, log = self.restore(api)
                 self.assertEqual(restored, ok("test_b", 71, NEW))
                 self.assertIn(f"Run 70: journal not adopted — {type(failure).__name__} at "
