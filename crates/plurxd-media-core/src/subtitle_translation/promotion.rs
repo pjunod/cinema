@@ -25,7 +25,8 @@
 //!
 //! The hash runs inside the existing source arbiter, exactly like a read
 //! attestation ([`super::read_attestation::custodied_hash`]), on its own
-//! reserved lease slot. Playback pressure, a foreground read attestation
+//! reserved lease slot. Playback pressure, a viewer waiting for a job or an
+//! analysis on the same disk (captions on another title included), a foreground read attestation
 //! waiting for the node's hash lane, a demanded promotion waiting behind an
 //! undemanded one, and cancellation park its prefix in promotion's own
 //! parked prefixes, which other verifications never evict. Selection:
@@ -806,13 +807,19 @@ async fn start_next(worker: &LocalWorker<'_>) {
                 None => return,
             }
         };
-        // Playback holds this source: starting would only take the lease
-        // and park a few bytes.
+        // Playback holds this source, or a viewer waits for work that reads
+        // it: starting would only take the lease and park a few bytes.
+        let (file_id, now) = (chosen.0.file.id, crate::clock::clock_ms());
         let pressured = worker
             .store
-            .foreground_source_pressure(chosen.0.file.id, crate::clock::clock_ms())
+            .foreground_source_pressure(file_id, now)
             .await
-            .unwrap_or(true);
+            .unwrap_or(true)
+            || worker
+                .store
+                .viewer_waits_for_source(file_id, now)
+                .await
+                .unwrap_or(true);
         if !pressured {
             break chosen;
         }

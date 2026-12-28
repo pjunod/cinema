@@ -58,6 +58,11 @@ admitted as if it were not there.
 It alone may also read beside a stream in `refill` that was seen in the last
 15 s with more than its low mark buffered.
 
+**Subtitle promotion hash.** `subtitle-read-attest:<node>:63` reads a whole film
+after its captions started, so the finished track can be kept. Work nobody waits
+for yields to it. It stops, and does not start, while a viewer waits for a job
+or an analysis on the same disk, and resumes from where it stopped.
+
 The expanded lease catalog is forward-only. The origin/main binary at
 32fa rejects its rewritten pause/resume SQL during the exact
 source_arbitration_shape check; its managed-v6 and dispatch validators also

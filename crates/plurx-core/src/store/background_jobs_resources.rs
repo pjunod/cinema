@@ -334,20 +334,34 @@ fn scrub_read_blocks(resource: &str, now: &str) -> String {
         hungry_playback(resource, now),
     )
 }
-/// The preview sweep, in either class, gives way to [`viewer_demand`].
-fn is_sweep(owner: &BackgroundSourceOwner) -> bool {
-    matches!(owner, BackgroundSourceOwner::IdleReader { .. }) || is_scrub_read(owner)
+/// The read-preparation slot of the whole-file hash that makes a generated
+/// subtitle track durable. The other slots prove a source for a reader who is
+/// waiting; this one runs after the captions are already on screen.
+pub const SUBTITLE_PROMOTION_SLOT: u8 = 63;
+fn is_subtitle_promotion(owner: &BackgroundSourceOwner) -> bool {
+    matches!(owner, BackgroundSourceOwner::ReadAttestation { lease, .. }
+        if lease.resource.strip_prefix("subtitle-read-attest:")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .and_then(|(_, slot)| slot.parse::<u8>().ok()) == Some(SUBTITLE_PROMOTION_SLOT))
 }
-/// Whether [`viewer_demand`] stops this owner now. A sweep asks before each
-/// write that would let it read. A viewer who starts to wait after the answer
-/// is seen by the sweep's next look (`background_may_continue`), like one who
+/// Reads nobody waits for: the preview sweep, in either class, and the
+/// subtitle promotion hash. They give way to [`viewer_demand`]. The hash still
+/// displaces analysis and jobs that no viewer waits for.
+fn gives_way(owner: &BackgroundSourceOwner) -> bool {
+    matches!(owner, BackgroundSourceOwner::IdleReader { .. })
+        || is_scrub_read(owner)
+        || is_subtitle_promotion(owner)
+}
+/// Whether [`viewer_demand`] stops this owner now. Such a read asks before
+/// each write that would let it read. A viewer who starts to wait after the
+/// answer is seen by its next look (`background_may_continue`), like one who
 /// starts to wait after the write.
 async fn viewer_waits<T: QueueSql>(
     store: &T,
     owner: &BackgroundSourceOwner,
     body: &serde_json::Value,
 ) -> Result<bool, StoreError> {
-    if !is_sweep(owner) {
+    if !gives_way(owner) {
         return Ok(false);
     }
     let resources = background_owner_resources(owner);
@@ -670,7 +684,7 @@ pub(super) async fn background_may_continue<T: QueueSql>(
         "resource.resource_key",
         "json_extract($1,'$.now_ms')",
     );
-    let blocked = if is_sweep(&owner) {
+    let blocked = if gives_way(&owner) {
         format!("({blocked} OR {})", viewer_demand("resource.resource_key"))
     } else {
         blocked
@@ -771,6 +785,22 @@ pub(super) async fn foreground_pressure<T: QueueSql>(
         .map(|row| decode(row))
         .transpose()
         .map(|value| value.unwrap_or(false))
+}
+
+/// Whether a viewer waits for a job or an analysis that reads this file's
+/// source: [`viewer_demand`] for a read that has not taken its lease yet.
+pub(super) async fn viewer_waits_for_source<T: QueueSql>(
+    store: &T,
+    file_id: i64,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    if file_id <= 0 || now_ms < 0 {
+        return Err(StoreError::Task("invalid source demand query".into()));
+    }
+    let waits = viewer_demand("required.resource_key");
+    let rows = store.queue_sql(format!("SELECT 'true' AS result_json WHERE EXISTS(SELECT 1 FROM (SELECT resource_key FROM source_lease_file_resources WHERE file_id=json_extract($1,'$.file_id')) required WHERE required.resource_key LIKE 'source_io%' AND {waits})"),
+        encode(&serde_json::json!({"file_id":file_id,"now_ms":now_ms}))?,false,true).await?;
+    Ok(!rows.is_empty())
 }
 
 /// Canonical SQLite definitions, used by the replicated extension installer.
@@ -2938,6 +2968,53 @@ mod source_tests {
         assert!(!background_may_continue(&store, pictures, 1002)
             .await
             .expect("pictures authority"));
+    }
+    /// The hash that makes a finished track durable outranks background work,
+    /// so it must leave for a viewer: beside it, a caption job was claimed and
+    /// refused its bytes once a second for the whole film. A hash a reader
+    /// waits for keeps its rank.
+    #[tokio::test]
+    async fn the_subtitle_promotion_hash_leaves_for_a_waiting_viewer() {
+        let store = fixture();
+        set_readers(&store, 2);
+        let promotion = preparation(
+            &store,
+            &format!("subtitle-read-attest:worker:{SUBTITLE_PROMOTION_SLOT}"),
+        );
+        let reader = preparation(&store, "subtitle-read-attest:worker:0");
+        for owner in [&promotion, &reader] {
+            assert!(register_background_custody(&store, owner.clone(), 1000)
+                .await
+                .expect("admission")
+                .is_some());
+            assert!(background_may_continue(&store, owner.clone(), 1001)
+                .await
+                .expect("authority"));
+        }
+        assert!(!viewer_waits_for_source(&store, 1, 1001)
+            .await
+            .expect("demand"));
+        store.0.lock().expect("connection").execute_batch("INSERT INTO analysis_requests(request_id,state,updated_at_ms,file_id,component) VALUES('awaited','queued',1000,1,'fragment_index');
+            INSERT INTO background_job_waiters(request_scope,request_id,state,job_id,deadline_ms) VALUES('playback-analysis','viewer','pending','awaited',5000);").expect("awaited analysis");
+        assert!(viewer_waits_for_source(&store, 1, 1002)
+            .await
+            .expect("demand"));
+        assert!(!background_may_continue(&store, promotion.clone(), 1002)
+            .await
+            .expect("promotion authority"));
+        assert!(claim_background_service(&store, promotion.clone(), 1002)
+            .await
+            .expect("promotion service")
+            .is_none());
+        assert!(background_may_continue(&store, reader, 1002)
+            .await
+            .expect("reader authority"));
+        assert!(!viewer_waits_for_source(&store, 1, 5001)
+            .await
+            .expect("demand"));
+        assert!(background_may_continue(&store, promotion, 5001)
+            .await
+            .expect("promotion authority"));
     }
     /// A viewer waits for an analysis that still has to start. Neither sweep
     /// class may keep it from the source, even below the reader limit.

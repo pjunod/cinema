@@ -4757,6 +4757,9 @@ pub trait BackgroundJobStore: Send + Sync {
         token: super::background_jobs_resources::ForegroundSourceToken,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// Whether a viewer waits for a job or an analysis that reads the disk
+    /// this file is on, for work that would outrank it there.
+    async fn viewer_waits_for_source(&self, file_id: i64, now_ms: i64) -> Result<bool, StoreError>;
     async fn foreground_source_pressure(
         &self,
         file_id: i64,
@@ -8131,6 +8134,9 @@ LIMIT 1
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::background_jobs_resources::release_foreground(self, token, now_ms).await
+    }
+    async fn viewer_waits_for_source(&self, file_id: i64, now_ms: i64) -> Result<bool, StoreError> {
+        super::background_jobs_resources::viewer_waits_for_source(self, file_id, now_ms).await
     }
     async fn foreground_source_pressure(
         &self,

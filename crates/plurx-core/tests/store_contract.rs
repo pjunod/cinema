@@ -1022,6 +1022,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "project_foreground_source",
     "release_foreground_source",
     "foreground_source_pressure",
+    "viewer_waits_for_source",
     "list_foreground_source_owners",
     "resolve_foreground_source",
     "reap_expired_source_leases",
@@ -24440,7 +24441,11 @@ fn contract_inventory_matches_every_store_method() {
     // BACKGROUND_JOB_METHODS, covered on both backends by
     // reader_turns::a_plays_copy_index_gets_the_next_reader_on_every_backend.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 724, "review the Store method count");
+    // 724 -> 725: `viewer_waits_for_source` says whether a viewer waits for work
+    // that reads a file's disk, so the subtitle promotion hash does not start
+    // beside it. Named in BACKGROUND_JOB_METHODS, covered on both backends by
+    // claim_local_verdict.rs. No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 725, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

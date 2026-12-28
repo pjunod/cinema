@@ -4,7 +4,7 @@
 Since 2026-12-27 the Linux image carries the Vulkan engine
 ([MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md)) and two of three nodes run speech
 on their GPU (§7.6). The first caption is not faster yet: other work was in its
-way (§10). The built engines were also measured outside the daemon on two Intel
+way, and the last of it found is fixed but not measured (§10). The built engines were also measured outside the daemon on two Intel
 iGPUs and one Apple GPU (§7.3–§7.5), with the Linux write confinement on one of
 the Intel hosts (§9). · **Effort:** E-26E588CD7F
 Extends [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) §3.4 ("GPU: a Vulkan
@@ -620,6 +620,21 @@ file limit and the shader cache were checked on Iris Xe through a harness
   17.8 MB, and the daemon kept at most 4 MiB. It now reads the log as it
   arrives and keeps only running totals. On three titles that had failed, the
   same decode ends cleanly with the clock within one sample.
+- **The hash that follows a captioned title shut every other title out.** Once
+  a title has its first captions, the daemon hashes the whole film so the
+  finished track can be kept. That hash runs under the read-preparation class,
+  which outranks jobs, although nobody waits for it. Until it ended, each caption job
+  on the same disk was claimed, refused its bytes and claimed again a second
+  later. Measured on the build with the fixes above (2026-12-28, nobody
+  watching, a 77 Mb/s film): the next title's first caption took 121 s, 108 s
+  of it this. The first title of that run took 18.5 s: 0.6 s to the claim,
+  7.4 s preparation, 3.6 s decode and 6.8 s inference. The hash now stops
+  within its next look, keeping what it has read, while a viewer waits for a
+  job or an analysis on its disk. A finish that settles without progress also
+  waits five seconds, not one, before the next try.
+- **TrueHD works on the cluster.** The same run captioned three TrueHD titles, with decodes of
+  3.3–3.7 s. One earlier decode of one of them hit its 120 s limit with no
+  viewer waiting; a repeat took 3.3 s, and the cause is not known.
 - **Open: some DTS titles are refused** (`source_clock_unsupported`). In one of
   them the container's timestamps wander up to 77 samples (4.8 ms) from the
   sample clock, against an allowance of 33 (2 ms), without drifting.

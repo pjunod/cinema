@@ -1302,7 +1302,8 @@ pub async fn worker_pass(
 pub enum FinishPass {
     /// Nothing to finish.
     Idle,
-    /// A finish waits for a viewer's job, a disk reader or capacity.
+    /// A finish waits for a viewer's job, a disk reader or capacity, or gave
+    /// one up before it made progress.
     Blocked,
     /// A finish ran, or its state changed.
     Ran,
@@ -1515,7 +1516,13 @@ async fn finish_on_heavy_turn(
         return Ok(FinishPass::Blocked);
     }
     tracing::info!(job_id = %job.id, outcome = ?ran, "requested subtitle finish ran on its heavy turn");
-    Ok(FinishPass::Ran)
+    // A finish that settled without a range gave its turn or its reader up:
+    // the next try a second later would only claim and give up again.
+    Ok(if ran == Ran::Progressed {
+        FinishPass::Ran
+    } else {
+        FinishPass::Blocked
+    })
 }
 
 /// Whether a viewer's admission may carry on into its next job: the node is

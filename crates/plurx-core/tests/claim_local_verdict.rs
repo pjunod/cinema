@@ -110,6 +110,23 @@ impl Pair {
         self.enqueue(fragment_job(file_id)).await
     }
 
+    /// Whether a viewer waits for work that reads this file's disk.
+    async fn assert_viewer_waits(&self, file_id: i64, now_ms: i64, expected: bool) {
+        for (backend, store) in [
+            ("sqlite", &self.sqlite as &dyn BackgroundJobStore),
+            ("replicated", &self.replica as &dyn BackgroundJobStore),
+        ] {
+            assert_eq!(
+                store
+                    .viewer_waits_for_source(file_id, now_ms)
+                    .await
+                    .expect("viewer demand"),
+                expected,
+                "{backend}"
+            );
+        }
+    }
+
     async fn enqueue(&self, job: EnqueueJob) -> String {
         self.sqlite
             .enqueue_job(job.clone())
@@ -388,11 +405,13 @@ async fn scenario(root: &Path) {
     pair.raw("UPDATE reader_turn_wants SET grp='soundtracks'")
         .await;
     pair.assert_blocked(&prepare, ClaimBlock::Turn).await;
+    pair.assert_viewer_waits(film, prepare.now_ms, false).await;
     pair.raw(&format!(
         "UPDATE background_job_waiters SET consumer_kind='playback_fragment' WHERE job_id='{}'",
         prepare.job_id
     ))
     .await;
+    pair.assert_viewer_waits(film, prepare.now_ms, true).await;
     for (backend, store) in [
         ("sqlite", &pair.sqlite as &dyn BackgroundJobStore),
         ("replicated", &pair.replica as &dyn BackgroundJobStore),
