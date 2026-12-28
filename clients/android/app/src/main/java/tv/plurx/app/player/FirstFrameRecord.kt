@@ -1,3 +1,5 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
 package tv.plurx.app.player
 
 import androidx.compose.runtime.getValue
