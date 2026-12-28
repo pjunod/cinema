@@ -451,7 +451,7 @@ impl LiveDeliveryPlan {
                 ..SentAudio::action(Reading::planned(TrackAction::Encode))
             },
         };
-        audio.set_track(Some(i64::from(self.audio_track)), |_| None);
+        audio.set_track(Some(i64::from(self.audio_track)), None, &[]);
         sent.audio = Some(audio);
         sent
     }

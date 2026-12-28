@@ -1464,7 +1464,8 @@ its detail screen from:
   { "index": 1,          // index among AUDIO streams (ffmpeg a:{n}), not global
     "codec": "truehd", "channels": 8,
     "language": "eng", "title": "Atmos", "default": true,
-    "sample_entry": "mlpa" }           // ISO-BMFF files only; absent otherwise
+    "sample_entry": "mlpa",            // ISO-BMFF files only; absent otherwise
+    "object_audio": "truehd_atmos" }   // absent when the probe did not say
 ],
 "subtitle_streams": [
   { "index": 2, "codec": "subrip", "language": "eng", "title": "English",
@@ -1488,6 +1489,12 @@ for rows whose label was never recorded, and absent means unknown, never
 "ac-3"` is a Dolby Digital Plus track labelled by its AC-3 core, and the server
 never direct plays a file that holds one ([PLAYBACK.md](PLAYBACK.md)). A client may show the
 label beside the codec; it must not derive a codec from it.
+
+`audio_streams[].object_audio` says what object audio the probe found in the
+stream: `truehd_atmos`, `eac3_joc` (Dolby Atmos in E-AC-3), `dts_x` or `none`.
+Absent means unknown. A client marks Atmos or DTS:X from this field and never
+from `title`, which is whatever the file's author typed. The decision's
+`audio[]` tracks carry the same field, except from a shared server.
 
 `preferred_language_status` is `selected` · `available` · `missing` ·
 `unknown` · `no_tracks`. `available` is deliberately distinct from `selected`,
@@ -3073,6 +3080,13 @@ Rules a reader can rely on:
   there are no `video` or `audio` objects.
 - `source_index` and `language` identify the selected audio track, so they
   appear for either action.
+- **A copy may carry another track of the same program**, such as a film's own
+  Atmos E-AC-3 in place of its TrueHD. `source_index` still names the selected
+  track; the copy then has `codec` and `channels`, and they describe what is
+  sent.
+- `audio.object_audio` (`truehd_atmos` · `eac3_joc` · `dts_x`) says the sent
+  track carries object audio. Absent means it carries none, as an encode never
+  does, or that the server does not know.
 
 Vocabularies: `packaging` `file | progressive | hls`; `container`
 `fmp4 | mpegts`; `action` `copy | encode`; codecs are ffmpeg names (`h264`,

@@ -149,7 +149,7 @@ struct PlayerPlaybackInfoSource {
             bitrateBps: decisionSource?.bitrate, frameRate: nil,
             container: decisionSource?.container,
             audioCodec: track?.codec, audioChannels: track?.channels,
-            audioBitrateBps: nil, audioLanguage: track?.language, audioTitle: track?.title
+            audioBitrateBps: nil, audioLanguage: track?.language, audioTitle: track?.title, audioObjects: track?.objectAudio
         )
         return PlaybackInfoSnapshot(
             kind: kind, title: title, state: state,
@@ -242,7 +242,7 @@ struct PlayerPlaybackInfoSource {
             guard let track = selectedAudioTrack else { return nil }
             let extra = max(0, controller.audioTracks.count - 1)
             let text = [track.codec.uppercased(), PlaybackInfoFormat.channels(track.channels),
-                        track.language?.uppercased(), track.title].compactMap { $0 }.joined(separator: " · ")
+                        track.language?.uppercased(), Self.unsaidObjects(track), track.title].compactMap { $0 }.joined(separator: " · ")
             return PlaybackInfoReading(value: text + (extra > 0 ? " · +\(extra) tracks" : ""))
         case "av_offset":
             return Self.avOffsetReading(applied: controller.decision?.audioOffsetMs,
@@ -438,7 +438,14 @@ struct PlayerPlaybackInfoSource {
     /// "English · TrueHD · 7.1 · Atmos".
     static func trackName(_ track: AudioTrack) -> String {
         [PlaybackInfoFormat.language(track.language), PlaybackInfoFormat.codec(track.codec),
-         PlaybackInfoFormat.channels(track.channels), track.title].compactMap { $0 }.joined(separator: " · ")
+         PlaybackInfoFormat.channels(track.channels), unsaidObjects(track), track.title].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// The track's object audio, unless its own title already says it.
+    static func unsaidObjects(_ track: AudioTrack) -> String? {
+        guard let objects = track.objectAudioName else { return nil }
+        let said = objects.replacingOccurrences(of: "Dolby ", with: "")
+        return track.title?.localizedCaseInsensitiveContains(said) == true ? nil : objects
     }
 
     private var selectedAudioTrack: AudioTrack? {

@@ -881,6 +881,20 @@ struct AudioTrack: Codable, Identifiable {
     var language: String?
     var title: String?
     var `default`: Bool
+    /// What object audio the server's probe found (`object_audio`); nil when
+    /// it does not know. A title is only what someone typed, never this fact.
+    var objectAudio: String? = nil
+
+    /// "Dolby Atmos" or "DTS:X" for an `object_audio` value, else nil.
+    static func objectAudioName(_ value: String?) -> String? {
+        switch value {
+        case "truehd_atmos", "eac3_joc": return "Dolby Atmos"
+        case "dts_x": return "DTS:X"
+        default: return nil
+        }
+    }
+
+    var objectAudioName: String? { Self.objectAudioName(objectAudio) }
 }
 
 struct SubtitleTrack: Codable, Identifiable {
@@ -1802,15 +1816,19 @@ struct SentStream: Codable, Equatable {
         var channels: Value<Int>?
         var bitrateBps: Value<Int>?
         var language: Value<String>?
+        /// Object audio the sent track carries; nil when none or unreported.
+        var objectAudio: Value<String>?
 
         init(action: Value<String>? = nil, sourceIndex: Value<Int>? = nil, codec: Value<String>? = nil,
-             channels: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, language: Value<String>? = nil) {
+             channels: Value<Int>? = nil, bitrateBps: Value<Int>? = nil, language: Value<String>? = nil,
+             objectAudio: Value<String>? = nil) {
             self.action = action; self.sourceIndex = sourceIndex; self.codec = codec
             self.channels = channels; self.bitrateBps = bitrateBps; self.language = language
+            self.objectAudio = objectAudio
         }
 
         private enum CodingKeys: String, CodingKey {
-            case action, sourceIndex, codec, channels, bitrateBps, language
+            case action, sourceIndex, codec, channels, bitrateBps, language, objectAudio
         }
 
         init(from decoder: Decoder) throws {
@@ -1821,6 +1839,7 @@ struct SentStream: Codable, Equatable {
             channels = try? c.decodeIfPresent(Value<Int>.self, forKey: .channels)
             bitrateBps = try? c.decodeIfPresent(Value<Int>.self, forKey: .bitrateBps)
             language = try? c.decodeIfPresent(Value<String>.self, forKey: .language)
+            objectAudio = try? c.decodeIfPresent(Value<String>.self, forKey: .objectAudio)
         }
     }
 

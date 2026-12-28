@@ -161,7 +161,7 @@ internal fun playerMediaFacts(
         add(MediaFact(MediaFactKind.ToneMapping, "Tone mapping", "Cinema tone mapping active", FactState.Active))
     }
 
-    audio?.let { audioFact(it.codec, it.channels, it.title) }?.let(::add)
+    audio?.let { audioFact(it.codec, it.channels, it.object_audio) }?.let(::add)
 }
 
 internal fun detailMediaFacts(file: MediaFileDto): List<MediaFact> = buildList {
@@ -185,7 +185,7 @@ internal fun qualityFacts(file: MediaFileDto): List<MediaFact> = buildList {
     resolutionFact(file)?.let(::add)
     dynamicRangeFact(file)?.takeIf { it.label != "SDR" }?.let(::add)
     val stream = preferredAudioStream(file.audio_streams) ?: return@buildList
-    audioMark(stream.codec, stream.title)?.let { (mark, spoken) -> add(MediaFact(MediaFactKind.Audio, audioPill(mark), spoken)) }
+    audioMark(stream.codec, stream.object_audio)?.let { (mark, spoken) -> add(MediaFact(MediaFactKind.Audio, audioPill(mark), spoken)) }
     channelLabel(stream.channels)?.let { add(MediaFact(MediaFactKind.Audio, it, "$it channels")) }
 }
 
@@ -488,18 +488,25 @@ internal fun dynamicRangeLabel(range: String?): String = when (range) {
 }
 
 private fun preferredAudioFact(streams: List<AudioStream>): MediaFact? =
-    preferredAudioStream(streams)?.let { audioFact(it.codec, it.channels, it.title) }
+    preferredAudioStream(streams)?.let { audioFact(it.codec, it.channels, it.object_audio) }
 
 private fun preferredAudioStream(streams: List<AudioStream>): AudioStream? =
-    streams.firstOrNull { it.title?.contains("atmos", ignoreCase = true) == true }
+    streams.firstOrNull { objectAudioMark(it.object_audio) != null }
         ?: streams.firstOrNull { it.default }
         ?: streams.firstOrNull()
 
+/** Object audio by the server's probe fact (API.md, `object_audio`); a track's title is only what someone typed. */
+internal fun objectAudioMark(objectAudio: String?): Pair<String, String>? = when (objectAudio) {
+    "truehd_atmos", "eac3_joc" -> "ATMOS" to "Dolby Atmos"
+    "dts_x" -> "DTS:X" to "DTS:X"
+    else -> null
+}
+
 /** An audio format's short mark and how it is said aloud. */
-internal fun audioMark(codec: String?, title: String?): Pair<String, String>? {
+internal fun audioMark(codec: String?, objectAudio: String?): Pair<String, String>? {
+    objectAudioMark(objectAudio)?.let { return it }
     val normalized = codec?.lowercase().orEmpty()
     return when {
-        title?.contains("atmos", ignoreCase = true) == true -> "ATMOS" to "Dolby Atmos"
         normalized in setOf("eac3", "e-ac-3") -> "DD+" to "Dolby Digital Plus"
         normalized in setOf("ac3", "ac-3") -> "DD" to "Dolby Digital"
         normalized == "truehd" -> "TRUEHD" to "Dolby TrueHD"
@@ -512,8 +519,8 @@ internal fun audioMark(codec: String?, title: String?): Pair<String, String>? {
     }
 }
 
-private fun audioFact(codec: String?, channels: Int?, title: String?): MediaFact? {
-    val (mark, spoken) = audioMark(codec, title) ?: return null
+private fun audioFact(codec: String?, channels: Int?, objectAudio: String?): MediaFact? {
+    val (mark, spoken) = audioMark(codec, objectAudio) ?: return null
     val channelMark = channelLabel(channels)
     val label = listOfNotNull(mark, channelMark).joinToString(" ")
     val accessibility = listOfNotNull(spoken, channelMark).joinToString(" ")
