@@ -88,7 +88,6 @@ test("a row is offered only for the kinds its field applies to", () => {
     }
     for (const field of allFields) {
       if (!field.applies_to.includes(kind) || field.folds_into || field.home === "overview") continue;
-      if (field.group === "Data availability") continue; // a reserved reading; listed, never drawn as a row
       if (["source_video", "source_resolution", "source_bitrate", "container", "stream_frame", "stream_format",
         "frame_comparison", "source_audio", "delivered_audio"].includes(field.id)) continue; // drawn by the comparison
       assert.ok(ids.includes(field.id), `${field.id} applies to ${kind} and has a value, so it is drawn`);
@@ -163,6 +162,12 @@ test("Data availability lists what this session should have and does not, a whol
       reception_symbol_quality: "Not reported by this tuner", reception_quality: "should not show" }, source: {}, sent: null });
   const rows = present.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability").rows;
   deepEqual(rows.map((r) => r.label), ["Signal strength", "Symbol quality"]);
+});
+
+test("no field, player or Live TV page lists a reading nothing can measure", () => {
+  const read = (file) => require("node:fs").readFileSync(require("node:path").join(__dirname, "../..", file), "utf8");
+  for (const file of ["tests/playback/playback-info-fields.json", "crates/plurxd/src/web/player/stats.js", "crates/plurxd/src/web/pages/live-tv.js"])
+    assert.doesNotMatch(read(file), /source_read|No measurement exists/, file);
 });
 
 test("the four stored values keep working, mapped as the design says", () => {

@@ -184,7 +184,7 @@ A real zero is a measurement and is drawn. "Off" is a measurement. Neither is
 ever used to stand in for unknown.
 
 The full field map is in the contract fixture,
-`tests/playback/playback-info-fields.json`: all 89 contract fields carry one
+`tests/playback/playback-info-fields.json`: all 88 contract fields carry one
 `home` each, and `tests/playback/player-input-contract.test.js` fails when a
 field has none, has a group its page lacks, or names an unknown session kind.
 
