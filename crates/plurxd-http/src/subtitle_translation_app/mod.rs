@@ -49,6 +49,13 @@ pub(crate) async fn worker_pass(
     manager::worker_pass(&manager_inputs(state), shutdown).await
 }
 
+pub(crate) async fn finish_pass(
+    state: &AppState,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<manager::FinishPass, StoreError> {
+    manager::finish_pass(&manager_inputs(state), shutdown).await
+}
+
 pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiError> {
     observe_worker(&local_worker(state)).await
 }
