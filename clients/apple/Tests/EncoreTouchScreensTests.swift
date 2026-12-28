@@ -39,6 +39,7 @@ private struct EncoreSettingsPreview: View {
 final class EncoreTouchScreensTests: XCTestCase {
     private var windows: [UIWindow] = []
     private var suites: [String] = []
+    private var usedChannels = false
     private let savedTheme = UserDefaults.standard.string(forKey: "plurx.theme")
     private let savedView = UserDefaults.standard.string(forKey: "plurx.libraryPresentation")
     private static let origin = "https://encore-touch.test"
@@ -51,6 +52,7 @@ final class EncoreTouchScreensTests: XCTestCase {
     }
 
     override func tearDown() {
+        if usedChannels { usedChannels = false; MainActor.assumeIsolated { leaveChannels() } }
         windows.forEach { $0.isHidden = true }
         windows = []
         EncoreTouchHTTP.routes = [:]
@@ -191,9 +193,17 @@ final class EncoreTouchScreensTests: XCTestCase {
 
     /// The iPhone's page is Live TV's Channels; an iPad's is its own tab.
     private func showChannels(_ model: AppModel, size: CGSize? = nil) throws -> Screen {
+        usedChannels = true
         if isPad { return try show(.libraryChannels, model: model, size: size ?? channelsSize) }
         LiveTvBrowseView.testingStart = .channels
         return try show(.liveTv, model: model, size: size)
+    }
+
+    /// A page let go late would stop the shared channel under the next test.
+    private func leaveChannels() {
+        for window in windows { window.rootViewController = UIViewController() }
+        settle(1)
+        stopChannel()
     }
 
     private func stopChannel() {
@@ -271,9 +281,12 @@ final class EncoreTouchScreensTests: XCTestCase {
         wait("Full screen opens") { screen.window.rootViewController?.presentedViewController != nil && self.controls(screen)["channels:player-play"] != nil }
         XCTAssertEqual(controls(screen)["channels:player-play"]?.label, "Pause")
         XCTAssertNil(controls(screen)["channels:player-record"])
-        settle(1)
         standInForVideo(screen.window)
         try snapshot(screen, "channel-playing")
+        // The controls hide themselves; open it afresh for More.
+        screen.window.rootViewController?.dismiss(animated: false)
+        wait("Full screen closes") { self.controls(screen)["channels:channel-full"] != nil }
+        press("channels:channel-full", on: screen)
         press("channels:player-more", on: screen)
         wait("Full screen's More opens") { self.choices(screen).contains("Stop watching") }
         XCTAssertFalse(choices(screen).contains("Edit channel"))
@@ -303,6 +316,20 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertNotNil(LibraryChannelPlayerController.shared.watching)
         XCTAssertNotNil(screen.window.rootViewController?.presentedViewController, "Full screen stays")
         stopChannel()
+    }
+
+    /// The player rejoining by itself and failing ends where a viewer's own
+    /// failed Watch does, in words of Encore's own.
+    func testAJoinThePlayerMadeByItselfFailsInThePicturesPlace() throws {
+        stopChannel()
+        let channels = serveChannels()
+        let screen = try showChannels(fixtureModel())
+        wait("The channels are listed") { self.controls(screen)["channels:row:harbor"] != nil }
+        watchHarbor(channels[0])
+        wait("The page follows the channel") { self.controls(screen)["channels:channel-full"] != nil }
+        LibraryChannelPlayerController.shared.testingProblem(.joinFailed(channels[0], reason: "Your server is busy with other playback."))
+        wait("The failure is on the page") { self.controls(screen)["channels:channel-retry"] != nil }
+        XCTAssertNil(LibraryChannelPlayerController.shared.watching)
     }
 
     private func watchHarbor(_ channel: LibraryChannel) {
@@ -343,6 +370,22 @@ final class EncoreTouchScreensTests: XCTestCase {
         XCTAssertEqual(controls(screen)["channels:channel-open-title"]?.label, "Open The Long Tide")
         settle(1.5)
         try snapshot(screen, "states-channels-cannot-play")
+    }
+
+    /// The server stops answering with nothing read. The players are shared, so
+    /// an empty list first clears what an earlier page read.
+    func testAListThatCannotBeReadOffersToTryAgain() throws {
+        stopChannel()
+        serve([LibraryChannel](), at: "/library-channels")
+        let screen = try showChannels(fixtureModel())
+        wait("The page says there are none") { self.controls(screen)["channels:new"]?.label == "Make a channel" }
+        EncoreTouchHTTP.routes["/library-channels"] = nil
+        var refreshed = false
+        Task { await LibraryChannelPlayerController.shared.refresh(); refreshed = true }
+        wait("The list is read again") { refreshed }
+        wait("The page offers another try") { self.controls(screen)["channels:retry"]?.label == "Try again" }
+        settle(1)
+        try snapshot(screen, "states-channels-cannot-load")
     }
 
     func testNoChannelsYet() throws {

@@ -4,17 +4,6 @@ import SwiftUI
 // `LibraryChannelsView` keeps the players, the editor and the app's comings
 // and goings; `LibraryChannelPlayerController` keeps every playback path.
 
-extension EncoreChannelText {
-    /// What the player or the list has to tell that the page does not already
-    /// show. Its running commentary on an ordinary day is left out.
-    static func notice(_ message: String) -> String? {
-        let routine = message.isEmpty || message.hasPrefix("Choose a channel") || message.hasPrefix("Following live")
-            || message.hasPrefix("Joining ") || message.hasPrefix("No Library channels yet")
-            || message.hasSuffix("guide times come from the server")
-        return routine ? nil : message
-    }
-}
-
 /// What can be done with one channel beyond the page's own buttons: More under
 /// the picture, and a held row.
 struct EncoreChannelMenu {
@@ -175,6 +164,8 @@ struct EncoreChannelsTouchPage: View {
         }
         .onChange(of: controller.programmes) { _, _ in now = EncoreChannelsState.nowMs() }
         .onChange(of: failure) { _, failure in if failure != nil { fullscreen = false } }
+        .onChange(of: controller.problem) { _, problem in state.adoptFailedJoin(problem, controller: controller) }
+        .onChange(of: controller.busy) { _, busy in state.joinStarted(busy) }
         .remoteChoicePresentation(isPresented: Binding(get: { state.panel != nil && !fullscreen }, set: { if !$0 { state.closePanel() } }),
                                   scope: EncoreChannelsState.panelScope, onDismiss: panelClosed) { panel }
     }
@@ -185,7 +176,6 @@ struct EncoreChannelsTouchPage: View {
         VStack(spacing: 0) {
             picture(captioned: true)
             controls.pageMargin().padding(.top, 12)
-            notice.pageMargin()
             if let switcher { switcher.pageMargin().padding(.top, 10) }
             countRow.pageMargin().padding(.vertical, 8)
             content
@@ -198,7 +188,6 @@ struct EncoreChannelsTouchPage: View {
                 VStack(spacing: 10) {
                     picture(captioned: true)
                     controls
-                    notice
                 }
                 .padding(.bottom, 16)
             }
@@ -232,16 +221,13 @@ struct EncoreChannelsTouchPage: View {
                 .accessibilityIdentifier("channels-favorites")
                 newChannelButton
             }
-            if let text = EncoreChannelText.notice(controller.message), controller.watching == nil, failure == nil {
-                Text(text).font(.system(size: 13)).foregroundStyle(Palette.muted).frame(maxWidth: .infinity, alignment: .leading)
-            }
             if guideOpen {
                 let stage = min(width * 0.48 * 9 / 16, height * 0.4).rounded()
                 HStack(alignment: .top, spacing: 20) {
                     picture(captioned: false).frame(width: (stage * 16 / 9).rounded(), height: stage)
                         .clipShape(RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius, style: .continuous))
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 14) { heading; controls; notice }
+                        VStack(alignment: .leading, spacing: 14) { heading; controls }
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(height: stage)
@@ -269,7 +255,6 @@ struct EncoreChannelsTouchPage: View {
                 .frame(maxWidth: (max(120, tallest - 80) * 16 / 9).rounded())
                 .clipShape(RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius, style: .continuous))
             controls
-            notice
             heading
             if upNext { upNextList }
         }
@@ -330,6 +315,7 @@ struct EncoreChannelsTouchPage: View {
 
     /// `Harbor Nights · 8:00 PM – 10:05 PM · 1 h 12 min left`
     private func line(_ channel: LibraryChannel, programme: LibraryChannelProgramme?) -> String {
+        if let note = state.note(controller: controller, nowMs: now) { return note }
         guard let programme, channel.enabled else {
             return [channel.name, status(channel).words].compactMap { $0 }.joined(separator: " · ")
         }
@@ -427,13 +413,6 @@ struct EncoreChannelsTouchPage: View {
         control("channel-more", "More", "ellipsis") { menuChannel = channel.id; open(.more) }
     }
 
-    @ViewBuilder private var notice: some View {
-        if controller.watching != nil, failure == nil, let text = EncoreChannelText.notice(controller.message) {
-            Text(text).font(.system(size: 13)).foregroundStyle(Palette.muted).frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 8).accessibilityIdentifier("channels-notice")
-        }
-    }
-
     // MARK: Views, count and New channel
 
     private var views: some View {
@@ -454,8 +433,7 @@ struct EncoreChannelsTouchPage: View {
         HStack(spacing: 8) {
             views
             ViewThatFits(in: .horizontal) {
-                Text(EncoreChannelText.notice(controller.message).flatMap { controller.watching == nil && failure == nil ? $0 : nil }
-                     ?? EncoreChannelText.count(channels.count))
+                Text(EncoreChannelText.status(message: controller.message, busy: controller.busy, channels: channels.count))
                     .font(.system(size: wide ? 14 : 13)).foregroundStyle(Palette.muted).lineLimit(1).fixedSize()
                     .accessibilityIdentifier("channels-count")
                 Color.clear.frame(width: 0, height: 0)
@@ -555,7 +533,8 @@ struct EncoreChannelsTouchPage: View {
                         .remoteControl("channels:new", label: "Make a channel", managesFocus: false, activate: newChannel)
                 }
             default:
-                message(icon: "exclamationmark.triangle", title: "Couldn't load your channels", detail: "The server did not answer.") {
+                message(icon: "exclamationmark.triangle", title: "Can't load channels",
+                        detail: "Check that your server is on, then try again.") {
                     Button("Try again") { Task { await controller.refresh() } }
                         .buttonStyle(EncoreLiveTouchActionStyle())
                         .accessibilityIdentifier("channels-retry")
@@ -771,7 +750,8 @@ struct EncoreChannelTouchFullScreen: View {
         let next = EncoreChannelsState.next(channel, in: controller.programmes, afterMs: programme?.endsAtMs ?? now)
         return EncoreTouchChrome(
             title: programme.map(state.name) ?? channel.name,
-            line: channel.name + " · " + (controller.busy ? "Joining" : paused ? "Paused" : "On now"),
+            line: state.note(controller: controller, nowMs: now)
+                ?? channel.name + " · " + (controller.busy ? "Joining" : paused ? "Paused" : "On now"),
             pills: state.titles[programme?.itemId]?.pills ?? [], method: nil, onMethod: {}, time: nil,
             // A phone held upright has no room beside the names.
             aside: (horizontalSizeClass == .compact && verticalSizeClass == .regular ? nil : next).map {

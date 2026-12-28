@@ -65,10 +65,10 @@ enum EncoreChannelText {
     }
 
     /// Why a programme did not play and what the channel does next.
-    static func failure(channel: String, fileMissing: Bool, next: String?, at: Int64?) -> String {
-        let reason = fileMissing ? "Its file is missing." : "The server could not start it."
-        guard let next, let at else { return reason }
-        return "\(reason) \(channel) moves on to \(next) at \(liveTvTime(Int(at / 1_000)))."
+    static func failure(channel: String, reason why: String? = nil, fileMissing: Bool, next: String?, at: Int64?) -> String {
+        let reason = why ?? (fileMissing ? "Its file is missing." : nil)
+        guard let next, let at else { return reason ?? "" }
+        return [reason, "\(channel) moves on to \(next) at \(liveTvTime(Int(at / 1_000)))."].compactMap { $0 }.joined(separator: " ")
     }
 }
 
@@ -209,6 +209,8 @@ final class EncoreChannelsState: ObservableObject {
         let channel: LibraryChannel
         let itemId: Int?
         let title: String
+        /// From the server's code, where it gives one a viewer can use.
+        var reason: String? = nil
     }
 
     @Published var showing = Showing(rawValue: UserDefaults.standard.string(forKey: showingKey) ?? "") ?? .onNow {
@@ -230,6 +232,7 @@ final class EncoreChannelsState: ObservableObject {
     #endif
     private var titleChanges: AnyCancellable?
     private var attempt = 0
+    private var joining = false
     static let panelScope = "library-channels:panel"
 
     init() {
@@ -267,16 +270,43 @@ final class EncoreChannelsState: ObservableObject {
         failure = nil
         let before = controller.player.currentItem
         let programme = Self.onNow(channel, in: controller.programmes, nowMs: Self.nowMs())
+        joining = true
         await controller.tune(channel)
+        if mine == attempt { joining = false }
         guard mine == attempt, !controller.busy else { return }
         if controller.watching?.id == channel.id, let item = controller.player.currentItem, item !== before { return }
-        failure = Failure(channel: channel, itemId: programme?.itemId, title: programme.map(name) ?? channel.name)
+        var reason: String?
+        if case .joinFailed(_, let why) = controller.problem { reason = why }
+        failure = Failure(channel: channel, itemId: programme?.itemId, title: programme.map(name) ?? channel.name, reason: reason)
         // Nothing may go on playing under the reason it did not.
         await controller.stop()
     }
 
+    /// A join the player made by itself, at the end of a programme or on
+    /// resuming, fails in the same place as one the viewer asked for. The phone
+    /// can hold two of these pages on one player, so each takes the problem it
+    /// was handed, before either stops it.
+    func adoptFailedJoin(_ problem: LibraryChannelProblem?, controller: LibraryChannelPlayerController) {
+        guard !joining, failure == nil, case .joinFailed(let channel, let reason) = problem else { return }
+        let programme = Self.onNow(channel, in: controller.programmes, nowMs: Self.nowMs())
+        failure = Failure(channel: channel, itemId: programme?.itemId, title: programme.map(name) ?? channel.name, reason: reason)
+        Task { await controller.stop() }
+    }
+
+    /// Another join is under way, so the last failure is over.
+    func joinStarted(_ busy: Bool) { if busy && !joining { failure = nil } }
+
+    /// `EncoreChannelText.note` for the channel being watched.
+    func note(controller: LibraryChannelPlayerController, nowMs: Int64) -> String? {
+        let channel = controller.watching
+        let next = channel.flatMap { Self.next($0, in: controller.programmes, afterMs: nowMs) }
+        return EncoreChannelText.note(controller.problem, paused: controller.paused || controller.systemPaused,
+                                      channel: channel?.name ?? "", next: next.map { (title: name($0), atMs: $0.startsAtMs) })
+    }
+
     func stop(controller: LibraryChannelPlayerController) async {
         attempt &+= 1
+        joining = false
         failure = nil
         await controller.stop()
     }
@@ -292,7 +322,7 @@ final class EncoreChannelsState: ObservableObject {
 
     func failureDetail(_ failure: Failure, controller: LibraryChannelPlayerController, nowMs: Int64) -> String {
         let next = Self.next(failure.channel, in: controller.programmes, afterMs: nowMs)
-        return EncoreChannelText.failure(channel: failure.channel.name, fileMissing: titles[failure.itemId]?.fileMissing ?? false,
+        return EncoreChannelText.failure(channel: failure.channel.name, reason: failure.reason, fileMissing: titles[failure.itemId]?.fileMissing ?? false,
                                          next: next.map(name), at: next?.startsAtMs)
     }
 
@@ -303,6 +333,56 @@ final class EncoreChannelsState: ObservableObject {
     }
     nonisolated static func next(_ channel: LibraryChannel, in programmes: [LibraryChannelProgramme], afterMs: Int64) -> LibraryChannelProgramme? {
         programmes.filter { $0.channelId == channel.id && $0.startsAtMs >= afterMs }.min { $0.startsAtMs < $1.startsAtMs }
+    }
+}
+
+extension EncoreChannelText {
+    /// Why a start was refused, in the viewer's words. The server's own name
+    /// its schedule and its files, so they are read only for their code; nil
+    /// when there is nothing more to say than that it did not play.
+    static func failureReason(_ error: Error) -> String? {
+        let refused = error as? APIError
+        switch refused?.refusalCode {
+        case "file_missing": return "Its file is missing."
+        case "scheduled_media_unavailable": return "Its file is missing or has changed."
+        case "channel_unavailable":
+            return refused?.localizedDescription.contains("Settings") == true
+                ? "Channels are switched off on your server." : "This channel is switched off."
+        case "channel_empty": return "Nothing is scheduled on this channel."
+        case "channel_store_unavailable": return "Your server can't read its channels right now."
+        case "encoder_capacity", "transcode_capacity_pending", "rolling_insufficient_capacity", "waiting_for_playback_capacity":
+            return "Your server is busy with other playback."
+        default: return nil
+        }
+    }
+
+    /// What a viewer is told under the picture's title, when there is something
+    /// to tell. A join that failed is said in the picture's place instead.
+    static func note(_ problem: LibraryChannelProblem?, paused: Bool, channel: String, next: (title: String, atMs: Int64)?) -> String? {
+        switch problem {
+        case .movedOnWhilePaused: return paused ? "\(channel) has moved on. Resume joins what is on now." : nil
+        case .endedEarly:
+            return next.map { "Next: \($0.title) at \(liveTvTime(Int($0.atMs / 1_000)))" } ?? "\(channel) carries on shortly."
+        case .favouriteNotSaved: return "Couldn't save your favorite. Try again."
+        case .joinFailed, nil: return nil
+        }
+    }
+
+    /// What a phone says beside its channels: how many there are. A join under
+    /// way is the one thing of the player's said there.
+    static func status(message: String, busy: Bool, channels: Int) -> String {
+        busy && message.hasPrefix("Joining ") ? message : count(channels)
+    }
+
+    /// A refused change to a channel, by the server's code where it gives one a
+    /// viewer can act on; else `plain`.
+    static func editorFailure(_ error: Error, _ plain: String) -> String {
+        switch (error as? APIError)?.refusalCode {
+        case "channel_limit_exceeded": return "You have as many channels as your server allows. Delete one first."
+        case "channel_revision_changed": return "This channel was changed somewhere else. Close this and open it again."
+        case "channel_empty": return "Nothing in your libraries matches. Change what belongs and try again."
+        default: return plain
+        }
     }
 }
 
@@ -428,6 +508,8 @@ struct EncoreChannelsPage: View {
                 .frame(width: geometry.size.width, height: height, alignment: .topLeading)
         }
         .focusSection()
+        .onChange(of: controller.problem) { _, problem in state.adoptFailedJoin(problem, controller: controller) }
+        .onChange(of: controller.busy) { _, busy in state.joinStarted(busy) }
         .onReceive(tick) { _ in now = EncoreChannelsState.nowMs() }
         .onChange(of: focusRequest, initial: true) { _, request in
             guard request > 0 else { return }
@@ -450,7 +532,8 @@ struct EncoreChannelsPage: View {
         case .loading: EncoreChannelsSkeleton(listWidth: listWidth, pictureWidth: pictureWidth)
         case .empty: emptyPage
         case .unavailable:
-            message(icon: "exclamationmark.triangle", title: "Couldn't load your channels", detail: "The server did not answer.") {
+            message(icon: "exclamationmark.triangle", title: "Can't load channels",
+                    detail: "Check that your server is on, then try again.") {
                 Button("Try again") { Task { await controller.refresh() } }.encoreLiveAction()
                     .focused($focus, equals: .page).accessibilityIdentifier("channels-retry")
             }
@@ -634,7 +717,7 @@ struct EncoreChannelsPage: View {
                 picture(channel, title: title, width: width, height: height)
                 EncoreLiveProgramme(title: programme.map(state.name) ?? channel.name, pills: title?.pills ?? [],
                                     timeLeft: programme.flatMap { EncoreChannelText.timeLeft(endsAtMs: $0.endsAtMs, nowMs: now) },
-                                    line: line(channel, next: next)) {
+                                    line: state.note(controller: controller, nowMs: now).map { Text($0) } ?? line(channel, next: next)) {
                     detailActions(channel, programme: programme)
                 }
             }

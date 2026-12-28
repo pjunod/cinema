@@ -455,7 +455,7 @@ struct EncoreChannelFullScreen: View {
             shade
             NativePlaybackFocusRegion(preferred: requested ?? .control(.playPause), requested: requested, changed: { generation &+= 1 }) { focus in
                 let title = state.titles[programme?.itemId]
-                EncoreChannelOverlay(title: programme.map(state.name) ?? channel?.name ?? "", pills: title?.pills ?? [], message: nil,
+                EncoreChannelOverlay(title: programme.map(state.name) ?? channel?.name ?? "", pills: title?.pills ?? [], message: state.note(controller: controller, nowMs: now),
                                      next: next.map { (Int($0.startsAtMs / 1_000), state.name($0)) }) {
                     status
                 } bar: {

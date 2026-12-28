@@ -106,7 +106,7 @@ final class EncoreChannelsTests: XCTestCase {
         XCTAssertEqual(EncoreChannelText.timeLeft(endsAtMs: start + 1, nowMs: start), "1 min left")
         XCTAssertEqual(EncoreChannelText.failure(channel: "Harbor Nights", fileMissing: true, next: "Night Ferry", at: start),
                        "Its file is missing. Harbor Nights moves on to Night Ferry at \(liveTvTime(Int(start / 1_000))).")
-        XCTAssertEqual(EncoreChannelText.failure(channel: "Harbor Nights", fileMissing: false, next: nil, at: nil), "The server could not start it.")
+        XCTAssertEqual(EncoreChannelText.failure(channel: "Harbor Nights", fileMissing: false, next: nil, at: nil), "", "No guessed reason")
         XCTAssertEqual([0, 1, 7].map(EncoreChannelText.count), ["No channels", "1 channel", "7 channels"])
     }
 
@@ -186,12 +186,68 @@ final class EncoreChannelsTests: XCTestCase {
                        ["mute", "pip", "favorite", "open", "stop", "report"], "Full screen edits nothing")
     }
 
-    func testOnlyNewsFromThePlayerIsShown() {
-        for routine in ["", "Choose a channel to join its schedule.", "Joining Harbor Nights…",
-                        "Following live · seeking and watch history are off", "7 scheduled channels · guide times come from the server"] {
-            XCTAssertNil(EncoreChannelText.notice(routine), routine)
+    func testAPauseSaysNothingUntilTheChannelHasMovedOn() {
+        func note(_ problem: LibraryChannelProblem?, paused: Bool) -> String? {
+            EncoreChannelText.note(problem, paused: paused, channel: "Harbor Nights", next: nil)
         }
-        XCTAssertEqual(EncoreChannelText.notice("Paused — audio interrupted"), "Paused — audio interrupted")
+        XCTAssertNil(note(nil, paused: true), "The button says Resume live")
+        XCTAssertEqual(note(.movedOnWhilePaused, paused: true), "Harbor Nights has moved on. Resume joins what is on now.")
+        XCTAssertNil(note(.movedOnWhilePaused, paused: false))
+        XCTAssertEqual(note(.endedEarly, paused: false), "Harbor Nights carries on shortly.")
+        XCTAssertEqual(EncoreChannelText.note(.endedEarly, paused: false, channel: "Harbor Nights", next: (title: "Night Ferry", atMs: start)),
+                       "Next: Night Ferry at \(liveTvTime(Int(start / 1_000)))")
+        XCTAssertEqual(note(.favouriteNotSaved, paused: false), "Couldn't save your favorite. Try again.")
+    }
+
+    func testOnlyAJoinUnderWayTakesTheCountsPlace() {
+        func status(_ message: String, busy: Bool = false) -> String { EncoreChannelText.status(message: message, busy: busy, channels: 7) }
+        XCTAssertEqual(status("Joining Harbor Nights…", busy: true), "Joining Harbor Nights…")
+        for message in ["Joining Harbor Nights…", "Server returned 500", "Paused — audio interrupted",
+                        "Following live · seeking and watch history are off"] {
+            XCTAssertEqual(status(message), "7 channels", message)
+        }
+        XCTAssertEqual(status("The request timed out.", busy: true), "7 channels")
+    }
+
+    func testAFailedJoinSaysOnlyWhatItsCodeSays() {
+        func reason(_ code: String, _ message: String = "node n-7 generation g") -> String? {
+            EncoreChannelText.failureReason(APIError.refused(status: 503, code: code, message: message, positionMs: nil))
+        }
+        XCTAssertEqual(reason("file_missing"), "Its file is missing.")
+        XCTAssertEqual(reason("scheduled_media_unavailable"), "Its file is missing or has changed.")
+        XCTAssertEqual(reason("channel_unavailable"), "This channel is switched off.")
+        XCTAssertEqual(reason("channel_unavailable", "Turn channels on in Settings"), "Channels are switched off on your server.")
+        XCTAssertEqual(reason("channel_empty"), "Nothing is scheduled on this channel.")
+        XCTAssertEqual(reason("encoder_capacity"), "Your server is busy with other playback.")
+        XCTAssertNil(reason("media_owner_lost"))
+        XCTAssertNil(EncoreChannelText.failureReason(APIError.http(500)))
+        XCTAssertNil(EncoreChannelText.note(.joinFailed(channel(), reason: nil), paused: false, channel: "Harbor Nights", next: nil),
+                     "The picture's place says it")
+        XCTAssertEqual(EncoreChannelText.failure(channel: "Harbor Nights", reason: reason("channel_empty"), fileMissing: false, next: nil, at: nil),
+                       "Nothing is scheduled on this channel.")
+    }
+
+    func testEveryPageOnThePlayerTakesAFailedJoin() {
+        let controller = LibraryChannelPlayerController.testingAttached(to: channel())
+        let pages = [EncoreChannelsState(), EncoreChannelsState()]
+        for page in pages {
+            page.adoptFailedJoin(.joinFailed(channel(), reason: "Its file is missing."), controller: controller)
+            XCTAssertEqual(page.failure?.reason, "Its file is missing.")
+            XCTAssertEqual(page.failure?.title, "Harbor Nights")
+        }
+        pages[0].joinStarted(true)
+        XCTAssertNil(pages[0].failure)
+        pages[1].adoptFailedJoin(.favouriteNotSaved, controller: controller)
+    }
+
+    func testTheEditorNeverPrintsWhatWasThrown() {
+        func said(_ error: Error) -> String { EncoreChannelText.editorFailure(error, "Couldn't save this channel.") }
+        XCTAssertEqual(said(APIError.http(500)), "Couldn't save this channel.")
+        XCTAssertEqual(said(APIError.transport("socket 61")), "Couldn't save this channel.")
+        XCTAssertEqual(said(APIError.conflict(code: "channel_revision_changed", message: "revision 4")),
+                       "This channel was changed somewhere else. Close this and open it again.")
+        XCTAssertEqual(said(APIError.refused(status: 422, code: "channel_limit_exceeded", message: "limit 20", positionMs: nil)),
+                       "You have as many channels as your server allows. Delete one first.")
     }
 
     #if os(tvOS)

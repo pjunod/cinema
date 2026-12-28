@@ -306,6 +306,14 @@ struct DeveloperReadiness: Codable {
 
 // MARK: - Following player
 
+/// What has gone wrong or moved, apart from the words in the controller's
+/// `message`. The other layouts print the message; Encore says its own.
+enum LibraryChannelProblem: Equatable {
+    /// `reason` is nil where the server's code gives a viewer nothing to add.
+    case joinFailed(LibraryChannel, reason: String?)
+    case favouriteNotSaved, endedEarly, movedOnWhilePaused
+}
+
 @MainActor
 final class LibraryChannelPlayerController: ObservableObject {
     static let shared = LibraryChannelPlayerController()
@@ -316,7 +324,11 @@ final class LibraryChannelPlayerController: ObservableObject {
         return controller
     }
 
+    @Published private(set) var problem: LibraryChannelProblem?
+
     #if DEBUG
+    func testingProblem(_ problem: LibraryChannelProblem) { self.problem = problem }
+
     /// Stands a screen test on a playing channel without a server's session.
     /// No playback path runs; `stop()` clears it.
     func testingWatch(_ channel: LibraryChannel, resolved: LibraryChannelResolved, title: String) {
@@ -408,6 +420,7 @@ final class LibraryChannelPlayerController: ObservableObject {
         let expected = tuneSequence
         busy = true
         playbackError = nil
+        problem = nil
         message = "Joining \(channel.name)…"
         do {
             let resolveStarted = monotonicMs()
@@ -507,7 +520,10 @@ final class LibraryChannelPlayerController: ObservableObject {
             }
         } catch is CancellationError {
         } catch {
-            if expected == tuneSequence { message = error.localizedDescription }
+            if expected == tuneSequence {
+                message = error.localizedDescription
+                problem = .joinFailed(channel, reason: EncoreChannelText.failureReason(error))
+            }
         }
         if expected == tuneSequence { busy = false }
     }
@@ -558,6 +574,7 @@ final class LibraryChannelPlayerController: ObservableObject {
             } else {
                 paused = false
                 player.play()
+                problem = nil
                 message = "Following live · seeking and watch history are off"
             }
         } else {
@@ -583,6 +600,7 @@ final class LibraryChannelPlayerController: ObservableObject {
         if let progressObserver { player.removeTimeObserver(progressObserver) }
         progressObserver = nil
         playbackError = nil
+        problem = nil
         audioSessionObserver.stop()
         systemPaused = false
         player.pause()
@@ -649,8 +667,12 @@ final class LibraryChannelPlayerController: ObservableObject {
         guard let api else { return }
         do {
             try await api.setLibraryChannelFavourite(channel.id, favourite: !channel.favourite)
+            if problem == .favouriteNotSaved { problem = nil }
             await refresh()
-        } catch { message = error.localizedDescription }
+        } catch {
+            message = error.localizedDescription
+            problem = .favouriteNotSaved
+        }
     }
 
     private func scheduleBoundary(channel: LibraryChannel, occurrence: LibraryChannelResolved, sequence: UInt64) {
@@ -661,6 +683,7 @@ final class LibraryChannelPlayerController: ObservableObject {
             guard let self, self.tuneSequence == sequence else { return }
             if self.paused {
                 self.message = "The programme changed while paused. Resume to rejoin live."
+                self.problem = .movedOnWhilePaused
             } else {
                 await self.tune(channel)
             }
@@ -719,6 +742,7 @@ final class LibraryChannelPlayerController: ObservableObject {
                     self.playbackControl.playerChanged()
                     if let resolved = self.resolved, resolved.endsAtMs > self.serverNowMs() {
                         self.message = "This programme ended early. Waiting for its scheduled boundary."
+                        self.problem = .endedEarly
                     } else {
                         await self.tune(channel)
                     }
@@ -732,6 +756,7 @@ final class LibraryChannelPlayerController: ObservableObject {
                     // left set, the reporter would keep the producer on Hold.
                     self.systemPaused = false
                     self.paused = false
+                    self.problem = nil
                     self.message = "Following live · seeking and watch history are off"
                     self.playbackControl.playerChanged()
                 case .playbackStalled, .newErrorLogEntry, .timeControl,
@@ -1462,6 +1487,7 @@ struct LibraryChannelsView: View {
 }
 
 private struct LibraryChannelEditor: View {
+    @Environment(\.encoreLayout) private var encoreLayout
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -1646,8 +1672,9 @@ private struct LibraryChannelEditor: View {
     @ViewBuilder private var subjectResults: some View {
                 if let result = subjectPreview {
                     Text("\(result.matched) matches; checked \(result.processed) of \(result.total)")
-                    Text(result.complete ? "Scan complete" : "Partial selection · \(result.state)").font(.caption)
-                    if let error = result.error { Text(error).font(.caption) }
+                    Text(result.complete ? "Scan complete" : encoreLayout ? "Still looking for matches" : "Partial selection · \(result.state)")
+                        .font(.caption)
+                    if let error = result.error { Text(encoreLayout ? "Matching stopped. Preview the matches again." : error).font(.caption) }
                     Picker("Results", selection: $subjectFilter) {
                         Text("Matched").tag("match"); Text("Uncertain").tag("uncertain"); Text("Excluded").tag("no_match")
                     }
@@ -1814,13 +1841,18 @@ private struct LibraryChannelEditor: View {
         }
     }
 
+    /// The other layouts print what was thrown; Encore says it in plain words.
+    private func said(_ error: Error, _ plain: String) -> String {
+        encoreLayout ? EncoreChannelText.editorFailure(error, plain) : error.localizedDescription
+    }
+
     private func searchTitles() async {
         busy = true
         do {
             let response = try await model.requireAPI().search(searchText, limit: 30)
             searchResults = (response.results ?? []).filter { ["movie", "show", "episode"].contains($0.kind) }
             message = nil
-        } catch { message = error.localizedDescription }
+        } catch { message = said(error, "Couldn't search your library. Try again.") }
         busy = false
     }
 
@@ -1845,7 +1877,7 @@ private struct LibraryChannelEditor: View {
             let result = try await model.requireAPI().subjectPreview(id, verdict: filter, cursor: cursor)
             guard !Task.isCancelled, request == subjectPollRequest, filter == subjectFilter, id == subjectJobId, captured == recipe else { return }
             subjectPreview = result; previewSeed = result.previewSeed
-        } catch { if !Task.isCancelled, request == subjectPollRequest { if cursor != nil { subjectCursor = nil }; message = error.localizedDescription } }
+        } catch { if !Task.isCancelled, request == subjectPollRequest { if cursor != nil { subjectCursor = nil }; message = said(error, "Couldn't check for matches. Trying again.") } }
     }
     private func loadPreview() async {
         busy = true
@@ -1860,7 +1892,7 @@ private struct LibraryChannelEditor: View {
                 if captured == recipe { preview = result; previewSeed = result.previewSeed; subjectPreview = nil; subjectJobId = nil }
             }
             message = nil
-        } catch { message = error.localizedDescription }
+        } catch { message = said(error, "Couldn't preview the matches. Try again.") }
         busy = false
     }
 
@@ -1875,7 +1907,7 @@ private struct LibraryChannelEditor: View {
             if let channel { _ = try await model.requireAPI().updateLibraryChannel(channel, definition: attempted) }
             else { _ = try await model.requireAPI().createLibraryChannel(attempted) }
             clearDraft(); saved(); dismiss()
-        } catch { message = error.localizedDescription }
+        } catch { message = said(error, "Couldn't save this channel. Check that your server is on, then try again.") }
         busy = false
     }
 
@@ -1889,7 +1921,7 @@ private struct LibraryChannelEditor: View {
                 reshuffle: reshuffle
             )
             message = afterProgramme ? "The new schedule will begin after this programme." : "The next rotation was rebuilt."
-        } catch { message = error.localizedDescription }
+        } catch { message = said(error, reshuffle ? "Couldn't reshuffle. Try again." : "Couldn't change the schedule. Try again.") }
         busy = false
     }
 
@@ -1897,6 +1929,6 @@ private struct LibraryChannelEditor: View {
         guard let channel else { return }
         busy = true
         do { try await model.requireAPI().deleteLibraryChannel(channel); clearDraft(); saved(); dismiss() }
-        catch { message = error.localizedDescription; busy = false }
+        catch { message = said(error, "Couldn't delete this channel. Try again."); busy = false }
     }
 }
