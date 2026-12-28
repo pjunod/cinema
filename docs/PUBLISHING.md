@@ -167,10 +167,10 @@ not a live store query; [the next run retries](ci/MOBILE-SIGNING.md#which-platfo
 a platform that has none.
 
 Use Forgejo's **Run workflow** action on **mobile beta channels**, from
-`main`, to publish without waiting. Leave `base_sha` empty to publish what
-changed since the last upload. To replace a bad build, give the full SHA to
-compare with instead.
-There is no build-all override. A manual run from any other branch is skipped.
+`main`, or CI Fleet's Releases page, to publish now. No inputs
+publish what changed since the last upload. To replace a bad build,
+[name its platforms and set `rebuild`](ci/MOBILE-SIGNING.md#which-platforms-publish).
+Runs from other branches are skipped.
 The workflow is disabled on the public GitHub mirror.
 It needs no devices and installs nothing.
 

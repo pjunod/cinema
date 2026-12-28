@@ -258,13 +258,15 @@ class MobileChannelsCase(unittest.TestCase):
             }), patch("sys.argv", ["mobile_channels", "release"]), patch(
                 "validation.mobile_channels.release") as run:
                 self.assertEqual(main(), 0)
-                run.assert_called_once_with("", head)
+                run.assert_called_once_with("", head, (), False)
 
     def test_the_workflow_passes_the_baseline_the_publisher_reads(self) -> None:
         workflow = (ROOT / ".forgejo/workflows/mobile-channels.yml").read_text()
         wiring = dict(re.findall(r"(?m)^          (MOBILE_\w+): \$\{\{ (\S+) \}\}$", workflow))
         self.assertEqual(wiring["MOBILE_BASE"], "inputs.base_sha")
         self.assertEqual(wiring["MOBILE_SHA"], "github.sha")
+        self.assertEqual(wiring["MOBILE_PLATFORMS"], "inputs.platforms")
+        self.assertEqual(wiring["MOBILE_REBUILD"], "inputs.rebuild")
         self.assertIn('    - cron: "41 */6 * * *"\n', workflow)
         self.assertNotIn("  push:", workflow)
         with patch.dict(os.environ, {
@@ -272,7 +274,56 @@ class MobileChannelsCase(unittest.TestCase):
             "MOBILE_BASE": self.base, "MOBILE_SHA": self.base,
         }), patch("sys.argv", ["mobile_channels", "release"]), patch("validation.mobile_channels.release") as run:
             self.assertEqual(main(), 0)
-            run.assert_called_once_with(self.base, self.base)
+            run.assert_called_once_with(self.base, self.base, (), False)
+
+    def asked(self, head: str, *wanted: str, rebuild: bool = False) -> list[str]:
+        capture = self.root / "command.json"
+        capture.unlink(missing_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            release("", head, wanted, rebuild)
+        return json.loads(json.loads(capture.read_text())[-1])["mobile_release_channels_platforms"] if capture.exists() else []
+
+    def test_a_request_builds_the_named_platforms_that_changed(self) -> None:
+        start = self.commit("scripts/build-number", "#!/usr/bin/env python3\n")
+        for platform in ("ios", "tvos", "android"):
+            self.receipt(platform, 2, start)
+        head = self.commit("clients/apple/Sources/Player.swift")
+        self.assertEqual(self.asked(head, "ios", "android"), ["ios"])
+        self.assertEqual(self.asked(head, "android"), [])
+        self.assertEqual(self.asked(head, "android", rebuild=True), ["android"])
+        self.assertEqual(self.asked(head), ["ios", "tvos"])
+
+    def test_a_rebuild_names_known_platforms(self) -> None:
+        with self.assertRaisesRegex(ValueError, "names its platforms"):
+            release("", self.base, (), True)
+        with self.assertRaisesRegex(ValueError, "must be some of"):
+            release("", self.base, ("watch",))
+        self.assertFalse((self.root / "command.json").exists())
+
+    def test_a_mistyped_rebuild_is_refused_instead_of_ignored(self) -> None:
+        with patch.dict(os.environ, {
+            "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "workflow_dispatch", "MOBILE_BASE": "",
+            "MOBILE_SHA": self.base, "MOBILE_PLATFORMS": "ios", "MOBILE_REBUILD": "yes",
+        }), patch("sys.argv", ["mobile_channels", "release"]), patch(
+            "validation.mobile_channels.release") as run, contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(), 1)
+            run.assert_not_called()
+
+    def test_a_pause_stops_scheduled_runs_and_not_requested_ones(self) -> None:
+        state = self.root / "state"
+        state.mkdir()
+        for paused, event, runs in (({"cinema": ["automatic"]}, "schedule", 0), ({"cinema": ["automatic"]}, "workflow_dispatch", 1),
+                                    ({"cinema": ["external"], "effort": ["automatic"]}, "schedule", 1)):
+            (state / "pauses.json").write_text(json.dumps(paused))
+            with self.subTest(paused=paused, event=event), patch.dict(os.environ, {
+                "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": event, "MOBILE_BASE": "", "MOBILE_SHA": self.base,
+                "MOBILE_PLATFORMS": "ios android", "MOBILE_REBUILD": "true",
+            }), patch("sys.argv", ["mobile_channels", "release"]), patch(
+                "validation.mobile_channels.release") as run, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(), 0)
+                self.assertEqual(run.call_count, runs)
+                if runs:
+                    run.assert_called_once_with("", self.base, ("ios", "android"), True)
 
     def test_non_ancestor_baseline_never_invokes_the_publisher(self) -> None:
         other = self.commit("clients/apple/project.yml")
