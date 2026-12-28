@@ -392,7 +392,8 @@ class SharedLibraryGridTest {
         until("the second page") { "GET list cursor=60" in lists }
         cursors = 1
         asked.clear()
-        scrollTo(115)
+        // Asked for is not yet drawn: the row exists once the second page's titles are in the grid.
+        until("the second page's titles") { runCatching { scrollTo(115) }.isSuccess }
         rig.focus("Film 116")
         until("read over, then on") { "GET list cursor=120" in lists.drop(1) }
         assertEquals("the old cursor, then the list from its start", listOf("GET list cursor=120", "GET list ", "GET list cursor=60", "GET list cursor=120"), lists)
