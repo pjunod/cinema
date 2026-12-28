@@ -72,7 +72,7 @@ test_anchor = "fun theBuiltPlayerReadsWhatItsOwnPlaybackRefused()"
 id = "android.prepared-switch-reports-switched"
 commits = ["c3477e6db84fc9bc6f732a897c4ee5f07ceee65b"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
-source_anchor = "if (switched != null) playbackControl.endAfterFinalExchange(vm.viewModelScope, switched) {}"
+source_anchor = "playbackControl.endAfterFinalExchange(vm.viewModelScope, switched,"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedControlHandoffTest.kt"
 test_anchor = "fun theControllerReportsTheSwitchBeforeItGivesUpThePredecessorsSelection()"
 
@@ -670,7 +670,7 @@ test_anchor = "fun aRescueCreateNeverNamesACopyRouteCandidate()"
 id = "android.sink-listener-forwarding"
 commits = ["4ae7492c3fda6da41c2628b04011bf98d83fda73"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedFrameRenderersFactory.kt"
-source_anchor = "internal fun forwardingSinkListener(listener: AudioSink.Listener, released: () -> Unit): AudioSink.Listener ="
+source_anchor = "internal fun forwardingSinkListener("
 test = "clients/android/app/src/test/java/tv/plurx/app/player/SinkListenerForwardingTest.kt"
 test_anchor = "fun everyNoticeOfTheSinkReachesTheListenerItWraps()"
 
@@ -1873,7 +1873,7 @@ test_anchor = "fun theChipsScrollSidewaysOnEveryFormFactor()"
 id = "android.tab-press-follows-back-stack"
 commits = ["63cdac4673a83703d3d9c29d9a82136fe6b1ac8e"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
-source_anchor = "internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>)"
+source_anchor = "internal fun NavController.navigatePrimary(target: String, primaries: Collection<String>, within: String? = null) {"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
 test_anchor = "fun homeLeavesSettingsThatWasOpenedOverHome()"
 
@@ -1881,7 +1881,7 @@ test_anchor = "fun homeLeavesSettingsThatWasOpenedOverHome()"
 id = "android.tab-press-keeps-shown-screen"
 commits = ["04b209fe28e2cbd063e331a67dc820f4b835fc39"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
-source_anchor = "pages().lastOrNull { primaryOf(it.destination.route, primaries) == target }"
+source_anchor = "val at = open.indexOfLast { primaryOf(it.destination.route, primaries) == target }"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
 test_anchor = "fun pressingLiveTvOpenedFromHomeKeepsThatScreen()"
 
@@ -10408,7 +10408,7 @@ test_anchor = "func testLiveFullscreenRevealMoreReportAndBackRetainSession()"
 id = "apple.tv-guide-readable-station-column"
 commits = ["67c0a4d9cb6eb1ab3ef59801ce7dcac0720c60e3"]
 source = "clients/apple/Sources/LiveTvView.swift"
-source_anchor = "#if !os(tvOS)\n                                    LiveTvFormatBadges(channel: row.channel).fixedSize()"
+source_anchor = "#if !os(tvOS)\n                if !encoreTouch { LiveTvFormatBadges(channel: row.channel).fixedSize() }"
 test = "clients/apple/UITests/TVPhysicalNavigationAcceptanceTests.swift"
 test_anchor = "func testPhysicalFullGuideRemainsVisibleAndResponsive()"
 

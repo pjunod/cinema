@@ -48,12 +48,33 @@ fun toolbarScrollsAway(): Boolean = when (currentFormFactor()) {
 val LocalShellStartInset = staticCompositionLocalOf { 0.dp }
 
 /**
+ * The one horizontal edge every page starts its content at, when the layout
+ * names one (ENCORE-DESIGN-CONTRACT.md §3, "One edge"). Null keeps each
+ * page's own margin: [horizontalPadding], and [mediaRowSide] for rows.
+ */
+val LocalPageEdge = staticCompositionLocalOf<Dp?> { null }
+
+@Composable
+@ReadOnlyComposable
+internal fun pageSide(): Dp = LocalPageEdge.current ?: currentFormFactor().horizontalPadding()
+
+@Composable
+@ReadOnlyComposable
+internal fun rowSide(): Dp = LocalPageEdge.current ?: mediaRowSide(currentFormFactor(), LocalShellStartInset.current)
+
+/**
  * The side margin of a [tv.plurx.app.ui.components.MediaRow]. A television may
  * crop the outer 48 dp (UI design reference §3), so rows line up with the
  * screen's title and grid there, unless a side menu already holds them clear.
  */
 internal fun mediaRowSide(formFactor: FormFactor, shellStart: Dp): Dp =
     if (formFactor == FormFactor.Television && shellStart < 48.dp) formFactor.horizontalPadding() else 20.dp
+
+/** How wide a poster is in a row on this screen, and at least how wide in a grid. */
+@Composable
+@ReadOnlyComposable
+internal fun posterWidth(size: tv.plurx.app.data.PosterSize): Dp =
+    (size.widthDp * (if (LocalEncoreTouch.current) encorePosterScale() else currentFormFactor().posterScale())).dp
 
 /**
  * Poster widths are phone sizes; this fits them to each screen. A television

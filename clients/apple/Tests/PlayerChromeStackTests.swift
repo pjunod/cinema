@@ -26,8 +26,17 @@ final class PlayerChromeStackTests: XCTestCase {
     static let budget = 512 * 1024
 
     func testThePlayersFirstFrameFitsHalfAnIPhoneMainThreadStack() throws {
+        try assertFirstFrameFits(.standard)
+    }
+
+    func testEncoresPlayerFitsTheSameStack() throws {
+        try assertFirstFrameFits(.encore)
+    }
+
+    private func assertFirstFrameFits(_ layout: ViewerLayout) throws {
         let model = AppModel(startServices: false)
         model.phase = .ready
+        model.layout = layout
         let player = PlayerView(itemId: 1, fileId: 1, startMs: 0, durationMs: 7_200_000, title: "Stack budget")
             .environmentObject(model)
             .environmentObject(RemoteNavigationCoordinator())

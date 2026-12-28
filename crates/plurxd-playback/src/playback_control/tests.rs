@@ -3990,8 +3990,8 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
             ControlAcceptance::new(None, Some(&successor)),
         )
         .expect("next accepted exchange");
-    // A failed authority lookup never called the actor, so recovery on the
-    // next accepted sequence must reuse the staging's action id.
+    // A failed authority lookup never called the actor, so recovery on the next
+    // accepted sequence must reuse the staging's action id.
     assert_same_offer(&next.2, &accepted.2);
     assert!(still_offered(&next.2));
 
@@ -4018,8 +4018,8 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
             ControlAcceptance::new(None, Some(&successor)),
         )
         .expect("client declares transaction vocabulary again");
-    // Skipping the Store read for an undeclared action must preserve its
-    // stable identity.
+    // Skipping the Store read for an undeclared action must preserve its stable
+    // identity.
     assert_same_offer(&restored.2, &accepted.2);
     assert!(still_offered(&restored.2));
 }
