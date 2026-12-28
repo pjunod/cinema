@@ -3,11 +3,51 @@ import Foundation
 /// Receipt handling around an actual URLSession exchange. It neither creates
 /// bearer authority nor changes the caller's HTTP/status/cancellation policy.
 final class ReadAfterHTTP: @unchecked Sendable {
-    struct Authorization {
+    struct Authorization: Equatable {
         let origin: String
         let token: String?
         let generation: UInt64
         var peers: [String] = []
+    }
+
+    /// What a bound request carries instead of its authorization. CFNetwork
+    /// prints request properties to the console and the system log, and writes
+    /// them to its disk cache, so the property is only a random identifier and
+    /// the token stays in this table. Equal authorizations share one entry:
+    /// the table grows per sign-in, move or peer change, not per request. A
+    /// request whose entry was dropped is treated as unbound, so it gets no
+    /// receipt and no failover.
+    final class AuthorizationTable: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: Int
+        /// Least recently used first.
+        private var entries: [(id: String, authorization: Authorization)] = []
+
+        init(limit: Int = 64) { self.limit = max(1, limit) }
+
+        var count: Int { lock.lock(); defer { lock.unlock() }; return entries.count }
+
+        func identifier(for authorization: Authorization) -> String {
+            lock.lock(); defer { lock.unlock() }
+            if let index = entries.lastIndex(where: { $0.authorization == authorization }) {
+                return use(index).id
+            }
+            let id = UUID().uuidString
+            entries.append((id, authorization))
+            if entries.count > limit { entries.removeFirst(entries.count - limit) }
+            return id
+        }
+
+        func authorization(for id: String) -> Authorization? {
+            lock.lock(); defer { lock.unlock() }
+            return entries.lastIndex(where: { $0.id == id }).map { use($0).authorization }
+        }
+
+        private func use(_ index: Int) -> (id: String, authorization: Authorization) {
+            let entry = entries.remove(at: index)
+            entries.append(entry)
+            return entry
+        }
     }
 
     private let authorization: () -> Authorization
@@ -17,6 +57,7 @@ final class ReadAfterHTTP: @unchecked Sendable {
     /// another node, and find the next node for a read that could not connect.
     private let relocate: ((URL, Authorization) -> URL?)?
     private static let authorizationKey = "tv.plurx.read-after.authorization"
+    private static let authorizations = AuthorizationTable()
 
     init(authorization: @escaping () -> Authorization, receipts: ReadAfterReceipt = ReadAfterReceipt(),
          recordPeers: @escaping ([String], Authorization) -> Void = { _, _ in },
@@ -31,8 +72,14 @@ final class ReadAfterHTTP: @unchecked Sendable {
     /// bearer authorization, before an async executor hop can change login.
     static func bind(_ authorization: Authorization, to request: inout URLRequest) {
         let mutable = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
-        URLProtocol.setProperty(authorization, forKey: authorizationKey, in: mutable)
+        URLProtocol.setProperty(authorizations.identifier(for: authorization), forKey: authorizationKey, in: mutable)
         request = mutable as URLRequest
+    }
+
+    /// The authorization captured by `bind`, whatever headers the request has.
+    static func captured(by request: URLRequest) -> Authorization? {
+        (URLProtocol.property(forKey: authorizationKey, in: request) as? String)
+            .flatMap(authorizations.authorization(for:))
     }
 
     struct Exchange {
@@ -46,7 +93,7 @@ final class ReadAfterHTTP: @unchecked Sendable {
     /// up their body ceilings, cancellation or redirect policy.
     func prepare(for requested: URLRequest) -> Exchange {
         let original = relocated(requested)
-        let captured = URLProtocol.property(forKey: Self.authorizationKey, in: original) as? Authorization
+        let captured = Self.captured(by: original)
         var request = original
         // Only this adapter's current, proven floor may leave the client.
         request.setValue(nil, forHTTPHeaderField: "X-Plurx-Read-After")
@@ -110,7 +157,7 @@ final class ReadAfterHTTP: @unchecked Sendable {
 
     /// The account a request was authorized for, when it really carries it.
     private static func boundAuthorization(of request: URLRequest) -> Authorization? {
-        guard let captured = URLProtocol.property(forKey: authorizationKey, in: request) as? Authorization,
+        guard let captured = captured(by: request),
               let token = captured.token, !token.isEmpty,
               request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)" else { return nil }
         return captured
@@ -219,6 +266,18 @@ final class ReadAfterHTTP: @unchecked Sendable {
         else { return false }
         return target.path.hasPrefix("/api/v1/") &&
             target.path.split(separator: "/").dropFirst(2).first != "server"
+    }
+}
+
+/// Printing, interpolating or dumping an authorization never shows its token.
+extension ReadAfterHTTP.Authorization: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    var description: String {
+        "Authorization(origin: \(origin), token: \(token == nil ? "none" : "<redacted>"), generation: \(generation), peers: \(peers))"
+    }
+    var debugDescription: String { description }
+    var customMirror: Mirror {
+        Mirror(self, children: ["origin": origin, "token": token == nil ? "none" : "<redacted>",
+                                "generation": generation, "peers": peers], displayStyle: .struct)
     }
 }
 

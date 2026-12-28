@@ -70,14 +70,32 @@ pub(in crate::http::hls) fn hold_viewer_demand(
                 return;
             }
         };
+        let scanner = tools.title_scanner_digest();
+        let generation = crate::dv_tools::TITLE_SCANNER_GENERATION;
+        // Attaching may rotate a title off a predecessor scanner, which drops
+        // its aggregate: keep the ones this scanner would only reproduce, and
+        // rotate nothing while that cannot be decided.
+        if let Err(error) = state
+            .store
+            .carry_forward_dv_title_verdicts(
+                &scanner,
+                generation,
+                &crate::dv_tools::title_scanner_predecessors(),
+            )
+            .await
+        {
+            tracing::warn!(target: "plurxd::http::hls", file_id, %error,
+                "a waiting viewer's title was left alone: its scanner's carry-forward failed");
+            return;
+        }
         match state
             .store
             .attach_dv_title_viewer(plurx_core::store::dv_title_jobs::TitleViewerRequest {
                 file_id,
                 viewer,
                 request,
-                scanner_digest: tools.title_scanner_digest(),
-                scanner_generation: crate::dv_tools::TITLE_SCANNER_GENERATION,
+                scanner_digest: scanner,
+                scanner_generation: generation,
                 deadline_ms: now.saturating_add(VIEWER_DEMAND_MS),
                 now_ms: now,
             })

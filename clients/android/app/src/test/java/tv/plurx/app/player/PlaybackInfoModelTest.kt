@@ -520,6 +520,32 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun aCopiedSiblingIsWhatIsSentWithItsObjectAudio() {
+        fun lines(json: String): Map<String, InfoLine.Compare> {
+            val details = PlaybackInfoDetails(
+                kind = SessionKind.DirectStream, title = "Fixture", phase = InfoPhase.Playing,
+                sourceAudio = SourceAudioTrack(index = 0, codec = "truehd", channels = 8, bitrateBps = 4_000_000, language = "eng", objectAudio = "truehd_atmos"),
+                sentStream = SentStream.fromJson(kotlinx.serialization.json.Json.parseToJsonElement(
+                    """{"session":{"kind":"hls","id":"s"},"audio":$json}""")),
+            )
+            return audioComparison(details)!!.group!!.lines.filterIsInstance<InfoLine.Compare>().associateBy { it.label }
+        }
+        fun value(v: String) = """{"value":$v,"basis":"planned"}"""
+        // The film's own Atmos E-AC-3, sent in place of the selected TrueHD.
+        val sibling = lines("""{"action":${value("\"copy\"")},"source_index":${value("0")},"codec":${value("\"eac3\"")},"channels":${value("6")},"object_audio":${value("\"eac3_joc\"")}}""")
+        assertEquals("5.1", sibling.getValue("Channels").sent)
+        assertTrue(sibling.getValue("Codec").changed)
+        assertEquals("Dolby Atmos", sibling.getValue("Object audio").sent)
+        assertFalse(sibling.getValue("Object audio").changed)
+        assertNull("the TrueHD's bitrate is not the sibling's", sibling.getValue("Bitrate").sent)
+        // An encode of an Atmos track carries no objects.
+        val encode = lines("""{"action":${value("\"encode\"")},"source_index":${value("0")},"codec":${value("\"eac3\"")},"channels":${value("6")}}""")
+        assertEquals("Not carried", encode.getValue("Object audio").sent)
+        // A copy of the selected track keeps the source's values.
+        assertEquals("7.1", lines("""{"action":${value("\"copy\"")},"source_index":${value("0")}}""").getValue("Channels").sent)
+    }
+
+    @Test
     fun anAudioChangeComparesOnlyWhatBothSidesReport() {
         // Live TV: the source reports only channels, the sent track only a codec.
         val details = PlaybackInfoDetails(

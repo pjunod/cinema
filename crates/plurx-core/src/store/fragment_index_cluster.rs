@@ -2427,17 +2427,19 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 
 /// Terminal codes that are a verdict about the file itself: the work ran and
 /// this revision of the source cannot be done (the indexer's
-/// `IndexRefusal::Unsupported`, or a video that ends before its own declared
-/// duration on a clean exit and vouched reads, `source_video_short`).
+/// `IndexRefusal::Unsupported`, a video that ends before its own declared
+/// duration on a clean exit and vouched reads, `source_video_short`, or one
+/// whose content does not parse, `source_video_damaged`).
 /// Running the request again gives the same answer; a changed file is
 /// another source revision and is requested anew. The history shows
-/// `unsupported` as its own disposition and a shortfall as `expected`.
+/// `unsupported` as its own disposition and the other two as `expected`.
 ///
 /// Only an index build's request carries that verdict. A copy coordinator
 /// (its pipeline version is not an engine digest) reads no file and no step
 /// of it ends this way, so the code on one is not a verdict and does not
 /// retire it: [`analysis_file_verdict_sql`].
-const FILE_VERDICT_ANALYSIS_CODES_SQL: &str = "'unsupported', 'source_video_short'";
+const FILE_VERDICT_ANALYSIS_CODES_SQL: &str =
+    "'unsupported', 'source_video_short', 'source_video_damaged'";
 
 /// A terminal request, over the `analysis_requests` row aliased `row`, whose
 /// last error is a verdict about the file: the code on anything but a copy

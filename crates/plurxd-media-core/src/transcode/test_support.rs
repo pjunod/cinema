@@ -1055,7 +1055,7 @@ fn test_session_with_control(
     test_session_with_optional_child(dir, control, true)
 }
 
-fn test_session_with_optional_child(
+pub(super) fn test_session_with_optional_child(
     dir: PathBuf,
     control: crate::playback_control::RollingControlHandle,
     stand_in_child: bool,

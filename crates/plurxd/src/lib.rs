@@ -460,6 +460,16 @@ enum ClusterCommand {
         #[arg(long)]
         node_id: Option<String>,
     },
+    /// Ask the server running on this host whether a deploy may replace it
+    /// now, and reserve the restart. Exit 0: go ahead. 1: refused, with the
+    /// reasons. 4: no server is there to answer. Needs no token; it must run
+    /// as the server's own user (`make docker-up` runs it in the container).
+    #[cfg(unix)]
+    AdmitReplacement {
+        /// Give back a reservation whose deploy changed nothing.
+        #[arg(long)]
+        release: bool,
+    },
     /// Cancel an unexpired process-local restart preparation.
     CancelRestart {
         #[arg(long, default_value = "http://127.0.0.1:32400")]
@@ -903,6 +913,10 @@ async fn cluster_command(
             cluster_prepare_restart_command(&server, token_file.as_deref(), node_id.as_deref())
                 .await
         }
+        #[cfg(unix)]
+        ClusterCommand::AdmitReplacement { release } => {
+            admit_replacement_command(data_dir, release).await
+        }
         ClusterCommand::CancelRestart {
             server,
             token_file,
@@ -1310,6 +1324,32 @@ async fn cluster_prepare_restart_command(
     }
 }
 
+#[cfg(unix)]
+async fn admit_replacement_command(
+    data_dir: &std::path::Path,
+    release: bool,
+) -> anyhow::Result<()> {
+    use crate::http::cluster_operations::replacement::socket::{ask, Request};
+    let request = if release {
+        Request::Release
+    } else {
+        Request::Admit
+    };
+    let Some(answer) = ask(data_dir, request)
+        .await
+        .map_err(|error| cli_exit(1, format!("{error:#}")))?
+    else {
+        return Err(cli_exit(4, "no server is running here to answer"));
+    };
+    if !answer.admitted {
+        return Err(cli_exit(1, answer.reasons.join("\n")));
+    }
+    for reason in answer.reasons {
+        println!("{reason}");
+    }
+    Ok(())
+}
+
 async fn cluster_cancel_restart_command(
     server: &str,
     token_file: Option<&std::path::Path>,
@@ -1697,6 +1737,13 @@ async fn run(mut config: Config) -> anyhow::Result<()> {
             });
         }
     };
+    if let Err(error) = selected.retain_installation_lock_until_exit() {
+        observation.stop_and_drain().await;
+        if let Err(close) = selected.shutdown().await {
+            tracing::warn!(error = %format!("{close:#}"), "store close failed after the installation lock could not be held");
+        }
+        return Err(error).context("holding the installation lock until exit");
+    }
     selected.log_backend();
     trigger_shutdown_registration_failpoint("after-store-activation");
 

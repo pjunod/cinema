@@ -129,7 +129,7 @@ private fun ownTitle(title: String?, vararg said: String?): String? {
 /** A track as the panel shows it: its name, and what kind of track it is under it. */
 internal fun encoreAudioName(stream: AudioStream): Pair<String, String> {
     val language = languageName(stream.language) ?: "Unknown language"
-    val format = audioMark(stream.codec, stream.title)
+    val format = audioMark(stream.codec, stream.object_audio)
     val channels = stream.channels?.let(::audioChannelName)
     val own = ownTitle(stream.title, language, format?.second, format?.first, stream.codec, channels)
     // A commentary is the thing being chosen, whatever its language.
@@ -153,7 +153,7 @@ private fun chosenSubtitle(file: MediaFileDto, tracks: PreplayTracks): Long? =
 internal fun encoreSelection(file: MediaFileDto, tracks: PreplayTracks): Triple<String, String, String> {
     val audio = file.audio_streams.find { it.index == chosenAudio(file, tracks) }?.let { stream ->
         val name = encoreAudioName(stream).first
-        listOfNotNull(name, audioMark(stream.codec, stream.title)?.first?.let(::audioPill)).joinToString(" · ")
+        listOfNotNull(name, audioMark(stream.codec, stream.object_audio)?.first?.let(::audioPill)).joinToString(" · ")
     } ?: if (file.audio_streams.isEmpty()) "None" else "Default"
     val subtitles = file.subtitle_streams.find { it.index == chosenSubtitle(file, tracks) }?.let { encoreSubtitleName(it).first } ?: "Off"
     return Triple(audio, subtitles, encoreVersionName(file))

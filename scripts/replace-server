@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Replace this host's plurxd container, one cluster voter at a time.
+
+`make docker-up` and `make docker-image-up` run this once the new image is on
+the host, in place of a bare `docker compose up -d`. Run by hand it takes the
+same arguments: `cd deploy && ../scripts/replace-server --no-build`.
+
+1. Ask the running server whether it may be replaced
+   (`plurxd cluster admit-replacement`, inside its container). It says no while
+   another voter is down, not ready or being restarted, and nothing here
+   changes. A yes also reserves the restart, so two hosts deploying together
+   cannot both go ahead.
+2. Run `docker compose up -d` with the arguments given.
+3. Watch the new container until it is healthy. If it keeps restarting or turns
+   unhealthy, stop with its last log lines, so a rollout ends at this host.
+
+A server that is stopped or restarting over and over is not asked: replacing it
+is how it gets fixed. A server that runs but cannot answer is not replaced,
+because it may still hold the cluster's quorum. `PLURX_REPLACE_ANYWAY=1` skips
+the question for one run.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+SERVICE = "plurxd"
+VARIANT_LABEL = "tv.plurx.plurxd-variant"
+ADMISSION_LABEL = "tv.plurx.replacement-admission"
+OVERRIDE_ENV = "PLURX_REPLACE_ANYWAY"
+# `plurxd cluster admit-replacement`
+ADMITTED = 0
+REFUSED = 1
+NO_SERVER = 4
+ASK_TIMEOUT = 90
+POLL_SECONDS = 2
+# A busy voter is briefly behind, and one that just came back is still settling.
+PATIENCE = 30
+ASK_AGAIN_SECONDS = 5
+# One restart can be a host hiccup. Three is a build that cannot start.
+RESTART_LIMIT = 3
+LOG_LINES = "40"
+
+
+def say(message: str) -> None:
+    print(f"replace-server: {message}", file=sys.stderr, flush=True)
+
+
+def docker(*arguments: str, timeout: float | None = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["docker", *arguments], text=True, capture_output=True, check=False, timeout=timeout
+    )
+
+
+def container() -> dict | None:
+    """The service's container as Docker sees it now, or None."""
+    listed = docker("compose", "ps", "--all", "--quiet", SERVICE)
+    if listed.returncode:
+        raise RuntimeError(f"docker compose ps failed: {listed.stderr.strip()}")
+    found = []
+    for name in listed.stdout.split():
+        inspected = docker("inspect", name)
+        if inspected.returncode:
+            continue  # removed between the two calls
+        value = json.loads(inspected.stdout)[0]
+        state = value["State"]
+        found.append({
+            "id": value["Id"],
+            "status": state["Status"],
+            "health": (state.get("Health") or {}).get("Status"),
+            "restarts": value.get("RestartCount", 0),
+            "labels": value["Config"].get("Labels") or {},
+        })
+    # While Compose recreates a container there are two, and an interrupted run
+    # leaves the second behind. The one that runs is the server.
+    order = {"running": 0, "restarting": 1}
+    return min(found, key=lambda one: order.get(one["status"], 2), default=None)
+
+
+def may_replace(current: dict | None) -> tuple[bool, bool]:
+    """Whether to go ahead, and whether the server reserved the restart."""
+    if current is None or current["status"] != "running":
+        return True, False
+    if current["labels"].get(VARIANT_LABEL) == "standalone":
+        return True, False
+    if os.environ.get(OVERRIDE_ENV) == "1":
+        say(f"{OVERRIDE_ENV}=1: not asking the cluster. If another voter is down, it loses its quorum.")
+        return True, False
+    if ADMISSION_LABEL not in current["labels"]:
+        say("the running build is too old to say whether the cluster can spare this server. "
+            "Going ahead; deploy the next host only after this one is ready.")
+        return True, False
+    give_up = time.monotonic() + PATIENCE
+    while True:
+        try:
+            answer = docker("exec", current["id"], "plurxd", "cluster", "admit-replacement",
+                            timeout=ASK_TIMEOUT)
+            code, words = answer.returncode, (answer.stdout + answer.stderr).strip()
+        except subprocess.TimeoutExpired:
+            code, words = None, "The running server did not answer."
+        if code != REFUSED or time.monotonic() >= give_up:
+            break
+        time.sleep(ASK_AGAIN_SECONDS)
+    if code == ADMITTED:
+        say(words)
+        return True, True
+    now = container()
+    if now is None or now["status"] != "running" or now["restarts"] != current["restarts"]:
+        say("the running server is restarting by itself; replacing it.")
+        return True, False
+    if code == NO_SERVER and now["health"] == "starting":
+        say("the running server has not finished starting; replacing it.")
+        return True, False
+    say("NOT replaced. Cinema on this host is unchanged.")
+    for line in words.splitlines():
+        say(f"  {line}")
+    say("Once every other server is ready, run this again.")
+    say(f"To replace it regardless, for example when the cluster has already lost its quorum: {OVERRIDE_ENV}=1")
+    return False, False
+
+
+def failure(new: dict | None, earlier_restarts: int) -> str | None:
+    if new is None:
+        return None
+    restarts = new["restarts"] - earlier_restarts
+    if restarts >= RESTART_LIMIT:
+        return f"it has restarted {restarts} times without becoming ready"
+    if new["health"] == "unhealthy":
+        return "it is running but not ready"
+    if new["status"] in ("exited", "dead"):
+        return "it stopped"
+    return None
+
+
+def report(new: dict, reason: str) -> None:
+    logs = docker("logs", "--tail", LOG_LINES, new["id"])
+    print(logs.stdout + logs.stderr, file=sys.stderr, end="")
+    say(f"FAILED: Cinema did not start on this host: {reason}.")
+    say("Do not deploy another host. Fix the build or go back to the last good one here, then run this again.")
+
+
+def replace(arguments: list[str], previous: dict | None) -> int:
+    up = subprocess.Popen(["docker", "compose", "up", "-d", *arguments])
+    try:
+        while True:
+            # Read first: a container seen after `up` returned is its result.
+            finished = up.poll()
+            try:
+                new = container()
+            except (RuntimeError, subprocess.TimeoutExpired):
+                new = None
+            # Until the ID changes this is the old server, still stopping. One
+            # that was down and now runs was started again, its count from zero.
+            up_now = ("running", "restarting")
+            changed = new is not None and (
+                previous is None or new["id"] != previous["id"]
+                or (previous["status"] not in up_now and new["status"] in up_now))
+            if finished is None and not changed:
+                time.sleep(POLL_SECONDS)
+                continue
+            # An unchanged container keeps the restarts of its earlier life.
+            reason = failure(new, 0 if changed or previous is None else previous["restarts"])
+            if new is not None and reason:
+                # `up` may be waiting for this server's health before it starts
+                # the discovery container. It has nothing left to wait for.
+                report(new, reason)
+                return 1
+            if finished:
+                say("docker compose up failed.")
+                return finished
+            if finished == 0 and new is not None and new["status"] == "running" \
+                    and new["health"] in ("healthy", None):
+                return 0
+            time.sleep(POLL_SECONDS)
+    finally:
+        if up.poll() is None:
+            up.terminate()
+            up.wait()
+
+
+def release_unused(previous: dict) -> None:
+    """If nothing was replaced, let the server take new work again."""
+    try:
+        now = container()
+        if now is not None and now["id"] == previous["id"] and now["status"] == "running":
+            released = docker("exec", previous["id"], "plurxd", "cluster", "admit-replacement",
+                              "--release", timeout=ASK_TIMEOUT)
+            if released.returncode:
+                say("the restart reservation was not released; this server takes no new playback "
+                    "for up to two minutes.")
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        # The reservation runs out by itself; the deploy's own result stands.
+        say(f"could not check whether the restart reservation is still needed: {error}")
+
+
+def main(arguments: list[str]) -> int:
+    previous = None
+    try:
+        previous = container()
+        allowed, reserved = may_replace(previous)
+    except KeyboardInterrupt:
+        # The server may already have said yes to a question nobody waits for.
+        if previous is not None and ADMISSION_LABEL in previous["labels"]:
+            release_unused(previous)
+        return 130
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        say(f"NOT replaced: {error}")
+        return 1
+    if not allowed:
+        return 1
+    try:
+        return replace(arguments, previous)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if reserved:
+            release_unused(previous)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
