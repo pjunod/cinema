@@ -739,6 +739,15 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         .expect("a yielded first generation establishes the set");
     assert!(!resumed.is_complete());
     let rest = resumed.first_gap().expect("the tail the yield left");
+    // Where the seek to that tail cannot land, the title is read again from
+    // its start. That read completes the set the yielded rows are held in.
+    let mut again = CopyObservationSet::from_analysis(NAMESPACE, &source, &phase, &yielded)
+        .expect("the yielded rows");
+    again
+        .observe_analysis(&phase, &whole)
+        .expect("a read from the start agrees with the yielded prefix");
+    assert!(again.is_complete());
+    assert_eq!(again.rows.rows(), whole.rows.as_slice());
     let rest_rows = fill_copy_gap(
         CopyGapFill {
             init_contract_sha256: Some(resumed.init_contract_sha256()),

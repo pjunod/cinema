@@ -157,7 +157,9 @@ playback does not hold the disk. Two rules are its own:
   another group's turn. The fill ends at the next segment boundary and keeps
   its rows in memory; the whole-file check goes on from its checkpoint on
   disk, and is not sliced on a node that has nowhere to keep one. The rest is
-  read on a later turn, and no attempt is charged.
+  read on a later turn, and no attempt is charged. Going on needs a seek. Where
+  the file cannot be entered there, it is read once more from its start, in one
+  read that gives way to nothing, not even to requested subtitles.
 - **Output preparation waits.** Preparation is never charged, so one job after
   another could keep the disk. While a read of this group wants the reader and
   it is its turn, a preparation without a viewer does not start on that disk.
@@ -176,7 +178,7 @@ waits.
 | Turn unit | milliseconds of reader time per key |
 | Turn bound | a wanting group gets the next free reader for which it is the least-served; the wait is the longest running hold (a 20-minute slice plus one scene, or one unsliced job) per group ahead of it, plus one poll of at most 30 s |
 | A play's index (§2.2) | for each slice of its two reads: the hold running when it first asks, then until the groups that wait have been served as much as its own group, at most the 30-minute cap plus one hold for each, plus one poll of at most 30 s. Preparations that take a free reader before those groups do are not charged and add their reads to that wait, which has no bound of its own while they win every time. A slice is 20 minutes plus a poll of at most 30 s and one segment, and a read that nobody else waits for is not cut. A group that starts to wait later without any charge may read until it is level: up to the 30-minute cap plus one hold. Preparations do not fit in once it is its turn. The bound does not hold while a subtitle job a user asked for is due on the same reader: the index gives way to it before it asks, so its want can lapse. The reads of §2.1 and §2.2 share one place in the round and keep no order among themselves, so with k of them waiting the last may wait k rounds |
-| An ordinary index build | the turn bound above. A play's index costs it nothing but the slice that is running (the whole read, for a file check on a node with nowhere to keep a checkpoint), and is one group ahead of it at most |
+| An ordinary index build | the turn bound above. A play's index costs it nothing but the slice that is running (the whole read, for a file check on a node with nowhere to keep a checkpoint and for a file that cannot be entered where a slice ended), and is one group ahead of it at most |
 | Idle bound | a free reader is withheld from a ready worker for at most 60 s, when the group it was kept for has stopped asking or cannot use it. That includes a job that needs a second key which stays full, possible only where a root allows fewer readers than its domain |
 | Paused wait | a paused job goes on once the wanting groups that were charged less reach its group's charge: at most the 30-minute lead and one running hold for each. It waits at most 60 s for a group that has stopped asking. For a play's index (§2.2) it waits for one slice of its read, or 60 s if that read never starts. A play that did not ask within the last 60 s, as after a longer pause, does not hold it back. Its node's heavy lane does no other work meanwhile; giving the lane up would throw away what the job has read |
 | Banked service | no group's charge stays more than 30 minutes above that of the least-served other group that waits. It is enforced for every group at each charge, so a long hold, or a group that starts waiting late, is not repaid with hours of exclusion |

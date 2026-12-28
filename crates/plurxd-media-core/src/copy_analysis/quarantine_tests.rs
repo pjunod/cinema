@@ -24,8 +24,8 @@
 use super::work::{
     coordination_request, forget_settled, publish_source, quarantine_defect, reconcile_demand,
     reconcile_with_head, recover_demands, retire_dropped, settle_failed_claim,
-    work_copy_observations, Attempt, Coordination, CopyIndexCacheOwner, CopyStep, HeadDecision,
-    PendingSources,
+    work_copy_observations, Attempt, Coordination, CopyIndexCacheOwner, CopyStep, FillCourse,
+    HeadDecision, PendingSources,
 };
 use super::*;
 use crate::playback_cache::{CacheCandidate, CacheOwner};
@@ -1705,4 +1705,30 @@ fn a_charged_copy_step_backs_off_and_a_busy_one_does_not() {
         // back before that whatever interval is configured.
         assert_eq!(retry_delay_ms(request, attempts, MAX, MAX, false), 20_000);
     }
+}
+
+/// A fill that gave way has to seek to go on. A film that was read in one go
+/// before must not lose its index because its container cannot be entered
+/// there: it is read from the start, once, and that read is not interrupted.
+#[test]
+fn a_fill_that_cannot_go_on_where_it_gave_way_reads_from_the_start_once() {
+    let whole = plurx_core::segplan::ranges::RangeGap {
+        start: None,
+        end: None,
+    };
+    let tail = plurx_core::segplan::ranges::RangeGap {
+        start: Some(9_000),
+        end: None,
+    };
+    // No fill of ours gave way: the seek is a viewer's gap, as before.
+    let mut course = FillCourse::default();
+    assert!(!course.restarts());
+
+    let mut course = FillCourse::default();
+    course.gave_way();
+    assert_eq!(course.gap(Some(tail)), Some(tail), "a seek is tried first");
+    assert!(course.restarts());
+    assert_eq!(course.gap(Some(tail)), Some(whole));
+    assert_eq!(course.gap(None), None, "a complete set needs no read");
+    assert!(!course.restarts(), "only once");
 }

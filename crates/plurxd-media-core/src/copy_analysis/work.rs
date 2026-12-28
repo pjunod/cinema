@@ -61,9 +61,48 @@ enum Held {
     },
 }
 
+/// How the fills of one source go on after one of them gave its reader up.
+#[derive(Default)]
+pub(super) struct FillCourse {
+    /// A fill ended early for other work, so the next one has to seek.
+    yielded: bool,
+    /// That seek cannot land. The title is read from its start, in one read
+    /// that gives way to nothing, or it would come back to the same seek.
+    from_start: bool,
+}
+
+impl FillCourse {
+    /// What the next fill reads: the first gap, or the whole title.
+    pub(super) fn gap(
+        &self,
+        first: Option<plurx_core::segplan::ranges::RangeGap>,
+    ) -> Option<plurx_core::segplan::ranges::RangeGap> {
+        first.map(|gap| {
+            if self.from_start {
+                plurx_core::segplan::ranges::RangeGap {
+                    start: None,
+                    end: None,
+                }
+            } else {
+                gap
+            }
+        })
+    }
+    pub(super) fn gave_way(&mut self) {
+        self.yielded = true;
+    }
+    /// A seek could not land. True when the title is to be read from its
+    /// start instead: only once, and only where our own yield made the seek
+    /// necessary.
+    pub(super) fn restarts(&mut self) -> bool {
+        self.yielded && !std::mem::replace(&mut self.from_start, true)
+    }
+}
+
 pub(crate) struct PendingSource {
     file: Arc<plurx_core::domain::MediaFile>,
     held: Held,
+    course: FillCourse,
     /// The recipe of the most recent range or demand; a gap fill repeats it.
     recipe: super::CopyRecipe,
     /// The most recent Source authority this source was observed under. It
@@ -258,6 +297,7 @@ impl PendingSources {
                     observed: Box::new(demand.source.clone()),
                     source: Box::new(demand.source),
                 },
+                course: FillCourse::default(),
                 recipe: demand.recipe,
                 observed: now,
                 retry_after: Some(now + retry),
@@ -364,6 +404,7 @@ impl PendingSources {
                     PendingSource {
                         file: Arc::clone(&message.file),
                         held: Held::Rows(Box::new(set)),
+                        course: FillCourse::default(),
                         recipe: message.recipe,
                         interest,
                         asked_by: None,
@@ -1508,15 +1549,15 @@ async fn fill_gaps(
     use crate::copyrange::{fill_copy_gap, CopyGapFill, CopyGapFillError};
     loop {
         // A source nothing has observed is one gap: the whole title.
-        let gap = match pending.set() {
-            Some(set) => match set.first_gap() {
-                Some(gap) => gap,
-                None => break,
-            },
-            None => plurx_core::segplan::ranges::RangeGap {
+        let first = match pending.set() {
+            Some(set) => set.first_gap(),
+            None => Some(plurx_core::segplan::ranges::RangeGap {
                 start: None,
                 end: None,
-            },
+            }),
+        };
+        let Some(gap) = pending.course.gap(first) else {
+            break;
         };
         if lost.is_cancelled() {
             return Err(Attempt::Busy);
@@ -1577,7 +1618,7 @@ async fn fill_gaps(
                 max_rows: plurx_core::store::MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES / 28,
                 runtime_cache: &context.cache_dir,
                 stop: &active.cancel,
-                yield_turn: Some(&turn),
+                yield_turn: (!pending.course.from_start).then_some(&turn),
                 copy_memory: &context.copy_memory,
             },
             || {
@@ -1606,19 +1647,35 @@ async fn fill_gaps(
         // The generation returned only after its children, pipe tasks and
         // Inputs joined, so this phase's custody can settle as joined.
         active.finish(&context.store).await;
+        if let Err(CopyGapFillError::Unseekable(reason)) = &filled {
+            if pending.course.restarts() {
+                // Without the yield this title would have been read in one
+                // go. The rows held stay: the read repeats them, and they
+                // must agree.
+                tracing::info!(
+                    file_id = source.file_id,
+                    %reason,
+                    "a copy index fill cannot go on where it gave way; reading the title from its start"
+                );
+                continue;
+            }
+        }
         let rows = filled.map_err(|error| match error {
             CopyGapFillError::Failed(reason) => Attempt::Retry(reason),
             // Requested audio took the reader before this fill read anything.
             CopyGapFillError::Yielded => Attempt::Busy,
-            CopyGapFillError::Contradicted(reason) | CopyGapFillError::Refused(reason) => {
-                Attempt::Discard(reason)
-            }
+            CopyGapFillError::Contradicted(reason)
+            | CopyGapFillError::Refused(reason)
+            | CopyGapFillError::Unseekable(reason) => Attempt::Discard(reason),
             CopyGapFillError::Unindexable(code) => Attempt::Unindexable(code),
         })?;
         let observed = rows.rows.len();
         pending
             .observe_analysis(&phase, &rows)
             .map_err(|error| Attempt::Discard(format!("analysis rows: {error:?}")))?;
+        if turn.is_cancelled() {
+            pending.course.gave_way();
+        }
         // Fresh rows make this the most recently observed source, never the
         // first one forgotten.
         pending.observed = Instant::now();
