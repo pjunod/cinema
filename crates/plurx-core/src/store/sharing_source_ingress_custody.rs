@@ -394,16 +394,21 @@ fn superseded_boot_guard(
     }
     #[cfg(feature = "hiqlite-store")]
     {
-        use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+        use crate::cluster::timing::membership::{
+            NODE_REACHABLE_WINDOW_MS, SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+        };
         let observed_at = super::sharing::wall_clock_ms()?;
         let reachable_after = observed_at.saturating_sub(NODE_REACHABLE_WINDOW_MS);
+        // A heartbeat stamped after this sample can commit before the write.
+        // It is current, not a clock running ahead: the member guard's bound.
+        let not_after = observed_at.saturating_add(SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS);
         let node = quote(&registration.node_id);
         let old_boot = quote(&format!("sharing_ingress_boot_v1:{}", registration.boot_id));
         Ok(format!(
             "EXISTS(SELECT 1 FROM cluster_nodes n \
              JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at \
              WHERE n.node_id={node} AND n.removed_at IS NULL \
-             AND n.last_seen_at>0 AND n.last_seen_at BETWEEN {reachable_after} AND {observed_at} \
+             AND n.last_seen_at>0 AND n.last_seen_at BETWEEN {reachable_after} AND {not_after} \
              AND c.capability GLOB 'sharing_ingress_boot_v1:*' AND c.capability<>{old_boot}) \
              AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities c \
              WHERE c.node_id={node} AND c.capability={old_boot})"

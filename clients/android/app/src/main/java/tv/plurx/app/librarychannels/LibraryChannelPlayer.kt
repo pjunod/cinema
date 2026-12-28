@@ -45,6 +45,10 @@ import tv.plurx.app.player.PlurxPlayerBuilder
 import tv.plurx.app.player.controlCapabilities
 import java.util.UUID
 
+/** What the page says while nothing plays: how many channels there are. */
+internal fun scheduledChannels(count: Int): String =
+    "$count scheduled ${if (count == 1) "channel" else "channels"} · guide times come from the server"
+
 data class LibraryChannelPlayerState(
     val channels: List<LibraryChannel> = emptyList(),
     val programmes: List<LibraryChannelProgramme> = emptyList(),
@@ -142,7 +146,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                     programmes = guide,
                     message = if (mutableState.value.watching != null) mutableState.value.message
                     else if (channels.isEmpty()) "No Library channels yet. An administrator can make the first one."
-                    else "${channels.size} scheduled channels · guide times come from the server",
+                    else scheduledChannels(channels.size),
                 )
                 pendingReturnChannelId?.let { pending ->
                     channels.firstOrNull { it.id == pending && it.enabled }?.let { channel ->

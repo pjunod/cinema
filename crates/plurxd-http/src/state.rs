@@ -932,6 +932,7 @@ impl AppState {
             node_id: &self.node_id,
             jobs: Some(self.cluster.jobs()),
             peers: Some(&self.peer_activity),
+            build: crate::version::BUILD,
         }
     }
 

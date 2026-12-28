@@ -79,9 +79,10 @@ internal const val TUNNELED_START_MEDIA_IN_HAND_MS = 2_000L
 internal const val TUNNELED_START_PROGRESS_MS = 1_000L
 
 /**
- * How long a sound track that failed to open is left to Media3 before the
+ * How long a sound track that failed to open is left to Media3, once earlier
+ * outputs are released ([AudioOutputReleases]), before the
  * failure is taken as it stands. Media3 reports the first failed open, tries
- * again for about a tenth of a second and then fails the playback, which the
+ * again for about a fifth of a second and then fails the playback, which the
  * controller already handles. On a Ugoos AM9 Pro (2026-12-20) a tunnelled
  * mono track failed to open and, two times in three, that second try never
  * came: the player sat buffering with nothing to wait for.

@@ -1842,10 +1842,11 @@ materializes the file: 8 concurrent materializations process-wide, 3 peers
 raced, a 3-second total budget. Exhausting that budget is
 503 `artwork_response_capacity`; a filename absent everywhere is 404.
 
-A movie or show's `GET /api/v1/items/{id}` may carry `item.logo`, a URL of the
+A movie or show in `GET /api/v1/items/{id}`, and in the `continue_watching` and
+`recently_added` rows of `GET /api/v1/hubs`, may carry `logo`, a URL of the
 same form for the title's own artwork logo: a PNG with transparency, which every
 `size` keeps. The key is absent when there is none, on every other kind, and in
-listings.
+every other listing.
 
 `GET /api/v1/items/{id}/photo` serves the thumbnail for `?size=thumb` and the
 original bytes with range support otherwise. When enrichment has not produced
@@ -2488,7 +2489,7 @@ existing cache and source budgets. The hint creates no viewer session.
 |---|---|---|---|
 | POST | `/files/{id}/hls/sessions` | bearer | Creates a session; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/startup-decision` | full bearer | Previews local playback using stored evidence; body ≤ 64 KiB |
-| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, or the setting that keeps it off), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
+| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, the setting that keeps it off, or why this title stays on the Dolby Vision 8.1 conversion), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`; a title the answering node's stored FEL verdict refused is `none` with the reason in `next` and no `ready` stage, because a play of that recipe declines it; the row reads that node's verdict for the title's native output only, so a play at another raster or rate, or on a peer with another encoder class, follows its own verdict), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
 | POST | `/files/{id}/hls/prepare-startup` | full bearer | Accepts fresh VOD create inputs for bounded copy preparation; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/continuous-candidates` | bearer | Read-only continuous-quality pair negotiation; body ≤ 64 KiB (§9.6) |
 | POST | `/files/{id}/hls/continuous-sessions` | bearer | Creates a continuous-quality family session; body ≤ 64 KiB (§9.6) |

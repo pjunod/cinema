@@ -574,15 +574,25 @@ struct TVMediaCardButtonStyle: ButtonStyle {
         let configuration: ButtonStyle.Configuration
         @Environment(\.isFocused) private var isFocused
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.encoreLayout) private var encoreLayout
 
-        var body: some View {
+        @ViewBuilder var body: some View {
+            // Encore rings the artwork, as Marquee's Home does, and never the copy.
+            if encoreLayout {
+                configuration.label
+                    .environment(\.marqueeCardFocused, isFocused)
+                    .remoteNativeFocus(isFocused)
+            } else { ringed }
+        }
+
+        private var ringed: some View {
             let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
             // A stroke is centred on its path, so the path sits half a ring
             // width further out than the clearance.
             let ringShape = shape.inset(
                 by: -(TVMediaCardButtonStyle.contentClearance + TVMediaCardButtonStyle.ringWidth / 2)
             )
-            configuration.label
+            return configuration.label
                 .background(Palette.bg.opacity(isFocused ? 0.96 : 0), in: shape)
                 .overlay {
                     ringShape

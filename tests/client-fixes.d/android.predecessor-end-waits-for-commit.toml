@@ -1,0 +1,9 @@
+# The replaced session was ended while its successor's commit was still on the
+# way, so the server retired the stream that had just come on screen.
+[[fixes]]
+id = "android.predecessor-end-waits-for-commit"
+commits = ["dc96da5519fe3df932c289684453962c8258647f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PredecessorEnd.kt"
+source_anchor = "fun retire(commitOutstanding: Boolean, end: () -> Unit) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PredecessorEndTest.kt"
+test_anchor = "fun anEndWaitsForTheCommitAndIsSentOnce()"

@@ -3349,6 +3349,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 8
 "crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 2
 # The Add File handler joins its blocking path validation before admitting its request.
+"crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 2
 "crates/plurxd-http/src/http/images.rs" = 6
 "crates/plurxd-http/src/http/images/tests.rs" = 4
 "crates/plurxd-http/src/http/index_coverage.rs" = 1
@@ -5078,6 +5079,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-http/src/http/hls/preparation.rs" = 1
 "crates/plurxd-http/src/http/hls/session_guard.rs" = 3
 "crates/plurxd-http/src/http/hls/tests/cached_owner_delivery.rs" = 1
+"crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 1
 "crates/plurxd-http/src/http/internal_auth_revocation.rs" = 1
 "crates/plurxd-http/src/http/internal_clock.rs" = 1
 "crates/plurxd-http/src/http/shared_receiver_ingress_custody.rs" = 1
@@ -5509,6 +5511,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # inside the public start deadline.
 # The sixteenth bounds the wait for a client named after the trial; test-only.
 "crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs" = 16
+"crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 5
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 13
 "crates/plurxd-http/src/http/images/tests.rs" = 5
@@ -5518,7 +5521,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/internal_clock.rs" = 12
 "crates/plurxd-http/src/http/internal_live_tv.rs" = 3
 "crates/plurxd-http/src/http/internal_media.rs" = 1
-"crates/plurxd-http/src/http/internal_media_sessions.rs" = 20
+"crates/plurxd-http/src/http/internal_media_sessions.rs" = 21
 "crates/plurxd-http/src/http/jellyfin/startup.rs" = 2
 "crates/plurxd-http/src/http/jellyfin/tests.rs" = 3
 "crates/plurxd-http/src/http/jellyfin/transport.rs" = 1
@@ -5562,10 +5565,12 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # The optional refusal-stage probe protects the original Start dispatch reserve.
 "crates/plurxd-http/src/http/shared_source_forwarding.rs" = 19
 # run 9504 follow-up: the_ladder waits for the stopped encode's CPU and every_delivery for the completed copy producer (+4).
-"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 15
+# The slow nonowner Start holds the owner's preparation past the peer liveness window with one sleep (+1).
+"crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 16
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 8
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 10
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 72
+# The held-Body Start test waits for retirement's response barrier with one bounded timeout and one poll sleep (+2).
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 74
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 2
@@ -8223,7 +8228,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/hdr10plus_rolling.rs" = 1
 # PR2808 in-band parameter sets: +2 test-only FFmpeg commands, a fixture
 # remux and the copy index pipe; the test waits for each to exit.
-"crates/plurxd-media-core/src/hevc_census.rs" = 9
+"crates/plurxd-media-core/src/hevc_census.rs" = 10
 "crates/plurxd-media-core/src/live_tv.rs" = 2
 "crates/plurxd-media-core/src/live_tv/atsc_audio_tests.rs" = 3
 "crates/plurxd-media-core/src/live_tv/caption_probe.rs" = 5
@@ -8457,6 +8462,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/hls/tests/chunk_04.rs" = 1
 "crates/plurxd-http/src/http/hls/tests/chunk_05.rs" = 21
 "crates/plurxd-http/src/http/hls/tests/chunk_06.rs" = 14
+"crates/plurxd-http/src/http/hls/tests/relayed_read_hold.rs" = 2
 "crates/plurxd-http/src/http/hls/tests/route_view.rs" = 1
 "crates/plurxd-http/src/http/https_admin.rs" = 1
 "crates/plurxd-http/src/http/images.rs" = 2
@@ -8525,7 +8531,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_forwarding_tests.rs" = 14
 "crates/plurxd-http/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 9
-"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 91
+# The held-Body Start test reads its HTTP response status once; it launches no process (+1).
+"crates/plurxd-http/src/http/shared_source_playback/tests.rs" = 92
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
@@ -8667,7 +8674,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 23
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 13
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 1
-"crates/plurxd-media-core/src/vod/tests/finite_software/actor_application.rs" = 2
+"crates/plurxd-media-core/src/vod/tests/finite_software/actor_application.rs" = 3
 "crates/plurxd-media-core/src/vod/tests/finite_software_restart.rs" = 2
 # Test-only ffmpeg -version is synchronously reaped, as in transcode/test_support.
 "crates/plurxd-media-core/src/vod/tests/retained_durable.rs" = 1
