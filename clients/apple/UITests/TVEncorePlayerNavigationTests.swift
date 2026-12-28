@@ -74,5 +74,97 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         remote.press(.menu)
         assertFocus(more, in: app, context: "Encore Playback info returns to More", timeout: 10)
     }
+
+    /// A title from another server has the same player: the same controls, the
+    /// same panels, and Back closes a panel, then the controls, then the player.
+    func testASharedTitlePlaysInTheSamePlayer() throws {
+        executionTimeAllowance = 300
+        let server = try TVNavigationServer(playableShared: true)
+        let app = openSignIn(origin: try server.start(), layout: .encore, defaults: ["plurx.theme": "marquee"])
+        defer { server.stop(); app.terminate() }
+        signInToFixture(in: app)
+        let play = openSharedTitle(in: app)
+
+        // It never comes: what happened, and Try again, not a black picture.
+        server.setSharedStartFailure(true)
+        remote.press(.select)
+        let first = app.buttons["shared-state-first"]
+        waitUntil("The failure is said", app: app, timeout: 60) { first.exists && first.label == "Try again" }
+        assertFocus(first, in: app, context: "Shared failure opens on Try again", timeout: 10)
+        XCTAssertTrue(app.buttons["shared-state-close"].exists, app.debugDescription)
+        server.setSharedStartFailure(false)
+        remote.press(.select)
+
+        let pause = app.buttons["player-play-pause"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 30), "\(server.requests) \(app.debugDescription)")
+        assertFocus(pause, in: app, context: "Shared player opens on Pause", timeout: 10)
+        remote.press(.select)
+        waitUntil("Playback paused", app: app, timeout: 5) { pause.label == "Play" }
+        for old in ["shared-play-pause", "shared-more", "shared-published-captions"] {
+            XCTAssertFalse(app.buttons[old].exists, "The old shared controls are gone: \(old)")
+        }
+
+        let position = app.staticTexts["player-position"]
+        XCTAssertTrue(position.waitForExistence(timeout: 10), app.debugDescription)
+        remote.press(.right)
+        let forward = app.buttons["player-skip-forward"]
+        assertFocus(forward, in: app, context: "Shared skip forward")
+        let before = position.label
+        remote.press(.select)
+        waitUntil("Forward moves the clock", app: app, timeout: 10) { position.label != before }
+
+        for (key, name) in [("player-subtitles", "Subtitles"), ("player-quality", "Quality"), ("player-more", "More")] {
+            let opener = app.buttons[key]
+            reachForSetup(opener, in: app, limit: 8)
+            assertFocus(opener, in: app, context: "Shared \(name) opener")
+            remote.press(.select)
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:'")).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+            waitUntil("\(name) takes focus", app: app, timeout: 10) {
+                app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:' AND hasFocus == true")).count == 1
+            }
+            if name == "Subtitles" {
+                XCTAssertTrue(app.staticTexts["In this title"].exists, app.debugDescription)
+                XCTAssertFalse(app.staticTexts["Made from the soundtrack"].exists, "The other server has made none")
+            }
+            remote.press(.menu)
+            assertFocus(opener, in: app, context: "Shared \(name) Back restores its control", timeout: 10)
+        }
+
+        remote.press(.menu)
+        waitUntil("Back hides the controls", app: app, timeout: 5) { !pause.exists }
+        remote.press(.right)
+        assertFocus(app.buttons["player-more"], in: app, context: "Shared controls come back where they were left", timeout: 10)
+        remote.press(.menu)
+        waitUntil("Back hides the controls again", app: app, timeout: 5) { !pause.exists }
+        remote.press(.menu)
+        assertFocus(play, in: app, context: "Shared player Back returns to the title", timeout: 15)
+    }
+
+    private func openSharedTitle(in app: XCUIApplication) -> XCUIElement {
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.waitForExistence(timeout: 45), app.debugDescription)
+        let inBar = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'viewer-tab-' AND hasFocus == true"))
+        for _ in 0..<4 where inBar.count == 0 { remote.press(.up) }
+        reachForSetup(libraries, in: app, limit: 8)
+        assertFocus(libraries, in: app, context: "Encore Libraries tab")
+        remote.press(.select)
+        let title = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture title")).firstMatch
+        let entry = app.buttons["shared-libraries-entry"]
+        waitUntil("Libraries show the other server", app: app, timeout: 20) { title.exists || entry.exists }
+        if !title.exists {
+            reachForSetup(entry, in: app, limit: 12)
+            remote.press(.select)
+            let library = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture movies")).firstMatch
+            reachForSetup(library, in: app, limit: 8)
+            remote.press(.select)
+        }
+        reachForSetup(title, in: app, limit: 12)
+        remote.press(.select)
+        let play = app.buttons["shared-play"]
+        XCTAssertTrue(play.waitForExistence(timeout: 20), app.debugDescription)
+        reachForSetup(play, in: app, limit: 8)
+        return play
+    }
 }
 #endif

@@ -27,6 +27,9 @@ final class TVNavigationServer: @unchecked Sendable {
     private let playableEpisode: Bool
     private var failHome = false
     private var failConnection = false
+    /// The other server refuses to start its title.
+    private var failSharedStart = false
+    func setSharedStartFailure(_ value: Bool) { queue.sync { failSharedStart = value } }
     func setHomeFailure(_ value: Bool) { queue.sync { failHome = value } }
     func setConnectionFailure(_ value: Bool) { queue.sync { failConnection = value } }
 
@@ -150,7 +153,7 @@ final class TVNavigationServer: @unchecked Sendable {
             default: break
             }
             let body = self.response(path, requestBody: requestBody)
-            let status = (plainPath == "/api/v1/search" && self.failSearch) || (plainPath == "/api/v1/hubs" && self.failHome) || (plainPath == "/api/v1/me" && self.failConnection) ? "500 Internal Server Error" : "200 OK"
+            let status = (plainPath == "/api/v1/search" && self.failSearch) || (plainPath == "/api/v1/hubs" && self.failHome) || (plainPath == "/api/v1/me" && self.failConnection) || (plainPath == sharedBase + "/hls/sessions" && self.failSharedStart) ? "500 Internal Server Error" : "200 OK"
             var response = Data("HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
             response.append(body)
             connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
