@@ -50,7 +50,8 @@ internal data class SharedLibraryItem(val source: String, val reference: SharedP
     val presentation: SharedItemPresentation? = null,
     @kotlinx.serialization.Transient val artworkSubject: SharedArtworkSubject? = null) {
     val id get() = listOf(reference.import_id, reference.server_id, reference.catalogue_epoch, reference.library_id, reference.item_id).joinToString("|")
-    val hasChildren get() = kind in setOf("series", "season", "album", "artist", "collection")
+    /** The server's word for a series is "show". */
+    val hasChildren get() = kind in setOf("show", "series", "season", "album", "artist", "collection")
     fun validate(library: SharedLibraryIdentity) {
         reference.validate(); require(source == "shared" && library.contains(reference) && title.toByteArray().size <= 512 && genres.size <= 64)
         parent?.let { it.validate(); require(library.contains(it)) }

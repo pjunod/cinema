@@ -108,6 +108,12 @@ class SharedLibraryTest {
         val working = api.libraries(listOf(assigned[1])); assertEquals(1, working.size); assertEquals(other, working[0].identity)
         assertTrue(requests.all { it.url.encodedPath.startsWith("/api/v1/shared/") })
     }
+    @Test fun aSharedShowAndItsSeasonsHaveChildren() {
+        fun item(kind: String) = Json.decodeFromJsonElement<SharedLibraryItem>(JsonObject(wireItem(first) + ("kind" to JsonPrimitive(kind))))
+        // The kinds the server sends (SourceItemKind): movie, show, season, episode.
+        assertEquals(listOf("show", "season"), listOf("movie", "show", "season", "episode").filter { item(it).hasChildren })
+    }
+
     @Test fun cursorAdvancesAcrossDuplicatesWithoutCrossSourceCollision() {
         var browse = SharedBrowseAccumulator()
         browse = browse.append(page(first, "opaque-1", listOf(item)), null, first)
