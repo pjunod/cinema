@@ -749,8 +749,9 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # The hold menu, Top Shelf, title logo and Live TV picture size journeys are
 # the same kind of addition, and so are Encore's journeys, the Marquee
 # top-bar and row journeys, the empty-Home journeys and the two Standard
-# journeys its review asked for (41 to 58 required journeys).
-CASE_RUNNER_SHA256 = '14b0146dc4f67b3f5975d41761e51008ec0e7b9eb342dd848a3f9530de6eeb3c'
+# journeys its review asked for (41 to 58 required journeys), and the journey
+# that leaves a saved server nothing answers at (59).
+CASE_RUNNER_SHA256 = 'c748a1c2c13f55bd9ad9069d79ec836183dfb373cf46f010d556ba237a7caed6'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing
