@@ -282,7 +282,7 @@ source repeats them at every keyframe.
 Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_retained_and_decodes_to_the_source_pixels`,
 `::a_retained_film_still_indexes_as_vod_presentable`,
 `::an_unreadable_file_records_nothing_and_is_not_retried_at_once`,
-`crates/plurxd/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_refused`,
+`crates/plurxd-media-core/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_played`,
 `crates/plurx-core/src/store/sharing_catalogue_details.rs::recording_the_hevc_census_keeps_the_shared_file_revision`.
 
 ## 5. Open — what is not yet proven
