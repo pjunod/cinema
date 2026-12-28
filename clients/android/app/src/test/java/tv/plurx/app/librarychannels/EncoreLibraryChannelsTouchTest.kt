@@ -17,6 +17,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onFirst
@@ -201,6 +202,17 @@ class EncoreLibraryChannelsTouchTest {
         assertTrue(shows("Resume live"))
         rig.tap("Back")
         assertTrue(shows("New channel"))
+    }
+
+    /** A narrow phone upright: every control on one line, and what follows under what is on rather than in its way. */
+    @Test @Config(qualifiers = "w360dp-h740dp-port-mdpi") fun fullScreenFitsAnUprightPhone() {
+        open(playing)
+        rig.tap("Full screen")
+        fun line(control: String) = compose.onAllNodes((hasContentDescription(control) or hasText(control)) and hasClickAction()).onFirst()
+            .fetchSemanticsNode().boundsInRoot.center.y
+        listOf("From start", "Channels", "More").forEach { assertEquals(it, line("Pause"), line(it), 1f) }
+        fun top(text: String) = compose.onAllNodes(hasText(text), useUnmergedTree = true).onFirst().fetchSemanticsNode().boundsInRoot.top
+        assertTrue(top("Night Ferry") > top("Harbor Nights · On now"))
     }
 
     private fun saysNothingOfThePlayers() = listOf("server-now", "boundary", "Rejoin", "Following live", "HTTP")
