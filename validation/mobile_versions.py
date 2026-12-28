@@ -22,7 +22,14 @@ APPLE_RELEASE_PATHS = (
     "clients/apple/Resources/",
     "clients/apple/TopShelf/",
 )
-APPLE_RELEASE_FILES = frozenset({"clients/apple/project.yml"})
+APPLE_RELEASE_FILES = frozenset(
+    {
+        "clients/apple/project.yml",
+        "clients/apple/iOS.entitlements",
+        "clients/apple/tvOS.entitlements",
+        "clients/apple/TopShelf.entitlements",
+    }
+)
 
 ANDROID_RELEASE_PATHS = ("clients/android/app/src/main/",)
 ANDROID_RELEASE_FILES = frozenset(
@@ -35,6 +42,16 @@ ANDROID_RELEASE_FILES = frozenset(
         "clients/android/settings.gradle.kts",
     }
 )
+
+
+# Files outside clients/ that project.yml and build.gradle.kts bundle into the
+# shipped apps, and the platforms that carry them.
+BUNDLED_RELEASE_FILES = {
+    "crates/plurxd/src/web/reader.js": ("ios", "android"),
+    "crates/plurxd/src/web/offline-reader.js": ("ios", "android"),
+    "crates/plurxd/src/web/offline-reader.html": ("ios", "android"),
+    "crates/plurxd-media-core/src/subtitle_models/self-test.wav": ("ios", "tvos", "android"),
+}
 
 
 # The fixed development placeholder project.yml carries for

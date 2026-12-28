@@ -9769,7 +9769,7 @@ pub mod status {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn idle_observer_republishes_and_stops_on_cancellation() {
             let (_sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9803,7 +9803,7 @@ pub mod status {
                 .expect("observer task");
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watch_change_publishes_without_waiting_for_the_fallback_tick() {
             let (sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9823,7 +9823,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while snapshots.load(Ordering::Relaxed) < 1 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9834,7 +9834,7 @@ pub mod status {
                 .expect("publish watch change");
             tokio::time::timeout(Duration::from_millis(100), async {
                 while snapshots.load(Ordering::Relaxed) < 2 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9849,7 +9849,7 @@ pub mod status {
                 .expect("observer task");
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn closed_watch_records_one_error_and_exits_without_spinning() {
             let (sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9864,14 +9864,17 @@ pub mod status {
                 std::future::pending(),
                 Duration::from_millis(1),
             ));
-            tokio::time::timeout(Duration::from_millis(100), task)
-                .await
-                .expect("closed watch must not spin")
-                .expect("observer task");
+            // Counted in scheduler turns: a loop that spins keeps the runtime
+            // busy, so a paused clock would never reach a timeout.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(task.is_finished(), "closed watch must not spin");
+            task.await.expect("observer task");
             assert_eq!(metrics.snapshot().errors, 1);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watermark_sampler_cancellation_publishes_neither_value_nor_error() {
             let metrics = PassiveRaftMetrics::new(true);
             assert!(metrics.publish(&local_sample(7, Some(42), Some(1))));
@@ -9893,7 +9896,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while calls.load(Ordering::Relaxed) == 0 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9906,6 +9909,8 @@ pub mod status {
             let view = metrics.snapshot();
             assert_eq!(view.watermark, None);
             assert_eq!(view.watermark_errors, 0);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.quorum_attempt().latest_outcome, Some("cancelled"));
         }
 
         #[tokio::test(start_paused = true)]
@@ -9975,7 +9980,7 @@ pub mod status {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watermark_sampler_timeout_keeps_the_source_absent() {
             let metrics = PassiveRaftMetrics::new(true);
             assert!(metrics.publish(&local_sample(7, Some(42), Some(1))));
@@ -9996,13 +10001,16 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while metrics.snapshot().watermark_errors == 0 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
             .expect("sampler timeout recorded");
             cancel.send(()).expect("cancel sampler");
-            task.await.expect("sampler task");
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .expect("sampler cancellation timeout")
+                .expect("sampler task");
             let view = metrics.snapshot();
             assert_eq!(view.watermark, None);
             assert!(view.watermark_errors >= 1);

@@ -38,7 +38,6 @@ pub const SOURCE_START_STAGES: &[&str] = &[
     "assigning",
     "claim_refused",
     "claiming",
-    "copied_audio_preparation",
     "deadline",
     "delivery_policy",
     "factory_invocation",

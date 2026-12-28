@@ -204,12 +204,12 @@ pub struct TrackHeadPts {
 pub const MAX_FRAMECRC_HEAD_BYTES: usize = 64 * 1024;
 
 impl TrackHeadPts {
-    /// The selected 48 kHz TrueHD packet is stream zero in the held tee.
+    /// The selected 48 kHz TrueHD packet is stream zero in the held demux.
     pub fn from_truehd_framecrc(prefix: &str) -> io::Result<Self> {
         Self::from_framecrc(prefix, "0", "audio", Some(("truehd", "48000")))
     }
 
-    /// The selected video packet is stream one in the same held tee, carrying
+    /// The selected video packet is stream one in the same held demux, carrying
     /// original presentation time even when its decode clock starts earlier.
     pub fn video_from_framecrc(prefix: &str) -> io::Result<Self> {
         Self::from_framecrc(prefix, "1", "video", None)
@@ -881,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn held_tee_keeps_selected_video_and_audio_clocks_in_one_origin() {
+    fn held_demux_keeps_selected_video_and_audio_clocks_in_one_origin() {
         let prefix = concat!(
             "#tb 0: 1/1000\n#media_type 0: audio\n#codec_id 0: truehd\n#sample_rate 0: 48000\n",
             "#tb 1: 1/1000\n#media_type 1: video\n#codec_id 1: h264\n",

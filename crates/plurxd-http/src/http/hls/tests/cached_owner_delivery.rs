@@ -23,31 +23,19 @@ mod cached_owner_delivery_tests {
             std::panic::resume_unwind(panic);
         }
     }
-    async fn remote_owner_fixture() {
-        let source_root = crate::test_tempdir().expect("owned leader root");
-        let (source_config, source_http) = crate::owned_loopback_config(source_root.path());
-        drop(
-            plurx_core::store::SqliteStore::open(&source_root.path().join("plurx.db"))
-                .expect("schema"),
-        );
-        let startup = Arc::new(crate::StartupObservationHttp::from_std_listener(source_http)
-            .expect("owned HTTP socket"));
-        let selected = select_daemon_store_observing(&source_config, Some(&crate::cluster::StartupClockAdapter(startup.as_ref())))
-            .await
-            .expect("actual singleton activation within production phase");
-        let leader = selected.membership_manager();
-        let session = uuid::Uuid::new_v4().to_string();
-        let owner_root = crate::test_tempdir().expect("cached caption fixture");
-        let mut owner =
-            HlsDeliveryFixture::publish_without_process(owner_root.path(), &session).await;
-        add_http_text_subtitle(&mut owner, &session).await;
-        owner.mark_started().await;
-        owner.state.node_id = selected.identity.node_id.clone();
-        owner.state.replace_membership(leader.clone());
-        owner.state.media_sessions = crate::media_sessions::MediaSessionCoordinator::new(
-            leader.clone(),
-            Arc::clone(&owner.store),
-        );
+    pub(super) struct JoinedLearner {
+        pub(super) selected: plurx_core::cluster::migration::SelectedStore,
+        pub(super) startup: Arc<crate::StartupObservationHttp>,
+        pub(super) _root: tempfile::TempDir,
+        pub(super) raft_id: u64,
+    }
+
+    /// Join a real second member to the voter serving on `startup`.
+    pub(super) async fn join_learner(
+        leader: &plurx_core::cluster::membership::MembershipManager,
+        startup: &crate::StartupObservationHttp,
+        voter_state: AppState,
+    ) -> JoinedLearner {
         // Admit the ingress through the same learner protocol, clock proof,
         // activation and normal membership initialization used by the daemon.
         // Keep the source clock probe alive while the membership grows.
@@ -67,7 +55,7 @@ mod cached_owner_delivery_tests {
                         "/api/v1/cluster/learner/join/finalize",
                         axum::routing::post(super::super::super::cluster::finalize_learner_join),
                     )
-                    .with_state(owner.state.clone()),
+                    .with_state(voter_state),
             );
         }
         let token = leader
@@ -95,6 +83,45 @@ mod cached_owner_delivery_tests {
         .expect("actual finalized learner activation and clock admission");
         assert!(!token_path.exists(), "a finalized join consumes its token");
         assert_eq!(learner_selected.identity.raft_id, token.raft_id);
+        JoinedLearner {
+            selected: learner_selected,
+            startup: learner_startup,
+            _root: learner_root,
+            raft_id: token.raft_id,
+        }
+    }
+
+    async fn remote_owner_fixture() {
+        let source_root = crate::test_tempdir().expect("owned leader root");
+        let (source_config, source_http) = crate::owned_loopback_config(source_root.path());
+        drop(
+            plurx_core::store::SqliteStore::open(&source_root.path().join("plurx.db"))
+                .expect("schema"),
+        );
+        let startup = Arc::new(crate::StartupObservationHttp::from_std_listener(source_http)
+            .expect("owned HTTP socket"));
+        let selected = select_daemon_store_observing(&source_config, Some(&crate::cluster::StartupClockAdapter(startup.as_ref())))
+            .await
+            .expect("actual singleton activation within production phase");
+        let leader = selected.membership_manager();
+        let session = uuid::Uuid::new_v4().to_string();
+        let owner_root = crate::test_tempdir().expect("cached caption fixture");
+        let mut owner =
+            HlsDeliveryFixture::publish_without_process(owner_root.path(), &session).await;
+        add_http_text_subtitle(&mut owner, &session).await;
+        owner.mark_started().await;
+        owner.state.node_id = selected.identity.node_id.clone();
+        owner.state.replace_membership(leader.clone());
+        owner.state.media_sessions = crate::media_sessions::MediaSessionCoordinator::new(
+            leader.clone(),
+            Arc::clone(&owner.store),
+        );
+        let JoinedLearner {
+            selected: learner_selected,
+            startup: learner_startup,
+            _root: _learner_root,
+            raft_id: learner_raft_id,
+        } = join_learner(&leader, &startup, owner.state.clone()).await;
         let learner_id = learner_selected.identity.node_id.clone();
         let learner = learner_selected.membership_manager();
         let applied = learner_selected
@@ -103,8 +130,8 @@ mod cached_owner_delivery_tests {
             .local_db_raft_metrics()
             .expect("real applied watch")
             .membership_snapshot();
-        assert!(applied.committed && applied.members.contains(&token.raft_id));
-        assert!(!applied.voters.contains(&token.raft_id));
+        assert!(applied.committed && applied.members.contains(&learner_raft_id));
+        assert!(!applied.voters.contains(&learner_raft_id));
         assert!(!plurx_core::cluster::coordination::ClusterJobAuthority::may_run_cluster_jobs(&learner.cluster_access().jobs()).await);
 
         let user = owner

@@ -963,7 +963,6 @@ impl SourceInput {
         self.observer_publication = Some(publication);
         Some(update)
     }
-    #[cfg(unix)]
     pub(crate) fn has_background_budget(&self, expected: Arc<dyn SourceBudget>) -> bool {
         self.state
             .background_budget

@@ -127,8 +127,8 @@ pub struct ItemDto {
     pub poster_sizes: Option<[&'static str; 3]>,
     pub backdrop: Option<String>,
     /// The title's own artwork logo, a PNG with transparency, to show in place
-    /// of its text title. Only on a movie or show's own detail response, and
-    /// absent when there is none.
+    /// of its text title. Only for a movie or show, on its own detail response
+    /// and on the Home rows, and absent when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
     /// Best (max) file height for the item, e.g. 2160 / 1080 / 720. Populated

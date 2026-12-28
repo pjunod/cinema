@@ -2,10 +2,11 @@
 //! and memory of a daemon instance that is proven to have ended.
 //!
 //! Such an obligation holds nothing any more, so this instance does not charge
-//! it. This is a projection at startup, like the extinct rolling copy's: the
-//! journal row keeps its original, unsettled form, and every open derives the
-//! answer again from the recorded owners. No settlement is written, because an
-//! older release refuses a journal with a proof that it does not know.
+//! it, and the journal's producer check does not count it. This is a projection
+//! at startup, like the extinct rolling copy's: the journal row keeps its
+//! original, unsettled form, and every open derives the answer again from the
+//! recorded owners. No settlement is written, because an older release refuses a
+//! journal with a proof that it does not know.
 //!
 //! The caller proves which instances ended
 //! (`recovery::exited_previous_instances`): the daemon was PID 1 of a PID
