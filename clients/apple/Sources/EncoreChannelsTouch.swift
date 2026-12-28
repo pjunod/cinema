@@ -365,7 +365,7 @@ struct EncoreChannelsTouchPage: View {
         if let channel = shown {
             HStack(spacing: 8) {
                 if let failure {
-                    control("channel-retry", "Try again", "arrow.clockwise", stacked: false) {
+                    control("channel-retry", "Try again", "arrow.clockwise", primary: true, stacked: false) {
                         Task { await state.watch(failure.channel, controller: controller) }
                     }
                     if let itemId = failure.itemId {
@@ -536,7 +536,7 @@ struct EncoreChannelsTouchPage: View {
                 message(icon: "exclamationmark.triangle", title: "Can't load channels",
                         detail: "Check that your server is on, then try again.") {
                     Button("Try again") { Task { await controller.refresh() } }
-                        .buttonStyle(EncoreLiveTouchActionStyle())
+                        .buttonStyle(EncoreLiveTouchActionStyle(primary: true))
                         .accessibilityIdentifier("channels-retry")
                         .remoteControl("channels:retry", label: "Try again", managesFocus: false) { Task { await controller.refresh() } }
                 }

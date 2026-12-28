@@ -369,6 +369,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         wait("The failure is on the page") { self.controls(screen)["channels:channel-retry"] != nil }
         XCTAssertEqual(controls(screen)["channels:channel-open-title"]?.label, "Open The Long Tide")
         settle(1.5)
+        XCTAssertTrue(hasAmberButton(screen), "Try again is the main action")
         try snapshot(screen, "states-channels-cannot-play")
     }
 
@@ -385,6 +386,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         wait("The list is read again") { refreshed }
         wait("The page offers another try") { self.controls(screen)["channels:retry"]?.label == "Try again" }
         settle(1)
+        XCTAssertTrue(hasAmberButton(screen), "Try again is the main action")
         try snapshot(screen, "states-channels-cannot-load")
     }
 
@@ -438,6 +440,35 @@ final class EncoreTouchScreensTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while !ready(), Date() < deadline { settle(0.1) }
         XCTAssertTrue(ready(), what)
+    }
+
+    /// A filled amber button: 24 rows on end with 40 points of amber in each.
+    /// Progress lines and tinted words are far thinner.
+    private func hasAmberButton(_ screen: Screen) -> Bool {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let window = screen.window
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        guard let source = image.cgImage else { return false }
+        let width = source.width, height = source.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+            .draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var rows = 0
+        for y in 0..<height {
+            var amber = 0
+            for x in 0..<width {
+                let at = (y * width + x) * 4
+                if pixels[at] > 190, (140...200).contains(pixels[at + 1]), pixels[at + 2] < 125 { amber += 1 }
+            }
+            rows = amber >= 40 ? rows + 1 : 0
+            if rows >= 24 { return true }
+        }
+        return false
     }
 
     private func snapshot(_ screen: Screen, _ name: String) throws {
