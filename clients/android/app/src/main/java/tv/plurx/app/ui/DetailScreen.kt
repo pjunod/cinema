@@ -122,6 +122,7 @@ import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.SurfaceHi
+import tv.plurx.app.data.capabilities
 import tv.plurx.app.data.offline.OfflineBooks
 import tv.plurx.app.data.offline.OfflineDownloads
 import tv.plurx.app.data.offline.needsExplicitResume
@@ -239,7 +240,8 @@ internal fun DetailContent(
     val touch = LocalEncoreTouch.current
     // The lists hold movies and shows. Encore's pages offer the
     // watchlist on an episode too, for the show it belongs to.
-    val listedId = if (item.kind == "movie" || item.kind == "show") item.id
+    val listedId = if (!item.capabilities.lists) null
+    else if (item.kind == "movie" || item.kind == "show") item.id
     else if (encoreTv || touch) detail.ancestors.firstOrNull { it.kind == "show" }?.id else null
     LaunchedEffect(item.id, listedId) {
         if (listedId != null) annotations = catchingUnlessCancelled { vm.annotations(listedId) }.getOrNull()
@@ -352,7 +354,7 @@ internal fun DetailContent(
                     onMakeChannel = onMakeChannel, onWatchedChanged = onWatchedChanged, wide = wide,
                     primaryFocus = primaryFocus, binge = binge)
     }
-    val tags: @Composable () -> Unit = { if (item.kind == "movie" || item.kind == "show") ItemTagsSection(vm, item.id) }
+    val tags: @Composable () -> Unit = { if (item.capabilities.tags && (item.kind == "movie" || item.kind == "show")) ItemTagsSection(vm, item.id) }
     val offload: @Composable () -> Unit = { if (item.hasOffloadedLeaves) OffloadSection(vm, item, onReload = onWatchedChanged) }
     val bingeStrip: @Composable () -> Unit = { binge?.let { BingeSection(vm, it, primaryFocus) } }
     val mediaFocus = remember { FocusRequester() }
@@ -1197,7 +1199,7 @@ internal fun rememberDetailDownload(vm: AppViewModel, item: Item, playable: Medi
         ActivityResultContracts.RequestPermission(),
     ) { /* denial is benign; Android still exposes foreground work */ }
     var downloadError by remember(item.id) { mutableStateOf<String?>(null) }
-    if (playable == null) return null
+    if (playable == null || !item.capabilities.download) return null
     if (item.isBook) {
         if (currentFormFactor() == FormFactor.Television || !playable.supportsOfflineBookReader || !OfflineBooks.canUse(context)) return null
         val book = offlineBookRecords.firstOrNull {
@@ -1372,9 +1374,10 @@ internal fun preplayCost(vm: AppViewModel, file: MediaFileDto, tracks: PreplayTr
     // Pricing a subtitle is the server's answer too. Ask `/decision` with the
     // pending selection and read `selection`; a newer choice supersedes the
     // request in flight, and no choice asks nothing at all.
+    // Another server's title page asks for no decision: starting it does.
     val cost by produceState<PreplaySubtitleCost?>(null, file.id, tracks) {
         val chosen = tracks.subtitle?.index
-        value = if (chosen == null) {
+        value = if (chosen == null || file.sharedFile != null) {
             null
         } else {
             try {

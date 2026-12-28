@@ -82,16 +82,19 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
+import tv.plurx.app.data.capabilities
 import tv.plurx.app.player.PreplayTracks
 import tv.plurx.app.remote.RemoteChoice
 import tv.plurx.app.remote.RemoteOrder
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
+import tv.plurx.app.ui.components.ItemArt
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.MediaRow
-import tv.plurx.app.ui.components.NetworkImage
-import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.qualityFacts
 import tv.plurx.app.ui.components.safeDisplayInsets
+import tv.plurx.app.ui.components.tallArt
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
@@ -237,8 +240,8 @@ internal fun EncoreTouchDetail(
         onStartOver?.let { action("start-over", "Start over", Icons.Filled.Refresh, press = it) }
         if (listedId != null) action("watchlist", if (annotations?.watchlist == true) "On watchlist" else "Watchlist", if (annotations?.watchlist == true) Icons.Filled.Check else Icons.Filled.Add, busy = annotations == null) { edits.toggle("watchlist") }
         download?.let { action("download", it.label, Icons.Filled.Download, busy = !it.enabled, press = it.press) }
-        if (item.kind == "show") action("favorite", if (annotations?.favorite == true) "Favorited" else "Favorite", if (annotations?.favorite == true) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, busy = annotations == null) { edits.toggle("favorite") }
-        if (item.kind != "photo" && !item.isBook) action("watched", if (watched) "Mark unwatched" else "Mark watched", if (watched) Icons.Filled.Refresh else Icons.Filled.CheckCircle, busy = edits.marking) { edits.mark(!watched) }
+        if (item.kind == "show" && item.capabilities.lists) action("favorite", if (annotations?.favorite == true) "Favorited" else "Favorite", if (annotations?.favorite == true) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, busy = annotations == null) { edits.toggle("favorite") }
+        if (item.kind != "photo" && !item.isBook && item.capabilities.markWatched) action("watched", if (watched) "Mark unwatched" else "Mark watched", if (watched) Icons.Filled.Refresh else Icons.Filled.CheckCircle, busy = edits.marking) { edits.mark(!watched) }
     }.take(3)
 
     @Composable
@@ -348,7 +351,7 @@ internal fun EncoreTouchDetail(
         @Composable
         fun Header(titles: Boolean, clamp: Int?) {
             Box {
-                if (titles) TouchArtwork(item.backdrop ?: item.poster, art)
+                if (titles) TouchArtwork(item.wideArt, art)
                 Column(
                     Modifier.fillMaxWidth().padding(horizontal = side).padding(top = if (titles) art - 76.dp else 12.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -394,7 +397,7 @@ internal fun EncoreTouchDetail(
             ) {
                 if (about) item("about") {
                     Row(Modifier.padding(horizontal = side), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        NetworkImage(imageUrl(item.poster ?: item.backdrop), Modifier.padding(top = 24.dp).width(160.dp).aspectRatio(2f / 3f).clip(encoreCorner(8.dp)))
+                        ItemArtwork(item.tallArt, Modifier.padding(top = 24.dp).width(160.dp).aspectRatio(2f / 3f).clip(encoreCorner(8.dp)))
                         Column(Modifier.weight(1f).padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             EncoreHeading("About")
                             Text(synopsis ?: "No description yet.", color = Muted, style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp))
@@ -412,8 +415,8 @@ internal fun EncoreTouchDetail(
         DetailPanel.Tracks -> video?.let { TracksPanel(vm, it, detail.files, tracks, onTracks, onVersion, onReload, closePanel) }
         DetailPanel.More -> DetailMorePanel(
             vm, detail, annotations, listedId, edits, onOpenItem,
-            onFile = if (video != null) ({ next = DetailPanel.File }) else null, onClose = closePanel,
-            extra = if (item.kind in setOf("movie", "show", "episode")) listOf(RemoteChoice("channel", "Make a channel", false, "A channel that plays this and titles like it") { onMakeChannel(item); RemoteOutcome.Applied }) else emptyList(),
+            onFile = if (video != null && item.capabilities.fileDetails) ({ next = DetailPanel.File }) else null, onClose = closePanel,
+            extra = if (item.capabilities.makeChannel && item.kind in setOf("movie", "show", "episode")) listOf(RemoteChoice("channel", "Make a channel", false, "A channel that plays this and titles like it") { onMakeChannel(item); RemoteOutcome.Applied }) else emptyList(),
         )
         DetailPanel.File -> video?.let { DetailFilePanel(vm, it, closePanel) }
     }
@@ -427,9 +430,9 @@ internal fun watchedLine(episodes: List<Item>): String {
 }
 
 @Composable
-private fun TouchArtwork(art: String?, height: Dp) {
+private fun TouchArtwork(art: ItemArt?, height: Dp) {
     Box(Modifier.fillMaxWidth().height(height)) {
-        NetworkImage(imageUrl(art), Modifier.fillMaxSize())
+        ItemArtwork(art, Modifier.fillMaxSize())
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             0f to Bg.copy(alpha = 0.45f), 0.3f to Bg.copy(alpha = 0f), 0.45f to Bg.copy(alpha = 0f), 0.82f to Bg.copy(alpha = 0.8f), 1f to Bg,
         )))
@@ -528,7 +531,7 @@ private fun TouchEpisodeRow(episode: Item, still: Dp, side: Dp, state: String, s
                 .clickable(enabled = !starting, role = Role.Button, onClick = onPlay)
                 .semantics { contentDescription = "Play $title" },
         ) {
-            NetworkImage(imageUrl(episode.backdrop ?: episode.poster), Modifier.fillMaxSize())
+            ItemArtwork(episode.wideArt, Modifier.fillMaxSize())
             Box(Modifier.align(Alignment.Center).size(32.dp).background(VideoChrome.background.copy(alpha = 0.62f), CircleShape), contentAlignment = Alignment.Center) {
                 if (starting) CircularProgressIndicator(Modifier.size(20.dp), color = VideoChrome.text, strokeWidth = 2.dp)
                 else Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = VideoChrome.text, modifier = Modifier.size(20.dp))

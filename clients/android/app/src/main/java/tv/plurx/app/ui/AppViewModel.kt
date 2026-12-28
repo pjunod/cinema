@@ -99,6 +99,8 @@ import tv.plurx.app.data.Session
 import tv.plurx.app.data.ServerDiscovery
 import tv.plurx.app.data.Server
 import tv.plurx.app.data.SettingsStore
+import tv.plurx.app.data.SharedItems
+import tv.plurx.app.data.capabilities
 import tv.plurx.app.data.sameCluster
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.shouldFallBackToLegacyDecision
@@ -1044,6 +1046,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     fun queueOffline(item: Item, file: MediaFileDto): String? {
+        if (SharedItems.isShared(item.id) || SharedItems.isShared(file.id)) return "A title from another server cannot be downloaded"
         val instance = serverInstanceId
             ?: return "Reconnect to this Cinema server before downloading"
         val user = currentUserId
@@ -1100,6 +1103,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         title: String,
         posterPath: String?,
     ): String? {
+        if (SharedItems.isShared(itemId) || SharedItems.isShared(file.id)) return "A title from another server cannot be downloaded"
         if (!file.supportsOfflineBookReader) {
             return "Cinema cannot download this ebook format for in-app reading"
         }
@@ -1283,7 +1287,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun search(query: String): List<Item> = api().search(query.trim()).results
 
-    suspend fun itemDetail(id: Long): ItemDetail = api().item(id)
+    // ---- one title or file of this server ------------------------------------
+    //
+    // Everything below that takes an id refuses a shared title's: it would
+    // name nothing here, or worse. A shared title goes by its reference, to
+    // SharedLibraryClient; [markWatched] is the one call that takes either.
+
+    suspend fun itemDetail(id: Long): ItemDetail = api().item(SharedItems.requireLocal(id))
 
     /**
      * `force` is a verdict override, not a height: the server parses anything
@@ -1308,6 +1318,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         linkReceipt: String? = null,
         retainedPeak: tv.plurx.app.data.DisplayCaps? = null,
     ): PlaybackDecision {
+        SharedItems.requireLocal(fileId)
         fileContext.localId(fileId)
         val measured = Caps.snapshot(getApplication<Application>())
         val snapshot = measured.copy(document = measured.document.copy(
@@ -1335,15 +1346,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return PlaybackDecision(decision, snapshot)
     }
 
-    suspend fun annotations(itemId: Long): ItemAnnotations = api().annotations(itemId)
+    suspend fun annotations(itemId: Long): ItemAnnotations = api().annotations(SharedItems.requireLocal(itemId))
 
-    suspend fun itemTags(itemId: Long): List<Tag> = api().itemTags(itemId).tags
+    suspend fun itemTags(itemId: Long): List<Tag> = api().itemTags(SharedItems.requireLocal(itemId)).tags
 
     suspend fun tagCatalog(): TagCatalog = api().tags()
 
     /** PUT the ticked editable ids; the answer is the title's tags as the reader now sees them. */
     suspend fun setItemTags(itemId: Long, tagIds: List<Long>): List<Tag> =
-        api().setItemTags(itemId, TagIdsBody(tagIds)).tags
+        api().setItemTags(SharedItems.requireLocal(itemId), TagIdsBody(tagIds)).tags
 
     /** Create a private tag; a 409 means the name exists, so return that tag instead. */
     suspend fun createPrivateTag(name: String): Tag = try {
@@ -1357,9 +1368,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         api().rowItems(rowId, offset, limit)
 
     /** Admin: ask Curator for an offloaded title back. Throws with the server's own sentence on a refusal. */
-    suspend fun getItBack(itemId: Long): OffloadAnswer = offloadAnswerOrThrow(api().getItBack(itemId))
+    suspend fun getItBack(itemId: Long): OffloadAnswer = offloadAnswerOrThrow(api().getItBack(SharedItems.requireLocal(itemId)))
 
-    suspend fun offloadStatus(itemId: Long): OffloadAnswer = api().offloadStatus(itemId)
+    suspend fun offloadStatus(itemId: Long): OffloadAnswer = api().offloadStatus(SharedItems.requireLocal(itemId))
 
     /** Re-read the reader's lists after a toggle so Home matches on return. */
     suspend fun refreshLists() {
@@ -1373,6 +1384,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Put an item on, or take it off, the reader's `watchlist` or `favorite` list. */
     suspend fun setListed(itemId: Long, list: String, listed: Boolean) {
+        SharedItems.requireLocal(itemId)
         if (listed) api().addToList(itemId, list) else api().removeFromList(itemId, list)
     }
 
@@ -1382,7 +1394,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * re-asked rather than guessed.
      */
     internal suspend fun prepareEnhancements(fileId: Long): tv.plurx.app.ui.components.PrepareOutcome {
-        val response = api().prepareEnhancements(fileId)
+        val response = api().prepareEnhancements(SharedItems.requireLocal(fileId))
         return if (response.isSuccessful) tv.plurx.app.ui.components.PrepareOutcome(true, null)
         else tv.plurx.app.ui.components.PrepareOutcome(false, tv.plurx.app.ui.components.prepareRefusalMessage(
             runCatching { response.errorBody()?.string() }.getOrNull()))
@@ -1393,7 +1405,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * (nothing is probed by opening an item). Null for a file without video.
      */
     suspend fun picture(fileId: Long): Picture? =
-        api().picture(fileId, DecisionCapsReq(Caps.snapshot(getApplication<Application>()).document)).picture
+        api().picture(SharedItems.requireLocal(fileId), DecisionCapsReq(Caps.snapshot(getApplication<Application>()).document)).picture
 
     suspend fun enhancementWork(jobId: String): tv.plurx.app.data.EnhancementWork = api().enhancementWork(jobId)
 
@@ -1402,9 +1414,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun cancelEnhancementWork(jobId: String): Boolean = api().cancelClusterJob(jobId).isSuccessful
 
     suspend fun setWatched(itemId: Long, watched: Boolean): Int = if (watched) {
-        api().markWatched(itemId).updated
+        api().markWatched(SharedItems.requireLocal(itemId)).updated
     } else {
-        api().markUnwatched(itemId).updated
+        api().markUnwatched(SharedItems.requireLocal(itemId)).updated
+    }
+
+    /** Mark any title a page shows. A shared one keeps its history on this server, under its own reference. */
+    internal suspend fun markWatched(item: Item, watched: Boolean) {
+        val shared = item.shared
+        if (shared == null) { setWatched(item.id, watched); return }
+        require(item.capabilities.markWatched) { "Only a movie or an episode from another server can be marked." }
+        SharedLibraryClient.create().setWatched(shared.reference, watched)
     }
 
     suspend fun nextEpisode(itemId: Long): PlaybackTarget? = libraryNext(itemId)?.next?.playback
@@ -1527,6 +1547,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * same show, or the person changed while it was in flight.
      */
     internal suspend fun bingeShow(showId: Long): BingeStatus? {
+        SharedItems.requireLocal(showId)
         val caches = bingeCaches()
         val seq = caches.showReads.issue(showId)
         val answer = try {
@@ -1569,12 +1590,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     internal suspend fun bingeStart(showId: Long, from: BingeFrom?, invite: List<Long>) =
-        bingeWrite { api().bingeStart(showId, BingeStartBody(from, invite)) }
-    internal suspend fun bingeJoin(showId: Long, from: BingeFrom?) = bingeWrite { api().bingeJoin(showId, BingeFromBody(from)) }
-    internal suspend fun bingeLeave(showId: Long) = bingeWrite { api().bingeLeave(showId) }
-    internal suspend fun bingeEnd(showId: Long) = bingeWrite { api().bingeEnd(showId) }
-    internal suspend fun bingeSkip(episodeId: Long) = bingeWrite { api().bingeSkip(episodeId) }
-    internal suspend fun bingeUnskip(episodeId: Long) = bingeWrite { api().bingeUnskip(episodeId) }
+        bingeWrite { api().bingeStart(SharedItems.requireLocal(showId), BingeStartBody(from, invite)) }
+    internal suspend fun bingeJoin(showId: Long, from: BingeFrom?) = bingeWrite { api().bingeJoin(SharedItems.requireLocal(showId), BingeFromBody(from)) }
+    internal suspend fun bingeLeave(showId: Long) = bingeWrite { api().bingeLeave(SharedItems.requireLocal(showId)) }
+    internal suspend fun bingeEnd(showId: Long) = bingeWrite { api().bingeEnd(SharedItems.requireLocal(showId)) }
+    internal suspend fun bingeSkip(episodeId: Long) = bingeWrite { api().bingeSkip(SharedItems.requireLocal(episodeId)) }
+    internal suspend fun bingeUnskip(episodeId: Long) = bingeWrite { api().bingeUnskip(SharedItems.requireLocal(episodeId)) }
     internal suspend fun bingeAccept(invitationId: String, from: BingeFrom?) =
         bingeWrite { api().bingeAccept(invitationId, BingeFromBody(from)) }
     internal suspend fun bingeDecline(invitationId: String) = bingeWrite { api().bingeDecline(invitationId) }
@@ -1720,6 +1741,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun createHlsSession(fileId: Long, body: CreateSessionReq, fileContext: PlaybackFileContext = PlaybackFileContext.local(fileId), linkReceipt: String? = null): HlsStart {
+        SharedItems.requireLocal(fileId)
         fileContext.localId(fileId)
         requireNotNull(body.caps) {
             "Playback session is missing its decision capabilities."
@@ -1770,8 +1792,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun reportProgress(itemId: Long, positionMs: Long, durationMs: Long?, method: String? = null) {
         try {
-            api().progress(itemId, ProgressReq(positionMs, durationMs, deliveryMethod = normalizedPlaybackMethod(method)))
+            api().progress(SharedItems.requireLocal(itemId), ProgressReq(positionMs, durationMs, deliveryMethod = normalizedPlaybackMethod(method)))
         } catch (_: Exception) {
+            // A shared title's id ends here too: its player reports by reference.
             // Progress is best-effort; a dropped beat shouldn't surface an error.
         }
     }

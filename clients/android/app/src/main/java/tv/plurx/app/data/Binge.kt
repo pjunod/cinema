@@ -769,7 +769,7 @@ data class BingePageContext(
 /** Movies, specials and anything outside a show have none. */
 internal fun bingePageContext(detail: ItemDetail): BingePageContext? {
     val item = detail.item
-    if (item.kind !in setOf("show", "season", "episode")) return null
+    if (item.kind !in setOf("show", "season", "episode") || !item.capabilities.binge) return null
     val show = if (item.kind == "show") item else detail.ancestors.lastOrNull { it.kind == "show" } ?: return null
     val season = if (item.kind == "show") null else item.season_number
     if (item.kind != "show" && (season == null || season <= 0)) return null

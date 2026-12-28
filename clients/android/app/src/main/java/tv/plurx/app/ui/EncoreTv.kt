@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -68,8 +69,8 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.ui.components.MarqueeFocusEdge
 import tv.plurx.app.ui.components.MarqueeFocusWhite
 import tv.plurx.app.ui.components.MediaFact
-import tv.plurx.app.ui.components.NetworkImage
-import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.ItemArt
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.inFlight
 import tv.plurx.app.ui.components.marqueeFocusEdge
 import tv.plurx.app.ui.components.tvFocusVisible
@@ -81,6 +82,7 @@ import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
 import tv.plurx.app.ui.theme.SurfaceHi
+import tv.plurx.app.ui.theme.VideoChrome
 
 /*
  * What Encore's television pages share (ENCORE-DESIGN-CONTRACT.md §3, §5.1):
@@ -163,10 +165,10 @@ internal fun encoreType(theme: Typography): Typography = theme.copy(labelSmall =
 
 /** A title's artwork across the top of the screen, behind the pill, faded into the page wherever text sits. */
 @Composable
-internal fun EncoreBackdrop(art: String?, modifier: Modifier = Modifier) {
+internal fun EncoreBackdrop(art: ItemArt?, modifier: Modifier = Modifier) {
     Box(modifier.fillMaxWidth().height(EncoreArtworkHeight)) {
-        Crossfade(art, animationSpec = tween(300), label = "encore-artwork") { path ->
-            if (path == null) Box(Modifier.fillMaxSize()) else NetworkImage(imageUrl(path), Modifier.fillMaxSize())
+        Crossfade(art, animationSpec = tween(300), label = "encore-artwork") { picture ->
+            if (picture == null) Box(Modifier.fillMaxSize()) else ItemArtwork(picture, Modifier.fillMaxSize())
         }
         Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
             0f to Bg, 0.3f to Bg.copy(alpha = 0.9f), 0.58f to Bg.copy(alpha = 0.35f), 0.76f to Bg.copy(alpha = 0f),
@@ -259,10 +261,27 @@ internal fun EncoreHeadline(title: String, size: Int, modifier: Modifier = Modif
     )
 }
 
-/** Year, kind and length, with the quality pills after them on the same line. */
+/** Which server a shared title comes from: "From Juniper". It has no colour of its own and takes no focus. */
+@Composable
+internal fun EncoreFrom(serverName: String, modifier: Modifier = Modifier, ink: Color = OnBg) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Icon(Icons.Outlined.Group, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+        Text("From $serverName", color = ink, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The same mark on a card's artwork, which has no room for the name; a screen reader hears it. */
+@Composable
+internal fun EncoreSharedMark(serverName: String, modifier: Modifier = Modifier, size: Dp = 20.dp) {
+    Box(modifier.size(size).background(VideoChrome.background.copy(alpha = 0.72f), CircleShape), contentAlignment = Alignment.Center) {
+        Icon(Icons.Outlined.Group, contentDescription = "From $serverName", tint = VideoChrome.text, modifier = Modifier.size(size * 0.6f))
+    }
+}
+
+/** Year, kind and length, with the quality pills after them on the same line, then [from], the server of a shared title. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun EncoreFactsLine(text: String, facts: List<MediaFact>, modifier: Modifier = Modifier) {
+internal fun EncoreFactsLine(text: String, facts: List<MediaFact>, modifier: Modifier = Modifier, from: String? = null) {
     FlowRow(
         modifier.heightIn(min = 22.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -271,6 +290,7 @@ internal fun EncoreFactsLine(text: String, facts: List<MediaFact>, modifier: Mod
     ) {
         if (text.isNotEmpty()) Text(text, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
         facts.forEach { QualityPill(it, OnBg) }
+        from?.let { EncoreFrom(it, Modifier.padding(start = if (text.isEmpty() && facts.isEmpty()) 0.dp else 5.dp)) }
     }
 }
 

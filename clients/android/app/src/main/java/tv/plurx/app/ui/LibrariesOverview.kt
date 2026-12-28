@@ -75,9 +75,10 @@ import tv.plurx.app.remote.RemoteOrder
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.ui.components.MediaRow
-import tv.plurx.app.ui.components.NetworkImage
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.RequestInitialFocus
-import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.posterArt
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.theme.Accent
@@ -247,7 +248,7 @@ private fun LastOpenedMark(modifier: Modifier = Modifier) {
 /** Artwork, or a neutral block where there is none yet. */
 @Composable
 private fun Artwork(item: Item?, landscape: Boolean, modifier: Modifier) {
-    NetworkImage(imageUrl(if (landscape) item?.backdrop ?: item?.poster else item?.poster), modifier.background(SurfaceHi))
+    ItemArtwork(if (landscape) item?.wideArt else item?.posterArt, modifier.background(SurfaceHi))
 }
 
 @OptIn(ExperimentalLayoutApi::class)

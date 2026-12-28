@@ -74,6 +74,7 @@ import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.Session
 import tv.plurx.app.data.SubtitleStream
+import tv.plurx.app.data.capabilities
 import tv.plurx.app.player.PreplayTracks
 import tv.plurx.app.player.SubtitleChoice
 import tv.plurx.app.player.languageName
@@ -93,6 +94,7 @@ import tv.plurx.app.ui.components.isForcedSubtitleStream
 import tv.plurx.app.ui.components.qualityFacts
 import tv.plurx.app.ui.components.subtitleFormatLabel
 import tv.plurx.app.ui.components.videoFacts
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
@@ -190,7 +192,7 @@ internal fun encoreTrackChoices(
         choice("subtitle:$index", marked(encoreSubtitleName(stream), default), index == current) { onTracks(tracks.copy(subtitle = if (default) null else SubtitleChoice(index, stream.track_id))) }
     }
     val versions = files.map { version ->
-        choice("version:${version.id}", encoreVersionName(version) to listOfNotNull(version.filename, version.dv_facts, "Missing on the server".takeIf { !version.available }).joinToString(" · "), version.id == file.id) { onVersion(version.id) }
+        choice("version:${version.id}", encoreVersionName(version) to listOfNotNull(version.filename.ifEmpty { null }, version.dv_facts, "Missing on the server".takeIf { !version.available }).joinToString(" · "), version.id == file.id) { onVersion(version.id) }
     }
     return Triple(audio, subtitles, versions)
 }
@@ -301,7 +303,7 @@ internal fun EncoreDetail(
     )
 
     Box(Modifier.fillMaxSize()) {
-        EncoreBackdrop(item.backdrop ?: item.poster)
+        EncoreBackdrop(item.wideArt)
         val rows = LocalBringIntoViewSpec.current
         CompositionLocalProvider(LocalBringIntoViewSpec provides PageScrollsItself) {
             Column(Modifier.fillMaxSize().fadeUnderPill { scroll.value > 0 }.verticalScroll(scroll)) {
@@ -314,7 +316,7 @@ internal fun EncoreDetail(
                     val within = show != null && show != item.title
                     DetailTitle(item, titleLogoSize(FormFactor.Television)) { EncoreHeadline(if (within) show!! else item.title, 40, Modifier.widthIn(max = 640.dp)) }
                     if (within) Text(encoreEpisodeLine(item) ?: item.title, color = OnBg, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    EncoreFactsLine(encoreMeta(item, best?.duration_ms ?: durationMs), best?.let(::qualityFacts).orEmpty())
+                    EncoreFactsLine(encoreMeta(item, best?.duration_ms ?: durationMs), best?.let(::qualityFacts).orEmpty(), from = item.shared?.serverName)
                     annotations?.ratings?.takeIf { it.isNotEmpty() && !within }?.let { ratings ->
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { ratings.forEach { RatingChip(it) } }
                     }
@@ -397,7 +399,7 @@ internal fun EncoreDetail(
     when (panel) {
         null -> Unit
         DetailPanel.Tracks -> video?.let { TracksPanel(vm, it, detail.files, tracks, onTracks, onVersion, onReload, closePanel) }
-        DetailPanel.More -> DetailMorePanel(vm, detail, annotations, listedId, edits, onOpenItem, onFile = if (video != null) ({ next = DetailPanel.File }) else null, onClose = closePanel)
+        DetailPanel.More -> DetailMorePanel(vm, detail, annotations, listedId, edits, onOpenItem, onFile = if (video != null && item.capabilities.fileDetails) ({ next = DetailPanel.File }) else null, onClose = closePanel)
         DetailPanel.File -> video?.let { DetailFilePanel(vm, it, closePanel) }
     }
 }
@@ -437,7 +439,7 @@ internal fun rememberDetailEdits(
     fun mark(watched: Boolean) {
         if (changingWatch) return
         changingWatch = true
-        scope.launch { catchingUnlessCancelled { vm.setWatched(item.id, watched) }; changingWatch = false; onReload() }
+        scope.launch { catchingUnlessCancelled { vm.markWatched(item, watched) }; changingWatch = false; onReload() }
     }
     return DetailEdits(::toggle, ::mark, changingWatch)
 }
@@ -460,7 +462,8 @@ internal fun DetailMorePanel(
         fun row(key: String, label: String, detail: String? = null, on: Boolean = false, act: () -> Unit) =
             add(RemoteChoice(key, label, on, detail) { act(); RemoteOutcome.Applied })
         val rollup = item.rollup
-        if (rollup != null) {
+        if (!item.capabilities.markWatched) Unit
+        else if (rollup != null) {
             if (rollup.leaves > rollup.watched) row("watched", markWatchedLabel(item.kind)) { edits.mark(true) }
             if (rollup.watched > 0) row("unwatched", markUnwatchedLabel(item.kind)) { edits.mark(false) }
         } else if (item.kind != "photo" && !item.isBook) {
@@ -473,7 +476,7 @@ internal fun DetailMorePanel(
         }
         onFile?.let { row("file", "File details", "Video, Dolby Vision, preparation and diagnostics", act = it) }
     }, note = "Nothing more for this title.") { first ->
-        if (item.kind == "movie" || item.kind == "show") Column(if (LocalEncoreTouch.current) first else first.padding(start = 14.dp, end = 14.dp, top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { ItemTagsSection(vm, item.id) }
+        if (item.capabilities.tags && (item.kind == "movie" || item.kind == "show")) Column(if (LocalEncoreTouch.current) first else first.padding(start = 14.dp, end = 14.dp, top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { ItemTagsSection(vm, item.id) }
     }), onClose)
 }
 
@@ -543,7 +546,7 @@ internal fun TracksPanel(
         EncorePanelTab("Subtitles", subtitles, note = unread) {
             Column(Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 notice?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
-                if (unread == null && file.video_codec != null) AISubtitleItemSection(vm, file, file.available, tracks, generated, onReload) { onTracks(tracks.copy(subtitle = it)) }
+                if (unread == null && file.video_codec != null && file.sharedFile == null) AISubtitleItemSection(vm, file, file.available, tracks, generated, onReload) { onTracks(tracks.copy(subtitle = it)) }
             }
         },
         EncorePanelTab("Version", versions),

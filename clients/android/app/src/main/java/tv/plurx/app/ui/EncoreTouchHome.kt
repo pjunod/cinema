@@ -43,9 +43,9 @@ import androidx.compose.ui.unit.sp
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.ui.components.MediaFact
-import tv.plurx.app.ui.components.NetworkImage
-import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.itemResolutionFact
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
@@ -81,11 +81,11 @@ internal fun EncoreTouchFeature(feature: EncoreFeature, onPlay: () -> Unit, onDe
     )
     @Composable fun details(modifier: Modifier) = EncoreButton("Details", onDetails, modifier.remoteAction("home:feature:$FEATURE_DETAILS", "Details") { onDetails(); RemoteOutcome.Applied })
     @Composable fun Eyebrow() = Text(feature.eyebrow, color = OnBg, fontSize = 12.sp, letterSpacing = 0.1.em, fontWeight = FontWeight.SemiBold, maxLines = 1)
-    val art = item.backdrop ?: item.poster
+    val art = item.wideArt
     if (currentFormFactor() == FormFactor.Compact) {
         Column(Modifier.padding(horizontal = pageSide()).padding(bottom = 8.dp).fillMaxWidth().clip(encoreCorner()).background(SurfaceColor).testTag("encore-feature")) {
             Box(Modifier.fillMaxWidth().aspectRatio(380f / 214f).clickable(onClickLabel = "Details", onClick = onDetails)) {
-                NetworkImage(imageUrl(art), Modifier.fillMaxSize())
+                ItemArtwork(art, Modifier.fillMaxSize())
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.3f to SurfaceColor.copy(alpha = 0f), 0.72f to SurfaceColor.copy(alpha = 0.82f), 1f to SurfaceColor)))
                 Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Eyebrow()

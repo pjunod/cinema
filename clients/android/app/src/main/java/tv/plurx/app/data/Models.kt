@@ -216,6 +216,8 @@ data class Item(
      * leaf is (`rollup.offloaded` counts a partial offload).
      */
     val offloaded: Boolean = false,
+    /** Set on a title from another server, whose [id] is then negative ([SharedItems]). Never on the wire. */
+    @kotlinx.serialization.Transient val shared: SharedLink? = null,
 ) {
     val hasOffloadedLeaves get() = offloaded || (rollup?.offloaded ?: 0L) > 0L
     val isPlayableVideo get() = kind == "movie" || kind == "episode" || kind == "video"
@@ -385,6 +387,8 @@ data class MediaFileDto(
     val vod_index_refusal: String? = null,
     val probed: Boolean = true,
     val missing_path: String? = null,
+    /** Set on a file from another server, whose [id] is then negative ([SharedItems]). Never on the wire. */
+    @kotlinx.serialization.Transient val sharedFile: SharedFileLink? = null,
 ) {
     val isEpub: Boolean
         get() = container.equals("epub", ignoreCase = true) || filename.endsWith(".epub", ignoreCase = true)

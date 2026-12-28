@@ -83,6 +83,7 @@ import tv.plurx.app.ui.currentFormFactor
 import tv.plurx.app.ui.EncoreChip
 import tv.plurx.app.ui.EncoreHeading
 import tv.plurx.app.ui.EncoreRow
+import tv.plurx.app.ui.EncoreSharedMark
 import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.encoreCorner
 import tv.plurx.app.ui.encoreGap
@@ -144,6 +145,8 @@ internal fun PosterCard(
     captionLines: Int = 2,
     /** The card's companion-remote id after the row's prefix; the item id unless one item has two cards. */
     remoteId: String = item.id.toString(),
+    /** Marks a title from another server, where such cards stand among this server's own. */
+    markShared: Boolean = false,
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -200,8 +203,8 @@ internal fun PosterCard(
                     },
                 )
         ) {
-            NetworkImage(
-                imageUrl(if (landscape) item.backdrop ?: item.poster else item.poster),
+            ItemArtwork(
+                if (landscape) item.wideArt else item.posterArt,
                 // Marquee dims the picture alone, so the badge and title still read.
                 Modifier.fillMaxSize().then(if (item.offloaded && palette.isMarquee) Modifier.alpha(0.5f) else Modifier),
             )
@@ -254,6 +257,9 @@ internal fun PosterCard(
                         )
                     }
                 }
+            }
+            if (markShared) item.shared?.let {
+                EncoreSharedMark(it.serverName, Modifier.align(Alignment.BottomStart).padding(start = 6.dp, bottom = if (landscape) 9.dp else 6.dp), size = if (landscape) 22.dp else 20.dp)
             }
             item.watch?.let { w ->
                 val pct = progressFraction(w.position_ms, w.duration_ms ?: item.runtime_ms)
@@ -330,6 +336,8 @@ fun MediaRow(
     captionLines: Int = 2,
     /** The item as its card draws it, when that differs from what it opens. */
     shown: (Item) -> Item = { it },
+    /** As [PosterCard]'s. */
+    markShared: Boolean = false,
     onOpen: (Item) -> Unit,
 ) = MediaCardRow(
     title = title,
@@ -350,6 +358,7 @@ fun MediaRow(
     revealKey = revealItem?.toString(),
     revealAtStart = revealAtStart,
     enterKey = enterItem?.toString(),
+    markShared = markShared,
     onOpen = onOpen,
 )
 
@@ -382,6 +391,7 @@ internal fun <T> MediaCardRow(
     revealKey: String? = null,
     revealAtStart: Boolean = false,
     enterKey: String? = null,
+    markShared: Boolean = false,
     onOpen: (T) -> Unit,
 ) {
     if (cards.isEmpty()) return
@@ -501,6 +511,7 @@ internal fun <T> MediaCardRow(
                     width = posterWidth,
                     resolutionPlacement = resolutionPlacement,
                     landscape = landscape,
+                    markShared = markShared,
                 ) { onOpen(card) }
             }
         }
