@@ -186,6 +186,8 @@ final class EncoreSharedTitleTests: XCTestCase {
         let url = request.url!, path = url.path, name = url.lastPathComponent
         func json(_ value: Any, _ status: Int = 200) throws -> (Int, String, Data) { (status, "application/json", try JSONSerialization.data(withJSONObject: value)) }
         if path.contains("/art/") { return (200, "image/png", pictures[String(name.prefix(1))] ?? Data()) }
+        // This server cannot list its shared libraries now: what a test put on the shelves stays.
+        if path.hasSuffix("/shared/libraries") { return try json(["message": "No"], 503) }
         guard path.contains("/shared/imports/") else { return (404, "application/json", Data("{}".utf8)) }
         guard status == 200 else { return try json(["message": "No"], status) }
         if path.hasSuffix("/watched"), let id = Int(path.split(separator: "/").dropLast().last ?? "") {
@@ -321,6 +323,31 @@ final class EncoreSharedTitleTests: XCTestCase {
         XCTAssertEqual(asked("POST /api/v1/shared/imports/\(films.identity.importId)/items/7/watched"), 1)
         XCTAssertEqual(published.first?.watch?.watched, true)
         XCTAssertEqual(SharedItems.shared.card(for: films.identity.reference("7"))?.watch?.watched, true)
+    }
+
+    /// What the player asks for once its last place is saved.
+    func testStoppingShowsTheNewPlaceOnThePageAndItsCards() async throws {
+        let screen = try show(7, in: films)
+        try await wait("The page is read") { self.controls(screen)["detail:start-over"] != nil }
+        let reference = films.identity.reference("7")
+        let card = try XCTUnwrap(SharedItems.shared.card(for: reference))
+        XCTAssertEqual(card.watch?.positionMs, 3_120_000)
+        screen.model.sharedServers = [SharedServer(id: "s", name: "Juniper", shelves: [SharedShelf(row: films, items: [card], total: 1)])]
+
+        watches[7] = ["position_ms": 6_000_000, "duration_ms": 7_440_000, "watched": false, "sequence": 4, "updated_at_ms": 20_000]
+        await screen.model.sharedPlaybackStopped(reference)
+        func shelved() -> Watch? { screen.model.sharedServers.first?.shelves.first?.items.first?.watch }
+        XCTAssertEqual(shelved()?.positionMs, 6_000_000)
+        XCTAssertEqual(SharedItems.shared.card(for: reference)?.watch?.positionMs, 6_000_000)
+        #if os(iOS)
+        try await wait("The page says what is left now") { self.controls(screen)["detail:play"]?.label == "Resume · 24 min left" }
+        #endif
+
+        watches[7] = ["position_ms": 0, "watched": true, "sequence": 5, "updated_at_ms": 30_000]
+        await screen.model.sharedPlaybackStopped(reference)
+        XCTAssertEqual(shelved()?.watched, true)
+        try await wait("A finished film has nothing to resume") { self.controls(screen)["detail:start-over"] == nil && self.controls(screen)["detail:play"] != nil }
+        XCTAssertEqual(controls(screen)["detail:watched"]?.label, "Mark unwatched")
     }
 
     func testATitleItsServerCannotStartSaysSoAndIsStillMarked() async throws {

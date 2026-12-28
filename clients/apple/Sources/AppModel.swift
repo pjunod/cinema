@@ -1038,6 +1038,8 @@ final class AppModel: ObservableObject {
         guard layout == .encore, let reference, let library = SharedItems.shared.card(for: reference)?.shared?.library,
               let answer = try? await sharedLibraryClient().detail(reference), generation == authenticationGeneration,
               let fresh = SharedItems.shared.item(answer.item, in: library, watch: answer.watch) else { return }
+        // Its history is not in the Home load below.
+        loadShared()
         publishTitleChange(fresh)
         await loadHome()
     }
