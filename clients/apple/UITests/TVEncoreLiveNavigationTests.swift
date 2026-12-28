@@ -62,6 +62,7 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         let onNow = app.buttons["live-view-on-now"], guide = app.buttons["live-view-guide"]
         let recordings = app.buttons["live-view-recordings"], channels = app.buttons["live-view-channels"]
         assertFocus(row, in: app, context: "Encore Live TV arrives on a channel", timeout: 15)
+        capture("Encore On now", in: app)
         XCTAssertFalse(app.navigationBars["Live TV"].exists, "The tab says where the viewer is; the page has no title of its own")
         press(.up, reaches: onNow, "Encore Up from the first channel", in: app)
         press(.right, reaches: guide, "Encore Guide segment", in: app)
@@ -83,6 +84,7 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         // The guide, its time steps above it, and the cell it returns to.
         remote.press(.select)
         waitUntil("The guide takes focus", app: app, timeout: 10) { self.control("live-guide-programme:news:", in: app).exists }
+        capture("Encore guide", in: app)
         remote.press(.down)
         waitUntil("The guide moves down a channel", app: app, timeout: 5) { self.control("live-guide-programme:two:", in: app).exists }
         remote.press(.up)
@@ -124,6 +126,7 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         assertFocus(app.buttons["live-player-reveal"], in: app, context: "Encore full-screen controls hide", timeout: 25)
         XCTAssertFalse(pause.exists)
         press(.right, reaches: pause, "Encore full-screen controls return on Pause", in: app)
+        capture("Encore full screen", in: app)
         press(.right, reaches: app.buttons["live-player-guide"], "Encore full-screen Guide", in: app)
         press(.right, reaches: app.buttons["live-player-channels"], "Encore full-screen Channels", in: app)
         press(.right, reaches: app.buttons["live-player-info"], "Encore full-screen Info", in: app)
@@ -147,6 +150,7 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         remote.press(.menu)
         waitUntil("Back hides the controls", app: app, timeout: 5) { !pause.exists }
         press(.menu, reaches: row, "Encore Back returns to the channel", in: app)
+        capture("Encore On now while watching", in: app)
         XCTAssertTrue(app.buttons["live-view-on-now"].isSelected)
 
         // The page's More hands over to Captions the same way.
@@ -159,6 +163,83 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         remote.press(.select)
         assertFocus(app.buttons["choice:auto"], in: app, context: "Encore Captions from the page's More", timeout: 10)
         press(.menu, reaches: pageMore, "Encore Back closes Captions on the page", in: app)
+    }
+
+    /// Channels, from the switcher: its list, what is on beside it, and the
+    /// rows that cannot be watched.
+    func testChannelsOpensOnAChannelAndItsListAndButtonsLeadToEachOther() throws {
+        executionTimeAllowance = 300
+        let server = try TVNavigationServer(homeTitles: true, showcase: true, liveLineup: true, channelLineup: .full)
+        let app = try openLiveTv(server)
+        defer { server.stop(); app.terminate() }
+        let segment = app.buttons["live-view-channels"], favourites = app.buttons["channels-favorites"], more = app.buttons["channels-more"]
+        func row(_ id: String) -> XCUIElement { app.buttons["channel-row:" + id] }
+        // Home has read some of these titles for itself.
+        let items = [704, 701, 801, 806, 808, 811, 812, 813, 815, 821]
+        let before = items.map { server.requestCount("/api/v1/items/\($0)") }
+        openChannels(app)
+        assertFocus(row("harbor"), in: app, context: "Encore Channels opens on its first channel", timeout: 15)
+        Thread.sleep(forTimeInterval: 1)
+        capture("Encore Channels on now", in: app)
+        XCTAssertEqual(app.staticTexts["channels-count"].label, "12 channels")
+        // Along the picture's buttons and back to the same channel.
+        press(.down, reaches: row("northfield"), "Encore second channel", in: app)
+        press(.right, reaches: app.buttons["channel-watch"], "Encore Right from a channel reaches Watch", in: app)
+        press(.right, reaches: app.buttons["channel-from-start"], "Encore Watch from start", in: app)
+        press(.right, reaches: app.buttons["channel-favorite"], "Encore channel Favorite", in: app)
+        for _ in 0..<2 { remote.press(.left) }
+        press(.left, reaches: row("northfield"), "Encore Left returns to the same channel", in: app)
+        // Only the rows that have been on screen have asked for their titles.
+        for item in [811, 812, 813] { XCTAssertEqual(server.requestCount("/api/v1/items/\(item)"), 0, "\(item) is below the screen") }
+        // A channel that is not ready keeps focus and says why.
+        reach(row("new"), pressing: .down, in: app)
+        XCTAssertTrue(row("new").label.contains("Getting ready"), row("new").label)
+        remote.press(.select)
+        assertFocus(row("new"), in: app, context: "Encore channel that is not ready keeps focus")
+        XCTAssertFalse(app.buttons["channel-watch"].exists)
+        reach(row("winter"), pressing: .down, in: app)
+        waitUntil("The last rows look their titles up", app: app, timeout: 5) { server.requestCount("/api/v1/items/813") == 1 }
+        XCTAssertTrue(row("winter").label.contains("Switched off"), row("winter").label)
+        capture("Encore Channels not ready", in: app)
+        // The header, and Favorites.
+        reach(row("harbor"), pressing: .up, in: app, limit: 14)
+        for (item, earlier) in zip(items, before) {
+            XCTAssertEqual(server.requestCount("/api/v1/items/\(item)") - earlier, 1, "\(item) is asked for once")
+        }
+        press(.up, reaches: segment, "Encore Up from the first channel reaches Channels", in: app)
+        reachForSetup(favourites, in: app, limit: 6)
+        remote.press(.select)
+        waitUntil("Favorites leaves two channels", app: app, timeout: 5) { app.staticTexts["channels-count"].label == "2 channels" }
+        remote.press(.select)
+        press(.right, reaches: more, "Encore Channels More", in: app)
+        remote.press(.select)
+        assertFocus(app.buttons["choice:refresh"], in: app, context: "Encore Channels More panel", timeout: 10)
+        press(.menu, reaches: more, "Encore Back restores Channels More", in: app)
+    }
+
+    func testNoChannelsYetStaysOnTheSwitcher() throws {
+        let server = try TVNavigationServer(homeTitles: true, showcase: true, liveLineup: true, channelLineup: .empty)
+        let app = try openLiveTv(server)
+        defer { server.stop(); app.terminate() }
+        openChannels(app)
+        XCTAssertTrue(app.staticTexts["No channels yet"].waitForExistence(timeout: 15), app.debugDescription)
+        assertFocus(app.buttons["live-view-channels"], in: app, context: "Encore Channels with none yet")
+        capture("Encore Channels none yet", in: app)
+        XCTAssertFalse(app.buttons["channels-more"].exists)
+    }
+
+    /// From the On now list to Channels, through the switcher.
+    private func openChannels(_ app: XCUIApplication) {
+        assertFocus(app.buttons["live-tv-channel-4"], in: app, context: "Encore Live TV before Channels", timeout: 15)
+        press(.up, reaches: app.buttons["live-view-on-now"], "Encore switcher before Channels", in: app)
+        for _ in 0..<3 { remote.press(.right) }
+        assertFocus(app.buttons["live-view-channels"], in: app, context: "Encore Channels segment")
+        remote.press(.select)
+    }
+
+    private func reach(_ target: XCUIElement, pressing button: XCUIRemote.Button, in app: XCUIApplication, limit: Int = 12) {
+        for _ in 0..<limit where !(target.exists && target.hasFocus) { remote.press(button) }
+        assertFocus(target, in: app, context: "Reached \(target.identifier)")
     }
 
     private func capture(_ name: String, in app: XCUIApplication) {

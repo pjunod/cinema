@@ -119,6 +119,8 @@ struct LibraryChannel: Codable, Identifiable, Equatable {
     var now: LibraryChannelProgramme?
     var next: LibraryChannelProgramme?
     var matching: SubjectMatchingSummary?
+    /// How the schedule's build went, in a list answer.
+    var buildState: String? = nil
 }
 
 struct LibraryChannelDefinition: Codable, Equatable {
@@ -839,7 +841,7 @@ final class LibraryChannelPlayerController: ObservableObject {
 
 // MARK: - Browse, guide, and authoring
 
-/// The three arrangements of the Channels screen on television.
+/// The three arrangements of the Channels screen on television, outside Encore.
 enum LibraryChannelLayout {
     static let key = "libraryChannelTVLayout"
     static let standard = "guide_preview"
@@ -856,35 +858,6 @@ enum LibraryChannelLayout {
         }
     }
 }
-
-#if os(tvOS)
-/// The layout choice in Live TV's header, where Encore keeps every view's
-/// tools. The other layouts draw it in the Channels screen's own heading.
-struct LibraryChannelLayoutTool: View {
-    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
-    @AppStorage(LibraryChannelLayout.key) private var layout = LibraryChannelLayout.standard
-    @FocusState private var focused: Bool
-    @State private var showing = false
-    private static let scope = "live-tv:channel-layout"
-
-    var body: some View {
-        Button { open() } label: { Label("Layout", systemImage: "rectangle.split.2x1") }
-            .encoreLiveTool()
-            .focused($focused)
-            .accessibilityIdentifier("channel-layout")
-            .accessibilityValue(LibraryChannelLayout.name(layout))
-            .remoteChoicePresentation(isPresented: $showing, scope: Self.scope, onDismiss: { focused = true }) {
-                RemoteChoicePanel(scope: Self.scope, title: "Channels layout",
-                                  choices: LibraryChannelLayout.choices(current: layout) { layout = $0 })
-            }
-    }
-
-    private func open() {
-        navigation.openModal(scope: Self.scope, opener: "channel:layout") { showing = false }
-        showing = true
-    }
-}
-#endif
 
 struct LibraryChannelsView: View {
     /// Raised by Live TV when this view should take focus as it opens.
@@ -914,6 +887,13 @@ struct LibraryChannelsView: View {
     @State private var channelControl: String?
     /// An arrival asked for before the guide had loaded.
     @State private var arrivalPending = false
+    /// Encore's page, whose header Live TV may already be drawing.
+    var encoreState: EncoreChannelsState?
+    var focusEncoreHeader: ((EncoreChannelsTool) -> Void)?
+    @StateObject private var ownEncoreState = EncoreChannelsState()
+    @FocusState private var ownHeaderFocus: EncoreChannelsTool?
+    @State private var encoreReturn = 0
+    private var encore: EncoreChannelsState { encoreState ?? ownEncoreState }
     #endif
     @State private var fullscreen = false
     @AppStorage(LibraryChannelLayout.key) private var tvLayout = LibraryChannelLayout.standard
@@ -923,16 +903,14 @@ struct LibraryChannelsView: View {
             let wide = proxy.size.width >= 900
             Group {
                 #if os(tvOS)
+                if encoreLayout { encorePage } else {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Encore's Live TV header names this view and holds its layout.
-                    if !encoreLayout {
                     HStack {
                         Text("Library channels").font(.title2.bold())
                         Spacer()
                         Button("Layout · " + LibraryChannelLayout.name(tvLayout)) { openChannelLayout() }
                             .accessibilityIdentifier("channel-layout")
                             .remoteControl("channel:layout", label: "Layout") { openChannelLayout() }
-                    }
                     }
                 switch tvLayout {
                 case "guide_over_picture":
@@ -942,15 +920,16 @@ struct LibraryChannelsView: View {
                             .padding().background(Palette.surface.opacity(0.92))
                     }
                 case "channel_browser":
-                    HStack(alignment: encoreLayout ? .top : .center, spacing: 24) {
+                    HStack(spacing: 24) {
                         channelList
                         playerPane.frame(width: proxy.size.width * 0.38)
                     }
                 default:
-                    HStack(alignment: encoreLayout ? .top : .center, spacing: 24) {
+                    HStack(spacing: 24) {
                         playerPane.frame(width: proxy.size.width * 0.58)
                         channelList
                     }
+                }
                 }
                 }
                 #else
@@ -997,14 +976,22 @@ struct LibraryChannelsView: View {
         .fullScreenCover(item: $personalPlayback, onDismiss: {
             if let channel = returnChannel {
                 returnChannel = nil
-                Task { await controller.tune(channel) }
+                Task {
+                    #if os(tvOS)
+                    if encoreLayout { await encore.watch(channel, controller: controller); return }
+                    #endif
+                    await controller.tune(channel)
+                }
             }
+            #if os(tvOS)
+            encoreReturn += 1
+            #endif
         }) { context in
             PlayerView(
                 itemId: context.itemId, fileId: context.fileId, startMs: 0,
                 durationMs: context.durationMs, title: context.title,
                 overview: context.overview, selection: .none,
-                returnToChannel: { personalPlayback = nil },
+                returnToChannel: returnChannel == nil ? nil : { personalPlayback = nil },
                 onPlayNext: { personalPlayback = $0 }, onPlaybackStopped: { _ in }
             ).environmentObject(model)
         }
@@ -1012,11 +999,16 @@ struct LibraryChannelsView: View {
             channelFullscreenSurface
                 .remoteScope("library-channel-player")
                 .background(RemoteOwnedPresentationProbe(navigation: channelNavigation, token: channelCoverOwner, scope: "library-channel-player"))
-                .onDisappear { channelNavigation.detachPresentation(channelCoverOwner) }
+                .onDisappear {
+                    channelNavigation.detachPresentation(channelCoverOwner)
+                    #if os(tvOS)
+                    encoreReturn += 1
+                    #endif
+                }
                 .diagnosticReportHost(owner: "channel-player")
 
         }
-        .onAppear { channelNavigation.setOrder(scope: "library-channels", keys: ["channel:layout"], columns: 1) }
+        .onAppear { channelNavigation.setOrder(scope: "library-channels", keys: encoreLayout ? [] : ["channel:layout"], columns: 1) }
         .remoteScope("library-channels")
         .background(RemoteOwnedPresentationProbe(navigation: channelNavigation, token: channelOwner, scope: "library-channels"))
         .remoteChoicePresentation(isPresented: $showingLayout, scope: "library-channels:layout") {
@@ -1050,7 +1042,17 @@ struct LibraryChannelsView: View {
         .onChange(of: controller.programmes.map(\.id)) { _, _ in arrive() }
         #endif
         .task {
+            #if os(tvOS)
+            encore.titles.connect { [weak model] itemId in
+                guard let model else { throw CancellationError() }
+                return try await model.itemDetail(itemId)
+            }
+            encore.titles.refresh()
+            #endif
             await controller.load(model: model)
+            #if os(tvOS)
+            encore.finishedLoading()
+            #endif
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
                 await controller.refresh()
@@ -1058,11 +1060,46 @@ struct LibraryChannelsView: View {
         }
         .onDisappear {
             channelNavigation.detachPresentation(channelOwner)
+            #if os(tvOS)
+            if !fullscreen { Task { await encore.stop(controller: controller) } }
+            #else
             if !fullscreen { Task { await controller.stop() } }
+            #endif
         }
     }
 
     #if os(tvOS)
+    /// Encore's page. Live TV draws the header over it; opened by itself, as it
+    /// is where Live TV is switched off, the page has one of its own.
+    private var encorePage: some View {
+        VStack(alignment: .leading, spacing: EncoreLiveMetrics.headerGap) {
+            if encoreState == nil {
+                HStack(spacing: 16) {
+                    Text("Channels").font(.system(size: 44, weight: .bold)).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
+                    EncoreChannelsTools(state: encore, focus: $ownHeaderFocus, key: { $0 }, input: { _ in
+                        LiveTvRemoteAdapter(scope: .guide, state: { .browser }) { _, _ in false }
+                    })
+                }
+                .frame(height: EncoreLiveMetrics.headerHeight)
+                .focusSection()
+            }
+            EncoreChannelsPage(state: encore, controller: controller, focusRequest: focusRequest + encoreReturn, fullscreen: $fullscreen,
+                               pictureInPicture: channelPictureInPicture, watchFromStart: watchFromStart,
+                               focusHeader: focusEncoreHeader ?? { ownHeaderFocus = $0 == .segment ? .favourites : $0 })
+        }
+    }
+
+    /// The local title from its beginning, in the ordinary player. A channel
+    /// that was playing is joined again afterwards, where it has got to.
+    private func watchFromStart(_ programme: LibraryChannelProgramme, on channel: LibraryChannel) {
+        returnChannel = controller.watching
+        let title = encore.titles[programme.itemId]
+        personalPlayback = PlayContext(itemId: programme.itemId, fileId: programme.fileId, startMs: 0,
+                                       durationMs: Int(programme.endsAtMs - programme.startsAtMs), title: encore.name(programme),
+                                       overview: title?.item.overview ?? "Started from \(channel.name).")
+        Task { await encore.stop(controller: controller) }
+    }
+
     /// The programme that is on, on the channel being watched or the first one.
     private func arrive() {
         guard arrivalPending, let channel = controller.watching ?? controller.channels.first else { return }

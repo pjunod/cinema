@@ -22,6 +22,9 @@ final class TVNavigationServer: @unchecked Sendable {
     /// A lineup that looks like one: twelve stations with formats, synopses
     /// and programmes of different lengths. `news` is the one that tunes.
     private let liveLineup: Bool
+    /// Channels made from the showcase titles, or nil for the one plain channel.
+    private let channelLineup: ChannelLineup?
+    enum ChannelLineup { case empty, full }
     /// Home's title is an episode that plays, with two audio tracks, two
     /// subtitles and a quality ladder.
     private let playableEpisode: Bool
@@ -43,7 +46,7 @@ final class TVNavigationServer: @unchecked Sendable {
     var requests: [String] { queue.sync { requestCounts.keys.sorted() } }
     func requestCount(_ path: String) -> Int { queue.sync { requestCounts[path, default: 0] } }
 
-    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, showcase: Bool = false, liveLineup: Bool = false, playableEpisode: Bool = false) throws {
+    init(itemCount: Int = 416, includeShows: Bool = false, failSearch: Bool = false, playableTitles: Bool = false, playableShared: Bool = false, homeTitles: Bool = false, guideChannelCount: Int = 2, activeDvrRecording: Bool = false, titleBackdrop: Bool = false, titleLogo: Bool = false, showcase: Bool = false, liveLineup: Bool = false, playableEpisode: Bool = false, channelLineup: ChannelLineup? = nil) throws {
         self.itemCount = itemCount
         self.includeShows = includeShows
         self.failSearch = failSearch
@@ -55,6 +58,7 @@ final class TVNavigationServer: @unchecked Sendable {
         self.titleLogo = titleLogo
         self.showcase = showcase
         self.liveLineup = liveLineup
+        self.channelLineup = channelLineup
         self.playableEpisode = playableEpisode
         self.activeDvrRecording = activeDvrRecording
         let parameters = NWParameters.tcp
@@ -206,6 +210,9 @@ final class TVNavigationServer: @unchecked Sendable {
         let path = url.path
         let user: [String: Any] = ["id": 1, "username": "fixture"]
         if showcase, let body = showcaseResponse(path, query: Dictionary((url.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })) { return try! JSONSerialization.data(withJSONObject: body) }
+        if channelLineup != nil, let body = channelLineupResponse(path, query: url.queryItems ?? [], requestBody: requestBody) {
+            return try! JSONSerialization.data(withJSONObject: body)
+        }
         let value: Any
         switch path {
         case "/api/remote/v1/receivers":
@@ -455,10 +462,11 @@ final class TVNavigationServer: @unchecked Sendable {
     }
 
     private func showcaseResponse(_ path: String, query: [String: String]) -> [String: Any]? {
-        let show: [String: Any] = ["id": 699, "library_id": 2, "kind": "show", "title": "The Lantern Keepers", "year": 2023, "overview": Self.showcaseSynopsis,
+        var show: [String: Any] = ["id": 699, "library_id": 2, "kind": "show", "title": "The Lantern Keepers", "year": 2023, "overview": Self.showcaseSynopsis,
                                    "backdrop": "/api/v1/images/showcase-0-backdrop.png"]
         let season: [String: Any] = ["id": 700, "library_id": 2, "parent_id": 699, "kind": "season", "title": "Season 2", "season_number": 2,
                                      "child_count": Self.showcaseEpisodes.count]
+        if channelLineup != nil { show["poster"] = "/api/v1/images/showcase-0-poster.png" }
         if path == "/api/v1/shared/libraries" { return ["libraries": []] }
         if path == "/api/v1/items/704/scrobble" { return ["ok": true, "updated": 1] }
         if path == "/api/v1/hubs" {
@@ -482,7 +490,8 @@ final class TVNavigationServer: @unchecked Sendable {
         case 701..<(701 + Self.showcaseEpisodes.count):
             return ["item": showcaseEpisode(id - 701), "files": showcaseFiles(id: id, durationMs: 3_120_000), "ancestors": [show, season]]
         case 801..<(801 + Self.showcaseFilms.count):
-            return ["item": showcaseFilm(id - 801), "files": showcaseFiles(id: id, durationMs: 6_900_000 + (id - 801) * 420_000)]
+            return ["item": showcaseFilm(id - 801), "files": showcaseFiles(id: id, durationMs: 6_900_000 + (id - 801) * 420_000)
+                .map { $0.merging(["available": channelLineup == nil || id != Self.lostItem]) { $1 } }]
         default: return nil
         }
     }
@@ -522,6 +531,95 @@ final class TVNavigationServer: @unchecked Sendable {
                     }
                     return ["id": station.id, "guide_number": station.number, "programmes": programmes]
                 }]
+    }
+
+    // MARK: Channels made from the showcase titles
+
+    /// A channel's titles by item id, each with its minutes, and how long ago
+    /// the first of them began. No titles is a channel with nothing to show yet.
+    private struct MadeChannel {
+        let id, name: String
+        var favourite = false, enabled = true
+        var ago = 0
+        var titles: [(item: Int, minutes: Int)] = []
+    }
+    private static let madeChannels: [MadeChannel] = [
+        .init(id: "harbor", name: "Harbor Nights", favourite: true, ago: 53, titles: [(801, 125), (828, 118), (829, 96), (802, 104)]),
+        .init(id: "northfield", name: "Lantern Day", favourite: true, ago: 33, titles: [(704, 51), (705, 52), (706, 47), (707, 54), (701, 52), (702, 49)]),
+        .init(id: "kids", name: "Kids' Corner", ago: 11, titles: [(701, 23), (702, 28), (703, 26), (704, 24), (705, 27), (706, 25), (707, 28)]),
+        .init(id: "matinee", name: "Saturday Matinee", ago: 63, titles: [(821, 97), (825, 112), (803, 108)]),
+        // Its first title has lost its file.
+        .init(id: "docs", name: "Short Docs", ago: 38, titles: [(808, 47), (832, 36), (824, 30), (826, 41), (810, 44)]),
+        .init(id: "noir", name: "Late Noir", ago: 68, titles: [(806, 120), (809, 111)]),
+        .init(id: "space", name: "Space Docs", ago: 43, titles: [(815, 143), (816, 90)]),
+        .init(id: "tides", name: "Tide Tables", ago: 20, titles: [(811, 118), (812, 121)]),
+        .init(id: "travel", name: "Travel Films", ago: 25, titles: [(812, 121), (811, 118)]),
+        .init(id: "village", name: "Village Hall", ago: 30, titles: [(813, 129), (814, 133)]),
+        .init(id: "new", name: "Weekend Westerns"),
+        .init(id: "winter", name: "Winter Films", enabled: false, titles: [(809, 100)]),
+    ]
+    private static let lostItem = 808
+    /// Changed by the star, as a server would.
+    private var favouriteChannels = Set(TVNavigationServer.madeChannels.filter(\.favourite).map(\.id))
+
+    private func schedule(_ channel: MadeChannel) -> [[String: Any]] {
+        guard channel.enabled, !channel.titles.isEmpty else { return [] }
+        var at = epoch - Int64(channel.ago) * 60_000
+        return (0..<(channel.titles.count * 3)).map { ordinal in
+            let (item, minutes) = channel.titles[ordinal % channel.titles.count]
+            defer { at += Int64(minutes) * 60_000 }
+            let title = item < 800 ? Self.showcaseEpisodes[item - 701] : Self.showcaseFilms[item - 801].0
+            return ["source": "local", "channel_id": channel.id, "generation_id": "g-" + channel.id, "cycle": 0, "ordinal": ordinal,
+                    "starts_at_ms": at, "ends_at_ms": at + Int64(minutes) * 60_000, "item_id": item, "file_id": item, "title": title]
+        }
+    }
+
+    private func channelLineupResponse(_ path: String, query: [URLQueryItem], requestBody: [String: Any]) -> Any? {
+        let channels = channelLineup == .full ? Self.madeChannels : []
+        let root = "/api/v1/library-channels"
+        if path == root {
+            let recipe: [String: Any] = ["version": 1, "library_ids": [1], "kinds": ["movie"], "genres_any": [], "tags_any": [], "keywords_any": [],
+                "include_item_ids": [], "include_show_ids": [], "exclude_item_ids": [], "exclude_show_ids": [],
+                "ordering": "release_order", "include_specials": false, "auto_refresh": true, "match_all_in_scope": true]
+            return channels.map { channel -> [String: Any] in
+                var value: [String: Any] = ["id": channel.id, "owner_user_id": 1, "name": channel.name, "description": "", "visibility": "shared",
+                    "enabled": channel.enabled, "revision": 1, "recipe": recipe, "seed": [0], "favourite": favouriteChannels.contains(channel.id),
+                    "created_at_ms": epoch, "updated_at_ms": epoch, "source": "local", "build_state": channel.titles.isEmpty ? "building" : "ready"]
+                if !channel.titles.isEmpty { value["active_generation_id"] = "g-" + channel.id; value["active_epoch_ms"] = epoch }
+                return value
+            }
+        }
+        if path == root + "/guide" {
+            let bound = { (name: String) in Int64(query.first { $0.name == name }?.value ?? "") ?? 0 }
+            let (start, end) = (bound("start_ms"), bound("end_ms"))
+            return channels.flatMap(schedule).filter { ($0["starts_at_ms"] as! Int64) < end && ($0["ends_at_ms"] as! Int64) > start }
+        }
+        if path.hasPrefix("/api/v1/files/"), path.hasSuffix("/decision"), let id = Int(path.split(separator: "/")[3]) {
+            return ["file_id": id, "method": "direct_play", "play_url": "/fixture.mp4"]
+        }
+        guard path.hasPrefix(root + "/") else { return nil }
+        let parts = path.dropFirst(root.count + 1).split(separator: "/").map(String.init)
+        guard parts.count == 2, let channel = channels.first(where: { $0.id == parts[0] }) else { return nil }
+        if parts[1] == "favourite" || parts[1] == "favorite" {
+            if requestBody["favourite"] as? Bool == true { favouriteChannels.insert(channel.id) } else { favouriteChannels.remove(channel.id) }
+            return ["ok": true]
+        }
+        let now = Int64(Date().timeIntervalSince1970 * 1_000)
+        guard let programme = schedule(channel).first(where: { ($0["starts_at_ms"] as! Int64) <= now && now < ($0["ends_at_ms"] as! Int64) }) else { return nil }
+        let start = programme["starts_at_ms"] as! Int64, end = programme["ends_at_ms"] as! Int64
+        switch parts[1] {
+        case "resolve":
+            return ["source": "local", "channel_id": channel.id, "definition_revision": 1, "generation_id": programme["generation_id"]!,
+                    "occurrence": ["cycle": 0, "ordinal": programme["ordinal"]!], "server_now_ms": now, "starts_at_ms": start, "ends_at_ms": end,
+                    "item_id": programme["item_id"]!, "file_id": programme["file_id"]!, "position_ms": now - start,
+                    "capabilities": ["join_schedule": true, "watch_from_start": true, "seek_while_following": false, "record": false]]
+        case "sessions" where programme["item_id"] as! Int != Self.lostItem:
+            return ["playback": ["session_id": "fixture-" + channel.id, "playlist_url": "/fixture.mp4", "duration_ms": end - start, "media_origin_ms": now - start],
+                    "library_channel": ["channel_id": channel.id, "generation_id": programme["generation_id"]!, "cycle": 0,
+                                        "ordinal": programme["ordinal"]!, "tune_sequence": requestBody["tune_sequence"] ?? 1,
+                                        "starts_at_ms": start, "ends_at_ms": end]]
+        default: return nil
+        }
     }
 
     private func withTitleArtwork(_ value: Any) -> Any {

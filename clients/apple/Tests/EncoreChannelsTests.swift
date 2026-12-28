@@ -1,0 +1,193 @@
+import XCTest
+@testable import plurx
+
+/// What Encore's Channels says and asks for, apart from any screen.
+@MainActor
+final class EncoreChannelsTests: XCTestCase {
+    private let start: Int64 = 1_766_966_400_000
+
+    private func channel(enabled: Bool = true, generation: String? = "g", favourite: Bool = false, build: String? = nil,
+                         id: String = "harbor", name: String = "Harbor Nights") -> LibraryChannel {
+        LibraryChannel(id: id, ownerUserId: 1, name: name, description: "", visibility: .shared, enabled: enabled, revision: 1,
+                       recipe: LibraryChannelRecipe(), seed: [], activeGenerationId: generation, activeEpochMs: nil,
+                       pendingGenerationId: nil, pendingEpochMs: nil, favourite: favourite, createdAtMs: 0, updatedAtMs: 0,
+                       buildState: build)
+    }
+
+    private func programme(_ title: String = "The Long Tide", item: Int = 1, minutes: Int64 = 125, from: Int64 = 0, channel: String = "harbor") -> LibraryChannelProgramme {
+        LibraryChannelProgramme(source: "local", channelId: channel, generationId: "g", cycle: 0, ordinal: UInt32(item),
+                                startsAtMs: start + from * 60_000, endsAtMs: start + (from + minutes) * 60_000, itemId: item, fileId: item, title: title)
+    }
+
+    private func detail(_ json: String) throws -> ItemDetail {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(ItemDetail.self, from: Data(json.utf8))
+    }
+
+    private var episode: ItemDetail {
+        get throws {
+            try detail(#"""
+            {"item":{"id":7,"kind":"episode","title":"Frost Line","season_number":1,"episode_number":7,"poster":"/still.png"},
+             "files":[{"id":7,"available":false}],
+             "ancestors":[{"id":5,"kind":"show","title":"Northfield","poster":"/show.png"},{"id":6,"kind":"season","title":"Season 1"}]}
+            """#)
+        }
+    }
+
+    // MARK: The row, from both kinds of channel
+
+    func testAStationsRowSaysWhatItAlwaysHas() {
+        let now = Int(start / 1_000)
+        let station = LiveTvChannel(id: "4", guideNumber: "4", guideName: "Harbor One", favorite: true, drm: false, support: "ready",
+                                    hd: nil, videoCodec: nil, audioCodec: nil)
+        let airing = LiveTvAiring(now: LiveTvProgramme(start: now - 1_800, end: now + 1_800, title: "Evening Report"), next: nil, progress: 0.5)
+        let row = EncoreChannelRowModel(live: station, airing: airing, now: now, watching: true)
+        XCTAssertEqual(row.leading, .number("4"))
+        XCTAssertEqual(row.title, "Evening Report")
+        XCTAssertEqual(row.line, "Harbor One · \(liveTvTime(now - 1_800)) – \(liveTvTime(now + 1_800))")
+        XCTAssertEqual(row.progress, 0.5)
+        XCTAssertTrue(row.watching && row.favourite && row.enabled)
+        XCTAssertFalse(row.locked)
+
+        let silent = EncoreChannelRowModel(live: station, airing: .none, now: now, watching: false)
+        XCTAssertEqual(silent.title, "Harbor One")
+        XCTAssertEqual(silent.line, "No programme information")
+        XCTAssertTrue(silent.enabled)
+
+        let protected = LiveTvChannel(id: "9", guideNumber: "9", guideName: "Film", favorite: false, drm: true, support: "drm_unsupported",
+                                      hd: nil, videoCodec: nil, audioCodec: nil)
+        let locked = EncoreChannelRowModel(live: protected, airing: airing, now: now, watching: false)
+        XCTAssertEqual(locked.title, "Film")
+        XCTAssertEqual(locked.line, "Protected · not playable")
+        XCTAssertTrue(locked.locked)
+        XCTAssertFalse(locked.enabled)
+    }
+
+    func testALibraryChannelsRowNamesTheShowAndItsTimeLeft() throws {
+        let title = EncoreChannelTitle(detail: try episode, fileId: 7)
+        let on = programme("Frost Line", item: 7, minutes: 100)
+        let row = EncoreChannelRowModel(library: channel(favourite: true), programme: on, title: title, nowMs: start + 28 * 60_000, watching: false)
+        XCTAssertEqual(row.leading, .artwork("/show.png"), "An episode stands under its show's poster, not a cropped still")
+        XCTAssertEqual(row.title, "Northfield · S1 · E7")
+        XCTAssertEqual(row.line, "Harbor Nights · " + EncoreChannelText.times(on))
+        XCTAssertEqual(row.timeLeft, "1 h 12 min left")
+        XCTAssertEqual(row.progress ?? 0, 0.28, accuracy: 0.001)
+        XCTAssertTrue(row.favourite && row.enabled)
+        XCTAssertFalse(row.locked)
+        XCTAssertEqual(title.guideName, "S1 · E7 · Frost Line")
+        XCTAssertTrue(title.fileMissing)
+
+        let waiting = EncoreChannelRowModel(library: channel(), programme: on, title: nil, nowMs: start, watching: true)
+        XCTAssertEqual(waiting.title, "Frost Line", "The schedule's own name until the title is known")
+        XCTAssertEqual(waiting.leading, .artwork(nil))
+    }
+
+    func testAChannelThatCannotBeWatchedSaysWhy() {
+        let on = programme()
+        for (subject, words) in [(channel(enabled: false), "Switched off"), (channel(generation: nil), "Getting ready"),
+                                 (channel(generation: nil, build: "failed"), "Its schedule could not be made")] {
+            let row = EncoreChannelRowModel(library: subject, programme: subject.enabled ? nil : on, title: nil, nowMs: start, watching: false)
+            XCTAssertEqual(row.title, "Harbor Nights")
+            XCTAssertEqual(row.line, words)
+            XCTAssertFalse(row.enabled)
+            XCTAssertNil(row.timeLeft)
+        }
+        XCTAssertTrue(EncoreChannelStatus(channel(), programme: nil).joinable, "A gap in the guide is not a channel that is not ready")
+        XCTAssertTrue(EncoreChannelStatus(channel(), programme: on).joinable)
+    }
+
+    func testTimeLeftAndTheReasonAProgrammeDidNotPlay() {
+        func left(_ minutes: Int64) -> String? { EncoreChannelText.timeLeft(endsAtMs: start + minutes * 60_000, nowMs: start) }
+        XCTAssertEqual(left(34), "34 min left")
+        XCTAssertEqual(left(60), "1 h left")
+        XCTAssertEqual(left(100), "1 h 40 min left")
+        XCTAssertNil(left(0))
+        XCTAssertEqual(EncoreChannelText.timeLeft(endsAtMs: start + 1, nowMs: start), "1 min left")
+        XCTAssertEqual(EncoreChannelText.failure(channel: "Harbor Nights", fileMissing: true, next: "Night Ferry", at: start),
+                       "Its file is missing. Harbor Nights moves on to Night Ferry at \(liveTvTime(Int(start / 1_000))).")
+        XCTAssertEqual(EncoreChannelText.failure(channel: "Harbor Nights", fileMissing: false, next: nil, at: nil), "The server could not start it.")
+        XCTAssertEqual([0, 1, 7].map(EncoreChannelText.count), ["No channels", "1 channel", "7 channels"])
+    }
+
+    func testThePageTellsLoadingFromNoneFromUnavailable() {
+        func phase(_ loaded: Bool, _ channels: Int, _ message: String) -> EncoreChannelsState.Phase {
+            EncoreChannelsState.phase(loaded: loaded, channels: channels, message: message)
+        }
+        XCTAssertEqual(phase(false, 0, "Choose a channel to join its schedule."), .loading)
+        XCTAssertEqual(phase(true, 0, "No Library channels yet. An administrator can make the first one."), .empty)
+        XCTAssertEqual(phase(true, 0, "Server returned 500"), .unavailable)
+        XCTAssertEqual(phase(false, 3, ""), .ready)
+    }
+
+    // MARK: Looking titles up
+
+    /// Answers when told to, and counts who asked.
+    @MainActor private final class Library {
+        var asked: [Int] = []
+        var open: [Int: CheckedContinuation<ItemDetail, Error>] = [:]
+        func read(_ id: Int) async throws -> ItemDetail {
+            asked.append(id)
+            return try await withCheckedThrowingContinuation { open[id] = $0 }
+        }
+        func answer(_ id: Int, _ result: Result<ItemDetail, Error>) { open.removeValue(forKey: id)?.resume(with: result) }
+    }
+
+    private func settle() async { for _ in 0..<20 { await Task.yield() } }
+
+    func testOnlyRowsOnScreenAskAndNoTitleIsAskedForTwice() async throws {
+        let library = Library(), titles = EncoreChannelTitles(), answer = try episode
+        titles.connect(library.read)
+        await settle()
+        XCTAssertEqual(library.asked, [], "Nothing is asked for until a row shows it")
+
+        // Five rows appear, two of them showing the same title.
+        for id in [1, 2, 3, 4, 5, 5] { titles.enter(itemId: id, fileId: id) }
+        await settle()
+        XCTAssertEqual(library.asked, [1, 2, 3], "Three at a time")
+
+        // The fourth scrolls away before its turn; one of the two fives stays.
+        titles.leave(itemId: 4)
+        titles.leave(itemId: 5)
+        library.answer(1, .success(answer))
+        library.answer(2, .failure(URLError(.badServerResponse)))
+        library.answer(3, .success(answer))
+        await settle()
+        XCTAssertEqual(library.asked, [1, 2, 3, 5])
+        XCTAssertNotNil(titles[1])
+        XCTAssertNil(titles[2])
+        library.answer(5, .success(answer))
+        await settle()
+
+        // Scrolling away and back asks for none of them again, failed or not.
+        for id in [1, 2, 3, 5] { titles.leave(itemId: id); titles.enter(itemId: id, fileId: id) }
+        await settle()
+        XCTAssertEqual(library.asked, [1, 2, 3, 5])
+
+        // A refresh forgives the failure, and the row that was dropped may return.
+        titles.refresh()
+        titles.enter(itemId: 2, fileId: 2)
+        titles.enter(itemId: 4, fileId: 4)
+        titles.enter(itemId: 1, fileId: 1)
+        await settle()
+        XCTAssertEqual(library.asked, [1, 2, 3, 5, 2, 4])
+        library.answer(2, .success(answer))
+        library.answer(4, .success(answer))
+        await settle()
+        XCTAssertNotNil(titles[2])
+    }
+
+    func testARowThatLeavesTheScreenLetsItsTitleGo() async {
+        let library = Library(), titles = EncoreChannelTitles()
+        titles.connect(library.read)
+        let rows = (1...4).map { id in Task { await titles.hold(programme(item: id)) } }
+        await settle()
+        XCTAssertEqual(library.asked.count, 3)
+        rows[3].cancel()
+        await rows[3].value
+        for id in 1...3 { library.answer(id, .failure(URLError(.timedOut))) }
+        await settle()
+        XCTAssertEqual(Set(library.asked), [1, 2, 3], "The fourth left before its turn")
+        rows.forEach { $0.cancel() }
+    }
+}
