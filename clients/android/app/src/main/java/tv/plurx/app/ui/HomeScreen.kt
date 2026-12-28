@@ -38,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -81,7 +82,6 @@ import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.itemResolutionFact
-import tv.plurx.app.ui.components.qualityFacts
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.Palette
@@ -225,7 +225,14 @@ fun HomeScreen(
             }
             else -> {
                 val collections = homeCollections(state.libraries, state.libraryItems, preferences.homeGrouping)
-                val inProgress = state.hubs.continue_watching
+                // Other servers' titles join Encore's row. Arriving after the page
+                // was drawn, they neither take the featured place from the title
+                // already under the viewer nor move the row the remote is in.
+                val arrivedBare = remember { state.sharedContinue.isEmpty() }
+                var sharedShown by remember { mutableStateOf(!arrivedBare) }
+                val shared = if (!stills || !sharedShown && theater?.shelf == "continue") emptyList() else state.sharedContinue.values.toList()
+                SideEffect { if (shared.any { it.isNotEmpty() }) sharedShown = true }
+                val inProgress = mergeContinueWatching(state.hubs.continue_watching, shared)
                 // Every vertical stop on this page, in the order a D-pad walks
                 // them. The "Group by" picker is one of them: it used to sit
                 // between the hub shelves and the library shelves while their
@@ -233,7 +240,19 @@ fun HomeScreen(
                 // way to change the grouping was to have a touchscreen.
                 val sections = remember(state.homeRows) { homeSections(state.homeRows) }
                 val builtIns = sections.filterIsInstance<HomeSection.BuiltIn>().map { it.key }.toSet()
-                val continueShelfItems = if (stills && "continue_watching" in builtIns) inProgress.drop(1) else continueWatchingShelfItems(inProgress, formFactor)
+                var featured by remember { mutableStateOf<Long?>(null) }
+                val feature = if (!stills) null else {
+                    val watching = if ("continue_watching" in builtIns) inProgress else emptyList()
+                    val added = if ("recently_added" in builtIns) state.hubs.recently_added else emptyList()
+                    val latest = encoreFeature(watching, added)
+                    val held = if (!arrivedBare || latest?.item?.shared == null) null
+                    else watching.firstOrNull { it.id == featured }?.let { EncoreFeature(it, true) }
+                        ?: added.firstOrNull { it.id == featured }?.let { EncoreFeature(it, false) }
+                    held ?: latest
+                }
+                SideEffect { featured = feature?.item?.id }
+                val continueShelfItems = if (stills && "continue_watching" in builtIns) inProgress.filter { it.id != feature?.item?.id }
+                    else continueWatchingShelfItems(inProgress, formFactor)
                 val visibleShelfKeys = buildList {
                     sections.forEach { section ->
                         when (section) {
@@ -253,10 +272,6 @@ fun HomeScreen(
                         }
                     }
                 }
-                val feature = if (!stills) null else encoreFeature(
-                    if ("continue_watching" in builtIns) inProgress else emptyList(),
-                    if ("recently_added" in builtIns) state.hubs.recently_added else emptyList(),
-                )
                 RemoteOrder(buildList {
                     if (stills) { if (feature != null) listOfNotNull(FEATURE_PLAY, FEATURE_DETAILS, FEATURE_START_OVER.takeUnless { touch }).forEach { add("home:feature:$it") } }
                     else if (meridian) addAll(listOf("meridian:feature:play", "meridian:feature:details")) else if (!marquee) addAll(homeHeaderRemoteKeys(features))
@@ -376,6 +391,7 @@ fun HomeScreen(
                         captions = if (stills) ({ listOf(encoreContinueCaption(it)) }) else null,
                         resolutionPlacement = resolutionPlacement,
                         cardModifier = held("continue", "Continue watching", continueShelfItems),
+                        markShared = true,
                         revealItem = theater?.reveal("continue"),
                         rowFocusRequester = shelfFocus["continue"],
                         previousRowFocusRequester = previousShelf("continue"),
@@ -518,7 +534,7 @@ fun HomeScreen(
                         }
                     }
 
-                    val empty = state.hubs.continue_watching.isEmpty() &&
+                    val empty = inProgress.isEmpty() &&
                         state.hubs.next_up.isEmpty() && state.hubs.recently_added.isEmpty() &&
                         state.libraries.isEmpty()
                     if (empty) {
@@ -544,7 +560,7 @@ fun HomeScreen(
                             else -> collections.firstOrNull { "collection-${it.title}" == opened }?.items
                                 ?: sections.filterIsInstance<HomeSection.CustomRow>().firstOrNull { "custom-${it.id}" == opened }?.row?.items.orEmpty()
                         }.map { it.id },
-                        facts = { id -> vm.itemDetail(id).files.firstOrNull { it.available }?.let(::qualityFacts) },
+                        facts = vm::titleFacts,
                         onPlay = { startOver -> feature?.let { if (startOver) onStartOverFeatured(it.item.id) else onPlayFeatured(it.item.id) } },
                         onDetails = { feature?.let { onOpenItem(it.item.id) } },
                         content = shelves,
@@ -553,7 +569,7 @@ fun HomeScreen(
                     feature?.let {
                         EncoreTouchFeature(
                             it, onPlay = { onPlayFeatured(it.item.id) }, onDetails = { onOpenItem(it.item.id) },
-                            facts = { id -> vm.itemDetail(id).files.firstOrNull { file -> file.available }?.let(::qualityFacts) },
+                            facts = vm::titleFacts,
                         )
                     }
                     shelves()

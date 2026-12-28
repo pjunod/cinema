@@ -20,6 +20,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import retrofit2.HttpException
+import tv.plurx.app.ui.components.qualityFacts
+import tv.plurx.app.ui.components.MediaFact
+import tv.plurx.app.data.asFile
 import java.io.IOException
 import java.net.URI
 import tv.plurx.app.data.ItemAnnotations
@@ -143,6 +146,8 @@ data class HomeState(
      * progress has to know it does not have its subject yet.
      */
     val hubsLanded: Boolean = false,
+    /** Encore: titles in progress on other servers, by server. */
+    val sharedContinue: Map<String, List<Item>> = emptyMap(),
 ) {
     /** Anything worth painting. A spinner over real content is a regression. */
     val hasContent: Boolean
@@ -332,6 +337,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var homeReturn: Job? = null
     private var homeAskedAt: Long? = null
     private var featuresJob: Job? = null
+    private var sharedContinueJob: Job? = null
+
+    /** The signed-in way to other servers' titles; a test answers in its place. */
+    internal var sharedClient: () -> SharedLibraryClient = { SharedLibraryClient.create() }
 
     private val originMoves = Session.observeOriginMoves {
         // Whatever read noticed the move is on a network thread.
@@ -765,6 +774,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         homeReturn?.cancel()
         homeAskedAt = SystemClock.elapsedRealtime()
         loadFeatures()
+        loadSharedContinue()
         homeJob?.cancel()
         _home.value = _home.value.copy(loading = true, error = null)
         homeJob = viewModelScope.launch {
@@ -857,6 +867,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         featuresJob = viewModelScope.launch {
             catchingUnlessCancelled { api().features() }
                 .onSuccess { _features.value = it }
+        }
+    }
+
+    /**
+     * Encore's Continue Watching from other servers, apart from [homeJob] so
+     * that this server's page never waits for theirs.
+     */
+    private fun loadSharedContinue() {
+        sharedContinueJob?.cancel()
+        if (preferences.value.layout != tv.plurx.app.data.ViewerLayout.Encore) return
+        if (!features.value.shared_libraries) {
+            _home.value = _home.value.copy(sharedContinue = emptyMap())
+            return
+        }
+        sharedContinueJob = viewModelScope.launch {
+            // A refusal from this server keeps what was last shown.
+            catchingUnlessCancelled {
+                readSharedContinue(sharedClient(), _home.value.sharedContinue) {
+                    _home.value = _home.value.copy(sharedContinue = it)
+                }
+            }
         }
     }
 
@@ -994,7 +1025,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { settings.saveLangs(audio, sub) }
     }
 
-    fun setLayout(layout: tv.plurx.app.data.ViewerLayout) = updatePreferences { copy(layout = layout) }
+    fun setLayout(layout: tv.plurx.app.data.ViewerLayout) {
+        updatePreferences { copy(layout = layout) }
+        if (phase.value == Phase.Ready) loadSharedContinue()
+    }
 
     fun setTheme(theme: ThemeId) = updatePreferences { copy(theme = theme) }
 
@@ -1295,6 +1329,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun itemDetail(id: Long): ItemDetail = api().item(SharedItems.requireLocal(id))
 
+    /** The quality pills of a title's file, read from the server that has it. */
+    internal suspend fun titleFacts(id: Long): List<MediaFact>? {
+        if (!SharedItems.isShared(id)) return itemDetail(id).files.firstOrNull { it.available }?.let(::qualityFacts)
+        val link = SharedItems.link(id) ?: return null
+        return sharedClient().detail(link.reference).files.firstOrNull { it.file_base != null }?.asFile()?.let(::qualityFacts)
+    }
+
     /**
      * `force` is a verdict override, not a height: the server parses anything
      * outside `auto|original|transcode` as Auto, so sending a bare rung meant
@@ -1424,7 +1465,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val shared = item.shared
         if (shared == null) { setWatched(item.id, watched); return }
         require(item.capabilities.markWatched) { "Only a movie or an episode from another server can be marked." }
-        SharedLibraryClient.create().setWatched(shared.reference, watched)
+        sharedClient().setWatched(shared.reference, watched)
     }
 
     suspend fun nextEpisode(itemId: Long): PlaybackTarget? = libraryNext(itemId)?.next?.playback

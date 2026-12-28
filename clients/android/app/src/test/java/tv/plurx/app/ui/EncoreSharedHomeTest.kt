@@ -1,0 +1,110 @@
+package tv.plurx.app.ui
+
+import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import tv.plurx.app.data.Hubs
+import tv.plurx.app.data.Item
+import tv.plurx.app.data.SharedLibraryClient
+import tv.plurx.app.data.SharedServers
+import tv.plurx.app.data.SharedTitles
+import tv.plurx.app.data.Watch
+
+/** Titles from other servers in Encore's one Continue Watching row. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], application = Application::class, qualifiers = "w960dp-h540dp-land-television-xhdpi-notouch")
+class EncoreSharedHomeTest {
+    @get:Rule
+    val compose = createAndroidComposeRule<ComponentActivity>()
+    private val rig by lazy { EncoreTvRig(compose) }
+    private val servers = SharedServers("Juniper", "Lakehouse")
+
+    @After fun signOut() = SharedTitles.signOut()
+
+    private fun own(id: Long, title: String, at: Long) = Item(
+        id = id, kind = "movie", title = title, runtime_ms = 6_000_000,
+        watch = Watch(position_ms = 600_000, duration_ms = 6_000_000, updated_at = at),
+    )
+
+    private fun read(previous: Map<String, List<Item>> = emptyMap()): Map<String, List<Item>> {
+        var last = previous
+        runBlocking { readSharedContinue(SharedLibraryClient.forTest(servers.transport), previous) { last = it } }
+        return last
+    }
+
+    @Test fun theRowIsInTheOrderTitlesWereLastWatched() {
+        SharedTitles.signIn()
+        servers["Juniper"].continuing = listOf(SharedServers.Title("1", "Long Tide", watchedAt = 250))
+        servers["Lakehouse"].continuing = listOf(SharedServers.Title("1", "Night Ferry", watchedAt = 50), SharedServers.Title("2", "Ebb", watchedAt = 400))
+        val merged = mergeContinueWatching(listOf(own(1, "Northfield", 300), own(2, "Lanterns", 100)), read().values)
+        assertEquals(listOf("Ebb", "Northfield", "Long Tide", "Lanterns", "Night Ferry"), merged.map { it.title })
+    }
+
+    @Test fun anOfflineServerAddsNothing() {
+        SharedTitles.signIn()
+        servers["Juniper"].continuing = listOf(SharedServers.Title("1", "Long Tide", watchedAt = 250))
+        servers["Lakehouse"].continuing = listOf(SharedServers.Title("1", "Night Ferry", watchedAt = 50))
+        val before = read()
+        servers["Juniper"].offline = true
+        assertEquals(listOf("Night Ferry"), read(before).values.flatten().map { it.title })
+    }
+
+    private fun home() {
+        SharedTitles.signIn()
+        val local = listOf(own(1, "Northfield", 300), own(2, "Lanterns", 100))
+        val vm = rig.viewModel { name, _ -> error(name) }
+        vm.sharedClient = { SharedLibraryClient.forTest(servers.transport) }
+        rig.home(vm, HomeState(loading = false, hubsLanded = true, hubs = Hubs(continue_watching = local)))
+        rig.host { HomeScreen(vm, onOpenItem = {}, onOpenCollection = { _, _ -> }, onSearch = {}, onOpenDownloads = {}, onOpenSettings = {}) }
+        this.vm = vm
+    }
+
+    private lateinit var vm: AppViewModel
+
+    private fun arrive() {
+        rig.home(vm, vm.home.value.copy(sharedContinue = read()))
+        rig.settle()
+    }
+
+    /** As words in the band; the card's own mark only says it aloud. */
+    private fun bandSays(text: String) = compose.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
+
+    @Test fun aSharedTitleArrivingLaterTakesNeitherTheFeaturedPlaceNorTheFocus() {
+        servers["Juniper"].continuing = listOf(SharedServers.Title("1", "The Long Tide", watchedAt = 900))
+        home()
+        val focused = rig.focused
+        arrive()
+        assertEquals(focused, rig.focused)
+        assertTrue(rig.shows("Northfield"))
+        assertFalse(bandSays("From Juniper"))
+        rig.press(Key.DirectionDown)
+        assertTrue(rig.focused, rig.focused.startsWith("The Long Tide"))
+        assertTrue("the band says where the focused title is from", bandSays("From Juniper"))
+    }
+
+    @Test fun aRowTheRemoteIsAlreadyInDoesNotGainACardUnderIt() {
+        servers["Juniper"].continuing = listOf(SharedServers.Title("1", "The Long Tide", watchedAt = 900))
+        home()
+        rig.press(Key.DirectionDown)
+        val focused = rig.focused
+        arrive()
+        assertEquals(focused, rig.focused)
+        assertFalse(rig.shows("The Long Tide"))
+        rig.press(Key.DirectionUp)
+        assertTrue(rig.shows("The Long Tide"))
+    }
+}
