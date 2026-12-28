@@ -341,6 +341,8 @@ struct RemoteChoicePanel: View {
     /// Encore: one plain sentence under the title. It takes no focus.
     var note: String? = nil
     var admission: () -> RemoteNavigationCoordinator.Outcome? = { nil }
+    /// Encore: what the choices are about, above them. It takes no focus.
+    var heading: AnyView? = nil
     @Environment(\.remoteChoiceBackdrop) private var backdrop
     #if os(tvOS)
     /// The shared right-hand side panel: full height, 640 pt wide; a list
@@ -382,6 +384,7 @@ struct RemoteChoicePanel: View {
         if encoreLayout {
             // The native sheet or popover is the card; this is its list.
             EncoreChoiceList(title: title, note: note, tabs: tabs) {
+                heading
                 if choices.isEmpty, let waiting = tabs?.waiting {
                     Text(waiting).foregroundStyle(Palette.muted).padding(20)
                 }
@@ -402,6 +405,7 @@ struct RemoteChoicePanel: View {
         let panel = EncoreSidePanel(title: title, note: note) {
             if let tabs { EncoreSidePanelTabs(tabs: tabs, focus: $nativeChoice, admission: admission) }
         } rows: {
+            heading
             if choices.isEmpty, let waiting = tabs?.waiting {
                 Text(waiting).font(.system(size: MarqueeTVMetrics.body)).foregroundStyle(Palette.muted).padding(20)
             }

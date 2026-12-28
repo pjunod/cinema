@@ -751,8 +751,9 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # top-bar and row journeys, the empty-Home journeys and the two Standard
 # journeys its review asked for (41 to 58 required journeys), and the journey
 # that leaves a saved server nothing answers at (59).
-# Encore's shared title page adds two more and its shared player one. Nothing else in the runner moves.
-CASE_RUNNER_SHA256 = 'ce80d7892376d9d3cef7af966de317146f992bbeeb50dcd6f2e045600b41fe0f'
+# Encore's shared title page adds two more, its shared player one and its
+# Channels five. Nothing else in the runner moves.
+CASE_RUNNER_SHA256 = '2f44ac310df378c9b7ff93e03133ed0c279e3aeb6acd8c1ef7a0c9bb1c2f4e94'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing
