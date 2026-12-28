@@ -78,6 +78,10 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         TranscodeManager::admit_background_progressive_speech_queued(self, cancel).await
     }
 
+    fn heavy_turn_is_free(&self) -> bool {
+        self.fragment_worker_may_start()
+    }
+
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         TranscodeManager::speech_capacity_observation(self).await
     }

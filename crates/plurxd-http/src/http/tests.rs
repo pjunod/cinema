@@ -15157,9 +15157,7 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     ));
     // An own node that is not ready must fail closed rather than using an
     // ordinary network route, on every test host.
-    state
-        .sharing
-        .observe_own_node(crate::test_temp_path("sharing-probe-node.sock"));
+    state.sharing.set_route(crate::sharing_route::Saved::OWN);
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let invitation = Invitation {

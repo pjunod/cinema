@@ -55,8 +55,8 @@ app does not install Tailscale or change tailnet policy. The two-home,
 shared-machine and relay-path acceptance receipts remain outstanding.
 
 **Linux Docker hosting:** the container's own Tailscale device serves the
-sharing listener and carries outbound peer connections through its loopback
-SOCKS port, which fails closed while that device is down
+sharing listener and carries outbound peer connections through its private
+control socket, which fails closed while that device is down
 ([own node](SHARING-OWN-NODE.md)). No Compose bridge, published port or
 host firewall rule is involved. Real Tailscale playback still requires
 qualification.

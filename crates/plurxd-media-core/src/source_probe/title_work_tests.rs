@@ -2395,3 +2395,128 @@ async fn a_viewer_parks_a_running_title_scan_and_the_same_child_finishes() {
     assert!(!admission.is_parked());
     active.finish().await;
 }
+
+/// A stopped scan that is refused its reader for longer than its child's whole
+/// active budget still finishes: waiting for a reader is not active execution.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_scan_refused_its_reader_for_longer_than_its_budget_still_finishes() {
+    use plurx_core::process::bounded;
+    use plurx_core::store::background_jobs::JobPayload;
+    use plurx_core::store::background_jobs_resources::{
+        ForegroundSourceOwner, ForegroundSourcePolicy,
+    };
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use std::time::Duration;
+    let (store, job, active) = crate::background_jobs::tests::active().await;
+    // The viewer watches the job's own file, so both need the same reader.
+    let job = store
+        .background_job(&job)
+        .await
+        .expect("read job")
+        .expect("job");
+    let JobPayload::FragmentIndexBuild {
+        file_id,
+        source_size,
+        source_mtime,
+        ..
+    } = serde_json::from_value(job.payload).expect("typed payload")
+    else {
+        panic!("the fixture is an index build");
+    };
+    let fence = active.fence();
+    let budget = fence.source_budget();
+    let dir = crate::test_tempdir().expect("scratch");
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store),
+        dir.path().into(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let admission = Arc::new(manager.admit_fragment(1).await.expect("admission"));
+    let cancel = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let controller = std::sync::OnceLock::new();
+    let scan = super::super::run_source_admitted_probe(
+        &manager,
+        &admission,
+        &cancel,
+        &shutdown,
+        None,
+        &fence,
+        || async { true },
+        async {
+            let control = bounded::source_pause_controller().expect("pause controller");
+            assert!(controller.set(control.clone()).is_ok(), "one scan");
+            let output = bounded::output(
+                "/bin/sh",
+                // Still running when the viewer arrives, on a slow host too.
+                &["-c", "sleep 3; echo scanned"],
+                Duration::from_secs(5),
+                1024,
+                plurx_core::process::ChildWork::background("refused title scan"),
+            )
+            .await?;
+            Ok::<_, std::io::Error>((output, control.paused_duration()))
+        },
+    );
+    let viewer = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = crate::clock::clock_ms();
+        let watching = store
+            .register_foreground_source(
+                ForegroundSourceOwner {
+                    owner_id: uuid::Uuid::new_v4().to_string(),
+                    lifetime_id: "refused-reader".into(),
+                    session_incarnation: uuid::Uuid::new_v4().to_string(),
+                    producer_attempt: "producer-1".into(),
+                    node_id: "node-a".into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    file_id,
+                    source_size,
+                    source_mtime,
+                    source_generation: "refused-reader".into(),
+                    policy: ForegroundSourcePolicy::Rolling,
+                },
+                now,
+                now + 20_000,
+            )
+            .await
+            .expect("register")
+            .expect("the viewer reads");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while budget.test_pause_acks().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the scan stops for the viewer");
+        let control = controller.get().expect("the scan started");
+        // Longer than the child's whole 5 s active budget, however much of
+        // the wait a slow host spends asking.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while control.paused_duration() < Duration::from_millis(5500) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the refused wait is credited");
+        assert!(store
+            .release_foreground_source(watching, crate::clock::clock_ms())
+            .await
+            .expect("the viewer leaves"));
+    };
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(scan, viewer)
+    })
+    .await
+    .expect("the scan finishes");
+    let (output, credited) = output.expect("the same child finished, neither killed nor timed out");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "scanned");
+    assert!(
+        credited >= Duration::from_secs(5),
+        "the refused wait was not credited: {credited:?}"
+    );
+    active.finish().await;
+}
