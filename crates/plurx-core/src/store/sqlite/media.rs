@@ -1025,6 +1025,20 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn title_logos(&self, ids: &[i64]) -> Result<HashMap<i64, String>, StoreError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids = serde_json::json!(ids).to_string();
+        self.with_read(move |conn| {
+            Ok(conn
+                .prepare(crate::store::title_logos::CURRENT_FOR_ITEMS)?
+                .query_map(params![ids], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+    }
+
     async fn title_logo_candidates(
         &self,
         now: i64,

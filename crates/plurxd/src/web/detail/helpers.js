@@ -58,6 +58,14 @@ function titleLogoLoaded(img){
     TITLE_LOGO_THEME.observe(document.documentElement,{attributes:true,attributeFilter:["style","data-theme","data-mode"]});
   }
 }
+// Markup drawn again for the same title keeps the logo already on screen: a
+// new image starts hidden until its own load, which shows as a blink.
+function titleLogoKeep(from,to){
+  for(const next of to.querySelectorAll(".titlelogo-img")){
+    const old=[...from.querySelectorAll(".titlelogo-img")].find(img=>TITLE_LOGO_INKS.has(img)&&img.getAttribute("src")===next.getAttribute("src"));
+    if(old) next.closest(".titlelogo").replaceWith(old.closest(".titlelogo"));
+  }
+}
 function titleLogoPaint(img){
   const ink=TITLE_LOGO_INKS.get(img);
   if(!ink) return;

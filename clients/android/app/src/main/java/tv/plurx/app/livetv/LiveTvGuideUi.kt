@@ -75,6 +75,8 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.clipPath
 import tv.plurx.app.ui.components.tvFocusRing
+import tv.plurx.app.ui.LocalEncoreTouch
+import tv.plurx.app.ui.LocalEncoreTv
 import tv.plurx.app.ui.currentFormFactor
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -178,9 +180,23 @@ object LiveTvTypography {
         eyebrow = TextStyle(fontSize = 7.sp, fontWeight = FontWeight.Bold),
     )
 
+    /** Encore's, on a television: nothing under 12 sp and body text at 14 (ENCORE-DESIGN-CONTRACT.md §3). */
+    val encoreTelevision = LiveTvTypeScale(
+        title = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.SemiBold),
+        primary = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+        cell = TextStyle(fontSize = 14.sp),
+        secondary = TextStyle(fontSize = 14.sp),
+        tertiary = TextStyle(fontSize = 12.sp),
+        badge = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+        eyebrow = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Bold),
+    )
+
     @Composable
-    fun current(): LiveTvTypeScale =
-        if (currentFormFactor() == FormFactor.Television) television else phone()
+    fun current(): LiveTvTypeScale = when {
+        LocalEncoreTv.current -> encoreTelevision
+        currentFormFactor() == FormFactor.Television -> television
+        else -> phone()
+    }
 
     @Composable
     private fun phone(): LiveTvTypeScale {
@@ -200,6 +216,11 @@ object LiveTvTypography {
 }
 
 private val liveTvClock = SimpleDateFormat("h:mm a", Locale.getDefault())
+
+private val liveTvDayFormat = SimpleDateFormat("EEEE, MMMM d", Locale.getDefault())
+
+/** "Saturday, December 26". */
+internal fun liveTvDay(unixSeconds: Long): String = liveTvDayFormat.format(Date(unixSeconds * 1000))
 
 fun liveTvTime(unixSeconds: Long): String = liveTvClock.format(Date(unixSeconds * 1000))
 
@@ -335,8 +356,11 @@ private fun LiveTvPagingChip(
     onClick: () -> Unit,
     type: LiveTvTypeScale,
 ) {
-    TvTextButton(modifier = Modifier.remoteAction("live-guide-page:" + label, label, enabled) { onClick(); RemoteOutcome.Applied }, onClick = onClick, enabled = enabled, compact = true) {
-        Text(label, style = type.badge)
+    // Three buttons share the channel column. At a button's usual least width
+    // the second was cut short and the third had no width, so a remote could
+    // not reach Later.
+    TvTextButton(modifier = Modifier.width(if (label == "Now") 38.dp else 28.dp).remoteAction("live-guide-page:" + label, label, enabled) { onClick(); RemoteOutcome.Applied }, onClick = onClick, enabled = enabled, compact = true) {
+        Text(label, style = type.badge, maxLines = 1, softWrap = false)
     }
 }
 
@@ -396,11 +420,31 @@ fun LiveTvGuideGrid(
             if (cell != null) scroll.scrollTo((cell.left * density).toInt().coerceIn(0, scroll.maxValue))
         } else if (key.startsWith("live-guide-page:") || key in extraRemoteKeys) remoteScope.launch { rows.scrollToItem(0) }
     }
+    // Encore's guide on a television or a tablet: its own line for the paging, its own tiles, the same movement.
+    val television = LocalEncoreTv.current
+    val encore = television || LocalEncoreTouch.current && paging != null
+    val pagingFocus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(navigationTarget) }
     var pending by remember { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
     var preserveAnchorFor by remember { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
     var anchorTime by remember { mutableStateOf(navigationAnchorTime) }
     val pendingRequester = pending?.let { requesters[it] }
+    // The remote's focus is the grid's to move only while the grid holds it.
+    // Read as the layout changes, before a cell that had it has gone.
+    val rowsHoldFocus = remember { booleanArrayOf(false) }
+    val heldFocus = remember(layout) { rowsHoldFocus[0] }
+
+    // The guide opens with focus on a programme: the one it was left on, or
+    // the one being watched. Without this it opened with no focus at all.
+    var arrived by remember { mutableStateOf(false) }
+    LaunchedEffect(dpadNavigation, layout.rows.isEmpty()) {
+        if (!dpadNavigation || arrived || layout.rows.isEmpty()) return@LaunchedEffect
+        arrived = true
+        val target = LiveTvGuideReducer.guideArrival(layout, navigationTarget, navigationAnchorTime, playingChannelId)
+        if (target == navigationTarget) preserveAnchorFor = target
+        focused = target
+        pending = target
+    }
 
     LaunchedEffect(dpadNavigation, navigationTarget, navigationAnchorTime) {
         val restored = navigationTarget ?: return@LaunchedEffect
@@ -419,16 +463,12 @@ fun LiveTvGuideGrid(
             focused = null
             pending = null
         } else if (current.programmeStart != null && row.cells.none { it.programme.start == current.programmeStart }) {
-            val replacement = row.cells.firstOrNull {
-                val at = anchorTime ?: current.programmeStart
-                it.programme.start <= at && at < it.programme.end
-            } ?: row.cells.minByOrNull {
-                kotlin.math.abs((it.programme.start + it.programme.end) / 2 - (anchorTime ?: current.programmeStart))
-            }
-            pending = replacement?.let { LiveTvGuideFocusTarget(row.channel.id, it.programme.start) }
-                ?: LiveTvGuideFocusTarget(row.channel.id)
-            preserveAnchorFor = pending
-            pending?.let { onNavigationState(it, anchorTime) }
+            val replacement = LiveTvGuideReducer.guideCellAt(row, anchorTime ?: current.programmeStart)
+            focused = replacement
+            preserveAnchorFor = replacement
+            // Paging from the header moves the programmes, not the remote.
+            if (heldFocus) pending = replacement
+            onNavigationState(replacement, anchorTime)
         }
     }
     LaunchedEffect(pending, pendingRequester) {
@@ -439,7 +479,13 @@ fun LiveTvGuideGrid(
             return@LaunchedEffect
         }
         if (pendingRequester == null) {
-            rows.scrollToItem(rowIndex)
+            // A row that is only waiting for its first layout needs no scrolling;
+            // one that is off the screen comes in with its neighbour above it.
+            if (encore) {
+                androidx.compose.runtime.withFrameNanos { }
+                if (rows.layoutInfo.visibleItemsInfo.any { it.index == rowIndex }) return@LaunchedEffect
+            }
+            rows.scrollToItem(if (encore) (rowIndex - 1).coerceAtLeast(0) else rowIndex)
             return@LaunchedEffect
         }
         pendingRequester.requestFocus()
@@ -467,7 +513,7 @@ fun LiveTvGuideGrid(
         val current = focused ?: return
         val outcome = LiveTvGuideReducer.moveGuideFocus(layout, current, anchorTime, direction)
         if (outcome.toolbarBoundary) {
-            onToolbarBoundary()
+            if (encore && paging != null) pagingFocus.requestFocus() else onToolbarBoundary()
             return
         }
         val target = outcome.target ?: return
@@ -481,16 +527,17 @@ fun LiveTvGuideGrid(
 
     val type = LiveTvTypography.current()
     Column(modifier) {
+        if (encore && paging != null) EncoreGuidePaging(paging, showsNow = layout.nowX != null, day = slots.firstOrNull(), focus = pagingFocus, onUp = onToolbarBoundary, onDown = { pending = focused })
         // 24 dp, not 17: `TvTextButton(compact = true)` has a 24 dp minimum
         // and 5 dp of vertical padding, so a 17 dp parent clipped the chips.
-        Row(Modifier.heightIn(min = 24.dp)) {
+        Row(Modifier.heightIn(min = 24.dp), verticalAlignment = if (encore) androidx.compose.ui.Alignment.CenterVertically else androidx.compose.ui.Alignment.Top) {
             // Earlier / Now / Later live in the header's channel column
             // rather than as three more full-height buttons in the toolbar.
             Row(
                 Modifier.width(dimensions.channelColumnWidth),
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                paging?.let {
+                paging?.takeUnless { encore }?.let {
                     LiveTvPagingChip("\u2039", it.canEarlier, it.onEarlier, type)
                     LiveTvPagingChip("Now", true, it.onNow, type)
                     LiveTvPagingChip("\u203a", it.canLater, it.onLater, type)
@@ -502,6 +549,7 @@ fun LiveTvGuideGrid(
                         liveTvTime(at),
                         style = type.tertiary,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = if (encore) FontWeight.SemiBold else null,
                         modifier = Modifier.width(dimensions.slotWidth).padding(start = 3.dp),
                     )
                 }
@@ -511,19 +559,23 @@ fun LiveTvGuideGrid(
         // while ANDROID-CLIENT-PARITY.md said it shipped — so the grid gave a
         // viewer no way to tell where the present was in a four-hour window.
         Box(Modifier.weight(1f)) {
-        LazyColumn(state = rows) {
+        val list: @Composable () -> Unit = {
+        LazyColumn(state = rows, contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = if (television) tv.plurx.app.ui.EncoreTvBottom else if (encore) 16.dp + tv.plurx.app.ui.encoreCovered() else 0.dp), modifier = Modifier.onFocusChanged { rowsHoldFocus[0] = it.hasFocus }) {
             items(layout.rows, key = { it.channel.id }) { row ->
                 Row(Modifier.height(dimensions.rowHeight)) {
                     val channelTarget = LiveTvGuideFocusTarget(row.channel.id, channelHeader = true)
-                    TvTextButton(
-                        onClick = { if (row.channel.watchable) onAiring(row.channel) },
-                        modifier = Modifier
+                    val channelModifier = Modifier
                             .remoteAction("live-guide-channel:" + row.channel.id, row.channel.title, enabled = "live-guide-channel:" + row.channel.id in semanticKeys, deferred = { action -> if (action.type == "select") remoteTune?.invoke(row.channel) else null }) { if (row.channel.watchable) { onAiring(row.channel); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
-                            .width(dimensions.channelColumnWidth)
                             .liveTvGuideFocusTarget(channelTarget, requesters) {
                                 receiveFocus(channelTarget, row.channel)
                             }
-                            .liveTvGuideNavigation(dpadNavigation, ::move),
+                            .liveTvGuideNavigation(dpadNavigation, ::move)
+                    if (encore) EncoreGuideChannel(
+                        row.channel, row.logo, dimensions, watching = playingChannelId == row.channel.id,
+                        onSelect = { if (row.channel.watchable) onAiring(row.channel) }, modifier = channelModifier,
+                    ) else TvTextButton(
+                        onClick = { if (row.channel.watchable) onAiring(row.channel) },
+                        modifier = Modifier.width(dimensions.channelColumnWidth).then(channelModifier),
                     ) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(dimensions.stationChipGap),
@@ -572,38 +624,49 @@ fun LiveTvGuideGrid(
                         // step with its own time header.
                         row.cells.forEach { cell ->
                             val target = LiveTvGuideFocusTarget(row.channel.id, cell.programme.start)
-                            LiveTvGridCellButton(
-                                cell = cell,
-                                channel = row.channel,
-                                dimensions = dimensions,
-                                playing = playingChannelId == row.channel.id && cell.airing,
-                                past = cell.programme.end <= now,
-                                mark = marks.mark(row.channel.id, cell.programme.start, now),
-                                onFuture = onFuture,
-                                modifier = Modifier
+                            val playing = playingChannelId == row.channel.id && cell.airing
+                            val past = cell.programme.end <= now
+                            val mark = marks.mark(row.channel.id, cell.programme.start, now)
+                            val cellModifier = Modifier
                                     .remoteAction("live-guide-cell:" + row.channel.id + ":" + cell.programme.start, cell.programme.title, enabled = "live-guide-cell:" + row.channel.id + ":" + cell.programme.start in semanticKeys) { onFuture(row.channel, cell.programme); RemoteOutcome.Applied }
                                     .liveTvGuideFocusTarget(target, requesters) {
                                         receiveFocus(target, row.channel)
                                     }
-                                    .liveTvGuideNavigation(dpadNavigation, ::move),
+                                    .liveTvGuideNavigation(dpadNavigation, ::move)
+                            if (encore) EncoreGuideTile(
+                                cell.left.dp, cell.width.dp, dimensions, cell.programme.title, liveTvTileStyle(cell.airing, past, playing),
+                                elapsed = layout.nowX?.takeIf { cell.airing }?.let { (it - cell.left) / cell.width }, mark = mark,
+                                onSelect = { onFuture(row.channel, cell.programme) }, modifier = cellModifier,
+                            ) else LiveTvGridCellButton(
+                                cell = cell,
+                                channel = row.channel,
+                                dimensions = dimensions,
+                                playing = playing,
+                                past = past,
+                                mark = mark,
+                                onFuture = onFuture,
+                                modifier = cellModifier,
                             )
                         }
                         if (row.cells.isEmpty()) {
                             val emptyTarget = LiveTvGuideFocusTarget(row.channel.id)
-                            TvTextButton(
-                                onClick = { if (row.channel.watchable) onAiring(row.channel) },
-                                modifier = Modifier
+                            val emptyModifier = Modifier
                                     .remoteAction("live-guide-empty:" + row.channel.id, row.channel.title, enabled = "live-guide-empty:" + row.channel.id in semanticKeys, deferred = { action -> if (action.type == "select") remoteTune?.invoke(row.channel) else null }) { if (row.channel.watchable) { onAiring(row.channel); RemoteOutcome.Applied } else RemoteOutcome.Unavailable }
-                                    .width(dimensions.slotWidth * slots.size)
-                                    .height(dimensions.rowHeight)
                                     .liveTvGuideFocusTarget(emptyTarget, requesters) {
                                         receiveFocus(emptyTarget, row.channel)
                                     }
-                                    .liveTvGuideNavigation(dpadNavigation, ::move),
+                                    .liveTvGuideNavigation(dpadNavigation, ::move)
+                            val nothing = if (row.channel.watchable) "No programme information · Watch live"
+                                else "Protected channel · unavailable"
+                            if (encore) EncoreGuideTile(
+                                0.dp, dimensions.slotWidth * slots.size, dimensions, nothing, LiveTvTileStyle(LiveTvTileFill.Upcoming, dimmed = true, watching = playingChannelId == row.channel.id),
+                                elapsed = null, mark = DvrCellMark(), onSelect = { if (row.channel.watchable) onAiring(row.channel) }, modifier = emptyModifier,
+                            ) else TvTextButton(
+                                onClick = { if (row.channel.watchable) onAiring(row.channel) },
+                                modifier = emptyModifier.width(dimensions.slotWidth * slots.size).height(dimensions.rowHeight),
                             ) {
                                 Text(
-                                    if (row.channel.watchable) "No programme information · Watch live"
-                                    else "Protected channel · unavailable",
+                                    nothing,
                                     style = type.cell,
                                 )
                             }
@@ -612,6 +675,8 @@ fun LiveTvGuideGrid(
                 }
             }
         }
+        }
+        if (television) tv.plurx.app.ui.ClearOfEdge(list) else list()
         layout.nowX?.let { x ->
             val offset = dimensions.channelColumnWidth + x.dp - scroll.value.dp
             if (offset >= dimensions.channelColumnWidth) {
@@ -754,7 +819,7 @@ private val DvrMarkSizePhone: Dp = 8.dp
 
 
 @Composable
-private fun LiveTvCellMarks(mark: DvrCellMark) {
+internal fun LiveTvCellMarks(mark: DvrCellMark) {
     if (!mark.drawn) return
     val size = if (currentFormFactor() == FormFactor.Television) {
         DvrMarkSizeTelevision
