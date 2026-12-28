@@ -5,6 +5,11 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
@@ -50,6 +55,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import tv.plurx.app.data.Item
@@ -58,6 +65,7 @@ import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Palette
+import tv.plurx.app.ui.theme.Surface as SurfaceColor
 import kotlin.math.roundToInt
 
 /** What a library holds, in its own words. */
@@ -98,6 +106,8 @@ internal fun EncoreLibraryToolbar(
     arrival: Modifier,
     /** On the field that opens for a search. */
     field: Modifier,
+    /** The other server, for a library that is not this one's. */
+    from: String? = null,
     choices: @Composable () -> Unit,
 ) {
     Row(
@@ -112,6 +122,7 @@ internal fun EncoreLibraryToolbar(
             Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(title, color = OnBg, fontSize = 24.sp, lineHeight = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false).alignByBaseline())
                 count?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1, modifier = Modifier.alignByBaseline()) }
+                from?.let { EncoreFrom(it, Modifier.alignByBaseline(), ink = Muted) }
             }
         } else {
             EncoreField(query, onQuery, "Find a title", field.weight(1f), height = 34.dp)
@@ -143,6 +154,8 @@ internal fun EncoreTouchLibraryHeader(
     field: Modifier,
     /** Beside the title, where the window is wide enough for them. */
     choices: (@Composable (Modifier) -> Unit)?,
+    /** The other server, for a library that is not this one's. */
+    from: String? = null,
 ) {
     val side = pageSide()
     Row(
@@ -158,11 +171,62 @@ internal fun EncoreTouchLibraryHeader(
         } else {
             Column(if (choices == null) Modifier.weight(1f) else Modifier.widthIn(max = 360.dp)) {
                 Text(title, color = OnBg, fontSize = 26.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.semantics { heading() })
-                count?.let { Text(it, color = Muted, fontSize = 13.sp, maxLines = 1) }
+                if (from == null) count?.let { Text(it, color = Muted, fontSize = 13.sp, maxLines = 1) }
+                else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    count?.let { Text(it, color = Muted, fontSize = 13.sp, maxLines = 1) }
+                    EncoreFrom(from, ink = Muted)
+                }
             }
             EncorePlainIcon(Icons.Filled.Search, "Find a title", onSearch)
         }
         choices?.invoke(Modifier.weight(1f).padding(start = 8.dp, end = 12.dp))
+    }
+}
+
+/** A choice with one answer: said where its chip would be, with nothing to open. */
+@Composable
+internal fun EncoreFixedChoice(label: String, value: String) {
+    Row(Modifier.padding(horizontal = 6.dp).semantics(mergeDescendants = true) {}, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        val size = if (LocalEncoreTouch.current) 14.sp else 13.sp
+        Text(label, color = Muted, fontSize = size, maxLines = 1)
+        Text(value, color = Muted, fontSize = size, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+/** Where a library's posters will be, on the grid they will stand on. */
+@Composable
+internal fun EncorePosterPlaces(title: String, columns: GridCells, padding: PaddingValues, across: Dp, down: Dp) {
+    val shape = if (LocalEncoreTouch.current) encoreCorner(8.dp) else MaterialTheme.shapes.medium
+    val caption = if (LocalEncoreTouch.current) 38.dp else 34.dp
+    LazyVerticalGrid(
+        columns, Modifier.fillMaxSize().clearAndSetSemantics { contentDescription = "Loading $title" }.testTag("library-places"),
+        contentPadding = padding, horizontalArrangement = Arrangement.spacedBy(across), verticalArrangement = Arrangement.spacedBy(down),
+        userScrollEnabled = false,
+    ) {
+        items(36) {
+            // The space below is the card's two lines.
+            Box(Modifier.padding(bottom = caption).fillMaxWidth().aspectRatio(2f / 3f).background(SurfaceColor, shape))
+        }
+    }
+}
+
+/** What a library page says in place of its posters. */
+internal class LibraryNotice(val title: String, val detail: String?, val action: String, val remoteKey: String, val onAction: () -> Unit)
+
+/** Why there is nothing to show, and the one way on, which has focus when it [arrives]. */
+@Composable
+internal fun EncoreLibraryNotice(notice: LibraryNotice, arrives: Boolean) {
+    val focus = remember { FocusRequester() }
+    tv.plurx.app.ui.components.RequestInitialFocus(focus, enabled = arrives, token = notice.title)
+    Box(Modifier.fillMaxSize().padding(horizontal = pageSide()).padding(bottom = if (LocalEncoreTouch.current) encoreCovered() else 48.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(notice.title, color = OnBg, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center, modifier = Modifier.semantics { heading() })
+            notice.detail?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp)) }
+            EncoreButton(
+                notice.action, notice.onAction, primary = true,
+                modifier = Modifier.padding(top = 18.dp).remoteAction(notice.remoteKey, notice.action) { notice.onAction(); RemoteOutcome.Applied }.focusRequester(focus),
+            )
+        }
     }
 }
 

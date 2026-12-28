@@ -218,7 +218,7 @@ internal val LocalRemoteScope = staticCompositionLocalOf { "restricted" }
 internal object RemoteRoutes {
     fun category(route: String): String = when (route) {
         "home" -> "home"
-        "library/{ids}/{name}", "shared-libraries" -> "library"
+        "libraries", "library/{ids}/{name}", "shared-libraries", tv.plurx.app.ui.SHARED_LIBRARY_ROUTE -> "library"
         "detail/{id}" -> "details"
         "search" -> "search"
         "player/{itemId}/{fileId}/{startMs}?audio={audio}&subtitle={subtitle}&subtitleId={subtitleId}&returnChannel={returnChannel}", "live-tv?channel={channel}" -> "playback"
