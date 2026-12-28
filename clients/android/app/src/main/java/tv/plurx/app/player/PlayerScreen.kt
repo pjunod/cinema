@@ -422,6 +422,8 @@ internal enum class PlayerControlId {
     Marker,
     /** Encore's own Audio control; the other layouts reach audio through [Tracks]. */
     Audio,
+    /** Encore's Quality control, for a title from another server. */
+    Quality,
     ;
 
     val isTransport: Boolean get() = this !in setOf(Timeline, Marker)
@@ -440,6 +442,7 @@ internal class PlayerControlFocus {
     val timeline = FocusRequester()
     val marker = FocusRequester()
     val audio = FocusRequester()
+    val quality = FocusRequester()
 
     fun requester(control: PlayerControlId): FocusRequester = when (control) {
         PlayerControlId.SkipBack30 -> skipBack30
@@ -454,6 +457,7 @@ internal class PlayerControlFocus {
         PlayerControlId.Timeline -> timeline
         PlayerControlId.Marker -> marker
         PlayerControlId.Audio -> audio
+        PlayerControlId.Quality -> quality
     }
 }
 
@@ -2520,7 +2524,8 @@ internal fun Controls(
     onScrubEnd: () -> Unit,
     onTracks: ((TrackMenuOrigin) -> Unit)?,
     onSettings: (() -> Unit)?,
-    onInfo: () -> Unit,
+    /** Null where there is no playback info to open. */
+    onInfo: (() -> Unit)?,
     onPip: (() -> Unit)?,
     /**
      * Marquee layout: title, quality pills and the playback-method badge sit
@@ -2532,6 +2537,10 @@ internal fun Controls(
     playbackReasons: List<String> = emptyList(),
     /** Encore's Audio control, which opens the track panel on audio. */
     onAudio: (() -> Unit)? = null,
+    /** Encore's Quality control; without it, quality is a list of the panel only. */
+    onQuality: (() -> Unit)? = null,
+    /** The server a shared title comes from, named with the pills. */
+    from: String? = null,
 ) {
     // Set by the buttons row (see Buttons): a row too narrow for the ±30 s
     // skips leaves them out, and the remote's order must not keep keys that
@@ -2586,8 +2595,13 @@ internal fun Controls(
     val nextOption = onNextEpisode?.let { PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it) }
     val options = buildList {
         tracksOption?.let(::add)
-        onSettings?.let { add(PlayerOption(Icons.Filled.Tune, "Playback settings", "Settings", transportModifier(PlayerControlId.Settings), it)) }
-        add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), onInfo))
+        onQuality?.let { add(PlayerOption(Icons.Filled.Tune, "Quality", "Quality", transportModifier(PlayerControlId.Quality), it)) }
+        onSettings?.let {
+            // Beside Quality the sliders are taken, and this opens the rest.
+            add(if (onQuality != null) PlayerOption(Icons.Filled.MoreHoriz, "More", "More", transportModifier(PlayerControlId.Settings), it)
+            else PlayerOption(Icons.Filled.Tune, "Playback settings", "Settings", transportModifier(PlayerControlId.Settings), it))
+        }
+        onInfo?.let { add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), it)) }
         onPip?.let { add(PlayerOption(Icons.Filled.PictureInPictureAlt, "Picture in picture", "Mini", transportModifier(PlayerControlId.PictureInPicture), it)) }
     }
     val dockExtras = buildList {
@@ -2664,13 +2678,14 @@ internal fun Controls(
     if (LocalEncoreTv.current) {
         EncorePlayerChrome(
             title = title, subtitle = subtitle, releaseDate = releaseDate, durationMs = durationMs,
-            facts = mediaFacts, method = playbackMethod, reasons = playbackReasons, enhancement = enhancementStatus?.chipWord,
+            facts = mediaFacts, method = playbackMethod, reasons = playbackReasons, enhancement = enhancementStatus?.chipWord, from = from,
             markerAvailable = markerAvailable, onMarkerSlot = onMarkerSlot,
             timeline = { Timeline(24.dp) }, buttons = { Buttons() },
         ) {
             tracksOption?.let { EncorePlayerButton("Subtitles", it.onClick, it.modifier, icon = it.icon) }
             onAudio?.let { EncorePlayerButton("Audio", it, transportModifier(PlayerControlId.Audio), icon = Icons.AutoMirrored.Filled.VolumeUp) }
-            EncorePlayerButton("Info", onInfo, transportModifier(PlayerControlId.Info), icon = Icons.Filled.Info)
+            onInfo?.let { EncorePlayerButton("Info", it, transportModifier(PlayerControlId.Info), icon = Icons.Filled.Info) }
+            onQuality?.let { EncorePlayerButton("Quality", it, transportModifier(PlayerControlId.Quality), icon = Icons.Filled.Tune) }
             val more = onSettings
             // A download has nothing else to open, so its report stands alone.
             if (more != null) EncorePlayerButton("More", more, transportModifier(PlayerControlId.Settings), icon = Icons.Filled.MoreHoriz)
@@ -2858,6 +2873,7 @@ internal fun Controls(
                 television = formFactor == FormFactor.Television,
                 compact = formFactor == FormFactor.Compact,
                 onClose = onClose,
+                from = from,
             )
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
                 OverlayTransport(Modifier)
@@ -3551,6 +3567,10 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
     val finished by rememberUpdatedState(onEnded)
     LaunchedEffect(ended) { if (ended) finished() }
     DisposableEffect(controller) { onDispose { controller.close() } }
+    if (LocalEncoreTv.current || LocalEncoreTouch.current) {
+        androidx.compose.runtime.key(controller) { EncoreSharedPlayer(controller, plan) { controller.beginStop(); onExit() } }
+        return
+    }
     Column(Modifier.fillMaxSize()) {
         Text(plan.subject.title, style = MaterialTheme.typography.headlineSmall)
         // A prepared handoff moves the surface to the successor (and a rollback

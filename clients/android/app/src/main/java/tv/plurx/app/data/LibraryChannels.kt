@@ -57,6 +57,20 @@ data class LibraryChannelProgramme(
     val identity: String get() = "$channel_id:$generation_id:$cycle:$ordinal"
 }
 
+/** Every page of the server's guide for these channels between two instants. */
+suspend fun PlurxApi.libraryChannelGuide(ids: List<String>, startMs: Long, endMs: Long): List<LibraryChannelProgramme> = buildList {
+    // The server answers for twenty channels at a time.
+    ids.chunked(20).forEach { group ->
+        var cursor: String? = null
+        do {
+            val page = libraryChannelGuidePage(group.joinToString(","), startMs, endMs, cursor)
+            if (!page.isSuccessful) error("Guide request failed (${page.code()})")
+            addAll(page.body().orEmpty())
+            cursor = page.headers()["X-Plurx-Next-Cursor"]
+        } while (cursor != null)
+    }
+}.sortedBy { it.starts_at_ms }
+
 @Serializable
 data class LibraryChannel(
     val id: String,
@@ -72,6 +86,8 @@ data class LibraryChannel(
     val active_epoch_ms: Long? = null,
     val pending_generation_id: String? = null,
     val pending_epoch_ms: Long? = null,
+    /** `draft`, `queued`, `building`, `ready` or `failed`; absent from a server that does not say. */
+    val build_state: String? = null,
     val favourite: Boolean = false,
     val created_at_ms: Long = 0,
     val updated_at_ms: Long = 0,

@@ -1,6 +1,9 @@
 package tv.plurx.app.data
 
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -24,7 +27,10 @@ internal class SharedLibraryClient private constructor(private val auth: Session
         val request = Request.Builder().url(url).header("Authorization", "Bearer ${auth.token}")
         if (enabled != null) request.put(buildJsonObject { put("enabled", enabled) }.toString().toRequestBody("application/json".toMediaType()))
         if (post != null) { require(enabled == null); request.post(post.toString().toRequestBody("application/json".toMediaType())) }
-        transport.newCall(request.build()).execute().use { response ->
+        val call = transport.newCall(request.build())
+        // A caller that moves on, such as a search whose words changed, takes its request with it.
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
+        try { call.execute().use { response ->
             requireCurrent(); require(response.request.url == url)
             val source = requireNotNull(response.body).source()
             source.request(4_194_305)
@@ -33,7 +39,7 @@ internal class SharedLibraryClient private constructor(private val auth: Session
             val text = bytes.toString(Charsets.UTF_8)
             if (!response.isSuccessful) throw (parseRefusal(response.code, text) ?: IllegalStateException("Server returned ${response.code}"))
             Json.parseToJsonElement(text).jsonObject
-        }
+        } } finally { watcher.cancel() }
     }
     suspend fun assignments(): List<SharedLibraryAssignment> {
         val rows = request("shared/libraries").getValue("libraries").jsonArray
@@ -61,17 +67,24 @@ internal class SharedLibraryClient private constructor(private val auth: Session
         val allowed = assigned.map { it.library_id }.toSet()
         return decoded.filter { it.library_id in allowed }.map { SharedLibraryRow(SharedLibraryIdentity(first.import_id, first.server_id, first.catalogue_epoch, it.library_id), it.name, first.source_name, it.kind) }
     }
-    suspend fun page(library: SharedLibraryIdentity, parent: SharedPlaybackReference? = null, q: String = "", cursor: String? = null): SharedLibraryPage {
+    suspend fun page(library: SharedLibraryIdentity, parent: SharedPlaybackReference? = null, q: String = "", cursor: String? = null,
+        sort: SharedSort = SharedSort.TITLE, show: SharedShow = SharedShow.ALL): SharedLibraryPage {
         library.validate()
+        // The server orders and filters root lists only, and a watch list is never paged.
+        require(parent == null || (sort == SharedSort.TITLE && show == SharedShow.ALL))
+        require(!show.isWatchList || cursor == null)
         require(q.toByteArray().size <= 512 && q.none { it.code < 32 || it.code == 127 } && (cursor?.toByteArray()?.size ?: 0) <= 4096)
         val path = if (parent != null) {
             parent.validate(); require(library.contains(parent))
             "shared/imports/${parent.import_id}/items/${parent.item_id}/children"
         } else "shared/imports/${library.import_id}/libraries/${library.library_id}/items"
         val query = mutableMapOf("q" to q, "limit" to "60"); if (cursor != null) query["cursor"] = cursor
+        // Defaults stay off the wire: an older server refuses parameters it does not know.
+        if (sort != SharedSort.TITLE) query["sort"] = sort.wire
+        if (show != SharedShow.ALL) query["show"] = show.wire
         val wire = request(path, query)
         wire.getValue("items").jsonArray.forEach { strictItem(it.jsonObject) }
-        val page = json.decodeFromJsonElement<SharedLibraryPage>(wire).also { it.validate(library) }
+        val page = json.decodeFromJsonElement<SharedLibraryPage>(wire).also { it.validate(library, show) }
         requireCurrent(); return page.copy(items = page.items.map { it.copy(artworkSubject = artworkSubject(it)) })
     }
     suspend fun detail(reference: SharedPlaybackReference): SharedLibraryDetail {
@@ -126,15 +139,18 @@ internal class SharedLibraryClient private constructor(private val auth: Session
         return children(library, next, "episode").firstOrNull()
     }
 
-    /** One parent's children of [kind], in the order B pages them, bounded. */
-    private suspend fun children(library: SharedLibraryIdentity, parent: SharedPlaybackReference, kind: String): List<SharedPlaybackReference> {
-        val rows = mutableListOf<SharedPlaybackReference>()
+    private suspend fun children(library: SharedLibraryIdentity, parent: SharedPlaybackReference, kind: String): List<SharedPlaybackReference> =
+        children(library, parent).filter { it.kind == kind }.map { it.reference }
+
+    /** One parent's children, in the order B pages them, bounded. */
+    suspend fun children(library: SharedLibraryIdentity, parent: SharedPlaybackReference): List<SharedLibraryItem> {
+        val rows = linkedMapOf<SharedPlaybackReference, SharedLibraryItem>()
         var cursor: String? = null
         val seen = mutableSetOf<String>()
         repeat(MAX_CHILD_PAGES) {
             val page = page(library, parent, cursor = cursor)
-            page.items.filter { it.kind == kind && it.reference !in rows }.forEach { rows += it.reference }
-            cursor = page.next_cursor ?: return rows
+            page.items.forEach { if (it.reference !in rows) rows[it.reference] = it }
+            cursor = page.next_cursor ?: return rows.values.toList()
             require(seen.add(cursor!!)) { "Shared children unavailable" }
         }
         error("Shared season unavailable")
