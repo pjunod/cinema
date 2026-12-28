@@ -576,6 +576,7 @@ impl RuntimeOpenError {
             Self::Custody(error) => matches!(
                 error.kind,
                 ErrorKind::Conflict
+                    | ErrorKind::ProducerBusy
                     | ErrorKind::QueueFull
                     | ErrorKind::Deadline
                     | ErrorKind::IdentityMismatch
@@ -933,10 +934,8 @@ fn restore_accounting_after_exits(
         }
         state.used = effective_total;
         // Conflicting restored producer claims keep complete custody and
-        // accounting, while refusing every new expansion until reconciled.
-        if state.memory_claims_fit(&[]).is_err() {
-            state.invalid = true;
-        }
+        // accounting. `memory_claims_fit` refuses every new expansion while
+        // they conflict, and only until reconciliation settles them.
         state.trial = (!trial_members.is_empty()).then_some(trial_members);
     }
     Ok((ledger, bindings))

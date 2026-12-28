@@ -743,7 +743,7 @@ pub(super) mod namespace_extinction {
                         .await
                         .unwrap_err()
                         .kind,
-                    ErrorKind::Conflict
+                    ErrorKind::ProducerBusy
                 );
                 journal.drain().expect("journal closed");
                 left.insert(live);
@@ -782,7 +782,7 @@ pub(super) mod namespace_extinction {
                 .await
                 .unwrap_err()
                 .kind,
-            ErrorKind::Conflict
+            ErrorKind::ProducerBusy
         );
         journal.drain().expect("journal closed");
     }

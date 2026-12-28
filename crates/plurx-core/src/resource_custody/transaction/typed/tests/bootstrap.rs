@@ -768,11 +768,12 @@ fn journal_keeps_unknown_peak_without_an_exact_rolling_copy_extinction() {
     let assert_producer_conflict = |storage: &mut storage::Storage| {
         let live = LiveOwner {
             id: owner,
+            extinct_copies: &storage.live_extinct_copies.clone(),
             ended: &storage.ended_obligations,
         };
         let tx = storage.connection.transaction().unwrap();
         let result = check_memory_claim_combination(&tx, live, incoming);
-        assert_eq!(result.unwrap_err().kind, ErrorKind::Conflict);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::ProducerBusy);
     };
     assert_producer_conflict(&mut f.storage);
 
