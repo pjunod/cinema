@@ -3334,6 +3334,17 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
             .unwrap_or_else(|| panic!("the drain still runs {later}"));
         assert!(handoff < at, "the handoff must run before {later}");
     }
+    let takeover = source
+        .split_once("media_sessions::takeover_loop(")
+        .expect("the daemon runs the takeover loop")
+        .1
+        .split_once("));")
+        .expect("the takeover spawn ends")
+        .0;
+    assert!(
+        takeover.contains("state.shutdown.clone()"),
+        "the token the drain cancels first also ends takeover, before the drain"
+    );
     let clone = source
         .find("let operations_shutdown = state.cluster.operations();")
         .expect("the handoff owns the facade operations");

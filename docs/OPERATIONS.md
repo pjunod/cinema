@@ -2021,7 +2021,9 @@ Inside a root plurx owns, the entries are its own leftovers. Their permission
 bits and owning uid are not refusal conditions; they are removed. A symbolic
 link, device, socket, or FIFO inside scratch still aborts startup without
 touching anything, and a mount point inside scratch is reported explicitly as
-one. Traversal is also bounded by entry count and depth, as a safety device for
+one. The exception is a start at which a recovered job still holds its output:
+that entry is then logged, and the rest of scratch waits for a later start.
+Traversal is also bounded by entry count and depth, as a safety device for
 a directory plurx does not already own: exceeding a bound in an owned root
 leaves that scratch untouched for the boot, logs a warning, and lets startup
 continue, and the next boot retries. In an unowned root a bound is a refusal.
