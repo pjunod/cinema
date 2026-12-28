@@ -632,9 +632,16 @@ file limit and the shader cache were checked on Iris Xe through a harness
   within its next look, keeping what it has read, while a viewer waits for a
   job or an analysis on its disk. A finish that settles without progress also
   waits five seconds, not one, before the next try.
-- **TrueHD works on the cluster.** The same run captioned three TrueHD titles, with decodes of
-  3.3–3.7 s. One earlier decode of one of them hit its 120 s limit with no
-  viewer waiting; a repeat took 3.3 s, and the cause is not known.
+- **TrueHD titles stopped at 18 minutes.** On 2026-12-28 three of them showed
+  first captions, then all failed at the same 1,080 s with a decode over its
+  120 s limit. FFmpeg reads the resampler's `first_pts` at the wrong rate when
+  the input is not at 16 kHz: from 48 kHz it started at a third of the asked
+  position and filled the rest with silence. Every window of every format paid
+  for that, growing with its position: 2.2–4.3 GB of memory measured, against
+  17 MB with the fix. Eight-channel TrueHD never finished past 17.5 minutes. The
+  resampler now runs with the window's begin as zero. With the new filter,
+  windows between 18 and 90 minutes of five real TrueHD films decode in full on
+  a Mac; not measured on the cluster.
 - **Open: some DTS titles are refused** (`source_clock_unsupported`). In one of
   them the container's timestamps wander up to 77 samples (4.8 ms) from the
   sample clock, against an allowance of 33 (2 ms), without drifting.

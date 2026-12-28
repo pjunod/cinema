@@ -179,7 +179,7 @@ fn log_integer(line: &str, key: &str) -> Option<i64> {
 fn clock_frame_record(line: &[u8]) -> bool {
     let instance = [
         b"[Parsed_ashowinfo_1 ".as_slice(),
-        b"[Parsed_ashowinfo_4 ".as_slice(),
+        b"[Parsed_ashowinfo_6 ".as_slice(),
     ]
     .iter()
     .any(|marker| line.starts_with(marker));
@@ -271,7 +271,7 @@ impl ClockObserver {
             self.raw_samples += i128::from(count);
             self.raw_previous = Some((pts, count, rate));
         }
-        if !line.contains("Parsed_ashowinfo_4 ") {
+        if !line.contains("Parsed_ashowinfo_6 ") {
             return Ok(());
         }
         let pts = log_integer(line, " pts:").ok_or(UNSUPPORTED)?;
@@ -1249,6 +1249,21 @@ struct DecodedPcm {
     has_signal: bool,
 }
 
+/// The window's samples at 16 kHz, with its source clock logged before
+/// (`ashowinfo_1`) and after (`ashowinfo_6`) resampling.
+///
+/// The resampler runs with the window's begin as zero. FFmpeg reads a non-zero
+/// `first_pts` at the wrong rate when the input is not at 16 kHz: from 48 kHz
+/// it starts at a third of the asked position and fills the rest with silence.
+/// That was gigabytes per window, and with eight channels no TrueHD window
+/// past 17.5 minutes ever finished. Zero is zero at any rate.
+#[cfg(unix)]
+fn clock_filter(begin_sample: i64, end_sample: i64) -> String {
+    format!(
+        "asettb=1/16000,ashowinfo,asetpts=PTS-({begin_sample}),aresample=16000:async=1:first_pts=0:min_comp=0:min_hard_comp=0:max_soft_comp=0,asetpts=PTS+({begin_sample}),atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-STARTPTS"
+    )
+}
+
 #[cfg(unix)]
 async fn decode_window(
     source: &std::fs::File,
@@ -1285,9 +1300,7 @@ async fn decode_window(
         None
     };
     let mut decode = tokio::process::Command::new(decoder);
-    let filter = format!(
-        "asettb=1/16000,ashowinfo,aresample=16000:async=1:first_pts={begin_sample}:min_comp=0:min_hard_comp=0:max_soft_comp=0,atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-STARTPTS"
-    );
+    let filter = clock_filter(begin_sample, end_sample);
     decode.args([
         "-nostdin",
         // Progress uses carriage returns and can prefix the next clock
@@ -2421,7 +2434,7 @@ mod tests {
 
     #[test]
     fn clock_record_selector_ignores_foreign_log_messages() {
-        for filter in [1, 4] {
+        for filter in [1, 6] {
             let record = frame(filter, 0, 16_000);
             assert!(clock_frame_record(record.as_bytes()));
             // Demuxer metadata and another logger can quote a frame marker;
@@ -2447,9 +2460,9 @@ mod tests {
                    [Parsed_ashowinfo_1 @0] side data - matrix encoding: none\n\
                    [Parsed_ashowinfo_1 @0] side data - downmix: preferred type: Lt/Rt\n\
                    [Parsed_ashowinfo_1 @0] n:1 pts:5648384 pts_time:353.024 fmt:fltp channels:6 rate:48000 nb_samples:1536\n\
-                   [Parsed_ashowinfo_4 @0] n:0 pts:5680000 pts_time:355 fmt:s16 channels:1 rate:16000 nb_samples:111\n\
-                   [Parsed_ashowinfo_4 @0] side data - matrix encoding: none\n\
-                   [Parsed_ashowinfo_4 @0] n:1 pts:5680111 pts_time:355.007 fmt:s16 channels:1 rate:16000 nb_samples:529\n";
+                   [Parsed_ashowinfo_6 @0] n:0 pts:5680000 pts_time:355 fmt:s16 channels:1 rate:16000 nb_samples:111\n\
+                   [Parsed_ashowinfo_6 @0] side data - matrix encoding: none\n\
+                   [Parsed_ashowinfo_6 @0] n:1 pts:5680111 pts_time:355.007 fmt:s16 channels:1 rate:16000 nb_samples:529\n";
         let clock = observe_clock(log.as_bytes(), 5_680_000, 5_680_640)
             .expect("side data is not malformed clock evidence");
         assert_eq!(
@@ -2459,10 +2472,10 @@ mod tests {
         let malformed = log.replace("pts:5680111 ", "missing_pts ");
         assert!(observe_clock(malformed.as_bytes(), 5_680_000, 5_680_640).is_err());
         assert!(clock_frame_record(
-            b"[Parsed_ashowinfo_4 @0] n:1 missing_pts nb_samples:529"
+            b"[Parsed_ashowinfo_6 @0] n:1 missing_pts nb_samples:529"
         ));
         assert!(!clock_frame_record(
-            b"[Parsed_ashowinfo_4 @0] side data - matrix encoding: none"
+            b"[Parsed_ashowinfo_6 @0] side data - matrix encoding: none"
         ));
     }
 
@@ -2481,7 +2494,7 @@ mod tests {
                 .map(|pts| frame(1, *pts, 512).replace("rate:16000", "rate:48000"))
                 .collect::<String>()
         };
-        let post = frame(4, 0, 4_400);
+        let post = frame(6, 0, 4_400);
         let log = raw_frames(&timestamps) + &post;
         let tolerance = super::super::input_clock_tolerance(&serde_json::json!({
             "time_base": "1/1000",
@@ -2496,32 +2509,32 @@ mod tests {
         assert!(observe_source_clock(drifting.as_bytes(), 0, 4_400, 0, tolerance).is_err());
         let gap = raw_frames(&[0, 168, 339, 600]) + &post;
         assert!(observe_source_clock(gap.as_bytes(), 0, 4_400, 0, tolerance).is_err());
-        let post_gap = raw_frames(&timestamps) + &frame(4, 0, 1_500) + &frame(4, 1_501, 2_899);
+        let post_gap = raw_frames(&timestamps) + &frame(6, 0, 1_500) + &frame(6, 1_501, 2_899);
         assert!(observe_source_clock(post_gap.as_bytes(), 0, 4_400, 0, tolerance).is_err());
     }
 
     #[test]
     fn observed_clock_allows_only_verified_leading_audio_delay_and_negative_preroll() {
-        let delayed = frame(1, 8_000, 8_000) + &frame(4, 0, 16_000);
+        let delayed = frame(1, 8_000, 8_000) + &frame(6, 0, 16_000);
         assert!(observe_source_clock(delayed.as_bytes(), 0, 16_000, 8_000, 1).is_ok());
         assert!(observe_source_clock(delayed.as_bytes(), 0, 16_000, 7_000, 1).is_err());
-        let negative = frame(1, -1_000, 17_000) + &frame(4, 0, 16_000);
+        let negative = frame(1, -1_000, 17_000) + &frame(6, 0, 16_000);
         assert!(observe_source_clock(negative.as_bytes(), 0, 16_000, -1_000, 1).is_ok());
-        let seek_overshoot = frame(1, 18_000, 1_000) + &frame(4, 16_000, 3_000);
+        let seek_overshoot = frame(1, 18_000, 1_000) + &frame(6, 16_000, 3_000);
         assert!(observe_source_clock(seek_overshoot.as_bytes(), 16_000, 19_000, 8_000, 1).is_err());
     }
 
     #[test]
     fn observed_clock_refuses_seek_overshoot_hidden_by_padding_and_discontinuity() {
-        let valid = frame(1, 14_000, 2_000) + &frame(1, 16_000, 2_000) + &frame(4, 16_000, 2_000);
+        let valid = frame(1, 14_000, 2_000) + &frame(1, 16_000, 2_000) + &frame(6, 16_000, 2_000);
         let clock = observe_clock(valid.as_bytes(), 16_000, 18_000).expect("test setup");
         assert_eq!(
             (clock.raw_first_sample, clock.anchor_sample, clock.samples),
             (14_000, 16_000, 2_000)
         );
-        let overshoot = frame(1, 17_000, 1_000) + &frame(4, 16_000, 2_000);
+        let overshoot = frame(1, 17_000, 1_000) + &frame(6, 16_000, 2_000);
         assert!(observe_clock(overshoot.as_bytes(), 16_000, 18_000).is_err());
-        let gap = frame(1, 14_000, 1_000) + &frame(1, 16_000, 2_000) + &frame(4, 16_000, 2_000);
+        let gap = frame(1, 14_000, 1_000) + &frame(1, 16_000, 2_000) + &frame(6, 16_000, 2_000);
         assert!(observe_clock(gap.as_bytes(), 16_000, 18_000).is_err());
         assert!(observe_clock(b"requested -ss1.000", 16_000, 18_000).is_err());
     }
@@ -3004,6 +3017,41 @@ mod tests {
         // window, more than 10 MiB of log. Matroska's 1 ms clock rounds the
         // 0.83 ms frames, hence the measured container allowance.
         decode_surround_window("truehd", "5.1(side)", "0", 33).await;
+    }
+
+    /// 40-sample frames in eight channels, 18 minutes into a film. The input is
+    /// generated at that position, so no long file is needed.
+    #[tokio::test]
+    async fn a_late_eight_channel_window_starts_where_it_was_asked_to() {
+        let root = tempfile::tempdir().expect("owned output directory");
+        let (begin, end) = (1_075_i64 * 16_000, 1_115_i64 * 16_000);
+        let mut decode = tokio::process::Command::new(test_decoder());
+        decode
+            .args(["-nostdin", "-nostats", "-v", "info", "-y", "-copyts"])
+            .args(["-threads", "1", "-filter_threads", "1", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=48000:duration=44,aformat=sample_fmts=s32:channel_layouts=7.1,asetnsamples=40,asetpts=PTS+1073*48000")
+            .args(["-af", &clock_filter(begin, end)])
+            .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-t", "40"])
+            .arg(root.path().join("late.wav"));
+        let clock = Arc::new(std::sync::Mutex::new(ClockObserver::new(begin, end, 33)));
+        let observed = Arc::clone(&clock);
+        let output = plurx_core::process::bounded::output_command_clean_env_folding_stderr_lines(
+            &mut decode,
+            Duration::from_secs(60),
+            MAX_DECODE_STDOUT_BYTES,
+            plurx_core::process::ChildWork::background("late window fixture"),
+            Box::new(move |line| observed.lock().expect("clock").line(line)),
+        )
+        .await
+        .expect("the window ends");
+        assert!(output.status.success());
+        let clock = clock
+            .lock()
+            .expect("clock")
+            .finish(0)
+            .expect("window clock");
+        assert_eq!(clock.anchor_sample, begin);
+        assert_eq!(clock.samples, end - begin);
     }
 
     async fn decode_surround_window(
