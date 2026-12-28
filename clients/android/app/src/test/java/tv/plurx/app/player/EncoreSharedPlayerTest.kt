@@ -397,12 +397,12 @@ class EncoreSharedPlayerTest {
     @Test fun aStartThatFailsIsNeverABlackScreenAndCanBeTriedAgain() {
         f.startStatus = { 500 }
         open(playing = false)
-        until("it says so") { rig.shows("Juniper couldn't start this") }
+        until("it says so") { rig.shows("Juniper did not start this title") }
         assertEquals("Try again", rig.focused)
         val starts = f.starts
         rig.press(Key.DirectionCenter)
         until("it asks again") { f.starts > starts }
-        until("and says so again") { rig.shows("Juniper couldn't start this") && rig.focused == "Try again" }
+        until("and says it still is not answering") { rig.shows("Juniper is still not answering") && rig.focused == "Try again" }
         val asked = f.bodies.filter { it.first == "start" }.map { Json.parseToJsonElement(it.second).jsonObject.getValue("request_id") }
         assertEquals(asked.size, asked.distinct().size)
     }
@@ -480,7 +480,12 @@ class EncoreSharedPlayerTest {
         assertEquals("Juniper stopped answering", title(PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS))
         assertEquals("Can't reach your server", title(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED))
         assertEquals("This stopped playing", title(PlaybackException.ERROR_CODE_DECODING_FAILED))
-        assertEquals("Juniper couldn't start this", title(null, started = false))
+        assertEquals("Juniper did not start this title", title(null, started = false))
+        assertEquals("Juniper is still not answering", sharedStopWords("Juniper", null, false, PLACE, stillFailing = true).first)
+        assertEquals("You can try again, or close and pick something else.", sharedStopWords("Juniper", null, false, 0).second)
+        assertTrue(sharedStopWords("Juniper", null, false, PLACE).second.endsWith("You can carry on when it is back."))
+        assertEquals("Waiting for Juniper to send the picture", sharedStartWords("Juniper", "4K", attached = false, direct = true))
+        assertEquals("Juniper is getting the 4K version ready", sharedStartWords("Juniper", "4K", attached = false))
     }
 
     private companion object {
