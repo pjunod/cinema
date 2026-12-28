@@ -1842,10 +1842,11 @@ materializes the file: 8 concurrent materializations process-wide, 3 peers
 raced, a 3-second total budget. Exhausting that budget is
 503 `artwork_response_capacity`; a filename absent everywhere is 404.
 
-A movie or show's `GET /api/v1/items/{id}` may carry `item.logo`, a URL of the
+A movie or show in `GET /api/v1/items/{id}`, and in the `continue_watching` and
+`recently_added` rows of `GET /api/v1/hubs`, may carry `logo`, a URL of the
 same form for the title's own artwork logo: a PNG with transparency, which every
 `size` keeps. The key is absent when there is none, on every other kind, and in
-listings.
+every other listing.
 
 `GET /api/v1/items/{id}/photo` serves the thumbnail for `?size=thumb` and the
 original bytes with range support otherwise. When enrichment has not produced

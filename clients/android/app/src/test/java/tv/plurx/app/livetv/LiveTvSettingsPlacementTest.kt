@@ -205,6 +205,6 @@ class LiveTvSettingsPlacementTest {
         val activity = source("MainActivity.kt")
         assertTrue(activity.contains("onOpenLiveTvSettings = { nav.navigate(\"live-tv-settings\") }"))
         assertTrue(activity.contains("composable(\"live-tv-settings\")"))
-        assertTrue(activity.contains("LiveTvSettingsScreen(origin = vm.origin, onBack = { nav.popBackStackFrom(entry) })"))
+        assertTrue(activity.contains("LiveTvSettingsScreen(origin = vm.origin, onBack = { back(entry) })"))
     }
 }

@@ -43,7 +43,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
@@ -55,6 +57,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import tv.plurx.app.ui.theme.Accent
+import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
@@ -140,26 +143,36 @@ internal fun MarqueeChrome(
     selected: String,
     destinations: List<MeridianDestination>,
     onSelect: (MeridianDestination) -> Unit,
+    focus: ShellFocus = remember { ShellFocus() },
+    tabs: MarqueeTabs = marqueeTabs(marqueeDestinations(destinations), formFactor),
+    icon: (String) -> ImageVector = ::meridianIcon,
+    /** Encore's phone bar: its pages run behind it and fade into it, and it stays, no wider than a thumb reaches, on a phone on its side. */
+    fade: Boolean = false,
 ) {
     if (!enabled) return
-    val tabs = marqueeTabs(marqueeDestinations(destinations), formFactor)
     when (formFactor) {
-        FormFactor.Compact -> MarqueePhoneBar(tabs, selected, onSelect)
-        FormFactor.Expanded -> MarqueeRail(tabs, selected, onSelect)
-        FormFactor.Television -> MarqueeTvTabs(tabs, selected, onSelect)
+        FormFactor.Compact -> MarqueePhoneBar(tabs, selected, icon, fade, onSelect)
+        FormFactor.Expanded -> MarqueeRail(tabs, selected, icon, onSelect)
+        FormFactor.Television -> MarqueeTvTabs(tabs, selected, focus, onSelect)
     }
 }
 
 /* Phone: a floating pill; the selected tab sits on `raised` in accent-text. */
 @Composable
-private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, fade: Boolean, onSelect: (MeridianDestination) -> Unit) {
     var more by rememberSaveable { mutableStateOf(false) }
     Box(Modifier.fillMaxSize()) {
+        if (fade) Box(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .background(androidx.compose.ui.graphics.Brush.verticalGradient(0f to Bg.copy(alpha = 0f), 0.45f to Bg.copy(alpha = 0.8f), 0.75f to Bg))
+                .navigationBarsPadding().height(MarqueePhonePillHeight + 12.dp + 48.dp),
+        )
         Row(
             Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(start = 16.dp, end = 16.dp, bottom = 12.dp)
+                .then(if (fade) Modifier.widthIn(max = 560.dp) else Modifier)
                 .fillMaxWidth()
                 .shadow(12.dp, CircleShape)
                 .background(SurfaceColor, CircleShape)
@@ -169,7 +182,7 @@ private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, onSelect: (Meri
                 .testTag("marquee-tabbar"),
         ) {
             tabs.primary.forEach { destination ->
-                MarqueePhoneTab(destination.label, meridianIcon(destination.id), selected == destination.id) { onSelect(destination) }
+                MarqueePhoneTab(destination.label, icon(destination.id), selected == destination.id) { onSelect(destination) }
             }
             if (tabs.overflow.isNotEmpty()) {
                 val active = tabs.overflow.any { it.id == selected }
@@ -178,12 +191,12 @@ private fun MarqueePhoneBar(tabs: MarqueeTabs, selected: String, onSelect: (Meri
         }
     }
     if (more) {
-        MarqueeOverflowSheet(tabs.overflow, selected, onDismiss = { more = false }) { more = false; onSelect(it) }
+        MarqueeOverflowSheet(tabs.overflow, selected, icon, onDismiss = { more = false }) { more = false; onSelect(it) }
     }
 }
 
 @Composable
-private fun androidx.compose.foundation.layout.RowScope.MarqueePhoneTab(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, active: Boolean, onClick: () -> Unit) {
+private fun androidx.compose.foundation.layout.RowScope.MarqueePhoneTab(label: String, icon: ImageVector, active: Boolean, onClick: () -> Unit) {
     Column(
         Modifier
             .weight(1f)
@@ -201,7 +214,7 @@ private fun androidx.compose.foundation.layout.RowScope.MarqueePhoneTab(label: S
 
 /** The phone's remaining destinations, as a dismissible dialog with focus moved into it. */
 @Composable
-private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, selected: String, onDismiss: () -> Unit, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, selected: String, icon: (String) -> ImageVector, onDismiss: () -> Unit, onSelect: (MeridianDestination) -> Unit) {
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
         val first = remember { FocusRequester() }
         tv.plurx.app.ui.components.RequestInitialFocus(first)
@@ -221,7 +234,7 @@ private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, select
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Icon(meridianIcon(destination.id), null, tint = if (active) Accent else Muted)
+                        Icon(icon(destination.id), null, tint = if (active) Accent else Muted)
                         Text(destination.label, color = if (active) Accent else OnBg)
                     }
                 }
@@ -232,7 +245,7 @@ private fun MarqueeOverflowSheet(destinations: List<MeridianDestination>, select
 
 /* Tablet: a navigation rail (design reference §3, Tablet). */
 @Composable
-private fun MarqueeRail(tabs: MarqueeTabs, selected: String, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueeRail(tabs: MarqueeTabs, selected: String, icon: (String) -> ImageVector, onSelect: (MeridianDestination) -> Unit) {
     Column(
         Modifier
             .width(MarqueeRailWidth)
@@ -263,12 +276,16 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, onSelect: (Meridian
                 Box(
                     Modifier.width(56.dp).height(32.dp).background(if (active) SurfaceHi else androidx.compose.ui.graphics.Color.Transparent, CircleShape),
                     contentAlignment = Alignment.Center,
-                ) { Icon(meridianIcon(destination.id), null, tint = if (active) Accent else Muted) }
+                ) { Icon(icon(destination.id), null, tint = if (active) Accent else Muted) }
                 Text(destination.label, color = if (active) Accent else Muted, style = MaterialTheme.typography.labelMedium, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             }
         }
     }
 }
+
+/** Where Back enters the bar: the current destination, or the first tab when that has none here. */
+internal fun tvFocusHolder(tabs: MarqueeTabs, selected: String): String? =
+    (tabs.primary + listOfNotNull(tabs.trailing)).firstOrNull { it.id == selected }?.id ?: tabs.primary.firstOrNull()?.id
 
 /*
  * Android TV top tab pill — focus map (design reference §3, rules 1–8):
@@ -285,20 +302,24 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, onSelect: (Meridian
  *   tab fully into view.
  * - Down from any tab or Settings returns to the screen below.
  * - Select opens the destination; focus alone never navigates.
- * - Back is never consumed here: it goes to the NavHost, which pops the
- *   current route or leaves the app from a root, so the pill is not a trap.
+ * - Back leaves the page while one is open; from a tab's first page it comes
+ *   here, to the current destination, and from here it goes Home. Only Home
+ *   leaves the app ([ShellFocus], MainNav's `back`), so the pill is no trap.
  * - Focus is a white (text-colour) fill with background-colour ink, scale
  *   1.05 and a shadow; selection is `raised` with accent-text. Amber never
  *   marks focus.
  */
 @Composable
-private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, onSelect: (MeridianDestination) -> Unit) {
+private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, focus: ShellFocus, onSelect: (MeridianDestination) -> Unit) {
     val selectedTab = remember { FocusRequester() }
+    val holder = tvFocusHolder(tabs, selected)
+    androidx.compose.runtime.DisposableEffect(focus) { onDispose { focus.focused = false } }
     Row(
         Modifier
             .fillMaxWidth()
             .padding(start = MarqueeTvSide, end = MarqueeTvSide, top = MarqueeTvTop)
             .height(MarqueeTvPillHeight)
+            .onFocusChanged { focus.focused = it.hasFocus }
             .testTag("marquee-tv-tabs"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -319,14 +340,20 @@ private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, onSelect: (Meridi
                     MarqueeTvTab(
                         label = destination.label,
                         active = active,
-                        modifier = if (active) Modifier.focusRequester(selectedTab) else Modifier,
+                        modifier = Modifier
+                            .focusProperties { down = focus.page }
+                            .then(if (active) Modifier.focusRequester(selectedTab) else Modifier)
+                            .then(if (destination.id == holder) Modifier.focusRequester(focus.selected) else Modifier),
                     ) { onSelect(destination) }
                 }
             }
         }
         Box(Modifier.width(140.dp), contentAlignment = Alignment.CenterEnd) {
             tabs.trailing?.let { settings ->
-                MarqueeTvSettings(active = selected == settings.id) { onSelect(settings) }
+                MarqueeTvSettings(
+                    active = selected == settings.id,
+                    modifier = Modifier.focusProperties { down = focus.page }.then(if (settings.id == holder) Modifier.focusRequester(focus.selected) else Modifier),
+                ) { onSelect(settings) }
             }
         }
     }
@@ -363,10 +390,10 @@ private fun MarqueeTvTab(label: String, active: Boolean, modifier: Modifier = Mo
 }
 
 @Composable
-private fun MarqueeTvSettings(active: Boolean, onClick: () -> Unit) {
+private fun MarqueeTvSettings(active: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     Box(
-        Modifier
+        modifier
             .size(48.dp)
             .onFocusChanged { focused = it.isFocused }
             .scale(if (focused) 1.05f else 1f)

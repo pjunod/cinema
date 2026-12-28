@@ -29,6 +29,7 @@ test("a logo is decoration over a name that stays in the page",()=>{
 test("every layout draws its title through the same helper",()=>{
   for(const file of ["detail/preplay-selection.js","layouts/catalog.js","layouts/theater.js"])
     assert.match(fs.readFileSync(path.join(root,file),"utf8"),/<h1>\$\{itemTitleHtml\(it\)\}/,file);
+  assert.match(fs.readFileSync(path.join(root,"layouts/theater.js"),"utf8"),/<h1 class="th-title">\$\{itemTitleHtml\(it\)\}<\/h1>/,"the Home hero");
 });
 
 test("a logo needs half its ink to stand out from the page",()=>{
