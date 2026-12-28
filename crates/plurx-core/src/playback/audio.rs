@@ -2645,10 +2645,12 @@ mod tests {
     /// claim from one capability document, as a session create does. A row
     /// names what each delivery sends: the source track it copies, or the
     /// codec it encodes. A route may differ from its neighbours only where the
-    /// carrier table gives its packager a different cell.
+    /// carrier table gives its packager a different cell. A direct play has no
+    /// column: it serves the file, so every row must copy its own track there.
     ///
     /// The split column is one rendition per soundtrack, so it never names a
-    /// sibling. The split route decides only whether that rendition copies;
+    /// sibling. The split route decides only whether that rendition copies,
+    /// or a prepared TrueHD rendition does (`admits_split_truehd`);
     /// one that does not is encoded on the lattice, as the media owner does.
     /// The owner keeps the muxed copy when that would replace a copy.
     #[test]
@@ -2674,12 +2676,37 @@ mod tests {
         lossy
             .audio_sinks
             .retain(|s| s.codec != "truehd" && s.codec != "dts");
+        // A receiver that takes the TrueHD and DTS-HD bitstreams.
+        let mut receiver = caps.clone();
+        receiver.hls_truehd_sample_entry = Some("mlpa".into());
+        for sink in &mut receiver.audio_sinks {
+            if sink.codec == "truehd" || sink.codec == "dts" {
+                sink.passthrough = true;
+                let evidence = sink.evidence.as_mut().expect("versioned evidence");
+                evidence.passthrough = true;
+            }
+        }
+        // A client that decodes ALAC.
+        let mut alac = caps.clone();
+        alac.audio.push("alac".into());
+        let mut sink = alac.audio_sinks[0].clone();
+        sink.codec = "alac".into();
+        alac.audio_sinks.push(sink);
 
         let track = |index, codec: &str, channels| AudioStream {
             index,
             ..source(codec, channels)
         };
         let alone = |codec: &str, channels| vec![track(0, codec, channels)];
+        let profiled = |codec: &str, channels, profile: &str| {
+            vec![AudioStream {
+                profile: Some(profile.to_owned()),
+                ..track(0, codec, channels)
+            }]
+        };
+        let atmos = profiled("truehd", 8, "Dolby TrueHD + Dolby Atmos");
+        let joc = profiled("eac3", 6, "Dolby Digital Plus + Dolby Atmos");
+        assert!(atmos[0].object_audio().is_some() && joc[0].object_audio().is_some());
         let paired = |codec: &str| vec![track(0, codec, 8), track(1, "eac3", 6)];
         let same_program = [AudioEquivalence {
             a: 0,
@@ -2744,9 +2771,46 @@ mod tests {
                 alone("truehd", 8),
                 [ENCODE, ENCODE, ENCODE, LATTICE, LATTICE],
             ),
+            (
+                "ALAC the client decodes",
+                &alac,
+                alone("alac", 6),
+                [OWN, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            ("E-AC-3 Atmos", &caps, joc, [OWN; 5]),
+            (
+                "TrueHD Atmos 7.1 its decoder takes",
+                &caps,
+                atmos.clone(),
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "TrueHD Atmos 7.1 its receiver takes",
+                &receiver,
+                atmos,
+                [ENCODE, OWN, ENCODE, OWN, LATTICE],
+            ),
+            (
+                "DTS-HD MA 7.1 its receiver takes",
+                &receiver,
+                profiled("dts", 8, "DTS-HD MA"),
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "TrueHD its receiver takes, with a sibling",
+                &receiver,
+                paired("truehd"),
+                [SIBLING, OWN, SIBLING, OWN, SIBLING],
+            ),
         ];
         for (name, caps, streams, expected) in rows {
             let selected = &streams[0];
+            let direct = direct_play_audio(Some(selected));
+            assert!(
+                matches!(&direct.action, AudioAction::Copy { codec, channels }
+                    if *codec == selected.codec && Some(i64::from(*channels)) == selected.channels),
+                "{name} on direct play: {direct:?}"
+            );
             let equivalence = if streams.len() > 1 {
                 &same_program[..]
             } else {
@@ -2775,7 +2839,13 @@ mod tests {
             let mut encoded = None;
             for (column, route) in routes.into_iter().enumerate() {
                 let mut delivery = resolve(route, 0);
-                if route == AudioRoute::SplitAudio && delivery.transcodes() {
+                if route == AudioRoute::SplitAudio && claim.admits_split_truehd(selected, 0) {
+                    assert!(
+                        !claim.admits_split_truehd(selected, 40),
+                        "{name}: an offset encodes"
+                    );
+                    delivery = direct.clone();
+                } else if route == AudioRoute::SplitAudio && delivery.transcodes() {
                     delivery =
                         resolve_audio(Some(selected), &claim.profile(), AudioRoute::EncodedVod, 0);
                 }

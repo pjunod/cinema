@@ -614,6 +614,20 @@ jobs:
           owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
+  # Off until the change that turns it on lands. The CI Fleet scheduler takes a
+  # VM job's size from main's workflows, so a branch can run this fan-out from
+  # ci.yml only once main's ci.yml calls it.
+  rust_units:
+    name: Rust unit fan-out
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (false)
+    uses: ./.forgejo/workflows/rust-units.yml
+    with:
+      base: ${{ github.sha }}
+      scope: workspace
+      adopt: false
+    secrets: inherit
+
   check:
     name: Rust unit and SQLite contracts
     needs: [scope, preflight]

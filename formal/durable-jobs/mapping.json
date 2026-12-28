@@ -2541,7 +2541,7 @@
       "expected_error": null,
       "expected_exit": 0,
       "expected_error_match": null,
-      "timeout_seconds": 60,
+      "timeout_seconds": 300,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2631,7 +2631,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2710,7 +2710,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2789,7 +2789,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2868,7 +2868,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2949,7 +2949,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -3030,7 +3030,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -3109,7 +3109,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {

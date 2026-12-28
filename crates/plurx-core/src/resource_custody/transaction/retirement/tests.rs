@@ -222,6 +222,7 @@ fn retained_retirement_is_atomic_and_exact_retry_recovers_lost_ack() {
         &tx,
         super::super::LiveOwner {
             id: f.source.owner,
+            extinct_copies: &LiveExtinctCopies::default(),
             ended: &BTreeSet::new(),
         },
         [(

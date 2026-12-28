@@ -429,7 +429,12 @@ function playerRangeBadge(f){
     text:same||!badge?mark:`${base} → ${mark}`,arrow:same||!badge?null:mark,
     full:`${detail} · display output unverified`,aria:detail,panel:detail};
 }
-function premiumAudio(f){ const cs=(f.audio_streams||[]).map(a=>(a.codec||'').toLowerCase());
+// Object audio by the server's probe fact (API.md, `object_audio`). A track's
+// title is only what someone typed, so it never decides this.
+function objectAudioName(value){ return value==='truehd_atmos'||value==='eac3_joc'?'Dolby Atmos':value==='dts_x'?'DTS:X':null; }
+function premiumAudio(f){ const streams=f.audio_streams||[], cs=streams.map(a=>(a.codec||'').toLowerCase());
+  const objects=streams.map(a=>objectAudioName(a.object_audio)).find(Boolean);
+  if(objects) return objects==='Dolby Atmos'?'Atmos':objects;
   if(cs.some(c=>c.includes('truehd'))) return 'TrueHD';
   if(cs.some(c=>c.includes('dts'))) return 'DTS';
   if(cs.some(c=>c.includes('eac3'))) return 'DD+';
@@ -448,9 +453,9 @@ function specBadges(f){
 }
 function playbackAudioChip(a){
   if(!a) return null;
-  const codec=(a.codec||'').toLowerCase(), title=a.title||'';
+  const codec=(a.codec||'').toLowerCase(), objects=objectAudioName(a.object_audio);
   let mark='', full='';
-  if(/atmos/i.test(title)){ mark='ATMOS'; full='Dolby Atmos'; }
+  if(objects){ mark=objects==='Dolby Atmos'?'ATMOS':objects; full=objects; }
   else if(codec==='eac3'||codec==='e-ac-3'){ mark='DD+'; full='Dolby Digital Plus'; }
   else if(codec==='ac3'||codec==='ac-3'){ mark='DD'; full='Dolby Digital'; }
   else if(codec==='truehd'){ mark='TRUEHD'; full='Dolby TrueHD'; }

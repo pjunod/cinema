@@ -245,7 +245,7 @@ def verify(api, number, head, main, root, run_id):
               'Actual manual source-gate run does not bind this PR, head and current main')
     r.require(not qualification.promotion_ref(branch), 'This alternate route admits ordinary PR source gates only')
     r.require(api.get('/branches/main')['commit']['id'] == main
-              and [row['commit']['id'] for row in api.pages('/branches') if row['name'] == branch] == [head],
+              and r.branch_tip(api, branch) == head,
               'Source-gate main or branch moved')
     require_manual_workflow(retention.git_bytes(head, '.github/workflows/ci.yml'))
     environment = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_RUN_ATTEMPT='1',
