@@ -44,6 +44,8 @@ private struct Peer {
     var libraries: [(id: String, name: String, kind: String, total: Int, titles: [String])] = []
     /// Title, library, position, last watched (seconds).
     var recent: [(title: String, library: String, positionMs: Int, updatedAt: Int)] = []
+    /// More of a `recent` title's own answer, by its title.
+    var recentExtra: [String: [String: Any]] = [:]
 
     private func uuid(_ lead: Int) -> String {
         String(format: "%d%d%d%d%d%d%d%d-%d%d%d%d-4%d%d%d-8%d%d%d-%d%d%d%d%d%d%d%d%d%d%d%d",
@@ -98,7 +100,7 @@ private struct Servers {
         }
         if path.hasSuffix("/continue-watching") {
             let items: [[String: Any]] = peer.state == .online ? peer.recent.map { entry in
-                ["item": peer.item(entry.title, library: entry.library),
+                ["item": peer.item(entry.title, library: entry.library, extra: peer.recentExtra[entry.title] ?? [:]),
                  "watch": ["position_ms": entry.positionMs, "duration_ms": 7_200_000, "watched": false, "sequence": 1,
                            "updated_at_ms": entry.updatedAt * 1000]]
             } : []
@@ -309,6 +311,62 @@ final class SharedShelvesTests: XCTestCase {
     }
 
     // MARK: Search
+
+    private static func watchingAnEpisode() -> Peer {
+        var peer = juniper()
+        peer.recent = [("Low Water", "5", 3_000_000, 210), ("The Ledger", "5", 800_000, 150)]
+        peer.recentExtra = ["Low Water": ["kind": "episode", "season_number": 2, "episode_number": 4, "show_title": "Slack Water"],
+                            "The Ledger": ["kind": "episode", "season_number": 1, "episode_number": 2]]
+        return peer
+    }
+
+    func testASharedEpisodeIsNamedByItsSeriesOnlyWhenItsServerNamesIt() async throws {
+        serve(Servers(peers: [Self.watchingAnEpisode()]))
+        let model = model()
+        model.loadShared()
+        try await wait("read") { model.sharedContinue.count == 2 }
+        let named = model.sharedContinue[0], bare = model.sharedContinue[1]
+        XCTAssertEqual(named.showTitle, "Slack Water")
+        XCTAssertEqual(EncoreTitleFacts.heading(named), "Slack Water")
+        XCTAssertEqual(EncoreTitleFacts.episodeCode(named), "S2 · E4")
+        XCTAssertEqual(EncoreTitleFacts.episodeLine(named), "S2 · E4 · Low Water")
+        XCTAssertNil(bare.showTitle)
+        XCTAssertEqual(EncoreTitleFacts.heading(bare), "The Ledger")
+        XCTAssertEqual(EncoreTitleFacts.episodeLine(bare), "S1 · E2")
+
+        // A change that does not name the series leaves the card's name.
+        var changed = named
+        changed.showTitle = nil
+        changed.watch = Watch(positionMs: 4_000_000, durationMs: 7_200_000, watched: false)
+        model.publishTitleChange(changed)
+        XCTAssertEqual(model.sharedContinue[0].watch?.positionMs, 4_000_000)
+        XCTAssertEqual(model.sharedContinue[0].showTitle, "Slack Water")
+    }
+
+    func testHomeShowsASharedEpisodeAsALocalOne() async throws {
+        var peer = Self.watchingAnEpisode()
+        #if os(tvOS)
+        // Behind this server's newest, so it has a card in the row as well.
+        peer.recent[0].updatedAt = 180
+        #endif
+        serve(Servers(peers: [peer]))
+        let home = try show(.home, model: model())
+        try await wait("read") { home.model.sharedContinue.count == 2 }
+        try await Task.sleep(for: .seconds(3))
+        #if os(tvOS)
+        // In the row, so the card's own two lines are on screen.
+        let id = home.model.sharedContinue[0].id
+        XCTAssertEqual(home.model.sharedContinue[0].showTitle, "Slack Water")
+        let keys = private_("orderedKeys", of: home, as: [String: [String]].self) ?? [:]
+        let scope = home.navigation.activeScope
+        let key = try XCTUnwrap(keys[scope]?.first { $0.hasSuffix(":item:\(id)") }, "\(keys)")
+        XCTAssertTrue(home.navigation.focusControl(scope: scope, key: key))
+        try await Task.sleep(for: .seconds(3))
+        try snapshot(home, "atv-shared-home-episode")
+        #else
+        try snapshot(home, "shared-home-episode")
+        #endif
+    }
 
     func testWhatSearchSays() {
         XCTAssertEqual(SearchCopy.status(results: 12, shared: 4, failed: []), "12 results · 4 from shared libraries")

@@ -320,7 +320,14 @@ struct EncoreSharedTitle: View {
     private var title: Item? {
         guard answer.problem?.gone != true else { return nil }
         guard var title = answer.title ?? (answer.problem == nil ? nil : SharedItems.shared.card(for: reference)) else { return nil }
-        if title.kind == "episode" { title.showTitle = series.show?.title }
+        return Self.named(title, by: series.show)
+    }
+    /// An episode headed by its series: the one the page has read, else the
+    /// name its own server sent with it.
+    static func named(_ title: Item, by show: Item?) -> Item {
+        guard title.kind == "episode" else { return title }
+        var title = title
+        title.showTitle = show?.title ?? title.showTitle
         return title
     }
     private var server: String { SharedLibraryCopy.sourceName(library.sourceName) }

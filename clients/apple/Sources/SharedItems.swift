@@ -98,13 +98,18 @@ final class SharedItems: @unchecked Sendable {
                 year: title.year, overview: title.overview,
                 poster: path("poster", subject.poster), backdrop: path("backdrop", subject.backdrop),
                 seasonNumber: title.seasonNumber, episodeNumber: title.episodeNumber,
+                // An empty name is no name: cards fall back to the title.
+                showTitle: title.showTitle.flatMap { $0.isEmpty ? nil : $0 },
                 runtimeMs: title.presentation?.runtimeMs.map { Int(clamping: $0) }, airDate: title.presentation?.airDate,
                 // Sent in lists only; a title page's own answer leaves it out.
                 resolution: title.resolution ?? entries[id]?.item.resolution,
                 watch: watch.map(Watch.init) ?? title.watch.map(Watch.init),
                 shared: link
             )
-            entries[id] = Entry(link: link, item: item, subject: subject, artwork: artwork)
+            // A season's list does not name the series: the card keeps what it knew.
+            var card = item
+            card.showTitle = item.showTitle ?? entries[id]?.item.showTitle
+            entries[id] = Entry(link: link, item: card, subject: subject, artwork: artwork)
             return item
         }
     }

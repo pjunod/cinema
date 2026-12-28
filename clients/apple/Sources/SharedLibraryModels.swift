@@ -86,6 +86,9 @@ struct SharedLibraryItem: Decodable, Identifiable {
     let genres: [String]
     let seasonNumber: Int?
     let episodeNumber: Int?
+    /// An episode's series, on Continue Watching and item detail only; absent
+    /// when that server cannot say.
+    let showTitle: String?
     let art: [SharedArtworkDescriptor]?
     let posterUrl: String?
     let backdropUrl: String?
@@ -98,7 +101,7 @@ struct SharedLibraryItem: Decodable, Identifiable {
     let watch: SharedLibraryItemWatch?
     let presentation: SharedLibraryItemPresentation?
     private(set) var artworkSubject: SharedArtworkSubject?
-    private enum CodingKeys: String, CodingKey { case source, reference, parent, title, kind, year, overview, genres, seasonNumber, episodeNumber, art, posterUrl, backdropUrl, sortTitle, resolution, watch, presentation }
+    private enum CodingKeys: String, CodingKey { case source, reference, parent, title, kind, year, overview, genres, seasonNumber, episodeNumber, showTitle, art, posterUrl, backdropUrl, sortTitle, resolution, watch, presentation }
     mutating func bindArtwork(_ subject: SharedArtworkSubject) throws {
         guard subject.reference == reference, subject.descriptors == (art ?? []) else { throw APIError.badURL }
         artworkSubject = subject

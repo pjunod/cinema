@@ -144,6 +144,21 @@ final class SharedItemsTests: XCTestCase {
         XCTAssertEqual(SharedItems.shared.artwork(try XCTUnwrap(item.backdrop))?.backdrop, true)
     }
 
+    func testAnEpisodesSeriesIsNamedWhenItsServerNamesItAndStaysOnItsCard() async throws {
+        let named = try await shared(7, kind: "episode", ["show_title": "Harbor Lights"])
+        XCTAssertEqual(named.showTitle, "Harbor Lights")
+        let reference = library.identity.reference("7")
+        // A season's list does not name it: that row is as sent, the card keeps the name.
+        let listed = try await shared(7, kind: "episode")
+        XCTAssertNil(listed.showTitle)
+        XCTAssertEqual(SharedItems.shared.card(for: reference)?.showTitle, "Harbor Lights")
+        // An older server sends nothing, and an empty name is no name.
+        let older = try await shared(8, kind: "episode")
+        XCTAssertNil(older.showTitle)
+        let empty = try await shared(9, kind: "episode", ["show_title": ""])
+        XCTAssertNil(empty.showTitle)
+    }
+
     func testWhatIsNotSentIsNotGuessed() async throws {
         let item = try await shared(7, kind: "series")
         XCTAssertEqual(item.kind, "show")

@@ -50,6 +50,8 @@ final class EncoreSharedTitleTests: XCTestCase {
     private var delivery = "available"
     private var watches: [Int: [String: Any]] = [:]
     private var status = 200
+    /// What the server names an episode's series on its own answer; older ones send nothing.
+    private var seriesName: String?
     private var pictures: [String: Data] = [:]
 
     override func setUp() async throws {
@@ -57,6 +59,7 @@ final class EncoreSharedTitleTests: XCTestCase {
         UserDefaults.standard.set("marquee", forKey: "plurx.theme")
         delivery = "available"
         status = 200
+        seriesName = nil
         watches = [7: ["position_ms": 3_120_000, "duration_ms": 7_440_000, "watched": false, "sequence": 3, "updated_at_ms": 9_000],
                    204: ["position_ms": 1_680_000, "duration_ms": 3_120_000, "watched": false, "sequence": 3, "updated_at_ms": 9_000]]
         for id in 201...203 { watches[id] = ["position_ms": 0, "watched": true, "sequence": 1, "updated_at_ms": 1_000] }
@@ -209,6 +212,10 @@ final class EncoreSharedTitleTests: XCTestCase {
             detail["files"] = [try file("50", title: id, height: 2160, hdr: "dolby_vision", label: "Dolby Vision", audio: 1)]
         }
         if let watch = watches[id] { detail["watch"] = watch }
+        if id > 100, let seriesName, var item = detail["item"] as? [String: Any] {
+            item["show_title"] = seriesName
+            detail["item"] = item
+        }
         return try json(detail)
     }
 
@@ -410,6 +417,24 @@ final class EncoreSharedTitleTests: XCTestCase {
         }
         #endif
         XCTAssertEqual(asked("/decision"), 0)
+    }
+
+    func testAnEpisodesPageIsHeadedByItsSeriesFromWhicheverAnswerNamesIt() async throws {
+        let older = try await detail(204).item
+        XCTAssertNil(older.showTitle)
+        XCTAssertEqual(EncoreTitleFacts.heading(EncoreSharedTitle.named(older, by: nil)), "The Crossing")
+
+        seriesName = "Harbor Lights"
+        let named = try await detail(204).item
+        XCTAssertEqual(EncoreTitleFacts.heading(EncoreSharedTitle.named(named, by: nil)), "Harbor Lights")
+        let show = try await detail(1).item
+        XCTAssertEqual(EncoreSharedTitle.named(older, by: show).showTitle, "Harbor Lights")
+
+        // Marked watched, the card keeps the name.
+        let watch = try await SharedLibraryClient(testTransport: SharedTitleHTTP.session)
+            .setWatched(shows.identity.reference("204"), watched: true)
+        XCTAssertEqual(SharedItems.shared.setting(watch, on: named).showTitle, "Harbor Lights")
+        XCTAssertEqual(SharedItems.shared.card(for: shows.identity.reference("204"))?.showTitle, "Harbor Lights")
     }
 
     func testAShowContinuesWithTheEpisodeInProgress() async throws {
