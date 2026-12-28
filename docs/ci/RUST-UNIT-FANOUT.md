@@ -161,7 +161,7 @@ unchanged; no projected key is published as a standard crate receipt.
 | `workflow_dispatch` of `rust-units.yml` on any branch | The same stage against `base` (default `origin/main`). Its receipts count for later PR runs. |
 | Docs-only or client-only PR | The content selector still runs: Rust tests may read those files. It builds nothing when every content key is unchanged. |
 
-The stage is six jobs (names are part of receipt authentication):
+The stage is seven jobs (names are part of receipt authentication):
 
 1. **`Rust units: select`** (any `general` runner, in the `plurx-ci` image like
    every general job — [GENERAL-LANE-IMAGE.md](GENERAL-LANE-IMAGE.md)). Computes
@@ -198,13 +198,21 @@ The stage is six jobs (names are part of receipt authentication):
    once (a missing shard, missing test or skipped planned case fails it; a test
    in two shards or one outside the plan is an integrity failure), publishes
    one receipt per crate, and lists failures.
-5. **`Rust units: merge-base check of failures`** runs only when something
-   failed. One job, so one CPU budget (a shard has 3 CPUs, it has 4), runs
-   exactly those tests at the head, from the shards' archive, then at the
-   merge-base. **Fails at the merge-base → pre-existing on main**; **passes
-   at both → environment-sensitive**: still red, and it still needs a pass
-   on a shard; anything else → **new**. Diagnostic.
-6. **`Rust unit verdict`** is the stage's single result. Every due case needs
+5. **`Rust units: second run of failures`** runs only when something failed:
+   exactly those tests again at the head, from the shards' archive, in a
+   light VM (3 CPUs, 4 GiB). If every one passes, they are
+   **environment-sensitive**: still red, each still needs a pass on a shard,
+   and the merge-base is not built. Diagnostic. A flaky test the change adds
+   reads as environment-sensitive here, not as new.
+6. **`Rust units: merge-base check of failures`** runs unless the second run
+   answered that nothing failed again; a second run that broke or never ran
+   does not skip it. One job, so one CPU budget (4), runs all the failures at
+   the head, from the shards' archive, then at the merge-base. There it builds
+   only the packages that can hold them (`rust_units baseline-packages`), and
+   the whole workspace if that build fails. **Fails at the merge-base →
+   pre-existing on main**; **passes at both → environment-sensitive**;
+   anything else → **new**. Diagnostic.
+7. **`Rust unit verdict`** is the stage's single result. Every due case needs
    an authenticated same-key historical PASS or a PASS from the current run.
    A baseline failure cannot substitute for that positive evidence. Missing,
    malformed or unknown required outputs fail closed. The main promotion

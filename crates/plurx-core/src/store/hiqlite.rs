@@ -9818,7 +9818,10 @@ impl SettingsStore for HiqliteAuthStore {
     async fn get_or_init_setting(&self, key: &str, seed: &str) -> Result<String, StoreError> {
         crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
-        self.execute(
+        // Startup runs this on every boot and exits when it fails, so a brief
+        // stall must not. Replaying is exact: whether or not the timed-out
+        // attempt committed, the first row stays and the read returns it.
+        self.execute_idempotent(
             "get_or_init_setting",
             "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
              ON CONFLICT(key) DO NOTHING",

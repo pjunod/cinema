@@ -1179,15 +1179,19 @@ macro_rules! claim_foreground_admission {
 }
 
 /// Per-root and explicit-domain holder caps, plus the unchanged provider
-/// slots. A claimant excludes only its own job's prior fences; other jobs
+/// slots. A claimant excludes its own job's prior fences; other jobs
 /// still count those leases through expiry plus grace, so a reader that may
 /// still be running stays charged while its successor starts (a05011f26).
+/// A job a viewer waits for also excludes seek-bar picture reads: nobody waits
+/// for those, they leave at their next look once such a job waits, and counted
+/// here they would hold the one slot kept for it. Other claims count them.
 macro_rules! claim_holder_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key LIKE 'source_io%' AND ",
         claim_source_holders!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')",
-            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")),
+            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND held.work_id LIKE 'scrub-read:%' AND ",
+                live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")")),
         ") AND NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key NOT LIKE 'source_io%' AND (SELECT COUNT(*) FROM background_job_reservations held WHERE held.resource_key=required.resource_key AND held.expires_at_ms>json_extract($1,'$.now_ms') AND held.job_id!=background_jobs.id)>=2)") };
 }
@@ -1204,14 +1208,17 @@ macro_rules! claim_maintenance_admission {
 }
 
 /// Kinds of background work take turns at a full root or domain
-/// (`reader_turns`). Work with live demand ignores them.
+/// (`reader_turns`), and output preparation gives way to a read a viewer's
+/// start waits for. Work with live demand ignores both.
 macro_rules! claim_turn_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
-        " AND ",
+        " AND (",
         super::reader_turns::claim_reader_turn!("required.resource_key",
             super::reader_turns::reader_turn_group!("background_jobs.kind"), "json_extract($1,'$.now_ms')"),
-        " AND NOT ",
+        " OR ",
+        super::reader_turns::output_waits_for_start!("background_jobs.kind", "required.resource_key", "json_extract($1,'$.now_ms')"),
+        ") AND NOT ",
         live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")") };
 }
 
@@ -1384,7 +1391,9 @@ pub enum ClaimBlock {
     SourceHolders,
     /// The last node/domain reader is reserved for live demand.
     MaintenanceReader,
-    /// Another group of background work wants the reader and had less of it.
+    /// Another group of background work wants the reader and had less of it,
+    /// or this is output preparation and a read a viewer's start asked for
+    /// wants the reader.
     Turn,
 }
 
@@ -1508,7 +1517,7 @@ fn wanted_job_keys_sql() -> String {
           AND NOT {live} AND {admissible}",
         joins = super::reader_turns::starts_uncharged_wait(key, group, now),
         soundtracks = super::reader_turns::SOUNDTRACK_GROUP,
-        checking = super::reader_turns::soundtrack_check_reads(key, now),
+        checking = super::reader_turns::start_read_holds(key, now),
         blocked = super::reader_turns::blocked_key(key, group, "json_extract($1,'$.node_id')", now),
         stale = super::reader_turns::want_is_stale(key, group, now),
         live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
@@ -4705,6 +4714,13 @@ pub trait BackgroundJobStore: Send + Sync {
     async fn want_reader_for_analysis(
         &self,
         claimant: super::reader_turns::AnalysisClaimant,
+    ) -> Result<bool, StoreError>;
+    /// [`Self::want_reader_for_jobs`] for a claimed copy coordinator whose
+    /// physical phase was refused: a viewer's start asked for its index.
+    async fn want_reader_for_analysis_coordination(
+        &self,
+        claim: super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// Whether a running job has used up its turn at a contended reader.
     async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError>;
@@ -7918,6 +7934,14 @@ LIMIT 1
         claimant: super::reader_turns::AnalysisClaimant,
     ) -> Result<bool, StoreError> {
         super::reader_turns::want_for_analysis(self, claimant).await
+    }
+
+    async fn want_reader_for_analysis_coordination(
+        &self,
+        claim: super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::want_for_coordination(self, claim, now_ms).await
     }
 
     async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError> {

@@ -52,7 +52,7 @@ stays on.
 | | Compile pool (default) | Archive VM (`RUST_UNITS_ARCHIVE=aws`) |
 |---|---|---|
 | Runner label | `ci-nonvoter-compile-amd64` | `ci-nonvoter-archive-amd64` |
-| Container | 20 GiB, no swap, 4 CPUs (0-3), 4096 pids | 56 GiB, no swap, 16 CPUs (0-15), 8192 pids |
+| Container | 20 GiB, no swap, 4 CPUs (any its runner's slice allows), 4096 pids | 56 GiB, no swap, 16 CPUs (0-15), 8192 pids |
 | Cargo jobs | 2 | 16 |
 | Cargo target directory | the runner's persistent `rust-units` lane | empty: every build is cold |
 

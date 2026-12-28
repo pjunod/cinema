@@ -567,6 +567,108 @@ async fn settings_models_and_options_project_saved_preferences_without_qualifyin
     assert!(model_jobs.jobs.is_empty());
 }
 
+/// The two lanes as the daemon runs them. A finish waits for the heavy turn
+/// (up to 15 s a pass) when a viewer asks: the request must reach the capacity
+/// queue meanwhile, which is what makes background work yield.
+#[tokio::test]
+async fn a_viewers_request_reaches_the_capacity_queue_while_a_finish_waits() {
+    use crate::subtitle_translation::{profile, TEST_WORKER_OBSERVATIONS};
+    let f = fixture().await;
+    let now = crate::clock::clock_ms();
+    let finish = f
+        .state
+        .store
+        .mutate_subtitle_translation(TranslationMutation {
+            user_id: f.admin.id,
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request_digest: "a".repeat(64),
+            now_ms: now,
+            intent_expires_at_ms: now + 60_000,
+            action: TranslationAction::Create {
+                source: SourceRevision {
+                    file_id: f.file.id,
+                    source_size: f.file.size,
+                    source_mtime: f.file.mtime,
+                },
+                profile: profile::selected_profile(),
+                audio_index: 0,
+                spoken_language: "de".into(),
+                duration_ms: 61_000,
+                target_node_id: f.state.node_id.clone(),
+                playback_id: String::new(),
+                position_ms: 0,
+                playback_rate: 1.0,
+                paused: false,
+                finish: true,
+                continuity_id: None,
+            },
+        })
+        .await
+        .expect("a finish with no viewer");
+    assert_eq!(finish["outcome"], "accepted");
+    let _title = f
+        .state
+        .transcode
+        .background_heavy_gate()
+        .try_acquire_owned()
+        .expect("another title holds the heavy turn");
+    let profile_id = profile::selected_profile().id().expect("profile");
+    let state = f.state.clone();
+    let worker = tokio::spawn(TEST_WORKER_OBSERVATIONS.scope(
+        vec![json!({"capabilities":[{"status":"verified","profile_id":profile_id}]})],
+        async move {
+            let shutdown = state.shutdown.clone();
+            crate::subtitle_translation_app::worker::run(state, shutdown).await;
+        },
+    ));
+    let viewer_waits = || {
+        crate::background_jobs::BackgroundAdmission::background_yield_reason(&*f.state.transcode)
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(viewer_waits(), None, "a finish asks nobody to yield");
+
+    seed_operation(&f, "fr").await;
+    f.state.subtitle_models.translation.wake.notify_one();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while viewer_waits().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the viewer is in the queue before the finish's wait ends");
+    f.state.shutdown.cancel();
+    worker.await.expect("both lanes stop");
+}
+
+#[tokio::test]
+async fn finishing_starts_nothing_while_a_viewers_job_can_run() {
+    use crate::subtitle_translation::{manager::FinishPass, profile, TEST_WORKER_OBSERVATIONS};
+    let f = fixture().await;
+    let profile_id = profile::selected_profile().id().expect("profile");
+    let pass = || {
+        TEST_WORKER_OBSERVATIONS.scope(
+            vec![json!({"capabilities":[{"status":"verified","profile_id":profile_id}]})],
+            async {
+                crate::subtitle_translation_app::finish_pass(&f.state, &f.state.shutdown)
+                    .await
+                    .expect("finish pass")
+            },
+        )
+    };
+    assert_eq!(pass().await, FinishPass::Idle);
+    let (_, receipt) = seed_operation(&f, "de").await;
+    let job = receipt["job_id"].as_str().expect("preparation job");
+    assert_eq!(pass().await, FinishPass::Blocked);
+    let waiting = f
+        .state
+        .store
+        .background_job(job)
+        .await
+        .expect("job read")
+        .expect("the viewer's job");
+    assert_eq!(waiting.fence, 0, "left for the viewer lane: {waiting:?}");
+}
+
 #[tokio::test]
 async fn create_replays_before_source_or_settings_changes_but_rechecks_current_admin_authority() {
     let f = fixture().await;
