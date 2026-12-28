@@ -226,9 +226,13 @@ HEVC and hls.js for H.264. Both were run.
   source to Safari's hls.js route. 48 kHz mono, 44.1 kHz stereo, and 96 kHz
   stereo and 7.1 played and seeked without errors. At 96 kHz the clock lost
   about half a second at the start, then ran at full speed.
-- **Not covered:** the Safari application itself, segments from plurxd, the
+- **Listener check:** in Safari, on a Studio Display XDR that reports eight
+  output channels, 12-second MP4 clips of FLAC 7.1 and 5.1(side) were heard
+  with sound in every channel pair: front, side and rear for 7.1; front, centre
+  and surround for 5.1. LFE was not in the clips, and this was a file, not HLS.
+- **Not covered:** HLS in the Safari application, segments from plurxd, the
   rolling copy fallback (it keeps the muxed answer, so Safari can get FLAC
-  there too), a listener check, long play, stereo outputs (they keep the lossy
+  there too), long play, stereo outputs (they keep the lossy
   answer), iPhone and iPad. An H.264 film with several audio tracks uses split
   audio, which re-encodes to AAC and has no lossless form.
 - **Result:** pass for the player half.
