@@ -1312,10 +1312,11 @@ pub async fn worker_pass(
                         .await?
                         .and_then(|v| v.block);
                     if block.is_some() {
-                        crate::background_jobs::want_reader(
+                        want_finish_reader(
                             state.worker.store.as_ref(),
+                            state.worker.transcode,
                             state.worker.node_id,
-                            std::slice::from_ref(&candidate.id),
+                            &candidate.id,
                         )
                         .await;
                     }
@@ -1328,6 +1329,21 @@ pub async fn worker_pass(
         return Ok(demanded);
     };
     Ok(finish_on_heavy_turn(state, shutdown, &authority, candidate).await? || demanded)
+}
+
+/// Ask for the reader a finish waits on, unless this node's heavy turn is
+/// taken. The job that has the turn may be paused and waiting for the same
+/// reader, and would leave it to a finish that cannot start. The claim made
+/// once the finish has its turn asks again.
+async fn want_finish_reader(
+    store: &dyn Store,
+    transcode: &dyn crate::fragment_admission::SubtitleCapacity,
+    node_id: &str,
+    job_id: &String,
+) {
+    if transcode.heavy_turn_is_free() {
+        crate::background_jobs::want_reader(store, node_id, std::slice::from_ref(job_id)).await;
+    }
 }
 
 /// Keep the first reader-blocked finish in the heavy FIFO if nothing
@@ -2040,6 +2056,85 @@ mod tests {
         assert!(!demand_wants(&b, 0, 30000));
         assert!(demand_wants(&b, 4, 30000));
         assert!([&a, &b].iter().any(|d| demand_wants(d, 0, 30000)));
+    }
+
+    /// A finish that waits for the node's heavy turn asks for no reader: the
+    /// job that has the turn may be paused, waiting for that same reader.
+    #[tokio::test]
+    async fn a_finish_asks_for_a_reader_only_while_the_heavy_turn_is_free() {
+        use plurx_core::store::background_jobs::{EnqueueJob, JobKind, JobPayload, JobRequest};
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        // A running job has the disk's one reader.
+        let (store, running, active) = crate::background_jobs::tests::active().await;
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("one root reader");
+        let mut payload = store
+            .background_job(&running)
+            .await
+            .expect("read")
+            .expect("job")
+            .supported_payload()
+            .expect("typed payload");
+        let JobPayload::FragmentIndexBuild { cache_key, .. } = &mut payload else {
+            panic!("the fixture is an index build");
+        };
+        *cache_key = "e".repeat(64);
+        let waiting = uuid::Uuid::new_v4().to_string();
+        let now_ms = crate::clock::clock_ms();
+        store
+            .enqueue_job(EnqueueJob {
+                id: waiting.clone(),
+                payload,
+                dedupe_key: waiting.clone(),
+                priority: 1,
+                not_before_ms: now_ms,
+                now_ms,
+                request: JobRequest {
+                    scope: "waiting-finish".into(),
+                    request_id: waiting.clone(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: waiting.clone(),
+                    target_node_id: None,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("waiting job");
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        // A group whose want is fresh is offered no more jobs to ask with.
+        let asked = || async {
+            store
+                .jobs_waiting_for_reader(
+                    JobKind::FragmentIndexBuild,
+                    "node-a",
+                    crate::clock::clock_ms(),
+                    &Default::default(),
+                )
+                .await
+                .expect("waiting jobs")
+                .is_empty()
+        };
+        assert!(!asked().await, "the job waits for the reader");
+        let turn = manager
+            .background_heavy_gate()
+            .try_acquire_owned()
+            .expect("another job has the heavy turn");
+        want_finish_reader(store.as_ref(), &manager, "node-a", &waiting).await;
+        assert!(!asked().await, "it could not use a reader yet");
+        drop(turn);
+        want_finish_reader(store.as_ref(), &manager, "node-a", &waiting).await;
+        assert!(asked().await, "now it can");
+        active.finish().await;
     }
 
     /// The pass's finish wait, against a real heavy lane whose producer
