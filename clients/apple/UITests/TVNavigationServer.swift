@@ -11,15 +11,15 @@ final class TVNavigationServer: @unchecked Sendable {
     private let includeShows: Bool
     private let playableTitles: Bool
     private let playableShared: Bool
-    /// The shared library as Encore reads it: several films, the first with
-    /// two soundtracks, subtitles and a saved place.
+    /// The shared library as Encore reads it: several films, the first in two
+    /// versions with two soundtracks, subtitles and a saved place.
     private let sharedFilms: Bool
     private var sharedUnavailable = false
     private var sharedDecisionQuery: [String: String] = [:]
     private var sharedStart: [String: Any] = [:]
     func setSharedUnavailable(_ value: Bool) { queue.sync { sharedUnavailable = value } }
     /// What the last shared start asked to decide, and then to play.
-    var sharedChoice: (decision: [String: String], audio: Int?) { queue.sync { (sharedDecisionQuery, sharedStart["audio"] as? Int) } }
+    var sharedChoice: (decision: [String: String], start: [String: Any]) { queue.sync { (sharedDecisionQuery, sharedStart) } }
     private var failSearch: Bool
     private let homeTitles: Bool
     private let activeDvrRecording: Bool
@@ -201,11 +201,14 @@ final class TVNavigationServer: @unchecked Sendable {
     }
 
     private var sharedBase: String { "/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/files/" + String(repeating: "L", count: 236) }
+    /// The second version's.
+    private var sharedOtherBase: String { sharedBase.replacingOccurrences(of: "LL", with: "MM") }
     private var sharedReference: [String: Any] {
         ["import_id": "11111111-1111-4111-8111-111111111111", "server_id": "22222222-2222-4222-8222-222222222222", "catalogue_epoch": "33333333-3333-4333-8333-333333333333", "library_id": "1", "item_id": "1"]
     }
-    private var sharedBinding: [String: Any] {
-        ["item": sharedReference, "file_id": "5", "revision": String(repeating: "a", count: 64), "lifecycle_generation": 3]
+    private var sharedBinding: [String: Any] { sharedBinding("5") }
+    private func sharedBinding(_ file: String) -> [String: Any] {
+        ["item": sharedReference, "file_id": file, "revision": String(repeating: "a", count: 64), "lifecycle_generation": 3]
     }
     private var sharedItem: [String: Any] {
         ["source": "shared", "reference": sharedReference, "title": "Shared fixture title", "kind": "movie", "genres": [], "overview": (0..<4).map { "Shared synopsis part \($0 + 1). " + String(repeating: "A readable shared story. ", count: 8) + ($0 == 3 ? "FINAL SHARED SYNOPSIS LINE" : "") }.joined(separator: "\n\n")]
@@ -228,12 +231,18 @@ final class TVNavigationServer: @unchecked Sendable {
         var detail: [String: Any] = ["item": sharedItem, "delivery_status": sharedUnavailable ? "unavailable" : "available", "lifecycle_generation": 3]
         if sharedFilms {
             file["audio_streams"] = sharedAudio
-            file["subtitle_streams"] = [["index": 3, "codec": "mov_text", "language": "eng", "default": false, "forced": false]]
+            file["subtitle_streams"] = sharedSubtitles
             detail["watch"] = ["position_ms": 30000, "duration_ms": 120000, "watched": false, "sequence": 1, "updated_at_ms": 1000]
         }
         if sharedUnavailable { file["file_base"] = nil }
-        detail["files"] = [file]
+        var other = file
+        other.merge(["file_id": "6", "reference": sharedBinding("6"), "width": 1920, "height": 1080]) { $1 }
+        if !sharedUnavailable { other["file_base"] = sharedOtherBase }
+        detail["files"] = sharedFilms ? [file, other] : [file]
         return detail
+    }
+    private var sharedSubtitles: [[String: Any]] {
+        sharedFilms ? [["index": 3, "codec": "subrip", "language": "eng", "default": false, "forced": false, "text": true]] : []
     }
     private var sharedAudio: [[String: Any]] {
         sharedFilms ? [["index": 1, "codec": "aac", "channels": 2, "language": "eng", "default": true],
@@ -301,13 +310,21 @@ final class TVNavigationServer: @unchecked Sendable {
             value = ["items": playableShared ? sharedRows : [], "catalogue_revision": 1, "scope_generation": 1, "catalogue_generation": 1]
         case "/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/items/1":
             value = sharedDetail
+        case sharedOtherBase + "/decision":
+            sharedDecisionQuery = Dictionary((url.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })
+            value = ["file_id": "6", "reference": sharedBinding("6"), "method": "direct_play", "play_url": sharedOtherBase + "/direct",
+                     "delivery": ["mode": "direct", "url": sharedOtherBase + "/direct"],
+                     "source": ["container": "mp4", "hdr": "sdr"], "audio": sharedAudio, "subtitles": sharedSubtitles, "delivered_dynamic_range": "sdr"]
+        // Enough to see what was asked for; it starts nothing.
+        case sharedOtherBase + "/hls/sessions":
+            sharedStart = requestBody
+            value = ["message": "This fixture plays the first version only."]
         case sharedBase + "/decision":
             sharedDecisionQuery = Dictionary((url.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })
             value = ["file_id": "5", "reference": sharedBinding, "method": "direct_play", "play_url": sharedBase + "/direct",
                      "delivery": ["mode": "direct", "url": sharedBase + "/direct"],
-                     "source": ["container": "mp4", "hdr": "sdr"], "audio": sharedAudio, "subtitles": [], "delivered_dynamic_range": "sdr"]
+                     "source": ["container": "mp4", "hdr": "sdr"], "audio": sharedAudio, "subtitles": sharedSubtitles, "delivered_dynamic_range": "sdr"]
         case sharedBase + "/hls/sessions":
-            sharedStart = requestBody
             let media = Bundle(for: TVNavigationServer.self).url(forResource: "navigation", withExtension: "mp4")!
             value = ["presentation": "direct", "session_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
                      "url": sharedBase + "/direct?session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "length": (try! Data(contentsOf: media)).count, "mime": "video/mp4"]

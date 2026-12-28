@@ -82,8 +82,8 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
 
     private static let decision = "/api/v1/shared/imports/11111111-1111-4111-8111-111111111111/files/" + String(repeating: "L", count: 236) + "/decision"
 
-    /// The shared library's grid on Encore, on its first title.
-    private func openEncoreGrid(_ server: TVNavigationServer) throws -> (app: XCUIApplication, first: XCUIElement) {
+    /// Encore's Libraries, on the first card of the shared library's shelf.
+    private func openEncoreShelf(_ server: TVNavigationServer) throws -> (app: XCUIApplication, first: XCUIElement) {
         let app = openSignIn(origin: try server.start(), layout: .encore, posterSize: "m", theme: "marquee")
         signInToFixture(in: app)
         let libraries = app.viewerTab("Libraries")
@@ -94,17 +94,10 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
         remote.press(.right)
         assertFocus(libraries, in: app, context: "Encore Libraries tab", captureOnSuccess: false)
         remote.press(.select)
-        let entry = app.buttons["shared-libraries-entry"]
-        if entry.waitForExistence(timeout: 5) {
-            reachForSetup(entry, in: app, limit: 12)
-            remote.press(.select)
-        }
-        let library = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture movies")).firstMatch
-        reachForSetup(library, in: app, limit: 12)
-        remote.press(.select)
-        let first = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'shared:item:' AND label CONTAINS %@", "Shared fixture title")).firstMatch
+        let first = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture title")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 15), app.debugDescription)
-        assertFocus(first, in: app, context: "Encore shared grid arrival", captureOnSuccess: false)
+        reachForSetup(first, in: app, limit: 12)
+        assertFocus(first, in: app, context: "Encore shared shelf card")
         return (app, first)
     }
 
@@ -112,7 +105,7 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
         executionTimeAllowance = 240
         let server = try TVNavigationServer(sharedFilms: true)
         defer { server.stop() }
-        let (app, first) = try openEncoreGrid(server)
+        let (app, first) = try openEncoreShelf(server)
         defer { app.terminate() }
         remote.press(.select)
         let play = app.buttons["detail:play"]
@@ -130,8 +123,9 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
         let selection = app.buttons["detail:selection"]
         assertFocus(selection, in: app, context: "Encore shared title selection line")
         remote.press(.down)
-        let related = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared film 2")).firstMatch
-        assertFocus(related, in: app, context: "Encore shared title More in the library")
+        // On whichever card is under the middle of the line.
+        let related = app.buttons.matching(NSPredicate(format: "hasFocus == true AND label CONTAINS 'Shared film'")).firstMatch
+        waitUntil("Down reaches More in", app: app, timeout: 5) { related.exists }
         remote.press(.up)
         assertFocus(selection, in: app, context: "Encore shared title Up from More in", captureOnSuccess: false)
         XCTAssertEqual(server.requestCount(Self.decision), 0, "Reading the page plays nothing")
@@ -148,9 +142,7 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
         remote.press(.right)
         assertFocus(app.buttons["detail:more"], in: app, context: "Encore unavailable More", captureOnSuccess: false)
         remote.press(.down)
-        waitUntil("Down reaches More in", app: app, timeout: 5) {
-            app.buttons.matching(NSPredicate(format: "hasFocus == true AND label CONTAINS 'Shared film'")).firstMatch.exists
-        }
+        waitUntil("Down reaches More in", app: app, timeout: 5) { related.exists }
         for _ in 0..<3 where !retry.hasFocus { remote.press(towardActions(in: app)) }
         assertFocus(retry, in: app, context: "Encore unavailable back on Try again", captureOnSuccess: false)
         server.setSharedUnavailable(false)
@@ -168,7 +160,7 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
         executionTimeAllowance = 240
         let server = try TVNavigationServer(sharedFilms: true)
         defer { server.stop() }
-        let (app, _) = try openEncoreGrid(server)
+        let (app, _) = try openEncoreShelf(server)
         defer { app.terminate() }
         remote.press(.select)
         let play = app.buttons["detail:play"]
@@ -176,25 +168,39 @@ final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
         assertFocus(play, in: app, context: "Encore shared title before a choice", captureOnSuccess: false)
         remote.press(.down)
         let selection = app.buttons["detail:selection"]
-        assertFocus(selection, in: app, context: "Encore shared selection line", captureOnSuccess: false)
-        remote.press(.select)
-        let french = app.buttons["choice:2"]
-        XCTAssertTrue(french.waitForExistence(timeout: 5), app.debugDescription)
-        reachForSetup(french, in: app, limit: 6)
-        assertFocus(french, in: app, context: "Encore shared audio choice")
-        remote.press(.select)
-        assertFocus(selection, in: app, context: "Encore shared choice restores the line", timeout: 8)
-        XCTAssertTrue(selection.label.contains("French"), selection.label)
-        // The longer line now sits under Start over as well, so Up may land there.
+        // The version first: its tracks are chosen after it.
+        for (tab, choice, said) in [("version", "file-6", "1080p"), ("audio", "2", "French"), ("subtitles", "3", "Subtitles English")] {
+            assertFocus(selection, in: app, context: "Encore shared line before " + tab, timeout: 8, captureOnSuccess: false)
+            remote.press(.select)
+            let segment = app.buttons["choice:tab:" + tab]
+            XCTAssertTrue(segment.waitForExistence(timeout: 5), app.debugDescription)
+            for _ in 0..<4 where !app.buttons.matching(NSPredicate(format: "hasFocus == true AND identifier BEGINSWITH 'choice:tab:'")).firstMatch.exists { remote.press(.up) }
+            for _ in 0..<2 where !segment.hasFocus { remote.press(.right) }
+            assertFocus(segment, in: app, context: "Encore shared picker " + tab, captureOnSuccess: false)
+            remote.press(.select)
+            let row = app.buttons["choice:" + choice]
+            XCTAssertTrue(row.waitForExistence(timeout: 5), app.debugDescription)
+            for _ in 0..<3 where !row.hasFocus { remote.press(.down) }
+            assertFocus(row, in: app, context: "Encore shared choice " + tab)
+            remote.press(.select)
+            assertFocus(selection, in: app, context: "Encore shared line after " + tab, timeout: 8)
+            XCTAssertTrue(selection.label.contains(said), selection.label)
+        }
+        // The longer line now sits under other actions as well, so Up may land there.
         remote.press(.up)
         waitUntil("Up leaves the line", app: app, timeout: 5) { !selection.hasFocus }
-        if !play.hasFocus { remote.press(.left) }
+        for _ in 0..<3 where !play.hasFocus { remote.press(.left) }
         assertFocus(play, in: app, context: "Encore shared Resume after a choice", captureOnSuccess: false)
+        XCTAssertEqual(server.requests.filter { $0.hasSuffix("/decision") }, [], "Choosing plays nothing")
         remote.press(.select)
-        waitUntil("The start carries the choice", app: app, timeout: 20) { server.sharedChoice.audio != nil }
-        XCTAssertEqual(server.sharedChoice.audio, 2)
-        XCTAssertEqual(server.sharedChoice.decision["audio"], "2")
-        XCTAssertEqual(server.sharedChoice.decision["subtitle"], "-1")
+        waitUntil("The start carries the choice", app: app, timeout: 20) { !server.sharedChoice.start.isEmpty }
+        let asked = server.sharedChoice
+        XCTAssertEqual(asked.decision["audio"], "2")
+        XCTAssertEqual(asked.decision["subtitle"], "3")
+        XCTAssertEqual(asked.start["audio"] as? Int, 2)
+        XCTAssertEqual(asked.start["subtitle"] as? Int, 3)
+        // The other version was asked, and only it.
+        XCTAssertEqual(server.requestCount(Self.decision), 0)
     }
 }
 #endif
