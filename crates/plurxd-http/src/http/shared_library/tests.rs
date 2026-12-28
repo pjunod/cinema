@@ -3020,6 +3020,103 @@ async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_title
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// The Source's own batch route, without the pinned connection in between.
+struct RoutedSource<'a>(&'a BodyFixture, usize);
+impl crate::sharing::series_titles::ParentRead for RoutedSource<'_> {
+    async fn read(
+        &mut self,
+        batch: MetadataBatch,
+    ) -> Result<plurx_core::sharing_catalogue::CataloguePeerBatch, crate::sharing_client::PeerError>
+    {
+        self.1 += 1;
+        let request = Request::post("/sharing/v1/items:batch")
+            .header(
+                "authorization",
+                format!("CinemaShare {}", self.0.secret.expose()),
+            )
+            .extension(crate::SharingConnectionCancellation::new())
+            .body(Body::from(serde_json::to_vec(&batch).expect("batch")))
+            .expect("request");
+        let response = sharing::peer_router(self.0.state.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.expect("body");
+        Ok(serde_json::from_slice(&body.to_bytes()).expect("closed Source batch"))
+    }
+}
+
+#[tokio::test]
+async fn sharing_series_titles_come_from_the_sources_own_batch_route() {
+    use crate::sharing::series_titles::{series_titles, ParentRead};
+    use plurx_core::domain::{ItemKind, NewItem};
+    let _serial = BODY_FIXTURES.lock().await;
+    let source = body_fixture().await;
+    let add = |library_id, kind, parent_id, title: &str| {
+        let store = source.state.store.clone();
+        let item = NewItem {
+            library_id,
+            kind,
+            parent_id,
+            title: title.into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        };
+        async move {
+            let id = store.insert_item(&item).await.expect("Source item");
+            (id, source_id(&id.to_string()).expect("ID"))
+        }
+    };
+    let (shared, private) = (source.library, source.private);
+    let (show, show_id) = add(shared, ItemKind::Show, None, "Northfield").await;
+    let (season, _) = add(shared, ItemKind::Season, Some(show), "Season 1").await;
+    let (_, first) = add(shared, ItemKind::Episode, Some(season), "The Ferry").await;
+    let (_, second) = add(shared, ItemKind::Episode, Some(season), "The Weir").await;
+    let (_, orphan) = add(shared, ItemKind::Episode, None, "Orphan").await;
+    let (hidden, _) = add(private, ItemKind::Show, None, "Withheld series").await;
+    let (hidden, _) = add(shared, ItemKind::Season, Some(hidden), "Season 1").await;
+    let (_, ungranted) = add(shared, ItemKind::Episode, Some(hidden), "Ungranted").await;
+
+    let mut reader = RoutedSource(&source, 0);
+    let episodes = [&first, &second, &orphan, &ungranted];
+    let items = reader
+        .read(MetadataBatch {
+            item_ids: episodes.into_iter().cloned().collect(),
+        })
+        .await
+        .expect("the reply's own batch")
+        .items
+        .into_iter()
+        .map(|entry| entry.item.expect("shared episode"))
+        .collect::<Vec<_>>();
+    let library = source_id(&shared.to_string()).expect("ID");
+    let titles = series_titles(
+        &mut reader,
+        &items.iter().collect::<Vec<_>>(),
+        std::slice::from_ref(&library),
+    )
+    .await;
+    assert_eq!(reader.1, 3, "items, seasons, shows");
+
+    let mut proven = Vec::new();
+    let named = episodes.map(|episode| {
+        let mut value = json!({});
+        proven.push((library.clone(), episode.clone()));
+        name_series(&mut value, episode, &titles, &mut proven);
+        value
+    });
+    let northfield = json!({"show_title":"Northfield"});
+    assert_eq!(
+        named,
+        [northfield.clone(), northfield, json!({}), json!({})]
+    );
+    // The show is proven once with the reply, however many episodes name it.
+    assert_eq!(proven.len(), episodes.len() + 1);
+    assert_eq!(proven.iter().filter(|(_, id)| *id == show_id).count(), 1);
+}
+
 /// A real pinned Source answers B's Continue Watching and detail reads. The
 /// Source's routes are the deployed ones; only its batch answers can be made
 /// to fail or stall, from the `refuse_from`th batch of a call on.
