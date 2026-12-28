@@ -427,6 +427,9 @@ final class PlayerController: ObservableObject {
     private var autoBlockedUntil: [String: Int] = [:]
     private var autoPreparing = false
     private var autoVoluntary = true
+    /// The step-down in flight, and the one that could not be prepared.
+    private var autoStepDownAsk: AutoRefusedStepDown?
+    private var autoRefusedStepDown: AutoRefusedStepDown?
     private var autoExposed = false
     private var autoMildSamples = 0
     private var autoTransferPressure = AutoTransferPressureEvidence()
@@ -11257,6 +11260,30 @@ extension PlayerController {
     }
 
     private func selectAutoStallRecoveryCandidate(attempt: Attempt, deadline: Double?) async {
+        await selectAutoStallCandidateFromEvidence(attempt: attempt, deadline: deadline)
+        // The evidence that refused step-down was asked on can expire during
+        // the stall it predicted. Reopening the same delivery then repeats it.
+        let now = PlaybackControlSession.monotonicMs()
+        guard attemptStillCurrent(attempt, fence: .stallCandidateReturn), stallRecoveryStillEligible,
+              autoDesiredCandidate == nil || autoDesiredCandidate?.id == autoActiveCandidateId,
+              model?.displayAwareAuto == true, model?.autoAbr == true, autoRouteProtocol == "route-v1",
+              selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback, seekState.pendingMs == nil,
+              let refused = currentRefusedStepDown(now: now), let offered = autoCatalog,
+              case let candidates = measuredCostCatalog(offered),
+              let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId }),
+              case .reopen(let next) = refusedStepDownAction(refused, current: current, candidates: candidates,
+                  runwaySeconds: 0, playbackRate: 1, now: now)
+        else { return }
+        autoRefusedStepDown = nil
+        autoLastSwitchMs = now
+        autoDesiredCandidate = next
+        autoPreparing = false
+        autoUpgradeSinceMs = nil
+        recipeRevision.change()
+        noteSurfaceLogOnly("auto_quality_recovery:refused_step_down:\(next.id)")
+    }
+
+    private func selectAutoStallCandidateFromEvidence(attempt: Attempt, deadline: Double?) async {
         guard model?.displayAwareAuto == true, model?.autoAbr == true,
               model?.displayAwareAutoProtocol == "route-v1", decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
               selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback,
@@ -11476,6 +11503,7 @@ extension PlayerController {
             runwaySeconds: bufferedRunwaySeconds(), playbackRate: Double(player.rate),
             rejected: autoDecoderRejected, pressureOnly: pressureOnly, nowMs: now)
         else { return }
+        if !pressureOnly, reopenForRefusedStepDown(current: current, candidates: candidates, now: now) { return }
         let severe = verdict.severe
         let pressure = verdict.pressure
         if severe, let transfer {
@@ -11513,6 +11541,7 @@ extension PlayerController {
             autoLastEvaluation = (ObjectIdentifier(item), playbackAttemptId, now)
         }
         autoVoluntary = !pressure
+        autoStepDownAsk = pressure ? stepDownAsk(chosen, current: current, verdict: verdict, now: now) : nil
         autoPreparing = true
         autoExposed = false
         autoPreparedTargetRevision = target.revision
@@ -11532,7 +11561,90 @@ extension PlayerController {
                 self.autoPreparing = false
                 self.autoUpgradeSinceMs = nil
                 self.playbackControl.reportEvidence()
+                self.keepRefusedStepDown()
             }
+        }
+    }
+
+    private func stepDownAsk(_ chosen: QualityCandidate, current: QualityCandidate,
+                             verdict: AutoLinkPressureVerdict, now: Int) -> AutoRefusedStepDown? {
+        guard let sessionId, let item = player.currentItem else { return nil }
+        let link = verdict.severe || (verdict.mild && autoMildSamples >= 2)
+        return AutoRefusedStepDown(session: sessionId, attachment: ObjectIdentifier(item),
+            incumbentCandidate: current.id, viewerEpoch: viewerActionEpoch, candidate: chosen,
+            cause: link ? .link : .encode, severe: verdict.severe, askedAtMs: now)
+    }
+
+    private func currentRefusedStepDown(now: Int) -> AutoRefusedStepDown? {
+        autoRefusedStepDown.flatMap {
+            $0.isCurrent(session: sessionId, attachment: player.currentItem.map(ObjectIdentifier.init),
+                         candidate: autoActiveCandidateId, viewerEpoch: viewerActionEpoch, nowMs: now) ? $0 : nil
+        }
+    }
+
+    /// The forced step-down in flight ended without a successor. A voluntary
+    /// upgrade never gets here: losing one costs the viewer nothing.
+    private func keepRefusedStepDown() {
+        guard let ask = autoStepDownAsk else { return }
+        autoStepDownAsk = nil
+        let now = PlaybackControlSession.monotonicMs()
+        // The first refusal named the rung the link carries. Later asks go
+        // lower only because that one is blocked, so they do not replace it.
+        if currentRefusedStepDown(now: now) == nil { autoRefusedStepDown = ask }
+        guard currentRefusedStepDown(now: now) != nil else { autoRefusedStepDown = nil; return }
+        noteSurfaceLogOnly("auto_step_down_refused:\(ask.cause.rawValue):severe=\(ask.severe):runway=\(Int(bufferedRunwaySeconds() ?? -1)):\(ask.candidate.id)")
+        // The next player update decides, not this call: a failed successor is
+        // still attached here, and it is discarded right after.
+        autoNextTickMs = 0
+    }
+
+    private func refusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityCandidate,
+                                       candidates: [QualityCandidate], runwaySeconds: Double?,
+                                       playbackRate: Double, now: Int) -> AutoRefusedStepDownAction {
+        let transfer = latestAutoCompletedTransfer
+        let producer = autoActiveProductionPressure(status: sessionStatus,
+            observedAtMs: sessionStatusAgeMs.map { now - $0 }, nowMs: now,
+            sessionId: sessionId, candidateId: current.id, runwaySeconds: runwaySeconds)
+        let verdict = autoLinkPressureVerdict(current: current, eligible: candidates, transfer: transfer,
+            transferCurrent: autoTransferPressureOwnerCurrent && transfer.map(autoTransferOriginCurrent) == true,
+            sessionId: sessionId, candidateId: autoActiveCandidateId,
+            mildSamples: autoTransferPressure.mildSamples(nowMs: now), producerPressure: producer,
+            runwaySeconds: runwaySeconds, playbackRate: playbackRate, rejected: autoDecoderRejected,
+            pressureOnly: false, nowMs: now)
+        return autoRefusedStepDownAction(refused, current: current, candidates: candidates, verdict: verdict,
+            producerPressure: producer, runwaySeconds: runwaySeconds, playbackRate: playbackRate,
+            rejected: autoDecoderRejected,
+            switchBudgetOpen: autoSwitchTimes.count < 6 && (autoLastSwitchMs.map { now - $0 >= 60_000 } ?? true))
+    }
+
+    /// Runs only from the tick, whose guards already hold: Auto owns quality,
+    /// the picture is presenting, no seek is pending and nothing is staged.
+    private func reopenForRefusedStepDown(current: QualityCandidate, candidates: [QualityCandidate], now: Int) -> Bool {
+        guard autoRefusedStepDown != nil else { return false }
+        guard let refused = currentRefusedStepDown(now: now) else { autoRefusedStepDown = nil; return false }
+        guard !isChangingStream else { return false }
+        switch refusedStepDownAction(refused, current: current, candidates: candidates,
+                                     runwaySeconds: bufferedRunwaySeconds(),
+                                     playbackRate: Double(player.rate), now: now) {
+        case .keepPlaying: return false
+        case .recovered: autoRefusedStepDown = nil; return false
+        case .reopen(let next):
+            autoRefusedStepDown = nil
+            // Auto may not climb straight back into the rung it just left.
+            autoLastSwitchMs = now
+            autoDesiredCandidate = next
+            autoUpgradeSinceMs = nil
+            recipeRevision.change()
+            noteSurfaceLogOnly("auto_step_down_reopen:\(refused.cause.rawValue):\(next.id)")
+            let attempt = snapshotAttempt()
+            let item = player.currentItem
+            Task { @MainActor [weak self] in
+                guard let self, self.attemptStillCurrent(attempt, fence: .autoQualityOffer),
+                      self.player.currentItem === item, !self.isChangingStream,
+                      self.seekState.pendingMs == nil else { return }
+                await self.reopen(at: self.positionForPlaybackIntent())
+            }
+            return true
         }
     }
 
@@ -11765,6 +11877,7 @@ extension PlayerController: PreparedSuccessorHost {
             autoDesiredCandidate = nil
             autoPreparing = false
             autoUpgradeSinceMs = nil
+            if reason == .failed { keepRefusedStepDown() } else { autoStepDownAsk = nil }
         }
         if reason == .failed {
             let itemError = preparedSuccessorErrorDetail(preparedItem?.error as NSError?)

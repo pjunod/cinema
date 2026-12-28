@@ -832,6 +832,68 @@ func autoStallRecoveryVerdict(current: QualityCandidate, candidates: [QualityCan
     return AutoStallRecoveryVerdict(severe: severe, mild: mild, producer: producerPressure, next: next)
 }
 
+/// A step-down Auto needed and the prepared path could not deliver: the server
+/// refused the stage, no offer came, or the staged successor failed. The
+/// incumbent still costs more than the link or the producer carries, so the
+/// need outlives the attempt. It belongs to the exact presentation that asked.
+struct AutoRefusedStepDown {
+    let session: String
+    let attachment: ObjectIdentifier
+    let incumbentCandidate: String
+    let viewerEpoch: Int
+    let candidate: QualityCandidate
+    /// `.link` or `.encode`: which evidence can say the need is over.
+    let cause: AutoRecoveryCause
+    let severe: Bool
+    let askedAtMs: Int
+
+    /// As long as the refused candidate stays blocked from another ask.
+    static let validityMs = 300_000
+
+    func isCurrent(session: String?, attachment: ObjectIdentifier?, candidate: String?,
+                   viewerEpoch: Int, nowMs: Int) -> Bool {
+        self.session == session && self.attachment == attachment && incumbentCandidate == candidate &&
+            self.viewerEpoch == viewerEpoch && nowMs >= askedAtMs && nowMs - askedAtMs <= Self.validityMs
+    }
+}
+
+enum AutoRefusedStepDownAction: Equatable {
+    /// The need stands, but the buffer still leaves room for a prepared switch
+    /// or for the link to recover.
+    case keepPlaying
+    /// Newer evidence says the incumbent fits after all.
+    case recovered
+    case reopen(QualityCandidate)
+}
+
+/// What Auto does about a step-down it could not prepare. A reopen interrupts
+/// the picture whenever it runs, so it waits until the buffer is below the ten
+/// seconds every Auto handoff needs; past that point the alternative is the
+/// stall itself, followed by a reopen of the delivery that caused it. Silence
+/// is not recovery: link evidence expires while a large body is still
+/// arriving, so only a fresh body that fits the incumbent's cost ends the need.
+func autoRefusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityCandidate,
+                               candidates: [QualityCandidate], verdict: AutoLinkPressureVerdict?,
+                               producerPressure: Bool, runwaySeconds: Double?, playbackRate: Double,
+                               rejected: Set<String>, switchBudgetOpen: Bool) -> AutoRefusedStepDownAction {
+    let link = refused.cause == .link ? verdict?.link : nil
+    if link != nil, verdict?.mild == false { return .recovered }
+    guard refused.cause == .link || producerPressure else { return .keepPlaying }
+    guard refused.severe || verdict?.severe == true || switchBudgetOpen else { return .keepPlaying }
+    guard let runwaySeconds, runwaySeconds.isFinite, playbackRate.isFinite,
+          runwaySeconds < 10 * max(1, playbackRate) else { return .keepPlaying }
+    // A fresh measurement picks the rung again; the block a refusal left only
+    // stops another prepared ask, never this.
+    if let link, let next = autoRecoveryCandidate(candidates, current: current, rejected: rejected,
+                                                  linkCeiling: link, currentCost: verdict?.downsideCost) {
+        return .reopen(next)
+    }
+    guard !rejected.contains(refused.candidate.id),
+          let standing = candidates.first(where: { $0.id == refused.candidate.id && $0.hasValidIdentity })
+    else { return .keepPlaying }
+    return .reopen(standing)
+}
+
 /// A fragment cadence proof is valid only inside the inspected interval.
 /// Cap the loaded planner there before freezing a target; never move a frozen
 /// anchor or borrow timing from a different media fragment.

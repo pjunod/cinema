@@ -293,6 +293,94 @@ final class AutoDeclaredCostTests: XCTestCase {
             runwaySeconds: 60, playbackRate: 1, rejected: [], pressureOnly: true, nowMs: 30_000))
     }
 
+    // MARK: A step-down the prepared path could not deliver
+
+    private func refused(_ rung: QualityCandidate, cause: AutoRecoveryCause = .link, severe: Bool = true) -> AutoRefusedStepDown {
+        AutoRefusedStepDown(session: "s", attachment: ObjectIdentifier(self), incumbentCandidate: current.id,
+                            viewerEpoch: 1, candidate: rung, cause: cause, severe: severe, askedAtMs: 1_000)
+    }
+
+    private func action(_ refused: AutoRefusedStepDown, verdict: AutoLinkPressureVerdict?, runway: Double?,
+                        rate: Double = 1, producer: Bool = false, rejected: Set<String> = [],
+                        budget: Bool = true) -> AutoRefusedStepDownAction {
+        autoRefusedStepDownAction(refused, current: current, candidates: ladder, verdict: verdict,
+            producerPressure: producer, runwaySeconds: runway, playbackRate: rate, rejected: rejected,
+            switchBudgetOpen: budget)
+    }
+
+    /// Gran Turismo, 2026-12-27: the server refused the prepared step-down,
+    /// the client kept a 71 Mb/s copy on a 21 Mb/s link, stalled 12.5 s and
+    /// reopened the same copy.
+    func testARefusedStepDownReopensTheLowerRungBeforeTheBufferRunsOut() {
+        let spent = pressureVerdict(transfer: body(bodySeconds: 37, candidate: current.id), runway: 8,
+                                    pressureOnly: false, nowMs: 40_000)
+        XCTAssertNil(spent?.link)
+        XCTAssertEqual(action(refused(ladder[2]), verdict: spent, runway: 8), .reopen(ladder[2]))
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 0), .reopen(ladder[2]))
+        // The buffer a prepared switch needs is still there.
+        XCTAssertEqual(action(refused(ladder[2]), verdict: spent, runway: 10), .keepPlaying)
+        XCTAssertEqual(action(refused(ladder[2]), verdict: spent, runway: nil), .keepPlaying)
+        // Ten seconds of film last five at double speed.
+        XCTAssertEqual(action(refused(ladder[2]), verdict: spent, runway: 15, rate: 2), .reopen(ladder[2]))
+    }
+
+    func testAFreshMeasurementPicksTheRungAgainAndAFittingOneEndsTheNeed() {
+        // 40 MB in 37 s is 8.6 Mb/s: the 7.5 Mb/s rung fits, whatever lower
+        // rung the last ask had come down to.
+        let slow = pressureVerdict(transfer: body(bodySeconds: 37, candidate: current.id), runway: 8, pressureOnly: false)
+        XCTAssertEqual(action(refused(ladder[4]), verdict: slow, runway: 8), .reopen(ladder[2]))
+        let fast = pressureVerdict(transfer: body(bodySeconds: 5, candidate: current.id), runway: 8,
+                                   pressureOnly: false, nowMs: 1_000)
+        XCTAssertEqual(action(refused(ladder[2]), verdict: fast, runway: 8), .recovered)
+    }
+
+    func testARefusedStepDownKeepsTheSwitchBudgetAndTheRejectedDecoders() {
+        XCTAssertEqual(action(refused(ladder[2], severe: false), verdict: nil, runway: 5, budget: false), .keepPlaying)
+        XCTAssertEqual(action(refused(ladder[2], severe: true), verdict: nil, runway: 5, budget: false), .reopen(ladder[2]))
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 5, rejected: [ladder[2].id]), .keepPlaying)
+        // A producer that caught up needs no lower rung.
+        XCTAssertEqual(action(refused(ladder[2], cause: .encode, severe: false), verdict: nil, runway: 5), .keepPlaying)
+        XCTAssertEqual(action(refused(ladder[2], cause: .encode, severe: false), verdict: nil, runway: 5, producer: true),
+                       .reopen(ladder[2]))
+    }
+
+    func testARefusedStepDownBelongsToTheExactPresentationThatAsked() {
+        let kept = refused(ladder[2])
+        let other = NSObject()
+        func isCurrent(session: String? = "s", attachment: ObjectIdentifier? = nil, candidate: String? = nil,
+                       epoch: Int = 1, now: Int = 2_000) -> Bool {
+            kept.isCurrent(session: session, attachment: attachment ?? ObjectIdentifier(self),
+                           candidate: candidate ?? current.id, viewerEpoch: epoch, nowMs: now)
+        }
+        XCTAssertTrue(isCurrent())
+        XCTAssertFalse(isCurrent(session: "other"))
+        XCTAssertFalse(isCurrent(attachment: ObjectIdentifier(other)))
+        XCTAssertFalse(isCurrent(candidate: ladder[1].id))
+        XCTAssertFalse(isCurrent(epoch: 2))
+        XCTAssertFalse(isCurrent(now: 301_001))
+    }
+
+    /// The decision above only helps if every way a forced step-down can end
+    /// without a successor reaches it, and a voluntary upgrade never does.
+    func testEveryFailedStepDownIsKeptForTheTickAndForStallRecovery() throws {
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/PlayerController.swift"), encoding: .utf8)
+        func section(_ from: String, _ to: String) throws -> Substring {
+            let start = try XCTUnwrap(source.range(of: from))
+            let end = try XCTUnwrap(source.range(of: to, range: start.upperBound..<source.endIndex))
+            return source[start.lowerBound..<end.lowerBound]
+        }
+        let tick = try section("private func tickDisplayAwareAuto(", "private func stepDownAsk(")
+        XCTAssertTrue(tick.contains("autoStepDownAsk = pressure ? stepDownAsk("))
+        XCTAssertTrue(tick.contains("reopenForRefusedStepDown(current: current"))
+        XCTAssertTrue(try XCTUnwrap(tick.range(of: "if !offered {")
+            .map { tick[$0.upperBound...] }).contains("self.keepRefusedStepDown()"))
+        let abandoned = try section("func notePreparedSuccessorAbandoned(", "if reason == .failed {\n            let itemError")
+        XCTAssertTrue(abandoned.contains("if reason == .failed { keepRefusedStepDown() }"))
+        let stall = try section("private func selectAutoStallRecoveryCandidate(", "private func selectAutoStallCandidateFromEvidence(")
+        XCTAssertTrue(stall.contains("currentRefusedStepDown(now: now)"))
+    }
+
     func testTwoMildBodiesStayUrgentForAsLongAsTheLastOneTookToArrive() {
         let item = NSObject()
         let owner = AutoTransferPressureOwner(item: ObjectIdentifier(item), attempt: "attempt", viewerEpoch: 1,
