@@ -3,10 +3,15 @@ package tv.plurx.app.livetv
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -24,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Info
@@ -85,6 +91,7 @@ import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.LocalLiveTvSwitcher
 import tv.plurx.app.ui.components.MarqueeFocusEdge
 import tv.plurx.app.ui.components.RequestInitialFocus
+import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.encoreCovered
 import tv.plurx.app.ui.encoreDuration
 import tv.plurx.app.ui.encoreFocusFill
@@ -294,6 +301,8 @@ internal fun EncoreChannelRow(
     thumbnail: (@Composable () -> Unit)? = null,
     /** A television's row with what is left at the end of the programme's line. */
     leftBesideProgramme: Boolean = false,
+    /** What holding a finger on the row opens. */
+    onLongPress: (() -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = if (couch) MaterialTheme.shapes.small else MaterialTheme.shapes.large
@@ -307,7 +316,10 @@ internal fun EncoreChannelRow(
                 border = if (couch) Outline else null,
             )
             .clip(shape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onSelect)
+            .then(
+                if (onLongPress == null) Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onSelect)
+                else Modifier.combinedClickable(enabled = enabled, role = Role.Button, onLongClickLabel = "More", onLongClick = onLongPress, onClick = onSelect),
+            )
             .alpha(if (enabled) 1f else 0.6f)
             .heightIn(min = if (couch) 56.dp else 64.dp)
             .padding(
@@ -323,7 +335,7 @@ internal fun EncoreChannelRow(
             number, color = if (watching && !couch) encoreInk(focused, Accent) else quiet, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1,
             style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"), modifier = Modifier.width(if (couch) 37.dp else 36.dp),
         )
-        thumbnail?.let { Box(Modifier.size(31.dp, 46.dp).clip(RoundedCornerShape(4.dp))) { it() } }
+        thumbnail?.let { Box(Modifier.size(if (couch) 31.dp else 36.dp, if (couch) 46.dp else 54.dp).clip(RoundedCornerShape(4.dp))) { it() } }
         logo?.let {
             LiveTvStationChip(
                 name = name.take(5), logo = it, width = 44.dp, height = 28.dp, style = LiveTvTypography.current().badge,
@@ -530,8 +542,15 @@ internal fun EncoreGuideTile(
 /** What is open over the picture in full screen. */
 internal enum class EncoreOverlayPanel { Guide, More }
 
-/** One control over the picture. [key] is its name to a companion remote, which is not offered it without [remote]. */
-internal class EncoreOverlayAction(val key: String, val label: String, val icon: ImageVector, val remote: Boolean = true, val act: () -> Unit)
+/**
+ * One control over the picture. [key] is its name to a companion remote, which
+ * is not offered it without [remote]. Under a finger one may be a [round] mark
+ * without words, [filled] white, or the first of those at the [end] of the row.
+ */
+internal class EncoreOverlayAction(
+    val key: String, val label: String, val icon: ImageVector, val remote: Boolean = true,
+    val round: Boolean = false, val filled: Boolean = false, val end: Boolean = false, val act: () -> Unit,
+)
 
 /** Live TV's controls over its picture. */
 @Composable
@@ -599,6 +618,8 @@ internal fun EncorePictureOverlay(
     onDismissMore: () -> Unit,
     /** Where the programme is, said over the bar when Up reaches it. Null keeps the bar out of reach. */
     place: String? = null,
+    /** Under a finger, what is on stands at the top beside this way back, with what follows across from it. */
+    onBack: (() -> Unit)? = null,
 ) {
     val controls = remember { mutableMapOf<String, FocusRequester>() }
     fun focusOf(key: String) = controls.getOrPut(key) { FocusRequester() }
@@ -623,12 +644,13 @@ internal fun EncorePictureOverlay(
             return@Box
         }
         RemoteOrder(if (panel == null) actions.filter { it.remote }.map { "live-overlay:${it.key}" } else emptyList())
+        if (onBack != null) EncoreOverlayHeading(onBack, title, status, facts, airing.next)
         Column(
             Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = edge).padding(bottom = bottom),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp), content = status)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            if (onBack == null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp), content = status)
+            if (onBack == null) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(
                     title,
                     color = Color.White, fontSize = 30.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -654,18 +676,28 @@ internal fun EncorePictureOverlay(
             val buttons: @Composable () -> Unit = {
                 actions.forEach { action ->
                     androidx.compose.runtime.key(action.key) {
-                        EncoreButton(
-                            action.label, action.act,
-                            (if (action.remote) Modifier.remoteAction("live-overlay:${action.key}", action.label) { action.act(); RemoteOutcome.Applied } else Modifier)
-                                .focusRequester(focusOf(action.key)),
-                            icon = action.icon, compact = !touch,
-                        )
+                        val at = (if (action.remote) Modifier.remoteAction("live-overlay:${action.key}", action.label) { action.act(); RemoteOutcome.Applied } else Modifier)
+                            .focusRequester(focusOf(action.key))
+                        if (action.round) EncoreRoundControl(action.icon, action.label, action.filled, action.act, at)
+                        else EncoreButton(action.label, action.act, at, icon = action.icon, compact = !touch)
                     }
                 }
             }
             if (touch) FlowRow(
                 Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) { buttons() }
+            ) {
+                if (actions.none { it.end }) buttons()
+                else {
+                    // What stands at the end is pushed there by the space between.
+                    val first = actions.indexOfFirst { it.end }
+                    actions.forEachIndexed { index, action ->
+                        if (index == first) Spacer(Modifier.weight(1f))
+                        val at = Modifier.focusRequester(focusOf(action.key))
+                        if (action.round) EncoreRoundControl(action.icon, action.label, action.filled, action.act, at)
+                        else EncoreButton(action.label, action.act, at, icon = action.icon)
+                    }
+                }
+            }
             else Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 buttons()
                 airing.next?.let { next ->
@@ -678,6 +710,48 @@ internal fun EncorePictureOverlay(
         }
     }
     if (panel == EncoreOverlayPanel.More) EncorePanel("More", listOf(EncorePanelTab("More", more)), onDismissMore)
+}
+
+/** A control that is only its mark, in a circle: white for the one that starts and stops the picture. */
+@Composable
+private fun EncoreRoundControl(icon: ImageVector, label: String, filled: Boolean, act: () -> Unit, modifier: Modifier) {
+    Box(
+        modifier.size(48.dp).clip(CircleShape).background(if (filled) Color.White else Color.Black.copy(alpha = 0.45f))
+            .then(if (filled) Modifier else Modifier.border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape))
+            .clickable(role = Role.Button, onClick = act),
+        contentAlignment = Alignment.Center,
+    ) { Icon(icon, contentDescription = label, tint = if (filled) Color.Black else Color.White, modifier = Modifier.size(22.dp)) }
+}
+
+/** Back, what is on, and what follows it, along the top of a picture under a finger. */
+@Composable
+private fun BoxScope.EncoreOverlayHeading(
+    onBack: () -> Unit,
+    title: String,
+    status: @Composable RowScope.() -> Unit,
+    facts: @Composable RowScope.() -> Unit,
+    next: LiveTvProgramme?,
+) {
+    val scrim = MaterialTheme.colorScheme.scrim
+    Row(
+        Modifier.align(Alignment.TopStart).fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(scrim.copy(alpha = 0.8f), scrim.copy(alpha = 0f))))
+            .windowInsetsPadding(safeDisplayInsets()).padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        EncoreRoundControl(Icons.AutoMirrored.Filled.ArrowBack, "Back", false, onBack, Modifier)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, color = Color.White, fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp), content = status)
+            Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), content = facts)
+        }
+        next?.let {
+            Row(Modifier.padding(top = 4.dp).widthIn(max = 260.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Next ${liveTvTime(it.start)}", color = EncoreOverPicture, fontSize = 13.sp, maxLines = 1)
+                Text(it.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
 }
 
 /** A bar that says where the programme is and cannot be moved: only Down leaves it. */
