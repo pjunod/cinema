@@ -273,6 +273,8 @@ data class AudioStream(
     val default: Boolean = false,
     /** What object audio the server's probe found; null when it does not know. Never read from [title]. */
     val object_audio: String? = null,
+    /** Sent for Shared files. */
+    val sample_rate: Int? = null,
 )
 
 @Serializable

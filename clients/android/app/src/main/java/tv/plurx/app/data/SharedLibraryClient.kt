@@ -61,17 +61,24 @@ internal class SharedLibraryClient private constructor(private val auth: Session
         val allowed = assigned.map { it.library_id }.toSet()
         return decoded.filter { it.library_id in allowed }.map { SharedLibraryRow(SharedLibraryIdentity(first.import_id, first.server_id, first.catalogue_epoch, it.library_id), it.name, first.source_name, it.kind) }
     }
-    suspend fun page(library: SharedLibraryIdentity, parent: SharedPlaybackReference? = null, q: String = "", cursor: String? = null): SharedLibraryPage {
+    suspend fun page(library: SharedLibraryIdentity, parent: SharedPlaybackReference? = null, q: String = "", cursor: String? = null,
+        sort: SharedSort = SharedSort.TITLE, show: SharedShow = SharedShow.ALL): SharedLibraryPage {
         library.validate()
+        // The server orders and filters root lists only, and a watch list is never paged.
+        require(parent == null || (sort == SharedSort.TITLE && show == SharedShow.ALL))
+        require(!show.isWatchList || cursor == null)
         require(q.toByteArray().size <= 512 && q.none { it.code < 32 || it.code == 127 } && (cursor?.toByteArray()?.size ?: 0) <= 4096)
         val path = if (parent != null) {
             parent.validate(); require(library.contains(parent))
             "shared/imports/${parent.import_id}/items/${parent.item_id}/children"
         } else "shared/imports/${library.import_id}/libraries/${library.library_id}/items"
         val query = mutableMapOf("q" to q, "limit" to "60"); if (cursor != null) query["cursor"] = cursor
+        // Defaults stay off the wire: an older server refuses parameters it does not know.
+        if (sort != SharedSort.TITLE) query["sort"] = sort.wire
+        if (show != SharedShow.ALL) query["show"] = show.wire
         val wire = request(path, query)
         wire.getValue("items").jsonArray.forEach { strictItem(it.jsonObject) }
-        val page = json.decodeFromJsonElement<SharedLibraryPage>(wire).also { it.validate(library) }
+        val page = json.decodeFromJsonElement<SharedLibraryPage>(wire).also { it.validate(library, show) }
         requireCurrent(); return page.copy(items = page.items.map { it.copy(artworkSubject = artworkSubject(it)) })
     }
     suspend fun detail(reference: SharedPlaybackReference): SharedLibraryDetail {
