@@ -104,7 +104,8 @@ struct SharedLibraryItem: Decodable, Identifiable {
         artworkSubject = subject
     }
     var id: String { [reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId].joined(separator: "|") }
-    var hasChildren: Bool { ["series", "season", "album", "artist", "collection"].contains(kind) }
+    /// The server calls a series "show".
+    var hasChildren: Bool { ["show", "series", "season", "album", "artist", "collection"].contains(kind) }
     func validate(in library: SharedLibraryIdentity) throws {
         try reference.validate()
         guard source == "shared", library.contains(reference), title.utf8.count <= 512, genres.count <= 64,

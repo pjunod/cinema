@@ -231,6 +231,15 @@ final class SharedLibraryTests: XCTestCase {
         try browse.append(page, requestedCursor: nil, library: first)
         XCTAssertEqual(browse.total, 41); XCTAssertEqual(browse.offeredSorts, SharedLibrarySort.allCases)
     }
+    func testAShowOffersItsSeasons() async throws {
+        SharedBrowseHTTP.respond = { _ in
+            (200, self.pageReply(try ["show", "season", "movie", "episode"].enumerated().map { index, kind in
+                var row = try self.wireItem(self.first, id: String(index + 1)); row["kind"] = kind; return row
+            }))
+        }
+        let page = try await client().page(first)
+        XCTAssertEqual(page.items.map(\.hasChildren), [true, true, false, false])
+    }
     func testOldServerPageWithoutTheNewFieldsStillDecodes() async throws {
         SharedBrowseHTTP.respond = { _ in (200, self.pageReply([try self.wireItem(self.first)])) }
         let api = try client()
