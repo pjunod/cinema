@@ -50,6 +50,9 @@ pub struct CustodyJournal {
     sender: mpsc::SyncSender<Work>,
     book: Arc<Mutex<Book>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    // Shared with the worker's storage, which reads it inside each prepare.
+    #[cfg(target_os = "linux")]
+    live_extinct_copies: LiveExtinctCopies,
     #[cfg(target_os = "linux")]
     recovery_candidates: Mutex<
         Vec<(
@@ -331,6 +334,8 @@ impl CustodyJournal {
             operations: BTreeMap::new(),
         }));
         let worker_book = book.clone();
+        #[cfg(target_os = "linux")]
+        let live_extinct_copies = storage.live_extinct_copies.clone();
         let daemon_lock = options.daemon_lock.0;
         let worker = std::thread::Builder::new()
             .name("resource-custody".into())
@@ -353,6 +358,8 @@ impl CustodyJournal {
                 sender,
                 book,
                 worker: Some(worker),
+                #[cfg(target_os = "linux")]
+                live_extinct_copies,
                 #[cfg(target_os = "linux")]
                 recovery_candidates: Mutex::new(recovery_candidates),
                 #[cfg(target_os = "linux")]
@@ -381,6 +388,19 @@ impl CustodyJournal {
             .map(|mut candidates| std::mem::take(&mut *candidates))
             .unwrap_or_default()
     }
+    /// Record that this obligation's rolling-copy process tree is extinct, for
+    /// admission only: the row keeps full R, and nothing settles or refunds.
+    /// The caller must hold the proof `joined_copy_extinct` establishes, and
+    /// must record it BEFORE the ledger stops counting the copy, so a producer
+    /// the ledger admits always finds the same fact here. `false` means it was
+    /// not recorded, and the ledger must keep counting the copy.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_live_extinct_copy(&self, handle: &ObligationHandle) -> bool {
+        handle.journal_id == self.journal_id
+            && handle.owner_id == self.owner_id
+            && self.live_extinct_copies.record(handle.obligation_id)
+    }
+
     /// Whether every process of this earlier daemon instance has ended.
     #[cfg(target_os = "linux")]
     pub(crate) fn previous_instance_exited(&self, instance: Uuid) -> bool {
@@ -1181,6 +1201,11 @@ fn run(
         }
         e.bind(operation.operation.id, affected)
     });
+    if let Ok(OperationResult::Changed(ack)) = &result {
+        if ack.phase == Phase::Settled {
+            storage.live_extinct_copies.settled(ack.obligation_id);
+        }
+    }
     operation.result = Some(result.clone());
     operation.queued = false;
     result
