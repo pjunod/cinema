@@ -11428,16 +11428,6 @@ source_anchor = ".focusScope(ruleOptionsFocus)"
 test = "clients/apple/UITests/TVDvrNavigationTests.swift"
 test_anchor = "func testRecordingDetailsRuleConfirmationAndManualChannelReturn() throws"
 
-# A press waiting when a cover finishes opening left focus on the page behind.
-[[fixes]]
-id = "apple.tvos-cover-reclaims-focus-from-the-page"
-commits = ["f21e6d88b44f73ef2796dde465f4c0c313897833"]
-supplements = "apple.tvos-dvr-rule-options-native-focus"
-source = "clients/apple/Sources/RemoteNavigationViews.swift"
-source_anchor = "page.setNeedsFocusUpdate()"
-test = "clients/apple/UITests/TVDvrNavigationTests.swift"
-test_anchor = "func testRuleOptionsTakeFocusFromAPressMadeWhileTheyOpen() throws"
-
 [[fixes]]
 id = "android.prepared-seek-presented-quality"
 commits = ["b6f3fe3f86b346fb28e140a33c535cc3465ff746"]
