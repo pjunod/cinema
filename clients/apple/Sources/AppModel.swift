@@ -1931,7 +1931,9 @@ final class AppModel: ObservableObject {
     /// the first deliverable file of those details (the next episode, which
     /// inherits nothing from the episode that ended).
     /// `fromStart` ignores this server's saved position, for Start over.
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    /// `continuing` starts again where a playback that dropped out was, with
+    /// the choices the viewer had made in it.
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, continuing: SharedPlaybackContinuation? = nil, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
             let catalogue = try SharedLibraryClient()
@@ -1946,11 +1948,14 @@ final class AppModel: ObservableObject {
             let context = try await PlaybackFileContext.authenticatedDetail(reference: reference, fileId: fileId)
             guard !Task.isCancelled, current?() ?? true, context.lifecycleGeneration == detail.lifecycleGeneration else { throw APIError.badURL }
             let client = try SharedDecisionClient()
-            let result = try await client.decision(context: context, quality: playbackQuality, displayPeak: hdrDisplayPeak)
+            let kept = continuing.flatMap { $0.applies(to: context) ? $0 : nil }
+            let quality = kept?.quality ?? playbackQuality
+            let result = try await client.decision(context: context, selection: kept?.selection ?? .none, quality: quality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
-            let position = fromStart ? 0 : (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
+            let position = fromStart ? 0 : continuing.map { Int64($0.positionMs) } ?? (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
             let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
-            return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: playbackQuality)
+            return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: quality,
+                                               audioIndex: kept?.audioIndex, subtitleIndex: kept?.subtitleIndex)
         } catch { noteAuthFailure(error); throw error }
     }
 

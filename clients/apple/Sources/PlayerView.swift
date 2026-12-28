@@ -1073,15 +1073,7 @@ struct PlayerView: View {
                         // A bottom scrim so white chrome reads over a bright
                         // picture without boxing each label.
                         .background(alignment: .bottom) {
-                            LinearGradient(
-                                colors: [.clear, .black.opacity(0.55), .black.opacity(0.85)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .frame(height: 560)
-                            .ignoresSafeArea()
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
+                            PlayerControlsScrim()
                         }
                         #endif
                         .transition(.opacity)
@@ -3165,7 +3157,7 @@ struct PlayerView: View {
         return parts.joined(separator: "  ")
     }
 
-    fileprivate static func languageName(_ code: String?) -> String? {
+    static func languageName(_ code: String?) -> String? {
         guard let code else { return nil }
         let names = [
             "eng": "English", "en": "English", "jpn": "Japanese", "ja": "Japanese",
@@ -3489,13 +3481,11 @@ private struct PlayerChrome: View {
     }
 
     private func playbackTimeLabel(_ milliseconds: Int, remaining: Bool = false) -> some View {
-        Text(remaining ? "-" + formatTime(milliseconds) : formatTime(milliseconds))
-            .fixedSize()
-            #if os(tvOS)
-            .font(.system(size: TVPlayerChromeMetrics.timeFontSize, weight: .semibold).monospacedDigit())
-            .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.6), radius: 6)
-            #endif
+        #if os(tvOS)
+        PlayerTVTime(milliseconds: milliseconds, remaining: remaining)
+        #else
+        Text(remaining ? "-" + formatTime(milliseconds) : formatTime(milliseconds)).fixedSize()
+        #endif
     }
 
     #if os(tvOS)
@@ -3506,28 +3496,10 @@ private struct PlayerChrome: View {
     }
 
     private var marqueePlaybackHeader: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(headingText.title)
-                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
-                .foregroundColor(.white)
-                .lineLimit(1)
-            if let line = headingText.line {
-                Text(line)
-                    .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
-                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
-                    .lineLimit(1)
-            }
-            HStack(alignment: .top, spacing: 12) {
-                playbackFacts
-                MarqueePlaybackMethodBadge(method: .classify(controller.methodLabel))
-            }
-            .padding(.top, 10)
+        MarqueePlayerHeader(title: headingText.title, line: headingText.line, bottom: $marqueeHeaderBottom) {
+            playbackFacts
+            MarqueePlaybackMethodBadge(method: .classify(controller.methodLabel))
         }
-        .frame(maxWidth: 1_400, alignment: .leading)
-        // The scrim's solid band ends just below this edge.
-        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { marqueeHeaderBottom = $0 }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("marquee-player-header")
     }
 
     /// Ten-foot header: the title, the show / episode line, and the quality
@@ -3767,33 +3739,9 @@ private struct PlayerChrome: View {
     }
 
     private var touchProgressSlider: some View {
-        Slider(
-            value: Binding(
-                get: { isScrubbing ? scrubMs : Double(controller.currentMs) },
-                set: { scrubMs = $0 }
-            ),
-            in: 0...Double(controller.knownDurationMs),
-            onEditingChanged: { editing in
-                if editing {
-                    scrubMs = Double(controller.currentMs)
-                    isScrubbing = true
-                } else {
-                    // Seek first: it publishes the target into
-                    // `controller.currentMs` synchronously, so the binding's
-                    // fallback never flashes the pre-scrub position.
-                    controller.seek(toMs: Int(scrubMs))
-                    isScrubbing = false
-                }
-            }
-        )
-        .tint(Palette.accent)
-        .overlay {
-            if isScrubbing {
-                // The system slider's thumb stops half its width from each end.
-                ScrubPreviewTip(previews: controller.scrubPreviews, positionMs: Int(scrubMs),
-                                durationMs: controller.knownDurationMs, knobInset: 14)
-            }
-        }
+        PlayerTouchTimeline(positionMs: controller.currentMs, durationMs: controller.knownDurationMs,
+                            previews: controller.scrubPreviews, isScrubbing: $isScrubbing, scrubMs: $scrubMs,
+                            seek: controller.seek(toMs:))
     }
     #endif
 
@@ -3852,15 +3800,13 @@ private struct PlayerChrome: View {
     private var skipForward30Button: some View { transportButton(.forward30) }
 
     private func transportButton(_ action: PlayerTransportButton.Action) -> PlayerTransportButton {
+        let toggle = { controller.togglePlayPause(); revealControls() }
+        let skip = { (seconds: Double) in controller.skip(seconds: seconds); revealControls() }
         #if os(tvOS)
-        PlayerTransportButton(
-            action: action,
-            controller: controller,
-            revealControls: revealControls,
-            focus: $focusedControl
-        )
+        return PlayerTransportButton(action: action, isPlaying: controller.isPlaying, togglePlay: toggle, skip: skip,
+                                     focus: $focusedControl)
         #else
-        PlayerTransportButton(action: action, controller: controller, revealControls: revealControls)
+        return PlayerTransportButton(action: action, isPlaying: controller.isPlaying, togglePlay: toggle, skip: skip)
         #endif
     }
 
@@ -3987,83 +3933,10 @@ private struct PlayerChrome: View {
         return controller.selectedHeight.map { "\($0)p" } ?? "Auto"
     }
 
-    /// SwiftUI's Slider is unavailable on tvOS. This focusable bar previews
-    /// Left/Right without seeking, commits with Select, and cancels with Menu.
-    /// Up reaches the marker row and Down restores the transport row. This uses
-    /// a native Button supplied by the remote adapter with a label-only style,
-    /// so Select activates reliably without a large pressed/focus surround.
     private var tvTimeline: some View {
-        GeometryReader { geometry in
-            let playedFraction = controller.knownDurationMs > 0
-                ? min(max(Double(controller.currentMs) / Double(controller.knownDurationMs), 0), 1)
-                : 0
-            let previewFraction = controller.knownDurationMs > 0
-                ? min(max(Double(pendingMs ?? controller.currentMs) / Double(controller.knownDurationMs), 0), 1)
-                : 0
-            let focused = focusedControl == .progress
-            let barHeight = focused
-                ? TVPlayerChromeMetrics.focusedTimelineHeight
-                : TVPlayerChromeMetrics.timelineHeight
-            let knobX = geometry.size.width * (pendingMs == nil ? playedFraction : previewFraction)
-            ZStack(alignment: .leading) {
-                Group {
-                    Capsule().fill(.white.opacity(0.3))
-                    if pendingMs != nil {
-                        Capsule()
-                            .fill(.white.opacity(0.55))
-                            .frame(width: geometry.size.width * previewFraction)
-                    }
-                    Capsule()
-                        .fill(encore ? Palette.accent : .white)
-                        .frame(width: geometry.size.width * playedFraction)
-                }
-                .frame(height: barHeight)
-                .shadow(color: .white.opacity(focused ? 0.35 : 0), radius: 10)
-                if focused {
-                    ZStack {
-                        Circle()
-                            .fill(.white.opacity(0.28))
-                            .frame(
-                                width: TVPlayerChromeMetrics.knobHaloSize,
-                                height: TVPlayerChromeMetrics.knobHaloSize
-                            )
-                        Circle()
-                            .fill(.white)
-                            .frame(
-                                width: TVPlayerChromeMetrics.knobSize,
-                                height: TVPlayerChromeMetrics.knobSize
-                            )
-                            .shadow(color: .white.opacity(0.6), radius: 12)
-                    }
-                    .position(x: knobX, y: geometry.size.height / 2)
-                    .allowsHitTesting(false)
-                }
-            }
-            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
-            .animation(.easeOut(duration: 0.14), value: focused)
-        }
-        .overlay {
-            if let pendingMs {
-                ScrubPreviewTip(previews: controller.scrubPreviews, positionMs: pendingMs,
-                                durationMs: controller.knownDurationMs)
-            }
-        }
-        // Tall enough for the focused knob so focusing never moves the row.
-        .frame(height: TVPlayerChromeMetrics.knobHaloSize)
-        .contentShape(Rectangle())
-        .playerRemoteAdapter(
-            .timeline,
-            state: inputState,
-            apply: applyPlayerInputOutcome,
-            timelineHold: timelineHold
-        )
-        .focused($focusedControl, equals: .progress)
-        .remoteControl("player:timeline", label: "Playback position") {
-            _ = applyPlayerInputOutcome(PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: .select), .select)
-        }
-        .accessibilityLabel("Playback position")
-        .accessibilityValue(pendingMs == nil ? "Timeline" : "Previewing \(formatTime(pendingMs!))")
-        .accessibilityHint("Left or right previews. Select commits. Menu cancels.")
+        PlayerTVTimeline(positionMs: controller.currentMs, pendingMs: pendingMs, durationMs: controller.knownDurationMs,
+                         previews: controller.scrubPreviews, focusedControl: $focusedControl, timelineHold: timelineHold,
+                         inputState: inputState, applyPlayerInputOutcome: applyPlayerInputOutcome)
     }
     #endif
 
@@ -4147,15 +4020,199 @@ private struct PassedByAddress {
 }
 #endif
 
+#if os(tvOS)
+/// SwiftUI's Slider is unavailable on tvOS. This focusable bar previews
+/// Left/Right without seeking, commits with Select, and cancels with Menu.
+/// Up reaches the marker row and Down restores the transport row. This uses
+/// a native Button supplied by the remote adapter with a label-only style,
+/// so Select activates reliably without a large pressed/focus surround.
+struct PlayerTVTimeline: View {
+    let positionMs: Int
+    /// The previewed position, while one is pending.
+    let pendingMs: Int?
+    let durationMs: Int
+    let previews: ScrubPreviews
+    @FocusState.Binding var focusedControl: PlayerControl?
+    let timelineHold: PlayerTimelineHoldRepeater
+    let inputState: () -> PlayerInputState
+    let applyPlayerInputOutcome: (PlayerInputOutcome, PlayerContractInput) -> Bool
+    @Environment(\.encoreLayout) private var encore
+
+    var body: some View {
+        GeometryReader { geometry in
+            let playedFraction = durationMs > 0
+                ? min(max(Double(positionMs) / Double(durationMs), 0), 1)
+                : 0
+            let previewFraction = durationMs > 0
+                ? min(max(Double(pendingMs ?? positionMs) / Double(durationMs), 0), 1)
+                : 0
+            let focused = focusedControl == .progress
+            let barHeight = focused
+                ? TVPlayerChromeMetrics.focusedTimelineHeight
+                : TVPlayerChromeMetrics.timelineHeight
+            let knobX = geometry.size.width * (pendingMs == nil ? playedFraction : previewFraction)
+            ZStack(alignment: .leading) {
+                Group {
+                    Capsule().fill(.white.opacity(0.3))
+                    if pendingMs != nil {
+                        Capsule()
+                            .fill(.white.opacity(0.55))
+                            .frame(width: geometry.size.width * previewFraction)
+                    }
+                    Capsule()
+                        .fill(encore ? Palette.accent : .white)
+                        .frame(width: geometry.size.width * playedFraction)
+                }
+                .frame(height: barHeight)
+                .shadow(color: .white.opacity(focused ? 0.35 : 0), radius: 10)
+                if focused {
+                    ZStack {
+                        Circle()
+                            .fill(.white.opacity(0.28))
+                            .frame(
+                                width: TVPlayerChromeMetrics.knobHaloSize,
+                                height: TVPlayerChromeMetrics.knobHaloSize
+                            )
+                        Circle()
+                            .fill(.white)
+                            .frame(
+                                width: TVPlayerChromeMetrics.knobSize,
+                                height: TVPlayerChromeMetrics.knobSize
+                            )
+                            .shadow(color: .white.opacity(0.6), radius: 12)
+                    }
+                    .position(x: knobX, y: geometry.size.height / 2)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+            .animation(.easeOut(duration: 0.14), value: focused)
+        }
+        .overlay {
+            if let pendingMs {
+                ScrubPreviewTip(previews: previews, positionMs: pendingMs,
+                                durationMs: durationMs)
+            }
+        }
+        // Tall enough for the focused knob so focusing never moves the row.
+        .frame(height: TVPlayerChromeMetrics.knobHaloSize)
+        .contentShape(Rectangle())
+        .playerRemoteAdapter(
+            .timeline,
+            state: inputState,
+            apply: applyPlayerInputOutcome,
+            timelineHold: timelineHold
+        )
+        .focused($focusedControl, equals: .progress)
+        .remoteControl("player:timeline", label: "Playback position") {
+            _ = applyPlayerInputOutcome(PlayerInputRouting.route(surface: .tenFoot, state: inputState(), input: .select), .select)
+        }
+        .accessibilityLabel("Playback position")
+        .accessibilityValue(pendingMs == nil ? "Timeline" : "Previewing \(formatTime(pendingMs!))")
+        .accessibilityHint("Left or right previews. Select commits. Menu cancels.")
+    }
+}
+
+/// The title, its line and its pills, top-leading over the picture.
+struct MarqueePlayerHeader<Facts: View>: View {
+    let title: String
+    let line: String?
+    /// Where the scrim's solid band ends: just below this header.
+    @Binding var bottom: CGFloat
+    @ViewBuilder let facts: Facts
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            if let line {
+                Text(line)
+                    .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
+                    .foregroundStyle(.white.opacity(TVPlayerChromeMetrics.subtitleOpacity))
+                    .lineLimit(1)
+            }
+            HStack(alignment: .top, spacing: 12) { facts }
+                .padding(.top, 10)
+        }
+        .frame(maxWidth: 1_400, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxY } action: { bottom = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("marquee-player-header")
+    }
+}
+
+/// Lets white chrome read over a bright picture without boxing each label.
+struct PlayerControlsScrim: View {
+    var body: some View {
+        LinearGradient(colors: [.clear, .black.opacity(0.55), .black.opacity(0.85)], startPoint: .top, endPoint: .bottom)
+            .frame(height: 560)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The time at either end of the bar.
+struct PlayerTVTime: View {
+    let milliseconds: Int
+    var remaining = false
+    var body: some View {
+        Text((remaining ? "-" : "") + formatTime(milliseconds))
+            .fixedSize()
+            .font(.system(size: TVPlayerChromeMetrics.timeFontSize, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.6), radius: 6)
+    }
+}
+#else
+/// The system slider over a film's length. It seeks when the finger lifts.
+struct PlayerTouchTimeline: View {
+    let positionMs: Int
+    let durationMs: Int
+    let previews: ScrubPreviews
+    @Binding var isScrubbing: Bool
+    @Binding var scrubMs: Double
+    let seek: (Int) -> Void
+
+    var body: some View {
+        Slider(
+            value: Binding(get: { isScrubbing ? scrubMs : Double(positionMs) }, set: { scrubMs = $0 }),
+            in: 0...Double(durationMs),
+            onEditingChanged: { editing in
+                if editing {
+                    scrubMs = Double(positionMs)
+                    isScrubbing = true
+                } else {
+                    // Seek first: it publishes the target synchronously, so the
+                    // binding's fallback never flashes the pre-scrub position.
+                    seek(Int(scrubMs))
+                    isScrubbing = false
+                }
+            }
+        )
+        .tint(Palette.accent)
+        .overlay {
+            if isScrubbing {
+                // The system slider's thumb stops half its width from each end.
+                ScrubPreviewTip(previews: previews, positionMs: Int(scrubMs), durationMs: durationMs, knobInset: 14)
+            }
+        }
+    }
+}
+#endif
+
 /// The ±10 s, ±30 s and play/pause buttons of the player's transport.
-private struct PlayerTransportButton: View {
+struct PlayerTransportButton: View {
     enum Action {
         case back30, back10, playPause, forward10, forward30
     }
 
     let action: Action
-    @ObservedObject var controller: PlayerController
-    let revealControls: () -> Void
+    let isPlaying: Bool
+    let togglePlay: () -> Void
+    let skip: (Double) -> Void
     #if os(tvOS)
     let focus: FocusState<PlayerControl?>.Binding
     #endif
@@ -4171,32 +4228,30 @@ private struct PlayerTransportButton: View {
 
     private var playPauseButton: some View {
         Button {
-            controller.togglePlayPause()
-            revealControls()
+            togglePlay()
         } label: {
             #if os(tvOS)
             if encore {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill").frame(minWidth: 28)
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill").frame(minWidth: 28)
             } else {
                 TVPlayerControlLabel(
-                    systemImage: controller.isPlaying ? "pause.fill" : "play.fill",
-                    text: controller.isPlaying ? "Pause" : "Play"
+                    systemImage: isPlaying ? "pause.fill" : "play.fill",
+                    text: isPlaying ? "Pause" : "Play"
                 )
             }
             #else
-            Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                 .frame(minWidth: 20)
             #endif
         }
-        .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+        .accessibilityLabel(isPlaying ? "Pause" : "Play")
         .accessibilityIdentifier("player-play-pause")
         #if os(tvOS)
         .modifier(PlayerControlStyle())
         .focusEffectDisabled()
         .focused(focus, equals: .playPause)
-        .remoteControl("player:play", label: controller.isPlaying ? "Pause" : "Play") {
-            controller.togglePlayPause()
-            revealControls()
+        .remoteControl("player:play", label: isPlaying ? "Pause" : "Play") {
+            togglePlay()
         }
         #endif
     }
@@ -4204,8 +4259,7 @@ private struct PlayerTransportButton: View {
     private var seekButton: some View {
         let seek = Self.seek(action)
         return Button {
-            controller.skip(seconds: seek.seconds)
-            revealControls()
+            skip(seek.seconds)
         } label: {
             #if os(tvOS)
             HStack(spacing: 8) {
@@ -4301,7 +4355,7 @@ private struct TVPlayerControlLabel: View {
 
 /// The companion remote opens Encore's More, and Back in the panel returns
 /// focus to it through the same key.
-private struct EncoreMoreControl: ViewModifier {
+struct EncoreMoreControl: ViewModifier {
     let encore: Bool
     let open: () -> Void
     @ViewBuilder func body(content: Content) -> some View {
@@ -4743,10 +4797,12 @@ struct PlaybackWaitPresentation: Equatable {
 struct SharedPlayerView: View {
     let plan: SharedPlaybackPlan
     var requiresExplicitPlay = false
+    /// The other server's name, where the page that opens the player has it.
+    var serverName: String? = nil
     @State private var next: SharedPlaybackPlan?
     var body: some View {
         let current = next ?? plan
-        SharedPlayerSessionView(plan: current, requiresExplicitPlay: next == nil && requiresExplicitPlay) { following in next = following }
+        SharedPlayerSessionView(plan: current, requiresExplicitPlay: next == nil && requiresExplicitPlay, serverName: serverName) { following in next = following }
             .id(current.request.requestId ?? current.request.playbackId)
     }
 }
@@ -4754,6 +4810,7 @@ struct SharedPlayerView: View {
 struct SharedPlayerSessionView: View {
     let plan: SharedPlaybackPlan
     var requiresExplicitPlay = false
+    var serverName: String? = nil
     let playNext: (SharedPlaybackPlan) -> Void
     @StateObject private var controller = SharedPlayerController()
     @EnvironmentObject private var model: AppModel
@@ -4773,6 +4830,11 @@ struct SharedPlayerSessionView: View {
     #endif
     @State private var ended = false
     @State private var findingNext = false
+    /// Encore's Try again: a fresh start of the same title at the kept place.
+    @State private var retry: Task<Void, Never>?
+    @State private var retryFailed = false
+    /// Closed, and on its way out.
+    @State private var leaving = false
     private var remoteScope: String {
         guard let reference = plan.subject.context.reference else { return "restricted" }
         return "playback:shared:" + [reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId, remoteOwner.uuidString].joined(separator: "|")
@@ -4846,7 +4908,75 @@ struct SharedPlayerSessionView: View {
         return true
     }
 
+    private func startOnRequest() {
+        navigation.physicalInput()
+        let identity = navigation.epoch
+        Task { _ = await startOwnedShared(permit: { remotePlayback.owner?.token == remoteOwner && navigation.epoch == identity && navigation.activeScope == remoteScope }) }
+    }
+
+    /// The old session is ended and its place written before the new one is
+    /// asked for. When the other server still does not answer, the same choice
+    /// is offered again.
+    private func tryAgain(at positionMs: Int) {
+        guard retry == nil else { return }
+        if controller.remoteStartAvailable { startOnRequest(); return }
+        guard let reference = plan.subject.context.reference else { return }
+        let from = SharedPlaybackContinuation(after: controller.plan ?? plan, positionMs: positionMs)
+        retry = Task {
+            await controller.stop()
+            let fresh = try? await model.prepareSharedPlayback(reference: reference, fileId: from.fileId, continuing: from)
+            guard !Task.isCancelled else { return }
+            retry = nil
+            if let fresh { playNext(fresh) } else { retryFailed = true }
+        }
+    }
+
+    private func closeEncore() {
+        leaving = true
+        controller.beginStop()
+        dismiss()
+    }
+
+    private var encoreBody: some View {
+        EncoreSharedPlayerScreen(
+            controller: controller, captions: controller.captions, pictureInPicture: sharedPictureInPicture, opened: plan,
+            serverName: serverName, scope: remoteScope, waitsForPlay: requiresExplicitPlay, ended: ended || leaving, findingNext: findingNext,
+            retrying: retry != nil, retryFailed: retryFailed, start: startOnRequest, tryAgain: tryAgain(at:), close: closeEncore)
+    }
+
     var body: some View {
+        Group {
+            if model.layout == .encore { encoreBody } else { sharedBody }
+        }
+        .remoteScope(remoteScope)
+        .background(RemoteOwnedPresentationProbe(navigation: navigation, token: remoteOwner, scope: remoteScope))
+        .sheet(isPresented:$sharedCaptionsPresented) { SharedCaptionReadControls(controller:controller,session:controller.captions) }
+        .onAppear { attachRemoteOwner() }
+        .task {
+            controller.onNaturalEnd = { ended = true }
+            if !requiresExplicitPlay { await controller.start(plan) }
+        }
+        // Owned by this view: closing it cancels the lookup.
+        .task(id: ended) {
+            guard ended, let reference = plan.subject.context.reference else { return }
+            findingNext = true
+            let following = try? await model.prepareSharedNextEpisode(after: reference)
+            findingNext = false
+            guard !Task.isCancelled else { return }
+            if let following { playNext(following) }
+            // As an own title does: nothing follows, so the player goes away.
+            else if model.layout == .encore { dismiss() }
+        }
+        .onDisappear {
+            retry?.cancel()
+            controller.cancelNetworkControl()
+            remotePlayback.detach(remoteOwner); navigation.detachPresentation(remoteOwner)
+            Task { await controller.stop() }
+        }
+    }
+
+    /// The other layouts' shared player.
+    private var sharedBody: some View {
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
             PlayerSurface(player: controller.player, pictureInPicture: sharedPictureInPicture,
@@ -4915,28 +5045,6 @@ struct SharedPlayerSessionView: View {
             sharedChromeVisible = false
         }
         #endif
-        .remoteScope(remoteScope)
-        .background(RemoteOwnedPresentationProbe(navigation: navigation, token: remoteOwner, scope: remoteScope))
-        .sheet(isPresented:$sharedCaptionsPresented) { SharedCaptionReadControls(controller:controller,session:controller.captions) }
-        .onAppear { attachRemoteOwner() }
-        .task {
-            controller.onNaturalEnd = { ended = true }
-            if !requiresExplicitPlay { await controller.start(plan) }
-        }
-        // Owned by this view: closing it cancels the lookup.
-        .task(id: ended) {
-            guard ended, let reference = plan.subject.context.reference else { return }
-            findingNext = true
-            let following = try? await model.prepareSharedNextEpisode(after: reference)
-            findingNext = false
-            guard !Task.isCancelled, let following else { return }
-            playNext(following)
-        }
-        .onDisappear {
-            controller.cancelNetworkControl()
-            remotePlayback.detach(remoteOwner); navigation.detachPresentation(remoteOwner)
-            Task { await controller.stop() }
-        }
     }
 }
 

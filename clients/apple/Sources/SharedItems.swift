@@ -119,6 +119,11 @@ final class SharedItems: @unchecked Sendable {
         locked { ids[reference].flatMap { entries[$0]?.item } }
     }
 
+    /// The library a title belongs to, where any title of it has been seen.
+    func library(containing reference: SharedPlaybackReference) -> SharedLibraryRow? {
+        locked { entries.values.first { $0.link.library.identity.contains(reference) }?.link.library }
+    }
+
     /// `item` with what a watch write on this server answered.
     func setting(_ watch: SharedLibraryWatch, on item: Item) -> Item {
         var item = item
