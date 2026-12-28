@@ -16,6 +16,8 @@ struct EncoreDetailAction: Identifiable {
     var full: String?
     let symbol: String
     var enabled = true
+    /// What a companion remote's Select does, where that is not the same.
+    var remote: (() -> Void)?
     let run: () -> Void
 }
 
@@ -38,13 +40,20 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
     let logo: String?
     let metadata: String
     let pills: [String]
+    /// The other server a shared title comes from, after the pills.
+    var from: String?
     let synopsis: String?
     let artwork: String?
     let poster: String?
     /// A show or a season: its episodes are the page, so the head is short.
     let series: Bool
+    /// The left half of a tablet, with the episodes beside it: a phone's
+    /// arrangement at a tablet's size.
+    var column = false
     let actions: [EncoreDetailAction]
     let selection: EncoreSelectionText?
+    /// Why the title cannot play, above its actions.
+    var problem: EncoreTitleProblem?
     let more: () -> Void
     @ViewBuilder let primary: Primary
     /// Read before pressing Play: errors, a missing file, the cost of the
@@ -62,6 +71,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
     /// has no room for artwork above it.
     private var titleTop: CGFloat {
         if height == .compact { return safeArea.top + 60 }
+        if column { return 312 }
         return max(series ? 176 : 214, safeArea.top + 64)
     }
 
@@ -69,7 +79,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 DetailTitle(title: title, logo: logo, size: TitleLogoSize.compact) {
-                    Text(title).font(.title.bold()).foregroundStyle(Palette.onBg)
+                    Text(title).font(column ? .largeTitle.bold() : .title.bold()).foregroundStyle(Palette.onBg)
                         .lineLimit(3).fixedSize(horizontal: false, vertical: true)
                 }
                 if !metadata.isEmpty {
@@ -77,11 +87,12 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 4)
                 }
-                if !pills.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) { MarqueePillRow(pills: pills, touch: true) }
+                if !pills.isEmpty || from != nil {
+                    ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 12) { marks } }
                         .scrollClipDisabled()
                         .padding(.top, 10)
                 }
+                if let problem { EncoreProblemLine(problem: problem).padding(.top, 16) }
                 primary.padding(.top, 14)
                 if !actions.isEmpty { EncoreDetailButtons(actions: actions).padding(.top, 10) }
                 if let selection { EncoreSelectionLine(selection: selection, boxed: true).padding(.top, 10) }
@@ -110,7 +121,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
                                        .init(color: Palette.bg.opacity(0.62), location: 0.66), .init(color: Palette.bg, location: 1)],
                                startPoint: .top, endPoint: .bottom)
             }
-            .frame(height: series ? 270 : 310)
+            .frame(height: column ? 400 : series ? 270 : 310)
             .padding(.leading, -safeArea.leading).padding(.trailing, -safeArea.trailing)
             .padding(.top, -safeArea.top)
             .accessibilityHidden(true)
@@ -137,6 +148,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
                     if series, let synopsis, !synopsis.isEmpty {
                         EncoreSynopsis(text: synopsis, lines: 2, font: .callout).frame(maxWidth: 620, alignment: .leading).padding(.top, 10)
                     }
+                    if let problem { EncoreProblemLine(problem: problem).padding(.top, 20) }
                     buttons.padding(.top, 20)
                     if let selection { EncoreSelectionLine(selection: selection, boxed: false).padding(.top, 12) }
                     VStack(alignment: .leading, spacing: 8) { notice }.padding(.top, 8)
@@ -172,7 +184,12 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
 
     @ViewBuilder private var facts: some View {
         if !metadata.isEmpty { Text(metadata).font(.callout).foregroundStyle(Palette.muted).lineLimit(1) }
+        marks
+    }
+
+    @ViewBuilder private var marks: some View {
         if !pills.isEmpty { MarqueePillRow(pills: pills, touch: true) }
+        if let from { EncoreFrom(serverName: from) }
     }
 
     /// One line while it fits; a narrow window puts Resume on its own.
@@ -213,7 +230,7 @@ private struct EncoreDetailButton: View {
         .disabled(!action.enabled)
         .accessibilityLabel(action.full ?? action.label)
         .accessibilityIdentifier("detail:" + action.id)
-        .remoteControl("detail:" + action.id, label: action.full ?? action.label, activate: action.run)
+        .remoteControl("detail:" + action.id, label: action.full ?? action.label, activate: action.remote ?? action.run)
     }
 }
 
@@ -399,6 +416,11 @@ struct EncoreSeasonBrowser: View {
     let pick: (Int) -> Void
     let openPicker: () -> Void
     let retry: () -> Void
+    /// Names the season where there is no choice of one.
+    var heading: String?
+    /// The episode the page is about: listed, with nowhere further to go.
+    var current: Int?
+    var thumbnail: CGFloat = 128
 
     /// More than this and the chips become one that opens the list.
     static let chipLimit = 6
@@ -413,7 +435,10 @@ struct EncoreSeasonBrowser: View {
 
     private var phone: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if seasons.count > Self.chipLimit {
+            if let heading {
+                Text(heading).font(style.heading).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
+                    .frame(minHeight: 44).pageMargin()
+            } else if seasons.count > Self.chipLimit {
                 EncoreValueChip(name: "Season", value: season?.title ?? "Choose", action: openPicker)
                     .remoteControl("detail:season", label: "Choose a season", activate: openPicker)
                     .pageMargin()
@@ -422,7 +447,7 @@ struct EncoreSeasonBrowser: View {
                     HStack(spacing: 8) { ForEach(seasons) { chip($0) } }.pageMargin()
                 }
             }
-            EncoreEpisodeList(episodes: episodes, failed: failed, badge: badge, columns: 1, thumbnail: 128, retry: retry)
+            EncoreEpisodeList(episodes: episodes, failed: failed, badge: badge, columns: 1, thumbnail: thumbnail, current: current, retry: retry)
                 .id(selected)
                 .pageMargin()
                 .padding(.top, 8)
@@ -507,6 +532,7 @@ private struct EncoreEpisodeList: View {
     let badge: (Item) -> BingeBadge?
     let columns: Int
     let thumbnail: CGFloat
+    var current: Int?
     let retry: () -> Void
     @State private var unfolded = false
 
@@ -546,7 +572,14 @@ private struct EncoreEpisodeList: View {
         .accessibilityIdentifier("season:watched")
     }
 
-    private func row(_ episode: Item) -> some View {
+    @ViewBuilder private func row(_ episode: Item) -> some View {
+        if episode.id == current {
+            EncoreEpisodeRow(episode: episode, thumbnail: thumbnail, badge: badge(episode))
+                .accessibilityIdentifier("episode-card:\(episode.id)")
+        } else { link(episode) }
+    }
+
+    private func link(_ episode: Item) -> some View {
         let open = { navigation.navigate(to: episode.route) }
         return NavigationLink(value: episode.route) {
             EncoreEpisodeRow(episode: episode, thumbnail: thumbnail, badge: badge(episode))

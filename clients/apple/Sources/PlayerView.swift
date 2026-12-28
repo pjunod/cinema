@@ -4935,7 +4935,8 @@ struct SharedPlayerSessionView: View {
         .onDisappear {
             controller.cancelNetworkControl()
             remotePlayback.detach(remoteOwner); navigation.detachPresentation(remoteOwner)
-            Task { await controller.stop() }
+            // Its last place is saved by the time stop returns.
+            Task { await controller.stop(); await model.sharedPlaybackStopped(plan.subject.context.reference) }
         }
     }
 }

@@ -1018,6 +1018,17 @@ final class AppModel: ObservableObject {
         await loadHome()
     }
 
+    /// A shared title has stopped and its place is saved here: show it on
+    /// every open Encore screen that has the title.
+    func sharedPlaybackStopped(_ reference: SharedPlaybackReference?) async {
+        let generation = authenticationGeneration
+        guard layout == .encore, let reference, let library = SharedItems.shared.card(for: reference)?.shared?.library,
+              let answer = try? await sharedLibraryClient().detail(reference), generation == authenticationGeneration,
+              let fresh = SharedItems.shared.item(answer.item, in: library, watch: answer.watch) else { return }
+        publishTitleChange(fresh)
+        await loadHome()
+    }
+
     /// Add or remove a title from its card. The menu shows the change at once;
     /// a failure puts it back and says why.
     func setOnWatchlist(_ item: Item, listed: Bool) async {
@@ -1931,7 +1942,9 @@ final class AppModel: ObservableObject {
     /// the first deliverable file of those details (the next episode, which
     /// inherits nothing from the episode that ended).
     /// `fromStart` ignores this server's saved position, for Start over.
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    /// `selection` is what the title page chose; with nothing chosen the
+    /// request is the same as without it.
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, selection: PrePlaySelection = .none, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
             let catalogue = try SharedLibraryClient()
@@ -1946,11 +1959,12 @@ final class AppModel: ObservableObject {
             let context = try await PlaybackFileContext.authenticatedDetail(reference: reference, fileId: fileId)
             guard !Task.isCancelled, current?() ?? true, context.lifecycleGeneration == detail.lifecycleGeneration else { throw APIError.badURL }
             let client = try SharedDecisionClient()
-            let result = try await client.decision(context: context, quality: playbackQuality, displayPeak: hdrDisplayPeak)
+            let result = try await client.decision(context: context, selection: selection, quality: playbackQuality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
             let position = fromStart ? 0 : (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
             let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
-            return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: playbackQuality)
+            return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: playbackQuality,
+                                               audioIndex: selection.audioIndex, subtitleIndex: selection.subtitleIndex)
         } catch { noteAuthFailure(error); throw error }
     }
 
