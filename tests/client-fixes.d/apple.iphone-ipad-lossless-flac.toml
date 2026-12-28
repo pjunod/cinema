@@ -1,0 +1,8 @@
+# Only the Apple TV build declared the lossless layouts; iPhone and iPad got lossy sound.
+[[fixes]]
+id = "apple.iphone-ipad-lossless-flac"
+commits = ["635e977d92e154cc6052a632973dac78f5972e5a"]
+source = "clients/apple/Sources/Caps.swift"
+source_anchor = 'tested: ["5.1(side)", "7.1"])'
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testAudioSinkClaimFollowsTheRouteAndNeverClaimsPassthrough()"
