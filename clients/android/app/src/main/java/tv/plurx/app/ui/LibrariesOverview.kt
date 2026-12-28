@@ -38,6 +38,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.VideoLibrary
@@ -314,7 +316,7 @@ private fun OfflineLibraryCard(card: LibraryCardModel, remoteName: String, onRet
                 CountLine(card, MaterialTheme.typography.bodyMedium)
             }
         }
-        EncoreButton("Try again", onRetry, Modifier.remoteAction(remoteName, "Try again") { onRetry(); RemoteOutcome.Applied })
+        EncoreButton("Try again", onRetry, Modifier.fillMaxWidth().remoteAction(remoteName, "Try again") { onRetry(); RemoteOutcome.Applied }, icon = Icons.Filled.Refresh)
     }
 }
 
@@ -462,6 +464,9 @@ private fun TvLibraries(
                         .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.large).border(1.dp, Outline, MaterialTheme.shapes.large).padding(20.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
+                    Box(Modifier.size(44.dp).background(SurfaceHi, androidx.compose.foundation.shape.CircleShape), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Filled.WifiOff, contentDescription = null, tint = Muted)
+                    }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Can't reach $server", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text("Its libraries come back when $server is online again. Your place in every title is kept here.", color = Muted, style = MaterialTheme.typography.bodyMedium)
@@ -475,6 +480,7 @@ private fun TvLibraries(
                             .focusProperties { up = cardFocus.getValue(shown.key) }
                             .onFocusChanged { if (it.hasFocus) inShelf = true }
                             .remoteAction(retryName!!, "Try again") { retry(); RemoteOutcome.Applied },
+                        icon = Icons.Filled.Refresh,
                         primary = true,
                     )
                 }
