@@ -300,6 +300,8 @@ pub(in crate::resource_custody) fn restore(
     plan: &ScratchPlanV3,
     expected: Option<&ScratchStateV3>,
 ) -> Result<BootstrapFold, CustodyError> {
+    #[cfg(test)]
+    HISTORY_REPLAYS.with(|replays| replays.set(replays.get() + 1));
     let retained_json: Option<String> = connection
         .query_row(
             "SELECT custody_json FROM retained_asset_owners WHERE asset_id=?1",
@@ -365,12 +367,18 @@ pub(in crate::resource_custody) fn restore(
     Ok(fold)
 }
 
-/// The fold this worker thread committed last for one non-transferred asset.
-/// It is reused only when its complete state equals the member envelope's
-/// recorded state (same head operation and revision), so any other writer,
-/// rolled-back transaction or transfer falls back to the verified replay.
+/// The fold this worker thread committed last for one asset. It is reused
+/// only when its complete state equals the member envelope's recorded state
+/// (same head operation and revision) under the same transfer row, so any
+/// other writer, rolled-back transaction or new transfer falls back to the
+/// verified replay.
 struct CommittedFold {
     plan: ScratchPlanV3,
+    /// The asset's `retained_asset_owners` document when the fold was
+    /// committed; `None` before a transfer. Finished output is read for as
+    /// long as it is kept, and every read appends to its history, so it needs
+    /// this reuse more than output that is still being produced.
+    custody_json: Option<String>,
     state: ScratchStateV3,
     fold: BootstrapFold,
 }
@@ -382,6 +390,12 @@ thread_local! {
         const { std::cell::RefCell::new(BTreeMap::new()) };
     static STAGED: std::cell::RefCell<Option<(FoldKey, CommittedFold)>> =
         const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+thread_local! {
+    /// How often this thread rebuilt an asset from its whole history.
+    pub(in crate::resource_custody::transaction) static HISTORY_REPLAYS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Start of every journal transaction: nothing staged by an earlier,
@@ -399,6 +413,9 @@ pub(in crate::resource_custody::transaction) fn promote_staged_fold() {
                 committed.remove(&key);
                 return;
             }
+            // A transferred asset's producer can commit nothing more.
+            committed
+                .retain(|other, held| *other == key || held.plan.asset_id != entry.plan.asset_id);
             if committed.len() >= COMMITTED_FOLD_LIMIT && !committed.contains_key(&key) {
                 committed.clear();
             }
@@ -417,19 +434,15 @@ fn restore_for_change(
     member: v2::Id,
     plan: &ScratchPlanV3,
     expected: Option<&ScratchStateV3>,
+    custody_json: Option<&str>,
 ) -> Result<BootstrapFold, CustodyError> {
     let key = (obligation, graph, member);
     let cached = COMMITTED.with(|committed| committed.borrow_mut().remove(&key));
     if let (Some(entry), Some(expected)) = (cached, expected) {
-        let transferred = connection
-            .query_row(
-                "SELECT 1 FROM retained_asset_owners WHERE asset_id=?1",
-                [plan.asset_id.uuid().as_bytes()],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !transferred && entry.plan == *plan && entry.state == *expected {
+        if entry.custody_json.as_deref() == custody_json
+            && entry.plan == *plan
+            && entry.state == *expected
+        {
             return Ok(entry.fold);
         }
     }
@@ -523,16 +536,6 @@ pub(in crate::resource_custody::transaction) fn change_for_obligation(
         None => None,
         _ => return Err(codec::invalid()),
     };
-    let fold = restore_for_change(
-        tx,
-        obligation,
-        graph,
-        change.scratch_member_id,
-        plan,
-        expected,
-    )?
-    .apply(plan, v2::Id::new(operation)?, change)?;
-    let after = fold.state();
     let retained_json: Option<String> = tx
         .query_row(
             "SELECT custody_json FROM retained_asset_owners WHERE asset_id=?1",
@@ -540,8 +543,19 @@ pub(in crate::resource_custody::transaction) fn change_for_obligation(
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(json) = retained_json {
-        let v2::RetainedAssetsDocument::V2(custody) = v2::decode_retained_assets(&json)? else {
+    let fold = restore_for_change(
+        tx,
+        obligation,
+        graph,
+        change.scratch_member_id,
+        plan,
+        expected,
+        retained_json.as_deref(),
+    )?
+    .apply(plan, v2::Id::new(operation)?, change)?;
+    let after = fold.state();
+    if let Some(json) = &retained_json {
+        let v2::RetainedAssetsDocument::V2(custody) = v2::decode_retained_assets(json)? else {
             return Err(codec::invalid());
         };
         if custody.target_obligation_id.uuid() != obligation
@@ -590,6 +604,7 @@ pub(in crate::resource_custody::transaction) fn change_for_obligation(
             (obligation, graph, change.scratch_member_id),
             CommittedFold {
                 plan: plan.clone(),
+                custody_json: retained_json,
                 state: record.after.clone(),
                 fold,
             },
