@@ -99,7 +99,8 @@ final class SharedItems: @unchecked Sendable {
                 poster: path("poster", subject.poster), backdrop: path("backdrop", subject.backdrop),
                 seasonNumber: title.seasonNumber, episodeNumber: title.episodeNumber,
                 runtimeMs: title.presentation?.runtimeMs.map { Int(clamping: $0) }, airDate: title.presentation?.airDate,
-                resolution: title.resolution,
+                // Sent in lists only; a title page's own answer leaves it out.
+                resolution: title.resolution ?? entries[id]?.item.resolution,
                 watch: watch.map(Watch.init) ?? title.watch.map(Watch.init),
                 shared: link
             )

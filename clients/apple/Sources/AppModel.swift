@@ -49,6 +49,12 @@ final class AppModel: ObservableObject {
     /// Libraries tab, so nothing is out of reach meanwhile.
     @Published var hasSharedLibraries: Bool?
     @Published var libraryPreviews: [Int: [Item]] = [:]
+    /// Each library's title count, from the read behind its preview.
+    @Published var libraryTotals: [Int: Int] = [:]
+    /// Other servers' libraries and history, under Encore. See `loadShared`.
+    @Published var sharedServers: [SharedServer] = []
+    @Published var sharedContinue: [Item] = []
+    var sharedBook = SharedShelvesBook()
     @Published var homeLoading = true
     @Published var homeError: String?
     @Published var libraryGrouping: LibraryGrouping
@@ -676,6 +682,7 @@ final class AppModel: ObservableObject {
         authenticationGeneration &+= 1
         // Binge answers belong to one person on one server.
         bingeResetCaches()
+        clearShared()
         homeLoadTask?.cancel()
         homeLoadTask = nil
         homeLoadOwner = nil
@@ -749,6 +756,8 @@ final class AppModel: ObservableObject {
             let featuresResult = try? await loadedFeatures
             guard ownsHomeLoad(owner) else { return }
             if let loaded = featuresResult { features = loaded }
+            // Returns at once: another server never holds up this one.
+            loadShared()
 
             // Prime the category/library shelves after the useful first paint,
             // publishing each page the moment it lands so shelves fill in
@@ -765,6 +774,7 @@ final class AppModel: ObservableObject {
                 guard ownsHomeLoad(owner) else { return }
                 if let page {
                     libraryPreviews[library.id] = page.items ?? []
+                    libraryTotals[library.id] = page.total
                 }
             }
             // Shelves are published incrementally, so a library that has since
@@ -984,6 +994,7 @@ final class AppModel: ObservableObject {
         libraryPreviews = libraryPreviews.mapValues { $0.applyingReaderState(of: changed) }
         watchlist = watchlist.applyingReaderState(of: changed)
         favorites = favorites.applyingReaderState(of: changed)
+        applySharedTitleChange(changed)
         titleChanges.send(changed)
     }
 
@@ -1000,6 +1011,8 @@ final class AppModel: ObservableObject {
                 // Its watch state is kept on this server, which answers with it.
                 let watch = try await sharedLibraryClient().setWatched(shared.reference, watched: watched)
                 fresh = SharedItems.shared.setting(watch, on: item)
+                // Its history is not in the Home load below.
+                loadShared()
             } else {
                 try await setWatched(itemId: item.id, watched: watched)
                 // Saved either way: a failed read only leaves cards to the reload.
@@ -1015,6 +1028,19 @@ final class AppModel: ObservableObject {
         // `loadHome` would only join it.
         await homeLoadTask?.value
         guard generation == authenticationGeneration else { return }
+        await loadHome()
+    }
+
+    /// A shared title has stopped and its place is saved here: show it on
+    /// every open Encore screen that has the title.
+    func sharedPlaybackStopped(_ reference: SharedPlaybackReference?) async {
+        let generation = authenticationGeneration
+        guard layout == .encore, let reference, let library = SharedItems.shared.card(for: reference)?.shared?.library,
+              let answer = try? await sharedLibraryClient().detail(reference), generation == authenticationGeneration,
+              let fresh = SharedItems.shared.item(answer.item, in: library, watch: answer.watch) else { return }
+        // Its history is not in the Home load below.
+        loadShared()
+        publishTitleChange(fresh)
         await loadHome()
     }
 
@@ -1931,9 +1957,11 @@ final class AppModel: ObservableObject {
     /// the first deliverable file of those details (the next episode, which
     /// inherits nothing from the episode that ended).
     /// `fromStart` ignores this server's saved position, for Start over.
+    /// `selection` is what the title page chose; with nothing chosen the
+    /// request is the same as without it.
     /// `continuing` starts again where a playback that dropped out was, with
     /// the choices the viewer had made in it.
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, continuing: SharedPlaybackContinuation? = nil, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, selection: PrePlaySelection = .none, continuing: SharedPlaybackContinuation? = nil, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
             let catalogue = try SharedLibraryClient()
@@ -1950,12 +1978,13 @@ final class AppModel: ObservableObject {
             let client = try SharedDecisionClient()
             let kept = continuing.flatMap { $0.applies(to: context) ? $0 : nil }
             let quality = kept?.quality ?? playbackQuality
-            let result = try await client.decision(context: context, selection: kept?.selection ?? .none, quality: quality, displayPeak: hdrDisplayPeak)
+            let selection = kept?.selection ?? selection
+            let result = try await client.decision(context: context, selection: selection, quality: quality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
             let position = fromStart ? 0 : continuing.map { Int64($0.positionMs) } ?? (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
             let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
             return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: quality,
-                                               audioIndex: kept?.audioIndex, subtitleIndex: kept?.subtitleIndex)
+                                               audioIndex: selection.audioIndex, subtitleIndex: selection.subtitleIndex)
         } catch { noteAuthFailure(error); throw error }
     }
 

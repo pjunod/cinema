@@ -691,11 +691,8 @@ final class SharedLibraryGridState: ObservableObject {
         await fill()
     }
 
-    /// A title marked from its card. The next read brings the server's own.
-    func apply(_ item: Item) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index] = item
-    }
+    /// A title marked or played elsewhere: only its watched state is newer.
+    func apply(_ item: Item) { items = items.applyingReaderState(of: item) }
 
     private func reset() {
         listed = key
@@ -1195,6 +1192,9 @@ struct SharedLibraryDetailView: View {
     @State private var remoteLoadGeneration = UUID()
     @State private var loading = false
     @State private var aboutPresented = false
+    @Environment(\.encoreLayout) private var encoreLayout
+    /// What Encore's page draws, from the same answer.
+    @State private var encore = EncoreSharedTitle.Answer()
     #if os(tvOS)
     @FocusState private var focusedPlayFile: String?
     @State private var playbackFocusOpener: String?
@@ -1214,7 +1214,20 @@ struct SharedLibraryDetailView: View {
     }
     private var hasBackdrop: Bool { detail?.item.artworkSubject?.hasBackdrop == true }
 
-    var body: some View {
+    private var encorePage: some View {
+        EncoreSharedTitle(reference: reference, library: library, scope: detailScope, detail: detail, answer: encore,
+                          startError: encore.problem == nil ? error : nil, busy: loading || preparingRemote,
+                          admission: { start in admission(start) },
+                          prepare: { start in prepareRemote(start) },
+                          play: { start in
+                              guard !loading, !preparingRemote else { return }
+                              remotePreplay = false
+                              Task { await play(start) }
+                          },
+                          reload: { quiet in Task { await load(quiet: quiet) } })
+    }
+
+    private var standardPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 #if os(iOS)
@@ -1257,6 +1270,10 @@ struct SharedLibraryDetailView: View {
             TVReadableInformation(scope: detailScope + ":about", title: detail?.item.title ?? "About", text: detail?.item.overview ?? "")
         }
         #endif
+    }
+
+    var body: some View {
+        Group { if encoreLayout { encorePage } else { standardPage } }
         .onAppear { updateRemoteDetailOrder() }
         .onChange(of: detail?.item.hasChildren) { _, _ in updateRemoteDetailOrder() }
         .onChange(of: detail?.item.overview) { _, _ in updateRemoteDetailOrder() }
@@ -1280,11 +1297,12 @@ struct SharedLibraryDetailView: View {
         // The player owns the whole screen, as it does for a title on this
         // server; a sheet left the page showing behind it.
         .fullScreenCover(isPresented: Binding(get: { playbackPlan != nil }, set: { if !$0 { playbackPlan = nil } }),
-                         onDismiss: { Task { await load() } }) {
+                         onDismiss: { Task { await load(quiet: encoreLayout) } }) {
             if let playbackPlan { SharedPlayerView(plan: playbackPlan, requiresExplicitPlay: remotePreplay).environmentObject(model) }
         }
         #endif
-        .task(id: reference) { await load() }
+        // Runs on every return to the page; Encore keeps what it shows meanwhile.
+        .task(id: reference) { await load(quiet: encoreLayout && detail != nil) }
         .onDisappear { remoteLoadGeneration = UUID(); remoteViewLifetime = UUID(); preparationTask?.cancel(); preparationTask = nil }
     }
 
@@ -1375,7 +1393,7 @@ struct SharedLibraryDetailView: View {
 
     private func playButton(_ file: SharedLibraryFile, detail: SharedLibraryDetail) -> some View {
         let title = SharedLibraryCopy.playTitle(detail.watch, fileDurationMs: file.durationMs)
-        return Button { remotePreplay = false; Task { await play(file.fileId) } } label: {
+        return Button { remotePreplay = false; Task { await play(start(file)) } } label: {
             Label(title, systemImage: "play.fill")
         }
         .sharedPrimaryButton()
@@ -1391,7 +1409,7 @@ struct SharedLibraryDetailView: View {
     @ViewBuilder
     private func startOverButton(_ file: SharedLibraryFile, detail: SharedLibraryDetail) -> some View {
         if SharedLibraryCopy.canResume(detail.watch, fileDurationMs: file.durationMs) {
-            Button { remotePreplay = false; Task { await play(file.fileId, fromStart: true) } } label: {
+            Button { remotePreplay = false; Task { await play(start(file, fromStart: true)) } } label: {
                 Label("Start over", systemImage: "arrow.counterclockwise")
             }
             .sharedActionButton()
@@ -1525,10 +1543,22 @@ struct SharedLibraryDetailView: View {
         }
     }
     #endif
-    private func admission(_ file: SharedLibraryFile) -> RemoteNavigationCoordinator.Outcome? {
-        !preparingRemote && detail?.deliveryStatus == "available" && detail?.files.contains(where: { $0.id == file.id && $0.fileBase == file.fileBase }) == true ? nil : .staleContext
+    private func start(_ file: SharedLibraryFile, fromStart: Bool = false) -> SharedTitleStart {
+        SharedTitleStart(reference: reference, file: file, fromStart: fromStart)
+    }
+    /// The page still offers what a start names: this title's own file, or an
+    /// episode of it, whose file is read when it starts.
+    private func offers(_ start: SharedTitleStart) -> Bool {
+        guard start.reference == reference else { return detail?.item.hasChildren == true }
+        return detail?.deliveryStatus == "available" && detail?.files.contains(where: { $0.id == start.file?.id && $0.fileBase == start.file?.fileBase }) == true
+    }
+    private func admission(_ file: SharedLibraryFile) -> RemoteNavigationCoordinator.Outcome? { admission(start(file)) }
+    private func admission(_ start: SharedTitleStart) -> RemoteNavigationCoordinator.Outcome? {
+        !preparingRemote && offers(start) ? nil : .staleContext
     }
     private func updateRemoteDetailOrder() {
+        // Encore's page orders its own controls.
+        guard !encoreLayout else { return }
         var keys: [String] = []
         if let chosen = selectedFile { keys.append("shared:preplay:" + chosen.id) }
         #if os(tvOS)
@@ -1544,7 +1574,9 @@ struct SharedLibraryDetailView: View {
         aboutPresented = true
     }
     @MainActor
-    private func prepareRemote(_ file: SharedLibraryFile) {
+    private func prepareRemote(_ file: SharedLibraryFile) { prepareRemote(start(file)) }
+    @MainActor
+    private func prepareRemote(_ start: SharedTitleStart) {
         guard !loading, !preparingRemote else { return }
         preparationTask?.cancel()
         let lifetime = remoteViewLifetime
@@ -1553,26 +1585,25 @@ struct SharedLibraryDetailView: View {
         preparingRemote = true
         preparationTask = Task {
             @MainActor func current() -> Bool {
-                !Task.isCancelled && remoteViewLifetime == lifetime && navigation.context == context && navigation.activeScope == scope &&
-                detail?.deliveryStatus == "available" && detail?.files.contains(where: { $0.id == file.id && $0.fileBase == file.fileBase }) == true
+                !Task.isCancelled && remoteViewLifetime == lifetime && navigation.context == context && navigation.activeScope == scope && offers(start)
             }
             do {
-                let plan = try await model.prepareSharedPlayback(reference: reference, fileId: file.fileId, current: current)
+                let plan = try await model.prepareSharedPlayback(reference: start.reference, fileId: start.file?.fileId, fromStart: start.fromStart, selection: start.request, current: current)
                 guard current() else { if remoteViewLifetime == lifetime { preparingRemote = false }; return }
                 remotePreplay = true; playbackPlan = plan; error = nil
             } catch { if current() { self.error = "This title couldn't be prepared. Try again." } }
             if remoteViewLifetime == lifetime { preparingRemote = false }
         }
     }
-    private func play(_ file: String, fromStart: Bool = false) async {
+    private func play(_ start: SharedTitleStart) async {
         let lifetime = remoteViewLifetime, epoch = navigation.epoch
         func current() -> Bool { lifetime == remoteViewLifetime && epoch == navigation.epoch && !Task.isCancelled }
         loading = true; defer { if current() { loading = false } }
         do {
-            let plan = try await model.prepareSharedPlayback(reference: reference, fileId: file, fromStart: fromStart, current: current)
+            let plan = try await model.prepareSharedPlayback(reference: start.reference, fileId: start.file?.fileId, fromStart: start.fromStart, selection: start.request, current: current)
             guard current() else { return }
             #if os(tvOS)
-            playbackFocusOpener = file
+            playbackFocusOpener = start.file?.fileId
             #endif
             playbackPlan = plan; error = nil
         } catch { if current() { self.error = error.localizedDescription } }
@@ -1589,13 +1620,14 @@ struct SharedLibraryDetailView: View {
         if !quiet { loading = true }
         defer { if current() { loading = false } }
         do {
-            let client = try SharedLibraryClient()
+            let client = try model.sharedLibraryClient()
             let result = try await client.detail(reference); try client.requireCurrent(); guard current() else { return }
+            if encoreLayout { encore.read(result, in: library) }
             // The title is ready to play now; the row of others must not
             // hold Play back while it loads.
             detail = result; error = nil; loading = false
             if let playsOnArrival, let file = selectedFile {
-                Task { await play(file.fileId, fromStart: playsOnArrival.fromStart) }
+                Task { await play(start(file, fromStart: playsOnArrival.fromStart)) }
             }
             // Others from the same library, for a title that is not itself
             // inside a series. A failure here leaves the row out.
@@ -1603,7 +1635,12 @@ struct SharedLibraryDetailView: View {
                   let page = try? await client.page(library.identity, limit: 13),
                   (try? client.requireCurrent()) != nil, current() else { return }
             related = Array(page.items.filter { $0.reference != reference }.prefix(12))
-        } catch { guard current() else { return }; self.error = error.localizedDescription }
+            if encoreLayout { encore.related = related.compactMap { SharedItems.shared.item($0, in: library) } }
+        } catch {
+            guard current() else { return }
+            if encoreLayout, encore.keeps(error, quiet: quiet, library: library) { return }
+            self.error = error.localizedDescription
+        }
     }
     /// B's own watched override, then a fresh detail read so the page shows
     /// what B now holds rather than what was asked.

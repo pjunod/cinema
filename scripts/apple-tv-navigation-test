@@ -42,6 +42,8 @@ REQUIRED = [
     "TVPlaybackNavigationTests/testLibraryChannelFutureProgrammeExplainsAvailabilityAndCurrentSelectTunes",
     "TVPlaybackNavigationTests/testSharedLibraryRouteAndBackRestoreActualOpener",
     "TVSharedPlaybackNavigationTests/testSharedPlaybackRevealQualityReportAndBackRetainSession",
+    "TVSharedPlaybackNavigationTests/testEncoreSharedTitleFollowsTheRemoteAndReturnsToItsCard",
+    "TVSharedPlaybackNavigationTests/testEncoreSharedChoiceReachesTheStart",
     "TVPlaybackNavigationTests/testLocalMovieHiddenRevealReportAndBackRetainPlayback",
     "TVPlaybackNavigationTests/testLocalMovieTimelineSelectCommitsForwardAndBackwardPreview",
     "TVPlaybackNavigationTests/testLocalMovieTimelineHoldKeepsPreviewMovingUntilRelease",

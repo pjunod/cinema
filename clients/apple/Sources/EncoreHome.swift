@@ -208,7 +208,7 @@ private struct EncorePadFeature: View {
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .task(id: item.id) {
-            guard detail == nil, let read = try? await model.itemDetail(item.id), !Task.isCancelled else { return }
+            guard !item.isShared, detail == nil, let read = try? await model.itemDetail(item.id), !Task.isCancelled else { return }
             loaded = read
         }
         .accessibilityElement(children: .contain)

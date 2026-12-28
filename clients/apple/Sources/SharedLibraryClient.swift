@@ -141,21 +141,21 @@ struct SharedLibraryClient {
                                             catalogueEpoch: reference.catalogueEpoch, libraryId: reference.libraryId)
         let current = try await detail(reference).item
         guard current.kind == "episode", let season = current.parent else { return nil }
-        let episodes = try await children(of: season, kind: "episode", in: library)
+        let episodes = try await children(of: season, kind: "episode", in: library).map(\.reference)
         guard let at = episodes.firstIndex(of: reference) else { return nil }
         if episodes.indices.contains(at + 1) { return episodes[at + 1] }
         guard let series = try await detail(season).item.parent else { return nil }
-        let seasons = try await children(of: series, kind: "season", in: library)
+        let seasons = try await children(of: series, kind: "season", in: library).map(\.reference)
         guard let index = seasons.firstIndex(of: season), seasons.indices.contains(index + 1) else { return nil }
-        return try await children(of: seasons[index + 1], kind: "episode", in: library).first
+        return try await children(of: seasons[index + 1], kind: "episode", in: library).first?.reference
     }
     /// Every child of one kind, in B's order, at most ten bounded pages.
-    private func children(of parent: SharedPlaybackReference, kind: String, in library: SharedLibraryIdentity) async throws -> [SharedPlaybackReference] {
-        var rows: [SharedPlaybackReference] = [], seen = Set<SharedPlaybackReference>(), cursors = Set<String>()
+    func children(of parent: SharedPlaybackReference, kind: String, in library: SharedLibraryIdentity) async throws -> [SharedLibraryItem] {
+        var rows: [SharedLibraryItem] = [], seen = Set<SharedPlaybackReference>(), cursors = Set<String>()
         var cursor: String?
         for _ in 0..<10 {
             let page = try await self.page(library, parent: parent, cursor: cursor, limit: 200)
-            for item in page.items where item.kind == kind && seen.insert(item.reference).inserted { rows.append(item.reference) }
+            for item in page.items where item.kind == kind && seen.insert(item.reference).inserted { rows.append(item) }
             guard let next = page.nextCursor else { return rows }
             guard cursors.insert(next).inserted else { throw APIError.badURL }
             cursor = next

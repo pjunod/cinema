@@ -405,7 +405,7 @@ struct DetailBreadcrumb: View {
     }
 
     static func destination(for ancestor: Item) -> Route {
-        .item(ancestor.id)
+        ancestor.route
     }
 }
 
@@ -455,16 +455,18 @@ private struct DetailBreadcrumbLinkStyle: ButtonStyle {
     #endif
 }
 
-private extension View {
-    #if os(tvOS)
+#if os(tvOS)
+extension View {
     /// A title page's action: Encore's rounded button, or the other layouts'.
     @ViewBuilder func tvDetailAction(encore: Bool) -> some View {
         if encore {
             buttonStyle(MarqueeTVPillButtonStyle(height: EncoreTVDetailMetrics.buttonHeight, cornerRadius: 12, restingFill: true))
         } else { buttonStyle(TVReadableButtonStyle(prominent: false)) }
     }
-    #endif
+}
+#endif
 
+private extension View {
     @ViewBuilder
     func breadcrumbButtonStyle() -> some View {
         #if os(tvOS)
