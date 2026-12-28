@@ -1221,9 +1221,9 @@ pub(crate) enum BurnSource {
     /// The track has no cues at all, so there is nothing to burn and the
     /// session is built without a subtitle overlay.
     ///
-    /// Only the subtitle-source store can say this — it is what a pass that
-    /// already read every packet learned — and saying it saves reading the
-    /// whole source to publish an empty sidecar, which on file 5208 was 402 s
+    /// The subtitle-source store can say this — it is what a pass that already
+    /// read every packet learned — and so can a cue index whose frame statistic
+    /// is zero. Saying it saves reading the whole source to publish an empty sidecar, which on file 5208 was 402 s
     /// spent to learn nothing.
     Nothing,
 }
@@ -1250,8 +1250,7 @@ pub(crate) async fn ensure_burn_file(
     .await?
     {
         BurnSource::File(file) => Ok(file),
-        // Only the store answers `Nothing`, and it is off here.
-        BurnSource::Nothing => Err("the subtitle store answered a burn that ignores it".into()),
+        BurnSource::Nothing => Err("the track has no cues, so it has no sidecar".into()),
     }
 }
 
@@ -1266,8 +1265,10 @@ pub(crate) async fn ensure_burn_file(
 /// When the source is not MPEG-TS, a current track in the subtitle-source
 /// store stands in for the source read: `kept` derives the same sidecar from
 /// the stored `.sup`, and `empty` answers [`BurnSource::Nothing`] without
-/// extracting at all. Every other state — and a derivation that fails — is
-/// today's extraction, unchanged, inside the same single flight.
+/// extracting at all. Every other state — and a derivation that fails — is an
+/// extraction inside the same single flight: the track's own blocks through
+/// the cue index, then the cluster's copy or queued pass, then a demux of the
+/// whole source.
 ///
 /// `class` is the caller's: a session start that joins the flight for
 /// [`SIDECAR_JOIN_BUDGET`] passes realtime. A flight already running keeps
@@ -1400,6 +1401,20 @@ async fn ensure_burn_source_with(
                 let stored_track = match stored_track {
                     Some(kept) => Some(kept),
                     None => {
+                        // The track's own blocks, before the cluster: taking
+                        // a peer's copy and running the queued pass both hash
+                        // the whole source first, and the extraction below
+                        // demuxes it.
+                        if crate::source_custody::with_request(
+                            cluster_access.foreground_source_request(&file, "subtitle-burn"),
+                            extract_burn_without_demux(&tmp, &file, &source, index, class),
+                        )
+                        .await?
+                        {
+                            #[cfg(test)]
+                            note_burn_route(file.id, "cue-index");
+                            return Ok(());
+                        }
                         match cluster_wait_burn(&cluster_access, &file, index, &source).await? {
                             StoredBurn::Kept(kept) => Some(kept),
                             StoredBurn::Nothing => return Err(EMPTY_BURN_RESULT.to_owned()),
@@ -1525,6 +1540,13 @@ async fn stored_burn_track(
     }
 }
 
+fn burn_codec(file: &MediaFile, index: i64) -> Option<&str> {
+    file.subtitle_streams
+        .iter()
+        .find(|stream| stream.index == index)
+        .map(|stream| stream.codec.as_str())
+}
+
 /// Find or build a burn representation inside the existing detached burn
 /// flight. The held source remains open while a peer copy is bound to this
 /// node, so a replacement at the pathname cannot authorize the wrong inode.
@@ -1547,12 +1569,7 @@ async fn cluster_wait_burn(
     if !jobs.source_queue_enabled().await {
         return Ok(StoredBurn::Extract);
     }
-    let format = match file
-        .subtitle_streams
-        .iter()
-        .find(|stream| stream.index == index)
-        .map(|stream| stream.codec.as_str())
-    {
+    let format = match burn_codec(file, index) {
         Some("ass" | "ssa") => RepresentationFormat::Matroska,
         Some("hdmv_pgs_subtitle") => RepresentationFormat::Sup,
         _ => return Ok(StoredBurn::Extract),
@@ -1846,7 +1863,82 @@ async fn run_burn_derivation(
     Ok(())
 }
 
-/// Today's burn extraction: one full read of the source through the held
+/// The burn sidecar from the track's own blocks, found through the Matroska
+/// cue index. `Ok(false)` means the index cannot answer and nothing was
+/// written.
+///
+/// The subset rebases as the demux does ([`SparseTimeline::Rebased`]), so the
+/// cues land where `-copyts -start_at_zero` puts them. A styled track brings
+/// the source's attachments, because libass draws it with those fonts.
+async fn extract_burn_without_demux(
+    tmp: &Path,
+    file: &MediaFile,
+    source: &crate::fragment_index_cluster::SourceFence,
+    index: i64,
+    class: crate::process_control::ChildClass,
+) -> Result<bool, String> {
+    let attachments = if matches!(burn_codec(file, index), Some("ass" | "ssa")) {
+        SparseAttachments::Copy
+    } else {
+        SparseAttachments::Leave
+    };
+    let sparse = match sparse_subtitle_input(
+        file,
+        &[index],
+        None,
+        SparseTimeline::Rebased,
+        attachments,
+        Some(source.object_version()),
+        crate::process_control::ChildWork::new(class, "burned-subtitle track extraction"),
+        sidecar_directory(tmp),
+    )
+    .await
+    {
+        Ok(Some(sparse)) => sparse,
+        Ok(None) => return Ok(false),
+        // A lost source registration or a failed range read also arrives as
+        // "cancelled". Unless this work really was, the cluster may still
+        // have the track, so it is not the flight's answer.
+        Err(error) => {
+            plurx_core::process::bounded::check_cancellation()
+                .map_err(|error| error.to_string())?;
+            tracing::warn!(
+                file_id = file.id,
+                index,
+                %error,
+                "the cue-indexed burn read did not finish; trying the cluster and the demux"
+            );
+            return Ok(false);
+        }
+    };
+    // Proven, not assumed: the statistic says the track has no frames.
+    if sparse.blocks == 0 {
+        return Err(EMPTY_BURN_RESULT.to_owned());
+    }
+    match run_burn_extraction(tmp, &sparse.handle, &sparse.input_args, index, class, false).await {
+        Ok(()) if source.unchanged().await => Ok(true),
+        Ok(()) => Err("source changed during burn-track extraction".into()),
+        // No thread for the cheap copy means none for the demux either.
+        Err(why) if is_sidecar_pending_error(&why) => {
+            let _ = tokio::fs::remove_file(tmp).await;
+            Err(why)
+        }
+        Err(why) => {
+            plurx_core::process::bounded::check_cancellation()
+                .map_err(|error| error.to_string())?;
+            tracing::warn!(
+                file_id = file.id,
+                index,
+                why,
+                "the cue-indexed burn track did not convert; demuxing the whole source"
+            );
+            let _ = tokio::fs::remove_file(tmp).await;
+            Ok(false)
+        }
+    }
+}
+
+/// The burn extraction that reads the whole source, through the held
 /// descriptor.
 async fn extract_burn_from_source(
     tmp: &Path,
@@ -1854,27 +1946,42 @@ async fn extract_burn_from_source(
     index: i64,
     class: crate::process_control::ChildClass,
 ) -> Result<(), String> {
+    let rebase = ["-copyts".to_owned(), "-start_at_zero".to_owned()];
+    run_burn_extraction(tmp, &source.handle, &rebase, index, class, true).await?;
+    if !source.unchanged().await {
+        return Err("source changed during burn-track extraction".into());
+    }
+    Ok(())
+}
+
+/// The one burn-sidecar command, against the source itself or against its
+/// cue-indexed subset; `input_args` carry the timeline.
+async fn run_burn_extraction(
+    tmp: &Path,
+    handle: &std::fs::File,
+    input_args: &[String],
+    index: i64,
+    class: crate::process_control::ChildClass,
+    original_source: bool,
+) -> Result<(), String> {
     let mut command = tokio::process::Command::new(ffmpeg_bin());
-    crate::ffmpeg::inherit_file_descriptors(&mut command, &[(&source.handle, 3)]);
+    crate::ffmpeg::inherit_file_descriptors(&mut command, &[(handle, 3)]);
     #[cfg(unix)]
     let input = PathBuf::from("/dev/fd/3");
     #[cfg(windows)]
-    let input = crate::ffmpeg::windows_source_path(&source.handle)?;
-    let input_bridge =
-        crate::source_input::SourceInput::open_current_held(&source.handle, "subtitle-burn-demux")
-            .await?;
+    let input = crate::ffmpeg::windows_source_path(handle)?;
+    let input_bridge = if original_source {
+        crate::source_input::SourceInput::open_current_held(handle, "subtitle-burn-demux").await?
+    } else {
+        None
+    };
     let input = input_bridge
         .as_ref()
         .map_or(input, |bridge| PathBuf::from(bridge.url()));
     command
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-copyts",
-            "-start_at_zero",
-            "-i",
-        ])
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(input_args)
+        .arg("-i")
         .arg(&input)
         .args([
             "-map",
@@ -1898,7 +2005,7 @@ async fn extract_burn_from_source(
         .stdin(std::process::Stdio::null());
     #[cfg(windows)]
     if input_bridge.is_none() {
-        crate::ffmpeg::verify_windows_source_path(&source.handle, &input)?;
+        crate::ffmpeg::verify_windows_source_path(handle, &input)?;
     }
     let (status, diagnostics) = on_flight_thread(async {
         crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
@@ -1918,10 +2025,15 @@ async fn extract_burn_from_source(
             diagnostics.trim()
         ));
     }
-    if !source.unchanged().await {
-        return Err("source changed during burn-track extraction".into());
-    }
     Ok(())
+}
+
+/// Whether a subset carries the source's attachments beside its track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparseAttachments {
+    Leave,
+    /// The embedded fonts a styled track is drawn with.
+    Copy,
 }
 
 /// How a subtitle-only subset's timeline relates to the command it feeds.
@@ -1968,11 +2080,16 @@ const SPARSE_DEADLINE: Duration = Duration::from_secs(120);
 /// `scratch` is an existing directory of the caller's cache: the subset is an
 /// unlinked file there, because the system temporary directory is read-only
 /// under the shipped unit.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "One reader for every subtitle consumer; each names its span, timeline and attachments"
+)]
 pub async fn sparse_subtitle_input(
     file: &MediaFile,
     ordinals: &[i64],
     span: Option<(i64, i64)>,
     timeline: SparseTimeline,
+    attachments: SparseAttachments,
     source_version: Option<&str>,
     work: crate::process_control::ChildWork,
     scratch: &Path,
@@ -2034,6 +2151,7 @@ pub async fn sparse_subtitle_input(
         ordinals,
         span,
         timeline,
+        attachments,
         source_version,
         work,
         &cancellation,
@@ -2153,6 +2271,7 @@ async fn sparse_subtitle_input_optional(
     ordinals: &[i64],
     span: Option<(i64, i64)>,
     timeline: SparseTimeline,
+    attachments: SparseAttachments,
     source_version: Option<&str>,
     work: crate::process_control::ChildWork,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -2265,6 +2384,7 @@ async fn sparse_subtitle_input_optional(
             &index,
             &wanted,
             span,
+            attachments == SparseAttachments::Copy,
             deadline,
             &read_cancellation,
         )?;
@@ -3192,6 +3312,7 @@ pub(crate) async fn extract_vtt_window(
         &[index],
         Some((preroll, end)),
         SparseTimeline::Rebased,
+        SparseAttachments::Leave,
         None,
         crate::process_control::ChildWork::realtime("subtitle window for the playhead"),
         sidecar_directory(tmp),
@@ -3563,6 +3684,7 @@ async fn extract_vtt_without_demux(
         &[index],
         None,
         SparseTimeline::Rebased,
+        SparseAttachments::Leave,
         None,
         work,
         sidecar_directory(tmp),
