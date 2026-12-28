@@ -11100,6 +11100,7 @@ extension PlayerController {
     }
 
     private func resetAutoQualityBudgetForViewer() {
+        autoStepDown.reset()
         autoSwitchTimes.removeAll()
         autoLastSwitchMs = nil
         autoUpgradeSinceMs = nil
@@ -11561,7 +11562,7 @@ extension PlayerController {
               let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId }),
               // Decided on the real buffer: a stall with film still loaded is
               // not this step-down's, and must not lower Auto.
-              case .reopen(let next) = refusedStepDownAction(refused, current: current, candidates: candidates, now: now)
+              case .reopen(let next) = refusedStepDownAction(refused, current: current, candidates: candidates, stalled: true, now: now)
         else { return }
         adoptRefusedStepDown(next)
         noteSurfaceLogOnly("auto_quality_recovery:refused_step_down:\(next.id)")
@@ -11573,7 +11574,7 @@ extension PlayerController {
               let cause = autoStepDownFallbackCause(verdict, producerPressure: producerPressure) else { return nil }
         return AutoRefusedStepDown(session: sessionId, attachment: ObjectIdentifier(item),
             incumbentCandidate: current.id, candidate: chosen,
-            cause: cause, severe: verdict.severe, askedAtMs: now)
+            cause: cause, severe: verdict.severe, askedAtMs: now, viewerEpoch: viewerActionEpoch)
     }
 
     private func isCurrentStepDown(_ stepDown: AutoRefusedStepDown, now: Int) -> Bool {
@@ -11594,7 +11595,7 @@ extension PlayerController {
     }
 
     private func refusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityCandidate,
-                                       candidates: [QualityCandidate], now: Int) -> AutoRefusedStepDownAction {
+                                       candidates: [QualityCandidate], stalled: Bool, now: Int) -> AutoRefusedStepDownAction {
         let runwaySeconds = bufferedRunwaySeconds()
         let playbackRate = Double(player.rate)
         let transfer = latestAutoCompletedTransfer
@@ -11610,7 +11611,8 @@ extension PlayerController {
         return autoRefusedStepDownAction(refused, current: current, candidates: candidates, verdict: verdict,
             producerPressure: producer, runwaySeconds: runwaySeconds, playbackRate: playbackRate,
             rejected: autoDecoderRejected,
-            switchBudgetOpen: autoSwitchTimes.count < 6 && (autoLastSwitchMs.map { now - $0 >= 60_000 } ?? true))
+            switchBudgetOpen: autoSwitchTimes.count < 6 && (autoLastSwitchMs.map { now - $0 >= 60_000 } ?? true),
+            needsFreshLink: !stalled && refused.viewerActed(since: viewerActionEpoch))
     }
 
     /// Runs only from the tick, whose guards already hold: Auto owns quality,
@@ -11620,7 +11622,7 @@ extension PlayerController {
         guard let refused = autoStepDown.refused else { return false }
         guard isCurrentStepDown(refused, now: now) else { autoStepDown.settled(); return false }
         guard !isChangingStream else { return false }
-        switch refusedStepDownAction(refused, current: current, candidates: candidates, now: now) {
+        switch refusedStepDownAction(refused, current: current, candidates: candidates, stalled: false, now: now) {
         case .keepPlaying: return false
         case .recovered: autoStepDown.settled(); return false
         case .reopen(let next):

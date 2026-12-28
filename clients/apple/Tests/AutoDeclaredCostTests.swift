@@ -297,15 +297,28 @@ final class AutoDeclaredCostTests: XCTestCase {
 
     private func refused(_ rung: QualityCandidate, cause: AutoRecoveryCause = .link, severe: Bool = true) -> AutoRefusedStepDown {
         AutoRefusedStepDown(session: "s", attachment: ObjectIdentifier(self), incumbentCandidate: current.id,
-                            candidate: rung, cause: cause, severe: severe, askedAtMs: 1_000)
+                            candidate: rung, cause: cause, severe: severe, askedAtMs: 1_000, viewerEpoch: 1)
     }
 
     private func action(_ refused: AutoRefusedStepDown, verdict: AutoLinkPressureVerdict?, runway: Double?,
                         rate: Double = 1, producer: Bool = false, rejected: Set<String> = [],
-                        budget: Bool = true) -> AutoRefusedStepDownAction {
+                        budget: Bool = true, needsFreshLink: Bool = false) -> AutoRefusedStepDownAction {
         autoRefusedStepDownAction(refused, current: current, candidates: ladder, verdict: verdict,
             producerPressure: producer, runwaySeconds: runway, playbackRate: rate, rejected: rejected,
-            switchBudgetOpen: budget)
+            switchBudgetOpen: budget, needsFreshLink: needsFreshLink)
+    }
+
+    /// A seek out of a full buffer empties it, and the full buffer hid any
+    /// recovery of the link: expired evidence alone must not interrupt.
+    func testAfterASeekOnlyAFreshDeficitReopens() throws {
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 2, needsFreshLink: true), .keepPlaying)
+        let deficit = try XCTUnwrap(pressureVerdict(transfer: body(bodySeconds: 37, candidate: current.id), runway: 2))
+        guard case .reopen = action(refused(ladder[2]), verdict: deficit, runway: 2, needsFreshLink: true) else {
+            return XCTFail("a fresh deficit still steps down")
+        }
+        // The producer's own evidence is always fresh.
+        XCTAssertEqual(action(refused(ladder[2], cause: .encode), verdict: nil, runway: 2, producer: true, needsFreshLink: true),
+                       .reopen(ladder[2]))
     }
 
     /// Gran Turismo, 2026-12-27: the server refused the prepared step-down,
@@ -359,6 +372,8 @@ final class AutoDeclaredCostTests: XCTestCase {
         XCTAssertFalse(isCurrent(attachment: ObjectIdentifier(other)))
         XCTAssertFalse(isCurrent(candidate: ladder[1].id))
         XCTAssertFalse(isCurrent(now: 301_001))
+        XCTAssertFalse(kept.viewerActed(since: 1))
+        XCTAssertTrue(kept.viewerActed(since: 2))
     }
 
     /// A stall with film still loaded is not the step-down's: an unattributed
@@ -454,6 +469,9 @@ final class AutoDeclaredCostTests: XCTestCase {
         // offline reload, leaves it owed and the switch budget alone.
         XCTAssertEqual(source.components(separatedBy: "selectRefusedStepDownForStall()").count, 3)
         XCTAssertTrue(source.contains("            selectRefusedStepDownForStall()\n            await reopen("))
+        XCTAssertTrue(stall.contains("stalled: true"), "a stall needs no fresh link")
+        let choice = try section("private func resetAutoQualityBudgetForViewer(", "private func cancelAutoCostCatalogRefresh(")
+        XCTAssertTrue(choice.contains("autoStepDown.reset()"), "a viewer's quality choice voids the need")
         let identity = try section("private func isCurrentStepDown(", "private func keepRefusedStepDown(")
         XCTAssertFalse(identity.contains("viewerActionEpoch"), "a pause or a seek must not discard the need")
         XCTAssertTrue(stall.contains("adoptRefusedStepDown(next)"))

@@ -847,9 +847,15 @@ struct AutoRefusedStepDown: Equatable {
     let cause: AutoRecoveryCause
     let severe: Bool
     let askedAtMs: Int
+    /// The viewer action it was asked under. Not identity: it only says
+    /// whether low runway since then is the link's doing or a seek's.
+    let viewerEpoch: Int
 
     /// As long as the refused candidate stays blocked from another ask.
     static let validityMs = 300_000
+
+    /// Evidence, not a fence: no continuation is admitted or refused on it.
+    func viewerActed(since current: Int) -> Bool { viewerEpoch != current }
 
     func isCurrent(session: String?, attachment: ObjectIdentifier?, candidate: String?, nowMs: Int) -> Bool {
         self.session == session && self.attachment == attachment && incumbentCandidate == candidate &&
@@ -888,6 +894,9 @@ struct AutoStepDownLedger {
     }
 
     mutating func settled() { refused = nil }
+
+    /// The viewer chose a quality: whatever Auto owed before is void.
+    mutating func reset() { ask = nil; refused = nil }
 }
 
 /// What makes a forced step-down worth an interruption: a link below the
@@ -915,13 +924,18 @@ enum AutoRefusedStepDownAction: Equatable {
 /// stall itself, followed by a reopen of the delivery that caused it. Silence
 /// is not recovery: link evidence expires while a large body is still
 /// arriving, so only a fresh body that fits the incumbent's cost ends the need.
+/// After a viewer action the buffer is low because it was emptied, not because
+/// the link drained it, and a full buffer before it hid any recovery: then only
+/// a fresh deficit, or a stall, is worth the interruption.
 func autoRefusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityCandidate,
                                candidates: [QualityCandidate], verdict: AutoLinkPressureVerdict?,
                                producerPressure: Bool, runwaySeconds: Double?, playbackRate: Double,
-                               rejected: Set<String>, switchBudgetOpen: Bool) -> AutoRefusedStepDownAction {
+                               rejected: Set<String>, switchBudgetOpen: Bool,
+                               needsFreshLink: Bool = false) -> AutoRefusedStepDownAction {
     let link = refused.cause == .link ? verdict?.link : nil
     if let link, let cost = verdict?.downsideCost, link >= cost { return .recovered }
     guard refused.cause == .link || producerPressure else { return .keepPlaying }
+    if refused.cause == .link, needsFreshLink, link == nil { return .keepPlaying }
     guard refused.severe || verdict?.severe == true || switchBudgetOpen else { return .keepPlaying }
     guard let runwaySeconds, runwaySeconds.isFinite, playbackRate.isFinite,
           runwaySeconds < 10 * max(1, playbackRate) else { return .keepPlaying }
