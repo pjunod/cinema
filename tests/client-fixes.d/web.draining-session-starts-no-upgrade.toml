@@ -1,0 +1,9 @@
+# The last exchange a player sends on a session that is already draining looked
+# like fresh playback evidence and could start an upgrade trial on it.
+[[fixes]]
+id = "web.draining-session-starts-no-upgrade"
+commits = ["2e0777131868e12f603c363ce9714e1255b0de8f"]
+source = "crates/plurxd-http/src/http/hls/processed_upgrade.rs"
+source_anchor = "// A draining predecessor still answers, and its last exchange reports a"
+test = "crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs"
+test_anchor = "fn a_draining_predecessors_last_exchange_starts_no_upgrade"

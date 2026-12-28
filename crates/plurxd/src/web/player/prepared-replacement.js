@@ -208,6 +208,29 @@ function queuePlaybackControlAcknowledgement(p,actionId,state,extra){
   return ack;
 }
 
+// The last exchange a predecessor is sent, once its server accepted the commit:
+// the viewer is on the successor, so it need not run out its drain. Until the
+// predecessor ends, the server refuses the successor's control (`425
+// owner_transition`) and holds the predecessor's encoder: ten seconds a switch.
+//
+// Called from the accepted commit's own callback, the one place a reporter may
+// follow a final exchange with another. Authored from the commit's capture, so
+// it keeps that selection and demand; without `prepare_replacement`, so a
+// session being given up stages nothing further. An owner older than the word
+// answers 400, which stops the reporter; a relay turns that into a retryable
+// 503, which the timer bounds. Nothing else reads this reporter again.
+function finishPreparedPredecessor(reporter,committed){
+  const accepted=reporter.acceptingCapture;
+  const final=accepted&&PlurxPlaybackControl.capture(Object.assign({},accepted.snapshot,{
+    acknowledgement:{action_id:committed.action_id,state:"switched",
+      first_frame_unix_ms:committed.first_frame_unix_ms},
+    supported_actions:(accepted.snapshot.supported_actions||PlurxPlaybackControl.SUPPORTED_ACTIONS)
+      .filter(action=>action!==PlurxPlaybackControl.PREPARE_REPLACEMENT_ACTION),
+  }),accepted.intentGeneration,accepted.owner);
+  if(!final||!reporter.finish(final)){reporter.stop();return;}
+  reporter.setTimer(()=>reporter.stop(),PREPARED_FINALIZATION_MS);
+}
+
 function settlePlaybackControlAcknowledgement(p,request){
   const sent=request&&request.acknowledgement;
   const queue=p&&p.controlAcknowledgements;
@@ -229,8 +252,14 @@ function settlePlaybackControlAcknowledgement(p,request){
     if(sent.state==="committed"&&pending&&pending.actionId===sent.action_id){
       p.preparedControlPending=null;
       // The old reporter must not publish another ordinary capture while the
-      // successor reporter waits for its next event-loop turn.
-      if(p.controlReporter){p.controlReporter.stop();p.controlReporter=null;}
+      // successor reporter waits for its next event-loop turn. A Shared
+      // predecessor has no drain to release: B retires it on the commit.
+      const predecessor=p.controlReporter;
+      p.controlReporter=null;
+      if(predecessor){
+        if(pending.sharedContext) predecessor.stop();
+        else finishPreparedPredecessor(predecessor,sent);
+      }
       // Only B's acceptance of the commit makes a Shared successor the
       // player's session: progress, status and any later reopen now name its
       // bound context. The predecessor is not released here; B supersedes it
