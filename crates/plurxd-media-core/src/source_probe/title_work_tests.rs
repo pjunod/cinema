@@ -2420,7 +2420,7 @@ async fn a_scan_refused_its_reader_for_longer_than_its_budget_still_finishes() {
         source_size,
         source_mtime,
         ..
-    } = job.payload
+    } = serde_json::from_value(job.payload).expect("typed payload")
     else {
         panic!("the fixture is an index build");
     };
