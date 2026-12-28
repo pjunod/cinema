@@ -90,6 +90,7 @@ fun LibraryChannelsScreen(
     seedTitle: String? = null,
     onWatchFromStart: (Long, Long, String) -> Unit,
     onBack: () -> Unit,
+    onOpenItem: ((Long) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val controller = remember(context) { LibraryChannelPlayer.get(context) }
@@ -110,7 +111,7 @@ fun LibraryChannelsScreen(
     }
     DisposableEffect(controller) { onDispose { controller.stop() } }
 
-    if (tv.plurx.app.ui.LocalEncoreTv.current) EncoreLibraryChannels(controller, state, onWatchFromStart)
+    if (tv.plurx.app.ui.LocalEncoreTv.current) EncoreLibraryChannels(controller, state, onWatchFromStart, detail = vm::itemDetail, onOpenTitle = onOpenItem)
     else Column(
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),

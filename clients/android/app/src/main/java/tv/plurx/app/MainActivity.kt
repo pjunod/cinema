@@ -695,6 +695,7 @@ internal fun MainNav(
                     nav.navigate("player/$itemId/$fileId/0?returnChannel=${Uri.encode(channelId)}")
                 },
                 onBack = { back(entry) },
+                onOpenItem = { id -> nav.navigate("detail/$id") },
             )
             }
         }

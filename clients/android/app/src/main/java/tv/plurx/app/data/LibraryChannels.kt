@@ -72,6 +72,8 @@ data class LibraryChannel(
     val active_epoch_ms: Long? = null,
     val pending_generation_id: String? = null,
     val pending_epoch_ms: Long? = null,
+    /** `draft`, `queued`, `building`, `ready` or `failed`; absent from a server that does not say. */
+    val build_state: String? = null,
     val favourite: Boolean = false,
     val created_at_ms: Long = 0,
     val updated_at_ms: Long = 0,
