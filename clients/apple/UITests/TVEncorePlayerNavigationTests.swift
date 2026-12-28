@@ -155,18 +155,10 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         assertFocus(libraries, in: app, context: "Encore Libraries tab")
         remote.press(.select)
         let title = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture title")).firstMatch
-        let entry = app.buttons["shared-libraries-entry"]
-        waitUntil("Libraries show the other server", app: app, timeout: 20) { title.exists || entry.exists }
-        if !title.exists {
-            reachForSetup(entry, in: app, limit: 12)
-            remote.press(.select)
-            let library = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture movies")).firstMatch
-            reachForSetup(library, in: app, limit: 8)
-            remote.press(.select)
-        }
+        XCTAssertTrue(title.waitForExistence(timeout: 20), app.debugDescription)
         reachForSetup(title, in: app, limit: 12)
         remote.press(.select)
-        let play = app.buttons["shared-play"]
+        let play = app.buttons["detail:play"]
         XCTAssertTrue(play.waitForExistence(timeout: 20), app.debugDescription)
         reachForSetup(play, in: app, limit: 8)
         return play
