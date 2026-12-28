@@ -14,7 +14,7 @@ import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.isFocused
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
