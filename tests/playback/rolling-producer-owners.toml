@@ -3235,6 +3235,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # `may_place` limits it to one per film and WANTED_MAX films at a time, and each
 # peer call has a deadline. It owns no process, source or lease.
 # PR3095: +1 test-only RollingControlHandle::spawn_for_test, aborted by its test.
+# Viewer captions before unwatched work (#3164): http/subtitle_translation_tests.rs +1, test-only: the worker
+# runs beside the test, which cancels and joins it. The production lanes are joined futures, not tasks.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3404,6 +3406,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd-http/src/http/stream.rs" = 6
 "crates/plurxd-http/src/http/stream/tests.rs" = 1
+"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 1
 "crates/plurxd-http/src/http/system.rs" = 3
 # Binge: +2 test-only fake Curator webhook servers, ended with the test runtime.
 "crates/plurxd-http/src/http/tests.rs" = 18
@@ -5359,6 +5362,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # PR3095: control_authority.rs +1, one deadline shared by both reads of the
 # mutation gate (it replaces two timeouts and owns no task); +1 rate-limit
 # spacing sleep each in hls/tests/chunk_03.rs and playback_control/tests.rs.
+# Viewer captions before unwatched work (#3164): subtitle_translation_app/worker.rs 2 -> 3, the pause of the
+# background lane, a sleep in the joined worker future that a wake or shutdown ends early; no timer task.
+# Test-only: http/subtitle_translation_tests.rs 2 -> 5 (one settle wait, one deadline and its 20 ms poll),
+# subtitle_translation/manager.rs 8 -> 9 (one deadline).
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5583,7 +5590,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 2
 "crates/plurxd-http/src/http/stream/tests.rs" = 23
-"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 2
+"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 5
 "crates/plurxd-http/src/http/system.rs" = 1
 "crates/plurxd-http/src/http/system/tests.rs" = 2
 "crates/plurxd-http/src/http/tests.rs" = 42
@@ -5604,7 +5611,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/subtitle_downloads.rs" = 5
 "crates/plurxd-http/src/subtitle_translation/installer.rs" = 6
 "crates/plurxd-http/src/subtitle_translation_app/schedule.rs" = 1
-"crates/plurxd-http/src/subtitle_translation_app/worker.rs" = 2
+"crates/plurxd-http/src/subtitle_translation_app/worker.rs" = 3
 "crates/plurxd-http/src/subtitles/cluster_consumer_tests.rs" = 10
 "crates/plurxd-http/src/telemetry/tests.rs" = 3
 "crates/plurxd-media-core/src/availability.rs" = 2
@@ -5707,7 +5714,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/subtitle_text_translation/manager.rs" = 1
 "crates/plurxd-media-core/src/subtitle_text_translation/mod.rs" = 2
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 12
-"crates/plurxd-media-core/src/subtitle_translation/manager.rs" = 8
+"crates/plurxd-media-core/src/subtitle_translation/manager.rs" = 9
 "crates/plurxd-media-core/src/subtitle_translation/mod.rs" = 3
 "crates/plurxd-media-core/src/subtitle_translation/promotion.rs" = 2
 "crates/plurxd-media-core/src/subtitle_translation/read_attestation.rs" = 6
