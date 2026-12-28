@@ -51,10 +51,10 @@ impl Holding {
         last: &LastHold,
         mut entry: HeldEntry,
     ) -> Self {
-        if let Some((since, ended)) = *last.lock().unwrap() {
-            if entry.since < ended + HELD_RECURRENCE {
-                entry.since = since;
-            }
+        if let Some((since, ended)) = *last.lock().unwrap()
+            && entry.since < ended + HELD_RECURRENCE
+        {
+            entry.since = since;
         }
         held.send_replace(Some(entry));
         Self {
