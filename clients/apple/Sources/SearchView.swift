@@ -99,6 +99,7 @@ struct SearchView: View {
 
         #endif
         .onTitleChange { results = results.applyingReaderState(of: $0) }
+        .environment(\.encoreSharedMarks, true)
         .remoteScope("search")
         .onAppear {
             updateRemoteOrder()
@@ -180,7 +181,7 @@ struct SearchView: View {
             }
             LazyVGrid(columns: columns, alignment: .leading, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                 ForEach(results) { item in
-                    NavigationLink(value: Route.item(item.id)) {
+                    NavigationLink(value: item.route) {
                         PosterCard(
                             item: item,
                             width: posterWidth
@@ -193,7 +194,7 @@ struct SearchView: View {
                     .focused($encoreFocus, equals: "search:item:\(item.id)")
                     #endif
                     .accessibilityIdentifier("search:item:\(item.id)")
-                    .remoteControl("search:item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
+                    .remoteControl("search:item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: item.route) }
                 }
             }
         }

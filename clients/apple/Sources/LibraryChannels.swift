@@ -988,7 +988,7 @@ struct LibraryChannelsView: View {
             NavigationStack { LibraryChannelEditor(channel: channel, seed: nil) { Task { await controller.refresh() } } }
         }
         .onReceive(NotificationCenter.default.publisher(for: .makeLibraryChannelFromItem)) { note in
-            guard let itemId = note.userInfo?["itemId"] as? Int,
+            guard let itemId = note.userInfo?["itemId"] as? Int, itemId > 0,
                   let kind = note.userInfo?["kind"] as? String,
                   let title = note.userInfo?["title"] as? String else { return }
             creationSeed = LibraryChannelCreationSeed(itemId: itemId, kind: kind, title: title)

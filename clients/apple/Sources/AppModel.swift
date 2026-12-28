@@ -987,14 +987,24 @@ final class AppModel: ObservableObject {
         titleChanges.send(changed)
     }
 
+    /// Replaced by a test's own transport.
+    var sharedLibraryClient: () throws -> SharedLibraryClient = { try SharedLibraryClient() }
+
     /// Mark a title from its card: save it, show it on every open screen, then
     /// refresh Home, where Continue Watching and Next Up depend on it.
     func markWatched(_ item: Item, watched: Bool) async {
         let generation = authenticationGeneration
         do {
-            try await setWatched(itemId: item.id, watched: watched)
-            // Saved either way: a failed read only leaves cards to the reload.
-            let fresh = try? await itemDetail(item.id).item
+            let fresh: Item?
+            if let shared = item.shared {
+                // Its watch state is kept on this server, which answers with it.
+                let watch = try await sharedLibraryClient().setWatched(shared.reference, watched: watched)
+                fresh = SharedItems.shared.setting(watch, on: item)
+            } else {
+                try await setWatched(itemId: item.id, watched: watched)
+                // Saved either way: a failed read only leaves cards to the reload.
+                fresh = try? await itemDetail(item.id).item
+            }
             guard generation == authenticationGeneration else { return }
             if let fresh { publishTitleChange(fresh) }
         } catch {
@@ -1011,7 +1021,8 @@ final class AppModel: ObservableObject {
     /// Add or remove a title from its card. The menu shows the change at once;
     /// a failure puts it back and says why.
     func setOnWatchlist(_ item: Item, listed: Bool) async {
-        guard watchlistBusy.insert(item.id).inserted else { return }
+        // The list is this server's; another server's title has no place on it.
+        guard !item.isShared, watchlistBusy.insert(item.id).inserted else { return }
         defer { watchlistBusy.remove(item.id) }
         let generation = authenticationGeneration
         // A read already under way may not include this change.

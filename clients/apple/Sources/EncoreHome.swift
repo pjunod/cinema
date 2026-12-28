@@ -38,12 +38,16 @@ struct EncoreHomeFeature: View {
 }
 
 private struct EncoreFeaturePlay: View {
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     let item: Item
     @ObservedObject var presentation: HomeFeaturePresentation
     var fills = true
 
     private var title: String { item.resumeMs > 0 ? "Resume" : "Play" }
-    private func play() { presentation.requestPlay(item.id, capabilities: nil) }
+    private func play() {
+        if item.isShared { navigation.requestPlayback(item) }
+        else { presentation.requestPlay(item.id, capabilities: nil) }
+    }
 
     var body: some View {
         Button(action: play) { EncorePlayLabel(text: title, loading: presentation.requestedItemID == item.id).frame(minWidth: fills ? 0 : 156) }
@@ -88,6 +92,7 @@ private struct EncorePhoneFeature: View {
             if !line.isEmpty {
                 Text(line).font(.subheadline).foregroundStyle(Palette.onBg).lineLimit(2).padding(.top, 1)
             }
+            if let shared = item.shared { EncoreFrom(serverName: shared.serverName).padding(.top, 4) }
             if EncoreTitleFacts.timeLeft(item) != nil {
                 EncoreProgressBar(fraction: progressFraction(item.watch, runtimeMs: item.runtimeMs)).padding(.top, 10)
             }
@@ -101,12 +106,12 @@ private struct EncorePhoneFeature: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         // The card opens the title; Resume, on top of it, plays.
-        .onTapGesture { navigation.navigate(to: .item(item.id)) }
+        .onTapGesture { navigation.navigate(to: item.route) }
         .titleQuickActions(item)
         .accessibilityElement(children: .contain)
-        .accessibilityAction(named: "Details") { navigation.navigate(to: .item(item.id)) }
+        .accessibilityAction(named: "Details") { navigation.navigate(to: item.route) }
         .accessibilityIdentifier("home-feature")
-        .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: .item(item.id)) }
+        .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: item.route) }
         .pageMargin()
         .padding(.bottom, 4)
     }
@@ -168,6 +173,7 @@ private struct EncorePadFeature: View {
                 let line = EncoreTitleFacts.metadata(facts, durationMs: file?.durationMs ?? facts.runtimeMs)
                 if !line.isEmpty { Text(line).font(.callout).foregroundStyle(Palette.muted).lineLimit(1) }
                 MarqueePillRow(pills: EncoreTitleFacts.pills(facts, file: file), touch: true)
+                if let shared = item.shared { EncoreFrom(serverName: shared.serverName) }
             }
             .frame(minHeight: 24)
             .padding(.top, 10)
@@ -186,10 +192,10 @@ private struct EncorePadFeature: View {
             }
             HStack(spacing: 12) {
                 EncoreFeaturePlay(item: item, presentation: presentation, fills: false)
-                NavigationLink(value: Route.item(item.id)) { Text("Details") }
+                NavigationLink(value: item.route) { Text("Details") }
                     .buttonStyle(EncoreButtonStyle(fills: false))
                     .accessibilityIdentifier("theater-details")
-                    .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: .item(item.id)) }
+                    .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: item.route) }
             }
             .padding(.top, 14)
         }

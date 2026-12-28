@@ -590,7 +590,7 @@ private struct RemoteEpisodeDetailsModifier: ViewModifier {
     func body(content: Content) -> some View {
         if let shelf {
             content.remoteControl(shelf + ":details:\(item.id)", label: "Details for " + item.title, managesFocus: managesFocus) {
-                navigation.navigate(to: .item(item.id))
+                navigation.navigate(to: item.route)
             }
         } else { content }
     }
@@ -874,7 +874,7 @@ struct MediaRow: View {
                         ForEach(items) { item in
                             switch style {
                             case .poster:
-                                NavigationLink(value: Route.item(item.id)) {
+                                NavigationLink(value: item.route) {
                                     PosterCard(
                                         item: item,
                                         width: posterWidth
@@ -885,7 +885,7 @@ struct MediaRow: View {
                                 .titleQuickActions(item)
                                 .modifier(RemoteShelfItemModifier(shelf: remoteShelf, item: item))
                             case .landscape:
-                                NavigationLink(value: Route.item(item.id)) {
+                                NavigationLink(value: item.route) {
                                     LandscapeCard(
                                         item: item,
                                         width: landscapeWidth,
@@ -1265,7 +1265,7 @@ private struct RemoteShelfItemModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if let shelf {
-            content.remoteControl(shelf + ":item:\(item.id)", label: item.title) { navigation.navigate(to: .item(item.id)) }
+            content.remoteControl(shelf + ":item:\(item.id)", label: item.title) { navigation.navigate(to: item.route) }
         } else { content }
     }
 }

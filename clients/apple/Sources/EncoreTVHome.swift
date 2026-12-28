@@ -229,6 +229,7 @@ struct EncoreTVHome<Recovery: View>: View {
                     }
                     if let item = subject.item {
                         MarqueePillRow(pills: EncoreTitleFacts.pills(detail?.item ?? item, file: file))
+                        if let shared = item.shared { EncoreFrom(serverName: shared.serverName) }
                     }
                 }
                 .frame(height: 42)
@@ -310,11 +311,11 @@ struct EncoreTVHome<Recovery: View>: View {
             .accessibilityIdentifier("theater-play")
             .remoteControl("home-feature:play", label: resumes ? "Resume" : "Play") { play(item) }
 
-            NavigationLink(value: Route.item(item.id)) { Text("Details") }
+            NavigationLink(value: item.route) { Text("Details") }
                 .buttonStyle(buttonStyle)
                 .focused($action, equals: .details)
                 .accessibilityIdentifier("theater-details")
-                .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: .item(item.id)) }
+                .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: item.route) }
 
             if resumes {
                 Button("Start over") { play(item, fromStart: true) }
@@ -334,6 +335,7 @@ struct EncoreTVHome<Recovery: View>: View {
     }
 
     private func play(_ item: Item, fromStart: Bool = false) {
+        if item.isShared { return navigation.requestPlayback(item, fromStart: fromStart) }
         // Sample the visible output before the player cover changes the route.
         presentation.requestPlay(item.id, capabilities: Caps.snapshot(displayPeak: model.hdrDisplayPeak), fromStart: fromStart)
     }
@@ -367,7 +369,7 @@ struct EncoreTVHome<Recovery: View>: View {
         case .custom(let rowId, let body):
             EncoreTVRail(row: row, focus: $card, remembered: last) {
                 ForEach(body.items) { item in
-                    NavigationLink(value: Route.item(item.id)) { MarqueeTVPosterCard(item: item) }
+                    NavigationLink(value: item.route) { MarqueeTVPosterCard(item: item) }
                         .encoreTVCard($card, .init(shelf: row.id, item: item.id))
                         .titleQuickActions(item)
                 }

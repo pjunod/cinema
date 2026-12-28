@@ -365,9 +365,9 @@ private struct AppDestinations: ViewModifier {
             // place, keeping its state and its remote scope. The route scope is
             // the screen's stable identity, so refreshed route data never remounts.
             Group {
-                switch route {
+                switch route.resolved {
                 case .collection(let collection): LibraryView(collection: collection).remoteScope(RemoteNavigationCoordinator.routeScope(route))
-                case .item(let id): DetailView(itemId: id).remoteScope(RemoteNavigationCoordinator.routeScope(route))
+                case .item(let id): TitleDestination(id: id).remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedLibraries: SharedLibrariesView().remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedLibrary(let library, let parent, let title): SharedLibraryItemsView(library: library, parent: parent, title: title).remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedItem(let reference, let library): SharedLibraryDetailView(reference: reference, library: library).remoteScope(RemoteNavigationCoordinator.routeScope(route))
@@ -550,6 +550,7 @@ private struct HomeDashboard: View {
             }
             await bingeHome.refresh(api: model.requireAPI(), viewer: BingeViewer(id: model.userId))
         }
+        .environment(\.encoreSharedMarks, true)
         .remoteScope("home")
         .onAppear { updateRemoteOrder() }
         .onChange(of: remoteKeys) { _, _ in updateRemoteOrder() }
@@ -1101,7 +1102,7 @@ private struct FeaturedHero: View {
     let compact: Bool
 
     var body: some View {
-        NavigationLink(value: Route.item(item.id)) {
+        NavigationLink(value: item.route) {
             #if os(iOS)
             if compact {
                 compactHero

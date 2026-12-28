@@ -1003,6 +1003,9 @@ struct SharedLibraryDetailView: View {
         remoteLoadGeneration = UUID()
         let generation = remoteLoadGeneration, epoch = navigation.epoch
         func current() -> Bool { generation == remoteLoadGeneration && epoch == navigation.epoch && !Task.isCancelled }
+        // Taken before anything can fail: a request that could not play now
+        // must not play when the title is next opened.
+        let playsOnArrival = navigation.consumePlaybackRequest(reference)
         if !quiet { loading = true }
         defer { if current() { loading = false } }
         do {
@@ -1011,6 +1014,9 @@ struct SharedLibraryDetailView: View {
             // The title is ready to play now; the row of others must not
             // hold Play back while it loads.
             detail = result; error = nil; loading = false
+            if let playsOnArrival, let file = selectedFile {
+                Task { await play(file.fileId, fromStart: playsOnArrival.fromStart) }
+            }
             // Others from the same library, for a title that is not itself
             // inside a series. A failure here leaves the row out.
             guard result.item.parent == nil, related.isEmpty,

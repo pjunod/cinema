@@ -547,8 +547,8 @@ private struct EncoreEpisodeList: View {
     }
 
     private func row(_ episode: Item) -> some View {
-        let open = { navigation.navigate(to: .item(episode.id)) }
-        return NavigationLink(value: Route.item(episode.id)) {
+        let open = { navigation.navigate(to: episode.route) }
+        return NavigationLink(value: episode.route) {
             EncoreEpisodeRow(episode: episode, thumbnail: thumbnail, badge: badge(episode))
         }
         .buttonStyle(.plain)
@@ -621,7 +621,7 @@ struct EncoreEpisodeShelf: View {
             HStack {
                 Text(season.title).font(style.heading).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 12)
-                NavigationLink(value: Route.item(season.id)) {
+                NavigationLink(value: season.route) {
                     Text("All episodes").font(.subheadline.weight(.semibold)).foregroundStyle(Palette.muted)
                         .frame(minHeight: 44).contentShape(Rectangle())
                 }
@@ -634,7 +634,7 @@ struct EncoreEpisodeShelf: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: style.spacing) {
                         ForEach(episodes) { episode in
-                            let open = { if episode.id != current { navigation.navigate(to: .item(episode.id)) } }
+                            let open = { if episode.id != current { navigation.navigate(to: episode.route) } }
                             Button(action: open) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     EncoreTouchCard(path: episode.backdrop ?? episode.poster, title: EncoreEpisodes.title(episode),

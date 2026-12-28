@@ -166,6 +166,18 @@ struct Item: Codable, Identifiable, Hashable {
     /// metadata and its watch history stay. For a show or season, true only
     /// when every leaf is (`rollup.offloaded` counts a partial offload).
     var offloaded: Bool? = nil
+    /// Set on a title from another server, and only by `SharedItems`. Not part
+    /// of the JSON: a decoded title is always a local one.
+    var shared: SharedItemLink? = nil
+
+    /// Every stored property but `shared`. Add a new field here, or it is
+    /// neither decoded nor encoded (`SharedItemsTests` fails if one is missing).
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case parentId, id, libraryId, kind, title, sortTitle, year, overview, poster, backdrop, logo
+        case seasonNumber, episodeNumber, showTitle, runtimeMs, airDate, recordedAt, tags, author, bookWorkId
+        case bookEditionId, bookMetadataSource, resolution, media, childCount, addedAt, updatedAt, watch
+        case rollup, offloaded
+    }
 
     var isOffloaded: Bool { offloaded == true }
     var hasOffloadedLeaves: Bool { isOffloaded || (rollup?.offloaded ?? 0) > 0 }

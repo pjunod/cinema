@@ -215,7 +215,7 @@ struct EncoreTVEpisodeRail: View {
                         ForEach(episodes) { episode in
                             let open = {
                                 if episode.id == current, let openCurrent { openCurrent() }
-                                else { navigation.navigate(to: .item(episode.id)) }
+                                else { navigation.navigate(to: episode.route) }
                             }
                             Button(action: open) { EncoreTVEpisodeCard(episode: episode, badge: badge(episode)) }
                                 .buttonStyle(MarqueeTVCardButtonStyle())
