@@ -111,8 +111,13 @@ fun LibraryChannelsScreen(
     }
     DisposableEffect(controller) { onDispose { controller.stop() } }
 
-    if (tv.plurx.app.ui.LocalEncoreTv.current) EncoreLibraryChannels(controller, state, onWatchFromStart, detail = vm::itemDetail, onOpenTitle = onOpenItem)
-    else Column(
+    if (tv.plurx.app.ui.LocalEncoreTv.current) {
+        val home by vm.home.collectAsStateWithLifecycle()
+        EncoreLibraryChannels(
+            controller, state, onWatchFromStart, detail = vm::itemDetail, guide = vm::libraryChannelGuide,
+            libraryName = { id -> home.libraries.firstOrNull { it.id == id }?.name }, onOpenTitle = onOpenItem,
+        )
+    } else Column(
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -236,6 +241,8 @@ internal fun LibraryChannelPicture(controller: LibraryChannelPlayer) {
             }
         },
         update = { it.player = controller.player },
+        // The player outlives the page, and must not go on drawing to a view that has left it.
+        onRelease = { it.player = null },
         modifier = Modifier.fillMaxSize(),
     )
 }
