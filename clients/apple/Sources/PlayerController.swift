@@ -6434,6 +6434,7 @@ final class PlayerController: ObservableObject {
         }
         await selectAutoStallRecoveryCandidate(attempt: stallAttempt, deadline: deferralDeadline)
         guard attemptStillCurrent(stallAttempt, fence: .stallCandidateReturn), started, stallRecoveryStillEligible else { return }
+        selectRefusedStepDownForStall()
         var decision = sameDeliveryStallRecovery.next(for: event.kind)
         #if os(iOS)
         let hasOfflineAsset = offlineAssetURL != nil
@@ -11259,26 +11260,6 @@ extension PlayerController {
     }
 
     private func selectAutoStallRecoveryCandidate(attempt: Attempt, deadline: Double?) async {
-        await selectAutoStallCandidateFromEvidence(attempt: attempt, deadline: deadline)
-        // The evidence that refused step-down was asked on can expire during
-        // the stall it predicted. Reopening the same delivery then repeats it.
-        let now = PlaybackControlSession.monotonicMs()
-        guard attemptStillCurrent(attempt, fence: .stallCandidateReturn), stallRecoveryStillEligible,
-              autoDesiredCandidate == nil || autoDesiredCandidate?.id == autoActiveCandidateId,
-              model?.displayAwareAuto == true, model?.autoAbr == true, autoRouteProtocol == "route-v1",
-              selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback, seekState.pendingMs == nil,
-              let refused = autoStepDown.refused, isCurrentStepDown(refused, now: now), let offered = autoCatalog,
-              case let candidates = measuredCostCatalog(offered),
-              let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId }),
-              // Decided on the real buffer: a stall with film still loaded is
-              // not this step-down's, and must not lower Auto.
-              case .reopen(let next) = refusedStepDownAction(refused, current: current, candidates: candidates, now: now)
-        else { return }
-        adoptRefusedStepDown(next)
-        noteSurfaceLogOnly("auto_quality_recovery:refused_step_down:\(next.id)")
-    }
-
-    private func selectAutoStallCandidateFromEvidence(attempt: Attempt, deadline: Double?) async {
         guard model?.displayAwareAuto == true, model?.autoAbr == true,
               model?.displayAwareAutoProtocol == "route-v1", decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
               selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback,
@@ -11565,6 +11546,26 @@ extension PlayerController {
         }
     }
 
+    /// The evidence a refused step-down was asked on can expire during the
+    /// stall it predicted. Reopening the same delivery then repeats it, so the
+    /// step-down stands in when the stall's own evidence named no rung. Runs
+    /// in the caller's turn, behind the caller's own fence.
+    private func selectRefusedStepDownForStall() {
+        let now = PlaybackControlSession.monotonicMs()
+        guard autoDesiredCandidate == nil || autoDesiredCandidate?.id == autoActiveCandidateId,
+              model?.displayAwareAuto == true, model?.autoAbr == true, autoRouteProtocol == "route-v1",
+              selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback, seekState.pendingMs == nil,
+              let refused = autoStepDown.refused, isCurrentStepDown(refused, now: now), let offered = autoCatalog,
+              case let candidates = measuredCostCatalog(offered),
+              let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId }),
+              // Decided on the real buffer: a stall with film still loaded is
+              // not this step-down's, and must not lower Auto.
+              case .reopen(let next) = refusedStepDownAction(refused, current: current, candidates: candidates, now: now)
+        else { return }
+        adoptRefusedStepDown(next)
+        noteSurfaceLogOnly("auto_quality_recovery:refused_step_down:\(next.id)")
+    }
+
     private func stepDownAsk(_ chosen: QualityCandidate, current: QualityCandidate,
                              verdict: AutoLinkPressureVerdict, producerPressure: Bool, now: Int) -> AutoRefusedStepDown? {
         guard let sessionId, let item = player.currentItem,
@@ -11626,7 +11627,7 @@ extension PlayerController {
             Task { @MainActor [weak self] in
                 // Nothing is changed before this: whatever took the player
                 // during the hop keeps it, and the step-down stays owed.
-                guard let self, self.attemptStillCurrent(attempt, fence: .autoQualityOffer),
+                guard let self, self.attemptStillCurrent(attempt, fence: .autoStepDownReopen),
                       self.autoStepDown.refused == refused,
                       self.isCurrentStepDown(refused, now: PlaybackControlSession.monotonicMs()),
                       self.selectedHeight == nil, !self.selectedQualityIsOriginal, self.wantsPlayback,
