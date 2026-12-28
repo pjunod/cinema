@@ -636,9 +636,10 @@ file limit and the shader cache were checked on Iris Xe through a harness
   first captions, then all failed at the same 1,080 s with a decode over its
   120 s limit. FFmpeg reads the resampler's `first_pts` at the wrong rate when
   the input is not at 16 kHz: from 48 kHz it started at a third of the asked
-  position and filled the rest with silence. Every window of every format paid
-  for that, growing with its position: 2.2–4.3 GB of memory measured, against
-  17 MB with the fix. Eight-channel TrueHD never finished past 17.5 minutes. The
+  position and filled the rest with silence. Every later window of a soundtrack
+  not at 16 kHz paid for that, growing with its position: 2.2–4.3 GB of memory measured, against
+  17 MB with the fix. Eight-channel TrueHD never finished past 17.5 minutes, and
+  the window that phones and TVs caption themselves came back empty there. The
   resampler now runs with the window's begin as zero. With the new filter,
   windows between 18 and 90 minutes of five real TrueHD films decode in full on
   a Mac; not measured on the cluster.

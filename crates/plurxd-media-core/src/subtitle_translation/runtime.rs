@@ -1251,16 +1251,11 @@ struct DecodedPcm {
 
 /// The window's samples at 16 kHz, with its source clock logged before
 /// (`ashowinfo_1`) and after (`ashowinfo_6`) resampling.
-///
-/// The resampler runs with the window's begin as zero. FFmpeg reads a non-zero
-/// `first_pts` at the wrong rate when the input is not at 16 kHz: from 48 kHz
-/// it starts at a third of the asked position and fills the rest with silence.
-/// That was gigabytes per window, and with eight channels no TrueHD window
-/// past 17.5 minutes ever finished. Zero is zero at any rate.
 #[cfg(unix)]
 fn clock_filter(begin_sample: i64, end_sample: i64) -> String {
     format!(
-        "asettb=1/16000,ashowinfo,asetpts=PTS-({begin_sample}),aresample=16000:async=1:first_pts=0:min_comp=0:min_hard_comp=0:max_soft_comp=0,asetpts=PTS+({begin_sample}),atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-STARTPTS"
+        "asettb=1/16000,ashowinfo,{},atrim=start_pts={begin_sample}:end_pts={end_sample},ashowinfo,asetpts=PTS-STARTPTS",
+        crate::audio_window::resample_from(begin_sample)
     )
 }
 
@@ -3024,15 +3019,17 @@ mod tests {
     #[tokio::test]
     async fn a_late_eight_channel_window_starts_where_it_was_asked_to() {
         let root = tempfile::tempdir().expect("owned output directory");
+        let pcm = root.path().join("late.pcm");
         let (begin, end) = (1_075_i64 * 16_000, 1_115_i64 * 16_000);
         let mut decode = tokio::process::Command::new(test_decoder());
         decode
             .args(["-nostdin", "-nostats", "-v", "info", "-y", "-copyts"])
             .args(["-threads", "1", "-filter_threads", "1", "-f", "lavfi", "-i"])
-            .arg("sine=frequency=440:sample_rate=48000:duration=44,aformat=sample_fmts=s32:channel_layouts=7.1,asetnsamples=40,asetpts=PTS+1073*48000")
+            .arg(crate::audio_window::LATE_SURROUND)
             .args(["-af", &clock_filter(begin, end)])
             .args(["-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-t", "40"])
-            .arg(root.path().join("late.wav"));
+            .args(["-f", "s16le"])
+            .arg(&pcm);
         let clock = Arc::new(std::sync::Mutex::new(ClockObserver::new(begin, end, 33)));
         let observed = Arc::clone(&clock);
         let output = plurx_core::process::bounded::output_command_clean_env_folding_stderr_lines(
@@ -3052,6 +3049,8 @@ mod tests {
             .expect("window clock");
         assert_eq!(clock.anchor_sample, begin);
         assert_eq!(clock.samples, end - begin);
+        let pcm = std::fs::read(&pcm).expect("decoded window");
+        crate::audio_window::assert_late_surround(&pcm, 40);
     }
 
     async fn decode_surround_window(
