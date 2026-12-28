@@ -4,12 +4,14 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
+import java.io.IOException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -59,7 +61,10 @@ internal class SharedLibraryClient private constructor(private val auth: Session
             val text = bytes.toString(Charsets.UTF_8)
             if (!response.isSuccessful) throw (parseRefusal(response.code, text) ?: IllegalStateException("Server returned ${response.code}"))
             Json.parseToJsonElement(text).jsonObject
-        } } finally { watcher.cancel() }
+        } }
+        // OkHttp reports a cancelled call as a failed one.
+        catch (failure: IOException) { ensureActive(); throw failure }
+        finally { watcher.cancel() }
     }
     suspend fun assignments(): List<SharedLibraryAssignment> {
         val rows = request("shared/libraries").getValue("libraries").jsonArray
