@@ -260,6 +260,37 @@ class GateRepairCase(unittest.TestCase):
             with self.assertRaises(ReceiptError):
                 repair.formal_input_projection('durable-jobs', document, CURRENT)
 
+    def test_repair_event_reads_only_the_dispatched_branch(self):
+        from validation import qualification
+
+        repo = {'id': 1, 'full_name': 'owner/repo'}
+        workflow = b'reviewed workflow'
+        documents = {
+            '': repo, '/pulls/42': {'head': {'ref': 'codex/work'}, 'body': ''},
+            '/actions/runs/10': {'id': 10, 'repository': repo, 'workflow_id': repair.WORKFLOW, 'status': 'running',
+                                 'trigger_event': 'workflow_dispatch', 'commit_sha': CURRENT,
+                                 'prettyref': 'codex/work', 'event_payload': json.dumps(
+                                     {'ref': 'refs/heads/codex/work', 'inputs': {}})},
+            '/branches/main': {'name': 'main', 'commit': {'id': BASE}},
+            '/branches/codex%2Fwork': {'name': 'codex/work', 'commit': {'id': CURRENT}}}
+        api = mock.Mock()
+        api.get.side_effect = lambda path, query=None: documents[path]
+        api.pages.side_effect = ReceiptError('Evidence pagination limit reached')
+        value = {'version': 2, 'pr': 42, 'head': CURRENT, 'base': BASE}
+        with mock.patch.object(paperwork, 'enrollment', return_value=value), \
+             mock.patch.object(paperwork, 'git', return_value=CURRENT), \
+             mock.patch.object(paperwork, 'ancestor', return_value=True), \
+             mock.patch.object(repair.retention, 'git_bytes', return_value=workflow), \
+             mock.patch.object(repair.mirror_guard, 'historical_recipe', side_effect=lambda raw: raw), \
+             mock.patch.object(repair, 'WORKFLOW_SHA256', repair.retention.digest(workflow)), \
+             mock.patch.object(qualification, 'manual_binding', return_value={'schema': 2}), \
+             mock.patch.object(repair, 'dispatch_inputs'):
+            event = lambda: repair.repair_event(repair.CachedReadAPI(api), 42, CURRENT, BASE, '.', 10, {'running'})
+            self.assertEqual(event()[2], {'schema': 2})
+            documents['/branches/codex%2Fwork']['commit']['id'] = SOURCE
+            with self.assertRaisesRegex(ReceiptError, 'current main differs'):
+                event()
+
     def test_evidence_cache_preserves_values_and_refreshes_main(self):
         class API:
             def __init__(self):

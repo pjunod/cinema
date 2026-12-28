@@ -48,7 +48,8 @@ PINNED_JOBS = {
         'rust_compile', 'rust_gate_reuse',  # one records a passed Rust gate, the other reuses it
     }),
     'rust-units.yml': frozenset({
-        'select', 'rust_units_archive', 'shard', 'verdict', 'rust_units_baseline', 'gate',
+        'select', 'rust_units_archive', 'shard', 'verdict', 'rust_units_recheck',
+        'rust_units_baseline', 'gate',
     }),
 }
 # Every job of these is pinned: a marker file may not free one.

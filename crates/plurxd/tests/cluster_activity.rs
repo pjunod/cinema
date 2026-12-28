@@ -5087,3 +5087,272 @@ async fn node_a_forwards_intake_and_node_b_enters_and_leaves_maintenance() {
         .expect("resume library work");
     assert_eq!(resumed.status(), StatusCode::OK, "resume through node B");
 }
+
+async fn wait_exited(daemon: &mut Daemon, context: &str) {
+    let by = Instant::now() + Duration::from_secs(90);
+    while daemon.exited().is_none() {
+        assert!(
+            Instant::now() < by,
+            "{context} did not stop:\n{}",
+            daemon.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Take a stopped voter's replica back to the cluster tables of v0.12.0.
+/// Returns what was removed: everything this build adds to that release.
+fn return_replica_to_v0_12_0(data: &Path) -> Vec<String> {
+    let release = include_str!("fixtures/cluster-tables-v0.12.0.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let table = words.next().expect("table name");
+            (table, words.collect::<Vec<_>>())
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let replica = rusqlite::Connection::open(data.join("hiqlite/state_machine/db/plurx.db"))
+        .expect("stopped replica");
+    let names = |sql: &str| {
+        replica
+            .prepare(sql)
+            .expect("schema query")
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("schema rows")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("schema names")
+    };
+    let mut removed = Vec::new();
+    for table in names(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'cluster_*' \
+         ORDER BY name",
+    ) {
+        let Some(columns) = release.get(table.as_str()) else {
+            // A trigger on an older table that uses this one arrived with it.
+            for trigger in names(&format!(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' \
+                 AND instr(sql, '{table}') > 0"
+            )) {
+                replica
+                    .execute_batch(&format!("DROP TRIGGER {trigger}"))
+                    .expect("drop a newer trigger");
+            }
+            replica
+                .execute_batch(&format!("DROP TABLE {table}"))
+                .expect("drop a newer table");
+            removed.push(table);
+            continue;
+        };
+        if columns.is_empty() {
+            continue;
+        }
+        for column in names(&format!("SELECT name FROM pragma_table_info('{table}')")) {
+            if !columns.contains(&column.as_str()) {
+                replica
+                    .execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                    .expect("drop a newer column");
+                removed.push(format!("{table}.{column}"));
+            }
+        }
+    }
+    removed
+}
+
+/// A voter upgraded to a build with a new cluster table starts on a cluster
+/// where nobody has created that table yet. On 2026-12-25 it waited for the
+/// table instead, exited, and two such voters took the cluster down. One voter
+/// alone does not show it: a cluster of one installs its tables first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upgraded_voters_start_on_the_previous_releases_cluster_tables() {
+    let root = canonical_tempdir();
+    let client = two_voter_client();
+    let TwoVoters {
+        mut node_a,
+        mut node_b,
+        a_base,
+        b_base,
+        ..
+    } = start_two_voters(&client, root.path()).await;
+    let port = |base: &str| {
+        base.rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("voter port")
+    };
+    node_a.terminate();
+    node_b.terminate();
+    wait_exited(&mut node_a, "node A").await;
+    wait_exited(&mut node_b, "node B").await;
+
+    let removed = return_replica_to_v0_12_0(&root.path().join("node-a"));
+    assert!(!removed.is_empty(), "nothing is newer than v0.12.0");
+    assert_eq!(
+        return_replica_to_v0_12_0(&root.path().join("node-b")),
+        removed
+    );
+
+    let restart = |name: &str| {
+        Daemon::spawn(
+            &root.path().join(format!("{name}.toml")),
+            root.path().join(format!("{name}-upgraded.log")),
+            &format!("plurx-{name}"),
+        )
+    };
+    node_a = restart("node-a");
+    node_b = restart("node-b");
+    tokio::join!(
+        wait_ready(&client, &mut node_a, port(&a_base)),
+        wait_ready(&client, &mut node_b, port(&b_base)),
+    );
+
+    node_a.terminate();
+    node_b.terminate();
+    wait_exited(&mut node_a, "upgraded node A").await;
+    wait_exited(&mut node_b, "upgraded node B").await;
+    for name in ["node-a", "node-b"] {
+        assert_eq!(
+            return_replica_to_v0_12_0(&root.path().join(name)),
+            removed,
+            "{name} must hold everything the cluster lacked before the upgrade"
+        );
+    }
+}
+
+/// What `scripts/replace-server` asks on a voter's own host: the exit code and
+/// everything the command said.
+async fn ask_replacement(root: &Path, index: usize, arguments: &[&str]) -> (Option<i32>, String) {
+    let config = root.join(["node-a.toml", "node-b.toml", "node-c.toml"][index]);
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_plurxd"))
+        .arg("--config")
+        .arg(config)
+        .args(["cluster", "admit-replacement"])
+        .args(arguments)
+        .output()
+        .await
+        .expect("ask the running server");
+    let words = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.code(), words)
+}
+
+/// Two hosts deploying at the same moment, then a voter that is down: at most
+/// one voter is ever given leave to stop, and only while the others are ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_one_voter_at_a_time_may_be_replaced() {
+    let root = canonical_tempdir();
+    let client = two_voter_client();
+    let mut cluster = ThreeVoters::start(&client, root.path()).await;
+    wait_for_handoff_candidates(&client, &mut cluster).await;
+
+    let by = Instant::now() + Duration::from_secs(60);
+    let (first, second) = loop {
+        let (a, b) = tokio::join!(
+            ask_replacement(root.path(), 0, &[]),
+            ask_replacement(root.path(), 1, &[]),
+        );
+        match (a.0, b.0) {
+            (Some(0), Some(1)) => break (0, 1),
+            (Some(1), Some(0)) => break (1, 0),
+            (Some(1), Some(1)) if Instant::now() < by => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            _ => panic!(
+                "simultaneous answers {a:?} and {b:?}\n{}",
+                cluster.diagnostics()
+            ),
+        }
+    };
+    for other in [second, 2] {
+        let answer = ask_replacement(root.path(), other, &[]).await;
+        assert_eq!(answer.0, Some(1), "beside a reserved restart: {answer:?}");
+    }
+    let released = ask_replacement(root.path(), first, &["--release"]).await;
+    assert_eq!(released.0, Some(0), "{released:?}");
+
+    // The first host's new build does not start.
+    cluster.daemon(first).kill();
+    let nobody = ask_replacement(root.path(), first, &[]).await;
+    assert_eq!(nobody.0, Some(4), "nothing is left to answer: {nobody:?}");
+    let down = format!(
+        "{} is not answering",
+        ["plurx-node-a", "plurx-node-b"][first]
+    );
+    for other in [second, 2] {
+        let by = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answer = ask_replacement(root.path(), other, &[]).await;
+            assert_eq!(answer.0, Some(1), "beside a voter that is down: {answer:?}");
+            if answer.1.contains(&down) {
+                break;
+            }
+            assert!(Instant::now() < by, "never named the voter: {answer:?}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    // It is fixed, and the rollout goes on.
+    restart_voter(&client, root.path(), &mut cluster, first, "fixed").await;
+    wait_admitted(root.path(), &mut cluster, second).await;
+    // Asked again, the server renews its own reservation instead of refusing.
+    let renewed = ask_replacement(root.path(), second, &[]).await;
+    assert_eq!(renewed.0, Some(0), "{renewed:?}");
+    let reserved = Instant::now();
+    let refused = ask_replacement(root.path(), 2, &[]).await;
+    assert_eq!(
+        refused.0,
+        Some(1),
+        "beside a renewed reservation: {refused:?}"
+    );
+
+    // An ordinary deploy: nobody releases the reservation by hand, and the
+    // next host need not wait for it to run out.
+    cluster.daemon(second).terminate();
+    wait_exited(cluster.daemon(second), "the replaced voter").await;
+    restart_voter(&client, root.path(), &mut cluster, second, "replaced").await;
+    wait_admitted(root.path(), &mut cluster, 2).await;
+    assert!(
+        reserved.elapsed() < Duration::from_secs(115),
+        "too slow to tell a released reservation from an expired one"
+    );
+}
+
+async fn restart_voter(
+    client: &reqwest::Client,
+    root: &Path,
+    cluster: &mut ThreeVoters,
+    index: usize,
+    log: &str,
+) {
+    let name = ["node-a", "node-b", "node-c"][index];
+    let port = cluster.bases[index]
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse::<u16>().ok())
+        .expect("voter port");
+    *cluster.daemon(index) = Daemon::spawn(
+        &root.join(format!("{name}.toml")),
+        root.join(format!("{name}-{log}.log")),
+        &format!("plurx-{name}"),
+    );
+    wait_ready(client, cluster.daemon(index), port).await;
+}
+
+async fn wait_admitted(root: &Path, cluster: &mut ThreeVoters, index: usize) {
+    let by = Instant::now() + Duration::from_secs(60);
+    loop {
+        let answer = ask_replacement(root, index, &[]).await;
+        if answer.0 == Some(0) {
+            return;
+        }
+        assert!(
+            Instant::now() < by,
+            "still refused with every voter ready: {answer:?}\n{}",
+            cluster.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}

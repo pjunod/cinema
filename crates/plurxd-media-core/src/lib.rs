@@ -35,7 +35,6 @@ pub mod hdr10plus_copy_serving;
 pub mod hdr10plus_generation;
 pub mod hdr10plus_rolling;
 pub mod hevc_census;
-#[cfg(unix)]
 pub mod hevc_parameter_set_survey;
 pub mod live_tv;
 pub mod logbuf;

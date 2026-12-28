@@ -51,7 +51,8 @@ Each source row in a package's `mapping.json`, and in worker-refinement's
 that holds it. An edit elsewhere in the file is not drift. An edit inside the
 item fails `check-mapping` with
 `authority source drift requires review: <file> :: <item> (<row>)`, and the
-reviewer reads that item.
+reviewer reads that item. The refusal is in the JSON on stdout and, in short,
+on stderr, because the lanes send stdout to a file.
 
 Paul ruled this on 2026-11-15. Until then every row pinned its whole file by
 SHA-256, so any edit to a pinned file failed main's preflight until someone

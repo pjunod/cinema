@@ -240,6 +240,52 @@ class PiSetupTests(unittest.TestCase):
             self.assertGreaterEqual(len(stops), 2)
             self.assertLess(stops[-1], restore)
 
+    def docker_upgrade_failure(self, *replaced):
+        """Fail a Docker upgrade at `make docker-up`; return the Compose commands of its rollback."""
+        with self.native_host() as (root, previous, events, service):
+            previous.update(runtime='docker', files={})
+            override = root / 'deploy/docker-compose.override.yml'
+            override.write_text('old override')
+            containers = {'plurxd': 'old-server', 'plurx-discovery': 'old-discovery'}
+            native_run = setup.run.side_effect
+            def run(argv, **kwargs):
+                command = list(map(str, argv))
+                if command[:2] == ['docker', 'inspect']:
+                    events.append(('run', command))
+                    return {'{{.Image}}': 'sha256:old', '{{.State.Running}}': 'true', '{{.Id}}': containers[command[-1]],
+                            '{{.Id}} {{.State.Running}}': containers[command[-1]] + ' true'}[command[3]] + '\n'
+                if command[:2] == ['make', 'docker-up']:
+                    self.assertEqual(override.read_text(), 'new override')
+                    containers.update({name: 'new' for name in replaced})
+                    raise subprocess.CalledProcessError(2, command)
+                if command[:2] == ['git', 'log']:
+                    return '1\n'
+                return native_run(argv, **kwargs)
+            budget = types.SimpleNamespace(parse_duration=lambda period, label=None: 60)
+            with patch.object(setup, 'run', side_effect=run), patch.object(setup, 'conflict'), \
+                 patch.object(setup, 'package_tools'), patch.object(setup, 'provision', return_value={}), \
+                 patch.object(setup, 'runtime_contract'), patch.object(setup, 'install_seccomp_profile'), \
+                 patch.object(setup, 'docker_files', return_value=('new env', 'new override')), \
+                 patch.object(setup, 'load_script', return_value=budget), patch.object(setup, 'wait_ready'), \
+                 patch.object(setup.platform, 'node', return_value='media1'):
+                for path in setup.seccomp_paths():
+                    path.write_text('profile')
+                with self.assertRaises(subprocess.CalledProcessError):
+                    setup.install(self.args(command='upgrade', media=[], data_dir=root), previous)
+            self.assertEqual(override.read_text(), 'old override')
+            self.assertFalse(setup.JOURNAL.exists())
+            return [event[1][2:] for event in events if event[0] == 'run' and event[1][:2] == ['docker', 'compose']]
+
+    def test_refused_docker_upgrade_leaves_the_running_server_alone(self):
+        self.assertEqual(self.docker_upgrade_failure(), [])
+
+    def test_failed_docker_replacement_is_stopped_and_rolled_back(self):
+        up = ['up', '-d', '--no-build', '--pull', 'never']
+        self.assertEqual(self.docker_upgrade_failure('plurxd'), [['stop'], up])
+        # The server itself was never touched, so it keeps running.
+        self.assertEqual(self.docker_upgrade_failure('plurx-discovery'),
+                         [['stop', 'plurx-discovery'], [*up, '--no-deps', 'plurx-discovery']])
+
     def test_interrupted_first_install_reconciles_new_owned_files_and_preserves_data(self):
         with self.native_host() as (root, previous, events, service):
             setup.STATE.unlink()
