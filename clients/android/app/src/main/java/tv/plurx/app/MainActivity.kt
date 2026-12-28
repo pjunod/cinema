@@ -594,6 +594,16 @@ internal fun MainNav(
             )
             }
         }
+        composable(tv.plurx.app.ui.SHARED_LIBRARY_ROUTE) { entry ->
+            ViewerPage(nav, entry, behindBar = encore) {
+            if (encore) tv.plurx.app.ui.SharedLibraryScreen(
+                vm = vm,
+                library = remember(entry) { tv.plurx.app.ui.sharedLibraryOf(entry.arguments!!) },
+                onOpenItem = { id -> nav.navigate("detail/$id") },
+                onBack = { back(entry) },
+            ) else SharedLibrariesScreen(onBack = { back(entry) })
+            }
+        }
         composable("shared-libraries") { entry ->
             ViewerPage(nav, entry) {
             SharedLibrariesScreen(onBack = { back(entry) })
