@@ -580,6 +580,7 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         runtime_cache: cache.path(),
         stop: &stop,
         yield_turn: None,
+        read_through: false,
         copy_memory: &copy_memory,
     };
 
@@ -598,10 +599,15 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
     // One whole-title observation: the reference. It is given no contract
     // to check against, as the first generation of a source nothing has
     // observed is (a local viewer's row-less demand), and establishes the
-    // same one the census did.
+    // same one the census did. Other work asks for the reader throughout: a
+    // read that must go through to the end does not stop for it.
+    let asked = CancellationToken::new();
+    asked.cancel();
     let whole = fill_copy_gap(
         CopyGapFill {
             init_contract_sha256: None,
+            yield_turn: Some(&asked),
+            read_through: true,
             ..fill(RangeGap {
                 start: None,
                 end: None,

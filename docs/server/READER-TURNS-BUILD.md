@@ -159,7 +159,7 @@ playback does not hold the disk. Two rules are its own:
   disk, and is not sliced on a node that has nowhere to keep one. The rest is
   read on a later turn, and no attempt is charged. Going on needs a seek. Where
   the file cannot be entered there, it is read once more from its start, in one
-  read that gives way to nothing, not even to requested subtitles.
+  read that, once begun, gives way to nothing, not even to requested subtitles.
 - **Output preparation waits.** Preparation is never charged, so one job after
   another could keep the disk. While a read of this group wants the reader and
   it is its turn, a preparation without a viewer does not start on that disk.

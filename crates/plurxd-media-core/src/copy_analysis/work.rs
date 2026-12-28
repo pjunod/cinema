@@ -67,7 +67,8 @@ pub(super) struct FillCourse {
     /// A fill ended early for other work, so the next one has to seek.
     yielded: bool,
     /// That seek cannot land. The title is read from its start, in one read
-    /// that gives way to nothing, or it would come back to the same seek.
+    /// that gives way to nothing once it has begun, or it would come back to
+    /// the same seek.
     from_start: bool,
 }
 
@@ -1618,7 +1619,8 @@ async fn fill_gaps(
                 max_rows: plurx_core::store::MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES / 28,
                 runtime_cache: &context.cache_dir,
                 stop: &active.cancel,
-                yield_turn: (!pending.course.from_start).then_some(&turn),
+                yield_turn: Some(&turn),
+                read_through: pending.course.from_start,
                 copy_memory: &context.copy_memory,
             },
             || {

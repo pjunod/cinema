@@ -46,6 +46,9 @@ pub(crate) struct CopyGapFill<'a> {
     /// boundary and returns them, as a fill that reached an observed row
     /// does, so the rows stand and the remaining gap is filled later.
     pub(crate) yield_turn: Option<&'a CancellationToken>,
+    /// Read to the gap's end once reading starts, whoever asks. The wait for
+    /// copy memory still gives way: nothing has been read then.
+    pub(crate) read_through: bool,
     /// The node's copy memory pool; a gap fill is a copy, and counts.
     pub(crate) copy_memory: &'a Arc<crate::admission::CopyMemoryPool>,
 }
@@ -348,7 +351,8 @@ where
             let event = tokio::select! {biased;
                 ()=fill.stop.cancelled()=>return Err("copy_range_cancelled".to_owned()),
                 ()=turn_requested(fill.yield_turn),
-                    if progressed(fill.gap, fill.canonical_title_start, &batch.rows) => {
+                    if !fill.read_through
+                        && progressed(fill.gap, fill.canonical_title_start, &batch.rows) => {
                     return Ok(FillEnd::Yielded);
                 }
                 event=pipes.next()=>event.ok_or("copy_output_readers_lost")?,
