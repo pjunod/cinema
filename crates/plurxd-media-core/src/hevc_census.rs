@@ -1183,7 +1183,10 @@ mod tests {
         assert_eq!(samples, 7);
         let issued = issued.0.load(std::sync::atomic::Ordering::SeqCst);
         assert!(issued > 0, "the census read through its budget");
-        assert!(issued < 40 * 1024 * 1024, "{issued} bytes issued");
+        // A seek also discards whatever the sockets had taken, so the total
+        // varies with load: 25 MB issued on an idle host, 44 MB on a busy
+        // one. Without the bounded read-ahead it is 92 MB.
+        assert!(issued < 64 * 1024 * 1024, "{issued} bytes issued");
     }
 
     #[tokio::test]
