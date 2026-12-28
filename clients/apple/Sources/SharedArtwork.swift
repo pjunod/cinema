@@ -269,7 +269,9 @@ final class SharedArtworkImageState: ObservableObject {
         if let observer { Session.shared.removeAuthorizationObserver(observer) }
         observer = nil; storedImage = nil; subject = nil
     }
-    func load(_ subject: SharedArtworkSubject?, backdrop: Bool) async {
+    /// `waitsForRoom` is for a page of cards: only a few pictures are read at
+    /// once, and the rest take their turn instead of staying blank.
+    func load(_ subject: SharedArtworkSubject?, backdrop: Bool, waitsForRoom: Bool = false) async {
         stop()
         guard let subject, let descriptor = try? subject.descriptor(backdrop: backdrop) else { return }
         self.subject = subject
@@ -286,7 +288,12 @@ final class SharedArtworkImageState: ObservableObject {
             return
         }
         let work = Task.detached(priority: .utility) {
-            let bytes = try await subject.read(descriptor)
+            var bytes: SharedArtworkBytes?
+            while bytes == nil {
+                do { bytes = try await subject.read(descriptor) }
+                catch SharedArtworkError.capacity where waitsForRoom { try await Task.sleep(for: .milliseconds(150)) }
+            }
+            guard let bytes else { throw CancellationError() }
             try Task.checkCancellation(); try subject.requireCurrent()
             let image = try sharedArtworkThumbnail(bytes, maximum: backdrop ? 780 : 300)
             try Task.checkCancellation(); try subject.requireCurrent(); return (image, bytes.cacheKey)
@@ -312,7 +319,9 @@ struct SharedArtworkImage: View {
     /// A backdrop fits its frame unless the frame is a card that must be filled.
     var fill = false
     @StateObject private var state = SharedArtworkImageState()
-    private var identity: String {
+    private var identity: String { Self.identity(subject, backdrop: backdrop) }
+    /// Changes when the picture to read does.
+    static func identity(_ subject: SharedArtworkSubject?, backdrop: Bool) -> String {
         let descriptor = try? subject?.descriptor(backdrop: backdrop)
         return [subject?.key, descriptor?.url, descriptor?.posterRevision].compactMap { $0 }.joined(separator: "|")
     }
