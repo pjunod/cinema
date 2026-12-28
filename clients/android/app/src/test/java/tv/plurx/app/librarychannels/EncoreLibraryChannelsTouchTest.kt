@@ -13,6 +13,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -59,6 +60,7 @@ import tv.plurx.app.ui.HomeState
 import tv.plurx.app.ui.LiveTvSwitcher
 import tv.plurx.app.ui.LiveTvView
 import tv.plurx.app.ui.LocalLiveTvSwitcher
+import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.PlurxTheme
 
 private const val PHONE = "w412dp-h892dp-port-mdpi"
@@ -75,6 +77,7 @@ class EncoreLibraryChannelsTouchTest {
     private val rig by lazy { EncoreTvRig(compose) }
     private val now = System.currentTimeMillis()
     private val did = mutableListOf<String>()
+    private var mainFill = 0
 
     private fun channel(id: String, name: String, enabled: Boolean = true, generation: String? = "g", favourite: Boolean = false, edits: Boolean = false) =
         LibraryChannel(id, 1, name, enabled = enabled, revision = 1, recipe = LibraryChannelRecipe(), active_generation_id = generation, favourite = favourite, can_edit = edits)
@@ -121,6 +124,7 @@ class EncoreLibraryChannelsTouchTest {
         field("api").set(controller, server())
         state = from
         rig.host(touch = true) {
+            mainFill = Palette.accentFill.toArgb()
             val current by controller.state.collectAsState()
             CompositionLocalProvider(LocalLiveTvSwitcher provides LiveTvSwitcher(LiveTvView.entries) { did += "view $it" }) {
                 EncoreLibraryChannelsTouch(
@@ -244,6 +248,16 @@ class EncoreLibraryChannelsTouchTest {
         rig.settle()
         assertTrue(shows("Couldn't play The Long Tide")); assertTrue(shows("Try again"))
         assertFalse(shows("vod")); saysNothingOfThePlayers()
+    }
+
+    @Test fun tryAgainIsTheMainActionWhereAProgrammeCannotPlay() {
+        open(idle.copy(message = "Its file is missing.", problem = ChannelProblem(ChannelProblem.Kind.JoinFailed, harbor)))
+        rig.settle()
+        val root = compose.activity.window.decorView
+        val image = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888).also { root.draw(Canvas(it)) }
+        val at = compose.onAllNodes(hasText("Try again") and hasClickAction()).onFirst().fetchSemanticsNode().boundsInRoot
+        val filled = (at.left.toInt() until at.right.toInt()).sumOf { x -> (at.top.toInt() until at.bottom.toInt()).count { y -> image.getPixel(x, y) == mainFill } }
+        assertTrue("Try again is not the main action", filled > at.width * at.height / 3)
     }
 
     @Test fun aListThatCannotBeReadSaysWhatToDo() {
