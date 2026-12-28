@@ -268,13 +268,36 @@ try{
 // versioned claim (`audio_sink_version` 2, AUDIO-TRANSPORT-PARITY-PLAN.md
 // §3.3): decode only, no offload, no passthrough, and no object audio, because
 // MSE renders every codec to PCM.
-function browserAudioSinks(acodec, outputChannels){
+// The layouts at which this player was qualified to play the server's own
+// lossless FLAC encode (AUDIO-CARRIER-QUALIFICATION.md). Declared per HLS
+// engine: the receipt covers Safari on macOS from 27.3, on native HLS and on
+// hls.js, and not progressive playback. canPlayType cannot stand in for it: it
+// says nothing about channel layout.
+function browserLosslessLayouts(transport){
+  if(transport!=="native"&&transport!=="hlsjs") return [];
+  try{
+    const ua=navigator.userAgent;
+    const version=/(?:^|[\s(;])Version\/(\d+)(?:\.(\d+))?/.exec(ua);
+    const major=version?parseInt(version[1],10):0, minor=version&&version[2]!==undefined?parseInt(version[2],10):0;
+    const qualified=/Macintosh/.test(ua)&&!(navigator.maxTouchPoints>1)&&/Safari\//.test(ua)&&
+      (major>27||(major===27&&minor>=3));
+    return qualified?["5.1(side)","7.1"]:[];
+  }catch(e){ return []; }
+}
+// `transport` is the HLS engine the claim is for, or absent for a decision or
+// a progressive file.
+function browserAudioSinks(acodec, outputChannels, transport){
   const raw=Math.floor(Number(outputChannels));
   const channels=Number.isFinite(raw)?Math.min(8,Math.max(2,raw)):2;
+  const losslessEvidence=codec=>{
+    const layouts=codec==="flac"&&transport?browserLosslessLayouts(transport):[];
+    return layouts.length?{lossless_encode_layouts:layouts}:{};
+  };
   return String(acodec||"").split(",").filter(codec=>["aac","mp3","opus","flac","ac3","eac3"].includes(codec))
     .map(codec=>({codec, max_channels:Math.min(channels,codec==="mp3"?2:codec==="ac3"?6:8),
       passthrough:false, sample_rates_hz:[44100,48000],
-      evidence:{decode:true, offload:false, passthrough:false, objects:false}}));
+      evidence:{decode:true, offload:false, passthrough:false, objects:false,
+        ...losslessEvidence(codec)}}));
 }
 // The decision and progressive query describe <video src>. Only an HLS
 // create can rely on the selected HLS engine. Raw FLAC and WebM/Ogg Opus
@@ -292,7 +315,8 @@ function browserAudioCodecs(transport){
     };
     if(supports('audio/mp4; codecs="opus"')||
       (direct&&(supports('audio/webm; codecs="opus"')||supports('audio/ogg; codecs="opus"')))) codecs.push("opus");
-    if(supports('audio/mp4; codecs="flac"')||(direct&&supports('audio/flac'))) codecs.push("flac");
+    // MSE in Safari knows FLAC only by its sample entry's spelling, `fLaC`.
+    if(supports('audio/mp4; codecs="flac"')||supports('audio/mp4; codecs="fLaC"')||(direct&&supports('audio/flac'))) codecs.push("flac");
     if(supports('audio/mp4; codecs="ac-3"')) codecs.push("ac3");
     if(supports('audio/mp4; codecs="ec-3"')) codecs.push("eac3");
   }catch(e){}
@@ -1641,8 +1665,9 @@ async function checkAudioRoute(p){
   const local=!p.sessionId&&!p.copyHls&&(p.method==="direct_play"||p.method==="remux");
   // Use the same native evidence the devicechange listener installed in
   // currentCapsDocument. An MSE-only claim would reopen every native file.
-  const acodec=local?PLAY_CAPS.acodec:browserAudioCodecs(plannedHlsTransport(hevcCopy));
-  const current=browserAudioSinks(acodec, browserOutputChannelsCached());
+  const transport=local?null:plannedHlsTransport(hevcCopy);
+  const acodec=local?PLAY_CAPS.acodec:browserAudioCodecs(transport);
+  const current=browserAudioSinks(acodec, browserOutputChannelsCached(), transport);
   const incumbent=p.capsSnapshot||null, sessionId=p.sessionId||null;
   const pendingOpen=!!(p.pendingOpenAttempt&&PLAY_OPEN_GATE.current(p.pendingOpenAttempt));
   const localAttachment=local&&p.started&&!p.sharedDirect&&!p.pendingMediaChange&&
@@ -2058,7 +2083,10 @@ function mseCanTake(srcCodec, audioCodec, bitDepth){
   if(!v) return false;                       // unknown codec: do not gamble
   const a=MSE_AUDIO[String(audioCodec||"").toLowerCase()];
   if(!a) return false;
-  return v.some(c=>{ try{ return mediaSource.isTypeSupported(`video/mp4; codecs="${c},${a}"`); }catch(e){ return false; } });
+  const spellings=a==="flac"?["flac","fLaC"]:[a];
+  return v.some(c=>spellings.some(name=>{
+    try{ return mediaSource.isTypeSupported(`video/mp4; codecs="${c},${name}"`); }catch(e){ return false; }
+  }));
 }
 // Should this remux take the HLS path instead of progressive /stream.mp4?
 //
