@@ -68,7 +68,6 @@ import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.ui.draw.clip
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
@@ -273,7 +272,6 @@ internal fun EncoreRow(
             .fillMaxWidth()
             .onFocusChanged { focused = it.isFocused }
             .encoreFocusFill(focused, MaterialTheme.shapes.medium, scale = scale)
-            .then(if (LocalEncoreTouch.current) Modifier.clip(MaterialTheme.shapes.medium) else Modifier)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = minHeight)
             .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -316,7 +314,6 @@ internal fun EncoreChip(
             .then(if (selected == null) Modifier else Modifier.semantics { this.selected = selected })
             .inFlight(!enabled)
             .encoreFocusFill(focused, CircleShape, rest = if (selected == true) SurfaceHi else SurfaceColor, border = Outline)
-            .then(if (touch) Modifier.clip(CircleShape) else Modifier)
             .clickable(role = Role.Button) { if (enabled) onClick() }
             .height(if (touch) 36.dp else 32.dp)
             .padding(horizontal = if (label == null) 8.dp else if (touch) 14.dp else 12.dp),

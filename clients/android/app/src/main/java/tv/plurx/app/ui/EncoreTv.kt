@@ -198,6 +198,8 @@ internal fun Modifier.encoreFocusFill(focused: Boolean, shape: Shape, rest: Colo
         .background(if (focused) MarqueeFocusWhite else rest, shape)
         .then(if (!focused && border != null) Modifier.border(BorderStroke(1.dp, border), shape) else Modifier)
         .semantics { tvFocusVisible = focused }
+        // The press and focus tint of what is clickable inside would otherwise fill the corners.
+        .clip(shape)
 }
 
 @Composable
@@ -232,7 +234,6 @@ internal fun EncoreButton(
             .inFlight(busy)
             .onFocusChanged { focused = it.isFocused }
             .encoreFocusFill(focused, shape, rest = if (primary) Palette.accentFill else if (touch) SurfaceHi else SurfaceColor.copy(alpha = 0.92f), border = if (primary) null else Outline)
-            .then(if (touch) Modifier.clip(shape) else Modifier)
             .clickable(role = Role.Button, onClick = onClick)
             .height(if (touch) 48.dp else if (compact) 36.dp else 42.dp)
             .padding(horizontal = if (touch) (if (compact) 8.dp else 16.dp) else if (compact) 15.dp else 20.dp),
