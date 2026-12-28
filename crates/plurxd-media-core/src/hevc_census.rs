@@ -1184,7 +1184,11 @@ mod tests {
         assert_eq!(samples, 7);
         let issued = issued.0.load(std::sync::atomic::Ordering::SeqCst);
         assert!(issued > 0, "the census read through its budget");
-        assert!(issued < 40 * 1024 * 1024, "{issued} bytes issued");
+        // Reads that filled the full window at each seek issue 92 MB here. How
+        // much a bounded one issues still varies by several MiB, because the
+        // kernel sizes ffmpeg's receive buffer and what it held at a seek counts
+        // too: a loaded CI host issued 42.5 MB.
+        assert!(issued < 64 * 1024 * 1024, "{issued} bytes issued");
     }
 
     #[tokio::test]
