@@ -49,6 +49,12 @@ final class AppModel: ObservableObject {
     /// Libraries tab, so nothing is out of reach meanwhile.
     @Published var hasSharedLibraries: Bool?
     @Published var libraryPreviews: [Int: [Item]] = [:]
+    /// Each library's title count, from the read behind its preview.
+    @Published var libraryTotals: [Int: Int] = [:]
+    /// Other servers' libraries and history, under Encore. See `loadShared`.
+    @Published var sharedServers: [SharedServer] = []
+    @Published var sharedContinue: [Item] = []
+    var sharedBook = SharedShelvesBook()
     @Published var homeLoading = true
     @Published var homeError: String?
     @Published var libraryGrouping: LibraryGrouping
@@ -676,6 +682,7 @@ final class AppModel: ObservableObject {
         authenticationGeneration &+= 1
         // Binge answers belong to one person on one server.
         bingeResetCaches()
+        clearShared()
         homeLoadTask?.cancel()
         homeLoadTask = nil
         homeLoadOwner = nil
@@ -749,6 +756,8 @@ final class AppModel: ObservableObject {
             let featuresResult = try? await loadedFeatures
             guard ownsHomeLoad(owner) else { return }
             if let loaded = featuresResult { features = loaded }
+            // Returns at once: another server never holds up this one.
+            loadShared()
 
             // Prime the category/library shelves after the useful first paint,
             // publishing each page the moment it lands so shelves fill in
@@ -765,6 +774,7 @@ final class AppModel: ObservableObject {
                 guard ownsHomeLoad(owner) else { return }
                 if let page {
                     libraryPreviews[library.id] = page.items ?? []
+                    libraryTotals[library.id] = page.total
                 }
             }
             // Shelves are published incrementally, so a library that has since
@@ -984,6 +994,7 @@ final class AppModel: ObservableObject {
         libraryPreviews = libraryPreviews.mapValues { $0.applyingReaderState(of: changed) }
         watchlist = watchlist.applyingReaderState(of: changed)
         favorites = favorites.applyingReaderState(of: changed)
+        applySharedTitleChange(changed)
         titleChanges.send(changed)
     }
 
@@ -1000,6 +1011,8 @@ final class AppModel: ObservableObject {
                 // Its watch state is kept on this server, which answers with it.
                 let watch = try await sharedLibraryClient().setWatched(shared.reference, watched: watched)
                 fresh = SharedItems.shared.setting(watch, on: item)
+                // Its history is not in the Home load below.
+                loadShared()
             } else {
                 try await setWatched(itemId: item.id, watched: watched)
                 // Saved either way: a failed read only leaves cards to the reload.
