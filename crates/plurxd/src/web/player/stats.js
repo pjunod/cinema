@@ -153,7 +153,8 @@ function playbackInfoSentStream(raw,binding){
     if(act){
       const index=take(a.source_index,x=>Number.isSafeInteger(x)&&x>=0);
       audio={action:act,index,codec:take(a.codec,text),channels:take(a.channels,positive),
-        bitrate:take(a.bitrate_bps,positive),language:take(a.language,text)};
+        bitrate:take(a.bitrate_bps,positive),language:take(a.language,text),
+        objects:take(a.object_audio,text)};
       // The description names the default soundtrack (API §9.7); a player
       // that switched to another one drops `audio` and keeps the rest.
       if(binding.audioIndex!=null&&index!=null&&index!==binding.audioIndex){ audio=null; leaves.audio=[]; }
@@ -207,7 +208,8 @@ function playbackInfoComparison(kind,source,sent,language){
   const audioRows=[["codec","Codec",sa.codec,apair&&audio.codec?piName(PI_AUDIO_CODEC,audio.codec):null],
     ["channels","Channels",sa.channels,apair?piChannels(audio.channels):null],
     ["bitrate","Bitrate",sa.bitrate,apair?piBitrate(audio.bitrate):null],
-    ["language","Language",sa.language,apair&&audio.language?(language?language(audio.language):audio.language):null]];
+    ["language","Language",sa.language,apair&&audio.language?(language?language(audio.language):audio.language):null],
+    ["objects","Object audio",sa.objects,apair?objectAudioName(audio.objects)||(sa.objects?"Not carried":null):null]];
   const aheader=apair?(sent.audioBasis==="sampled"?"Sent":"Planned"):null;
   const sound={
     columns:single||acopy?["Track, sent unchanged"]:apair?["Source",aheader]:["Source"],
@@ -996,7 +998,7 @@ function playbackStatsTelemetry(){
     s.bit_depth?`${s.bit_depth}-bit`:null,s.hdr_format||(s.hdr?hdrLabel(s.hdr):null)].filter(Boolean).join(" · ")||null;
   const sourceAudio=audio?[audio.codec&&String(audio.codec).toUpperCase(),
     audio.channels?fmtChannels(audio.channels):null,
-    audio.language?(langName(audio.language)||audio.language):null,
+    audio.language?(langName(audio.language)||audio.language):null,objectAudioName(audio.object_audio),
     p.audio&&p.audio.length>1?`+${p.audio.length-1} tracks`:null].filter(Boolean).join(" · "):null;
   let clientLoadedSeconds=null;
   if(v) try{ clientLoadedSeconds=bufferRunway(v); }catch(e){}
@@ -1297,7 +1299,8 @@ function playbackInfoPlayerReadings(){
     codec:s.video_codec?[piName(PI_VIDEO_CODEC,s.video_codec),piProfile(s.video_profile)].filter(Boolean).join(" "):null,
     bitrate:piBitrate(Number(s.bitrate)),frameRate:piFrameRate(s.frame_rate),container:piName(PI_CONTAINER,s.container),
     audio:track?{codec:piName(PI_AUDIO_CODEC,track.codec),channels:piChannels(track.channels),
-      bitrate:piBitrate(Number(track.bitrate)),language:track.language?langName(track.language):null}:null
+      bitrate:piBitrate(Number(track.bitrate)),language:track.language?langName(track.language):null,
+      objects:objectAudioName(track.object_audio)}:null
   };
   const comparison=playbackInfoComparison(kind,source,sent,langName);
   values.method=playbackInfoMethod(kind).word;

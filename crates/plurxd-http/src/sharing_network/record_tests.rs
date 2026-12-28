@@ -28,6 +28,8 @@ pub(crate) struct Api {
     broken: BTreeSet<String>,
     /// What they answer instead of 400.
     broken_with: Option<StatusCode>,
+    /// Answer a lookup of the key itself with this status instead.
+    key_status: Option<StatusCode>,
     /// How long a created share takes to be answered.
     share_delay: std::time::Duration,
     /// The login of the user who owns each key, when Tailscale tells.
@@ -38,7 +40,18 @@ pub(crate) struct Api {
     /// Runs when Tailscale has created a share, before it answers.
     on_share: Option<Box<dyn FnOnce() + Send>>,
 }
+impl Api {
+    /// Give KEY_A's devices to `owner`, and the key itself to `login`.
+    fn owned_by(&mut self, owner: &str, login: Option<&'static str>) {
+        for row in self.listings.get_mut(KEY_A).expect("listing") {
+            row["user"] = json!(owner);
+        }
+        self.logins.remove(KEY_A);
+        self.logins.extend(login.map(|login| (KEY_A, login)));
+    }
+}
 pub(crate) type Shared = Arc<Mutex<Api>>;
+const OWNER: &str = "owner@example.com";
 
 pub(crate) fn device(id: &str, host: &str, tailnet: &str, ip: &str) -> Value {
     json!({"id":id,"nodeId":format!("n{id}"),"name":format!("{host}.{tailnet}.ts.net"),"addresses":[ip]})
@@ -145,6 +158,9 @@ async fn serve_api(api: Shared) -> String {
     ) -> std::result::Result<Json<Value>, StatusCode> {
         let mut api = api.lock().expect("api");
         api.calls.push("key".into());
+        if let Some(status) = api.key_status {
+            return Err(status);
+        }
         let known = api.logins.contains_key(bearer(&headers).as_str());
         known
             .then(|| Json(json!({"id":"account","userId":"uOwner"})))
@@ -706,7 +722,11 @@ async fn an_ended_invite_answered_with_400_is_finished_by_its_devices_list() {
     let cluster = Cluster::new().await;
     let a = cluster.node("node-a", true);
     authorize(&a, KEY_A).await.expect("holder");
-    cluster.api.lock().expect("api").broken = ["500".to_owned()].into();
+    {
+        let mut api = cluster.api.lock().expect("api");
+        api.broken = ["500".to_owned()].into();
+        api.owned_by("Owner@Example.com", Some(OWNER));
+    }
     let job = record(Some("tail-a.ts.net"), None, vec![share("11", "500")]);
     store_job(&a, &job).await.expect("record");
     cluster.calls();
@@ -724,6 +744,84 @@ async fn an_ended_invite_answered_with_400_is_finished_by_its_devices_list() {
     };
     store_job(&a, &open).await.expect("open record");
     authorize(&a, KEY_A).await.expect("renewed key");
+}
+
+/// Another user of the tailnet may be shown fewer invites, so what their key
+/// does not list may still give the recipient access.
+#[tokio::test]
+async fn a_missing_invite_proves_nothing_unless_the_keys_user_owns_the_device() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    let job = record(Some("tail-a.ts.net"), None, vec![share("11", "500")]);
+    store_job(&a, &job).await.expect("record");
+    // Another user's key, a key whose user is unknown, a device no user owns.
+    for (login, tags) in [
+        (Some("other@example.com"), json!([])),
+        (None, json!([])),
+        (Some(OWNER), json!(["tag:server"])),
+    ] {
+        {
+            let mut api = cluster.api.lock().expect("api");
+            api.broken = ["500".to_owned()].into();
+            api.owned_by(OWNER, login);
+            api.listings.get_mut(KEY_A).expect("listing")[0]["tags"] = tags;
+        }
+        set_swept(&a, Swept::default());
+        cleanup(&a).await.expect("nothing to retry");
+        let left = jobs(&a).await.expect("records");
+        assert_eq!(left, std::slice::from_ref(&job), "{login:?}");
+        // The administrator decides, and it is not asked about every pass.
+        let stranded = account_status(&a).await.stranded;
+        assert_eq!(stranded.len(), 1, "{login:?}");
+        assert_eq!(stranded[0].reason, Reason::UnknownOutcome);
+        cluster.calls();
+        cleanup(&a).await.expect("nothing to retry");
+        assert_eq!(cluster.calls(), [""; 0]);
+    }
+    discard(&a, job.invitation).await.expect("discarded");
+    assert!(jobs(&a).await.expect("records").is_empty());
+    // Nor does it let a new key pass over a share that is still open.
+    let open = Job {
+        invitation: open_invitation(&a).await.id,
+        cleanup: false,
+        ..record(Some("tail-a.ts.net"), None, vec![share("11", "500")])
+    };
+    store_job(&a, &open).await.expect("open record");
+    assert_eq!(authorize(&a, KEY_A).await, Err(UNAVAILABLE));
+    assert_eq!(
+        discard(&a, open.invitation).await,
+        Err("sharing_network_not_stranded")
+    );
+    {
+        let mut api = cluster.api.lock().expect("api");
+        api.owned_by(OWNER, Some(OWNER));
+        api.listings.get_mut(KEY_A).expect("listing")[0]["tags"] = json!([]);
+    }
+    authorize(&a, KEY_A).await.expect("the share is over");
+}
+
+/// A lookup of the key's user that Tailscale limits decides nothing.
+#[tokio::test]
+async fn a_rate_limited_owner_lookup_ends_the_pass_and_strands_nothing() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    {
+        let mut api = cluster.api.lock().expect("api");
+        api.broken = ["500".to_owned(), "501".to_owned()].into();
+        api.owned_by(OWNER, Some(OWNER));
+        api.key_status = Some(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let shares = vec![share("11", "500"), share("11", "501")];
+    let job = record(Some("tail-a.ts.net"), None, shares);
+    store_job(&a, &job).await.expect("record");
+    cluster.calls();
+    let failed = cleanup(&a).await.expect_err("limited");
+    assert_eq!(failed.refused.and_then(|r| r.status), Some(429));
+    assert_eq!(cluster.calls(), ["list", "get 500", "invites 11", "key"]);
+    assert_eq!(jobs(&a).await.expect("records"), [job]);
+    assert!(account_status(&a).await.stranded.is_empty());
 }
 
 #[tokio::test]
@@ -767,11 +865,12 @@ async fn a_share_tailscale_will_not_end_keeps_no_other_and_says_why() {
 }
 
 #[tokio::test]
-async fn only_a_refusal_of_the_account_stops_a_pass() {
+async fn only_a_refusal_of_the_account_or_an_outage_stops_a_pass() {
     for (status, reaches_the_next) in [
         (StatusCode::FORBIDDEN, true),
         (StatusCode::UNAUTHORIZED, false),
         (StatusCode::TOO_MANY_REQUESTS, false),
+        (StatusCode::BAD_GATEWAY, false),
     ] {
         let cluster = Cluster::new().await;
         let a = cluster.node("node-a", true);

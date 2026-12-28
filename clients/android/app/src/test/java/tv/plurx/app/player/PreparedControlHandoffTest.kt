@@ -139,7 +139,7 @@ class PreparedControlHandoffTest {
         val delivered = source.substringAfter("private fun acknowledgementDelivered(").substringBefore("startPlaybackControl(bootstrap, claim)")
         val read = delivered.indexOf("switchedSnapshot(it, value)")
         val released = delivered.indexOf("pendingPreparedControlHandoff = null")
-        val sent = delivered.indexOf("playbackControl.endAfterFinalExchange(vm.viewModelScope, switched)")
+        val sent = delivered.indexOf("playbackControl.endAfterFinalExchange(vm.viewModelScope, switched, predecessorEnd.take())")
         assertTrue(read in 0 until released)
         assertTrue(released < sent)
     }
@@ -176,6 +176,9 @@ class PreparedControlHandoffTest {
         val commitReceived = CountDownLatch(1)
         val allowCommitAnswer = CountDownLatch(1)
         val callbackFinished = CountDownLatch(1)
+        // The predecessor's End, with every exchange the server had received by then.
+        val predecessorEnd = PredecessorEnd(scope)
+        val endedAfter = LinkedBlockingQueue<List<AcknowledgementState?>>()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val buffer = Buffer()
             chain.request().body!!.writeTo(buffer)
@@ -211,7 +214,7 @@ class PreparedControlHandoffTest {
                         check(intent.adoptCommittedAutomaticCandidate(effective.candidateId, effective.height,
                             effective.qualityAuto, pending.candidateOwner))
                         session.endAfterFinalExchange(scope, switchedSnapshot(PlaybackControlMapping.snapshot(
-                            observed.get().copy(isEnded = ended))!!, acknowledgement)) {}
+                            observed.get().copy(isEnded = ended))!!, acknowledgement), predecessorEnd.take())
                         observed.set(initial.copy(selection = standing.copy(quality =
                             QualitySelection.AutoCandidate(intent.automaticCandidateHeight, intent.automaticCandidateId!!))))
                         session.begin(pending.bootstrap!!, observed::get, transport = transport)
@@ -221,9 +224,13 @@ class PreparedControlHandoffTest {
             assertNotNull(firstRequest.poll(5, TimeUnit.SECONDS))
             observed.set(initial.copy(acknowledgement = committed()))
             session.reportEvidence()
+            predecessorEnd.retire(commitOutstanding = true) {
+                endedAfter.add(requests.map { it.second.acknowledgement?.state })
+            }
             assertTrue(commitReceived.await(5, TimeUnit.SECONDS))
             assertEquals(originalCandidate, intent.automaticCandidateId)
             assertEquals(0, requests.count { it.first == bootstrap.url })
+            assertTrue("an End before the commit is accepted retires the successor", endedAfter.isEmpty())
             val commit = requests.single { it.second.acknowledgement?.state == AcknowledgementState.COMMITTED }.second
             assertEquals(pending.standingSelection, commit.selection)
             allowCommitAnswer.countDown()
@@ -247,6 +254,9 @@ class PreparedControlHandoffTest {
                 assertEquals(committed().firstFrameUnixMs, report.acknowledgement!!.firstFrameUnixMs)
                 assertEquals(pending.standingSelection, report.selection)
                 assertEquals(PlaybackDemand.ACTIVE, report.demand)
+                val endedThen = endedAfter.poll(5, TimeUnit.SECONDS)
+                assertNotNull("the predecessor is still ended", endedThen)
+                assertTrue(AcknowledgementState.SWITCHED in endedThen!!)
                 assertFalse("the predecessor must not prepare another stream",
                     PlaybackControl.PREPARE_REPLACEMENT_ACTION in report.supportedActions.orEmpty())
             } else {

@@ -3325,7 +3325,7 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
     );
     for later in [
         "leave_shutdown.cancel();",
-        "prepare_restart_fence(",
+        "operations_shutdown.fence_until_exit().await;",
         "public_listener_stop.cancel();",
         "jellyfin_stop.cancel();",
     ] {
@@ -3334,6 +3334,17 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
             .unwrap_or_else(|| panic!("the drain still runs {later}"));
         assert!(handoff < at, "the handoff must run before {later}");
     }
+    let takeover = source
+        .split_once("media_sessions::takeover_loop(")
+        .expect("the daemon runs the takeover loop")
+        .1
+        .split_once("));")
+        .expect("the takeover spawn ends")
+        .0;
+    assert!(
+        takeover.contains("state.shutdown.clone()"),
+        "the token the drain cancels first also ends takeover, before the drain"
+    );
     let clone = source
         .find("let operations_shutdown = state.cluster.operations();")
         .expect("the handoff owns the facade operations");
@@ -3364,17 +3375,15 @@ fn the_signal_path_hands_leadership_off_before_any_listener_stops() {
         "the standalone drain has no leadership to hand off"
     );
     let fence = facade
-        .split_once("pubasyncfnprepare_restart_fence(")
-        .expect("the facade's restart fence")
+        .split_once("pubasyncfnfence_until_exit(")
+        .expect("the facade's final fence")
         .1
         .split_once("pub")
-        .expect("the restart fence delegate ends")
+        .expect("the final fence delegate ends")
         .0;
     assert!(
-        fence.contains(
-            "self.cluster.fence.begin_restart_preparation_until(expires_at_unix_ms).await"
-        ),
-        "the drain's media fence is the fence's own restart preparation"
+        fence.contains("self.cluster.fence.fence_until_exit().await"),
+        "the drain's media fence is the one no timer or cancellation reopens"
     );
 }
 
