@@ -47,7 +47,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -2874,9 +2873,8 @@ internal fun Controls(
                 television = formFactor == FormFactor.Television,
                 compact = formFactor == FormFactor.Compact,
                 onClose = onClose,
+                from = from,
             )
-            // Up into the foot of the heading's own ground, under its pills.
-            from?.let { EncoreFromPill(it, Modifier.offset(y = (-24).dp).padding(horizontal = if (formFactor == FormFactor.Compact) 20.dp else 36.dp)) }
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
                 OverlayTransport(Modifier)
             }

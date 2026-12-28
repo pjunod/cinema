@@ -241,7 +241,7 @@ private fun EncorePlayerTitle(
     }
 }
 
-/** [EncoreFrom] as one of the player's pills, on its own ground: a phone draws it below the heading's. */
+/** [EncoreFrom] as one of the player's pills, on a ground of its own under a finger. */
 @Composable
 internal fun EncoreFromPill(serverName: String, modifier: Modifier = Modifier) = OverPicture {
     val shape = RoundedCornerShape(6.dp) // the corners of QualityPill
