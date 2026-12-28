@@ -22,6 +22,7 @@
 //! directory. The panic test unwinds a run task. The reaping test kills
 //! ranges of both owners and boots.
 use super::*;
+use crate::copyrange::reap_range_manifests;
 
 const NODE: &str = "origin-node";
 const NAMESPACE: &str = "catalogue";

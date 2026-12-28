@@ -117,8 +117,8 @@ impl CopyRecipe {
             plurx_core::transcode::Pacing::unpaced(),
             self.video,
             self.audio_delivery.as_ref(),
-            "pipe:6",
-            "pipe:7",
+            crate::copyrange::CANONICAL_URL,
+            crate::copyrange::CLOCK_URL,
             crate::copyrange::SOURCE_TAP_URL,
         )
     }
@@ -736,7 +736,6 @@ impl CopyAnalysisRegistry {
     /// Take the last Local checkpoint before its writer releases source custody.
     /// The pending lock guards in-memory rows only. Retirement does not wait
     /// for space in the inbox or for an enabled Analysis dispatcher.
-    #[cfg(unix)]
     pub async fn accept_retiring_local_range(&self, message: CompletedCopyRange) {
         self.pending.lock().await.observe(message);
         crate::background_work::wake_fragment_analysis();

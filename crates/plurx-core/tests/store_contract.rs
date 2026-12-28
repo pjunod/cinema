@@ -998,6 +998,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "jobs_waiting_for_reader",
     "want_reader_for_jobs",
     "want_reader_for_analysis",
+    "want_reader_for_analysis_coordination",
     "reader_turn_is_over",
     "explain_job_claim",
     "claim_artifact_job",
@@ -24434,7 +24435,12 @@ fn contract_inventory_matches_every_store_method() {
     // one statement, for Home. Named in MEDIA_METHODS, covered on both
     // backends by title_logos_follow_the_current_match_and_are_asked_once.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 723, "review the Store method count");
+    // 723 -> 724: `want_reader_for_analysis_coordination` asks for a reader
+    // for the copy index a viewer's start wants. Named in
+    // BACKGROUND_JOB_METHODS, covered on both backends by
+    // reader_turns::a_plays_copy_index_gets_the_next_reader_on_every_backend.
+    // No new trait or supertrait of `Store`.
+    assert_eq!(declared.len(), 724, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -35503,6 +35509,75 @@ async fn network_prior_contract_runs_through_dyn_store() {
             .is_none());
     })
     .await;
+}
+
+/// Every voter of a contract cluster, paused in place: requests reach them and
+/// nobody answers. Resumed on drop, so a failed assertion leaves none stopped.
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+struct StalledVoters(Vec<libc::pid_t>);
+
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+impl StalledVoters {
+    fn stall(cluster: &ContractCluster) -> Self {
+        let mut stalled = Self(Vec::new());
+        for node in &cluster._nodes {
+            let pid = libc::pid_t::try_from(node._child.id()).expect("voter pid");
+            // SAFETY: the fixture owns this live child until the cluster drops.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0, "pause voter");
+            stalled.0.push(pid);
+        }
+        stalled
+    }
+}
+
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+impl Drop for StalledVoters {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            // SAFETY: as above; the cluster outlives this guard.
+            unsafe { libc::kill(*pid, libc::SIGCONT) };
+        }
+    }
+}
+
+/// Startup initializes the replicated server name on every boot and ends the
+/// process when that fails. A cluster that answers nobody for longer than one
+/// store attempt, and then recovers, must therefore not fail it. The stalled
+/// write may have committed, so its replay has to keep the first winner.
+#[cfg(all(unix, feature = "hiqlite-contract-tests"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_setting_initialization_waits_out_a_stalled_cluster() {
+    // Longer than one three-second store attempt, shorter than the recovery
+    // window an idempotent write is given.
+    const STALL: Duration = Duration::from_secs(4);
+    let _case = HIQLITE_CASE.lock().await;
+    let (cluster, store) = open_empty_backend_contract_store().await;
+
+    for (seed, case) in [
+        ("first name", "an absent name"),
+        ("another node's name", "a name the cluster already has"),
+    ] {
+        let stalled = StalledVoters::stall(&cluster);
+        let resume = tokio::spawn(async move {
+            tokio::time::sleep(STALL).await;
+            drop(stalled);
+        });
+        let started = std::time::Instant::now();
+        let name = store
+            .get_or_init_setting(plurx_core::store::keys::SERVER_NAME, seed)
+            .await;
+        let waited = started.elapsed();
+        resume.await.expect("resume the voters");
+        assert_eq!(
+            name.unwrap_or_else(|error| panic!("{case}: {error}")),
+            "first name",
+            "{case}"
+        );
+        assert!(
+            waited >= STALL,
+            "{case}: answered in {waited:?}, so the cluster never stalled"
+        );
+    }
 }
 
 #[tokio::test]

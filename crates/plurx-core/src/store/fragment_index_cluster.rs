@@ -179,6 +179,26 @@ pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
     )
 }
 
+/// [`analysis_source_capacity_clause`] for the physical phase of a copy
+/// coordinator. Its lease is charged to the analysis group, but a viewer's
+/// start asked for it and it waits in that group (`reader_turns`), so that
+/// group's turn admits it whatever the index backlog was served. One that did
+/// not wait, such as the next start's index after this one, takes the
+/// analysis group's turn like any request.
+pub(crate) fn coordination_source_capacity_clause(now: &str, node: &str) -> String {
+    let [foreground, readers, background, turn] =
+        analysis_source_capacity_terms(now, node, false).map(|(_, term)| term);
+    let start = super::reader_turns::start_reads_turn("required.resource_key", now);
+    format!(
+        "NOT EXISTS (SELECT 1 FROM analysis_required_resources required
+      WHERE required.request_id = analysis_requests.request_id AND (
+        {foreground}
+        OR {readers}
+        OR {background}
+        OR ({turn} AND NOT {start})))"
+    )
+}
+
 /// Whether a request leaves its film to a node that is already reading it.
 ///
 /// Every node has its own request for a file, created together and claimed in
@@ -2429,17 +2449,19 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 
 /// Terminal codes that are a verdict about the file itself: the work ran and
 /// this revision of the source cannot be done (the indexer's
-/// `IndexRefusal::Unsupported`, or a video that ends before its own declared
-/// duration on a clean exit and vouched reads, `source_video_short`).
+/// `IndexRefusal::Unsupported`, a video that ends before its own declared
+/// duration on a clean exit and vouched reads, `source_video_short`, or one
+/// whose content does not parse, `source_video_damaged`).
 /// Running the request again gives the same answer; a changed file is
 /// another source revision and is requested anew. The history shows
-/// `unsupported` as its own disposition and a shortfall as `expected`.
+/// `unsupported` as its own disposition and the other two as `expected`.
 ///
 /// Only an index build's request carries that verdict. A copy coordinator
 /// (its pipeline version is not an engine digest) reads no file and no step
 /// of it ends this way, so the code on one is not a verdict and does not
 /// retire it: [`analysis_file_verdict_sql`].
-const FILE_VERDICT_ANALYSIS_CODES_SQL: &str = "'unsupported', 'source_video_short'";
+const FILE_VERDICT_ANALYSIS_CODES_SQL: &str =
+    "'unsupported', 'source_video_short', 'source_video_damaged'";
 
 /// A terminal request, over the `analysis_requests` row aliased `row`, whose
 /// last error is a verdict about the file: the code on anything but a copy

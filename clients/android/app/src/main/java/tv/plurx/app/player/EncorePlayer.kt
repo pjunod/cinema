@@ -242,7 +242,7 @@ private fun onOff(on: Boolean) = if (on) "On" else "Off"
 @OptIn(UnstableApi::class)
 internal fun encorePlayerAudio(player: Player, tracks: List<AudioTrack>, selected: Long?, beforeOwn: () -> Unit, onTrack: (Long) -> Unit): List<RemoteChoice> =
     if (tracks.isNotEmpty()) tracks.map {
-        choice("audio:${it.index}", encoreAudioName(AudioStream(it.index, it.codec, it.channels, it.language, it.title, it.default)), it.index == selected) { onTrack(it.index) }
+        choice("audio:${it.index}", encoreAudioName(AudioStream(it.index, it.codec, it.channels, it.language, it.title, it.default, it.object_audio)), it.index == selected) { onTrack(it.index) }
     } else native(player, C.TRACK_TYPE_AUDIO, "audio", ::audioLabel, beforeOwn)
 
 @OptIn(UnstableApi::class)

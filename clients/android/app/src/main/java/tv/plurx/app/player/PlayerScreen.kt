@@ -3141,7 +3141,7 @@ private fun playerPlaybackInfo(
     }
     // The track playing, on a split session the confirmed one: a requested
     // switch is not what the server's description is compared against yet.
-    val playingAudio = playingAudioIndex(controller.confirmedSplitAudio, controller.selectedAudio)
+    val playingAudio = playingAudioIndex(controller.switchedSplitAudio, controller.selectedAudio)
     val selectedServerAudio = plan.audio.firstOrNull { it.index == playingAudio }
         ?: plan.audio.firstOrNull { it.default }
     val captions = controller.progressiveCaptions.selected
@@ -3220,7 +3220,7 @@ private fun playerPlaybackInfo(
             )
         },
         sourceAudio = sourceTrack?.let {
-            SourceAudioTrack(index = it.index, codec = it.codec, channels = it.channels, language = it.language, title = it.title)
+            SourceAudioTrack(index = it.index, codec = it.codec, channels = it.channels, language = it.language, title = it.title, objectAudio = it.object_audio)
         },
         sourceAudioTracks = sourceStreams.size,
         playerSize = pictureReadings(player.videoSize).playerSize,

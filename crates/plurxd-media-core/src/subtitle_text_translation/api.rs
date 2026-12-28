@@ -484,6 +484,7 @@ async fn enqueue(
         .await?
         .ok_or(ApiError::NotFound("text translation job"))?;
     state.local.models.translation.wake.notify_one();
+    state.local.models.translation.background_wake.notify_one();
     Ok(json!({"version":1,"job_id":id,"state":job.state}))
 }
 pub async fn job(state: &TextWorker<'_>, id: &str) -> Result<Value, ApiError> {

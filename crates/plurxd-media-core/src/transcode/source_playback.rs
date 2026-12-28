@@ -75,6 +75,9 @@ pub struct SourcePlaybackTarget {
 
 /// Immutable presentation selected by authenticated Source normalization and
 /// bound with the exact durable invocation. Raw client capabilities cannot mint it.
+///
+/// A video copy is only ever `BoundedRange`; an encoded or direct delivery is
+/// whichever its receiver asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceCopyPresentation {
     FullVod,
@@ -227,6 +230,10 @@ impl PreparedSourcePlayback {
         self.source_invocation_fingerprint = Some(binding.request_fingerprint().to_owned());
         self.source_presentation = Some(presentation);
         Ok(())
+    }
+    /// Whether this recipe copies its video rather than encoding it.
+    pub fn copies_video(&self) -> bool {
+        !crate::transcode::source_actor::source_recipe_is_encoded(self.request())
     }
     pub(crate) fn source_presentation(&self) -> Option<SourceCopyPresentation> {
         self.source_presentation

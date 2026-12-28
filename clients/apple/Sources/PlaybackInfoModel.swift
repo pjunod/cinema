@@ -115,6 +115,8 @@ struct PlaybackSourceFacts: Equatable {
     var audioBitrateBps: Int?
     var audioLanguage: String?
     var audioTitle: String?
+    /// The selected track's `object_audio`.
+    var audioObjects: String?
 }
 
 /// What identifies the session being played, so a description from any
@@ -390,7 +392,7 @@ extension PlaybackComparison {
         return PlaybackComparison(provenance: sent.hasSampledValue ? .sent : .planned, rows: rows, copied: copy)
     }
 
-    /// The Audio comparison: codec, channels, bitrate, language.
+    /// The Audio comparison: codec, channels, bitrate, language, object audio.
     static func audio(kind: PlaybackSessionKind, source: PlaybackSourceFacts,
                       sent: SentStream?) -> PlaybackComparison? {
         let sourceRows: [(String, String?)] = [
@@ -398,19 +400,28 @@ extension PlaybackComparison {
             ("Channels", PlaybackInfoFormat.channels(source.audioChannels)),
             ("Bitrate", source.audioBitrateBps.map(PlaybackInfoFormat.bitrate)),
             ("Language", PlaybackInfoFormat.language(source.audioLanguage)),
+            ("Object audio", AudioTrack.objectAudioName(source.audioObjects)),
         ]
         let fileUnchanged = kind == .directPlay || kind == .offline || sent?.packaging?.value == "file"
         let audio = sent?.audio
         if fileUnchanged { return single(.fileUnchanged, sourceRows) }
         // No audio description: none yet, or it describes another soundtrack.
         guard audio != nil else { return single(.sourceOnly, sourceRows) }
+        // A copy that names another codec is a different track of the same
+        // program sent in place of the selected one: its values, not the source's.
+        let sentCodec = PlaybackInfoFormat.codec(audio?.codec?.value)
         let copy = audio?.action?.value == "copy"
+            && (sentCodec == nil || sourceRows[0].1 == nil || sentCodec == sourceRows[0].1)
         func pick(_ own: String?, _ sourceValue: String?) -> String? { own ?? (copy ? sourceValue : nil) }
         let sentValues = [
-            pick(PlaybackInfoFormat.codec(audio?.codec?.value), sourceRows[0].1),
+            pick(sentCodec, sourceRows[0].1),
             pick(PlaybackInfoFormat.channels(audio?.channels?.value), sourceRows[1].1),
             pick(audio?.bitrateBps.map { PlaybackInfoFormat.bitrate($0.value) }, sourceRows[2].1),
             PlaybackInfoFormat.language(audio?.language?.value) ?? (copy ? sourceRows[3].1 : nil),
+            // Silence on a copy is no answer; an encode carries none, and
+            // another track says so itself.
+            AudioTrack.objectAudioName(audio?.objectAudio?.value)
+                ?? (!copy && sourceRows[4].1 != nil ? "Not carried" : nil),
         ]
         guard sentValues.contains(where: { $0 != nil }) else { return single(.sourceOnly, sourceRows) }
         let rows = zip(sourceRows, sentValues).compactMap { pair, sentValue -> PlaybackComparisonRow? in

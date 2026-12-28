@@ -501,6 +501,66 @@ class MainUnitReceiptsCase(unittest.TestCase):
             self.assertEqual(main.execute(journal, Path(directory) / 'receipt.json', suites, reviewed=Unreviewed()), 1)
             self.assertEqual(len(journal['passes']), 2)
 
+    def test_a_failed_run_step_names_the_failed_tests_after_its_journal(self):
+        """The encoded journal must not be the last thing a failed step says."""
+        import io
+
+        class Fixture(unittest.TestCase):
+            def test_ok(self):
+                pass
+
+            def test_failed(self):
+                self.fail('still failed')
+
+        class Broken(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                raise OSError('no fixture')
+
+            def test_never_reached(self):
+                pass
+
+        real = main.execute
+        scope = {'repository': 1, 'pr': 7, 'branch': 'topic', 'base': 'main', 'workflow': main.WORKFLOW}
+        environment = {'GITHUB_API_URL': 'https://forge.example/api/v1', 'GITHUB_SERVER_URL': 'https://forge.example',
+                       'GITHUB_REPOSITORY': 'owner/repository', 'GITHUB_TOKEN': 'token', 'GITHUB_SHA': X,
+                       'GITHUB_RUN_ID': '12', 'PR_NUMBER': '7', 'GITHUB_RUN_ATTEMPT': '1'}
+
+        def run(validation, operations):
+            output = io.StringIO()
+            with tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(os.environ, environment), \
+                 patch.object(main, 'PATH', Path(directory) / 'receipt.json'), \
+                 patch.object(main.subprocess, 'check_output', return_value=X + '\n'), \
+                 patch.object(main.adoption, 'git', return_value=''), \
+                 patch.object(main, 'identity', return_value=scope), \
+                 patch.object(main, 'ReviewedInputs', return_value=Unreviewed()), \
+                 patch.object(main, 'execute', lambda journal, path, **kw: real(
+                     journal, path, {'validation': validation, 'operations': operations}, **kw)), \
+                 patch('sys.stdout', output), patch('sys.stderr', output):
+                main.receipts.atomic_json(main.PATH, {
+                    'version': main.receipts.VERSION, 'scope': scope, 'run': 12, 'commit': X, 'complete': False,
+                    'fixture_errors': [], 'applicability_commit': X, 'passes': {}, 'reviewed_inputs': {}})
+                main.emit_snapshot(main.receipts.bounded_json(main.PATH.read_bytes()), 'start')
+                try:
+                    status = main.main(['run'] + [part for suite in main.receipts.SUITES.values()
+                                                  for part in ('--suite-dir', suite)])
+                except ReceiptError as error:
+                    status = error
+            return status, output.getvalue().rstrip().splitlines()
+
+        good, bad = Fixture('test_ok'), Fixture('test_failed')
+        status, lines = run([bad], [good])
+        self.assertEqual((status, lines[-2:]),
+                         (1, ['MAIN-UNIT-END final', f'Python units failed: 1: validation:{bad.id()}']))
+        self.assertEqual(set(main.read_snapshots(lines)), {'start', 'final'})
+        # A class whose fixture broke is named before the refusal it leads to.
+        status, lines = run([good], [Broken('test_never_reached')])
+        self.assertEqual(str(status), 'Unknown pending unit outcome')
+        self.assertRegex(lines[-1], r'^Python units failed: 1: operations:setUpClass \(')
+        status, lines = run([good], [good])
+        self.assertEqual((status, lines[-1]), (0, 'MAIN-UNIT-END final'))
+
     def test_main_unknown_runner_outcome_refuses_complete_receipt(self):
         class Fixture(unittest.TestCase):
             def test_silent(self):
