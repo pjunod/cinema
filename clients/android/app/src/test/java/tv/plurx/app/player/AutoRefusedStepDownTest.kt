@@ -24,8 +24,8 @@ class AutoRefusedStepDownTest {
     private val ladder = listOf(current, high, low)
     private val player = Any()
 
-    private fun refused(candidate: QualityCandidate = high, severe: Boolean = true, session: String = "s") =
-        AutoRefusedStepDown(session, player, current.id, 7L, candidate, AutoStepDownCause.Link, severe, 1_000L)
+    private fun refused(candidate: QualityCandidate = high, severe: Boolean = true, cause: AutoStepDownCause = AutoStepDownCause.Link) =
+        AutoRefusedStepDown("s", player, current.id, candidate, cause, severe, 1_000L)
 
     private fun action(refused: AutoRefusedStepDown = refused(), link: Double? = null, runway: Long = 4_850L,
         rate: Float = 1f, rejected: Set<String> = emptySet(), budget: Boolean = true, producer: Boolean = false,
@@ -43,7 +43,14 @@ class AutoRefusedStepDownTest {
     @Test fun freshEvidencePicksTheRungAgainOrEndsTheNeed() {
         assertEquals(AutoRefusedStepDownAction.Reopen(low), action(link = 9_000_000.0))
         assertEquals(AutoRefusedStepDownAction.Recovered, action(link = 80_000_000.0))
-        assertEquals(AutoRefusedStepDownAction.Reopen(high), action(link = 80_000_000.0, producer = true))
+    }
+
+    @Test fun aProducersNeedLastsOnlyWhileTheProducerIsBehind() {
+        val encode = refused(cause = AutoStepDownCause.Encode)
+        assertEquals(AutoRefusedStepDownAction.Reopen(high), action(encode, producer = true))
+        assertEquals(AutoRefusedStepDownAction.KeepPlaying, action(encode, producer = false))
+        assertEquals("a fast link does not help a slow producer",
+            AutoRefusedStepDownAction.Reopen(high), action(encode, link = 80_000_000.0, producer = true))
     }
 
     @Test fun theSwitchBudgetAndRejectedDecodersStillHold() {
@@ -61,15 +68,14 @@ class AutoRefusedStepDownTest {
         assertEquals(AutoStepDownCause.Encode, autoStepDownFallbackCause(null, 71e6, producerPressure = true))
     }
 
-    @Test fun aRefusedStepDownBelongsToTheExactPresentationThatAsked() {
+    @Test fun aRefusedStepDownBelongsToTheExactStreamThatAsked() {
         val step = refused()
-        assertTrue(step.isCurrent("s", player, current.id, 7L, 301_000L))
-        assertFalse(step.isCurrent("s", player, current.id, 7L, 301_001L))
-        assertFalse(step.isCurrent("s", player, current.id, 7L, 999L))
-        assertFalse(step.isCurrent("other", player, current.id, 7L, 2_000L))
-        assertFalse(step.isCurrent("s", Any(), current.id, 7L, 2_000L))
-        assertFalse(step.isCurrent("s", player, high.id, 7L, 2_000L))
-        assertFalse(step.isCurrent("s", player, current.id, 8L, 2_000L))
+        assertTrue(step.isCurrent("s", player, current.id, 301_000L))
+        assertFalse(step.isCurrent("s", player, current.id, 301_001L))
+        assertFalse(step.isCurrent("s", player, current.id, 999L))
+        assertFalse(step.isCurrent("other", player, current.id, 2_000L))
+        assertFalse(step.isCurrent("s", Any(), current.id, 2_000L))
+        assertFalse(step.isCurrent("s", player, high.id, 2_000L))
     }
 
     @Test fun onlyTheAttemptThatAskedCanLeaveAStepDownOwed() {
@@ -97,6 +103,13 @@ class AutoRefusedStepDownTest {
         ledger.began(two, refused(low))
         assertEquals(refused(low), ledger.failed(two) { it.candidate == low })
         ledger.settled()
+        // Given up without proof of cancellation: owed, but not confirmed
+        // until a later ask really is refused.
+        ledger.began(one, refused(high))
+        assertEquals(refused(high).copy(confirmed = false), ledger.failed(one, confirmed = false) { true })
+        ledger.began(two, refused(low))
+        assertEquals(refused(high), ledger.failed(two) { true })
+        ledger.settled()
         assertNull(ledger.refused)
     }
 
@@ -108,7 +121,7 @@ class AutoRefusedStepDownTest {
             .map { java.io.File(it) }.first { it.isFile }.readText()
         fun section(from: String, to: String) = source.substringAfter(from, "").substringBefore(to)
         val settle = section("private fun settleOptionalAutoFailure(", "private fun stepDownAsk(")
-        assertTrue(settle.contains("if (restored && blockTarget) keepRefusedStepDown(attempt)"))
+        assertTrue(settle.contains("if (restored && blockTarget) keepRefusedStepDown(attempt, confirmed)"))
         val tick = section("private fun tickDisplayAwareAuto(", "private fun continuousAutoUncertain(")
         val check = tick.indexOf("if (reopenForRefusedStepDown(")
         assertTrue(check in 0 until tick.indexOf("requestOptionalAutoCandidate(chosen)"))
@@ -118,8 +131,13 @@ class AutoRefusedStepDownTest {
         val stall = section("private suspend fun onStall(", "val requestVersion = stallGuard.beginRequest()")
         val evidence = stall.indexOf("selectAutoStallRecoveryCandidate(observation,")
         val fence = stall.indexOf("if (sessionId != session || !stallGuard.isCurrent(observation)) return", evidence)
+        val budget = stall.indexOf("if (!stallReopenBudget.canReopen())", fence)
         val fallback = stall.indexOf("selectRefusedStepDownForStall()")
-        assertTrue(evidence in 0 until fence && fence < fallback && fallback < stall.indexOf("val recipe = currentRecipe()"))
+        assertTrue(evidence in 0 until fence && fence < budget && budget < fallback &&
+            fallback < stall.indexOf("val recipe = currentRecipe()"))
+        val reopen = section("private fun reopenForRefusedStepDown(", "private fun selectRefusedStepDownForStall(")
+        assertTrue(reopen.indexOf("if (!refused.confirmed ||") in 0 until reopen.indexOf("adoptRefusedStepDown("))
+        assertTrue(source.contains("failAutoPreparation(confirmed = cancelProven)"))
         assertTrue(section("private fun adoptRefusedStepDown(", "\n    }\n").contains("autoSwitchTimes.add(now)"))
     }
 }

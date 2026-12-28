@@ -581,7 +581,7 @@ class Controller internal constructor(
                     Log.i("PlurxPlayback", "continuous previous quality restored request=$request cancelProven=$cancelProven")
                     if (request < 0 && request == continuousAutoRequest && continuousAutoEpoch == mediaMutationEpoch &&
                         autoExecuting() && autoDesiredCandidate?.id == row.text("candidate_id")) {
-                        failAutoPreparation()
+                        failAutoPreparation(confirmed = cancelProven)
                     } else directedChange?.takeIf { it.pending?.sequence == request }?.let { change ->
                         val pending = change.pending
                         if (pending != null && change.incumbentSelection != null && playbackIntent.retainQualityChange(pending, null)) {
@@ -3833,7 +3833,6 @@ class Controller internal constructor(
         selectAutoStallRecoveryCandidate(observation,
             observedAtMs, observedAtMs + openStallTracker.remainingRecoveryMs(event, observedAtMs, observedAtMs))
         if (sessionId != session || !stallGuard.isCurrent(observation)) return
-        selectRefusedStepDownForStall()
         // A reopen is a new recovery episode. If the replacement freezes at
         // the same playhead, it must receive its own bounded deadline rather
         // than inheriting the fired latch from the item it replaced.
@@ -3861,6 +3860,8 @@ class Controller internal constructor(
             surfaceOwner.exhaustedAfterReopenBudget(mediaMutationEpoch, positionMs)
             return
         }
+        // The reopen is certain now; a recovery that stops above must not spend it.
+        selectRefusedStepDownForStall()
         val reason = "stall"
         raiseRecoveryStep(null, "Reconnecting to the stream.")
         val attempt = beginPlaybackAttempt(reason, observedAtMs)
@@ -5690,11 +5691,11 @@ class Controller internal constructor(
         settleOptionalAutoFailure(boundary.optional, blockTarget = false)
     }
 
-    private fun failAutoPreparation(attempt: OptionalAutoAttempt? = optionalAutoAttempt) {
-        if (attempt != null) settleOptionalAutoFailure(attempt, blockTarget = true)
+    private fun failAutoPreparation(attempt: OptionalAutoAttempt? = optionalAutoAttempt, confirmed: Boolean = true) {
+        if (attempt != null) settleOptionalAutoFailure(attempt, blockTarget = true, confirmed = confirmed)
     }
 
-    private fun settleOptionalAutoFailure(attempt: OptionalAutoAttempt, blockTarget: Boolean) {
+    private fun settleOptionalAutoFailure(attempt: OptionalAutoAttempt, blockTarget: Boolean, confirmed: Boolean = true) {
         if (optionalAutoAttempt !== attempt) return
         val restored = attempt.withdraw(playbackIntent)
         // Even if a newer intent owns the wire, this ended attempt no longer
@@ -5706,22 +5707,22 @@ class Controller internal constructor(
         autoPreparing = false
         autoUpgradeSinceMs = null
         if (restored) playbackControl.reportEvidence()
-        if (restored && blockTarget) keepRefusedStepDown(attempt)
+        if (restored && blockTarget) keepRefusedStepDown(attempt, confirmed)
     }
 
     private fun stepDownAsk(chosen: tv.plurx.app.data.QualityCandidate, current: tv.plurx.app.data.QualityCandidate,
         cause: AutoStepDownCause?, severe: Boolean, now: Long): AutoRefusedStepDown? {
         val session = sessionId ?: return null
-        return AutoRefusedStepDown(session, player, current.id, mediaMutationEpoch, chosen, cause ?: return null, severe, now)
+        return AutoRefusedStepDown(session, player, current.id, chosen, cause ?: return null, severe, now)
     }
 
     private fun isCurrentStepDown(stepDown: AutoRefusedStepDown, now: Long): Boolean =
-        stepDown.isCurrent(sessionId, player, autoActiveCandidateId, mediaMutationEpoch, now)
+        stepDown.isCurrent(sessionId, player, autoActiveCandidateId, now)
 
     /** The next evaluation decides, not this call: a failed successor is still being released here. */
-    private fun keepRefusedStepDown(attempt: OptionalAutoAttempt) {
+    private fun keepRefusedStepDown(attempt: OptionalAutoAttempt, confirmed: Boolean) {
         val now = monotonicNowMs()
-        val kept = autoStepDown.failed(attempt) { isCurrentStepDown(it, now) } ?: return
+        val kept = autoStepDown.failed(attempt, confirmed) { isCurrentStepDown(it, now) } ?: return
         autoNextTickMs = 0L
         surfaceOwner.logOnly(mediaMutationEpoch, "auto_step_down_refused:${kept.cause.name.lowercase()}:severe=${kept.severe}:" +
             "runway_ms=${player.bufferedPosition - player.currentPosition}:${kept.candidate.id}")
@@ -5742,8 +5743,9 @@ class Controller internal constructor(
         producerPressure: Boolean, now: Long): Boolean {
         val refused = autoStepDown.refused ?: return false
         if (!isCurrentStepDown(refused, now)) { autoStepDown.settled(); return false }
-        // The outgoing selection is not this player's until its handoff settles.
-        if (pendingPreparedControlHandoff != null) return false
+        // The outgoing selection is not this player's until its handoff
+        // settles, and a reopen that cannot start must not spend the need.
+        if (!refused.confirmed || pendingPreparedControlHandoff != null || !playbackControlBootstrapFence.isActive()) return false
         return when (val action = refusedStepDownAction(refused, current, candidates, link, cost, producerPressure, now)) {
             AutoRefusedStepDownAction.KeepPlaying -> false
             AutoRefusedStepDownAction.Recovered -> { autoStepDown.settled(); false }
@@ -5771,7 +5773,9 @@ class Controller internal constructor(
             playbackIntent.pendingSeek != null || pendingPreparedControlHandoff != null) return
         val candidates = measuredCostCatalog()
         val current = candidates.firstOrNull { it.hasValidIdentity && it.id == autoActiveCandidateId } ?: return
-        val action = refusedStepDownAction(refused, current, candidates, link = null, cost = null, producerPressure = false, now)
+        val action = refusedStepDownAction(refused, current, candidates, link = null, cost = null,
+            producerPressure = autoActiveProductionPressure(sessionStatus, sessionStatusAgeMs?.let { now - it }, now,
+                sessionId, current.id, player.bufferedPosition - player.currentPosition), now)
         if (action !is AutoRefusedStepDownAction.Reopen) return
         adoptRefusedStepDown(action.candidate, now)
         surfaceOwner.logOnly(mediaMutationEpoch, "auto_quality_recovery:refused_step_down:${action.candidate.id}")
