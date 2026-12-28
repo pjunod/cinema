@@ -30,6 +30,30 @@ after publishing and committing a new pin; the application image refuses a
 runtime whose dovi_tool was built from another parser, so a change to the
 vendored parser crates needs both images republished.
 
+The speech engines are part of the runtime too, the Vulkan one included, so a
+change to them reaches a node only through a new publication. Three checks
+hold the pin to the tree:
+
+- The runtime records the files its engines were built from
+  (`scripts/subtitle-engine-inputs.sh`,
+  `/usr/share/doc/subtitle-engine/build-inputs.sha256`).
+- The application build prints the same list from its own tree and refuses a
+  runtime whose record differs.
+- `scripts/media-runtime pin` writes the recipe's identity above the runtime
+  pin (`# subtitle-engine-recipe-sha256:`): the `subtitle-engine-build` stage
+  and the files it builds from. `tests/operations/test_subtitle_engine_package.py`
+  fails when they change without a new pin. Run `pin` from a checkout of the
+  published source revision. It refuses to record a changed recipe for the
+  digest already pinned. For any other digest it cannot tell: the image does
+  not record the stage it was built from.
+
+The builder script and its manifest also make the macOS engines. An edit meant
+only for macOS still needs a new runtime before any Linux image builds.
+
+**Why:** the Vulkan engine landed on 2026-12-26 (#2879) with no new runtime.
+The build of `b42c66ad6` ran on three nodes that day, and each reported that
+its package carried no GPU speech engine.
+
 ## The application owns the DV helper bundle
 
 The bundle at `/usr/lib/plurx/dv-processing` is application source.
@@ -126,6 +150,24 @@ always requires the same digest to be available anonymously from the canonical
 public repository before updating source. Publish publicly first, then commit
 the source update. A missing base fails at image resolution; application builds
 never fall back to rebuilding it.
+
+## Vulkan speech engine — 2026-12-26
+
+Forgejo run 20886 built both platforms from `cb48fd28d` with `audited_amd64`
+enabled, and both passed their smoke checks. The amd64 image carries
+`whisper-cli-vulkan`, and both record this tree's engine inputs. The
+dependency images of that run were not published: their inputs are unchanged.
+
+| Image | Index | linux/amd64 | linux/arm64 |
+|---|---|---|---|
+| Media runtime | `sha256:73282be7da2c2f45c4001b04c87ba9ca17bac2f8622d1092e560fb9221f25f56` | `sha256:537f80e1c80c53061f03937aa507f67c0671aa858ca90e72046f0258ff06880d` | `sha256:a2c442ef8a47aa166c1a1d95c2fb3a26275463bebee03dc01a9dd307cba88f49` |
+
+The run's index job failed, as in run 20840: it landed on a container runner
+without a Docker daemon. An operator assembled the index from the two platform
+digests and pushed it to the private registry under the tag the job uses. Both
+publication workflows now ask for a runner with Docker. The public copy
+followed the 2026-11-27 procedure from an operator machine, with the owner's
+approval.
 
 ## glslang 16.6.0 for the DV dependencies — 2026-12-20
 

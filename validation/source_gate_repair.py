@@ -835,7 +835,7 @@ def repair_event(api, number, candidate, base, root, run_id, states):
                          retention.git_bytes(candidate, '.github/workflows/' + WORKFLOW)))
                      == WORKFLOW_SHA256
                      and api.get('/branches/main')['commit']['id'] == base
-                     and [row['commit']['id'] for row in api.pages('/branches') if row['name'] == branch] == [candidate]
+                     and receipts.branch_tip(api, branch) == candidate
                      and paperwork.git(root, 'rev-parse', 'HEAD') == candidate
                      and not qualification.promotion_ref(branch),
                      'Actual CI workflow, dispatch, PR enrollment or current main differs')

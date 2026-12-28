@@ -65,6 +65,12 @@ swept. A run in which any sample failed or overran can record a disagreement
 it saw but never agreement; otherwise it records an `inconclusive` verdict
 against the same revision and the copy keeps the historical behaviour.
 
+**A shared copy does not play a varying title.** Since 2026-12-25 every shared
+video copy is a bounded range, whose source tap ends the copy as
+`hevc_configuration_unsupported` when the configuration changes inside it. The
+viewer is told to convert the title. The retaining copy above serves this
+server's own playback.
+
 **An inconclusive run is recorded, not timed.** Until 2026-11-28 an
 inconclusive run recorded nothing and an in-memory map suppressed the next
 attempt for 600 s per node and per path, so every start after that window
@@ -90,6 +96,12 @@ failure is classed by what stopped it:
   as an empty box, so no run could conclude. Samples are now tagged `hev1`,
   which keeps the source's record, and the sets a record does not configure
   are compared across the samples, in film order, instead of with the record.
+  Until 2026-12-25 an index run could also spend its 128 MiB read ceiling on
+  an ordinary film: each seek discarded a 4 MiB window that had been charged
+  whole. Replaying the seven samples on five production films cost 128 to
+  147 MiB that way; the two replayed again with the bounded read-ahead now
+  used cost about 23 MiB each. The index request's identity advances with the
+  reader, because a finished request blocks another of the same identity.
   An `inconclusive` record now names the reader that could not conclude
   (`reader`); one from an older reader reads as absent, so only those files
   are measured again. Verdicts carry no reader and stand, and the record's
@@ -270,7 +282,7 @@ source repeats them at every keyframe.
 Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_retained_and_decodes_to_the_source_pixels`,
 `::a_retained_film_still_indexes_as_vod_presentable`,
 `::an_unreadable_file_records_nothing_and_is_not_retried_at_once`,
-`crates/plurxd/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_keeps_its_parameter_sets`,
+`crates/plurxd/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_refused`,
 `crates/plurx-core/src/store/sharing_catalogue_details.rs::recording_the_hevc_census_keeps_the_shared_file_revision`.
 
 ## 5. Open — what is not yet proven

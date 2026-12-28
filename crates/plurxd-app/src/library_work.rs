@@ -116,8 +116,8 @@ impl JobManager {
     }
 
     /// Offer one finished DVR recording to the library. Every node's sweep
-    /// offers it each `interval` until its row links to an item; the
-    /// replicated admission makes that one request per interval.
+    /// offers it until its row links to an item; the replicated admission
+    /// makes those offers one request per `interval`.
     pub async fn offer_recording(
         &self,
         library_id: i64,

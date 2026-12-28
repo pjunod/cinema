@@ -153,13 +153,18 @@ internal class PlurxPlayerBuilder(private val context: Context, private val role
                 }
                 .build()
         }
+        val playbackThread = PlaybackThread()
         val renderers = (if (role in setOf(PlayerRole.Finite, PlayerRole.Successor))
             PreparedFrameRenderersFactory(context, continuousOutput, videoDecoderEvidence,
+                playbackThread = playbackThread,
                 // Each answer asks the system for the present output; a player
                 // that never requests tunnelling has no use for it.
                 refusesTunneling = if (!requestsTunneling(role, isTelevision(context))) null else context.applicationContext.let { app ->
                     { format -> TunnelingMemory.refuses(app, format, tunnelingRefusals) }
-                }) else DefaultRenderersFactory(context))
+                }) else object : DefaultRenderersFactory(context) {
+                    override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean) =
+                        super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)?.let(playbackThread::watch)
+                })
             .setEnableDecoderFallback(true)
         val ordinaryLoadControl = playbackLoadControl(
             context,
@@ -174,6 +179,7 @@ internal class PlurxPlayerBuilder(private val context: Context, private val role
             ContinuousLoadControl(ordinaryLoadControl, continuousOutput?.allocations) { id, timeline -> sources.binding(id, timeline) != null }
         } ?: ordinaryLoadControl
         val player = ExoPlayer.Builder(context)
+            .setPlaybackLooper(playbackThread.looper)
             .setLoadControl(loadControl)
             .setTrackSelector(selector)
             .setRenderersFactory(renderers)

@@ -333,10 +333,12 @@ struct DiagnosticReportButton: View {
     var title: String?
     var owner = "root"
     var label = "Report a problem"
+    /// Encore's Settings draws it as one of its rows.
+    var help: String?
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @FocusState private var focused: Bool
     var body: some View {
-        Button(label) {
+        Button {
             DiagnosticReportModel.shared.open(category: category, title: title, owner: owner)
             #if os(tvOS)
             let scope = navigation.activeScope
@@ -349,6 +351,12 @@ struct DiagnosticReportButton: View {
                     focused = true
                 }
             }
+            #endif
+        } label: {
+            #if os(tvOS)
+            if let help { EncoreTVSettingLabel(title: label, help: help, opens: true) } else { Text(label) }
+            #else
+            if let help { EncoreSettingLabel(title: label, help: help, opens: true) } else { Text(label) }
             #endif
         }
         .focused($focused)
