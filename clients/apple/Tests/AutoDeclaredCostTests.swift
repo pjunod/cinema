@@ -360,8 +360,71 @@ final class AutoDeclaredCostTests: XCTestCase {
         XCTAssertFalse(isCurrent(now: 301_001))
     }
 
-    /// The decision above only helps if every way a forced step-down can end
-    /// without a successor reaches it, and a voluntary upgrade never does.
+    /// A stall with film still loaded is not the step-down's: an unattributed
+    /// presentation wait must not lower Auto.
+    func testAStallWithFilmStillLoadedDoesNotSpendTheRefusedStepDown() {
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 40), .keepPlaying)
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 4.85), .reopen(ladder[2]))
+    }
+
+    func testOnlyARealDeficitIsWorthAnInterruption() throws {
+        let severe = try XCTUnwrap(pressureVerdict(transfer: body(bodySeconds: 37, candidate: current.id), runway: 8))
+        XCTAssertEqual(autoStepDownFallbackCause(severe, producerPressure: false), .link)
+        let producer = try XCTUnwrap(pressureVerdict(transfer: nil, runway: 8, producer: true))
+        XCTAssertEqual(autoStepDownFallbackCause(producer, producerPressure: true), .encode)
+        // A 12 Mb/s rung on a 14 Mb/s link: inside the margin that asks for a
+        // prepared switch, but the buffer still fills.
+        let rung = ladder[1]
+        let margin = try XCTUnwrap(autoLinkPressureVerdict(current: rung, eligible: ladder,
+            transfer: body(bodySeconds: 10, bytes: 17_500_000, candidate: rung.id), transferCurrent: true,
+            sessionId: "s", candidateId: rung.id, mildSamples: 2, producerPressure: false, runwaySeconds: 8,
+            playbackRate: 1, rejected: [], pressureOnly: false, nowMs: 1_000))
+        XCTAssertTrue(margin.pressure)
+        XCTAssertNil(autoStepDownFallbackCause(margin, producerPressure: false))
+    }
+
+    func testAFailedVoluntaryUpgradeNeverReopensOnAnOlderAttemptsNeed() {
+        let ask = refused(ladder[2])
+        var ledger = AutoStepDownLedger()
+        // The old ask left its attempt early; an upgrade begins and fails.
+        ledger.began(ask)
+        ledger.began(nil)
+        XCTAssertNil(ledger.failed(voluntary: true, exposed: false) { _ in true })
+        XCTAssertNil(ledger.refused)
+        ledger.began(ask)
+        XCTAssertNil(ledger.failed(voluntary: true, exposed: false) { _ in true })
+        XCTAssertNil(ledger.refused)
+        // An attempt that lost its owner withdraws only its own ask.
+        ledger.began(ask)
+        ledger.withdrew(refused(ladder[3]))
+        XCTAssertEqual(ledger.ask, ask)
+        ledger.withdrew(ask)
+        XCTAssertNil(ledger.ask)
+    }
+
+    func testTheLedgerKeepsTheFirstCurrentRefusalUntilItIsActedOn() {
+        let first = refused(ladder[2]), lower = refused(ladder[3])
+        var ledger = AutoStepDownLedger()
+        ledger.began(first)
+        XCTAssertEqual(ledger.failed(voluntary: false, exposed: false) { _ in true }, first)
+        XCTAssertNil(ledger.ask)
+        ledger.began(lower)
+        XCTAssertEqual(ledger.failed(voluntary: false, exposed: false) { _ in true }, lower)
+        XCTAssertEqual(ledger.refused, first)
+        // A presentation that is gone owes nothing, and its place is free.
+        ledger.began(lower)
+        XCTAssertEqual(ledger.failed(voluntary: false, exposed: false) { $0 == lower }, lower)
+        XCTAssertEqual(ledger.refused, lower)
+        ledger.settled()
+        XCTAssertNil(ledger.refused)
+        // A successor that reached the screen has its own fallback reopen.
+        ledger.began(first)
+        XCTAssertNil(ledger.failed(voluntary: false, exposed: true) { _ in true })
+        XCTAssertNil(ledger.refused)
+    }
+
+    /// The decisions above only help if every way a forced step-down can end
+    /// without a successor reaches them.
     func testEveryFailedStepDownIsKeptForTheTickAndForStallRecovery() throws {
         let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/PlayerController.swift"), encoding: .utf8)
@@ -371,14 +434,33 @@ final class AutoDeclaredCostTests: XCTestCase {
             return source[start.lowerBound..<end.lowerBound]
         }
         let tick = try section("private func tickDisplayAwareAuto(", "private func stepDownAsk(")
-        XCTAssertTrue(tick.contains("autoStepDownAsk = pressure ? stepDownAsk("))
-        XCTAssertTrue(tick.contains("reopenForRefusedStepDown(current: current"))
+        // Urgent evidence runs the pressure-only tick, so the check may not
+        // be fenced to the periodic one.
+        let check = try XCTUnwrap(tick.range(of: "\n        if reopenForRefusedStepDown(current: current"))
+        let asks = try XCTUnwrap(tick.range(of: "self.offerPreparedQualityChange()"))
+        XCTAssertLessThan(check.lowerBound, asks.lowerBound)
+        XCTAssertTrue(tick.contains("autoStepDown.began(ask)"))
+        XCTAssertTrue(tick.contains("self.autoStepDown.withdrew(ask)"))
         XCTAssertTrue(try XCTUnwrap(tick.range(of: "if !offered {")
             .map { tick[$0.upperBound...] }).contains("self.keepRefusedStepDown()"))
+        let boundary = try section("private func beginAutoBoundaryPreparation(", "private func withdrawAutoBoundary(")
+        XCTAssertTrue(boundary.contains("autoStepDown.began(nil)"))
         let abandoned = try section("func notePreparedSuccessorAbandoned(", "if reason == .failed {\n            let itemError")
-        XCTAssertTrue(abandoned.contains("if reason == .failed { keepRefusedStepDown() }"))
+        XCTAssertTrue(abandoned.contains("if reason == .failed { keepRefusedStepDown() } else { autoStepDown.began(nil) }"))
         let stall = try section("private func selectAutoStallRecoveryCandidate(", "private func selectAutoStallCandidateFromEvidence(")
-        XCTAssertTrue(stall.contains("currentRefusedStepDown(now: now)"))
+        XCTAssertTrue(stall.contains("adoptRefusedStepDown(next)"))
+        XCTAssertFalse(stall.contains("runwaySeconds:"), "the stall is decided on the real buffer")
+        let adopt = try section("private func adoptRefusedStepDown(", "func playbackControlPlayerChanged()")
+        XCTAssertTrue(adopt.contains("autoSwitchTimes.append(now)"))
+        // The reopen changes nothing until its own guard has passed: an
+        // interrupted hop must leave the step-down owed.
+        let reopen = try section("private func reopenForRefusedStepDown(", "private func adoptRefusedStepDown(")
+        let guarded = try XCTUnwrap(reopen.range(of: "self.preparedPlayer == nil else { return }"))
+        XCTAssertFalse(reopen[..<guarded.lowerBound].contains("adoptRefusedStepDown("))
+        for change in ["recipeRevision.change()", "autoDesiredCandidate =", "autoLastSwitchMs =", "autoSwitchTimes.append"] {
+            XCTAssertFalse(reopen[..<guarded.lowerBound].contains(change), change)
+        }
+        XCTAssertTrue(reopen[guarded.upperBound...].contains("self.adoptRefusedStepDown(next)"))
     }
 
     func testTwoMildBodiesStayUrgentForAsLongAsTheLastOneTookToArrive() {

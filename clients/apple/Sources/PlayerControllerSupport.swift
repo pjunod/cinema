@@ -836,7 +836,7 @@ func autoStallRecoveryVerdict(current: QualityCandidate, candidates: [QualityCan
 /// refused the stage, no offer came, or the staged successor failed. The
 /// incumbent still costs more than the link or the producer carries, so the
 /// need outlives the attempt. It belongs to the exact presentation that asked.
-struct AutoRefusedStepDown {
+struct AutoRefusedStepDown: Equatable {
     let session: String
     let attachment: ObjectIdentifier
     let incumbentCandidate: String
@@ -855,6 +855,49 @@ struct AutoRefusedStepDown {
         self.session == session && self.attachment == attachment && incumbentCandidate == candidate &&
             self.viewerEpoch == viewerEpoch && nowMs >= askedAtMs && nowMs - askedAtMs <= Self.validityMs
     }
+}
+
+/// The step-down in flight and the one that could not be prepared. Only a
+/// forced step-down enters, and only the attempt it belongs to may keep it, so
+/// a voluntary upgrade that fails can never reopen on an older attempt's need.
+struct AutoStepDownLedger {
+    private(set) var ask: AutoRefusedStepDown?
+    private(set) var refused: AutoRefusedStepDown?
+
+    /// Every prepared Auto ask replaces the last; `nil` for a voluntary one.
+    mutating func began(_ ask: AutoRefusedStepDown?) { self.ask = ask }
+
+    /// The attempt ended for a reason that is not a refusal.
+    mutating func withdrew(_ ended: AutoRefusedStepDown?) {
+        if ask == ended { ask = nil }
+    }
+
+    /// The attempt ended without a successor. A successor that already reached
+    /// the screen is not kept: its own fallback reopens, and a rung that failed
+    /// on screen is not one to reopen into. The first refusal named the rung
+    /// the link carries; later asks go lower only because that one is blocked,
+    /// so they do not replace it while it is still current.
+    mutating func failed(voluntary: Bool, exposed: Bool,
+                         isCurrent: (AutoRefusedStepDown) -> Bool) -> AutoRefusedStepDown? {
+        let ended = ask
+        ask = nil
+        if refused.map(isCurrent) != true { refused = nil }
+        guard let ended, !voluntary, !exposed, isCurrent(ended) else { return nil }
+        if refused == nil { refused = ended }
+        return ended
+    }
+
+    mutating func settled() { refused = nil }
+}
+
+/// What makes a forced step-down worth an interruption: a link below the
+/// incumbent's own cost, or a producer that cannot keep up. The headroom
+/// margin above that cost is reason to ask for a prepared switch, but the
+/// buffer still fills there, so it is no reason to stop the picture.
+func autoStepDownFallbackCause(_ verdict: AutoLinkPressureVerdict, producerPressure: Bool) -> AutoRecoveryCause? {
+    guard verdict.pressure else { return nil }
+    if let link = verdict.link, let cost = verdict.downsideCost, link < cost { return .link }
+    return producerPressure ? .encode : nil
 }
 
 enum AutoRefusedStepDownAction: Equatable {
@@ -877,7 +920,7 @@ func autoRefusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityC
                                producerPressure: Bool, runwaySeconds: Double?, playbackRate: Double,
                                rejected: Set<String>, switchBudgetOpen: Bool) -> AutoRefusedStepDownAction {
     let link = refused.cause == .link ? verdict?.link : nil
-    if link != nil, verdict?.mild == false { return .recovered }
+    if let link, let cost = verdict?.downsideCost, link >= cost { return .recovered }
     guard refused.cause == .link || producerPressure else { return .keepPlaying }
     guard refused.severe || verdict?.severe == true || switchBudgetOpen else { return .keepPlaying }
     guard let runwaySeconds, runwaySeconds.isFinite, playbackRate.isFinite,
