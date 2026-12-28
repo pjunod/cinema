@@ -102,7 +102,6 @@ internal val PlaybackInfoFields: List<InfoField> = listOf(
     InfoField("stalls", "Buffering interruptions", InfoPage.Health, null, "DRTCL", setOf(SummaryPlace.Overview)),
     InfoField("finding", "Playback finding", InfoPage.Health, null, "DRTC", setOf(SummaryPlace.Overview)),
     InfoField("subtitles", "Subtitles", InfoPage.Audio, null, "DRTCLO", setOf(SummaryPlace.Overview)),
-    InfoField("source_read", "Source read", InfoPage.Diagnostics, "Data availability", "RTCL", setOf()),
     InfoField("server_ready", "Ready on server", InfoPage.Health, null, "RTCL", setOf()),
     InfoField("ready_state", "Ready state", InfoPage.Health, null, "RTCL", setOf(), foldsInto = "server_ready"),
     InfoField("ready_anchor", "Ready anchor", InfoPage.Diagnostics, "Ready window", "RTCL", setOf()),

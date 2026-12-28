@@ -323,6 +323,12 @@ impl SelectedStore {
         )
     }
 
+    /// Keep the installation locked until this process exits, even after this
+    /// store is shut down and dropped. For the daemon only.
+    pub fn retain_daemon_lock_until_process_exit(&self) -> Result<(), StoreError> {
+        crate::storage::native::retain_lock_until_process_exit(&self._daemon_lock)
+    }
+
     /// Read-only watch-state replication projection for the server API.
     #[must_use]
     pub fn replication_monitor(&self) -> status::ReplicationMonitor {
@@ -4755,7 +4761,7 @@ pub fn production_hiqlite_defaults_with_read_pool(read_pool_size: usize) -> Node
             .iter()
             .map(|table| Cow::Borrowed(*table))
             .collect(),
-        // Vendor patch 43: the replica content check reads every node's
+        // Vendor patch 44: the replica content check reads every node's
         // database at the entry that inserts here.
         applied_cut_table: Some(Cow::Borrowed(
             super::membership::replica_checks::REPLICA_CHECK_TABLE,

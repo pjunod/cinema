@@ -525,6 +525,12 @@ class Controller internal constructor(
     private var continuousUsed = false
     private var continuousFailedRequest: String? = null
     private var continuousAttachment: ContinuousAttachment? = null
+
+    /** A replaced continuous session's End, held while its commit is outstanding. */
+    private val predecessorEnd = PredecessorEnd(scope, expired = {
+        playbackTelemetry.report(event = "prepared_commit_unsettled", level = "warn",
+            message = "A prepared switch was not accepted in time; its predecessor is ended anyway.")
+    })
     private var continuousExecutedQuality = activeQuality
     private data class OwnedContinuous(val owner: ContinuousAttachment, val source: androidx.media3.exoplayer.source.MediaSource)
     private val continuousPending = LinkedHashMap<String, OwnedContinuous>()
@@ -1117,8 +1123,11 @@ class Controller internal constructor(
     /**
      * Media3 reported a sound track that would not open and is trying again.
      * Its own outcome comes first: the retry opening the track, or the
-     * playback failing, which [handleAudioSinkFailure] answers. When neither
-     * has happened after [SOUND_OPEN_RETRY_GRACE_MS] the open is stuck as
+     * playback failing, which [handleAudioSinkFailure] answers. It tries again
+     * only when earlier outputs are released, so that wait comes before its
+     * time is counted: a quick seek on a device still holding the output of
+     * the last one is not a sound the device refused. When neither has
+     * happened [SOUND_OPEN_RETRY_GRACE_MS] after that, the open is stuck as
      * reported, and it is answered as the failed playback it would have
      * become: untunnelled when tunnelling is to blame, otherwise the same
      * route check, transcode rescue or stop.
@@ -1128,6 +1137,7 @@ class Controller internal constructor(
         val owner = player
         val ticket = tunneling.openFailing(owner)
         scope.launch {
+            AudioOutputReleases.process.awaitReleased(owner.playbackLooper)
             delay(SOUND_OPEN_RETRY_GRACE_MS)
             if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch
             // The screen's scope outlives a released controller.
@@ -3203,6 +3213,12 @@ class Controller internal constructor(
     var confirmedSplitAudio by mutableStateOf<Long?>(null)
         private set
 
+    /** [confirmedSplitAudio] where the master offers a choice. A single
+     *  soundtrack is what the server sends for the selected track, and can be
+     *  another track of the same program, so it is no switch. */
+    var switchedSplitAudio by mutableStateOf<Long?>(null)
+        private set
+
     private fun splitAudioOptions(
         tracks: Tracks = player.currentTracks,
         owner: ExoPlayer = player,
@@ -3217,8 +3233,10 @@ class Controller internal constructor(
     }
 
     private fun confirmSplitAudio(tracks: Tracks) {
-        val observed = splitAudioOptions(tracks)?.singleOrNull { it.selected }
+        val options = splitAudioOptions(tracks)
+        val observed = options?.singleOrNull { it.selected }
         confirmedSplitAudio = observed?.sourceIndex
+        switchedSplitAudio = switchedSplitAudio(options)
         val pending = pendingSplitAudio ?: return
         if (player !== pending.player || sessionId != pending.session || mediaMutationEpoch != pending.epoch ||
             pending.authorization != Session.playbackAuthorization().generation ||
@@ -4910,14 +4928,16 @@ class Controller internal constructor(
         playbackControlBootstrapFence.invalidate()
         pendingPreparedControlHandoff = null
         pendingPreparedControlPlayer = null
+        // A commit still owed is what the final exchange carries.
+        val endPredecessor = predecessorEnd.take()
         if (settling != null) {
-            playbackControl.endAfterFinalExchange(
-                vm.viewModelScope,
-                settling,
-                afterFinalExchange,
-            )
+            playbackControl.endAfterFinalExchange(vm.viewModelScope, settling) {
+                endPredecessor()
+                afterFinalExchange()
+            }
         } else {
             playbackControl.end()
+            endPredecessor()
             afterFinalExchange()
         }
     }
@@ -6059,6 +6079,8 @@ class Controller internal constructor(
      */
     private fun controlReportingGaveUp(failure: String) {
         surfaceOwner.logOnly(mediaMutationEpoch, "control reporting stopped ($failure)")
+        // No later exchange can carry the commit, so nothing is left to wait for.
+        predecessorEnd.release()
         // The item may still be attached and able to play out its buffer, but
         // the session behind it is gone: Play must open the replacement rather
         // than run into the playlist's 404.
@@ -6731,7 +6753,9 @@ class Controller internal constructor(
         if (retired === continuousPlayer) continuousAttachment?.closeAdmission()
         retired.release()
         if (retired === continuousPlayer) {
-            continuousAttachment?.finishAfterRelease()
+            continuousAttachment?.let { attachment ->
+                predecessorEnd.retire(commitOutstanding = commitOutstanding()) { attachment.finishAfterRelease() }
+            }
             continuousAttachment = null
         }
         val reopen = preparedRollbackReopen ?: return
@@ -6754,6 +6778,11 @@ class Controller internal constructor(
      * vanish.
      */
     private var pendingAcknowledgement: ActionAcknowledgement? = null
+
+    /** The successor is on screen and the server has not yet accepted that it is. */
+    private fun commitOutstanding(): Boolean = pendingAcknowledgement?.let {
+        it.state == AcknowledgementState.COMMITTED && pendingPreparedControlHandoff?.owns(it) == true
+    } ?: false
 
     /**
      * The server named a successor. Build the second pipeline and align it.
@@ -7800,6 +7829,7 @@ class Controller internal constructor(
                 !playbackControlBootstrapFence.isActive() || controlObservationIsClosed
             ) {
                 pendingAcknowledgement = null
+                predecessorEnd.release()
                 return
             }
             if (!handoff.receiptAccepted(value, response.delivery?.preparation,
@@ -7815,9 +7845,14 @@ class Controller internal constructor(
             // The server keeps the predecessor for a drain, and the successor's
             // control closed with it, until it hears that the viewer moved. Say
             // so on the predecessor's reporter and stop it, without sending
-            // End, then claim the successor that actually rendered.
-            if (switched != null) playbackControl.endAfterFinalExchange(vm.viewModelScope, switched) {}
-            else playbackControl.end()
+            // End, then claim the successor that actually rendered. A continuous
+            // predecessor's own End follows that report.
+            if (switched != null) {
+                playbackControl.endAfterFinalExchange(vm.viewModelScope, switched, predecessorEnd.take())
+            } else {
+                playbackControl.end()
+                predecessorEnd.release()
+            }
             playbackControlBootstrapFence.invalidate()
             effectiveProcessing = null
             effectiveProcessingGeneration = null
@@ -7838,6 +7873,7 @@ class Controller internal constructor(
             startPlaybackControl(bootstrap, claim)
         } else {
             pendingAcknowledgement = null
+            predecessorEnd.release()
         }
     }
 }
@@ -8659,6 +8695,22 @@ private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole):
     return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence, tunnelingRefusals)
 }
 
+/** Plays one of the player's own tracks, for a source the server listed none for. */
+internal fun Player.pinTrack(group: androidx.media3.common.Tracks.Group, index: Int) {
+    trackSelectionParameters = trackSelectionParameters.buildUpon()
+        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+        .setTrackTypeDisabled(group.type, false)
+        .build()
+}
+
+/** Shows none of the player's own text tracks. */
+internal fun Player.dropText() {
+    trackSelectionParameters = trackSelectionParameters.buildUpon()
+        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        .build()
+}
+
 // Keep the pending language choice tied to one of the two supported caption tasks.
 private enum class CaptionMenuTask(val wireValue: String, val label: String) {
     TRANSCRIBE("transcribe", "Generate captions (spoken language)"),
@@ -8734,10 +8786,7 @@ internal fun TrackMenu(
                         ) {
                             progressiveCaptions.off()
                             deviceCaptions?.deselect()
-                            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-                                .build()
+                            player.pinTrack(group, i)
                             onDismiss()
                         }
                     }
@@ -8766,10 +8815,7 @@ internal fun TrackMenu(
                     modifier = initialFocusModifier(enabled = true),
                 ) {
                     if (!serverOwnsSubtitles) {
-                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                            .build()
+                        player.dropText()
                     }
                     onServerSubtitle(null)
                     onDismiss()
@@ -8795,10 +8841,7 @@ internal fun TrackMenu(
                             ) {
                                 progressiveCaptions.off()
                                 deviceCaptions?.deselect()
-                                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i))
-                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                    .build()
+                                player.pinTrack(group, i)
                                 onDismiss()
                             }
                         }
@@ -8955,7 +8998,7 @@ internal fun serverSubtitleLabel(track: SubTrack): String =
     if (track.isPgsOverlay) "Overlay" else if (!track.isNativeHls) "Burn-in" else null,
 ).distinct().joinToString(" · ").ifBlank { "Subtitle" }
 
-private fun deviceCaptionDetail(support: DeviceSpeechSupport?, language: String?): String = when {
+internal fun deviceCaptionDetail(support: DeviceSpeechSupport?, language: String?): String = when {
     support is DeviceSpeechSupport.Unavailable -> support.reason
     support is DeviceSpeechSupport.Downloadable -> "Downloads a language model first"
     support == null && language == null -> "Choose the spoken language"

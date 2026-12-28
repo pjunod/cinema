@@ -15,6 +15,13 @@ import kotlinx.serialization.encodeToString
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "plurx")
 
+/** How many searches a profile keeps. */
+private const val RECENT_SEARCHES = 8
+private const val RECENT_SEARCHES_KEY = "recent_searches:"
+
+/** Whose recent searches they are; null until both the server and the viewer are known, when there is nobody to keep them for. */
+internal fun searchProfile(instance: String?, viewer: Long?): String? = if (instance == null || viewer == null) null else "$instance:$viewer"
+
 /**
  * Small persisted state: the last server + token (so the app reconnects
  * silently on launch) and the default audio/subtitle languages. The languages
@@ -191,6 +198,7 @@ class SettingsStore(private val context: Context) {
     /** Forget the server entirely — origin, identity, and credentials in one write. */
     suspend fun clearServer() {
         context.dataStore.edit { p ->
+            p.forgetSearches(p[Keys.INSTANCE_ID], viewer = null)
             SavedCluster.clear(p)
             p.remove(Keys.ORIGIN)
             p.remove(Keys.INSTANCE_ID)
@@ -211,8 +219,19 @@ class SettingsStore(private val context: Context) {
     }
 
     /** Drop the token (sign out) but keep the origin so the login screen is pre-filled. */
+    /** Signs out: the session goes, and with it what this viewer searched for. */
     suspend fun clearToken() {
-        context.dataStore.edit { it.remove(Keys.TOKEN) }
+        context.dataStore.edit { p ->
+            p.forgetSearches(p[Keys.INSTANCE_ID], p[Keys.USER_ID])
+            p.remove(Keys.TOKEN)
+        }
+    }
+
+    /** What is not known widens it: every viewer of the server, or everything. */
+    private fun MutablePreferences.forgetSearches(instance: String?, viewer: Long?) {
+        val own = searchProfile(instance, viewer)?.let { RECENT_SEARCHES_KEY + it }
+        val server = if (instance == null) RECENT_SEARCHES_KEY else "$RECENT_SEARCHES_KEY$instance:"
+        asMap().keys.filter { if (own != null) it.name == own else it.name.startsWith(server) }.forEach { remove(it) }
     }
 
     suspend fun saveLangs(audio: String, sub: String) {
@@ -234,6 +253,19 @@ class SettingsStore(private val context: Context) {
 
     suspend fun saveLiveTvLayout(storage: String) {
         context.dataStore.edit { it[Keys.LIVE_TV_LAYOUT] = storage }
+    }
+
+    /** What [profile] searched for and found on this device, the latest first. A query is one line. */
+    fun recentSearches(profile: String): Flow<List<String>> =
+        context.dataStore.data.map { p -> p[stringPreferencesKey(RECENT_SEARCHES_KEY + profile)].orEmpty().lines().filter { it.isNotBlank() } }
+
+    /** Puts [query] first; null forgets them all. */
+    suspend fun rememberSearch(profile: String, query: String?) {
+        val key = stringPreferencesKey(RECENT_SEARCHES_KEY + profile)
+        context.dataStore.edit { p ->
+            if (query == null) p.remove(key)
+            else p[key] = (listOf(query) + p[key].orEmpty().lines().filter { it.isNotBlank() && !it.equals(query, ignoreCase = true) }).take(RECENT_SEARCHES).joinToString("\n")
+        }
     }
 
     val liveTvMobileGuide: Flow<String?> = context.dataStore.data.map { it[Keys.LIVE_TV_MOBILE_GUIDE] }

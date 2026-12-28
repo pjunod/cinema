@@ -393,7 +393,7 @@ def live(sc, p, mode):
 
 
 def availability(sc, p):
-    rows = [("Source read", "No measurement exists")]
+    rows = []
     if sc["k2"] == "live-nosignal":
         rows.append(("Reception", "This tuner reports no signal data"))
     if p["id"] in ("ios", "ipad", "tvos"):
@@ -419,7 +419,9 @@ def diagnostics(sc, p, mode):
                                                   ("Status sample age", "1.1 s")])]
             continue
         groups.append((t, [r for r in rows if r[0] not in elsewhere]))
-    groups.append(availability(sc, p))
+    missing = availability(sc, p)
+    if missing[1]:
+        groups.append(missing)
     out = []
     if mode != "tv":
         icon = base.I_COPY if p["id"] == "web" else base.I_SHARE

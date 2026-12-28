@@ -384,7 +384,7 @@ pub(super) fn snapshot(
             if let Some(group) = trial {
                 trials.insert(group);
             }
-            protected.extend(inventory::protected_paths(&inventory));
+            protected.extend(inventory.protected_paths());
             obligations.push(ObligationRecord {
                 obligation_id: id,
                 graph_id: graph,
@@ -1078,6 +1078,7 @@ pub(super) fn execute(
         .connection
         .busy_timeout(remaining.min(std::time::Duration::from_millis(250)))?;
     let fingerprint = fingerprint(&operation.command)?;
+    let live_extinct = storage.live_extinct_copies.clone();
     let tx = storage
         .connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1113,6 +1114,11 @@ pub(super) fn execute(
                 "custody owner retired",
             ));
         }
+        let live = LiveOwner {
+            id: owner,
+            extinct_copies: &live_extinct,
+            ended: &storage.ended_obligations,
+        };
         let result = match &operation.command {
             Command::PrepareTyped {
                 batch,
@@ -1121,7 +1127,7 @@ pub(super) fn execute(
             } => typed::prepare(
                 &tx,
                 storage.witness.journal_id,
-                owner,
+                live,
                 operation.id,
                 batch,
                 handles,
@@ -1134,7 +1140,7 @@ pub(super) fn execute(
             } => prepare(
                 &tx,
                 storage.witness.journal_id,
-                owner,
+                live,
                 operation.id,
                 batch,
                 handles,
@@ -1352,13 +1358,27 @@ pub(super) fn execute(
     }
 }
 
+/// The journal's current owner, with the copies this process has proven
+/// extinct live and the earlier daemons' obligations that it has proven to
+/// hold nothing. Prepares are decided for the three together.
+#[derive(Clone, Copy)]
+struct LiveOwner<'a> {
+    id: Uuid,
+    extinct_copies: &'a LiveExtinctCopies,
+    ended: &'a BTreeSet<Uuid>,
+}
+
 /// A numeric memory vector covers known allocations only. One unknown
 /// producer peak occupies the node's producer slot until it settles; an
 /// actually retained resident row carries no active producer claim, and a
 /// processless known role (a direct read) has no native peak, as in the
-/// ledger. Its bytes stay in the aggregate.
+/// ledger. Its bytes stay in the aggregate. A copy whose process tree is
+/// proven extinct, live or by restart, owns no live peak either. An obligation
+/// that ended with its daemon has no producer at all, whatever it claimed; the
+/// ledger charges nothing for it on the same proof.
 fn check_memory_claim_combination(
     tx: &Transaction<'_>,
+    live: LiveOwner<'_>,
     incoming: impl IntoIterator<Item = (MemoryClaim, ResourceVector)>,
 ) -> Result<(), CustodyError> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1417,6 +1437,9 @@ fn check_memory_claim_combination(
                 return Err(codec::invalid());
             }
         }
+        if live.ended.contains(&id) {
+            continue;
+        }
         #[cfg(target_os = "linux")]
         if claim == MemoryClaim::UnknownProducerPeak
             && version >= 7
@@ -1424,6 +1447,12 @@ fn check_memory_claim_combination(
         {
             // Preserve the original durable vector and scratch authority.
             // A positively extinct local graph no longer owns a live peak.
+            continue;
+        }
+        if claim == MemoryClaim::UnknownProducerPeak
+            && live.extinct_copies.contains(id)
+            && live_extinct_copy_row(tx, live.id, id)?
+        {
             continue;
         }
         if !claim.is_processless_known(resources.processes) {
@@ -1436,6 +1465,37 @@ fn check_memory_claim_combination(
         }
     }
     Ok(())
+}
+
+/// The live extinction fact names an obligation; the row itself must still be
+/// the shape that fact can apply to: this owner's untrialed, unsettled,
+/// one-root rolling copy. Anything else keeps its unknown peak.
+fn live_extinct_copy_row(
+    tx: &Transaction<'_>,
+    owner: Uuid,
+    obligation: Uuid,
+) -> Result<bool, CustodyError> {
+    let row: Option<(Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT resources,manifest_json FROM obligations
+             WHERE obligation_id=?1 AND owner_id=?2 AND trial_group_id IS NULL
+               AND memory_claim='unknown_producer'
+               AND phase IN ('acquisition_possible','sealed','unknown_held')",
+            params![obligation.as_bytes(), owner.as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((resources, manifest)) = row else {
+        return Ok(false);
+    };
+    if extinct_rolling_copy_capacity(codec::vector_from_bytes(&resources)?).is_none() {
+        return Ok(false);
+    }
+    Ok(matches!(
+        codec_v2::decode_manifest(&manifest)?,
+        codec_v2::ManifestDocument::V2(manifest)
+            if codec_v2::scratch::bootstrap::rolling_copy_scratch(&manifest).is_some()
+    ))
 }
 
 fn fixed_planning_metadata_manifest(
@@ -1465,7 +1525,7 @@ fn include_memory_claim(
 ) -> Result<(), CustodyError> {
     let conflict = || {
         CustodyError::new(
-            ErrorKind::Conflict,
+            ErrorKind::ProducerBusy,
             "unknown producer peak conflicts with an active producer",
         )
     };
@@ -1495,12 +1555,13 @@ fn include_memory_claim(
 fn prepare(
     tx: &Transaction<'_>,
     journal: Uuid,
-    owner: Uuid,
+    live: LiveOwner<'_>,
     operation: Uuid,
     batch: &PrepareBatch,
     handles: &[ObligationHandle],
     trial: Option<Uuid>,
 ) -> Result<DiskResult, CustodyError> {
+    let owner = live.id;
     if batch.obligations.is_empty()
         || batch.obligations.len() > 6
         || batch.obligations.len() != handles.len()
@@ -1554,6 +1615,7 @@ fn prepare(
     }
     check_memory_claim_combination(
         tx,
+        live,
         batch
             .obligations
             .iter()

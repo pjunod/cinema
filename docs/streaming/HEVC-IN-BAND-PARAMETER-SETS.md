@@ -65,6 +65,12 @@ swept. A run in which any sample failed or overran can record a disagreement
 it saw but never agreement; otherwise it records an `inconclusive` verdict
 against the same revision and the copy keeps the historical behaviour.
 
+**A shared copy does not play a varying title.** Since 2026-12-25 every shared
+video copy is a bounded range, whose source tap ends the copy as
+`hevc_configuration_unsupported` when the configuration changes inside it. The
+viewer is told to convert the title. The retaining copy above serves this
+server's own playback.
+
 **An inconclusive run is recorded, not timed.** Until 2026-11-28 an
 inconclusive run recorded nothing and an in-memory map suppressed the next
 attempt for 600 s per node and per path, so every start after that window
@@ -206,6 +212,7 @@ copies that actually delete something:
 | VOD, census says they repeat the record | deleted (today's bytes) | #535's proof, or the Developer override |
 | Rolling (the fallback while a title is unproven) | always kept | no proof, no override |
 | Progressive `stream.mp4` | always kept | no proof, no override |
+| Shared growing copy, census says they vary | kept | no proof; the copy refuses if a random access sample it serves carries no PPS ([packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md) §3) |
 
 So an unanalysed title plays with correct colour through the rolling
 fallback instead of being refused, UNABOMBER plays through VOD once its
@@ -231,7 +238,7 @@ source repeats them at every keyframe.
 Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_retained_and_decodes_to_the_source_pixels`,
 `::a_retained_film_still_indexes_as_vod_presentable`,
 `::an_unreadable_file_records_nothing_and_is_not_retried_at_once`,
-`crates/plurxd/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_keeps_its_parameter_sets`,
+`crates/plurxd/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_refused`,
 `crates/plurx-core/src/store/sharing_catalogue_details.rs::recording_the_hevc_census_keeps_the_shared_file_revision`.
 
 ## 5. Open — what is not yet proven

@@ -1193,10 +1193,10 @@ caller-owned listeners through startup without releasing and rebinding their
 reserved addresses. Both are pending M6. The ledgers then contained
 sixteen generic rows, with fourteen pending and two accepted.
 
-**Rows 41 and 42 added, 2026-12-27.** The ledgers now contain
+**Rows 41 and 43 added, 2026-12-27.** The ledgers now contain
 eighteen generic rows, with sixteen pending and two accepted. Hiqlite 41 keeps the old leader's client
 stream until it has answered what it accepted, instead of failing those
-requests when another one is forwarded. Hiqlite 42 holds a committed entry that
+requests when another one is forwarded. Hiqlite 43 holds a committed entry that
 a node's own storage refuses, instead of recording it as applied.
 
 [Upstream PR 374](https://github.com/sebadob/hiqlite/pull/374) merged on

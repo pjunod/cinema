@@ -4126,6 +4126,32 @@ pub fn sampled_parameter_sets(
     })
 }
 
+/// Whether every HEVC random access sample of `fragment` carries a PPS before
+/// its first slice.
+///
+/// A copy that keeps its in-band sets because they change is entered by a seek
+/// at any of these samples. One without its own PPS decodes with the sample
+/// entry's, or with whichever definition the decoder met last.
+pub fn hevc_entries_carry_pps(init: &Init, fragment: &Fragment) -> Result<bool, Fmp4Error> {
+    let Some(video) = init.video() else {
+        return Ok(true);
+    };
+    for (_, bytes) in fragment.samples_with_bytes(video.id) {
+        let bytes = bytes.ok_or_else(|| {
+            Fmp4Error::Malformed("a sample points past the end of its fragment".into())
+        })?;
+        for nal in length_prefixed_nals(bytes, video.nal_length_size) {
+            match hevc_nal_type(nal) {
+                Some(34) => break,
+                Some(16..=21) => return Ok(false),
+                Some(0..=31) => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn without_trailing_zero_bytes(nal: &[u8]) -> &[u8] {
     let end = nal
         .iter()
@@ -7366,8 +7392,8 @@ mod finite_segmenter;
 mod prefix_budget;
 pub use copied_audio::{
     CopiedAudioClock, CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader,
-    EvidenceStream, EvidenceUnit, EvidenceWriter, UnitRecord, COPIED_AUDIO_MISMATCH,
-    EVIDENCE_HEADER_BYTES, EVIDENCE_VERSION, MIN_LOCATE_RUN,
+    EvidenceStream, EvidenceUnit, EvidenceWriter, IndexedFragment, UnitRecord,
+    COPIED_AUDIO_MISMATCH, EVIDENCE_HEADER_BYTES, EVIDENCE_VERSION, MIN_LOCATE_RUN,
 };
 pub use finite_segmenter::FiniteSegmenterLimits;
 
@@ -7966,7 +7992,16 @@ impl Segmenter {
     /// new fragment, which is the whole trick: a boundary can only be judged
     /// once you can see what comes after it.
     pub fn push(&mut self, fragment: Fragment) -> Result<Option<Published>, Fmp4Error> {
-        let mut fragment = fragment;
+        self.push_with(fragment, false)
+    }
+
+    /// [`Segmenter::push`]; `placed` when the fragment is already on the
+    /// film's timeline.
+    fn push_with(
+        &mut self,
+        mut fragment: Fragment,
+        placed: bool,
+    ) -> Result<Option<Published>, Fmp4Error> {
         // The admitted copy reservation is a ceiling like the byte and time
         // ceilings, not a property of the stream. `frag_keyframe` emits one
         // fragment per GOP, so an open-GOP remux with ~1 s GOPs and no clean
@@ -8012,7 +8047,9 @@ impl Segmenter {
                 ));
             }
         }
-        self.on_film_time_at(&mut fragment, None)?;
+        if !placed {
+            self.on_film_time_at(&mut fragment, None)?;
+        }
         self.place_copied_audio(&mut fragment)?;
         self.hold_first_picture_from_film_zero(&mut fragment)?;
         let class = classify(&fragment, &self.init);
@@ -8204,6 +8241,8 @@ impl Segmenter {
         planned: u64,
         target_seconds: u32,
     ) -> Result<Vec<Published>, Fmp4Error> {
+        // The overhang below counts only audio this generation serves.
+        self.settle_copied_audio()?;
         if self.next_index.checked_add(1) != Some(planned)
             || self.boundaries.is_none()
             || self.policy.strict_max_ticks.is_some()
@@ -8250,6 +8289,7 @@ impl Segmenter {
     /// video remains intact, every encoded sample is copied verbatim, and the
     /// tail stays within the same duration ceiling as the rest of the stream.
     pub fn finish(&mut self) -> Result<Vec<Published>, Fmp4Error> {
+        self.settle_copied_audio()?;
         self.finish_copied_audio()?;
         if self.pending.is_empty() {
             return Ok(Vec::new());

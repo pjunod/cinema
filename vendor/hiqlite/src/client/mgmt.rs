@@ -478,7 +478,7 @@ impl Client {
         Ok(state.raft_db.applied_mark.handle())
     }
 
-    /// Plurx patch 43: receive this node's read cuts, one per committed insert
+    /// Plurx patch 44: receive this node's read cuts, one per committed insert
     /// into `NodeConfig::applied_cut_table`. A new receiver replaces the last
     /// one. Remote clients return an error; there is no HTTP fallback.
     #[cfg(feature = "sqlite")]
@@ -1088,11 +1088,6 @@ impl Client {
             if let Some(wal) = &state.raft_cache.shutdown_handle {
                 wal.shutdown().await?;
             }
-            let _ = self
-                .inner
-                .tx_client_cache
-                .send_async(ClientStreamReq::Shutdown)
-                .await;
         }
         #[cfg(feature = "sqlite")]
         {
@@ -1125,12 +1120,11 @@ impl Client {
             rx.await
                 .map_err(|error| Error::Error(error.to_string().into()))?;
             wal?;
-            let _ = self
-                .inner
-                .tx_client_db
-                .send_async(ClientStreamReq::Shutdown)
-                .await;
         }
+        // Plurx patch 42: this signal alone stops the client streams. A
+        // `ClientStreamReq::Shutdown` queued behind other requests is never
+        // read while a stream reconnects, and the queue holds one: the last
+        // voter to stop waited forever for a peer that was already gone.
         self.inner.stream_shutdown.send_replace(true);
         let handles = self
             .inner

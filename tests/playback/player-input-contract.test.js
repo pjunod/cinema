@@ -282,7 +282,11 @@ test("every playback-info row has one home, the session kinds it applies to, and
   for (const page of fields.pages) {
     assert.ok([...fields.fields, ...planned].some((f) => f.home === page.id), `page ${page.id} holds no field`);
     for (const group of page.groups || []) {
-      assert.ok(fields.fields.some((f) => f.home === page.id && f.group === group), `group ${group} holds no field`);
+      const held = fields.fields.some((f) => f.home === page.id && f.group === group);
+      // Each client fills Data availability with the readings that are missing,
+      // so a field whose home it is could never have a reading to draw.
+      if (group === "Data availability") assert.ok(!held, `${group} is a field's home`);
+      else assert.ok(held, `group ${group} holds no field`);
     }
   }
   // A Live-TV-only reading on a film, or a server reading on a download, is

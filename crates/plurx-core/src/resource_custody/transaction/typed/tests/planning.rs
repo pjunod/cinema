@@ -239,9 +239,27 @@ mod namespace_extinction {
             .unwrap()
     }
 
+    /// A planning graph spends processes and memory, never a device or scratch.
+    fn planning_vector() -> ResourceVector {
+        ResourceVector {
+            hardware_slots: 0,
+            tuner_slots: 0,
+            scratch_bytes: 0,
+            ..vector(10)
+        }
+    }
+
     /// The planning P+M family under `old`, driven through the real journal
     /// transitions the original daemon committed before it aborted.
     fn stuck_family(old: OwnerIdentity, earlier: &[OwnerIdentity]) -> Stuck {
+        stuck_family_claiming(old, earlier, MemoryClaim::UnknownProducerPeak)
+    }
+
+    fn stuck_family_claiming(
+        old: OwnerIdentity,
+        earlier: &[OwnerIdentity],
+        claim: MemoryClaim,
+    ) -> Stuck {
         let mut f = fixture_for(false, old, earlier);
         let owner = f.owner;
         let original = typed_manifest(&f);
@@ -265,6 +283,12 @@ mod namespace_extinction {
                     reason: v2::FIXED_PLANNING_ROOT_LIVE_ONLY_REASON.into(),
                 };
             }
+            // A bounded planning producer names its sealed loader.
+            if let v2::MemberPlan::FixedPlanningEngineTaskV1 { task, .. } = member {
+                if claim != MemoryClaim::UnknownProducerPeak {
+                    task.dependency_tool_locator = "/usr/lib/ld-linux-x86-64.so.2".into();
+                }
+            }
         }
         let source: v2::Envelope = codec::decode(&rebind(
             codec::encode(
@@ -283,7 +307,8 @@ mod namespace_extinction {
             unreachable!()
         };
         batch.obligations[0].manifest = manifest.clone();
-        batch.obligations[0].memory_claim = MemoryClaim::UnknownProducerPeak;
+        batch.obligations[0].memory_claim = claim;
+        batch.obligations[0].resources = planning_vector();
         let graph_id = v2::Id::new(Uuid::new_v4()).unwrap();
         let member_id = v2::Id::new(Uuid::new_v4()).unwrap();
         let mut handle = handles[0].clone();
@@ -603,5 +628,159 @@ mod namespace_extinction {
         crate::resource_custody::planning_exit::close_previous(&mut f.storage, &options, before)
             .unwrap();
         assert_eq!(phase(&f, id), "prepared");
+    }
+
+    /// The next daemon on this data directory, opened as production opens it.
+    fn reopen(root: &std::path::Path, owner: &OwnerIdentity) -> CustodyJournal {
+        CustodyJournal::open(options(root, owner.clone(), InstallationContext::Existing))
+            .expect("the next daemon opens the journal")
+            .0
+    }
+
+    /// Prepare one new planning producer whose native peak is unknown.
+    async fn prepare_unknown_producer(
+        journal: &CustodyJournal,
+        owner: &OwnerIdentity,
+    ) -> Result<Uuid, CustodyError> {
+        let (manifest, _, _) = v2::tests::planning::planning_fixture();
+        let mut manifest: v2::Manifest = codec::decode(
+            &codec::encode(&manifest)
+                .unwrap()
+                .replace(
+                    &manifest.owner_id.uuid().to_string(),
+                    &owner.owner_id.to_string(),
+                )
+                .replace(
+                    &manifest.graph_id.uuid().to_string(),
+                    &Uuid::new_v4().to_string(),
+                ),
+        )
+        .unwrap();
+        for member in &mut manifest.members {
+            if let v2::MemberPlan::LegacyV1 { planned } = member {
+                planned.domain = "local_process_observation_v1".into();
+                planned.recovery = RecoveryMethod::LiveOnly {
+                    reason: v2::FIXED_PLANNING_ROOT_LIVE_ONLY_REASON.into(),
+                };
+            }
+        }
+        let (new, _reservation) = new_obligation(owner.owner_id, planning_vector());
+        let (operation, obligation) = (Uuid::new_v4(), Uuid::new_v4());
+        let result = journal
+            .prepare_typed(
+                operation,
+                TypedPrepareBatch {
+                    obligations: vec![TypedNewObligation {
+                        runtime_binding: new.runtime_binding,
+                        allocation_epoch: new.allocation_epoch,
+                        resources: new.resources,
+                        memory_claim: MemoryClaim::UnknownProducerPeak,
+                        manifest,
+                    }],
+                    families: vec![FamilyRequest {
+                        family: journal.new_family(),
+                        roles: vec![(Role::Video, RoleTarget::New(0))],
+                    }],
+                    trial: false,
+                },
+                vec![obligation],
+                deadline(),
+            )
+            .expect("prepare queued")
+            .wait()
+            .await;
+        journal.acknowledge(operation).expect("prepare decided");
+        result.map(|_| obligation)
+    }
+
+    fn on_another_boot(marker: u64) -> OwnerIdentity {
+        let mut owner = init_owner(OTHER_NAMESPACE, marker);
+        owner.os_boot = BootIdentity::Known {
+            value: Uuid::new_v4(),
+            provider: "linux_kernel_boot_id".into(),
+            version: 1,
+        };
+        owner
+    }
+
+    /// The host rebooted while a planning graph was in flight. The ledger does
+    /// not charge what that graph left behind, so the journal must not refuse a
+    /// producer for it either, on this start or on any later one.
+    #[tokio::test]
+    async fn planning_left_by_an_earlier_boot_does_not_refuse_a_new_producer() {
+        for claim in [
+            MemoryClaim::UnknownProducerPeak,
+            MemoryClaim::KnownBounded {
+                active_producer: true,
+            },
+        ] {
+            let Stuck { f, p, m, .. } =
+                stuck_family_claiming(init_owner(OLD_NAMESPACE, 1), &[], claim);
+            let Fixture {
+                _root: root,
+                storage,
+                ..
+            } = f;
+            drop(storage);
+            let mut left = BTreeSet::from([p, m]);
+            for marker in [2, 3] {
+                let owner = on_another_boot(marker);
+                let journal = reopen(root.path(), &owner);
+                assert_eq!(
+                    journal.ended_obligations(),
+                    &left,
+                    "{claim:?}: the ledger charges none of these"
+                );
+                let live = prepare_unknown_producer(&journal, &owner)
+                    .await
+                    .unwrap_or_else(|error| panic!("{claim:?}, start {marker}: {error:?}"));
+                // The producer of this instance still holds the only slot.
+                assert_eq!(
+                    prepare_unknown_producer(&journal, &owner)
+                        .await
+                        .unwrap_err()
+                        .kind,
+                    ErrorKind::ProducerBusy
+                );
+                journal.drain().expect("journal closed");
+                left.insert(live);
+            }
+            // Nothing was settled for it: an older release can still open this.
+            let connection =
+                Connection::open(root.path().join("resource-custody/obligations.sqlite3")).unwrap();
+            let unsettled: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM obligations WHERE phase!='settled' AND settlement_json IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(unsettled, 4);
+        }
+    }
+
+    /// Without a proof that its processes ended, the graph may still run.
+    #[tokio::test]
+    async fn planning_left_by_an_unproven_exit_still_refuses_a_new_producer() {
+        let mut old = init_owner(OLD_NAMESPACE, 1);
+        old.daemon_process.pid = 7;
+        let Stuck { f, .. } = stuck_family(old, &[]);
+        let Fixture {
+            _root: root,
+            storage,
+            ..
+        } = f;
+        drop(storage);
+        let owner = init_owner(OTHER_NAMESPACE, 2);
+        let journal = reopen(root.path(), &owner);
+        assert!(journal.ended_obligations().is_empty());
+        assert_eq!(
+            prepare_unknown_producer(&journal, &owner)
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::ProducerBusy
+        );
+        journal.drain().expect("journal closed");
     }
 }

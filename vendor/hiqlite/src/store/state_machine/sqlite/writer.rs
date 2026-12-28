@@ -306,7 +306,7 @@ CREATE TABLE IF NOT EXISTS _metadata
         .expect("the writer owns its connection, so installing the update hook succeeds");
         mark.prime_schema_version(schema_version(&conn));
 
-        // Set once this image can no longer be trusted (Plurx patch 42).
+        // Set once this image can no longer be trusted (Plurx patch 43).
         let mut needs_rebuild = RebuildFlag::new(&path_lock_file);
 
         'main: loop {
@@ -1271,7 +1271,7 @@ CREATE TABLE IF NOT EXISTS _metadata
     tx
 }
 
-/// Plurx patch 42: why this node, and not the entry, failed.
+/// Plurx patch 43: why this node, and not the entry, failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalFailure {
     /// The statement had no effect and can run again: a full disk, an I/O
@@ -1463,7 +1463,7 @@ fn publish_then_send<T: ReplyOutcome>(
     }
     mark.publish(applied.map(|log_id| log_id.index));
     send_reply(kind, applied, tx, value);
-    // Plurx patch 43: after the reply, which it must not delay, and before
+    // Plurx patch 44: after the reply, which it must not delay, and before
     // this thread takes the next entry, which the cut must not see.
     if let Some(conn) = conn {
         mark.cuts
@@ -3204,7 +3204,7 @@ mod applied_mark_tests {
         fixture.shutdown().await;
     }
 
-    /// Plurx patch 43: a cut shows what its own entry left and nothing later,
+    /// Plurx patch 44: a cut shows what its own entry left and nothing later,
     /// and only a committed insert into the registered table pins one.
     #[tokio::test]
     async fn a_cut_is_the_database_at_its_own_entry() {

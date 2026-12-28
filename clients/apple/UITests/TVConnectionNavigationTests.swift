@@ -22,6 +22,25 @@ final class TVConnectionNavigationTests: TVNavigationTestCase {
         XCTAssertEqual(server.requestCount("POST /api/v1/auth/login"), 1)
     }
 
+    /// The other journeys start without a saved server, so only this one starts
+    /// against an address where nothing answers, and leaves it from there.
+    func testAnUnreachableSavedServerCanBeLeftForAnother() throws {
+        let server = try TVNavigationServer()
+        let app = openSignIn(origin: try server.start())
+        defer { app.terminate() }
+        signInToFixture(in: app)
+        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
+        app.terminate()
+        server.stop()
+        app.launch()
+        XCTAssertTrue(app.buttons["Try again"].waitForExistence(timeout: 45), app.debugDescription)
+        let change = app.buttons["Use a different server"]
+        reachForSetup(change, in: app, limit: 8)
+        assertFocus(change, in: app, context: "Reconnect can choose another server")
+        remote.press(.select)
+        assertFocus(app.buttons["Add server manually"], in: app, context: "Server picker after leaving Reconnect")
+    }
+
     func testSavedConnectionRecoveryReportAndRetryKeepCredentials() throws {
         let server = try TVNavigationServer()
         let origin = try server.start()

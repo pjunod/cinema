@@ -120,7 +120,6 @@ impl PendingSource {
     }
     /// Fold the rows of one Analysis generation. The first rows of a source
     /// that was only asked for establish its set.
-    #[cfg(unix)]
     fn observe_analysis(
         &mut self,
         phase: &plurx_core::store::analysis_coordination::AnalysisPhysicalPhase,
@@ -188,11 +187,6 @@ impl PendingSources {
     /// The demand's first attempt is not before `retry` from now, on a later
     /// dispatch wake, so it never runs against the start that raised it.
     fn demand(&mut self, demand: CopyIndexDemand, retry: Duration) {
-        // Only the copy engine can turn a demand into rows, and it is built
-        // for unix alone; elsewhere a demand could never be met.
-        if !cfg!(unix) {
-            return;
-        }
         let Ok(key) =
             plurx_core::store::copy_index_v3_source_key(&demand.catalog_namespace, &demand.source)
         else {
@@ -398,10 +392,7 @@ impl PendingSources {
         let mut keys = self
             .sources
             .iter()
-            .filter(|(_, pending)| {
-                (cfg!(unix) || pending.is_complete())
-                    && pending.retry_after.is_none_or(|at| at <= now)
-            })
+            .filter(|(_, pending)| pending.retry_after.is_none_or(|at| at <= now))
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
         keys.sort();
@@ -426,6 +417,12 @@ impl PendingSources {
         let deferred = self.working.remove(&key).unwrap_or_default();
         match source {
             Some(mut source) if matches!(attempt, Attempt::Busy | Attempt::Retry(_)) => {
+                let retry = match attempt {
+                    Attempt::Busy => {
+                        retry.min(Duration::from_millis(BUSY_RETRY_MAX_MS.unsigned_abs()))
+                    }
+                    _ => retry,
+                };
                 source.retry_after = Some(Instant::now() + retry);
                 self.sources.insert(key, source);
             }
@@ -652,12 +649,10 @@ async fn behind_requested_audio(context: &CopyAnalysisContext, file_id: i64) -> 
 }
 
 /// How often a running gap fill asks whether requested audio wants its reader.
-#[cfg(unix)]
 const REQUESTED_AUDIO_POLL: Duration = Duration::from_secs(5);
 
 /// Cancels `turn` once requested subtitle audio is due on a reader this
 /// source shares. A failed look is not a request: the fill keeps its reader.
-#[cfg(unix)]
 async fn watch_requested_audio(
     store: Arc<dyn Store>,
     node_id: String,
@@ -677,10 +672,8 @@ async fn watch_requested_audio(
 }
 
 /// Ends a gap fill's requested-audio watch with the gap fill.
-#[cfg(unix)]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
-#[cfg(unix)]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -1067,7 +1060,8 @@ pub(super) fn publish_source<'a>(
 /// again. A charged attempt (a failed or refused step) backs off as every
 /// other analysis retry does, growing with the attempts the request has
 /// spent, so a short outage cannot spend the whole attempt limit; a source
-/// that was only busy is not charged and waits the base interval.
+/// that was only busy is not charged and waits the base interval, at most
+/// [`BUSY_RETRY_MAX_MS`].
 pub(super) fn retry_delay_ms(
     request_id: &str,
     attempts: i64,
@@ -1078,9 +1072,14 @@ pub(super) fn retry_delay_ms(
     if charged {
         plurx_core::store::analysis_backoff_ms(request_id, attempts, base_ms, max_ms)
     } else {
-        base_ms
+        base_ms.min(BUSY_RETRY_MAX_MS)
     }
 }
+
+/// The longest a busy source waits to try again. Each try renews its want
+/// for the reader, which lapses after a minute, so a long configured
+/// interval would lose the turn it waits for.
+const BUSY_RETRY_MAX_MS: i64 = plurx_core::store::reader_turns::WANT_REFRESH_MS;
 
 /// The copy-index step an attempt failed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1442,7 +1441,6 @@ pub(super) async fn quarantine_defect(
 /// only while the source domain is idle, and foreground pressure pauses the
 /// phase's byte budget. The rows enter the same observation set as playback
 /// rows, so an overlap that differs discards the set instead of sealing it.
-#[cfg(unix)]
 async fn fill_gaps(
     context: &CopyAnalysisContext,
     pending: &mut PendingSource,
@@ -1572,23 +1570,6 @@ async fn fill_gaps(
         );
     }
     Ok(())
-}
-
-/// The copy engine is not built here; only whole-title playback seals.
-#[cfg(not(unix))]
-async fn fill_gaps(
-    _context: &CopyAnalysisContext,
-    pending: &mut PendingSource,
-    _source: &AnalysisCoordinationSource,
-    _claim: &AnalysisCoordinationClaim,
-    _request: &AnalysisRequest,
-    _lost: &CancellationToken,
-) -> Result<(), Attempt> {
-    if pending.is_complete() {
-        Ok(())
-    } else {
-        Err(Attempt::Busy)
-    }
 }
 
 /// What became of the coordination request for one exact source generation.

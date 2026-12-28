@@ -438,9 +438,11 @@ and reads `org.opencontainers.image.revision` from that ID rather than from the
 moving tag. The label must be nonempty and exactly match a tracked-clean
 checkout's `HEAD`; the server and discovery companion must both resolve to the
 same frozen ID. Only then does the target derive one startup period from the
-resolved Compose/TOML/environment configuration, prove that exact value, and
-apply it with `docker compose up -d --no-build --pull never`. An identity,
-configuration, or budget failure leaves the running voter untouched. If
+resolved Compose/TOML/environment configuration, prove that exact value, ask
+the cluster whether this voter may be replaced, and apply it with
+`docker compose up -d --no-build --pull never`. An identity, configuration or
+budget failure, or a refusal from the cluster, leaves the running voter
+untouched. If
 `origin/main` moved ahead of the published fleet tag, use the image revision
 printed by the refusal or wait for publication rather than bypassing the
 check.
@@ -2019,7 +2021,9 @@ Inside a root plurx owns, the entries are its own leftovers. Their permission
 bits and owning uid are not refusal conditions; they are removed. A symbolic
 link, device, socket, or FIFO inside scratch still aborts startup without
 touching anything, and a mount point inside scratch is reported explicitly as
-one. Traversal is also bounded by entry count and depth, as a safety device for
+one. The exception is a start at which a recovered job still holds its output:
+that entry is then logged, and the rest of scratch waits for a later start.
+Traversal is also bounded by entry count and depth, as a safety device for
 a directory plurx does not already own: exceeding a bound in an owned root
 leaves that scratch untouched for the boot, logs a warning, and lets startup
 continue, and the next boot retries. In an unowned root a bound is a refusal.
@@ -3008,23 +3012,10 @@ response is incompatible.
 
 #### A node that cannot store a committed entry
 
-A node whose disk is full, or whose database file returns an I/O error, holds
-the committed entry it cannot apply and tries again. Its apply lag grows, and
-it logs `this node cannot store a committed entry` every 30 seconds. Free the
-space soon: waiting entries are kept in memory. The node then logs `applied the
-held entry` and catches up by itself.
-
-- **Do not restart it while the disk is full.** The next start meets the same
-  entry before the node rejoins, and can time out or rebuild the database.
-- **If it is the leader**, replicated writes in the whole cluster wait with it.
-
-`this node's database is damaged or half-applied` means the process exits and
-its next start rebuilds the database from its own snapshot and log. If it exits
-again at the same index, that snapshot is damaged: rebuild from another voter,
-or restore a one-node install from a backup.
-
-Older builds skipped the entry with no log line and zero lag. A restart does
-not repair such a replica; rebuild it from a voter.
+For the log lines `this node cannot store a committed entry` and `this node's
+database is damaged or half-applied`, see
+[UNSTORABLE-ENTRIES.md](cluster/UNSTORABLE-ENTRIES.md). Free the disk space
+before you restart the node.
 
 #### Daily cluster check
 
@@ -3063,6 +3054,12 @@ all-voter aggregate, so none of these fallbacks authorizes a restart alone.
 
 Run one voter at a time. Never start a second step merely because the first
 process exited successfully.
+
+**Docker hosts:** `make docker-up` and `make docker-image-up` ask the cluster
+first. They refuse while another voter is not ready, naming it, and fail if the
+new container keeps restarting. `docker compose up -d` by hand asks nobody. See
+[the check](cluster/DOCKER-REPLACEMENT-CHECK.md) for what refuses and how to
+override it. The steps below are for other supervisors and for draining first.
 
 **Preflight**
 

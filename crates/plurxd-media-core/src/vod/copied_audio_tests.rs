@@ -2,10 +2,16 @@ use super::*;
 use plurx_core::testfixtures;
 
 pub(in crate::vodserve) fn truehd_file() -> MediaFile {
-    let mut file = super::super::copy_preparation_fixture::media_file_at(
-        testfixtures::source_with_truehd(),
-        12_000,
-    );
+    truehd_file_at(testfixtures::source_with_truehd(), 12_000)
+}
+
+/// The fixture laid out as a disc remux.
+pub(in crate::vodserve) fn remux_truehd_file() -> MediaFile {
+    truehd_file_at(testfixtures::source_with_remux_truehd(), 40_000)
+}
+
+fn truehd_file_at(path: PathBuf, duration_ms: i64) -> MediaFile {
+    let mut file = super::super::copy_preparation_fixture::media_file_at(path, duration_ms);
     file.audio_streams = vec![plurx_core::domain::AudioStream {
         index: 0,
         codec: "truehd".into(),
@@ -337,7 +343,7 @@ fn a_second_disagreement_fails_the_source_revision() {
     assert!(preparations.failed[&path].permanent);
     assert!(preparations
         .refusal(&path)
-        .is_some_and(|(_, why)| why.contains("second")));
+        .is_some_and(|why| why.contains("second")));
 }
 
 /// Remembered failures and re-preparations forget the oldest when full.

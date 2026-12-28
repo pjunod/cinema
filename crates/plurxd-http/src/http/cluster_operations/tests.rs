@@ -2630,6 +2630,100 @@ fn test_observations(membership: &MembershipStatus) -> Vec<ClusterNodeObservatio
         .collect()
 }
 
+fn replacement_codes(
+    membership: &MembershipStatus,
+    target: &str,
+    change: impl Fn(&mut [ClusterNodeObservation]),
+) -> Vec<(String, Option<String>)> {
+    let mut observations = test_observations(membership);
+    change(&mut observations);
+    replacement::replacement_blockers(membership, &observations, target)
+        .into_iter()
+        .map(|finding| (finding.code, finding.node_id))
+        .collect()
+}
+
+#[test]
+fn every_voter_of_a_healthy_cluster_may_be_replaced_whichever_leads() {
+    let membership = test_membership("node-1", 3);
+    // node-1 leads. The rollout verdict would name node-2 and nobody else.
+    for target in ["node-1", "node-2", "node-3"] {
+        let codes = replacement_codes(&membership, target, |rows| {
+            for row in rows {
+                if row.membership.node_id == target {
+                    let status = row.status.as_mut().expect("status");
+                    status.media.local_active_sessions = 3;
+                    status.media.drained = false;
+                }
+            }
+        });
+        assert_eq!(codes, [], "{target}");
+    }
+}
+
+#[test]
+fn a_second_voter_is_refused_until_the_first_is_ready_again() {
+    let membership = test_membership("node-2", 3);
+    let on_first = |change: fn(&mut ClusterNodeObservation)| {
+        replacement_codes(&membership, "node-2", |rows| change(&mut rows[0]))
+    };
+    let first = |code: &str| (code.to_owned(), Some("node-1".to_owned()));
+    assert_eq!(
+        on_first(|row| {
+            row.observation = ObservationState::Unreachable;
+            row.status = None;
+        }),
+        [first("voter_not_observed")]
+    );
+    assert_eq!(
+        on_first(|row| row.status.as_mut().expect("status").serving.ready = false),
+        [first("voter_not_ready")]
+    );
+    assert_eq!(
+        on_first(|row| {
+            row.status
+                .as_mut()
+                .expect("status")
+                .media
+                .new_admissions_blocked = true;
+        }),
+        [first("restart_preparation_active")]
+    );
+    assert_eq!(
+        on_first(|row| {
+            row.status.as_mut().expect("status").raft.apply_lag_entries = Some(4);
+        }),
+        [first("apply_lag_not_zero")]
+    );
+    assert_eq!(on_first(|_| {}), []);
+}
+
+#[test]
+fn a_broken_server_may_always_be_replaced_when_the_others_are_ready() {
+    // The two-voter cluster cannot keep its quorum through any restart; asking
+    // for one would refuse every deploy for ever.
+    for voters in [2, 3] {
+        let membership = test_membership("node-1", voters);
+        let codes = replacement_codes(&membership, "node-1", |rows| {
+            let status = rows[0].status.as_mut().expect("status");
+            status.serving.ready = false;
+            status.raft.sample_valid = false;
+            status.raft.apply_lag_entries = None;
+            status.raft.leader_id = None;
+        });
+        assert_eq!(codes, [], "{voters} voters");
+    }
+}
+
+#[test]
+fn voters_that_disagree_on_the_leader_refuse_a_replacement() {
+    let membership = test_membership("node-1", 3);
+    let codes = replacement_codes(&membership, "node-1", |rows| {
+        rows[2].status.as_mut().expect("status").raft.leader_id = Some(2);
+    });
+    assert_eq!(codes, [("leader_term_disagreement".to_owned(), None)]);
+}
+
 fn test_replication_status() -> plurx_core::cluster::migration::status::ReplicationStatus {
     serde_json::from_value(serde_json::json!({
         "backend": "replicated",
@@ -3678,6 +3772,7 @@ async fn local_operations_reads_cached_worker_capacity_and_never_refreshes_it() 
     sample.children = vec!["private process purpose".into()];
     sample.child_count = 1;
     sample.analysis_engine = Some("a".repeat(64));
+    sample.analysis_build = Some("private build".into());
     state.peer_status_cache.store_local_workers(sample);
     state
         .store
@@ -3692,6 +3787,7 @@ async fn local_operations_reads_cached_worker_capacity_and_never_refreshes_it() 
     );
     assert!(workers.children.is_empty());
     assert!(workers.analysis_engine.is_none());
+    assert!(workers.analysis_build.is_none());
     assert_eq!(workers.child_count, 1);
     tokio::time::advance(PEER_STATUS_CACHE_TTL).await;
     assert!(

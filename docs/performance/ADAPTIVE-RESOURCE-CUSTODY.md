@@ -70,7 +70,8 @@ those owner rows and their registration order and checks the request
 fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
-held. A changed boot is not used. Native cgroup leaves are not P members; the
+held. A changed boot is not used to settle them; it only stops them from being
+charged or counted ([amendment of 2026-12-23](#current-refusal-and-platform-behavior)). Native cgroup leaves are not P members; the
 native factory's clean-parent check fences them. A start removes only the empty
 ones. The startup gate is unchanged.
 
@@ -190,8 +191,13 @@ Worker RPC/admission/publication composition remains open, not advertised ready.
 Unreconciled custody is contained per obligation; it never stops the daemon.
 A recovered job that startup cannot close keeps its original owner and its full
 ledger charge, its protected paths stay excluded from every sweeper
-(`protects_output_path`), and startup scratch cleanup preserves the managed
-scratch root while any recovered obligation exists. Everything else serves.
+(`protects_output_path`), and startup scratch cleanup skips exactly those paths,
+matched by path or, inside the scratch root, by inode, and the directories
+leading to them. It preserves a whole managed scratch root only when a held path
+covers that root, the held paths cannot be read, or the tree exceeds the cleanup
+ceiling on entries or depth. An entry that cleanup refuses, such as a symbolic
+link, normally fails startup; while a job is held it is logged and the rest of
+the scratch waits for a later start. Everything else serves.
 Only a journal or storage failure, which makes every charge untrustworthy,
 fails startup. A successful root wait or file close alone does not establish
 descendant extinction.
@@ -204,15 +210,36 @@ fixed planning graphs and rolling-copy graphs whose scratch already reached
 RetiredClosed (the daemon exited between scratch retirement and the graph's
 final settlement).
 
+The installation lock carries that proof, so `plurxd` keeps one duplicate of it
+until the process exits. Shutting down and dropping the store does not release
+it, and the next daemon cannot start while the old one still finishes blocking
+work.
+
+A rolling-copy close commits its scratch retirement and its graph settlement
+separately. The retired grace and the last application alias lie between them,
+so the two cannot share a transaction without hiding the retired scratch from
+startup recovery. A graceful shutdown closes that window instead: after HTTP has
+drained it retires every rolling copy, ends the grace and waits, for about 30
+seconds at most (5 when the database's Raft core has died), until no copy that can still settle is unsettled. A hard kill, or a
+copy that misses that deadline, is left to startup. If the old daemon was init of
+a PID namespace, as in a container, startup settles a copy whose scratch was
+already retired, and removes the output of any other copy as described below.
+Otherwise the copy stays held and charged.
+
 **Amendment, 2026-12-23 — a direct play of an ended daemon is not charged.**
 Startup proves that an earlier daemon has ended when it was init of a destroyed
 PID namespace (above) or ran on an earlier boot. It then charges nothing for
 that daemon's direct sources and read domains, which were only its own
 descriptors and threads. After a reboot the same holds for its fixed planning
-graphs. The change is ledger-only (`resource_custody/ended_processes.rs`): the
+graphs. The proof is process-local (`resource_custody/ended_processes.rs`): the
 journal keeps those rows unsettled and every start derives the answer again,
 because an older release refuses a journal that settles with a proof it does not
-know. They still count toward the journal's limit of 1,024 active obligations.
+know. The journal's own producer check skips the same rows: a planning graph
+that a reboot ended holds no producer slot, so it cannot refuse a producer that
+the ledger admits. (Until 2026-12-26 only the ledger skipped them. One leftover
+planning graph of unknown peak then made the journal refuse every new process
+producer, on every start.) They still count toward the journal's limit of 1,024
+active obligations.
 At that limit the journal refuses new work; it always opens. Startup warns with
 the count and the limit, and `resource_ownership.ended_custody` in the system
 report shows both, because `unreconciled_custody` leaves these rows out.
@@ -319,12 +346,35 @@ wait is the whole tree's. Only then does the role spend
 its extinct-copy charge: process, CPU and unknown producer peak leave the live
 ledger; memory, handles and scratch stay charged while the output is
 protected. This is not restart's proof: restart projects the same charge only
-from the PID-namespace `RollingCopyReadersExtinctV1`. The change is
-ledger-only: the journal keeps full R and the unknown-peak claim until
-settlement, so restart derives its charge from its own proof as before.
+from the PID-namespace `RollingCopyReadersExtinctV1`. The durable row does not
+change: the journal keeps full R and the unknown-peak claim until settlement,
+so restart derives its charge from its own proof as before.
 An unfiltered root (a kernel without seccomp errno filters spawns it without
 the filter), a never-entered copy, a non-empty group, contained roles, trial
 members, shared families and fenced ledgers keep full R.
+
+**Amendment, 2026-12-22 — both books admit the next producer, so both honour
+the extinction.** The amendment above changed only the ledger. The journal
+applies the same one-unknown-producer rule inside each prepare and still
+counted the joined copy's unsettled row, so the ledger admitted a replacement
+stream that the journal then refused. The join now records the live fact in the
+journal's process-local memory before the ledger stops counting the copy, and
+the prepare's claim check skips such a row. The row must still be this owner's
+untrialed, unsettled, one-root rolling copy; any other row keeps its peak.
+Nothing about the fact is persisted, and it settles or refunds nothing.
+
+Two unsettled unknown-peak rows can therefore exist. A restart that proves the
+old namespace extinct projects or closes them as before. One that cannot prove
+it holds both: `memory_claims_fit` refuses every new producer while restored
+claims conflict, and stops refusing when reconciliation has settled them. There
+is no separate sticky fence.
+
+A planning prepare the journal definitely refused (`CommitCertainty` other than
+`Unknown`) has no obligation to settle. Cleanup returns P's charge on its
+retained inputs and its own sealed graph's native-absence witness, then M's on
+its application alias fence. An uncertain commit keeps both charged. The claim
+conflict has its own `ErrorKind::ProducerBusy`, which a rolling start answers
+as waitable capacity (503 `transcode_capacity_pending`).
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,

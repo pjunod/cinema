@@ -3970,10 +3970,8 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
         )
         .expect("exact replay");
     assert_eq!(replay.0, ControlDisposition::Replay);
-    assert_eq!(
-        replay.2, accepted.2,
-        "a missed row read cannot alter a replay"
-    );
+    // A missed row read cannot alter a replay.
+    assert_same_offer(&replay.2, &accepted.2);
 
     let next = state
         .accept_at(
@@ -3985,10 +3983,9 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
             ControlAcceptance::new(None, Some(&successor)),
         )
         .expect("next accepted exchange");
-    assert_eq!(
-        next.2, accepted.2,
-        "a failed authority lookup never called the actor, so recovery on the next accepted sequence must reuse the staging's action id",
-    );
+    // A failed authority lookup never called the actor, so recovery on the next
+    // accepted sequence must reuse the staging's action id.
+    assert_same_offer(&next.2, &accepted.2);
 
     let suppressed = state
         .accept_at(
@@ -4013,10 +4010,9 @@ fn a_prepared_successor_gets_one_action_identity_and_replays_it_exactly() {
             ControlAcceptance::new(None, Some(&successor)),
         )
         .expect("client declares transaction vocabulary again");
-    assert_eq!(
-        restored.2, accepted.2,
-        "skipping the Store read for an undeclared action must preserve its stable identity",
-    );
+    // Skipping the Store read for an undeclared action must preserve its stable
+    // identity.
+    assert_same_offer(&restored.2, &accepted.2);
 }
 
 #[test]

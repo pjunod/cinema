@@ -172,7 +172,7 @@ impl CountedClient {
         self.client.local_db_applied_mark().ok()
     }
 
-    /// Hiqlite patch 43: this node's database pinned at each entry that
+    /// Hiqlite patch 44: this node's database pinned at each entry that
     /// inserts into the registered table. `None` for a remote client.
     pub(crate) fn local_applied_cuts(&self) -> Option<hiqlite::AppliedCutReceiver> {
         self.client.local_db_applied_cuts().ok()

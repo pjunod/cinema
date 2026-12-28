@@ -814,7 +814,9 @@ async fn activate_control_route_with_recipe(
         publication_ready_at_ms: plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
         media_origin_ms: 0,
         now_ms,
-        lease_expires_at_ms: now_ms + 60_000,
+        // A serving node renews this lease; no fixture does. It has to outlive
+        // the whole test, or its later durable writes are refused as unowned.
+        lease_expires_at_ms: now_ms + 900_000,
     };
     store
         .activate_media_session(&activation)
@@ -2924,12 +2926,14 @@ async fn ordinary_cold_hardware_admission_is_owned_by_the_first_original_reader(
     let mut permit = expired.initial_hardware.take().expect("original permit");
     // Keep the scheduling instant live while BOOTTIME expires, as it can
     // when the machine suspends. The real driver must never readmit or spawn.
+    clock.hold_boottime_for_test();
     permit.start.continuous = clock
         .capture_continuous()
         .expect("entry capture")
         .deadline_after(Duration::from_millis(50))
         .expect("entry allowance");
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(permit.start.entry_is_live());
+    clock.advance_held_boottime_for_test(Duration::from_millis(50));
     assert!(tokio::time::Instant::now() < permit.start.deadline());
     assert!(!permit.start.entry_is_live());
     let mut reader = Reader::new(0);

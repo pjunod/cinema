@@ -9,7 +9,7 @@ what to do with a finding. This page says how the check works and why.
 
 `apply_lag_entries` compares log positions. It cannot see a node that passed an
 entry without storing it. In December 2026 a learner on a full disk did exactly
-that: about 70 of 318 tables differed for a week, at zero lag. Vendor patch 42
+that: about 70 of 318 tables differed for a week, at zero lag. Vendor patch 43
 stops that cause. This check finds a replica that already differs, whatever the
 cause.
 
@@ -19,7 +19,7 @@ cause.
    into `cluster_replica_checks`. It is an ordinary log entry, so every node
    applies it at the same log index. The insert is conditional, so two nodes
    that both believe they lead start one check.
-2. **Each node pins its database at that entry.** Vendor patch 43: when the
+2. **Each node pins its database at that entry.** Vendor patch 44: when the
    writer commits an insert into the registered table, it opens a read-only
    connection and starts a read transaction before it applies the next entry.
    SQLite's WAL then shows that connection the database exactly as the entry

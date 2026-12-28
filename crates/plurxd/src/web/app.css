@@ -3001,6 +3001,11 @@
      so a 90-character home-video filename cannot push the buttons off screen. */
   display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden;
   text-shadow:0 2px 22px color-mix(in srgb, var(--bg) 78%, transparent)}
+/* With a logo to show, the name keeps its three lines on its own and the
+   heading must not clip the picture's shadow. */
+[data-layout=theater] .th-title:has(>.titlelogo){display:block; overflow:visible}
+[data-layout=theater] .th-title .titlelogo-text{
+  display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden}
 [data-layout=theater] .th-meta{
   display:flex; gap:14px; align-items:center; flex-wrap:wrap;
   font:13px var(--font-mono); color:var(--muted);

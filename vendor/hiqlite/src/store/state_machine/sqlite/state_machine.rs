@@ -907,7 +907,7 @@ impl StateMachineSqlite {
         Ok(())
     }
 
-    /// Plurx patch 42: apply one committed entry, however long this node's
+    /// Plurx patch 43: apply one committed entry, however long this node's
     /// own storage takes to accept it.
     ///
     /// The entry is committed and the other nodes apply it, so there is no
@@ -2627,7 +2627,7 @@ mod snapshot_metrics_contracts {
     }
 }
 
-/// Plurx patch 42: what this node does with a committed entry its own storage
+/// Plurx patch 43: what this node does with a committed entry its own storage
 /// refuses, against a genuine `SQLITE_FULL`.
 #[cfg(test)]
 mod held_entry_contracts {

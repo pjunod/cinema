@@ -1148,10 +1148,7 @@ async fn carry_title_aggregates(state: &ProbeDeps, scanner: &str, generation: i6
         .carry_forward_dv_title_verdicts(
             scanner,
             generation,
-            &crate::dv_tools::TITLE_SCANNER_PREDECESSORS
-                .iter()
-                .map(|digest| (*digest).to_owned())
-                .collect::<Vec<_>>(),
+            &crate::dv_tools::title_scanner_predecessors(),
         )
         .await
     {

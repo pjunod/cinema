@@ -29,6 +29,9 @@ mod container_restart_tests;
 #[path = "copy_vod/physical_tests.rs"]
 mod physical_tests;
 #[cfg(all(test, feature = "fixtures"))]
+#[path = "copy_vod/restart_tests.rs"]
+mod restart_tests;
+#[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/runtime_tests.rs"]
 mod runtime_tests;
 
@@ -1275,14 +1278,21 @@ impl NodeResourceRuntime {
         }
         // Admission now spends only the extinct-copy charge when the copy's
         // process tree is gone by construction, not by a bare root wait; the
-        // journal keeps full R until settlement. See `joined_copy_extinct`.
+        // journal row keeps full R until settlement. See `joined_copy_extinct`.
+        // Both books admit the next producer, so both must stop counting this
+        // one: the journal learns first, or it could refuse what the ledger
+        // has already admitted.
         if joined_copy_extinct(
             terminal,
             closure.no_fork_group(),
             copy.permanent_hold.is_some() || copy.retryable_hold.is_some(),
             crate::process::no_fork_root::process_group_absent,
         ) {
-            self.ledger.demote_extinct_copy(role.binding);
+            if let Some(handle) = role.handle.as_ref() {
+                if self.journal.record_live_extinct_copy(handle) {
+                    self.ledger.demote_extinct_copy(role.binding);
+                }
+            }
         }
         copy.terminal = Some(terminal);
         Ok(terminal)

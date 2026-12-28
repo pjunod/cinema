@@ -182,8 +182,20 @@ enum ForwardingScenario {
     /// The owner's activation commits but its answer is lost, as a leader
     /// stall past the per-attempt Store bound delivers it.
     ActivationAnswerLost,
+    /// The owner's preparation outlasts the peer liveness window.
+    SlowPreparation,
 }
 
+/// Longer than a peer stays live on one heartbeat.
+const PAST_PEER_LIVENESS: Duration = Duration::from_millis(
+    plurx_core::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS as u64 + 2_000,
+);
+
+/// The production shape across the Source cluster: a web player's range
+/// caps through a receiver that affirms bounded ranges, Dolby Vision relay
+/// and processed upgrades, arriving at an ingress that is not the owner. The
+/// owner runs its growing copy; the receiver's Status after Start, the
+/// playlist and the End all answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_http_cold_probe_and_same_driver_end_require_actual_closure() {
     let fixture_body_budget =
@@ -191,7 +203,7 @@ async fn sharing_source_nonowner_http_cold_probe_and_same_driver_end_require_act
     Box::pin(actual_nonowner_forwarding(
         fixture_body_budget,
         ForwardingScenario::Ordinary,
-        SourceFixtureMode::Copy,
+        SourceFixtureMode::RangeCopy,
     ))
     .await;
 }
@@ -203,7 +215,7 @@ async fn sharing_source_nonowner_end_and_cleanup_status_survive_owner_restart() 
     Box::pin(actual_nonowner_forwarding(
         fixture_body_budget,
         ForwardingScenario::OwnerRestart,
-        SourceFixtureMode::Copy,
+        SourceFixtureMode::RangeCopy,
     ))
     .await;
 }
@@ -255,7 +267,7 @@ async fn sharing_source_nonowner_start_resolves_a_lost_activation_answer() {
     Box::pin(actual_nonowner_forwarding(
         fixture_body_budget,
         ForwardingScenario::ActivationAnswerLost,
-        SourceFixtureMode::Copy,
+        SourceFixtureMode::Encoded,
     ))
     .await;
 }
@@ -273,6 +285,21 @@ async fn sharing_source_nonowner_range_start_resolves_a_lost_activation_answer()
     .await;
 }
 
+/// A Start may take longer than a member stays live on one heartbeat. The
+/// ingress authenticates the owner's reply against the owner's liveness when
+/// it arrives, so the owner must keep heartbeating through the Start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_nonowner_start_outlasts_the_peer_liveness_window() {
+    let fixture_body_budget =
+        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
+    Box::pin(actual_nonowner_forwarding(
+        fixture_body_budget,
+        ForwardingScenario::SlowPreparation,
+        SourceFixtureMode::RangeCopy,
+    ))
+    .await;
+}
+
 /// S6/S7 across the Source cluster (ingress is not the owner, the incident
 /// topology): a clocked Start is answered `startup_timeout` with
 /// `Retry-After` on the viewer's clock by the ingress while the owner cannot
@@ -284,27 +311,11 @@ async fn sharing_source_nonowner_clocked_start_answers_not_yet_and_rejoins_the_o
     Box::pin(actual_nonowner_forwarding(
         fixture_body_budget,
         ForwardingScenario::Clocked,
-        SourceFixtureMode::Copy,
-    ))
-    .await;
-}
-/// The production shape across the Source cluster: a web player's range
-/// caps through a receiver that affirms bounded ranges, Dolby Vision relay
-/// and processed upgrades, arriving at an ingress that is not the owner. The
-/// owner runs its growing copy; the receiver's Status after Start, the
-/// playlist and the End all answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sharing_source_nonowner_range_copy_start_status_playlist_and_end() {
-    let fixture_body_budget =
-        crate::transcode::TranscodeManager::source_fixture_body_budget().await;
-    Box::pin(actual_nonowner_forwarding(
-        fixture_body_budget,
-        ForwardingScenario::Ordinary,
         SourceFixtureMode::RangeCopy,
     ))
     .await;
 }
-/// The same with a title that carries text subtitles, started with native
+/// The ordinary forwarded Start with a title that carries text subtitles, started with native
 /// subtitles and a selected track, as the web player starts every such title.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_nonowner_range_native_copy_start_status_playlist_and_end() {
@@ -344,7 +355,7 @@ async fn a_forwarded_refusal_names_its_stage_only_through_a_capable_owner() {
     Box::pin(actual_nonowner_forwarding(
         fixture_body_budget,
         ForwardingScenario::RefusedStage,
-        SourceFixtureMode::Copy,
+        SourceFixtureMode::RangeCopy,
     ))
     .await;
 }
@@ -431,10 +442,7 @@ async fn actual_nonowner_forwarding(
 ) {
     let clocked = scenario == ForwardingScenario::Clocked;
     let refused_stage = scenario == ForwardingScenario::RefusedStage;
-    let range = matches!(
-        mode,
-        SourceFixtureMode::RangeCopy | SourceFixtureMode::RangeNativeCopy
-    );
+    let range = mode.copies();
     use plurx_core::{
         cluster::{membership::ClusterRole, migration::select_daemon_store_observing},
         config::Config,
@@ -752,10 +760,34 @@ async fn actual_nonowner_forwarding(
         .expect("Start request");
     let mut request = request;
     *request.headers_mut() = worker.headers.clone();
-    let response = sender
-        .send_request(request)
-        .await
-        .expect("actual forwarded Start");
+    let slow = (scenario == ForwardingScenario::SlowPreparation).then(|| {
+        worker
+            .state
+            .source_http_starts
+            .preparation_finished_pause
+            .arm_for("slow_owner_preparation", PAST_PEER_LIVENESS * 2)
+    });
+    // A Start answered before the hold failed early; its own answer says why.
+    let mut held_past_liveness = false;
+    let response = {
+        let mut start = std::pin::pin!(sender.send_request(request));
+        let mut early = None;
+        if let Some(preparation) = &slow {
+            tokio::select! {
+                answer = &mut start => early = Some(answer),
+                held = preparation.reached() => {
+                    tokio::time::sleep(PAST_PEER_LIVENESS).await;
+                    held.release();
+                    held_past_liveness = true;
+                }
+            }
+        }
+        match early {
+            Some(answer) => answer,
+            None => start.await,
+        }
+    }
+    .expect("actual forwarded Start");
     let start_status = response.status();
     let bytes = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 4 * 1024 * 1024)
         .await
@@ -765,6 +797,11 @@ async fn actual_nonowner_forwarding(
         StatusCode::OK,
         "actual forwarded Source Start response: {}",
         String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        held_past_liveness,
+        slow.is_some(),
+        "a slow Start is answered only after its hold"
     );
     if let Some(request_id) = &lost_answer {
         assert!(

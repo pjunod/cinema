@@ -46,6 +46,8 @@ use crate::serving_fence::{
 };
 use crate::state::AppState;
 
+pub mod replacement;
+
 pub(crate) const INTERNAL_PATH: &str = "/api/v1/internal/cluster/operations-status";
 const AGGREGATE_TIMEOUT: Duration = plurx_core::cluster::timing::operations::AGGREGATE_TIMEOUT;
 const PEER_STATUS_TIMEOUT: Duration = plurx_core::cluster::timing::operations::PEER_STATUS_TIMEOUT;
@@ -1378,40 +1380,46 @@ pub(crate) async fn cancel_restart(
     }
     let operations = state.cluster.operations();
     run_serialized_planned_outage_task(&operations, async move {
-        // This attempt has its own latch. Exact preparation guards use their
-        // own generations, so overlapping cleanup cannot overwrite or erase
-        // either owner.
-        let cancellation = state.cluster.operations().retain_restart_cancel();
-        if let Err(error) = release_current_restart_with_retry(
-            &state.cluster.operations(),
-            &node_id,
-            &state.shutdown,
-        )
-        .await
-        {
-            if !state.shutdown.is_cancelled() {
-                state
-                    .cluster
-                    .operations()
-                    .resolve_outage_release(cancellation);
-            }
-            return Err(error);
-        }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        state
-            .cluster
-            .operations()
-            .cancel_restart_fence(cancellation, active_sessions)
-            .await;
-        let (active_sessions, owned_work, drain) = local_media_drain_snapshot(&state).await;
-        Ok(Json(restart_preparation_response(
-            &state.node_id,
-            active_sessions,
-            owned_work,
-            drain,
-        )))
+        cancel_restart_owned(&state, &node_id).await.map(Json)
     })
     .await
+}
+
+/// Release this node's restart claim and reopen admissions. The caller holds
+/// the planned-outage operation gate.
+async fn cancel_restart_owned(
+    state: &AppState,
+    node_id: &str,
+) -> Result<RestartPreparationResponse, ApiError> {
+    // This attempt has its own latch. Exact preparation guards use their
+    // own generations, so overlapping cleanup cannot overwrite or erase
+    // either owner.
+    let cancellation = state.cluster.operations().retain_restart_cancel();
+    if let Err(error) =
+        release_current_restart_with_retry(&state.cluster.operations(), node_id, &state.shutdown)
+            .await
+    {
+        if !state.shutdown.is_cancelled() {
+            state
+                .cluster
+                .operations()
+                .resolve_outage_release(cancellation);
+        }
+        return Err(error);
+    }
+    let active_sessions = local_owned_media_sessions(state).await;
+    state
+        .cluster
+        .operations()
+        .cancel_restart_fence(cancellation, active_sessions)
+        .await;
+    let (active_sessions, owned_work, drain) = local_media_drain_snapshot(state).await;
+    Ok(restart_preparation_response(
+        &state.node_id,
+        active_sessions,
+        owned_work,
+        drain,
+    ))
 }
 
 fn restart_preparation_response(

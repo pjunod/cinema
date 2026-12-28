@@ -1,5 +1,6 @@
 """Exact authenticated effort task history; no credential or network access."""
 from copy import deepcopy
+import io
 from pathlib import Path
 import subprocess
 import tempfile
@@ -58,6 +59,22 @@ class EffortHistoryBindingCase(unittest.TestCase):
         with mock.patch('validation.python_unit_receipts.API', return_value=api), \
              mock.patch('validation.qualification.api_document', side_effect=lambda env, path: documents[path]):
             return resolve_effort_history_binding(self.env if environment is None else environment, self.repo)
+
+    def test_one_slow_answer_does_not_refuse_the_binding(self):
+        from validation import qualification
+
+        for failures, sent in ((1, 2), (9, 3)):
+            answers = [TimeoutError('timed out')] * failures + [io.BytesIO(b'{"number":931}')]
+            opener = mock.Mock()
+            opener.open.side_effect = answers
+            with self.subTest(failures=failures), mock.patch('time.sleep'), \
+                 mock.patch.object(qualification.urllib.request, 'build_opener', return_value=opener):
+                if failures == 1:
+                    self.assertEqual(qualification.api_document(self.env, '/pulls/931'), {'number': 931})
+                else:
+                    with self.assertRaises(TimeoutError):
+                        qualification.api_document(self.env, '/pulls/931')
+                self.assertEqual(opener.open.call_count, sent)
 
     def test_exact_authenticated_task_binds_live_main_through_current_effort(self):
         self.assertEqual(self.resolve(), dict(base_sha=self.main, main_sha=self.main,
