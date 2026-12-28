@@ -3,6 +3,8 @@
 What an operator sees and does when a node's own disk or database file refuses
 a replicated write.
 
+**Status:** built · **Written:** 2026-12-28
+
 A node whose disk is full, or whose database file returns an I/O error, holds
 the committed entry it cannot apply and tries again. Its apply lag grows, and
 it logs `this node cannot store a committed entry` every 30 seconds. Free the
