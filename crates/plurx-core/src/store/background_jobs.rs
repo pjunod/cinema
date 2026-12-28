@@ -3952,6 +3952,20 @@ pub trait BackgroundJobStore: Send + Sync {
         claim: &super::analysis_coordination::AnalysisCoordinationClaim,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// Renew a coordination claim and the lease of its open phase. False when
+    /// the claim is no longer this one.
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Whether an open phase has used up its turn at a contended reader.
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     /// The code a head was quarantined with at this exact epoch and blob.
     async fn copy_index_v3_quarantine_code(
         &self,
@@ -5497,6 +5511,21 @@ impl<T: QueueSql> BackgroundJobStore for T {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::analysis_coordination::retire_claim(self, claim, now_ms).await
+    }
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::analysis_coordination::renew_claim(self, claim, now_ms, lease_expires_ms).await
+    }
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::play_slice_over(self, &phase.custody.custody_id, now_ms).await
     }
     async fn copy_index_v3_quarantine_code(
         &self,

@@ -677,8 +677,30 @@ async fn watch_requested_audio(
     }
 }
 
-/// Ends a gap fill's requested-audio watch with the gap fill.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// How often a read past its slice asks whether it is another group's turn.
+const PLAY_TURN_POLL: Duration = Duration::from_secs(30);
+
+/// Returns once `phase` has held its reader for a slice and it is another
+/// group's turn. A failed look is not a turn: the read keeps its reader.
+pub(super) async fn play_turn_over(
+    store: &Arc<dyn Store>,
+    phase: &plurx_core::store::analysis_coordination::AnalysisPhysicalPhase,
+) {
+    let slice = plurx_core::store::reader_turns::SLICE_MS.unsigned_abs();
+    tokio::time::sleep(Duration::from_millis(slice)).await;
+    loop {
+        let over = store
+            .analysis_phase_turn_is_over(phase, crate::clock::clock_ms())
+            .await;
+        if over.is_ok_and(|over| over) {
+            return;
+        }
+        tokio::time::sleep(PLAY_TURN_POLL).await;
+    }
+}
+
+/// Ends a read's watch with the read.
+pub(super) struct AbortOnDrop(pub(super) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -1530,6 +1552,14 @@ async fn fill_gaps(
             source.file_id,
             turn.clone(),
         )));
+        let _slice = AbortOnDrop(tokio::spawn({
+            let (store, phase) = (Arc::clone(&context.store), active.phase.clone());
+            let turn = turn.clone();
+            async move {
+                play_turn_over(&store, &phase).await;
+                turn.cancel();
+            }
+        }));
         let filled = fill_copy_gap(
             CopyGapFill {
                 file: &pending.file,
@@ -1697,13 +1727,15 @@ fn heartbeat(
     lost: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let store = Arc::clone(&context.store);
-    let request_id = request.request_id.clone();
-    let node_id = context.node_id.clone();
-    let fence = request.fence;
+    let claim = AnalysisCoordinationClaim {
+        request_id: request.request_id.clone(),
+        node_id: context.node_id.clone(),
+        fence: request.fence,
+    };
     let beat = LeaseHeartbeat {
         queue: "analysis-request",
         row: request.request_id.clone(),
-        fence,
+        fence: request.fence,
         attempts: request.attempts,
         known_expiry_ms: request.lease_expires_ms,
         lease_ms: context.lease_ms,
@@ -1715,11 +1747,10 @@ fn heartbeat(
     tokio::spawn(async move {
         beat.run(move |now, expires_at| {
             let store = Arc::clone(&store);
-            let request_id = request_id.clone();
-            let node_id = node_id.clone();
+            let claim = claim.clone();
             async move {
                 store
-                    .renew_analysis_request(&request_id, &node_id, fence, now, expires_at)
+                    .renew_analysis_coordination(&claim, now, expires_at)
                     .await
             }
         })

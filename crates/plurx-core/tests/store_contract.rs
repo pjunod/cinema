@@ -23936,6 +23936,7 @@ async fn sqlite_import_verification_refusals_have_teeth() {
 // establish behavior independently; listing a method never proves a test ran.
 const RECENT_SOURCE_METHODS: &[&str] = &[
     "analysis_coordination",
+    "analysis_phase_turn_is_over",
     "analysis_source_phase_current",
     "attach_dv_title_viewer",
     "begin_analysis_source_phase",
@@ -23965,6 +23966,7 @@ const RECENT_SOURCE_METHODS: &[&str] = &[
     "put_copy_index_v3_location",
     "quarantine_copy_index_v3_head",
     "record_copy_index_source_attestation",
+    "renew_analysis_coordination",
     "retire_analysis_coordination_claim",
     "retire_queued_analysis_coordination",
     "retire_stranded_analysis_coordination",
@@ -24439,8 +24441,12 @@ fn contract_inventory_matches_every_store_method() {
     // for the copy index a viewer's start wants. Named in
     // BACKGROUND_JOB_METHODS, covered on both backends by
     // reader_turns::a_plays_copy_index_gets_the_next_reader_on_every_backend.
+    // 726: renew_analysis_coordination and analysis_phase_turn_is_over, the
+    // charge and the slice of a play's copy index. Exercised by
+    // reader_turns::an_index_build_does_not_pay_for_a_plays_index_on_every_backend and
+    // reader_turns::a_plays_index_stops_after_its_slice_when_others_wait_on_every_backend.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 724, "review the Store method count");
+    assert_eq!(declared.len(), 726, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
