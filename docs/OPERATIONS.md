@@ -1535,13 +1535,9 @@ needs two voters to commit and still tolerates one voter failure. Eligibility
 for singleton work is re-derived from committed Raft membership on every
 decision, not from the role the process booted with.
 
-A learner runs no AI subtitle work (owner, 2026-12-19; design in
-[Architecture](ARCHITECTURE.md)). A voter's next viewer start, heartbeat or
-60-second sweep moves an operation targeted at a learner to itself.
-
-During a rolling upgrade, a learner upgraded first refuses this work until the
-voters follow. If no voter qualifies (out of maintenance, model verified, source
-readable), captions stop and Activity shows the preparation blocked: verify the
+A learner runs no AI subtitle work ([Architecture](ARCHITECTURE.md)); a voter
+takes over an operation targeted at one within 60 seconds. If no voter
+qualifies, captions stop and Activity shows the preparation blocked: verify the
 model on a voter in Settings → AI subtitles. A text translation queued for a
 learner before this rule stays there: cancel it in Activity and retry.
 
@@ -4623,7 +4619,7 @@ nodes; adding workers does not multiply that allowance. The
 `durable_cluster_work` readiness item (`GET /api/v1/developer/readiness`)
 reports this node's artifact and catalogue authority separately. Learners
 retain immutable-result execution only; they cannot become scan/provider
-coordinators through the artifact claim path, and run no AI subtitle work.
+coordinators through the artifact claim path.
 
 Whole-source subtitle preparation uses that same queue. Different selected
 tracks join the existing all-track pass, with immutable representations fetched
