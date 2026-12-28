@@ -7661,7 +7661,7 @@ test("only a qualified Safari on native HLS and a wide output claims the 7.1.4 r
 asyncTest("Safari's create sends the lossless layouts and the installed claim does not reopen", async () => {
   const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
   for (const [codec, transport] of [["hevc", "native"], ["h264", "hlsjs"]]) {
-    const player = { method: "remux", copyHls: true, source: { video_codec: codec }, capsSnapshot: USABLE_CAPS_DOCUMENT };
+    const player = { fileId: 7, method: "remux", copyHls: true, source: { video_codec: codec }, capsSnapshot: USABLE_CAPS_DOCUMENT };
     const changes = [];
     const h = new PlaybackContextFunction("PLAYER", "PlaybackPolicy", "navigator", "changes", [
       'const PLAYBACK_ID="play", SERVER={}, PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
@@ -7687,6 +7687,59 @@ asyncTest("Safari's create sends the lossless layouts and the installed claim do
     assert.equal(await h.checkAudioRoute(player), false);
     assert.equal(changes.length, 0, "the check compares the claim for the same engine");
   }
+});
+
+asyncTest("a failed height render reopens once with the lossless bed and keeps heights off for that film", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  const render = { kind: "encode", codec: "pcm_s24le", channels: 12, layout: "7.1.4" };
+  const state = { changes: [], logs: [], accept: true };
+  const h = new Function("PlaybackPolicy", "navigator", "state", [
+    'let PLAYER=null; const PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
+    'function plannedHlsTransport(){return "native";} function browserAudioCodecs(){return "aac,flac";}',
+    'function browserOutputChannelsCached(){return 8;} function clientLog(row){state.logs.push(row.event);} function playbackContext(){return {};}',
+    'async function requestPlaybackMediaChange(p,change){state.changes.push({change,sinks:p.capsSnapshot.audio_sinks});if(state.accept)p.sessionId="s2";return state.accept;}',
+    ...["browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "playbackHeightRender",
+      "playbackInfoDeliveredAudio", "checkAudioRoute", "replaceFailedHeightRender"].map(shippedSource),
+    'return {set:p=>{PLAYER=p;return p;},replaceFailedHeightRender,browserAudioSinks,checkAudioRoute,playbackInfoDeliveredAudio};',
+  ].join("\n"))(policy, navigator, state);
+  const film = () => h.set({ fileId: 7, sessionId: "s1", method: "remux", copyHls: true, source: { video_codec: "hevc" },
+    audio: [{ index: 1 }], curAudio: 0, deliveredAudio: { action: render }, deliveredAudioFor: { session: "s1", track: 1 },
+    audioClaimTransport: "native", capsSnapshot: { audio_sinks: h.browserAudioSinks("aac,flac", 8, "native") } });
+  const heights = sinks => sinks.some(sink => sink.codec === "pcm_s24le");
+  const p = film();
+  assert.equal(h.playbackInfoDeliveredAudio(p, "PCM 12 ch"), "7.1.4 PCM (object render)");
+  assert.equal(heights(p.capsSnapshot.audio_sinks), true);
+  assert.equal(await h.checkAudioRoute(p), false, "an unchanged output keeps the heights");
+  assert.equal(await h.replaceFailedHeightRender(p), true);
+  assert.equal(state.changes.length, 1);
+  assert.equal(heights(state.changes[0].sinks), false, "the successor asks for the bed");
+  assert.deepEqual([state.changes[0].change.method, state.changes[0].change.copyHls], ["remux", true], "the video stays a copy");
+  assert.equal(await h.replaceFailedHeightRender(p), false, "once per film");
+  assert.equal(await h.checkAudioRoute(p), false, "and the bed's claim is stable");
+  assert.equal(state.changes.length, 1);
+  assert.deepEqual(state.logs, ["height_render_failed"]);
+  const flac = film(); flac.deliveredAudio = { action: { kind: "encode", codec: "flac", channels: 8, layout: "7.1" } };
+  assert.equal(await h.replaceFailedHeightRender(flac), false, "another failure is not the render's");
+  state.accept = false;
+  assert.equal(await h.replaceFailedHeightRender(film()), false, "a refused reopen leaves the ordinary rescue");
+});
+
+asyncTest("a prepared switch to the other engine does not look like an output change", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  const changes = [];
+  const h = new Function("PlaybackPolicy", "navigator", "changes", [
+    'let PLAYER=null; const PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
+    'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";} function browserAudioCodecs(){return "aac,flac";}',
+    'function browserOutputChannelsCached(){return 8;}',
+    'async function requestPlaybackMediaChange(p,change){changes.push(change);return false;}',
+    ...["browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "checkAudioRoute"].map(shippedSource),
+    'return {set:p=>{PLAYER=p;return p;},browserAudioSinks,checkAudioRoute};',
+  ].join("\n"))(policy, navigator, changes);
+  // The copy's native claim stays installed; the prepared successor encodes.
+  const p = h.set({ fileId: 7, sessionId: "s2", method: "transcode", copyHls: false, source: { video_codec: "hevc" },
+    audioClaimTransport: "native", capsSnapshot: { audio_sinks: h.browserAudioSinks("aac,flac", 8, "native") } });
+  assert.equal(await h.checkAudioRoute(p), false);
+  assert.equal(changes.length, 0);
 });
 
 test("MSE FLAC is found under the sample entry spelling Safari uses", () => {

@@ -1596,9 +1596,11 @@ pub const OBJECT_RENDER_SAMPLE_RATE: u32 = 48_000;
 /// It needs, like the lossless rank, both halves of its qualification: the
 /// player's declared `object_render_layouts` on a decoded `pcm_s24le` sink,
 /// and the server's `qualified` carrier cell. The sink must also decode 12
-/// channels and its route must reproduce at least 12: a route that folds to
-/// 7.1 or fewer would lose the heights the render exists for, so it keeps
-/// the lossless bed instead.
+/// channels and its route must take at least 12: a route that folds to 7.1 or
+/// fewer would lose the heights the render exists for, so it keeps the
+/// lossless bed instead. Safari on macOS claims 12 on any output of 8 or more:
+/// it cannot tell a display with heights from a plain 7.1 output, where macOS
+/// folds them (`browserHeightSinks`).
 fn object_render(
     source: &AudioStream,
     profile: &DeviceProfile,

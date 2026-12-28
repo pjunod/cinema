@@ -731,6 +731,17 @@ impl std::fmt::Display for CandidateRestoreError {
     }
 }
 
+/// What a source-video copy is expected to send. An object render's PCM comes
+/// on top of the source's rate, as the copy master declares.
+fn copy_candidate_average_bps(
+    file: &plurx_core::domain::MediaFile,
+    audio: Option<&plurx_core::playback::audio::AudioDelivery>,
+) -> Option<u64> {
+    plurxd_media::hls_codecs::object_render_bandwidth(file, audio)
+        .map(|bandwidth| bandwidth.average_bps)
+        .or_else(|| file.bitrate.and_then(|value| u64::try_from(value).ok()))
+}
+
 pub(super) fn copy_candidate_grade(file: &plurx_core::domain::MediaFile) -> OutputGrade {
     match transcode::routing_hdr(file) {
         Some("hlg" | "hdr10" | "hdr10plus" | "dolby_vision") => OutputGrade::Hdr10,
@@ -1325,7 +1336,7 @@ impl TranscodeManager {
                     width,
                     height,
                     target_height: height,
-                    average_bps: file.bitrate.and_then(|value| u64::try_from(value).ok()),
+                    average_bps: copy_candidate_average_bps(file, resolved_copy_delivery.as_ref()),
                     peak_bps: None,
                     grade: copy_candidate_grade(file),
                     decoder_compatible: true,
@@ -3409,6 +3420,32 @@ async fn test_sdr_source_with(
 #[cfg(test)]
 mod snapshot_catalog_regression {
     use super::*;
+
+    #[tokio::test]
+    async fn a_height_render_copy_is_costed_with_its_pcm() {
+        use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+        let (snapshot, _, _) = hdr10_source_quality_fixture().await;
+        let render = AudioDelivery {
+            source_index: None,
+            action: AudioAction::Encode {
+                codec: "pcm_s24le".into(),
+                channels: 12,
+                layout: Some("7.1.4".into()),
+                bitrate_kbps: 13_824,
+                sample_rate: 48_000,
+            },
+            downmix: None,
+            reason: String::new(),
+        };
+        assert_eq!(
+            copy_candidate_average_bps(&snapshot.file, Some(&render)),
+            Some(93_824_000)
+        );
+        assert_eq!(
+            copy_candidate_average_bps(&snapshot.file, None),
+            Some(80_000_000)
+        );
+    }
 
     async fn hdr10_source_quality_fixture() -> (
         plurx_core::store::PlaybackPlanningSnapshot,
