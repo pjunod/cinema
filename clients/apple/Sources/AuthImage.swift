@@ -122,7 +122,7 @@ private struct SharedAuthImage: View {
         let backdrop = artwork?.backdrop == true
         AuthImagePicture(image: state.image, placeholderTitle: placeholderTitle, contentMode: contentMode)
             .task(id: SharedArtworkImage.identity(artwork?.subject, backdrop: backdrop)) {
-                await state.load(artwork?.subject, backdrop: backdrop, waitsForRoom: true)
+                await state.load(artwork?.subject, backdrop: backdrop)
             }
             .onDisappear { state.stop() }
     }

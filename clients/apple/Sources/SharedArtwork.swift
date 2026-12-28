@@ -269,9 +269,9 @@ final class SharedArtworkImageState: ObservableObject {
         if let observer { Session.shared.removeAuthorizationObserver(observer) }
         observer = nil; storedImage = nil; subject = nil
     }
-    /// `waitsForRoom` is for a page of cards: only a few pictures are read at
-    /// once, and the rest take their turn instead of staying blank.
-    func load(_ subject: SharedArtworkSubject?, backdrop: Bool, waitsForRoom: Bool = false) async {
+    /// Only a few pictures are read at once; the rest wait their turn instead
+    /// of staying blank.
+    func load(_ subject: SharedArtworkSubject?, backdrop: Bool) async {
         stop()
         guard let subject, let descriptor = try? subject.descriptor(backdrop: backdrop) else { return }
         self.subject = subject
@@ -291,7 +291,7 @@ final class SharedArtworkImageState: ObservableObject {
             var bytes: SharedArtworkBytes?
             while bytes == nil {
                 do { bytes = try await subject.read(descriptor) }
-                catch SharedArtworkError.capacity where waitsForRoom { try await Task.sleep(for: .milliseconds(150)) }
+                catch SharedArtworkError.capacity { try await Task.sleep(for: .milliseconds(150)) }
             }
             guard let bytes else { throw CancellationError() }
             try Task.checkCancellation(); try subject.requireCurrent()
