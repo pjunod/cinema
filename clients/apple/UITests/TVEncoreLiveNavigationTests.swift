@@ -64,6 +64,14 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         assertFocus(row, in: app, context: "Encore Live TV arrives on a channel", timeout: 15)
         capture("Encore On now", in: app)
         XCTAssertFalse(app.navigationBars["Live TV"].exists, "The tab says where the viewer is; the page has no title of its own")
+        // The last channel of a long lineup is on the screen when focus is on it.
+        let focused = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND hasFocus == true", "live-tv-channel-")).firstMatch
+        for _ in 0..<11 { remote.press(.down) }
+        waitUntil("The last channel is fully on the screen", app: app, timeout: 5) {
+            focused.exists && focused.frame.maxY <= app.frame.maxY - 40
+        }
+        for _ in 0..<11 { remote.press(.up) }
+        assertFocus(row, in: app, context: "Encore back on the first channel")
         press(.up, reaches: onNow, "Encore Up from the first channel", in: app)
         press(.right, reaches: guide, "Encore Guide segment", in: app)
         press(.right, reaches: recordings, "Encore Recordings segment", in: app)

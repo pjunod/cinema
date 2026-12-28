@@ -534,3 +534,18 @@ struct EncoreLiveOverlay<Actions: View>: View {
     }
 }
 #endif
+
+#if os(tvOS)
+/// The height a page is offered runs on past the bottom of the screen; a list
+/// that believed it would leave its last row down there.
+struct EncoreTVOnScreen<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        GeometryReader { geometry in
+            content.frame(width: geometry.size.width,
+                          height: max(0, min(geometry.size.height, UIScreen.main.bounds.height - geometry.frame(in: .global).minY)),
+                          alignment: .topLeading)
+        }
+    }
+}
+#endif

@@ -3494,9 +3494,11 @@ struct LiveTvView: View {
                 tvBrowseContent(contentWidth: contentWidth)
             } else {
                 let pictureWidth = EncoreLiveMetrics.pictureWidth(pictureSize, contentWidth: contentWidth)
-                HStack(alignment: .top, spacing: EncoreLiveMetrics.columnGap) {
-                    tvChannelList.frame(width: contentWidth - pictureWidth - EncoreLiveMetrics.columnGap)
-                    encoreNowPlaying(pictureWidth: pictureWidth)
+                EncoreTVOnScreen {
+                    HStack(alignment: .top, spacing: EncoreLiveMetrics.columnGap) {
+                        tvChannelList.frame(width: contentWidth - pictureWidth - EncoreLiveMetrics.columnGap)
+                        encoreNowPlaying(pictureWidth: pictureWidth)
+                    }
                 }
             }
         }
@@ -5200,6 +5202,8 @@ struct LiveTvView: View {
             }
             // A focused Encore row grows past its column.
             .padding(encoreLayout ? EncoreLiveMetrics.focusRoom : 0)
+            // The last row ends above the edge a television may crop.
+            .padding(.bottom, encoreLayout ? MarqueeTVMetrics.safeArea.bottom : 0)
         }
         .padding(encoreLayout ? -EncoreLiveMetrics.focusRoom : 0)
         .onChange(of: remoteNavigation.focusRequestRevision) { _, _ in
