@@ -222,10 +222,15 @@ HEVC and hls.js for H.264. Both were run.
   error, so an unreadable soundtrack is not silently skipped on native HLS.
 - **Spelling:** WebKit's `MediaSource.isTypeSupported` refuses
   `codecs="flac"` and accepts `codecs="fLaC"`. The player asks for both.
-- **Not covered:** the Safari application itself, segments from plurxd, a
-  listener check, long play, split audio (a multi-track H.264 film uses it and
-  keeps the lossy answer), stereo outputs (they keep the lossy answer), iPhone
-  and iPad.
+- **Source FLAC on hls.js:** the spelling fix also lets the server copy a FLAC
+  source to Safari's hls.js route. 48 kHz mono, 44.1 kHz stereo, and 96 kHz
+  stereo and 7.1 played and seeked without errors. At 96 kHz the clock lost
+  about half a second at the start, then ran at full speed.
+- **Not covered:** the Safari application itself, segments from plurxd, the
+  rolling copy fallback (it keeps the muxed answer, so Safari can get FLAC
+  there too), a listener check, long play, stereo outputs (they keep the lossy
+  answer), iPhone and iPad. An H.264 film with several audio tracks uses split
+  audio, which re-encodes to AAC and has no lossless form.
 - **Result:** pass for the player half.
 
 ### Receipt: encoded FLAC on the rolling copy fallback, AVPlayer tvOS (2026-12-26)
