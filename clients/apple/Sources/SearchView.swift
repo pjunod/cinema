@@ -12,44 +12,87 @@ struct SearchView: View {
     @State private var retryGeneration = 0
     @State private var resultBookmark: Int?
     @State private var resultsOwnedFocus = false
+    @Environment(\.encoreLayout) private var encoreLayout
+    #if os(tvOS)
+    @FocusState private var encoreFocus: String?
+    private var encoreTV: Bool { encoreLayout }
+    /// Where the page is entered: the title that was opened, or the field.
+    private var encoreTarget: String {
+        resultBookmark.flatMap { id in results.contains { $0.id == id } ? "search:item:\(id)" : nil } ?? "search:field"
+    }
+    private var encoreStatus: String? {
+        if searching && results.isEmpty { return "Searching\u{2026}" }
+        return hasSearched && error == nil ? resultCount : nil
+    }
+    /// Focus reaches the field before Clear goes: a control that vanishes under
+    /// focus leaves it wherever the television likes.
+    private func clearSearch() {
+        remoteNavigation.focusControl(scope: "search", key: "search:field")
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(80))
+            query = ""
+        }
+    }
+    #else
+    private var encoreTV: Bool { false }
+    #endif
+    private var resultCount: String { "\(results.count) \(results.count == 1 ? "result" : "results")" }
 
+    private var posterWidth: CGFloat { encoreTV ? EncoreTVGrid.width(model.posterSize) : model.posterSize.posterWidth }
     private var columns: [GridItem] {
-        [GridItem(.adaptive(minimum: model.posterSize.posterWidth), spacing: 18, alignment: .top)]
+        encoreTV ? EncoreTVGrid.columns(model.posterSize) : [GridItem(.adaptive(minimum: model.posterSize.posterWidth), spacing: 18, alignment: .top)]
     }
 
     var body: some View {
         ScrollViewReader { proxy in
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: encoreTV ? 0 : 18) {
                 #if os(tvOS)
+                if encoreTV {
+                    EncoreTVSearchLine(query: $query, status: encoreStatus, focus: $encoreFocus, clear: clearSearch)
+                } else {
                 TextField("Search movies, shows, and episodes", text: $query,
                           prompt: Text("Search movies, shows, and episodes").foregroundColor(Palette.muted))
                     .foregroundStyle(Palette.onBg)
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                     .padding(.top, 8)
                     .remoteControl("search:field", label: "Search") {}
+                }
                 #endif
 
-                if let error {
+                if let error, !encoreTV {
                     HStack {
                         Text("Search unavailable: \(error)").foregroundStyle(Palette.muted)
                         Button("Retry") { retryGeneration += 1 }
                             .shelfActionButtonStyle()
                             .accessibilityIdentifier("search:retry")
                             .remoteControl("search:retry", label: "Retry search") { retryGeneration += 1 }
-                    }.padding(.horizontal, screenHPad)
+                    }.pageMargin()
                 }
-                if searching {
+                if searching && !encoreTV {
                     ProgressView("Searching…").tint(Palette.accent)
-                        .padding(.horizontal, screenHPad)
+                        .pageMargin()
                 }
                 ScrollView {
                     searchContent
-                    .padding(.horizontal, screenHPad)
-                    .padding(.bottom, 36)
+                    .pageMargin()
+                    .padding(.top, encoreTV ? 36 : 0)
+                    .padding(.bottom, encoreTV ? 60 : 36)
                 }
+                .encorePageScroll()
             }
+        #if os(tvOS)
+        .modifier(EncoreTVPageEntry(focus: $encoreFocus, target: encoreTarget))
+        .task {
+            // The tab's own request can come before this page is on screen,
+            // where it is granted to nothing.
+            guard encoreTV else { return }
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled, remoteNavigation.activeScope == "search", encoreFocus == nil else { return }
+            encoreFocus = encoreTarget
+        }
+        #endif
         .background(Palette.bg.ignoresSafeArea())
-        .navigationTitle("Search")
+        .navigationTitle(encoreTV ? "" : "Search")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, prompt: "Movies, shows, and episodes")
@@ -76,6 +119,12 @@ struct SearchView: View {
             if resultsOwnedFocus { resultBookmark = Int(key.dropFirst(12)) }
         }
         .onChange(of: error) { _, _ in updateRemoteOrder() }
+        .onChange(of: query) { _, _ in
+            guard encoreTV else { return }
+            // Another question: nothing of the last answer is worth returning to.
+            resultBookmark = nil
+            updateRemoteOrder()
+        }
         .onChange(of: remoteNavigation.focusRequestRevision) { _, _ in
             let key = remoteNavigation.requestedFocus
             guard remoteNavigation.activeScope == "search", let key, key.hasPrefix("search:item:"), let id = Int(key.dropFirst(12)) else { return }
@@ -87,6 +136,22 @@ struct SearchView: View {
 
     @ViewBuilder
     private var searchContent: some View {
+        #if os(tvOS)
+        if encoreTV, let error {
+            EncoreTVMessage(symbol: "exclamationmark.triangle", title: "Search is not available", detail: error,
+                            button: "Try again", key: "search:retry", takesFocus: false) {
+                remoteNavigation.focusControl(scope: "search", key: "search:field")
+                retryGeneration += 1
+            }
+            .padding(.top, 140)
+        } else { answer }
+        #else
+        answer
+        #endif
+    }
+
+    @ViewBuilder
+    private var answer: some View {
         if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             ContentUnavailableView(
                 "Find something to watch",
@@ -94,6 +159,7 @@ struct SearchView: View {
                 description: Text("Search across every library share on this Cinema server.")
             )
             .frame(maxWidth: .infinity)
+            .padding(.top, encoreTV ? 140 : 0)
         } else if hasSearched && results.isEmpty && error == nil && !searching {
             ContentUnavailableView(
                 "No results",
@@ -101,25 +167,32 @@ struct SearchView: View {
                 description: Text("Try another title or a broader phrase.")
             )
             .frame(maxWidth: .infinity)
+            .padding(.top, encoreTV ? 140 : 0)
         } else if !results.isEmpty {
-            Text("\(results.count) \(results.count == 1 ? "result" : "results")")
+            if !encoreTV {
+            Text(resultCount)
                 #if os(tvOS)
                 .font(.system(size: 22, weight: .medium))
                 #else
                 .font(.system(.subheadline, design: .monospaced))
                 #endif
                 .foregroundColor(Palette.muted)
-            LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
+            }
+            LazyVGrid(columns: columns, alignment: .leading, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                 ForEach(results) { item in
                     NavigationLink(value: Route.item(item.id)) {
                         PosterCard(
                             item: item,
-                            width: model.posterSize.posterWidth
+                            width: posterWidth
                         )
                     }
                     .posterButtonStyle()
                     .titleQuickActions(item)
                     .id(item.id)
+                    #if os(tvOS)
+                    .focused($encoreFocus, equals: "search:item:\(item.id)")
+                    #endif
+                    .accessibilityIdentifier("search:item:\(item.id)")
                     .remoteControl("search:item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
                 }
             }
@@ -127,7 +200,7 @@ struct SearchView: View {
     }
 
     private func updateRemoteOrder() {
-        remoteNavigation.setOrder(scope: "search", keys: ["search:field"] + (error == nil ? [] : ["search:retry"]) + results.map { "search:item:\($0.id)" }, columns: 1)
+        remoteNavigation.setOrder(scope: "search", keys: ["search:field"] + (encoreTV && !query.isEmpty ? ["search:clear"] : []) + (error == nil ? [] : ["search:retry"]) + results.map { "search:item:\($0.id)" }, columns: 1)
     }
 
     private func performSearch() async {
