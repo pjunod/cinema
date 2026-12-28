@@ -508,8 +508,9 @@ class SharedLibraryGridTest {
         rig.tap("Find a title")
         rig.type("ferry")
         until("asked") { "GET list q=ferry" in lists && !rig.shows("Paper Lanterns") }
-        assertTrue(rig.shows("Night Ferry"))
-        assertTrue(rig.shows("1 movie"))
+        // The list is empty between the question and its answer.
+        awaits("Night Ferry")
+        awaits("1 movie")
         rig.type("zz")
         awaits("No matching titles")
         assertTrue("focus stays in the field", rig.typing)
