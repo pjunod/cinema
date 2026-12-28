@@ -91,7 +91,9 @@ struct SharedLibraryClient {
                              name: $0.name, sourceName: first.sourceName, kind: $0.kind)
         }
     }
-    func page(_ library: SharedLibraryIdentity, parent: SharedPlaybackReference? = nil, q: String = "", cursor: String? = nil, limit: Int = 60) async throws -> SharedLibraryPage {
+    func page(_ library: SharedLibraryIdentity, parent: SharedPlaybackReference? = nil, q: String = "",
+              sort: SharedLibrarySort? = nil, show: SharedLibraryShow? = nil,
+              cursor: String? = nil, limit: Int = 60) async throws -> SharedLibraryPage {
         try library.validate()
         guard q.utf8.count <= 512, !q.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
               (cursor?.utf8.count ?? 0) <= 4096 else { throw APIError.badURL }
@@ -100,9 +102,13 @@ struct SharedLibraryClient {
         else { path = "shared/imports/\(library.importId)/libraries/\(library.libraryId)/items" }
         guard (1...200).contains(limit) else { throw APIError.badURL }
         var query = [URLQueryItem(name: "q", value: q), URLQueryItem(name: "limit", value: String(limit))]
+        // Older servers refuse unknown fields, so send these only when asked.
+        if let sort { query.append(URLQueryItem(name: "sort", value: sort.rawValue)) }
+        if let show { query.append(URLQueryItem(name: "show", value: show.rawValue)) }
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         var page = try decode(SharedLibraryPage.self, await request(path, query: query))
         try page.validate(in: library); try requireCurrent()
+        try page.bind(.init(library: library, parent: parent, q: q, sort: sort, show: show))
         for index in page.items.indices { try page.items[index].bindArtwork(artworkSubject(page.items[index])) }; return page
     }
     func detail(_ reference: SharedPlaybackReference) async throws -> SharedLibraryDetail {

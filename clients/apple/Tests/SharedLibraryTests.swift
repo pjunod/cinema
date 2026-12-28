@@ -194,4 +194,121 @@ final class SharedLibraryTests: XCTestCase {
         do { _ = try await api.continueItems(groups[0], assigned: assigned); XCTFail("offline stale metadata accepted") } catch {}
     }
 
+    private func pageReply(_ items: [[String: Any]], _ extra: [String: Any] = [:]) -> [String: Any] {
+        ["items": items, "next_cursor": NSNull(), "catalogue_revision": 1, "scope_generation": 1, "catalogue_generation": 1]
+            .merging(extra) { $1 }
+    }
+    private func queryItems(_ request: URLRequest) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems ?? [])
+            .map { ($0.name, $0.value ?? "") })
+    }
+    func testDefaultPageRequestIsUnchangedAndSortAndShowSendTheServersValues() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, self.pageReply([])) }
+        let api = try client()
+        _ = try await api.page(first)
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests[0]), ["q": "", "limit": "60"])
+        for (sort, show) in zip(SharedLibrarySort.allCases, SharedLibraryShow.allCases) {
+            _ = try await api.page(first, sort: sort, show: show)
+            XCTAssertEqual(queryItems(SharedBrowseHTTP.requests.last!),
+                           ["q": "", "limit": "60", "sort": sort.rawValue, "show": show.rawValue])
+        }
+        XCTAssertEqual(SharedLibrarySort.allCases.map(\.rawValue), ["title", "added", "year", "resolution"])
+        XCTAssertEqual(SharedLibraryShow.allCases.map(\.rawValue), ["all", "unwatched", "inprogress", "watched"])
+    }
+    func testNewServerPageCarriesTotalSortsResolutionSortTitleAndWatch() async throws {
+        SharedBrowseHTTP.respond = { _ in
+            var row = try self.wireItem(self.first)
+            row["sort_title"] = "distinct source title"; row["resolution"] = 2160
+            row["watch"] = ["position_ms": 5000, "duration_ms": NSNull(), "watched": false]
+            return (200, self.pageReply([row], ["total": 41, "sorts": ["title", "added", "year", "resolution", "later"]]))
+        }
+        let api = try client()
+        let page = try await api.page(first)
+        XCTAssertEqual(page.total, 41); XCTAssertEqual(page.offeredSorts, SharedLibrarySort.allCases)
+        XCTAssertEqual(page.items[0].sortTitle, "distinct source title"); XCTAssertEqual(page.items[0].resolution, 2160)
+        XCTAssertEqual(page.items[0].watch, SharedLibraryItemWatch(positionMs: 5000, durationMs: nil, watched: false))
+        var browse = SharedBrowseAccumulator()
+        try browse.append(page, requestedCursor: nil, library: first)
+        XCTAssertEqual(browse.total, 41); XCTAssertEqual(browse.offeredSorts, SharedLibrarySort.allCases)
+    }
+    func testOldServerPageWithoutTheNewFieldsStillDecodes() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, self.pageReply([try self.wireItem(self.first)])) }
+        let api = try client()
+        let page = try await api.page(first)
+        XCTAssertNil(page.total); XCTAssertNil(page.sorts); XCTAssertNil(page.offeredSorts)
+        let item = page.items[0]
+        XCTAssertNil(item.sortTitle); XCTAssertNil(item.resolution); XCTAssertNil(item.watch); XCTAssertNil(item.presentation)
+    }
+    func testHistoryListsOmitCountersAndOtherListsMayNot() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, ["items": [], "next_cursor": NSNull(), "sorts": []]) }
+        let api = try client()
+        for show in [SharedLibraryShow.watched, .inprogress] {
+            let page = try await api.page(first, show: show)
+            XCTAssertNil(page.catalogueRevision); XCTAssertEqual(page.offeredSorts, [])
+        }
+        for show in [nil, SharedLibraryShow.all, .unwatched] {
+            do { _ = try await api.page(first, show: show); XCTFail("accepted a list without counters") } catch {}
+        }
+        SharedBrowseHTTP.respond = { _ in (200, ["items": [], "next_cursor": "more"]) }
+        do { _ = try await api.page(first, show: .watched); XCTFail("accepted a cursor without counters") } catch {}
+    }
+    func testCursorIsNotAdoptedAcrossAChangedSortShowOrSearch() async throws {
+        SharedBrowseHTTP.respond = { request in
+            (200, self.pageReply([], ["next_cursor": self.queryItems(request)["cursor"] == nil ? "c1" : "c2"]))
+        }
+        let api = try client()
+        var browse = SharedBrowseAccumulator()
+        try browse.append(try await api.page(first, sort: .year, show: .all), requestedCursor: nil, library: first)
+        let changed = [
+            try await api.page(first, sort: .added, show: .all, cursor: "c1"),
+            try await api.page(first, sort: .year, show: .unwatched, cursor: "c1"),
+            try await api.page(first, q: "x", sort: .year, show: .all, cursor: "c1"),
+            try await api.page(first, cursor: "c1"),
+        ]
+        for page in changed { XCTAssertThrowsError(try browse.append(page, requestedCursor: "c1", library: first)) }
+        try browse.append(try await api.page(first, sort: .year, show: .all, cursor: "c1"), requestedCursor: "c1", library: first)
+        XCTAssertEqual(browse.nextCursor, "c2")
+    }
+    func testNewServerDetailKeepsEveryFileFactAndPresentation() async throws {
+        SharedBrowseHTTP.respond = { _ in
+            var reply = try self.detail(self.first)
+            var item = reply["item"] as! [String: Any]
+            item["presentation"] = ["runtime_ms": 7_200_000, "air_date": "2024-06-10", "tmdb_id": "9007199254740993", "imdb_id": "tt1234567",
+                                    "ratings": [["source": "imdb", "value": 8.2, "scale": 10, "votes": 1200]]]
+            var files = reply["files"] as! [[String: Any]]
+            files[0].merge(["video_codec_tag": "dvhe", "video_profile": "Main 10", "field_order": "progressive", "width": 3840, "height": 2160,
+                "bit_depth": 10, "hdr": "dolby_vision", "hdr_format": "Dolby Vision · Profile 7", "bitrate": 60_000_000,
+                "max_cll": 1000, "max_fall": 400, "mastering_max_luminance": 4000, "luminance_source": "mastering",
+                "dolby_vision": ["profile": 7, "level": 6, "bl_compat_id": 6, "el_present": true, "rpu_present": true],
+                "audio_offset_ms": -40, "probed": true,
+                "audio_streams": [["index": 1, "codec": "truehd", "channels": 8, "sample_rate": 48000, "language": "eng", "title": NSNull(), "default": true]],
+                "subtitle_streams": [["index": 2, "codec": "subrip", "language": "eng", "title": "SDH", "default": false, "forced": false, "hearing_impaired": true]],
+                "chapters": [["index": 0, "title": "One", "start_ms": 0, "end_ms": 1000]],
+                "skip_regions": [["kind": "intro", "start_ms": 0, "end_ms": 1000]]]) { $1 }
+            reply["item"] = item; reply["files"] = files; return (200, reply)
+        }
+        let api = try client()
+        let detail = try await api.detail(first.reference(item))
+        let file = detail.files[0]
+        XCTAssertEqual(file.hdr, "dolby_vision"); XCTAssertEqual(file.hdrFormat, "Dolby Vision · Profile 7")
+        XCTAssertEqual(file.videoCodecTag, "dvhe"); XCTAssertEqual(file.videoProfile, "Main 10"); XCTAssertEqual(file.fieldOrder, "progressive")
+        XCTAssertEqual(file.bitDepth, 10); XCTAssertEqual(file.bitrate, 60_000_000)
+        XCTAssertEqual([file.maxCll, file.maxFall, file.masteringMaxLuminance], [1000, 400, 4000])
+        XCTAssertEqual(file.luminanceSource, "mastering")
+        XCTAssertEqual(file.dolbyVision, SharedLibraryDolbyVision(profile: 7, level: 6, blCompatId: 6, elPresent: true, rpuPresent: true))
+        XCTAssertEqual(file.audioOffsetMs, -40); XCTAssertEqual(file.probed, true)
+        XCTAssertEqual(file.audioStreams?.first?.codec, "truehd"); XCTAssertEqual(file.audioStreams?.first?.sampleRate, 48000)
+        XCTAssertEqual(file.subtitleStreams?.first?.hearingImpaired, true)
+        XCTAssertEqual(file.chapters?.first?.endMs, 1000); XCTAssertEqual(file.skipRegions?.first?.kind, "intro")
+        XCTAssertEqual(detail.item.presentation?.tmdbId, "9007199254740993")
+        XCTAssertEqual(detail.item.presentation?.ratings.first, Rating(source: "imdb", value: 8.2, scale: 10, votes: 1200))
+    }
+    func testOldServerDetailWithoutTheNewFileFieldsStillDecodes() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, try self.detail(self.first)) }
+        let api = try client()
+        let detail = try await api.detail(first.reference(item))
+        let file = detail.files[0]
+        XCTAssertNil(file.hdr); XCTAssertNil(file.dolbyVision); XCTAssertNil(file.audioStreams); XCTAssertNil(file.subtitleStreams)
+        XCTAssertNil(file.chapters); XCTAssertNil(file.skipRegions); XCTAssertNil(detail.item.presentation)
+    }
 }

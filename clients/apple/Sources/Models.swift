@@ -884,6 +884,8 @@ struct AudioTrack: Codable, Identifiable {
     /// What object audio the server's probe found (`object_audio`); nil when
     /// it does not know. A title is only what someone typed, never this fact.
     var objectAudio: String? = nil
+    /// Sent by the shared-library detail; nil elsewhere.
+    var sampleRate: Int? = nil
 
     /// "Dolby Atmos" or "DTS:X" for an `object_audio` value, else nil.
     static func objectAudioName(_ value: String?) -> String? {
