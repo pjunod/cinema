@@ -1480,6 +1480,7 @@ where
                         }
                     }
                     sm::Response::InstallSnapshot(meta) => {
+                        self.apply_queue.installed(seq);
                         tracing::info!(
                             "sm::StateMachine command done: InstallSnapshot: {}: {}",
                             meta.summary(),
@@ -1743,8 +1744,8 @@ where
             }
             Command::PurgeLog { upto } => {
                 // Plurx patch 2
-                if self.apply_queue.reads_up_to(&upto, self.engine.state.io_applied()) {
-                    tracing::debug!("entries up to {} are not yet applied, postpone purge", upto);
+                if self.apply_queue.is_installing() {
+                    tracing::debug!("a snapshot is being installed, postpone purge up to {}", upto);
                     return Ok(Some(Command::PurgeLog { upto }));
                 }
                 self.log_store.purge(upto.clone()).await?;
@@ -1829,6 +1830,9 @@ where
             Command::StateMachine { command } => {
                 let due = self.apply_queue.flush();
                 self.send_apply(due)?;
+                if command.installs_snapshot() {
+                    self.apply_queue.install_sent(command.seq);
+                }
                 // Just forward a state machine command to the worker.
                 self.sm_handle.send(command).map_err(|_e| {
                     StorageIOError::write_state_machine(AnyError::error("can not send to sm::Worker".to_string()))

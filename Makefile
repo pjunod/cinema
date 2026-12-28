@@ -394,6 +394,10 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  proposal_gate::tests::a_closed_gate_admits_nothing_behind_a_proposal_that_never_ends \
 	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  held_entry::tests::entries_refused_one_after_another_are_one_hold \
+	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite-wal/Cargo.toml \
 	  reader::tests::a_byte_limit_ends_the_read_and_the_next_one_continues_behind_it \
 	  --lib -- --exact

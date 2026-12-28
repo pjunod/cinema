@@ -24,7 +24,9 @@ const NO_LIMIT: u32 = 1_000_000;
 /// Longer than the 30 s after which a held node's own rows call every peer
 /// unreachable.
 const LONG_HOLD: Duration = Duration::from_secs(35);
-/// The held voters' election delay (16 s) plus a lease, an election timeout
+/// How much longer a held voter waits before it campaigns.
+const ELECTION_DELAY: Duration = Duration::from_secs(16);
+/// That delay plus a lease, an election timeout
 /// and the pre-vote round behind them, and time to refuse and retry.
 const LAST_RESORT_BOUND: Duration = Duration::from_secs(40);
 const POLL: Duration = Duration::from_millis(100);
@@ -63,7 +65,7 @@ async fn run_cases(cases: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Start a cluster whose leader and one follower write back to back.
+/// Start a cluster whose leader writes back to back.
 async fn start(voters: u64) -> Result<(ClusterProcesses, tempfile::TempDir, u64)> {
     let (mut cluster, root, leader) = start_heartbeating_cluster("held leader", voters).await?;
     let request = Request::StartWriteLoad {
@@ -99,6 +101,17 @@ async fn await_hold(cluster: &mut ClusterProcesses, node: u64) -> Result<Instant
         tokio::time::sleep(POLL).await;
     }
     bail!("voter {node} never met a full database")
+}
+
+/// Hold the followers first: the writes that fill them go through the leader.
+/// Returns when the last hold began.
+async fn hold_every_voter(cluster: &mut ClusterProcesses, leader: u64) -> Result<Instant> {
+    for node in (1..=3).filter(|id| *id != leader) {
+        limit(cluster, node, 1).await?;
+        await_hold(cluster, node).await?;
+    }
+    limit(cluster, leader, 1).await?;
+    await_hold(cluster, leader).await
 }
 
 /// The leader `observer` names, once it is one of `allowed`.
@@ -258,13 +271,7 @@ async fn the_next_candidate_is_asked() -> Result<()> {
 
 async fn a_long_hold_ends_with_the_first_healthy_voter() -> Result<()> {
     let (mut cluster, _root, leader) = start(3).await?;
-    let mut since = Instant::now();
-    for node in 1..=3 {
-        limit(&mut cluster, node, 1).await?;
-    }
-    for node in 1..=3 {
-        since = since.max(await_hold(&mut cluster, node).await?);
-    }
+    let since = hold_every_voter(&mut cluster, leader).await?;
     tokio::time::sleep(LONG_HOLD.saturating_sub(since.elapsed())).await;
     // Leadership may have circled, but it has had nowhere better to go.
     let holder = leader_sample(cluster.node_mut(leader)?, since)
@@ -285,13 +292,8 @@ async fn a_long_hold_ends_with_the_first_healthy_voter() -> Result<()> {
 }
 
 async fn a_held_voter_still_leads_when_no_other_can() -> Result<()> {
-    let (mut cluster, _root, _) = start(3).await?;
-    for node in 1..=3 {
-        limit(&mut cluster, node, 1).await?;
-    }
-    for node in 1..=3 {
-        await_hold(&mut cluster, node).await?;
-    }
+    let (mut cluster, _root, leader) = start(3).await?;
+    hold_every_voter(&mut cluster, leader).await?;
     let leader = leader_sample(cluster.node_mut(1)?, Instant::now())
         .await?
         .leader
@@ -301,6 +303,9 @@ async fn a_held_voter_still_leads_when_no_other_can() -> Result<()> {
     let others = (1..=3).filter(|id| *id != leader).collect::<Vec<_>>();
     let until = killed + LAST_RESORT_BOUND;
     let successor = await_leader(&mut cluster, others[0], &others, until).await?;
+    if killed.elapsed() < ELECTION_DELAY {
+        bail!("held voter {successor} campaigned without waiting for a healthy one");
+    }
     println!(
         "cluster-check: held voter {successor} leads {} ms after the leader died",
         killed.elapsed().as_millis()

@@ -63,6 +63,11 @@ where C: RaftTypeConfig
         Command::new(payload)
     }
 
+    /// Plurx patch 2
+    pub(crate) fn installs_snapshot(&self) -> bool {
+        matches!(self.payload, CommandPayload::InstallFullSnapshot { .. })
+    }
+
     pub(crate) fn install_full_snapshot(snapshot: Snapshot<C>) -> Self {
         let payload = CommandPayload::InstallFullSnapshot { snapshot };
         Command::new(payload)

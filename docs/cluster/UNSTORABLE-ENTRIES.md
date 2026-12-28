@@ -14,10 +14,10 @@ up by itself.
 
 - **Do not restart it while the disk is full.** The next start meets the same
   entry before the node rejoins, and can time out or rebuild the database.
-- **If it is the leader**, it hands leadership to a healthy voter after 5
-  seconds. Replicated writes are accepted again within about 10 seconds with
-  three voters and 20 with five. A write it had already accepted is committed;
-  its caller gets the real answer once the node has space.
+- **If it is the leader**, it hands leadership to a healthy voter after holding
+  entries for 5 seconds. Replicated writes are accepted again within about 10
+  seconds with three voters and 20 with five. A write it had already accepted
+  is committed; its caller gets the real answer once the node has space.
 - **While it holds an entry** it campaigns 16 seconds later than other voters,
   so it leads again only when no healthy voter can win.
 - **If no healthy voter is left**, or the install has one node, replicated

@@ -66,14 +66,17 @@ Files: `src/engine/pre_vote.rs`, `src/engine/tests/pre_vote_test.rs`, `src/engin
   `limited_get_log_entries`, which the Hiqlite WAL also ends at 4 MiB (its row 8). So at most one
   chunk is in memory; a single larger entry is read alone.
 - **A range must be readable in full.** A missing or short read is fatal, never skipped. Installing
-  a snapshot purges the log it covers, so that purge now waits until the entries queued before it
-  are applied. This matters when a hold starts during a snapshot transfer; a transfer cannot begin
-  during one, because it goes through the same worker.
+  a snapshot purges the log it covers, so that purge now waits until the install is done, and with
+  it every entry queued before it. This matters when a hold starts during a snapshot transfer; a
+  transfer cannot begin during one, because it goes through the same worker. No other purge waits:
+  that would stop heartbeats and votes for as long as an entry is held.
+- **Not covered:** the re-apply at startup reads 64 entries at a time with no byte limit, as before.
 - **Answers.** Each chunk answers its callers (`Response::ApplyPart`); only the last one finishes
   the command. `finished_sm_seq` never moves back when a snapshot build ends late.
 - **What stays the same:** the order of state machine commands, and what counts as applied.
-- Tests: `core::sm::apply_queue::tests`, `core::sm::worker_test` (needs `--features storage-v2`),
-  and the `snapshot` case of `plurx-cluster-check held-leader`.
+- Tests: `core::sm::apply_queue::tests`, `core::sm::worker_test` (needs `--features storage-v2`).
+  The `snapshot` case of `plurx-cluster-check held-leader` shows that a held voter recovers after
+  the leader compacts past it. A hold that starts during a transfer has only the unit test.
 
 Files: `src/core/sm/apply_queue.rs`, `src/core/sm/worker.rs`, `src/core/sm/worker_test.rs`,
 `src/core/sm/mod.rs`, `src/core/sm/command.rs`, `src/core/sm/response.rs`, `src/core/raft_core.rs`,
@@ -85,7 +88,7 @@ Files: `src/core/sm/apply_queue.rs`, `src/core/sm/worker.rs`, `src/core/sm/worke
   It is separate from `elect`, so ending a hold never re-enables a node that is stopping.
 - A sole voter still elects at once, and `Trigger::elect` ignores the delay.
 - Hiqlite row 44 sets it. The `last-resort` case of `plurx-cluster-check held-leader` shows that a
-  delayed voter still wins when no other can.
+  delayed voter waits out the delay and still wins when no other can.
 
 Files: `src/config/config.rs`, `src/raft/runtime_config_handle.rs`, `src/core/raft_core.rs`.
 

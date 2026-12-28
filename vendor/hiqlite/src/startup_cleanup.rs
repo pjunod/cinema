@@ -16,6 +16,7 @@ pub(crate) struct SqliteStorageOwner {
     retirement: tokio::sync::watch::Sender<bool>,
     held_entries: tokio::sync::watch::Sender<bool>,
     held: tokio::sync::watch::Sender<Option<crate::HeldEntry>>,
+    last_hold: crate::held_entry::LastHold,
 }
 
 #[cfg(feature = "sqlite")]
@@ -26,6 +27,7 @@ impl Default for SqliteStorageOwner {
             retirement: tokio::sync::watch::channel(false).0,
             held_entries: tokio::sync::watch::channel(false).0,
             held: tokio::sync::watch::channel(None).0,
+            last_hold: Default::default(),
         }
     }
 }
@@ -43,7 +45,7 @@ impl SqliteStorageOwner {
 
     /// Plurx patch 44: publish the entry this node's storage refuses.
     pub(crate) fn hold(&self, entry: crate::HeldEntry) -> crate::held_entry::Holding {
-        crate::held_entry::Holding::new(&self.held, entry)
+        crate::held_entry::Holding::new(&self.held, &self.last_hold, entry)
     }
 
     pub(crate) async fn retirement_requested(&self) {

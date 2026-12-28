@@ -806,12 +806,15 @@ patch description remains the historical/local contract; row 19 stays
   `vendor/openraft/PLURX-PATCH.md`), and it refuses `/cluster/elect/sqlite`,
   so a healthy voter leads if one can. The held voter can still win when it is
   the only one able to, because its log may be the longest.
+  Entries refused within 10 s of each other count as one hold, so a disk that
+  takes each entry only after a few seconds also costs the node its leadership.
   `Client::close_local_db_proposals` stops new proposals without waiting for
   those in flight: on a held leader these are committed and end only when the
   entry applies. Plurx's membership heartbeat uses both to hand leadership to
   another voter after 5 s (`HELD_LEADER_LIMIT` in
   `crates/plurx-core/src/cluster/timing.rs`). The
-  `a_closed_gate_admits_nothing_behind_a_proposal_that_never_ends` test and
+  `a_closed_gate_admits_nothing_behind_a_proposal_that_never_ends` and
+  `entries_refused_one_after_another_are_one_hold` tests and
   the `plurx-cluster-check held-leader` cases cover it. The
   `validation-test-helpers` feature adds a page limit that makes SQLite answer
   a genuine `SQLITE_FULL`.

@@ -25,6 +25,8 @@ pub(crate) struct ApplyQueue<NID: NodeId> {
     /// The last range given to the worker, until its result arrives.
     sent: Option<CommandSeq>,
     pending: Option<ApplyRange<NID>>,
+    /// The last snapshot install given to the worker, until its result arrives.
+    installing: Option<CommandSeq>,
 }
 
 impl<NID: NodeId> Default for ApplyQueue<NID> {
@@ -32,6 +34,7 @@ impl<NID: NodeId> Default for ApplyQueue<NID> {
         Self {
             sent: None,
             pending: None,
+            installing: None,
         }
     }
 }
@@ -76,11 +79,22 @@ impl<NID: NodeId> ApplyQueue<NID> {
         self.flush()
     }
 
-    /// Whether an entry up to `upto` may still have to be read from the log. A snapshot install
-    /// purges the entries it covers, and one that began before a hold can cover queued ones.
-    pub(crate) fn reads_up_to(&self, upto: &LogId<NID>, applied: Option<&LogId<NID>>) -> bool {
-        let is_empty = self.sent.is_none() && self.pending.is_none();
-        !is_empty && applied < Some(upto)
+    /// A snapshot install was given to the worker, behind every range flushed before it.
+    pub(crate) fn install_sent(&mut self, seq: CommandSeq) {
+        self.installing = Some(seq);
+    }
+
+    pub(crate) fn installed(&mut self, seq: CommandSeq) {
+        if self.installing == Some(seq) {
+            self.installing = None;
+        }
+    }
+
+    /// An install purges the log it covers, which the ranges before it may still have to read. No
+    /// other purge has to wait: a snapshot built here covers only entries already applied, though
+    /// their result may not have arrived yet.
+    pub(crate) fn is_installing(&self) -> bool {
+        self.installing.is_some()
     }
 }
 
@@ -111,19 +125,17 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_entry_keeps_its_log_until_it_is_applied() {
-        let snapshot = log_id(1, 1, 100);
+    fn only_a_snapshot_install_delays_a_purge() {
         let mut queue = ApplyQueue::default();
-        assert!(!queue.reads_up_to(&snapshot, None));
         let _ = queue.push(range(1, 0, 4));
-        assert!(queue.reads_up_to(&snapshot, None));
         let _ = queue.push(range(2, 5, 9));
-        assert_eq!(queue.applied(1), Some(range(2, 5, 9)));
-        assert!(queue.reads_up_to(&snapshot, Some(&log_id(1, 1, 4))));
-        // Purging what is applied never waits.
-        assert!(!queue.reads_up_to(&log_id(1, 1, 4), Some(&log_id(1, 1, 4))));
-        let _ = queue.applied(2);
-        assert!(!queue.reads_up_to(&snapshot, Some(&log_id(1, 1, 9))));
+        assert!(!queue.is_installing(), "a purge after a snapshot built here never waits");
+        assert_eq!(queue.flush(), Some(range(2, 5, 9)));
+        queue.install_sent(3);
+        assert_eq!(queue.applied(2), None);
+        assert!(queue.is_installing());
+        queue.installed(3);
+        assert!(!queue.is_installing());
     }
 
     #[test]
