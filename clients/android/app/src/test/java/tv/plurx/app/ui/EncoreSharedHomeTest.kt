@@ -107,4 +107,25 @@ class EncoreSharedHomeTest {
         rig.press(Key.DirectionUp)
         assertTrue(rig.shows("The Long Tide"))
     }
+
+    private fun touchHome() {
+        SharedTitles.signIn()
+        servers["Juniper"].continuing = listOf(SharedServers.Title("1", "The Long Tide", watchedAt = 900))
+        val vm = rig.viewModel { name, _ -> error(name) }
+        rig.home(vm, HomeState(loading = false, hubsLanded = true, hubs = Hubs(continue_watching = listOf(own(1, "Northfield", 300))), sharedContinue = read()))
+        rig.host(touch = true) { HomeScreen(vm, onOpenItem = {}, onOpenCollection = { _, _ -> }, onSearch = {}, onOpenDownloads = {}, onOpenSettings = {}) }
+    }
+
+    /** A title already there when the page opens leads it, and the band says where it is from. */
+    @Test @Config(qualifiers = "w412dp-h892dp-port-xhdpi") fun aPhonesBandSaysWhereTheFeaturedTitleIsFrom() {
+        touchHome()
+        assertTrue(bandSays("From Juniper"))
+        assertTrue(rig.shows("Northfield"))
+    }
+
+    @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") fun aTabletsBandSaysWhereTheFeaturedTitleIsFrom() {
+        touchHome()
+        assertTrue(bandSays("From Juniper"))
+        assertTrue(rig.shows("Northfield"))
+    }
 }

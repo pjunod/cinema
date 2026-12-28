@@ -94,6 +94,13 @@ class EncoreSharedLibrariesTest {
         assertTrue(juniper.offline)
     }
 
+    @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") fun aTabletsGridHasTheSharedCards() {
+        page(touch = true)
+        assertTrue(rig.shows("Films, 312 movies, From Juniper"))
+        rig.tap("Films, 312 movies, From Juniper")
+        assertEquals(listOf("Films"), opened)
+    }
+
     @Test @Config(qualifiers = PHONE) fun aPhonesOfflineCardOffersTryAgain() {
         page(touch = true)
         servers["Juniper"].offline = true

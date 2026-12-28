@@ -279,13 +279,14 @@ private fun Artwork(item: Item?, landscape: Boolean, modifier: Modifier) {
 /** "312 movies · From Juniper", the share mark before "From"; "Can't reach Juniper" for a server that is away. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CountLine(card: LibraryCardModel, style: androidx.compose.ui.text.TextStyle) {
+private fun CountLine(card: LibraryCardModel, style: androidx.compose.ui.text.TextStyle, stacked: Boolean = false) {
     val unreachable = card.unreachable
     val from = card.from
     when {
         unreachable != null -> Text(unreachable, color = Muted, style = style)
         from != null -> FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-            card.count?.let { Text("$it ·", color = Muted, style = style) }
+            // A television's card is too narrow for one line, and a line's end is no place for a dot.
+            card.count?.let { Text(if (stacked) it else "$it ·", color = Muted, style = style, modifier = if (stacked) Modifier.fillMaxWidth() else Modifier) }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Icon(Icons.Outlined.Group, contentDescription = null, tint = Muted, modifier = Modifier.size(14.dp))
                 Text(from, color = Muted, style = style, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -510,7 +511,7 @@ private fun TvCardContent(card: LibraryCardModel) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             KindTile(card.kind, 32.dp)
             Text(card.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (card.shared != null) CountLine(card, MaterialTheme.typography.labelMedium)
+            if (card.shared != null) CountLine(card, MaterialTheme.typography.labelMedium, stacked = true)
             else card.count?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelMedium) }
             card.fresh?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelMedium) }
             if (card.lastOpened) LastOpenedMark()
