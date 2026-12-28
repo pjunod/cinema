@@ -29,6 +29,9 @@ mod container_restart_tests;
 #[path = "copy_vod/physical_tests.rs"]
 mod physical_tests;
 #[cfg(all(test, feature = "fixtures"))]
+#[path = "copy_vod/restart_tests.rs"]
+mod restart_tests;
+#[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/runtime_tests.rs"]
 mod runtime_tests;
 

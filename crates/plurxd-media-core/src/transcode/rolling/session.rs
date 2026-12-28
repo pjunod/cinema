@@ -3655,14 +3655,9 @@ fn rolling_sent_audio(
     if file.audio_streams.is_empty() {
         return None;
     }
-    let language_of = |index: i64| {
-        file.audio_streams
-            .iter()
-            .find(|stream| stream.index == index)
-            .and_then(|stream| stream.language.clone())
-    };
+    let streams = &file.audio_streams;
     if let Some(delivery) = s.audio_delivery.as_ref() {
-        return SentAudio::planned_from_delivery(delivery, s.source_audio_index, language_of);
+        return SentAudio::planned_from_delivery(delivery, s.source_audio_index, streams);
     }
     let encode_aac = || SentAudio {
         codec: Some(Reading::planned("aac".to_owned())),
@@ -3687,7 +3682,7 @@ fn rolling_sent_audio(
         }
         SessionKind::Transcode { .. } => return None,
     };
-    audio.set_track(s.source_audio_index, language_of);
+    audio.set_track(s.source_audio_index, None, streams);
     Some(audio)
 }
 

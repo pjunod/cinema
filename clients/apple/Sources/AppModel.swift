@@ -133,6 +133,12 @@ final class AppModel: ObservableObject {
         self.resolveServer = resolveServer
         self.logoutRequest = logoutRequest
         discovery = ServerDiscovery()
+        #if os(tvOS) && DEBUG && targetEnvironment(simulator)
+        // A UI journey's fixture server is gone when the next journey starts.
+        // Waiting for that saved address costs the whole 30 s request timeout.
+        // Neither Release nor a real Apple TV has this seam.
+        if ProcessInfo.processInfo.arguments.contains("-plurx.uiForgetServer") { settings.clearServer() }
+        #endif
         origin = settings.origin
         username = settings.username
         userId = settings.userId

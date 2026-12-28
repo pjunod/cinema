@@ -11,6 +11,10 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+## 2026-12-25 · One method for shared video copies
+
+- **2026-12-25 · One method for shared video copies:** Claude, E-45279CB676. The bounded copy builds for Windows and the whole-film copy is deleted. Next: a first real Windows playback run ([Windows port status](WINDOWS-PORT-STATUS.md)).
+
 ## 2026-11-09 · Pipeline contract v2 integration
 
 - **2026-11-09 · Pipeline contract v2 integration:** Owner Claude (resumed 2026-11-11 from the Codex handoff); final qualification in progress. T1–T7 are integrated; review and security corrections are complete. [Promotion #1469](http://forge.lan:3000/noirr/plurx/pulls/1469) carries qualification progress, retained passing evidence and the immutable landing receipt. [Contract](../features/PIPELINE-CONTRACT.md); [historical effort ledger](../archive/PIPELINE-V2-CINEMA-STATUS.md). Paul owns deployment and post-deploy Curator handoff acceptance.

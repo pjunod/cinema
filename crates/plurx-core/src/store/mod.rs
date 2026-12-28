@@ -1822,7 +1822,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 43] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 44] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1848,6 +1848,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 43] = [
     "index_process_failed",
     "index_video_shortfall",
     "source_video_short",
+    "source_video_damaged",
     "index_completion_unverified",
     "index_output_malformed",
     "index_retry_window_expired",

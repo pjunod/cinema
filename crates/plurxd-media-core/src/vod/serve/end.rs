@@ -968,6 +968,7 @@ impl VodServe {
         let (
             rendition,
             audio_rendition,
+            companion_of,
             target_height,
             owner,
             delivery,
@@ -989,9 +990,22 @@ impl VodServe {
             )
             .map(Arc::clone)
             .or_else(|| (!rendition.recipe.audio_excluded).then(|| Arc::clone(&rendition)));
+            let companion_of = matches!(
+                session.vod_copy_layout,
+                Some(crate::transcode::VodCopyLayout::EncodedCompanionV1 { .. })
+            )
+            .then(|| {
+                crate::transcode::session_description::selected_copy_audio(
+                    &rendition.recipe.file,
+                    session.requested_audio_index,
+                )
+                .map(|stream| stream.index)
+            })
+            .flatten();
             (
                 rendition,
                 audio_rendition,
+                companion_of,
                 session.target_height,
                 session.response_owner(),
                 Arc::clone(&session.delivery),
@@ -1196,6 +1210,7 @@ impl VodServe {
                     session_id,
                     &rendition,
                     audio_rendition.as_deref(),
+                    companion_of,
                 )),
                 active_encode_milli_realtime: active_production.map(|proof| proof.milli_realtime),
                 active_encode_age_ms: active_production.map(|proof| {

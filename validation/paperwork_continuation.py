@@ -84,8 +84,7 @@ def binding(api, value, environment, root, mode):
     from validation.qualification import promotion_ref
     r.require(branch != 'main' and not promotion_ref(branch),
               'Paperwork continuation is limited to ordinary PR source gates')
-    r.require([row['commit']['id'] for row in api.pages('/branches') if row['name'] == branch]
-              == [pull['head']['sha']], 'Published paperwork branch moved')
+    r.require(r.branch_tip(api, branch) == pull['head']['sha'], 'Published paperwork branch moved')
     if mode == 'publication':
         r.require(not environment.get('GITHUB_RUN_ID') and not environment.get('GITHUB_EVENT_NAME')
                   and pull['draft'] is True and git(root, 'symbolic-ref', '--short', 'HEAD') == branch

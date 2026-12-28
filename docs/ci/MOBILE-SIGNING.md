@@ -18,15 +18,29 @@ private handoff records each controller's paths and registrations.
 
 ## Which platforms publish
 
-A push run compares `main` with the commit in each platform's last upload
-receipt (`PLURX_MOBILE_STATE_DIR`). It publishes a platform only when that
-platform's release inputs differ. Several runs queued behind one change
-therefore upload it once, and a platform whose upload failed goes out with the
-next mobile release. A platform with no receipt on `main`'s history uses the
-push range instead. Do not delete receipts to clean up: the next run would then
-fall back to the push range.
+A run starts every six hours, or when someone starts it by hand. It compares
+`main` with the commit in each platform's last upload receipt
+(`PLURX_MOBILE_STATE_DIR`) and publishes a platform only when that platform's
+release inputs differ. A platform whose upload failed is tried again by the
+next run. A platform with no receipt on `main`'s history is published if its
+sources exist, so do not delete receipts to clean up: the next run would
+upload an unchanged app.
 
-A manual run uses the `base_sha` it is given, whether or not the platform was
-uploaded since. Use one to replace a build that a store accepted and then
+The reader files and the caption test clip that the apps bundle from `crates/`
+count as release inputs of the platforms that ship them.
+
+If a run dies after a store accepts a build but before the receipt is written,
+the next run uploads that platform once more under a newer number, or fails on
+the duplicate if `main` has not moved. A failure that persists, such as expired
+signing, is tried again every six hours until it is fixed.
+
+A manual run takes three optional inputs. `platforms` limits it to the named
+platforms. `rebuild` set to `true` builds those although nothing in them
+changed. `base_sha` compares with that commit instead of the last upload. Use
+`rebuild` to replace a build that a store accepted and then
 rejected in processing. `main` must have moved past that build first: the
 publisher skips a build number it has already submitted.
+
+CI Fleet's Releases page starts the same manual run. When someone pauses
+automatic builds there, `pauses.json` beside the receipts says so and scheduled
+runs build nothing; manual runs still build.

@@ -282,6 +282,10 @@ pub(super) fn source_decision_payload(mut decision: stream::DecisionResponse) ->
     // The source's authored-HDR10+ fact is closed out the same way.
     decision.decision.delivered_hdr10plus = None;
     decision.source.hdr10plus_authored = None;
+    // Older receivers refuse a track with a field they do not know.
+    for track in &mut decision.audio {
+        track.object_audio = None;
+    }
     json!(decision)
 }
 

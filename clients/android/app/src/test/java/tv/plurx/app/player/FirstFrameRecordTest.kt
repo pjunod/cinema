@@ -1,5 +1,7 @@
 package tv.plurx.app.player
 
+import androidx.media3.common.Format
+import androidx.media3.common.TrackGroup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -115,6 +117,17 @@ class FirstFrameRecordTest {
         assertEquals(1L, playingAudioIndex(confirmedSplitAudio = 1, selectedAudio = 3))
         // Not a split session: the selection is what plays.
         assertEquals(3L, playingAudioIndex(confirmedSplitAudio = null, selectedAudio = 3))
+    }
+
+    @Test
+    fun aSingleSplitSoundtrackIsWhatIsSentForTheSelectionAndNoSwitch() {
+        fun option(index: Long, selected: Boolean) = SplitHlsAudio.Option(
+            index, TrackGroup(Format.Builder().setId("a$index").build()), 0, selected, default = false,
+        )
+        // The server copied sibling 1 beside a converted picture for track 0.
+        assertNull(switchedSplitAudio(listOf(option(1, true))))
+        assertEquals(1L, switchedSplitAudio(listOf(option(0, false), option(1, true))))
+        assertNull(switchedSplitAudio(null))
     }
 }
 

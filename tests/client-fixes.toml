@@ -9565,7 +9565,7 @@ test_anchor = "fun unknownWriteRetiresInFlightKnownReplies()"
 id = "apple.read-after-authorization-time-generation"
 commits = ["d597fcea97816b2b64bfa38a744e6b77ee4f834c"]
 source = "clients/apple/Sources/ReadAfterHTTP.swift"
-source_anchor = "URLProtocol.setProperty(authorization, forKey: authorizationKey, in: mutable)"
+source_anchor = "URLProtocol.setProperty(authorizations.identifier(for: authorization), forKey: authorizationKey, in: mutable)"
 test = "clients/apple/Tests/ReadAfterHTTPTests.swift"
 test_anchor = "func testAuthorizationTimeGenerationFencesReusedBearerAndOpaqueLogout()"
 

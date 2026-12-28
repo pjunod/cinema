@@ -162,7 +162,7 @@ class EncoreHomeTest {
 
     @Test fun aFilesQualityIsOneFactPerPillWithoutItsTechnicalDetail() {
         assertEquals(listOf("4K", "HDR10", "DD+", "5.1"), qualityFacts(file).map { it.label })
-        val plain = file.copy(hdr = null, hdr_format = null, audio_streams = listOf(AudioStream(codec = "truehd", channels = 8, title = "Atmos")))
+        val plain = file.copy(hdr = null, hdr_format = null, audio_streams = listOf(AudioStream(codec = "truehd", channels = 8, object_audio = "truehd_atmos")))
         assertEquals(listOf("4K", "Atmos", "7.1"), qualityFacts(plain).map { it.label })
     }
 

@@ -274,6 +274,11 @@ test("a file verdict is shown as settled, in plain tone, and offers no Retry", (
   assert.match(h.run(`activityJobProgressHtml(${j(short)})`), /Selected video ended early/);
   assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(short)})`), /class="d bad"/);
   assert.doesNotMatch(h.run(`activityJobActions(${j(short)}, true)`), />Retry</);
+  // And a video whose content does not parse: only another file helps.
+  const damaged = {...verdict, id: "v4", error_code: "source_video_damaged"};
+  assert.match(h.run(`activityJobState(${j(damaged)})`), /Settled/);
+  assert.match(h.run(`activityJobProgressHtml(${j(damaged)})`), /video is damaged/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(damaged)}, true)`), />Retry</);
   assert.match(h.run(`activityJobState(${j(failure)})`), /Failed/);
   assert.match(h.run(`activityJobProgressHtml(${j(failure)})`), /class="d bad"/);
   assert.match(h.run(`activityJobActions(${j(failure)}, false)`), />Retry</);
