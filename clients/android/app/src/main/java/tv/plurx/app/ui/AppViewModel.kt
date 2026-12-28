@@ -148,6 +148,8 @@ data class HomeState(
     val hubsLanded: Boolean = false,
     /** Encore: titles in progress on other servers, by server. */
     val sharedContinue: Map<String, List<Item>> = emptyMap(),
+    /** Encore: other servers' libraries, by server, for the Libraries page. */
+    val sharedShelves: Map<String, List<SharedShelf>> = emptyMap(),
 ) {
     /** Anything worth painting. A spinner over real content is a regression. */
     val hasContent: Boolean
@@ -338,6 +340,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var homeAskedAt: Long? = null
     private var featuresJob: Job? = null
     private var sharedContinueJob: Job? = null
+    private var sharedShelvesJob: Job? = null
 
     /** The signed-in way to other servers' titles; a test answers in its place. */
     internal var sharedClient: () -> SharedLibraryClient = { SharedLibraryClient.create() }
@@ -886,6 +889,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             catchingUnlessCancelled {
                 readSharedContinue(sharedClient(), _home.value.sharedContinue) {
                     _home.value = _home.value.copy(sharedContinue = it)
+                }
+            }
+        }
+    }
+
+    /** Encore's Libraries page asks on each visit, and on Try again. */
+    internal fun loadSharedShelves() {
+        sharedShelvesJob?.cancel()
+        if (preferences.value.layout != tv.plurx.app.data.ViewerLayout.Encore) return
+        if (!features.value.shared_libraries) {
+            _home.value = _home.value.copy(sharedShelves = emptyMap())
+            return
+        }
+        sharedShelvesJob = viewModelScope.launch {
+            catchingUnlessCancelled {
+                readSharedShelves(sharedClient(), _home.value.sharedShelves) {
+                    _home.value = _home.value.copy(sharedShelves = it)
                 }
             }
         }

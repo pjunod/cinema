@@ -1,8 +1,13 @@
 package tv.plurx.app.ui
 
 import tv.plurx.app.data.Item
+import tv.plurx.app.data.SharedLibraryAssignment
 import tv.plurx.app.data.SharedLibraryClient
+import tv.plurx.app.data.SharedLibraryRow
 import tv.plurx.app.data.asItem
+import tv.plurx.app.data.sharedServerName
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
@@ -55,4 +60,68 @@ internal suspend fun readSharedContinue(
             publish(LinkedHashMap(known))
         }
     }
+}
+
+/**
+ * One library of another server, as the Libraries page draws it. [row] is null
+ * when that server has not been reached since sign-in, so that not even the
+ * library's name is known; the card then stands for the server.
+ */
+class SharedShelf internal constructor(
+    val key: String,
+    val name: String,
+    val serverName: String,
+    val kind: String,
+    internal val row: SharedLibraryRow?,
+    /** The first page, in the order that server gives it. */
+    val items: List<Item> = emptyList(),
+    val total: Int? = null,
+    val offline: Boolean = false,
+) {
+    internal fun with(items: List<Item> = this.items, total: Int? = this.total, offline: Boolean = this.offline) =
+        SharedShelf(key, name, serverName, kind, row, items, total, offline)
+}
+
+/**
+ * The shared libraries, by server, published as each server answers. A server
+ * keeps what [previous] held until then. One that cannot be reached keeps its
+ * cards, marked offline.
+ */
+internal suspend fun readSharedShelves(
+    client: SharedLibraryClient,
+    previous: Map<String, List<SharedShelf>>,
+    publish: (Map<String, List<SharedShelf>>) -> Unit,
+) = coroutineScope {
+    val sources = client.assignments().groupBy { it.identity.sourceId }
+        .entries.sortedWith(compareBy({ it.value.first().source_name }, { it.key }))
+    val known = LinkedHashMap<String, List<SharedShelf>>()
+    sources.forEach { known[it.key] = previous[it.key].orEmpty() }
+    client.requireCurrent()
+    publish(LinkedHashMap(known))
+    sources.forEach { (source, assigned) ->
+        launch {
+            val rows = catchingUnlessCancelled { client.libraries(assigned) }.getOrNull()
+            known[source] = if (rows == null) offlineShelves(source, assigned, previous[source].orEmpty()) else rows.map { row ->
+                async { readShelf(client, row) }
+            }.awaitAll()
+            client.requireCurrent()
+            publish(LinkedHashMap(known))
+        }
+    }
+}
+
+private suspend fun readShelf(client: SharedLibraryClient, row: SharedLibraryRow): SharedShelf {
+    val shelf = SharedShelf("shared:" + row.identity.id, row.name, sharedServerName(row.sourceName), row.kind, row)
+    return catchingUnlessCancelled {
+        val page = client.page(row.identity)
+        shelf.with(items = page.items.map { it.asItem(row.sourceName) }, total = page.total?.toInt())
+    }.getOrElse { shelf.with(offline = true) }
+}
+
+private fun offlineShelves(source: String, assigned: List<SharedLibraryAssignment>, previous: List<SharedShelf>): List<SharedShelf> {
+    val still = assigned.map { it.identity }.toSet()
+    val named = previous.filter { it.row?.identity in still }
+    if (named.isNotEmpty()) return named.map { it.with(items = emptyList(), offline = true) }
+    val name = sharedServerName(assigned.first().source_name)
+    return listOf(SharedShelf("shared:$source", name, name, "", null, offline = true))
 }
