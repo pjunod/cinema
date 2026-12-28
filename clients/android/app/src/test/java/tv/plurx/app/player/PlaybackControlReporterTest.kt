@@ -1,10 +1,15 @@
 package tv.plurx.app.player
 
 import tv.plurx.app.data.PlaybackQuality
+import java.io.IOException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -93,6 +98,8 @@ private class Harness(private val scope: TestScope) {
     var intentGeneration = 0L
     var owner = PlaybackControlCaptureOwner("test-player", 1)
     var holds = false
+    /** An exchange that ignores cancellation until this completes, as blocking HTTP does. */
+    var blockedUntil: CompletableDeferred<Unit>? = null
 
     fun enqueue(values: List<Result<ControlResponse>>) = outcomes.addAll(values)
 
@@ -104,6 +111,7 @@ private class Harness(private val scope: TestScope) {
             // Longer than the exchange deadline, so the deadline is what ends it.
             delay(PlaybackControl.EXCHANGE_DEADLINE_MS * 10)
         }
+        blockedUntil?.let { withContext(NonCancellable) { it.await() } }
         (outcomes.removeFirstOrNull() ?: Result.success(accept(request))).getOrThrow()
     }
 
@@ -120,7 +128,10 @@ private class Harness(private val scope: TestScope) {
      * its session by one exchange reads exactly this.
      */
     var sourceIsGone = false
+    /** Runs whenever the reporter reads its source, which it does under its lock. */
+    var onCapture: () -> Unit = {}
     val captureOf: () -> PlaybackControlCapture? = {
+        onCapture()
         if (sourceIsGone) null
         else PlaybackControlCapture(current, intentGeneration, owner, sourceRevision)
     }
@@ -1782,6 +1793,72 @@ class PlaybackControlSettleTest {
             AcknowledgementState.FAILED,
             harness.requests.last().acknowledgement?.state,
         )
+        subject.stop()
+    }
+
+    @Test
+    fun aSenderThatRunsTheMomentItIsLaunchedStillSendsTheLastReport() = runTest {
+        // On a real dispatcher the new pump can run before `settle` returns.
+        // The session has emptied its capture slot by then, so a pump that
+        // looks before the last word is in place finds nothing to say, sleeps
+        // a whole cadence, and is stopped before it wakes.
+        val harness = Harness(this)
+        val subject = assertNotNull(reporter(harness))
+        subject.start(backgroundScope)
+        advanceTimeBy(1)
+        runCurrent()
+        harness.sourceIsGone = true
+        val eager = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
+        assertTrue(subject.settle(eager, settling(AcknowledgementState.ABORTED)))
+        // Past the reporter's own rate limit, short of one cadence.
+        advanceTimeBy(2_000)
+        runCurrent()
+
+        assertEquals(AcknowledgementState.ABORTED, harness.requests.last().acknowledgement?.state)
+        subject.stop()
+    }
+
+    @Test
+    fun anOldExchangeThatFailsAfterTheHandOffCannotDelayTheLastReport() = runTest {
+        // Blocking HTTP does not stop when its coroutine is cancelled. It fails
+        // later, and that failure must not re-arm the request it was sending.
+        val harness = Harness(this)
+        val oldAnswer = CompletableDeferred<Unit>()
+        harness.blockedUntil = oldAnswer
+        val subject = assertNotNull(reporter(harness))
+        subject.start(backgroundScope)
+        runCurrent()
+        assertEquals(1, harness.requests.size, "one exchange is in flight")
+
+        harness.enqueue(Result.failure(IOException("connection reset")))
+        assertTrue(subject.settle(backgroundScope, settling(AcknowledgementState.ABORTED)))
+        harness.blockedUntil = null
+        oldAnswer.complete(Unit)
+        // Past the reporter's own rate limit, short of one retry delay.
+        advanceTimeBy(2_000)
+        runCurrent()
+
+        assertEquals(AcknowledgementState.ABORTED, harness.requests.last().acknowledgement?.state)
+        assertFalse(subject.status().retrying)
+        subject.stop()
+    }
+
+    @Test
+    fun aRequestBeingTakenNeverLooksLikeNothingLeftToSend() = runTest {
+        // The teardown stops the reporter once its status is idle. Each status
+        // here is asked for while the reporter holds its lock, so it is
+        // answered the moment that lock is released.
+        val harness = Harness(this)
+        val subject = assertNotNull(reporter(harness))
+        val seen = mutableListOf<PlaybackControlReporter.Status>()
+        val eager = CoroutineScope(backgroundScope.coroutineContext + UnconfinedTestDispatcher(testScheduler))
+        harness.onCapture = { eager.launch { seen += subject.status() } }
+        subject.start(backgroundScope)
+        runCurrent()
+
+        assertEquals(1, harness.requests.size)
+        assertTrue(seen.size >= 2, "asked when it was queued and when it was taken")
+        assertTrue(seen.all { it.pending || it.inFlight }, "$seen")
         subject.stop()
     }
 

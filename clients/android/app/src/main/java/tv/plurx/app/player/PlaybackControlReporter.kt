@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -1102,33 +1103,30 @@ class PlaybackControlReporter private constructor(
         followUp: PlaybackControlCapture? = null,
     ): Boolean {
         if (!value.snapshot.isValid || followUp?.snapshot?.isValid == false) return false
-        val stale = mutex.withLock {
-            if (stopped) return false
-            val running = pump
-            pump = scope.launch { run() }
-            running
-        }
-        stale?.cancel()
-        // Re-asserted after the cancel, not before it. The cancelled coroutine
-        // no longer writes anything — it re-throws — which also means it never
-        // reached its own `inFlight = false`, so the slot it was holding has to
-        // be reclaimed here or the exchange this method exists to send would
-        // wait behind a coroutine that no longer exists. `retryRequest` and the
-        // pacing floor go with it: a replay of the pre-teardown request would
-        // carry no acknowledgement, which is the one thing that had to go out.
+        // One critical section, with the new pump launched last. On a real
+        // dispatcher a pump can run as soon as it is launched, and one that
+        // looked before `pending` was in place found nothing to say, slept a
+        // whole cadence and was stopped by its caller before it woke.
         return mutex.withLock {
-            if (stopped) {
-                false
-            } else {
-                inFlight = false
-                retryRequest = null
-                nextAllowedAt = 0L
-                pending = value
-                settlementCapture = value
-                settlementFollowUp = followUp
-                settled = true
-                true
-            }
+            if (stopped) return@withLock false
+            // Cancelled before the last word is in place, so the old pump
+            // cannot take it and then die sending it: [run] checks for
+            // cancellation again before it takes a request.
+            pump?.cancel()
+            // A cancelled coroutine stops before its tail, so
+            // it never reached its own `inFlight = false` and the slot it held
+            // has to be reclaimed here. `retryRequest` and the pacing floor go
+            // with it: a replay of the pre-teardown request would carry no
+            // acknowledgement, which is the one thing that had to go out.
+            inFlight = false
+            retryRequest = null
+            nextAllowedAt = 0L
+            pending = value
+            settlementCapture = value
+            settlementFollowUp = followUp
+            settled = true
+            pump = scope.launch { run() }
+            true
         }
     }
 
@@ -1204,7 +1202,15 @@ class PlaybackControlReporter private constructor(
                 pace(wait)
                 continue
             }
-            val pendingRequest = mutex.withLock { if (stopped) return else nextRequestLocked() }
+            val pendingRequest = mutex.withLock {
+                // Another pump may have replaced this one while it paced.
+                if (stopped || !currentCoroutineContext().isActive) return
+                // Busy from the moment the request leaves `pending`. With a
+                // gap between the two, [status] could answer that nothing was
+                // left to send, and a caller waiting for the last exchange
+                // stopped this reporter before it was sent.
+                nextRequestLocked()?.also { inFlight = true }
+            }
             if (pendingRequest == null) {
                 pace(cadence)
                 continue
@@ -1296,8 +1302,13 @@ class PlaybackControlReporter private constructor(
         } catch (failure: Exception) {
             Result.failure(failure)
         }
-        mutex.withLock { inFlight = false }
+        // Blocking HTTP fails with its own error even when this coroutine was
+        // cancelled meanwhile, so that error is not caught above. Another pump
+        // owns the state by then, and [handle] would put this old request in
+        // front of the one it was given.
+        currentCoroutineContext().ensureActive()
         val response = outcome.getOrElse { failure ->
+            mutex.withLock { inFlight = false }
             if (mutex.withLock { stopped }) return
             handle(failure, pendingRequest)
             return
@@ -1310,6 +1321,8 @@ class PlaybackControlReporter private constructor(
             return
         }
         mutex.withLock {
+            // Together with the follow-up below, for the same reason.
+            inFlight = false
             if (stopped) return
             retryRequest = null
             request.capabilities?.let { acceptedCapabilities = it }
