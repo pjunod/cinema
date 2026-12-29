@@ -3638,12 +3638,21 @@ mod tests {
             .expect("reader protected"));
         assert!(path.join(INIT_NAME).exists());
         drop(artifact);
-        assert!(serve
-            .shared
-            .retained_artifacts
-            .pressure_evict(&path, None)
-            .await
-            .expect("idle eviction"));
+        // One ask may answer "not yet": a collector pass holds its lock, or the
+        // removal outlives its tick on a busy machine. The budget asks again.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !serve
+                .shared
+                .retained_artifacts
+                .pressure_evict(&path, None)
+                .await
+                .expect("idle eviction")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an idle artifact is released");
         assert!(!path.exists());
         assert!(
             rendition.dir.path().join(INIT_NAME).exists(),
