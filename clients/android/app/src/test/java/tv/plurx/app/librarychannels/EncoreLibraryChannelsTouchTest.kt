@@ -260,6 +260,23 @@ class EncoreLibraryChannelsTouchTest {
         movedOn()
     }
 
+    @Test fun deletingAChannelAsksFirst() {
+        val asked = mutableListOf<String>()
+        val vm = rig.viewModel { name, _ -> asked += name; if (name == "deleteLibraryChannel") Unit else error(name) }
+        AppViewModel::class.java.getDeclaredField("origin").apply { isAccessible = true }.set(vm, "http://127.0.0.1:9")
+        rig.host(touch = true) { LibraryChannelsScreen(vm, onWatchFromStart = { _, _, _ -> }, onBack = {}) }
+        state = idle; rig.settle()
+        fun toDelete() { rig.tap("More"); rig.tap("Edit channel"); repeat(2) { rig.tap("Next") }; rig.tap("Delete channel") }
+        toDelete()
+        assertTrue(shows("Delete Harbor Nights?")); assertTrue(shows("This cannot be undone."))
+        assertFalse("deleteLibraryChannel" in asked)
+        rig.tap("Keep")
+        assertFalse(shows("Delete Harbor Nights?")); assertFalse("deleteLibraryChannel" in asked)
+        // The dialog's own button is the one in front.
+        rig.tap("Delete channel"); rig.tap("Delete channel")
+        assertEquals(1, asked.count { it == "deleteLibraryChannel" })
+    }
+
     @Test fun aJoinIsSaidAndAFailedOneNamesNothingOfThePlayers() {
         open(idle.copy(busy = true, message = "8 scheduled channels · guide times come from the server"))
         assertTrue(shows("Joining…")); assertFalse(shows("scheduled"))
