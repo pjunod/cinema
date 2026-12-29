@@ -38,7 +38,13 @@ class TVNavigationTestCase: XCTestCase {
         if let theme { app.launchArguments += ["-plurx.theme", theme] }
         if let liveTvView { app.launchArguments += ["-plurx.liveTvView", liveTvView] }
         for (key, value) in defaults { app.launchArguments += ["-" + key, value] }
+        // The previous journey's server no longer answers, and the app would wait
+        // 30 s for it. Only this launch forgets it: a journey that launches the
+        // app again finds what it saved.
+        let forget = ["-plurx.uiForgetServer", "YES"]
+        app.launchArguments += forget
         app.launch()
+        app.launchArguments.removeLast(forget.count)
         let manual = app.buttons["Add server manually"]
         let change = app.buttons["Use a different server"]
         let libraries = app.viewerTab("Libraries")

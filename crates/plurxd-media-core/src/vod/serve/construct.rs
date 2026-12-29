@@ -678,16 +678,6 @@ impl VodServe {
     /// metadata and one verified blob (hydrated from a listed holder when
     /// absent here); it queues nothing and joins no viewer interest, so a
     /// miss or a refusal leaves the existing index order untouched.
-    pub(super) async fn try_copy_index_v3(
-        &self,
-        file: &MediaFile,
-        video: CopyVideoOptions,
-        purpose: AttachmentPurpose,
-    ) -> Result<Option<crate::copy_index_v3::Resolution>, String> {
-        self.try_copy_index_v3_matching(file, video, purpose, None)
-            .await
-    }
-
     pub(super) async fn try_copy_index_v3_matching(
         &self,
         file: &MediaFile,
@@ -785,6 +775,7 @@ impl VodServe {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn try_cluster_fragment_index(
         &self,
         file: &MediaFile,

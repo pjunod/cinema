@@ -66,7 +66,8 @@ a failed analysis request when its target node currently reports a different
 index engine than the one it names and no reporting node runs that one, its
 target node was removed from the cluster, its source revision is no longer in
 the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
-`source_changed`, `source_deleted`, `unsupported` or `source_video_short`.
+`source_changed`, `source_deleted`, `unsupported`, `source_video_short` or
+`source_video_damaged`.
 Running such a request again would only end the same way. A failed copy-index coordinator (`coordination-contract`
 pipeline) is skipped too when the copy index that readers are served (healthy,
 published, its artifact recorded) was published at the very generation that
@@ -146,7 +147,8 @@ A failed or refused copy step (`copy_quarantine_retry`, `copy_gap_fill_retry`,
 waits the analysis backoff before its next one: the base interval doubled per
 attempt spent, with jitter, up to the cap (5 seconds and 5 minutes by default).
 A source that was only busy (`copy_index_busy`) is not charged and waits the
-base interval.
+base interval. While other background work holds its reader, it asks for the
+reader's next turn ([READER-TURNS-BUILD.md](../server/READER-TURNS-BUILD.md) §2.2).
 
 The `analysis/reopen` response says what stopped it.
 `skipped_unavailable` counts rows whose
@@ -188,6 +190,14 @@ The older code `index_video_shortfall` is not a verdict: builds before this
 check recorded it for damaged reads too, so those rows stay retryable, and a
 retry settles which it was. It is also kept when the source tap was refused
 for something other than the source's own configuration.
+
+It ends `source_video_damaged` when the pass read the whole source without a
+read or demux error, an HEVC source tap included, and FFmpeg still reported
+video NAL units it could not parse and left out. The bytes arrived and their
+content is broken, so no complete index of that file can be built. A read or
+demux error in the same pass makes it `index_process_failed` instead. The
+file has to be replaced; a replaced file is a new revision and is analysed
+again.
 
 A `media_probe` ends `probe_refused` only when FFprobe ran, exited with its
 own refusal, and the reads behind it settled soundly. A probe killed by a

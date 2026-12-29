@@ -76,6 +76,13 @@ POST …/hls/sessions ────────▶ start ────────
 
 ### 2.1 The Source has its own copy of create, and its own index
 
+**Closed 2026-12-25.** A shared video copy now has one method, the growing
+copy, on every platform. The Source's own copy preparation,
+`prepare_source_cold_index` and the whole-file read are deleted, and a Start
+that does not ask for the bounded view is refused `sharing_start_unsupported`
+before it claims anything. The rest of this section describes the code as it
+was.
+
 `prepare_source_rendition` (`vod/serve/create.rs:2568-2927`) is a full
 second copy of the local `prepare_recipe` (`:620-920`), not a caller of
 it. It makes its own choices on probe source, DoVi capability, the cluster
@@ -181,7 +188,7 @@ tests.
 
 | # | Change | Anchors |
 |---|---|---|
-| S1 | **One recipe preparation.** Fold `prepare_source_rendition` into `prepare_recipe`, with a Source binding as a parameter that carries the namespace, the attesting node and the probe source. Delete `prepare_source_cold_index` and its call. A1's growing-rendition branch then serves both, including non-preserved DV copy. A start with no stored probe evidence gets a bounded header probe in the same step local create uses. | `vod/serve/create.rs:620`, `:2568`; `source_actor.rs:1088-1221`, `:1438`, `:1115-1125` |
+| S1 | **Partly done 2026-12-25:** `prepare_source_cold_index`, its call and the Source's copy preparation are deleted; shared copies use the growing copy only (§2.1). Open: that copy and local create are still two engines. **One recipe preparation.** Fold `prepare_source_rendition` into `prepare_recipe`, with a Source binding as a parameter that carries the namespace, the attesting node and the probe source. Delete `prepare_source_cold_index` and its call. A1's growing-rendition branch then serves both, including non-preserved DV copy. A start with no stored probe evidence gets a bounded header probe in the same step local create uses. | `vod/serve/create.rs:620`, `:2568`; `source_actor.rs:1088-1221`, `:1438`, `:1115-1125` |
 | S2 | **One index.** The Source reads the cluster v2 index exactly as local create does. The growing rendition's complete index publishes through the cluster artifact path in B1's format, under the cluster `fragment_index` claim and its fence, so A1 (ii)'s background builder has one claim to join or yield to. HEVC attestation moves to that publication, both the actor block and the admission gate (A1 v). | `source_actor.rs:1135-1216`; `create.rs:2668`, `:2715-2786` |
 | S3 | **Producers share by file, not by namespace.** `source_rendition_key` stays for custody isolation. Partial ranges stay per namespace, and there is one index claim per file identity, so a concurrent local and shared cold play build one index, not two racing ones. | `vod/plan.rs:55-77` |
 | S4 | **The cutter does not abort on a correctable DTS head.** Drop `-xerror` from the copy cutter's argv. The HEVC header proof's strictness moves to what it must actually refuse: a trace-parse failure or a parameter-set change, already detected by `segplan`/`fragindex`. The rows recorded are the muxer-corrected ones, which are the bytes served. | `plurx-core/src/transcode/mod.rs:2692-2694` |

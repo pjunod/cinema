@@ -17,9 +17,12 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -280,10 +283,15 @@ internal fun EnhancementPendingChip(
     modifier: Modifier = Modifier,
     /** The ring alone, at full touch size, where a word does not fit. */
     ringOnly: Boolean = false,
+    /** Whether the stages are open, so the player's controls do not hide under them. */
+    onOpenChange: (Boolean) -> Unit = {},
     onViewJob: ((String) -> Unit)? = null,
 ) {
     val word = status.chipWord ?: return
     var open by remember { mutableStateOf(false) }
+    val reportOpen by rememberUpdatedState(onOpenChange)
+    LaunchedEffect(open) { reportOpen(open) }
+    DisposableEffect(Unit) { onDispose { reportOpen(false) } }
     val color = EnhancementTeal
     Box(modifier) {
         if (ringOnly) Box(

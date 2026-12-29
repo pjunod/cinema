@@ -79,6 +79,8 @@ fn failure(reason: String) -> CopyGapFillError {
         | "copy_fill_landed_late"
         // The muxer wrote a second init: the decoder contract changed.
         | "copy_init_contract_changed"
+        // The head needs more of the file than the census may read.
+        | "copy_head_source_ceiling"
         // The source's fragments outgrow the copy's in-memory pairing hold.
         | "copy_range_input_limit"
         // The child's output pipes fell out of step: its protocol, not this
@@ -409,6 +411,7 @@ where
         inspection,
         row_inspections,
         promotion: contract.promotion().clone(),
+        retains_parameter_sets: video.retains_hevc_parameter_sets(),
     })
 }
 

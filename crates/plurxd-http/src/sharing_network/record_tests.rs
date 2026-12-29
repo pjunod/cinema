@@ -28,6 +28,8 @@ pub(crate) struct Api {
     broken: BTreeSet<String>,
     /// What they answer instead of 400.
     broken_with: Option<StatusCode>,
+    /// Answer a lookup of the key itself with this status instead.
+    key_status: Option<StatusCode>,
     /// How long a created share takes to be answered.
     share_delay: std::time::Duration,
     /// The login of the user who owns each key, when Tailscale tells.
@@ -38,7 +40,18 @@ pub(crate) struct Api {
     /// Runs when Tailscale has created a share, before it answers.
     on_share: Option<Box<dyn FnOnce() + Send>>,
 }
+impl Api {
+    /// Give KEY_A's devices to `owner`, and the key itself to `login`.
+    fn owned_by(&mut self, owner: &str, login: Option<&'static str>) {
+        for row in self.listings.get_mut(KEY_A).expect("listing") {
+            row["user"] = json!(owner);
+        }
+        self.logins.remove(KEY_A);
+        self.logins.extend(login.map(|login| (KEY_A, login)));
+    }
+}
 pub(crate) type Shared = Arc<Mutex<Api>>;
+const OWNER: &str = "owner@example.com";
 
 pub(crate) fn device(id: &str, host: &str, tailnet: &str, ip: &str) -> Value {
     json!({"id":id,"nodeId":format!("n{id}"),"name":format!("{host}.{tailnet}.ts.net"),"addresses":[ip]})
@@ -145,6 +158,9 @@ async fn serve_api(api: Shared) -> String {
     ) -> std::result::Result<Json<Value>, StatusCode> {
         let mut api = api.lock().expect("api");
         api.calls.push("key".into());
+        if let Some(status) = api.key_status {
+            return Err(status);
+        }
         let known = api.logins.contains_key(bearer(&headers).as_str());
         known
             .then(|| Json(json!({"id":"account","userId":"uOwner"})))
@@ -706,7 +722,11 @@ async fn an_ended_invite_answered_with_400_is_finished_by_its_devices_list() {
     let cluster = Cluster::new().await;
     let a = cluster.node("node-a", true);
     authorize(&a, KEY_A).await.expect("holder");
-    cluster.api.lock().expect("api").broken = ["500".to_owned()].into();
+    {
+        let mut api = cluster.api.lock().expect("api");
+        api.broken = ["500".to_owned()].into();
+        api.owned_by("Owner@Example.com", Some(OWNER));
+    }
     let job = record(Some("tail-a.ts.net"), None, vec![share("11", "500")]);
     store_job(&a, &job).await.expect("record");
     cluster.calls();
@@ -724,6 +744,84 @@ async fn an_ended_invite_answered_with_400_is_finished_by_its_devices_list() {
     };
     store_job(&a, &open).await.expect("open record");
     authorize(&a, KEY_A).await.expect("renewed key");
+}
+
+/// Another user of the tailnet may be shown fewer invites, so what their key
+/// does not list may still give the recipient access.
+#[tokio::test]
+async fn a_missing_invite_proves_nothing_unless_the_keys_user_owns_the_device() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    let job = record(Some("tail-a.ts.net"), None, vec![share("11", "500")]);
+    store_job(&a, &job).await.expect("record");
+    // Another user's key, a key whose user is unknown, a device no user owns.
+    for (login, tags) in [
+        (Some("other@example.com"), json!([])),
+        (None, json!([])),
+        (Some(OWNER), json!(["tag:server"])),
+    ] {
+        {
+            let mut api = cluster.api.lock().expect("api");
+            api.broken = ["500".to_owned()].into();
+            api.owned_by(OWNER, login);
+            api.listings.get_mut(KEY_A).expect("listing")[0]["tags"] = tags;
+        }
+        set_swept(&a, Swept::default());
+        cleanup(&a).await.expect("nothing to retry");
+        let left = jobs(&a).await.expect("records");
+        assert_eq!(left, std::slice::from_ref(&job), "{login:?}");
+        // The administrator decides, and it is not asked about every pass.
+        let stranded = account_status(&a).await.stranded;
+        assert_eq!(stranded.len(), 1, "{login:?}");
+        assert_eq!(stranded[0].reason, Reason::UnknownOutcome);
+        cluster.calls();
+        cleanup(&a).await.expect("nothing to retry");
+        assert_eq!(cluster.calls(), [""; 0]);
+    }
+    discard(&a, job.invitation).await.expect("discarded");
+    assert!(jobs(&a).await.expect("records").is_empty());
+    // Nor does it let a new key pass over a share that is still open.
+    let open = Job {
+        invitation: open_invitation(&a).await.id,
+        cleanup: false,
+        ..record(Some("tail-a.ts.net"), None, vec![share("11", "500")])
+    };
+    store_job(&a, &open).await.expect("open record");
+    assert_eq!(authorize(&a, KEY_A).await, Err(UNAVAILABLE));
+    assert_eq!(
+        discard(&a, open.invitation).await,
+        Err("sharing_network_not_stranded")
+    );
+    {
+        let mut api = cluster.api.lock().expect("api");
+        api.owned_by(OWNER, Some(OWNER));
+        api.listings.get_mut(KEY_A).expect("listing")[0]["tags"] = json!([]);
+    }
+    authorize(&a, KEY_A).await.expect("the share is over");
+}
+
+/// A lookup of the key's user that Tailscale limits decides nothing.
+#[tokio::test]
+async fn a_rate_limited_owner_lookup_ends_the_pass_and_strands_nothing() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", true);
+    authorize(&a, KEY_A).await.expect("holder");
+    {
+        let mut api = cluster.api.lock().expect("api");
+        api.broken = ["500".to_owned(), "501".to_owned()].into();
+        api.owned_by(OWNER, Some(OWNER));
+        api.key_status = Some(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let shares = vec![share("11", "500"), share("11", "501")];
+    let job = record(Some("tail-a.ts.net"), None, shares);
+    store_job(&a, &job).await.expect("record");
+    cluster.calls();
+    let failed = cleanup(&a).await.expect_err("limited");
+    assert_eq!(failed.refused.and_then(|r| r.status), Some(429));
+    assert_eq!(cluster.calls(), ["list", "get 500", "invites 11", "key"]);
+    assert_eq!(jobs(&a).await.expect("records"), [job]);
+    assert!(account_status(&a).await.stranded.is_empty());
 }
 
 #[tokio::test]
@@ -767,11 +865,12 @@ async fn a_share_tailscale_will_not_end_keeps_no_other_and_says_why() {
 }
 
 #[tokio::test]
-async fn only_a_refusal_of_the_account_stops_a_pass() {
+async fn only_a_refusal_of_the_account_or_an_outage_stops_a_pass() {
     for (status, reaches_the_next) in [
         (StatusCode::FORBIDDEN, true),
         (StatusCode::UNAUTHORIZED, false),
         (StatusCode::TOO_MANY_REQUESTS, false),
+        (StatusCode::BAD_GATEWAY, false),
     ] {
         let cluster = Cluster::new().await;
         let a = cluster.node("node-a", true);
@@ -1521,4 +1620,327 @@ async fn a_silent_holder_is_not_a_missing_key_and_a_failure_refreshes_the_status
         Some("sharing_invalid_request")
     );
     assert!(b.sharing.network_holder_status.lock().await.is_none());
+}
+
+/// A grant whose recipient reaches this server's old device `11`, while the
+/// server now publishes device `12` beside it.
+async fn switched(a: &AppState, cluster: &Cluster) -> Uuid {
+    cluster.api.lock().expect("api").listings.insert(
+        KEY_A,
+        vec![
+            device("11", "cinema", "tail-a", "100.64.1.2"),
+            device("12", "cinema-own", "tail-a", "100.64.1.3"),
+        ],
+    );
+    authorize(a, KEY_A).await.expect("key");
+    let invite = open_invitation(a).await;
+    let mut own = invite.endpoints[0].clone();
+    own.ts_fqdn = "cinema-own.tail-a.ts.net".into();
+    own.ipv4 = "100.64.1.3".parse().expect("address");
+    a.store
+        .set_sharing_endpoint_manifest(0, vec![invite.endpoints[0].clone(), own])
+        .await
+        .expect("both addresses");
+    a.store
+        .put_setting("sharing.endpoint.retiring.node-a", "cinema.tail-a.ts.net")
+        .await
+        .expect("retiring");
+    let live = Job {
+        invitation: invite.id,
+        cleanup: false,
+        ..record(Some("tail-a.ts.net"), None, vec![share("11", "500")])
+    };
+    store_job(a, &live).await.expect("live record");
+    let mut api = cluster.api.lock().expect("api");
+    api.invites.insert("500".into(), "11".into());
+    api.calls.clear();
+    invite.id
+}
+
+#[tokio::test]
+async fn a_recipient_is_sent_a_link_for_the_new_device_only_and_a_lost_link_is_replaced() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let invitation = switched(&a, &cluster).await;
+    let first = reshare(&a, invitation).await.expect("links");
+    assert_eq!(first.shares.len(), 1);
+    assert_eq!(first.shares[0].ts_fqdn, "cinema-own.tail-a.ts.net");
+    assert!(first.accepted.is_empty());
+    assert_eq!(cluster.calls(), ["list", "share 12"]);
+    let job = jobs(&a).await.expect("records").remove(0);
+    // The old device keeps its share until it is retired.
+    assert_eq!(job.shares.len(), 2);
+    assert_eq!(job.shares[0], share("11", "500"));
+    assert!(job.attempting.is_none() && !job.cleanup);
+
+    // Asked again before the recipient accepted: one fresh link, not two.
+    let replaced = job.shares[1].id.clone();
+    let again = reshare(&a, invitation).await.expect("fresh link");
+    assert_eq!(again.shares.len(), 1);
+    assert_eq!(
+        cluster.calls(),
+        [
+            "list".to_owned(),
+            format!("get {replaced}"),
+            format!("delete {replaced}"),
+            "share 12".to_owned()
+        ]
+    );
+    assert_eq!(jobs(&a).await.expect("records")[0].shares.len(), 2);
+}
+
+#[tokio::test]
+async fn an_ended_share_gets_no_device_link_and_an_unknown_outcome_no_second_one() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let invitation = switched(&a, &cluster).await;
+    assert_eq!(
+        reshare(&a, Uuid::new_v4()).await.err(),
+        Some("sharing_not_found")
+    );
+    let mut job = jobs(&a).await.expect("records").remove(0);
+    job.attempting = Some("12".into());
+    store_job(&a, &job).await.expect("unknown outcome");
+    cluster.calls();
+    assert_eq!(
+        reshare(&a, invitation).await.err(),
+        Some("sharing_network_outcome_unknown")
+    );
+    assert_eq!(cluster.calls(), ["list"]);
+}
+
+#[tokio::test]
+async fn retiring_a_device_ends_its_shares_and_keeps_the_grant_and_the_new_share() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let invitation = switched(&a, &cluster).await;
+    reshare(&a, invitation).await.expect("links");
+    let manifest = a
+        .store
+        .sharing_endpoint_manifest()
+        .await
+        .expect("manifest")
+        .expect("published");
+    a.store
+        .set_sharing_endpoint_manifest(manifest.revision, vec![manifest.endpoints[1].clone()])
+        .await
+        .expect("unpublished");
+    retire_device(&a, "cinema.tail-a.ts.net")
+        .await
+        .expect("retired");
+    cluster.calls();
+    cleanup(&a).await.expect("pass");
+    let calls = cluster.calls();
+    assert!(calls.contains(&"delete 500".to_owned()), "{calls:?}");
+    let job = jobs(&a).await.expect("records").remove(0);
+    assert_eq!(job.shares.len(), 1);
+    assert_eq!(job.shares[0].device, "12");
+    assert!(!job.cleanup && job.completed);
+    assert!(a
+        .store
+        .sharing_network_retained(invitation, clock_ms())
+        .await
+        .expect("grant"));
+    // Done once: the next pass asks Tailscale for nothing.
+    cleanup(&a).await.expect("idle pass");
+    assert!(cluster.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_device_in_use_again_keeps_its_shares_despite_an_old_retirement() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    switched(&a, &cluster).await;
+    // Retired while nothing could process it, then published again.
+    retire_device(&a, "cinema.tail-a.ts.net")
+        .await
+        .expect("retired");
+    cleanup(&a).await.expect("pass");
+    assert!(!cluster
+        .calls()
+        .iter()
+        .any(|call| call.starts_with("delete")));
+    assert_eq!(
+        jobs(&a).await.expect("records")[0].shares,
+        [share("11", "500")]
+    );
+    assert!(a
+        .store
+        .settings_with_prefix(RETIRED_PREFIX)
+        .await
+        .expect("settings")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_retirement_without_a_key_is_no_failure() {
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    retire_device(&a, "cinema.tail-a.ts.net")
+        .await
+        .expect("retired");
+    assert!(cleanup(&a).await.is_ok());
+    unretire_device(&a).await.expect("back in use");
+    assert!(a
+        .store
+        .settings_with_prefix(RETIRED_PREFIX)
+        .await
+        .expect("settings")
+        .is_empty());
+}
+
+/// Both Tailscales installed.
+const BOTH: crate::sharing_host::Programs = crate::sharing_host::Programs {
+    own_node: true,
+    host: true,
+};
+async fn choose(
+    state: &AppState,
+    own_node: bool,
+    programs: crate::sharing_host::Programs,
+) -> Result<()> {
+    crate::sharing_host::apply_route(state, own_node, programs, &mut None).await
+}
+fn saved_route(state: &AppState) -> crate::sharing_route::Saved {
+    let install = crate::sharing_route::Install {
+        container: false,
+        bundled: true,
+        configured: false,
+    };
+    crate::sharing_route::resolve(state.sharing.data_directory(), install).expect("saved route")
+}
+
+#[tokio::test]
+async fn a_switch_to_the_own_node_is_saved_and_the_host_carries_until_it_joins() {
+    use crate::sharing_route::{Route, Saved};
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    a.sharing.set_route(Saved::HOST);
+    let none = crate::sharing_host::Programs {
+        own_node: false,
+        host: true,
+    };
+    assert_eq!(
+        choose(&a, true, none).await,
+        Err("sharing_own_node_unavailable")
+    );
+    assert_eq!(a.sharing.route(), (Route::Host, Saved::HOST));
+    choose(&a, true, BOTH).await.expect("switch");
+    let (route, saved) = a.sharing.route();
+    assert_eq!((route, saved), (Route::OwnNode, Saved::SWITCHED));
+    assert!(saved.joining && saved.from_host);
+    // A restart in the middle of the switch finds the same choice.
+    assert_eq!(saved_route(&a), Saved::SWITCHED);
+    // Choosing what is already chosen changes nothing.
+    choose(&a, true, BOTH).await.expect("again");
+    assert_eq!(a.sharing.route().1, Saved::SWITCHED);
+}
+
+#[tokio::test]
+async fn a_switch_to_a_host_without_tailscale_is_refused_and_nothing_changes() {
+    use crate::sharing_route::{Route, Saved};
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    crate::sharing_route::save(a.sharing.data_directory(), Saved::OWN).expect("own");
+    a.sharing.set_route(Saved::OWN);
+    let no_host = crate::sharing_host::Programs {
+        own_node: true,
+        host: false,
+    };
+    assert_eq!(
+        choose(&a, false, no_host).await,
+        Err("sharing_route_host_unavailable")
+    );
+    assert_eq!(a.sharing.route(), (Route::OwnNode, Saved::OWN));
+    assert_eq!(saved_route(&a), Saved::OWN);
+}
+
+#[tokio::test]
+async fn a_return_to_the_host_keeps_the_old_address_and_a_lost_choice_stays_on_the_host() {
+    use crate::sharing_route::{Route, Saved};
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    let invitation = switched(&a, &cluster).await;
+    let data = a.sharing.data_directory().to_path_buf();
+    std::fs::create_dir_all(data.join("sharing-node/state")).expect("node state");
+    std::fs::create_dir_all(data.join("sharing-host")).expect("host directory");
+    a.sharing.set_route(Saved::SWITCHED.joined());
+    choose(&a, false, BOTH).await.expect("back to the host");
+    assert_eq!(a.sharing.route(), (Route::Host, Saved::HOST));
+    // The host's address, which every recipient accepted, is the one left.
+    let left = a
+        .store
+        .sharing_endpoint_manifest()
+        .await
+        .expect("manifest")
+        .expect("published")
+        .endpoints;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].ts_fqdn, "cinema.tail-a.ts.net");
+    assert_eq!(
+        a.store
+            .get_setting("sharing.endpoint.retiring.node-a")
+            .await
+            .expect("setting"),
+        None
+    );
+    // The share of the old device is untouched.
+    assert_eq!(jobs(&a).await.expect("records")[0].invitation, invitation);
+    assert!(cluster
+        .calls()
+        .iter()
+        .all(|call| !call.starts_with("DELETE")));
+    // The node's state is kept for the owner to remove. If the saved choice
+    // is then lost, that state must not move sharing back to the node.
+    std::fs::remove_file(data.join("sharing-route.json")).expect("lose the choice");
+    assert_eq!(saved_route(&a), Saved::HOST);
+    // Choosing the node again clears the mark.
+    a.sharing.set_route(Saved::HOST);
+    choose(&a, true, BOTH).await.expect("own node again");
+    assert!(!data.join("sharing-node/unused").exists());
+}
+
+#[tokio::test]
+async fn an_unreadable_choice_is_replaced_without_moving_sharing_to_an_unused_host() {
+    use crate::sharing_route::{Route, Saved};
+    let cluster = Cluster::new().await;
+    // Never used the host: the own node carries from the start.
+    let a = cluster.node("node-a", false);
+    a.sharing.route_unresolved();
+    choose(&a, true, BOTH).await.expect("own node");
+    assert_eq!(a.sharing.route(), (Route::OwnNode, Saved::OWN));
+    // Used the node before the choice was lost: the host carries nothing.
+    let b = cluster.node("node-b", false);
+    let data = b.sharing.data_directory().to_path_buf();
+    std::fs::create_dir_all(data.join("sharing-node/state")).expect("node state");
+    std::fs::create_dir_all(data.join("sharing-host")).expect("host directory");
+    b.sharing.route_unresolved();
+    choose(&b, true, BOTH).await.expect("own node");
+    assert_eq!(b.sharing.route().1, Saved::SWITCHED.joined());
+    // Used the host and has no node yet: the host carries until it joins.
+    let c = cluster.node("node-c", false);
+    std::fs::create_dir_all(c.sharing.data_directory().join("sharing-host")).expect("host");
+    c.sharing.route_unresolved();
+    choose(&c, true, BOTH).await.expect("own node");
+    assert_eq!(c.sharing.route().1, Saved::SWITCHED);
+}
+
+#[tokio::test]
+async fn retiring_needs_an_old_address_and_a_node_that_carries_sharing() {
+    use crate::sharing_route::Saved;
+    let cluster = Cluster::new().await;
+    let a = cluster.node("node-a", false);
+    a.sharing.set_route(Saved::OWN);
+    assert_eq!(
+        crate::sharing_host::retire_host_address(&a).await,
+        Err("sharing_route_nothing_to_retire")
+    );
+    switched(&a, &cluster).await;
+    // Still joining: the host's address is the one that works.
+    a.sharing.set_route(Saved::SWITCHED);
+    assert_eq!(
+        crate::sharing_host::retire_host_address(&a).await,
+        Err("sharing_route_not_ready")
+    );
+    assert_eq!(cluster.calls(), Vec::<String>::new());
 }

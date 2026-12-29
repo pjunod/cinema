@@ -975,6 +975,16 @@ private struct LibrariesDashboard: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
     @State private var groupingMenu = false
+    #if os(tvOS)
+    /// The library whose See All held focus last; the page starts on the first.
+    @State private var lastLibrary: String?
+    @State private var headingFocus: String?
+    @State private var libraryFocused = false
+    private var arrivalLibrary: String? {
+        let shown = model.libraryCollections().map { "collection:" + $0.id }
+        return lastLibrary.flatMap { shown.contains($0) ? $0 : nil } ?? shown.first
+    }
+    #endif
 
     var body: some View {
         ScrollView {
@@ -1025,6 +1035,21 @@ private struct LibrariesDashboard: View {
             }
             .padding(.bottom, 36)
         }
+        #if os(tvOS)
+        .onRemoteFocusChange(remoteNavigation) {
+            guard remoteNavigation.activeScope == "libraries" else { return }
+            let key = remoteNavigation.focusedKey
+            libraryFocused = key?.hasPrefix("collection:") == true
+            headingFocus = libraryFocused ? nil : key
+            if libraryFocused { lastLibrary = key }
+        }
+        .modifier(ArrivalFocus(tab: .libraries, landing: headingFocus, inContent: libraryFocused, ready: arrivalLibrary != nil) {
+            guard let arrivalLibrary else { return false }
+            // The rows may have loaded in this same update.
+            updateRemoteOrder()
+            return remoteNavigation.focusControl(scope: "libraries", key: arrivalLibrary)
+        })
+        #endif
         .background(Palette.bg.ignoresSafeArea())
         .remoteScope("libraries")
         .remoteChoicePresentation(isPresented: $groupingMenu, scope: "libraries:grouping") {

@@ -332,7 +332,7 @@ class LinuxSourceRuntimeTests(unittest.TestCase):
             elf = bytearray(32)
             elf[:6] = bytes.fromhex("7f454c460201")
             elf[18:20] = bytes.fromhex("3e00")
-            for name in (*runtime.CONTROLS, "plurxd", "plurx-tray"):
+            for name in (*runtime.CONTROLS, "plurxd", "plurx-tray", "tailscale", "tailscaled"):
                 (bins / name).write_bytes(elf)
                 (bins / name).chmod(0o755)
             (bins / "plurxd.dwp").write_bytes(b"paired fixture")
@@ -341,11 +341,12 @@ class LinuxSourceRuntimeTests(unittest.TestCase):
                 "import json,os,pathlib,sys\n" +
                 "args=sys.argv; fmt=args[args.index('--packager')+1]; out=pathlib.Path(args[args.index('--target')+1]); desktop='desktop-nfpm' in args[args.index('--config')+1]\n" +
                 "name='plurx-desktop' if desktop else 'plurxd'; filename=(name+'_0.7.0-1_amd64.deb') if fmt=='deb' else (name+'-0.7.0-1.x86_64.rpm'); (out/filename).write_bytes(b'package')\n" +
-                "with open(os.environ['CAPTURE'],'a') as f: f.write(json.dumps({'format':fmt,'desktop':desktop,'hook':pathlib.Path('postinstall').read_text(),'notice':pathlib.Path('subtitle-translation-notice.txt').read_text(),'license':pathlib.Path('CC-BY-4.0.txt').read_text()})+'\\n')\n")
+                "with open(os.environ['CAPTURE'],'a') as f: f.write(json.dumps({'format':fmt,'desktop':desktop,'hook':pathlib.Path('postinstall').read_text(),'notice':pathlib.Path('subtitle-translation-notice.txt').read_text(),'license':pathlib.Path('CC-BY-4.0.txt').read_text(),'config':pathlib.Path(args[args.index('--config')+1]).read_text()})+'\\n')\n")
             (bins / "nfpm").chmod(0o755)
             result = subprocess.run([
                 str(ROOT / "scripts/package-linux"), "--arch", "amd64", "--version", "0.7.0",
                 "--binary", str(bins / "plurxd"), "--control-dir", str(bins), "--desktop-binary", str(bins / "plurx-tray"),
+                "--tailscale-dir", str(bins),
                 "--out", str(directory / "packages"), "--packager", "deb", "--service-policy", "external",
             ], env={**os.environ, "PATH": str(bins) + os.pathsep + os.environ.get("PATH", ""), "CAPTURE": str(capture), "PLURX_BUILD_SHA": "a" * 40}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -355,6 +356,13 @@ class LinuxSourceRuntimeTests(unittest.TestCase):
             anchor = "# Source installer restores the observed service policy.\nexit 0\n"
             self.assertIn(anchor, hook)
             self.assertLess(hook.index(anchor), hook.index('if [ "$arriving" = 1 ]'))
+            # Cinema's own Tailscale sits beside plurxd, never on PATH.
+            config = calls[0]["config"]
+            for name in ("tailscale", "tailscaled"):
+                self.assertIn(f"  - src: ./{name}\n    dst: /usr/lib/plurx/{name}\n    file_info:\n      mode: 0755\n", config)
+                self.assertNotIn(f"/usr/bin/{name}", config)
+            self.assertIn("dst: /usr/share/doc/plurxd/tailscale-BSD-3-Clause.txt", config)
+            self.assertNotIn("@tailscale", config)
             self.assertIn("Google FLEURS", calls[0]["notice"])
             self.assertIn("sentence 1586", calls[0]["notice"])
             self.assertIn("Conneau, Ma, Khanuja", calls[0]["notice"])

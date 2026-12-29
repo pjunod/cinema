@@ -135,6 +135,10 @@ pub struct AudioTrackDto {
     pub language: Option<String>,
     pub title: Option<String>,
     pub default: bool,
+    /// Object audio from the probed profile, never from the title. Absent
+    /// when the probe did not say: unknown, not "no objects".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_audio: Option<plurx_core::domain::ObjectAudio>,
 }
 
 #[derive(Serialize)]

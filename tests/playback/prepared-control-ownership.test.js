@@ -108,7 +108,7 @@ function harness({ native = true, send = request => Promise.resolve(answer(reque
     ["player/stall-diagnosis.js", ["playbackOwnsAttachedMedia"]],
     ["player/session.js", ["playbackControlBufferedRange", "playbackControlObservationOverride", "playbackControlSnapshot"]],
     ["player/prepared-replacement.js", ["preparedState", "pendingPlaybackControlAcknowledgement",
-      "queuePlaybackControlAcknowledgement", "settlePlaybackControlAcknowledgement", "exposePreparedReplacement",
+      "queuePlaybackControlAcknowledgement", "finishPreparedPredecessor", "settlePlaybackControlAcknowledgement", "exposePreparedReplacement",
       "notePreparedDeadlineReply"]],
     ["player/prepared-switch-measurement.js", ["disposeRetiredMediaElement", "deferPreparedPredecessorRetirement",
       "retirePreparedPredecessor", "rollbackPreparedReplacement", "abandonPreparedReplacement", "preparedFirstFrame", "cancelPreparedFirstFrame",
@@ -668,8 +668,11 @@ test("first-frame commit freezes the incumbent capture before its actual physica
   assert.equal(h.sent[1].request.position_ms, 2257000);
   assert.equal(h.sent[1].request.render_state, "rendering");
   held.resolve(answer(h.sent[1].request)); await flush();
+  assert.equal(h.p.controlReporter, null, "accepted commit detaches the old reporter synchronously");
+  await h.advance(250);
+  assert.deepEqual(h.sent.slice(2).map(item => item.request.acknowledgement?.state), ["switched"]);
+  assert.equal(h.sent[2].request.position_ms, 2257000);
   assert.equal(h.reporter.stopped, true);
-  assert.equal(h.p.controlReporter, null, "accepted commit closes the old reporter synchronously");
 });
 
 test("an incumbent FEL receipt cannot settle the prepared successor's enhancement chip", async () => {
@@ -803,9 +806,9 @@ test("a queued earlier action ACK settles before the frozen visible commit", asy
   h.context.queuePlaybackControlAcknowledgement(h.p,
     "66666666-6666-4666-8666-666666666666", "aborted");
   h.expose(); h.prove(); h.retire();
-  await h.advance(250); await h.advance(250);
+  await h.advance(250); await h.advance(250); await h.advance(250);
   assert.deepEqual(h.sent.slice(1).map(item => item.request.acknowledgement?.state),
-    ["aborted", "committed"]);
+    ["aborted", "committed", "switched"]);
   assert.equal(h.p.controlAcknowledgements.length, 0);
   assert.equal(h.reporter.stopped, true);
 });
@@ -848,10 +851,10 @@ test("older queued ACK and ended incumbent remain active until the visible commi
   h.expose();
   h.incumbent.ended = true; h.incumbent.currentTime = 5000;
   h.prove(); h.retire();
-  await h.advance(250); await h.advance(250);
+  await h.advance(250); await h.advance(250); await h.advance(250);
   const final = h.sent.slice(1).map(item => item.request);
-  assert.deepEqual(final.map(request => request.acknowledgement?.state), ["aborted", "committed"]);
-  assert.deepEqual(final.map(request => request.demand), ["active", "active"]);
+  assert.deepEqual(final.map(request => request.acknowledgement?.state), ["aborted", "committed", "switched"]);
+  assert.deepEqual(final.map(request => request.demand), ["active", "active", "active"]);
   assert.equal(h.p.controlAcknowledgements.length, 0);
   assert.equal(h.reporter.stopped, true);
 });
@@ -942,11 +945,11 @@ test("paused source keeps hold and zero rate through an older ACK and final comm
     "66666666-6666-4666-8666-666666666666", "aborted");
   h.p.wantsPlayback = false; h.incumbent.paused = true; h.incumbent.playbackRate = 0;
   h.expose(); h.prove(); h.retire();
-  await h.advance(250); await h.advance(250);
+  await h.advance(250); await h.advance(250); await h.advance(250);
   const requests = h.sent.slice(1).map(item => item.request);
-  assert.deepEqual(requests.map(request => request.acknowledgement?.state), ["aborted", "committed"]);
-  assert.deepEqual(requests.map(request => request.demand), ["hold", "hold"]);
-  assert.deepEqual(requests.map(request => request.playback_rate), [0, 0]);
+  assert.deepEqual(requests.map(request => request.acknowledgement?.state), ["aborted", "committed", "switched"]);
+  assert.deepEqual(requests.map(request => request.demand), ["hold", "hold", "hold"]);
+  assert.deepEqual(requests.map(request => request.playback_rate), [0, 0, 0]);
   assert.equal(h.p.controlAcknowledgements.length, 0);
   assert.equal(h.reporter.stopped, true);
 });
@@ -991,3 +994,88 @@ for (const lost of [false, true]) for (const closing of [false, true])
     assert.equal(h.recovered.length, 0);
     assert.equal(h.reporter.stopped, true);
   });
+
+// The successor's control stays refused, and the predecessor's encoder held,
+// until the predecessor is told the viewer has moved.
+const successorControl = { protocol: control.PROTOCOL, generation: "77777777-7777-4777-8777-777777777777",
+  url: `/api/v1/hls/${nextSession}/control`, control_epoch: 1,
+  next_exchange_ms: 1000, lease_timeout_ms: 300000 };
+const switchedReports = h => h.sent.filter(item => item.request.acknowledgement?.state === "switched");
+async function commitSwitch(h) {
+  await flush(); h.expose(); h.prove(); h.retire(); await h.advance(250); await h.advance(0);
+}
+
+for (const ended of [false, true]) test(`an accepted commit tells the predecessor once that the viewer switched${ended ? ", even when the title has ended" : ""}`, async () => {
+  const h = harness({ successorBootstrap: successorControl });
+  await flush(); h.expose();
+  if (ended) { h.incumbent.ended = true; h.incumbent.currentTime = 5000; }
+  h.prove(); h.retire(); await h.advance(250);
+  const commit = h.sent.at(-1).request;
+  assert.equal(commit.acknowledgement.state, "committed");
+  // The viewer's next choice belongs to the successor, not to this report.
+  h.context.playbackControlSelection = () => ({ quality: { mode: "manual", height: 720 }, audio_track: 0,
+    subtitle: { mode: "off", track: null }, audio_offset_ms: 0, codec: "auto", dynamic_range: "auto" });
+  await h.advance(0);
+  assert.equal(h.p.controlReporter.bootstrap.generation, successorControl.generation);
+  for (let turn = 0; turn < 20; turn++) await h.advance(250);
+  const [report, ...rest] = switchedReports(h);
+  assert.ok(report); assert.equal(rest.length, 0);
+  assert.equal(report.url, `/api/v1/hls/${oldSession}/control`);
+  assert.equal(report.request.generation, ownerGeneration);
+  assert.equal(report.request.sequence, commit.sequence + 1);
+  assert.deepEqual({ ...report.request.acknowledgement }, { action_id: actionId, state: "switched",
+    first_frame_unix_ms: commit.acknowledgement.first_frame_unix_ms });
+  assert.deepEqual(report.request.selection, commit.selection);
+  assert.equal(report.request.demand, "active", "the server refuses this word beside end");
+  assert.deepEqual([...report.request.supported_actions], ["hold", "retry_resource", "terminal"]);
+  assert.equal(h.sent.filter(item => item.request.generation === ownerGeneration).at(-1), report,
+    "nothing follows it on the predecessor");
+  assert.equal(h.reporter.stopped, true);
+  h.p.controlReporter.stop();
+});
+
+test("an older server refusing the switch report is asked once and the successor is untouched", async () => {
+  const h = harness({ successorBootstrap: successorControl, send: request =>
+    request.acknowledgement?.state === "switched"
+      ? Promise.reject(Object.assign(new Error("bad request"), { status: 400 }))
+      : Promise.resolve(answer(request)) });
+  await commitSwitch(h);
+  for (let turn = 0; turn < 20; turn++) await h.advance(250);
+  assert.equal(switchedReports(h).length, 1);
+  assert.equal(h.reporter.stopped, true);
+  assert.equal(h.p.controlReporter.bootstrap.generation, successorControl.generation);
+  assert.equal(h.p.controlReporter.stopped, false);
+  assert.equal(h.p.controlLastError, null);
+  assert.equal(h.recovered.length, 0);
+  h.p.controlReporter.stop();
+});
+
+test("a relay's 503 to the switch report is retried unchanged and only for a bounded time", async () => {
+  const h = harness({ successorBootstrap: successorControl, send: request =>
+    request.acknowledgement?.state === "switched"
+      ? Promise.reject(Object.assign(new Error("relay"), { status: 503, code: "control_unavailable", retryAfterMs: 500 }))
+      : Promise.resolve(answer(request)) });
+  await commitSwitch(h);
+  for (let turn = 0; turn < 12; turn++) await h.advance(250);
+  const reports = switchedReports(h), first = reports[0].request;
+  assert.ok(reports.every(item => item.request === first), "one exchange, replayed exactly");
+  assert.equal(h.reporter.stopped, true);
+  for (let turn = 0; turn < 20; turn++) await h.advance(250);
+  assert.equal(switchedReports(h).length, reports.length);
+  h.p.controlReporter.stop();
+});
+
+test("a refused commit never claims the viewer switched, and a Shared one has no drain to release", async () => {
+  const refused = harness({ successorBootstrap: successorControl, send: request =>
+    request.acknowledgement?.state === "committed"
+      ? Promise.reject(Object.assign(new Error("gone"), { status: 410, code: "session_ended" }))
+      : Promise.resolve(answer(request)) });
+  const shared = harness({ shared: true, successorBootstrap: successorControl });
+  for (const h of [refused, shared]) {
+    await commitSwitch(h);
+    for (let turn = 0; turn < 8; turn++) await h.advance(250);
+    assert.equal(switchedReports(h).length, 0);
+    assert.equal(h.reporter.stopped, true);
+    h.p.controlReporter?.stop();
+  }
+});

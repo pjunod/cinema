@@ -1,6 +1,294 @@
 version = 1
 enforce_after = "e8a910f"
 
+# A tab replaces the pages of the tab before it, so its first page had nothing
+# under it: Back closed the app from every tab, and the arrow each page drew
+# did nothing.
+[[fixes]]
+id = "android.tab-root-back-goes-home"
+commits = ["f7ced4fc20125fadf829632142ab57b88d27b46f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = "internal fun NavController.backToHome(primaries: Collection<String>): Boolean {"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "fun aPhoneTabGoesHomeInEncore()"
+
+# Auto-play pushed each episode's page over the last, so Back walked through
+# every episode watched.
+[[fixes]]
+id = "android.next-episode-replaces-finished"
+commits = ["933073168a091d6b2ffb3291ad9cee87488e4d15"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = 'navigate("detail/$nextItemId") { popUpTo((page ?: player).destination.id) { inclusive = true } }'
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
+test_anchor = "fun theNextEpisodeReplacesTheOneThatFinished()"
+
+# On Small and Medium posters the caption's resolution chip wrapped and hid
+# the year, and one film was 4K in one row and 2160P in another.
+[[fixes]]
+id = "android.poster-caption-whole-beside-resolution"
+commits = ["52ebfacecf27a47b2b908173ed6d8babfa74e20e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "captions == null && captionHoldsResolution(width)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/PosterResolutionBadgeTest.kt"
+test_anchor = "fun theCaptionIsWholeAndTheResolutionIsDrawnOnceAtEverySize()"
+
+# Only the scroll position was saved with a page, so a television came back
+# from a title to Back or the search field, and Search ran its query again.
+[[fixes]]
+id = "android.tv-returns-to-opened-poster"
+commits = ["1ce790af8debb97401947557deec4f3021038bbe"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/ItemFocus.kt"
+source_anchor = "val kept = id?.let(ids::indexOf) ?: 0"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/ItemFocusReturnTest.kt"
+test_anchor = "fun aGridReturnsToTheOpenedPoster()"
+
+# Only full screen handled Back in Live TV, so Back from its Recordings view
+# stopped the channel and left Live TV, or the app.
+[[fixes]]
+id = "android.live-tv-recordings-back"
+commits = ["fd8aad753d50303ac8dde5d42b60bde191b8fb47"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "BackHandler(recordingsOpen && (!fullscreen || tabletop) && (television || encoreTouch || !wideBrowser)) { recordingsOpen = false }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "fun aTelevisionsRecordingsGoBackToTheChannelList()"
+
+# Marquee's and Encore's television rows remembered the lazy list, not a card,
+# so moving back to a row landed on the nearest poster.
+[[fixes]]
+id = "android.shelf-returns-to-last-card"
+commits = ["99141a653ebdaa0f90b33534f373e15989af7474"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "onEnter = { if (requestedFocusDirection != FocusDirection.Enter) lastCard.value?.requestFocus() }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfFocusMemoryTest.kt"
+test_anchor = "fun aShelfReturnsToTheCardItWasLeftOn()"
+
+# Clear goes away with the query it clears, and on a television focus went to
+# the layout's first tab.
+[[fixes]]
+id = "android.search-clear-keeps-focus"
+commits = ["a8cce8a91395e707177088d0d3bb79ae55c1b4f1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SearchScreen.kt"
+source_anchor = "if (television) runCatching { searchFieldFocus.requestFocus() }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SearchFocusTest.kt"
+test_anchor = "fun clearingASearchGivesFocusToTheField()"
+
+# Live TV's guide opened with focus on nothing a remote could use, and
+# Favorites lost focus to the channel list it had just filtered (one commit;
+# LiveTvRemoteFocusTest covers both).
+[[fixes]]
+id = "android.live-tv-guide-opens-with-focus"
+commits = ["950744417c2d0db976e89ee4034e731bc848b57d"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = "val target = LiveTvGuideReducer.guideArrival(layout, navigationTarget, navigationAnchorTime, playingChannelId)"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvRemoteFocusTest.kt"
+test_anchor = "fun theGuideOpensOnTheProgrammeBeingWatched()"
+
+# Down from Encore's tab pill did nothing.
+[[fixes]]
+id = "android.encore-pill-down-reaches-the-page"
+commits = ["d2240e4a90faff6de6b12799f320043f5861bbf9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/EncoreTv.kt"
+source_anchor = "shell?.page = page"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "fun aRemoteGoesDownFromThePillIntoThePage()"
+
+# Right at the end of a shelf jumped to another section, in every layout.
+[[fixes]]
+id = "android.shelf-ends-hold-focus"
+commits = ["752b040a630e99e01966cb677412e0547541005c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "if (requestedFocusDirection == pastLast || requestedFocusDirection == pastFirst && !railBeside) cancelFocusChange()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfEndFocusTest.kt"
+test_anchor = "fun aRemoteStaysOnTheLastAndTheFirstCardInEveryLayout()"
+
+# Home loaded once at sign-in, so coming back from the player or another app
+# still offered the old place and the old rows.
+[[fixes]]
+id = "android.home-refreshes-on-return"
+commits = ["d79430667997813451cc128023b08700c949ae4c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt"
+source_anchor = "if (looked) vm.refreshHome()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "fun standardHomeShowsWhatWasWatchedSince()"
+
+# The phone guide's channel picker and Grid button were 25 dp high and their
+# touch area reached into the first programme.
+[[fixes]]
+id = "android.phone-guide-buttons-have-room"
+commits = ["7245541d2381ad0e15e9db2ce9bfe81fee0da532"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTouchGuideTest.kt"
+test_anchor = "@Test fun thePhoneGuidesButtonsHaveRoomForAFingerAboveTheFirstProgramme() {"
+
+# One scheduled channel was counted as "1 scheduled channels".
+[[fixes]]
+id = "android.one-scheduled-channel-is-singular"
+commits = ["2e3f1a3e8734f3f262751abb42902b3004882b71"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelPlayer.kt"
+source_anchor = '"$count scheduled ${if (count == 1) "channel" else "channels"} · guide times come from the server"'
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelMessageTest.kt"
+test_anchor = "@Test fun oneScheduledChannelIsNotCountedAsSeveral() {"
+
+# A tablet's guide preview said "FOCUSED" above the programme that was touched.
+[[fixes]]
+id = "android.touch-guide-does-not-speak-of-focus"
+commits = ["ddc44783c649336beeb117bc7f06af46a1bb6330"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = '(if (currentFormFactor() == FormFactor.Television) "FOCUSED · " else "") + "${channel.guide_number} ${channel.guide_name}" +'
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTouchGuideTest.kt"
+test_anchor = '@Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletsGuideDoesNotSpeakOfFocus() {'
+
+# With Recordings open on a phone folded on a table, Back left Live TV instead
+# of closing Recordings.
+[[fixes]]
+id = "android.tabletop-recordings-close-with-back"
+commits = ["8d4e1584b56a97552c393a5d53de16df5e1b5878"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "BackHandler(recordingsOpen && (!fullscreen || tabletop) && (television || encoreTouch || !wideBrowser)) { recordingsOpen = false }"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvFoldTest.kt"
+test_anchor = "@Test fun backFromRecordingsOnTheTableReturnsToTheChannels() {"
+
+# A page opened as a tab kept no Back control after the layout was changed to
+# Standard, which has no tabs to return by.
+[[fixes]]
+id = "android.standard-keeps-back-on-a-left-over-tab-page"
+commits = ["056d3c5f83b7ce40b75aeabfd5efa6e2ce0859aa"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "val root = remember(entry.id) { nav.isTabRoot(entry) } && tv.plurx.app.ui.LocalShellTabs.current"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "@Test fun aRootLeftBehindOnAPhoneHasItsBackControlInStandard() = aRootLeftBehindByALayoutChangeHasItsBackControl()"
+
+# A Home refresh whose Watchlist or Favorites request failed emptied that row.
+[[fixes]]
+id = "android.home-refresh-keeps-lists-that-do-not-answer"
+commits = ["46f02f8a15df13f8cd74092a20bcccd04b2529f4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
+source_anchor = "watchlist = watching ?: _home.value.watchlist,"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "@Test fun aListThatDoesNotAnswerKeepsItsRow() {"
+
+# Stepping in and out of titles reloaded Home on every return.
+[[fixes]]
+id = "android.home-refresh-is-spaced"
+commits = ["48a2e0a180d34eec6b2c92b6b6d1b173fe1d91d8"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt"
+source_anchor = "if (looked) vm.refreshHome()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "@Test fun steppingInAndOutOfTitlesAsksOnceAndStillShowsTheLastChange() {"
+
+# In a right-to-left language the shelf-end rule stopped focus at the wrong end.
+[[fixes]]
+id = "android.shelf-end-follows-reading-direction"
+commits = ["2ef4984459d26acfaaa90ec772508045f2a59ddb"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "if (requestedFocusDirection == pastLast || requestedFocusDirection == pastFirst && !railBeside) cancelFocusChange()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfEndFocusTest.kt"
+test_anchor = "@Test fun aRightToLeftRowIsLeftForTheRailAndEndsAtItsLastCard() {"
+
+# A choice panel asked for 460 pt whatever screen it was on, so it ran off
+# both edges of a phone.
+[[fixes]]
+id = "apple.choice-panel-fits-the-screen"
+commits = ["6994f7500038e496f6200904c9e3b092fe839a31"]
+source = "clients/apple/Sources/RemoteNavigationViews.swift"
+source_anchor = "return min(preferred, max(0, available - 2 * screenMargin))"
+test = "clients/apple/Tests/RemoteChoicePanelLayoutTests.swift"
+test_anchor = "func testAPanelIsNeverWiderThanTheScreen() {"
+
+# A Marquee Home row on Apple TV was re-entered on its first card.
+[[fixes]]
+id = "apple.marquee-tv-row-reentry"
+commits = ["2e025519b705abda59964e9532d69ef16b1acbaf"]
+source = "clients/apple/Sources/Marquee.swift"
+source_anchor = ".defaultFocus(focus, MarqueeCardFocus(shelf: shelf, item: remembered ?? items[0].id), priority: .userInitiated)"
+test = "clients/apple/UITests/TVMarqueeNavigationTests.swift"
+test_anchor = "func testAHomeRowIsReenteredOnTheCardItWasLeftOn() throws {"
+
+# A focused Marquee pill's label cast its own shadow on the white fill.
+[[fixes]]
+id = "apple.marquee-tv-pill-shadow"
+commits = ["4e402df80f5edf543011c5f451709abb0359acb0"]
+source = "clients/apple/Sources/Marquee.swift"
+source_anchor = "// One picture, or the label casts its own shadow on the fill.\n                .compositingGroup()"
+test = "clients/apple/UITests/TVMarqueeNavigationTests.swift"
+test_anchor = "func testAFocusedTabIsEvenlyWhite() throws {"
+
+# Menu on a tab's first page focused the hidden native tab bar.
+[[fixes]]
+id = "apple.tv-root-back-reaches-visible-top-bar"
+commits = ["25a75efbd654dad781a9983c5beb3695a9d9958c"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = ".environment(\\.leaveRootPage, marqueeBar ? focusTopBar : nil)"
+test = "clients/apple/UITests/TVLiveNavigationTests.swift"
+test_anchor = "func testMarqueeBackReachesItsTopBarThenHome() throws {"
+
+# Only Recordings was remembered as the Live TV view on Apple TV.
+[[fixes]]
+id = "apple.tv-live-view-remembers-on-now-and-guide"
+commits = ["46dbd7a1df8ba1f6bfe49cfb08b52be9b72a6b3d"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "private func showView(_ view: LiveTvBrowseView) { browse = view; view.persist() }"
+test = "clients/apple/UITests/TVLiveNavigationTests.swift"
+test_anchor = "func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {"
+
+# A full-height Playback info panel pushed the player's controls off screen.
+[[fixes]]
+id = "apple.tv-playback-info-keeps-controls-on-screen"
+commits = ["7737904cabeb9f7debf0b28686a69ca8f7ac7799"]
+source = "clients/apple/Sources/PlaybackInfoHost.swift"
+source_anchor = ".overlay(alignment: .topLeading) {"
+test = "clients/apple/UITests/TVPlaybackNavigationTests.swift"
+test_anchor = "func testPlaybackInfoLeavesTheControlsWhereTheyWere() throws {"
+
+# A launch into an empty Home left nothing focused where the system's tab bar is hidden.
+[[fixes]]
+id = "apple.tv-empty-home-focuses-top-bar"
+commits = ["1ca05c71ca99e85d62e6a3b78946a810c8de571d"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = ".task(id: leavesEmptyHome) { if leavesEmptyHome { leaveRootPage?() } }"
+test = "clients/apple/UITests/TVEmptyHomeNavigationTests.swift"
+test_anchor = "func testMarqueeLaunchOnAnEmptyHomeFocusesTheTopBar() throws { try launchOnEmptyHome(.marquee) }"
+
+# On tvOS 17 a tab's page has its own hosting controller and never learned how
+# to hand focus to the top bar, so Back on a first page focused nothing.
+[[fixes]]
+id = "apple.tvos17-back-reaches-top-bar"
+commits = ["ca90069daf0bf5c0f59c2faa45c36415fcb09026"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = '.environment(\.leaveRootPage, layout.isMarqueeFamily && !standardNavigationIsPushed ? focusTopBar : nil))'
+test = "clients/apple/Tests/OlderDestinationHostTests.swift"
+test_anchor = "func testAPageCanHandFocusToTheTopBar() throws {"
+
+# On tvOS 17 Marquee's pages did not know they were on a Marquee screen and
+# drew at Standard's sizes with its focus.
+[[fixes]]
+id = "apple.tvos17-marquee-pages-are-marquee"
+commits = ["52efbfa3033bdf04a446ebd24a4c63c0c58ca915"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = '.environment(\.marqueeTV, layout.isMarqueeFamily)'
+test = "clients/apple/Tests/OlderDestinationHostTests.swift"
+test_anchor = "func testAPageKnowsItIsOnAMarqueeScreen() throws {"
+
+# A view opened from a paired remote, or Channels in full screen, was shown
+# without being saved, so Live TV opened next time on an older view.
+[[fixes]]
+id = "apple.tv-live-view-from-a-paired-remote-is-remembered"
+commits = ["80e6ab1ed94c51cbfe3271ba19b28649481c6148"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "private func showView(_ view: LiveTvBrowseView) { browse = view; view.persist() }"
+test = "clients/apple/Tests/LiveTvRemoteViewTests.swift"
+test_anchor = "func testAViewChosenFromAPairedRemoteIsRemembered() throws {"
+
+# A title opened just after an Apple TV woke stayed SDR for its whole run, because the display's late HDR answer was never read again.
+[[fixes]]
+id = "apple.hdr-after-display-wake"
+commits = ["6e49b2a493adb59f5e8913c805e3841801efe672"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func considerDisplayHDRUpgrade() {"
+test = "clients/apple/Tests/DisplayHDRUpgradeTests.swift"
+test_anchor = "func testAnSDRPictureMovesToHDROnceWhenTheDisplayGainsHDR("
+
 # A recognizer that ignored the supplied audio listened to the room, and its
 # silence or speech was taken as the film's captions.
 [[fixes]]
@@ -9565,7 +9853,7 @@ test_anchor = "fun unknownWriteRetiresInFlightKnownReplies()"
 id = "apple.read-after-authorization-time-generation"
 commits = ["d597fcea97816b2b64bfa38a744e6b77ee4f834c"]
 source = "clients/apple/Sources/ReadAfterHTTP.swift"
-source_anchor = "URLProtocol.setProperty(authorization, forKey: authorizationKey, in: mutable)"
+source_anchor = "URLProtocol.setProperty(authorizations.identifier(for: authorization), forKey: authorizationKey, in: mutable)"
 test = "clients/apple/Tests/ReadAfterHTTPTests.swift"
 test_anchor = "func testAuthorizationTimeGenerationFencesReusedBearerAndOpaqueLogout()"
 

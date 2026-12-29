@@ -34,7 +34,13 @@ the next run uploads that platform once more under a newer number, or fails on
 the duplicate if `main` has not moved. A failure that persists, such as expired
 signing, is tried again every six hours until it is fixed.
 
-A manual run given a `base_sha` compares with that instead, whether or not the
-platform was uploaded since. Use one to replace a build that a store accepted and then
+A manual run takes three optional inputs. `platforms` limits it to the named
+platforms. `rebuild` set to `true` builds those although nothing in them
+changed. `base_sha` compares with that commit instead of the last upload. Use
+`rebuild` to replace a build that a store accepted and then
 rejected in processing. `main` must have moved past that build first: the
 publisher skips a build number it has already submitted.
+
+CI Fleet's Releases page starts the same manual run. When someone pauses
+automatic builds there, `pauses.json` beside the receipts says so and scheduled
+runs build nothing; manual runs still build.

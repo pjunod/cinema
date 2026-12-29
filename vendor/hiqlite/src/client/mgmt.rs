@@ -1056,6 +1056,7 @@ impl Client {
         {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
         }
         #[cfg(feature = "cache")]
         {
@@ -1076,16 +1077,12 @@ impl Client {
             if let Some(wal) = &state.raft_cache.shutdown_handle {
                 wal.shutdown().await?;
             }
-            let _ = self
-                .inner
-                .tx_client_cache
-                .send_async(ClientStreamReq::Shutdown)
-                .await;
         }
         #[cfg(feature = "sqlite")]
         {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
             while !state
                 .raft_db
                 .snapshot_executor
@@ -1112,12 +1109,11 @@ impl Client {
             rx.await
                 .map_err(|error| Error::Error(error.to_string().into()))?;
             wal?;
-            let _ = self
-                .inner
-                .tx_client_db
-                .send_async(ClientStreamReq::Shutdown)
-                .await;
         }
+        // Plurx patch 42: this signal alone stops the client streams. A
+        // `ClientStreamReq::Shutdown` queued behind other requests is never
+        // read while a stream reconnects, and the queue holds one: the last
+        // voter to stop waited forever for a peer that was already gone.
         self.inner.stream_shutdown.send_replace(true);
         let handles = self
             .inner
@@ -1368,6 +1364,7 @@ impl Client {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
 
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
             if !state
                 .raft_db
                 .snapshot_executor

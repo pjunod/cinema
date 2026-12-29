@@ -7,6 +7,7 @@ import tv.plurx.app.ui.PlaybackMethod
 import tv.plurx.app.ui.components.DvInfoRow
 import tv.plurx.app.ui.components.DvInfoRows
 import tv.plurx.app.ui.components.dynamicRangeLabel
+import tv.plurx.app.ui.components.objectAudioMark
 
 /*
  * The playback-info page model (docs/clients/PLAYBACK-INFO-DESIGN.md §2): one
@@ -76,6 +77,8 @@ internal data class SourceAudioTrack(
     val bitrateBps: Long? = null,
     val language: String? = null,
     val title: String? = null,
+    /** As [tv.plurx.app.data.AudioStream.object_audio]. */
+    val objectAudio: String? = null,
 )
 
 /** Live TV readings: the live edge and what the tuner reports. */
@@ -245,8 +248,6 @@ internal fun playbackInfoRows(details: PlaybackInfoDetails): List<InfoRow> {
         "stalls" -> details.stalls?.coerceAtLeast(0)?.toString() to null
         "finding" -> details.finding?.let { "${FrameDropReading.SENTENCE}." } to details.finding?.suggestion
         "subtitles" -> details.subtitles to details.subtitlesShownBy
-        // Reserved: no measurement exists. Listed under Data availability, never drawn.
-        "source_read" -> null to null
         "server_ready" -> server(serverReadyValue(status)) to null
         "ready_state" -> status?.server_ready_state?.replaceFirstChar { it.uppercase() } to null
         "ready_anchor" -> status?.server_ready_anchor_ms?.let { "$it ms" } to null
@@ -800,6 +801,7 @@ internal fun audioComparison(details: PlaybackInfoDetails): AudioComparison? {
         "Channels" to track?.channels?.takeIf { it > 0 }?.let(::channelsLabel),
         "Bitrate" to track?.bitrateBps?.takeIf { it > 0 }?.let(::formatBitrate),
         "Language" to track?.language?.let { languageName(it) ?: it },
+        "Object audio" to objectAudioMark(track?.objectAudio)?.second,
     )
     val sourceSummary = listOfNotNull(sourceCells["Codec"], sourceCells["Channels"]).joinToString(" ").ifEmpty { null }
     if (details.kind in FileKinds || details.sentStream?.sendsFileUnchanged == true) {
@@ -810,13 +812,18 @@ internal fun audioComparison(details: PlaybackInfoDetails): AudioComparison? {
             reading = reading, change = null, sourceSummary = null,
         )
     }
-    val copy = sentAudio?.copies == true
+    // A copy that names another codec is a different track of the same program
+    // sent in place of the selected one: its own values, not the source's.
+    val copy = sentAudio?.copies == true && sentAudio.codec?.value?.let { track?.codec == null || sameValue(codecName(it), codecName(track.codec)) } != false
     fun sentOrSource(own: String?, sourceValue: String?): String? = own ?: if (copy) sourceValue else null
     val sentCells = if (sentAudio == null) emptyMap() else mapOf(
         "Codec" to sentOrSource(sentAudio.codec?.value?.let(::codecName), sourceCells["Codec"]),
         "Channels" to sentOrSource(sentAudio.channels?.value?.toInt()?.let(::channelsLabel), sourceCells["Channels"]),
         "Bitrate" to sentOrSource(sentAudio.bitrateBps?.value?.let(::formatBitrate), sourceCells["Bitrate"]),
         "Language" to (sentAudio.language?.value?.let { languageName(it) ?: it } ?: sourceCells["Language"]),
+        // A copy that says nothing about objects is no answer; an encode carries none, and another track says so itself.
+        "Object audio" to (objectAudioMark(sentAudio.objectAudio?.value)?.second
+            ?: "Not carried".takeIf { !copy && sourceCells["Object audio"] != null }),
     )
     val lines = sourceCells.keys.mapNotNull { label ->
         val left = sourceCells[label]
@@ -866,8 +873,6 @@ private fun sameValue(a: String, b: String): Boolean =
 
 internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<String, String>> = buildList {
     val kind = details.kind
-    // Reserved in the contract; no measurement exists anywhere.
-    if (kind in PlaybackInfoFieldsById.getValue("source_read").appliesTo) add("Source read" to "No measurement exists")
     details.sentStreamGap?.let { add("Sent stream" to it) }
     // A copy or encode with no description of what is sent explains its
     // missing Sent column, once its status has answered without one or
@@ -1061,6 +1066,7 @@ private fun sourceAudioLabel(track: SourceAudioTrack?, tracks: Int): String? {
         track.codec?.let(::codecName),
         track.channels?.takeIf { it > 0 }?.let(::channelsLabel),
         track.language?.let { languageName(it) ?: it },
+        objectAudioMark(track.objectAudio)?.second?.takeUnless { track.title?.contains(it.removePrefix("Dolby "), ignoreCase = true) == true },
         track.title?.takeIf { it.isNotBlank() },
     ).distinct().joinToString(" · ").ifEmpty { return null }
     val others = tracks - 1
