@@ -19,6 +19,8 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.MainScope
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.flow.first
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -50,6 +52,7 @@ class EncoreTouchPagesTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
     private val rig by lazy { EncoreTvRig(compose) }
     private val did = mutableListOf<String>()
+    private lateinit var searching: AppViewModel
 
     private fun film(id: Long, title: String, minutesIn: Long = 0) = Item(
         id = id, kind = "movie", title = title, year = 2024, resolution = 2160, runtime_ms = 100 * 60_000L,
@@ -160,7 +163,19 @@ class EncoreTouchPagesTest {
         if (signedIn) mapOf("serverInstanceId" to "cluster-a", "currentUserId" to 1L).forEach { (name, value) ->
             AppViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.set(vm, value)
         }
+        searching = vm
         rig.host(touch = true) { SearchScreen(vm, onOpenItem = { rig.nav.navigate("detail") }, onBack = {}) }
+    }
+
+    /** Who was searching and what the store holds, for a search that never came back. */
+    private fun whatWasSaved(): String {
+        fun held(name: String) = AppViewModel::class.java.getDeclaredField(name).apply { isAccessible = true }.get(searching)
+        val store = tv.plurx.app.data.SettingsStore(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        val kept = kotlinx.coroutines.runBlocking {
+            kotlinx.coroutines.withTimeoutOrNull(2_000) { store.rememberSearch("probe:1", "probe"); listOf("cluster-a:1", "probe:1").map { store.recentSearches(it).first() } }
+        }
+        val job = searching.viewModelScope.coroutineContext[kotlinx.coroutines.Job]
+        return "viewer ${held("serverInstanceId")}:${held("currentUserId")}, phase ${searching.phase.value}, scope $job with ${job?.children?.toList()}, touch ${rig.shows("Search your library")}, saved $kept"
     }
 
     private fun aSearchIsRememberedOnceItFoundSomething() {
@@ -176,7 +191,7 @@ class EncoreTouchPagesTest {
         rig.back()
         assertTrue("the results stay", rig.shows("2 results"))
         rig.tap("Clear")
-        rig.await("Recent searches")
+        try { rig.await("Recent searches") } catch (late: androidx.compose.ui.test.ComposeTimeoutException) { throw AssertionError(whatWasSaved(), late) }
         rig.tap("night")
         rig.await("2 results")
         rig.tap("Clear")
