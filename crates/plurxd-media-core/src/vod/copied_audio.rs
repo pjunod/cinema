@@ -786,20 +786,40 @@ pub(crate) fn copied_audio_origin(
     index: &FragmentIndex,
     audio_offset_ms: i64,
 ) -> Result<i64, String> {
+    audio_film_time(
+        evidence.first_pts,
+        evidence.stream.time_base,
+        evidence.stream.rate,
+        video,
+        index,
+        audio_offset_ms,
+    )
+}
+
+/// Map a source audio timestamp onto the indexed film clock. Planning and
+/// generation must agree even when the first picture is reordered.
+pub(super) fn audio_film_time(
+    pts: i64,
+    time_base: (u32, u32),
+    rate: u32,
+    video: crate::m7_copy::LandingPacket,
+    index: &FragmentIndex,
+    audio_offset_ms: i64,
+) -> Result<i64, String> {
     let row = index.rows.first().ok_or("the index has no rows")?;
     let cto = row
         .first_cto
         .ok_or("the index has no composition offset for its first picture")?;
-    let (an, ad) = evidence.stream.time_base;
+    let (an, ad) = time_base;
     let (vn, vd) = video.time_base;
     let ts = i128::from(index.timescale);
     // Seconds as numerator / denominator, all integer.
     let denominator = i128::from(ad) * i128::from(vd) * ts * 1000;
-    let numerator = i128::from(evidence.first_pts) * i128::from(an) * i128::from(vd) * ts * 1000
+    let numerator = i128::from(pts) * i128::from(an) * i128::from(vd) * ts * 1000
         - i128::from(video.pts) * i128::from(vn) * i128::from(ad) * ts * 1000
         + (i128::from(row.dts) + i128::from(cto)) * i128::from(ad) * i128::from(vd) * 1000
         + i128::from(audio_offset_ms) * i128::from(ad) * i128::from(vd) * ts;
-    let scaled = numerator * i128::from(evidence.stream.rate);
+    let scaled = numerator * i128::from(rate);
     let ticks = (2 * scaled + denominator).div_euclid(2 * denominator);
     i64::try_from(ticks).map_err(|_| "copied audio sits beyond any film time".to_owned())
 }
