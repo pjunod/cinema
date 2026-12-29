@@ -6,6 +6,7 @@ pub mod profile;
 mod promotion;
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
+pub mod head;
 pub mod runtime;
 pub mod sweep;
 pub mod ttfc;
@@ -53,6 +54,8 @@ pub struct Runtime {
     pub background_wake: Notify,
     /// Time to first cue of this boot's viewer work, audio and text.
     pub ttfc: ttfc::Ttfc,
+    /// First captions shown until the real range at the playhead lands.
+    pub heads: head::Heads,
     /// Cue read leases this node holds, reused across a viewer's polls.
     pub cue_leases: cue_lease::CueLeases,
     operation_cursor: RwLock<Option<String>>,
@@ -123,6 +126,7 @@ impl Runtime {
             wake: Notify::new(),
             background_wake: Notify::new(),
             ttfc: ttfc::Ttfc::default(),
+            heads: head::Heads::default(),
             cue_leases: cue_lease::CueLeases::default(),
         }
     }
@@ -356,7 +360,9 @@ tokio::task_local! {
 pub struct LocalWorker<'a> {
     pub store: &'a Arc<dyn plurx_core::store::Store>,
     pub node_id: &'a str,
-    pub server_name: &'a str,
+    /// What this node is called beside its peers: its hostname, else its node
+    /// id. Never the server name, which every node of a cluster shares.
+    pub node_name: &'a str,
     pub models: &'a Arc<crate::subtitle_models::Runtime>,
     pub transcode: &'a dyn crate::fragment_admission::SubtitleCapacity,
     /// Read-attestation admission, which background source promotion hashes
@@ -411,6 +417,11 @@ pub trait TranslationOwners: Sync {
         Option<crate::subtitle_models::OwnerAvailability>,
         plurxd_cluster::cluster::ClusterError,
     >;
+
+    /// Whether the applied Raft membership lists `target` as a learner. A
+    /// learner never keeps AI subtitle work (owner, 2026-12-19), whatever
+    /// its own binary claims, so the manager treats it as an absent owner.
+    async fn learner(&self, target: &str) -> Result<bool, plurxd_cluster::cluster::ClusterError>;
 }
 
 pub struct Manager<'a> {
@@ -489,7 +500,7 @@ pub async fn observe_worker(worker: &LocalWorker<'_>) -> Result<Vec<Value>, ApiE
         .may_execute_job(JobKind::SubtitleTranslationRange)
         .await;
     Ok(vec![
-        json!({"node_id":worker.node_id,"label":worker.server_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
+        json!({"node_id":worker.node_id,"label":worker.node_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
     ])
 }
 

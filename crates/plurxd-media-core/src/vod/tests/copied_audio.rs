@@ -33,6 +33,90 @@ async fn copied_audio_leading_the_picture_serves_the_continuous_bytes() {
     copied_audio_restarts_serve_the_continuous_bytes(leading_opus_file(), copy_of("opus")).await;
 }
 
+/// The second soundtrack sets the container duration. Neither copying the
+/// first nor converting it to AAC can produce that extra segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reordered_video_with_short_selected_audio_serves_every_planned_entry() {
+    use super::copied_audio::tests::{truehd_copy, truehd_file};
+    testfixtures::require_ffmpeg();
+    let base = crate::test_tempdir().expect("base");
+    let file = truehd_file();
+    let path = base.path().join("two-tracks.mkv");
+    testfixtures::run(
+        std::process::Command::new(testfixtures::ffmpeg())
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&file.path)
+            .args(["-t", "10", "-i"])
+            .arg(&file.path)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000:duration=15",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-t",
+                "15",
+                "-c",
+                "copy",
+                "-c:a:1",
+                "aac",
+            ])
+            .arg(&path),
+    );
+    let mut file = MediaFile {
+        audio_streams: file.audio_streams,
+        ..media_file_at(path, 12_000)
+    };
+    file.audio_streams.push(plurx_core::domain::AudioStream {
+        index: 1,
+        codec: "aac".into(),
+        channels: Some(1),
+        ..Default::default()
+    });
+    let (store, index) = store_with_index(&file).await;
+    assert!(index.rows[0].first_cto.is_some_and(|offset| offset > 0));
+    file.duration_ms = Some(15_000);
+    for (copy, ordinal) in [(true, 0), (false, 0), (false, 1)] {
+        let cache = crate::test_tempdir().expect("cache");
+        let serve = local_serve(cache.path().to_path_buf(), Arc::clone(&store));
+        if copy {
+            create_once_prepared(&serve, cache.path(), &file, &truehd_copy(), "film").await;
+        } else {
+            let mut selected = request("film", 0.0);
+            selected.audio_index = Some(ordinal);
+            serve
+                .try_create(
+                    &selected,
+                    &file,
+                    &settings(),
+                    copied_audio_attribution(),
+                    "film".into(),
+                )
+                .await
+                .expect("AAC delivery");
+        }
+        let rendition = rendition_of(&serve, "film").await;
+        assert_eq!(
+            rendition
+                .plan
+                .entries
+                .iter()
+                .any(|entry| entry.kind == PlanEntryKind::AudioTail),
+            ordinal == 1,
+            "selected tail (copy={copy}, track={ordinal}): {:?}",
+            rendition.plan.entries.last()
+        );
+        for entry in 0..rendition.plan.len() {
+            assert!(fetch(&serve, "film", &segment_name(entry as u64)).await.len > 0);
+        }
+    }
+}
+
 fn copied_audio_request(
     playback: &str,
     start: f64,

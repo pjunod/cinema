@@ -21,29 +21,12 @@ struct AuthImage: View {
     @State private var image: UIImage?
 
     var body: some View {
-        ZStack {
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
-            } else {
-                Palette.surfaceHi
-                if let placeholderTitle {
-                    VStack(spacing: 12) {
-                        Image(systemName: "film")
-                            .font(.title2)
-                        Text(placeholderTitle)
-                            .font(.callout.weight(.semibold))
-                            .multilineTextAlignment(.center)
-                            .lineLimit(4)
-                    }
-                    .foregroundStyle(Palette.muted)
-                    .padding(16)
-                    .accessibilityHidden(true)
-                }
-            }
+        if let path, SharedItems.isArtwork(path) {
+            SharedAuthImage(artwork: SharedItems.shared.artwork(path), placeholderTitle: placeholderTitle, contentMode: contentMode)
+        } else {
+            AuthImagePicture(image: image, placeholderTitle: placeholderTitle, contentMode: contentMode)
+                .task(id: path) { await load() }
         }
-        .task(id: path) { await load() }
     }
 
     /// The longest edge to decode, in pixels.
@@ -92,6 +75,56 @@ struct AuthImage: View {
         // A transient refresh failure leaves the stale-but-useful disk image
         // visible. A later view will try the refresh again.
         if let refreshed { image = refreshed }
+    }
+}
+
+/// The picture, or what stands in for it.
+private struct AuthImagePicture: View {
+    let image: UIImage?
+    let placeholderTitle: String?
+    let contentMode: ContentMode
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                Palette.surfaceHi
+                if let placeholderTitle {
+                    VStack(spacing: 12) {
+                        Image(systemName: "film")
+                            .font(.title2)
+                        Text(placeholderTitle)
+                            .font(.callout.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(4)
+                    }
+                    .foregroundStyle(Palette.muted)
+                    .padding(16)
+                    .accessibilityHidden(true)
+                }
+            }
+        }
+    }
+}
+
+/// A shared title's picture: the same drawing, read through its own fenced and
+/// budgeted path and never kept on disk. Nil once the sign-in has changed.
+private struct SharedAuthImage: View {
+    let artwork: (subject: SharedArtworkSubject, backdrop: Bool)?
+    let placeholderTitle: String?
+    let contentMode: ContentMode
+    @StateObject private var state = SharedArtworkImageState()
+
+    var body: some View {
+        let backdrop = artwork?.backdrop == true
+        AuthImagePicture(image: state.image, placeholderTitle: placeholderTitle, contentMode: contentMode)
+            .task(id: SharedArtworkImage.identity(artwork?.subject, backdrop: backdrop)) {
+                await state.load(artwork?.subject, backdrop: backdrop)
+            }
+            .onDisappear { state.stop() }
     }
 }
 
@@ -723,7 +756,7 @@ actor AuthImageDiskCache {
 #if DEBUG
 /// Original, deterministic artwork for simulator evidence; never fetched from
 /// a third-party catalogue and never compiled into Release image loading.
-private enum MeridianFixtureArtwork {
+enum MeridianFixtureArtwork {
     @MainActor static func image(path: String) -> UIImage {
         let poster = path.contains("poster")
         let size = poster ? CGSize(width: 600, height: 900) : CGSize(width: 1600, height: 900)

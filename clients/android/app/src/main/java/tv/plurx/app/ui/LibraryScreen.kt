@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import tv.plurx.app.ui.components.safeDisplayInsets
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +37,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -73,6 +75,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
@@ -135,7 +138,6 @@ fun LibraryScreen(
 /** The production grid with its account-bound dependencies supplied by the
  * public view-model route. Local loaders can exercise this same focus/paging
  * composition without constructing a view model that reads saved accounts. */
-@OptIn(kotlinx.coroutines.FlowPreview::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @Composable
 internal fun LibraryScreen(
     libraryIds: List<Long>,
@@ -148,28 +150,56 @@ internal fun LibraryScreen(
     onPresentationChange: (LibraryPresentation) -> Unit = {},
     presence: tv.plurx.app.data.LibraryPresence = tv.plurx.app.data.LibraryPresence.Disk,
     onPresenceChange: ((tv.plurx.app.data.LibraryPresence) -> Unit)? = null,
+) = LibraryScreen(LocalLibrarySource(libraryIds, pagerFactory), title, preferences, kind, onOpenItem, onBack, onPresentationChange, presence, onPresenceChange)
+
+/** A library's page, wherever its titles come from ([LibrarySource]). */
+@OptIn(kotlinx.coroutines.FlowPreview::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@Composable
+internal fun LibraryScreen(
+    source: LibrarySource,
+    title: String,
+    preferences: ViewerPreferences,
+    kind: String?,
+    onOpenItem: (Long) -> Unit,
+    onBack: () -> Unit,
+    onPresentationChange: (LibraryPresentation) -> Unit = {},
+    presence: tv.plurx.app.data.LibraryPresence = tv.plurx.app.data.LibraryPresence.Disk,
+    onPresenceChange: ((tv.plurx.app.data.LibraryPresence) -> Unit)? = null,
 ) {
+    val libraryKey = source.key
+    // Its server orders, filters and searches for it; this server's titles are narrowed here.
+    val shared = source as? SharedLibrarySource
     val formFactor = currentFormFactor()
     val side = pageSide()
     // Retained across configuration changes and process death: a rotation, or
     // coming back from a two-hour film, should not silently reset the grid the
     // viewer set up.
-    var sort by rememberSaveable(libraryIds) { mutableStateOf(if (kind == "home") "recorded" else "title") }
-    var filter by rememberSaveable(libraryIds) { mutableStateOf(WatchFilter.Everything) }
-    val pager = remember(pagerFactory, libraryIds, sort) { pagerFactory(sort) }
+    var sort by rememberSaveable(libraryKey) { mutableStateOf(if (kind == "home" && shared == null) "recorded" else "title") }
+    var filter by rememberSaveable(libraryKey) { mutableStateOf(WatchFilter.Everything) }
+    var query by rememberSaveable(libraryKey) { mutableStateOf("") }
+    // What another server has been asked for: the words once they stop changing.
+    var askedQuery by rememberSaveable(libraryKey) { mutableStateOf("") }
+    if (shared != null) LaunchedEffect(query) {
+        val words = sharedQuery(query)
+        if (words.isNotEmpty() && words != askedQuery) kotlinx.coroutines.delay(300)
+        askedQuery = words
+    }
+    val pager: LibraryList = when (source) {
+        is LocalLibrarySource -> remember(source, sort) { source.pager(sort) }
+        is SharedLibrarySource -> remember(source, sort, filter, askedQuery) { source.list(sort, filter, askedQuery) }
+    }
     val load by pager.state.collectAsStateWithLifecycle()
     val gridState = rememberLazyGridState()
     val rowsState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var presentation by rememberSaveable { mutableStateOf(preferences.libraryPresentation) }
-    var query by rememberSaveable(libraryIds) { mutableStateOf("") }
-    var expandedGroup by rememberSaveable(libraryIds, sort, filter, query) { mutableStateOf<String?>(null) }
-    var jumpGroup by rememberSaveable(libraryIds, sort) { mutableStateOf("") }
+    var expandedGroup by rememberSaveable(libraryKey, sort, filter, query) { mutableStateOf<String?>(null) }
+    var jumpGroup by rememberSaveable(libraryKey, sort) { mutableStateOf("") }
     var groups by remember(pager) { mutableStateOf<List<LibraryGroup>>(emptyList()) }
     val rows = presentation == LibraryPresentation.Rows
     val landscape = kind == "home"
     LaunchedEffect(preferences.libraryPresentation) { presentation = preferences.libraryPresentation }
-    var shown by remember(pager) { mutableStateOf<List<Item>>(emptyList()) }
+    var shown by remember(pager) { mutableStateOf(if (shared != null) pager.state.value.decided else emptyList()) }
     // The loaded titles [shown] was chosen from: it follows them a moment later.
     var shownFrom by remember(pager) { mutableStateOf<List<Item>>(emptyList(), androidx.compose.runtime.referentialEqualityPolicy()) }
     // In Rows a card's place is its place in the groups, read top to bottom.
@@ -177,24 +207,52 @@ internal fun LibraryScreen(
     val shownAt = remember(shownIds) { shownIds.withIndex().associate { (index, id) -> id to index } }
     // Whether [shown] is an answer yet, and not the empty list it starts as.
     var filtered by remember(pager) { mutableStateOf(false) }
-    RemoteOrder((listOfNotNull("library:back".takeUnless { LocalTabRoot.current }, "choice:Sort", "choice:Show", "choice:View") + if (rows) groups.flatMap { group -> listOf("row:library-group:" + group.key + ":all") + group.items.map { "row:library-group:" + group.key + ":item:" + it.id } } else shown.map { "item:" + it.id }).distinct().take(16384)) { key ->
-        if (!rows) {
-            val index = shown.indexOfFirst { "item:" + it.id == key }
+    fun remoteCard(item: Item) = item.shared?.let { "shared-item:" + it.reference } ?: ("item:" + item.id)
+    // Sort is a control only where there is more than one order: a server's watch lists have their own.
+    val offered = shared?.sorts
+    val watchList = shared != null && (filter == WatchFilter.InProgress || filter == WatchFilter.Watched)
+    val sortable = shared == null || !watchList && offered?.size != 1
+    // After a shared library's last title stands nothing while its pages arrive by themselves, and Try
+    // again where one did not. Under a remote it stays, once pressed, until the answer is in.
+    var againFocused by remember(pager) { mutableStateOf(false) }
+    // The companion remote moves from control to control. Its Refresh list is there only while it asks for it or is on it.
+    var refreshFocused by remember(pager) { mutableStateOf(false) }
+    val companion = LocalRemoteNavigation.current
+    val companionScope = LocalRemoteScope.current
+    fun companionAsks(key: String) = companion?.scope == companionScope && companion.requestedFocus == key
+    // Whether it went on past the last title, and waits for the next.
+    val pastEnd by remember(pager, companion, companionScope) { derivedStateOf { companionAsks("shared:more") } }
+    // Reading on by itself would push Refresh list away.
+    val refreshing by remember(pager, companion, companionScope) { derivedStateOf { refreshFocused || companionAsks("shared:refresh") } }
+    val more = shared != null && shown.isNotEmpty() && (!load.complete || pastEnd && shownFrom !== load.decided)
+    val stopped = more && load.error != null
+    RemoteOrder(((listOfNotNull("library:back".takeUnless { LocalTabRoot.current }, "choice:Sort".takeIf { sortable }, "choice:Show", "choice:View") + if (rows) groups.flatMap { group -> listOf("row:library-group:" + group.key + ":all") + group.items.map { "row:library-group:" + group.key + ":item:" + it.id } } else shown.map(::remoteCard)).distinct().take(16380) +
+        listOfNotNull("shared:show-all".takeIf { shared != null && shown.isEmpty() }, "shared:more".takeIf { more }, "shared:refresh".takeIf { shared != null }))) { key ->
+        if (key == "shared:more" && !stopped) scope.launch { pager.ensure(shown.size + 1) }
+        else if (!rows) {
+            val index = shown.indexOfFirst { remoteCard(it) == key }
             if (index >= 0) scope.launch { gridState.scrollToItem(index) }
         }
     }
     // Back to the card that was left, when another library's titles have
     // replaced these in memory meanwhile.
-    val itemFocus = rememberItemFocus(libraryIds)
-    LaunchedEffect(pager) { pager.ensure(maxOf(40, itemFocus.index + 1)) }
+    val itemFocus = rememberItemFocus(libraryKey)
+    LaunchedEffect(pager) { pager.retry(maxOf(40, itemFocus.index + 1)) }
     LaunchedEffect(pager, gridState, rows) {
         if (rows) return@LaunchedEffect
         snapshotFlow {
             val layout = gridState.layoutInfo
             libraryPrefetchExclusive(layout.visibleItemsInfo.maxOfOrNull { it.index } ?: -1, layout.maxSpan)
-        }.distinctUntilChanged().collectLatest { pager.ensure(it) }
+        }.distinctUntilChanged().filter { !refreshing }.collectLatest { pager.ensure(it) }
     }
-    LaunchedEffect(pager, filter, query, rows) {
+    // Another server is read only as far as the rows on screen need.
+    if (shared != null && rows) LaunchedEffect(pager, rowsState) {
+        snapshotFlow {
+            val layout = rowsState.layoutInfo
+            Triple(layout.visibleItemsInfo.lastOrNull()?.index ?: -1, layout.totalItemsCount, shown.size)
+        }.filter { !refreshing }.collectLatest { (last, total, size) -> if (total > 0 && last >= total - 2) pager.ensure(size + 1) }
+    }
+    if (shared == null) LaunchedEffect(pager, filter, query, rows) {
         pager.setDriveToCompletion(rows || filter != WatchFilter.Everything || query.isNotBlank())
     }
     DisposableEffect(pager) { onDispose { pager.setDriveToCompletion(false) } }
@@ -203,8 +261,10 @@ internal fun LibraryScreen(
         combine(pager.state, snapshotFlow { filter to query }.debounce { if (filtered) 150L else 0L }) { state, selected -> state.decided to selected }
             .mapLatest { (snapshot, selected) ->
                 withContext(Dispatchers.Default) {
-                    val titles = snapshot.filter { matchesFilter(it, selected.first) && it.title.contains(selected.second, ignoreCase = true) }
-                    Triple(snapshot, titles, libraryGroups(titles, sort))
+                    val titles = if (shared != null) snapshot else snapshot.filter { matchesFilter(it, selected.first) && it.title.contains(selected.second, ignoreCase = true) }
+                    // Another server does not say when a title was added, only the order.
+                    val grouped = if (shared != null && sort == "added" && titles.isNotEmpty()) listOf(LibraryGroup("added", "Recently added", 0, titles)) else libraryGroups(titles, sort)
+                    Triple(snapshot, titles, grouped)
                 }
             }.collectLatest { (snapshot, titles, grouped) -> shown = titles; groups = grouped; shownFrom = snapshot; filtered = true }
     }
@@ -212,7 +272,7 @@ internal fun LibraryScreen(
     val encore = touch || LocalEncoreTv.current
     val posterWidth = posterWidth(preferences.posterSize)
     val rowWidth = if (landscape) posterWidth * 1.6f else posterWidth
-    val retry: () -> Unit = { scope.launch { pager.ensure(if (rows || filter != WatchFilter.Everything || query.isNotBlank()) Int.MAX_VALUE else shown.size + 40) } }
+    val retry: () -> Unit = { scope.launch { pager.retry(if (shared != null) shown.size + 40 else if (rows || filter != WatchFilter.Everything || query.isNotBlank()) Int.MAX_VALUE else shown.size + 40) } }
 
     // This screen arrived with focus nowhere, so a television's first D-pad
     // press was spent finding a stop instead of moving between them. The stop
@@ -223,11 +283,13 @@ internal fun LibraryScreen(
     // Its request settles after its 80 ms reinforce; asking for the poster
     // before then let that reinforce pull focus back to the toolbar.
     var stopSettled by remember { mutableStateOf(false) }
+    // Counts the times the page starts over on its first poster.
+    var arrivals by remember { mutableStateOf(0) }
     // It is only where focus waits while titles load. Coming back to titles
     // that are still here, a television goes straight to the one it left.
     val television = formFactor == FormFactor.Television
-    val direct = television && itemFocus.returning && load.decided.isNotEmpty() && !(filtered && shown.isEmpty())
-    RequestInitialFocus(stopFocus, enabled = !direct && !itemFocus.settled, onFocusRequested = { stopSettled = true })
+    val direct = television && arrivals == 0 && itemFocus.returning && load.decided.isNotEmpty() && !(filtered && shown.isEmpty())
+    RequestInitialFocus(stopFocus, enabled = !direct && !itemFocus.settled, token = arrivals, onFocusRequested = { stopSettled = true })
     // Once there is a poster, a television starts on it (UI design reference
     // §3, focus rule 1: "the first item of the first row"), or on the one it
     // left, unless the viewer has already moved off the stop.
@@ -237,19 +299,73 @@ internal fun LibraryScreen(
         if (stopFocused && stopSettled && !it.isFocused) itemFocus.settled = true
         stopFocused = it.isFocused
     }
-    itemFocus.Arrive(
-        ids = shownIds,
-        enabled = libraryArrivalFocusOnPoster(television, itemFocus.settled, direct || (stopFocused && stopSettled), if (rows) groups.isNotEmpty() else shown.isNotEmpty()),
-        complete = load.complete,
-    ) { index ->
+    suspend fun reveal(index: Int) {
         if (rows) {
             val row = groups.indexOfFirst { group -> group.items.any { it.id == shownIds[index] } }
             if (row >= 0 && rowsState.layoutInfo.visibleItemsInfo.none { it.index == row }) rowsState.scrollToItem(row)
         } else if (gridState.layoutInfo.visibleItemsInfo.none { it.index == index }) gridState.scrollToItem(index)
     }
-    var searching by rememberSaveable(libraryIds) { mutableStateOf(query.isNotBlank()) }
+    itemFocus.Arrive(
+        ids = shownIds,
+        enabled = libraryArrivalFocusOnPoster(television, itemFocus.settled, direct || (stopFocused && stopSettled), if (rows) groups.isNotEmpty() else shown.isNotEmpty()),
+        complete = load.complete,
+    ) { reveal(it) }
+    var searching by rememberSaveable(libraryKey) { mutableStateOf(query.isNotBlank()) }
     val searchFocus = remember { FocusRequester() }
     RequestInitialFocus(searchFocus, enabled = searching, reinforce = false)
+    // The control that was pressed goes away with the list it stood in, so a remote waits on the stop again.
+    val startOver: (() -> Unit) -> Unit = { act ->
+        if (television) { itemFocus.forget(); stopSettled = false; itemFocus.settled = false; arrivals++ }
+        act()
+    }
+    val refresh: () -> Unit = {
+        startOver {
+            scope.launch {
+                // Only a list that is on screen can be scrolled: another waits for its first layout.
+                if (shown.isNotEmpty()) { if (rows) rowsState.scrollToItem(0) else gridState.scrollToItem(0) }
+                (pager as? SharedLibraryList)?.reload()
+            }
+        }
+    }
+    // The titles a remote waits for, on Try again or past the last one, take its focus when they
+    // arrive. When there were none after all, the last title does.
+    var before by remember(pager) { mutableStateOf(shownIds) }
+    LaunchedEffect(pager, shownIds, load, shownFrom) {
+        if (againFocused || pastEnd) {
+            val had = before.toSet()
+            val id = shownIds.firstOrNull { it !in had }.takeIf { had.isNotEmpty() } ?: shownIds.lastOrNull().takeIf { load.complete && shownFrom === load.decided }
+            if (id != null) {
+                val at = shownAt.getValue(id)
+                reveal(at)
+                // In the companion's name first, or it would count as a press on the television's own remote.
+                if (pastEnd) companion?.restoreFocus(companionScope, if (rows) "row:library-group:${groups.first { group -> group.items.any { it.id == id } }.key}:item:$id" else remoteCard(shown[at]))
+                itemFocus.give(id)
+            }
+        }
+        before = shownIds
+    }
+    // Only a control that is on screen can take the companion's request. Under focus it has the page's
+    // foot below it too, or it would stand against a television's edge.
+    LaunchedEffect(pastEnd, stopped, againFocused, refreshing) {
+        if (shown.isNotEmpty() && (stopped && (pastEnd || againFocused) || refreshing)) {
+            if (rows) rowsState.scrollToItem(groups.size) else gridState.scrollToItem(shown.size)
+        }
+    }
+    val again = stopped || againFocused
+    val pageFoot: @Composable () -> Unit = {
+        Column(Modifier.fillMaxWidth().padding(horizontal = if (rows) side else 0.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (again) {
+                Text("Couldn't load the rest of $title", style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+                load.error?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center) }
+                EncoreChip("Try again", retry, Modifier.remoteAction("shared:more", "Try again") { retry(); RemoteOutcome.Applied }.onFocusChanged { againFocused = it.isFocused })
+                DisposableEffect(pager) { onDispose { againFocused = false } }
+            }
+            if (refreshing) {
+                EncoreChip("Refresh list", refresh, Modifier.remoteAction("shared:refresh", "Refresh list") { refresh(); RemoteOutcome.Applied }.onFocusChanged { refreshFocused = it.isFocused })
+                DisposableEffect(pager) { onDispose { refreshFocused = false } }
+            }
+        }
+    }
     val compact = formFactor == FormFactor.Compact
     // Only a phone gives the toolbar's height back to the posters: a remote
     // has to reach the toolbar with Up from anywhere in the list. One instance
@@ -263,12 +379,16 @@ internal fun LibraryScreen(
     // Other titles start under a whole toolbar: a short result could not scroll it back.
     LaunchedEffect(rows, filter) { collapse.show() }
 
-    val count = if (load.error == null && load.decided.isNotEmpty()) libraryCount(shown.size, load.total, kind, whole = filter == WatchFilter.Everything && query.isBlank(), complete = load.complete) else null
+    val count = if (shared != null) load.total.takeIf { load.counted && it > 0 }?.let { libraryCount(it, it, kind, whole = true, complete = true) }
+    else if (load.error == null && load.decided.isNotEmpty()) libraryCount(shown.size, load.total, kind, whole = filter == WatchFilter.Everything && query.isBlank(), complete = load.complete) else null
     val choices: @Composable () -> Unit = {
-        ChoicePicker(
+        val sorts = if (shared == null) listOf("title", "added", "recorded", "year", "resolution") else offered ?: listOf(sort)
+        if (!sortable) {
+            if (!watchList) EncoreFixedChoice("Sort", "Title")
+        } else ChoicePicker(
             label = "Sort",
-            value = sort,
-            options = listOf("title", "added", "recorded", "year", "resolution"),
+            value = sort.takeIf { it in sorts } ?: sorts.first(),
+            options = sorts,
             optionLabel = {
                 when (it) {
                     "title" -> "Title (A–Z)"
@@ -335,7 +455,7 @@ internal fun LibraryScreen(
             .then(if (touch) Modifier else Modifier.navigationBarsPadding())
             .then(if (scrollsAway) Modifier.nestedScroll(collapse) else Modifier),
     ) {
-        CollapsingLibraryToolbar(collapse, hold = !scrollsAway || searching || shown.isEmpty() || load.error != null) {
+        CollapsingLibraryToolbar(collapse, hold = !scrollsAway || searching || shown.isEmpty() || shared == null && load.error != null) {
         Column(Modifier.fillMaxWidth().padding(top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (touch) EncoreTouchLibraryHeader(
                 title = title,
@@ -347,6 +467,7 @@ internal fun LibraryScreen(
                 onClearSearch = { query = ""; searching = false },
                 field = Modifier.focusRequester(searchFocus),
                 choices = chipRow.takeUnless { compact },
+                from = shared?.serverName,
             ) else if (LocalEncoreTv.current) EncoreLibraryToolbar(
                 title = title,
                 count = count,
@@ -357,6 +478,7 @@ internal fun LibraryScreen(
                 onClearSearch = { query = ""; searching = false; itemFocus.settled = true },
                 arrival = arrivalStop,
                 field = Modifier.focusRequester(searchFocus),
+                from = shared?.serverName,
                 choices = choices,
             ) else Row(
                 Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side),
@@ -397,7 +519,8 @@ internal fun LibraryScreen(
             // A phone has no width for the chips beside the title: they get
             // their own row.
             if (compact) chipRow(Modifier.fillMaxWidth().padding(horizontal = side))
-            if (rows && groups.isNotEmpty()) {
+            // The letters of a list that arrives a page at a time would lead nowhere yet.
+            if (rows && groups.isNotEmpty() && shared == null) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth().testTag("library-group-index"),
                     contentPadding = PaddingValues(horizontal = side), horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -410,13 +533,29 @@ internal fun LibraryScreen(
                     }
                 }
             }
-            // Encore says it once, in the page, when there is nothing else to show.
-            LibraryLoadError(load.error.takeUnless { encore && load.decided.isEmpty() }, Modifier.padding(horizontal = side), retry)
+            // Encore says it once, in the page, when there is nothing else to show. A shared list says it where it stopped.
+            LibraryLoadError(load.error.takeUnless { shared != null || encore && load.decided.isEmpty() }, Modifier.padding(horizontal = side), retry)
         }
         }
         // What the last row has to clear: Encore's page runs behind the bar and the system's own.
         val foot = if (touch) 16.dp + encoreCovered() else 32.dp + LocalShellInsets.current.bottom
+        val columns = if (touch) encoreColumns(preferences.posterSize) else GridCells.Adaptive(minSize = posterWidth)
+        // In title order the letters run down the end of an Encore grid, off the television.
+        // Another server's titles arrive a page at a time, with no way to jump.
+        val letters = touch && sort == "title" && shared == null
+        val gridPadding = PaddingValues(start = side, end = if (letters) maxOf(side, EncoreScrubberWidth) else side, top = if (LocalEncoreTv.current) 14.dp else 8.dp, bottom = foot)
+        val across = if (touch) encoreGap() else 16.dp
+        val down = if (touch) 16.dp else 22.dp
         when {
+            shared != null && shown.isEmpty() -> {
+                if (load.error == null && (!load.complete || load.decided.isNotEmpty())) EncorePosterPlaces(title, columns, gridPadding, across, down)
+                else EncoreLibraryNotice(
+                    sharedNotice(title, load.error, filter, askedQuery, onRetry = { startOver(retry) }, onRefresh = refresh,
+                        onShowAll = { startOver { filter = WatchFilter.Everything } }, onClearSearch = { startOver { query = ""; searching = false } }),
+                    // Not from under a remote that is typing.
+                    arrives = television && !searching,
+                )
+            }
             load.loadedCount == 0 && !load.complete && load.error == null -> LoadingBox()
             load.error != null && load.decided.isEmpty() -> if (encore) EncoreMessage(load.error.orEmpty(), "Try again", retry, arrives = !touch) else {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -439,20 +578,22 @@ internal fun LibraryScreen(
                         onViewAll = { expandedGroup = group.key }, onOpen = { onOpenItem(it.id) },
                     )
                 }
+                if (again || refreshing) item(key = "foot") { pageFoot() }
             }
             else -> Box(Modifier.fillMaxSize()) {
-                // In title order the letters run down the end of an Encore grid, off the television.
-                val letters = touch && sort == "title"
+                CompositionLocalProvider(LocalRemoteItemPrefix provides if (shared != null) "shared-item" else LocalRemoteItemPrefix.current) {
                 LazyVerticalGrid(
                     state = gridState,
-                    columns = if (touch) encoreColumns(preferences.posterSize) else GridCells.Adaptive(minSize = posterWidth),
-                    contentPadding = PaddingValues(start = side, end = if (letters) maxOf(side, EncoreScrubberWidth) else side, top = if (LocalEncoreTv.current) 14.dp else 8.dp, bottom = foot),
-                    horizontalArrangement = Arrangement.spacedBy(if (touch) encoreGap() else 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (touch) 16.dp else 22.dp),
+                    columns = columns,
+                    contentPadding = gridPadding,
+                    horizontalArrangement = Arrangement.spacedBy(across),
+                    verticalArrangement = Arrangement.spacedBy(down),
                 ) {
                     itemsIndexed(shown, key = { _, item -> item.id }) { index, item ->
-                        PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth) { onOpenItem(item.id) }
+                        PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth, remoteId = remoteCard(item).substringAfter(':')) { onOpenItem(item.id) }
                     }
+                    if (again || refreshing) item(key = "foot", span = { GridItemSpan(maxLineSpan) }) { pageFoot() }
+                }
                 }
                 if (letters) {
                     var wanted by remember(pager) { mutableStateOf<String?>(null) }
@@ -493,6 +634,11 @@ internal fun LibraryScreen(
         val semanticIds = semanticItems.map { it.id }.toSet()
         val keys = listOf("library-expanded:$token:close") + (if (load.error != null) listOf("library-expanded:$token:retry") else emptyList()) + semanticItems.map { "$prefix:${it.id}" }
         val expandedGrid = rememberLazyGridState()
+        // The last row of another server's list has more behind it than was read.
+        if (shared != null && expanded.key == groups.last().key) LaunchedEffect(pager, expandedGrid) {
+            snapshotFlow { (expandedGrid.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) to expandedGrid.layoutInfo.totalItemsCount }
+                .collectLatest { (last, total) -> if (total > 0 && last >= total - 12) pager.ensure(shown.size + 1) }
+        }
         val currentOpen by rememberUpdatedState(onOpenItem)
         val currentRetry by rememberUpdatedState(retry)
         var owned by remember(token) { mutableStateOf(false) }
@@ -545,6 +691,22 @@ internal fun LibraryScreen(
                 }
             }
         }
+    }
+}
+
+/** What a shared library with nothing to show says about it. */
+private fun sharedNotice(
+    title: String, error: String?, filter: WatchFilter, query: String,
+    onRetry: () -> Unit, onRefresh: () -> Unit, onShowAll: () -> Unit, onClearSearch: () -> Unit,
+): LibraryNotice {
+    fun showAll(words: String, detail: String) = LibraryNotice(words, detail, "Show all", "shared:show-all", onShowAll)
+    return when {
+        error != null -> LibraryNotice(error, "Your place in every title is kept here.", "Try again", "shared:refresh", onRetry)
+        query.isNotEmpty() -> LibraryNotice("No matching titles", "Nothing in $title is called that.", "Clear search", "shared:show-all", onClearSearch)
+        filter == WatchFilter.Unwatched -> showAll("Nothing left to watch here", "You have watched everything in $title.")
+        filter == WatchFilter.InProgress -> showAll("Nothing in progress", "You have not left anything part-way in $title.")
+        filter == WatchFilter.Watched -> showAll("Nothing watched yet", "You have not finished anything in $title.")
+        else -> LibraryNotice("Nothing here yet", "There are no titles in $title.", "Check again", "shared:refresh", onRefresh)
     }
 }
 

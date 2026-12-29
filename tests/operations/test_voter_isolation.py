@@ -230,12 +230,13 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # stays on the two-carrier compile pool.
     HEAVY_CLASS_ROUTE = "[ci-fleet-plurx-heavy-v1]"
     HEAVY_CLASS_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_baseline",
-                                  "worker_control_proof", "web_layout"})
+                                  "worker_control_proof", "web_layout", "lint"})
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
     COMPILE_JOBS = frozenset({"rust_units_archive"})
     # Jobs that size Cargo from their verified container instead of pinning
     # CARGO_BUILD_JOBS=1 (docs/ci/RUST-GATE-IMAGE.md).
     SIZED_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
+                            (".forgejo/workflows/lint.yml", "lint"),
                             (".forgejo/workflows/effort-ci.yml", "rust_compile"),
                             (".forgejo/workflows/rust-gate-image.yml", "probe"),
                             (".forgejo/workflows/rust-units.yml", "rust_units_archive"),
@@ -248,6 +249,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # The fast Rust gate, its image probe and the jobs below take a smaller container, so that
     # their VM fits more workers (docs/ci/RUST-GATE-IMAGE.md). Only the memory bound differs.
     GATE_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
+                           (".forgejo/workflows/lint.yml", "lint"),
                            (".forgejo/workflows/rust-gate-image.yml", "probe"),
                            (".forgejo/workflows/main-fast-lane.yml", "worker_control_proof"),
                            (".forgejo/workflows/ci.yml", "check"),
@@ -357,6 +359,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         jobs.extend((".forgejo/workflows/rust-units.yml", name,
                      self.job(".forgejo/workflows/rust-units.yml", name))
                     for name in ("rust_units_archive", "rust_units_baseline"))
+        jobs.append((".forgejo/workflows/lint.yml", "lint",
+                     self.job(".forgejo/workflows/lint.yml", "lint")))
         return jobs
 
     def caps_of(self, path, name):
@@ -490,7 +494,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
                         profile = (" --profile archive" if name in {"rust_units_archive", "rust_units_baseline"}
-                                   else " --profile check" if name in {"rust_compile", "probe"} else "")
+                                   else " --profile check" if name in {"rust_compile", "probe", "lint"} else "")
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
                                       f"        run: python3 scripts/ci-cargo-jobs{profile} >> \"$GITHUB_ENV\"\n", job)
                     elif name not in {"publish_main", "worker_control_proof"}:
@@ -514,8 +518,8 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     script = script.replace("'cpu.max=400000 100000' ",
                                             "'cpu.max=400000 100000' cpuset.cpus.effective=0-3 ")
                 scripts.append(script)
-        self.assertEqual(len(scripts), 18)
-        self.assertEqual(len(set(scripts)), 1, "all eighteen routes must execute the same actual cgroup checks")
+        self.assertEqual(len(scripts), 19)
+        self.assertEqual(len(set(scripts)), 1, "all nineteen routes must execute the same actual cgroup checks")
 
     def test_the_archive_vm_route_has_its_own_exact_bounds_and_the_same_check(self):
         path, name = self.ARCHIVE_JOB

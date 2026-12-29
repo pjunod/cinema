@@ -397,12 +397,13 @@ fun LiveTvGuideGrid(
     onToolbarBoundary: () -> Unit = {},
     modifier: Modifier = Modifier,
     extraRemoteKeys: List<String> = emptyList(),
+    /** The channels' own scroll; a caller passes one to know which are on screen. */
+    rows: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     pagingFocus: FocusRequester = remember { FocusRequester() },
     /** The control above the paging row, for a grid with no toolbar over it: Up goes to the paging, then here. */
     abovePaging: FocusRequester? = null,
 ) {
     val scroll = rememberScrollState()
-    val rows = rememberLazyListState()
     val requesters = remember { mutableStateMapOf<LiveTvGuideFocusTarget, FocusRequester>() }
     val remoteScope = rememberCoroutineScope()
     val remoteTune = LocalRemoteLiveTune.current
@@ -534,7 +535,7 @@ fun LiveTvGuideGrid(
 
     val type = LiveTvTypography.current()
     Column(modifier) {
-        if (encore && paging != null) EncoreGuidePaging(paging, showsNow = layout.nowX != null, day = slots.firstOrNull(), focus = pagingFocus, onUp = onToolbarBoundary, onDown = { pending = focused })
+        if (encore && paging != null) EncoreGuidePaging(paging, showsNow = layout.nowX != null, day = slots.firstOrNull(), focus = pagingFocus, onUp = onToolbarBoundary, onDown = { pending = focused ?: LiveTvGuideReducer.guideArrival(layout, null, null, playingChannelId) })
         // 24 dp, not 17: `TvTextButton(compact = true)` has a 24 dp minimum
         // and 5 dp of vertical padding, so a 17 dp parent clipped the chips.
         Row(Modifier.heightIn(min = 24.dp), verticalAlignment = if (encore) androidx.compose.ui.Alignment.CenterVertically else androidx.compose.ui.Alignment.Top) {
@@ -673,7 +674,7 @@ fun LiveTvGuideGrid(
                                         receiveFocus(emptyTarget, row.channel)
                                     }
                                     .liveTvGuideNavigation(dpadNavigation, ::move)
-                            val nothing = if (row.channel.watchable) "No programme information · Watch live"
+                            val nothing = row.note ?: if (row.channel.watchable) "No programme information · Watch live"
                                 else "Protected channel · unavailable"
                             if (encore) EncoreGuideTile(
                                 0.dp, dimensions.slotWidth * slots.size, dimensions, nothing, LiveTvTileStyle(LiveTvTileFill.Upcoming, dimmed = true, watching = playingChannelId == row.channel.id),
@@ -693,7 +694,7 @@ fun LiveTvGuideGrid(
             }
         }
         }
-        if (television) tv.plurx.app.ui.ClearOfEdge(list) else list()
+        if (television) tv.plurx.app.ui.ClearOfEdge(content = list) else list()
         layout.nowX?.let { x ->
             val offset = dimensions.channelColumnWidth + x.dp - scroll.value.dp
             if (offset >= dimensions.channelColumnWidth) {

@@ -172,7 +172,6 @@ async fn publish_text<T: QueueSql>(
         model_id,
         model_sha256,
         adapter_contract,
-        engine_sha256,
         ..
     }
     | JobPayload::SubtitleTextTranslateArtifact {
@@ -185,7 +184,6 @@ async fn publish_text<T: QueueSql>(
         model_id,
         model_sha256,
         adapter_contract,
-        engine_sha256,
         ..
     }) = &input.source
     else {
@@ -196,6 +194,8 @@ async fn publish_text<T: QueueSql>(
         .text_translation
         .as_ref()
         .ok_or_else(|| StoreError::Task("missing text translation provenance".into()))?;
+    // The engine is not compared: it names the build that finished the track,
+    // which after an upgrade is not the one that queued the job.
     if input.now_ms < 0
         || input.caption.transcription.is_some()
         || input.caption.source_size != *source_size
@@ -208,7 +208,6 @@ async fn publish_text<T: QueueSql>(
         || origin.model_id != *model_id
         || origin.model_sha256 != *model_sha256
         || origin.adapter_contract != *adapter_contract
-        || origin.engine_sha256 != *engine_sha256
         || input.caption.language != *target_language
     {
         return Err(StoreError::Task(
