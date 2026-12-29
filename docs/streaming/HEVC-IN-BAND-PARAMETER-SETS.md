@@ -100,7 +100,12 @@ failure is classed by what stopped it:
   an ordinary film: each seek discarded a 4 MiB window that had been charged
   whole. Replaying the seven samples on five production films cost 128 to
   147 MiB that way; the two replayed again with the bounded read-ahead now
-  used cost about 23 MiB each. The index request's identity advances with the
+  used cost about 23 MiB each. Until 2026-12-28 that bounded only the server's
+  half: ffmpeg's receive buffer was the kernel's to size, and on Linux a child
+  too busy to read left 2.4 to 6.4 MB in it at each of about 28 seeks. Samples
+  now also ask for a 256 KiB receive buffer (`-recv_buffer_size`), so a
+  connection costs at most 2 MiB however busy the host is.
+  The index request's identity advances with the
   reader, because a finished request blocks another of the same identity.
   An `inconclusive` record now names the reader that could not conclude
   (`reader`); one from an older reader reads as absent, so only those files
@@ -131,7 +136,8 @@ failure is classed by what stopped it:
   `Ready` for another node's request always means a record answers it. A held read
   refused at the input's sealed ceiling, or failed by the storage (EIO, a
   short object), is the revision's: the same reads fail the same way. (The
-  ceiling counts read-ahead, which follows contention, so a revision near it
+  ceiling counts read-ahead, which follows contention up to the bound above,
+  so a revision near it
   may spend it on one run and not another; that costs one of the bounded
   attempts, not a wrong verdict.) A start remembers the revision in its
   process (`TRANSIENT_AT_START`, keyed on file, size and mtime, with no
