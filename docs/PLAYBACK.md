@@ -7,9 +7,7 @@ doc is the **end-to-end map**: every path a file can take from "press Play" to
 pixels, the choice made at each fork, and *why*. If a delivery path isn't drawn
 here, the player doesn't use it.
 
-The whole thing is built around one belief, stated in ARCHITECTURE and worth
-repeating because every fork below inherits it: **the server's best move is to
-send the file untouched.** Transcoding is the last resort, not the default —
+As ARCHITECTURE explains, **the server's best move is to send the file untouched.** Transcoding is the last resort, not the default —
 and the player says so out loud in `/decision`.
 
 ## What Cinema does today, in short

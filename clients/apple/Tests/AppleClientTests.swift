@@ -8927,10 +8927,10 @@ final class AppleClientTests: XCTestCase {
             var fields = try XCTUnwrap(sink["evidence"] as? [String: Any], codec)
             let ceiling = ["ac3": 6, "flac": 8, "mp3": 2, "pcm_s24le": 16][codec]
             XCTAssertEqual(fields.removeValue(forKey: "decode_max_channels") as? Int, ceiling, codec)
-            // The tvOS build's FLAC receipt layouts (caps.rs requires a
+            // Both platforms declare the FLAC receipt layouts (caps.rs requires a
             // decoded flac or alac sink for them); nothing else declares one.
             XCTAssertEqual(fields.removeValue(forKey: "lossless_encode_layouts") as? [String],
-                           codec == "flac" && Caps.isTVOS ? ["5.1(side)", "7.1"] : nil, codec)
+                           codec == "flac" ? ["5.1(side)", "7.1"] : nil, codec)
             // caps.rs requires a decoded pcm_s24le sink of 12+ channels.
             XCTAssertEqual(fields.removeValue(forKey: "object_render_layouts") as? [String],
                            codec == "pcm_s24le" ? ["7.1.4"] : nil, codec)

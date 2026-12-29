@@ -505,6 +505,25 @@ class OperationsContractCase(unittest.TestCase):
             script.index("page.wait_for_timeout(settle_ms)"),
         )
 
+    def test_ui_baseline_device_poll_is_stable_without_masking_extra_sign_ins(self):
+        contract = runpy.run_path(
+            str(ROOT / "scripts/ui-baseline"), run_name="ui_baseline_device_contract"
+        )
+        path = contract["api_path"]
+        counted = contract["counted_api_calls"]
+        create = "POST /api/v1/auth/device-sign-ins"
+        nearby = "GET /api/v1/auth/device-sign-ins/nearby"
+        poll = "POST /api/v1/auth/device-sign-ins/<id>/poll"
+        first = "/api/v1/auth/device-sign-ins/42a557a3-6672-455d-aa1f-86587b34b399/poll"
+        second = "/api/v1/auth/device-sign-ins/d25579a2-d17c-4267-836e-8272e67acb6a/poll"
+        self.assertEqual("POST " + path(first), poll)
+        self.assertEqual(path(first), path(second))
+        self.assertEqual(path(first.replace("/poll", "/claim")), first.replace("/poll", "/claim"))
+        self.assertEqual(counted("auth", {}, [create, poll]), {create: 1, poll: 1})
+        self.assertEqual(counted("auth", {}, [create, create, poll, poll]), {create: 2, poll: 1})
+        self.assertEqual(counted("auth", {}, [create]), {create: 1})
+        self.assertEqual(counted("home", {}, [nearby, nearby]), {nearby: 2})
+
     def test_ui_baseline_preserves_exact_periodic_route_request_counts(self):
         contract = runpy.run_path(
             str(ROOT / "scripts/ui-baseline"), run_name="ui_baseline_request_contract"
