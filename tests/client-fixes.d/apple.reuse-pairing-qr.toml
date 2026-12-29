@@ -1,0 +1,8 @@
+# Polling the same challenge used to redraw the full bitmap each time.
+[[fixes]]
+id = "apple.reuse-pairing-qr"
+commits = ["27458079b1659f914dd52c40d60881e3f4a7f65f"]
+source = "clients/apple/Sources/QRCodeImage.swift"
+source_anchor = 'if let image = images.object(forKey: payload as NSString) { return image }'
+test = "clients/apple/Tests/RemoteReceiverTests.swift"
+test_anchor = 'XCTAssertTrue(image === RemotePairingQR.image(instance: "server-a", challenge: challenge))'
