@@ -490,7 +490,7 @@ It checks both the daemon's explicit FFmpeg/ffprobe paths and bare shell resolut
 a host's installed FFmpeg is never used as release-readiness evidence.
 
 The nightly `ffmpeg8-pacing` job remains a separate capability contract on
-Ubuntu 26.04's distro ffmpeg 8. The light VM pulls an exact amd64 copy of
+Ubuntu 26.04's distro ffmpeg 8. The heavy VM pulls an exact amd64 copy of
 `docker.io/library/ubuntu:26.04` from the fleet registry. To refresh it, mirror
 the linux/amd64 manifest with its digest preserved and verify the copy before
 changing the workflow pin. The job checks the distribution and architecture

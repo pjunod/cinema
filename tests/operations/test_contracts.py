@@ -5509,7 +5509,7 @@ assert.equal(context.ACT_TIMER, null);
                     path == ".forgejo/workflows/validation-nightly.yml"
                     and name == "ffmpeg8-pacing"
                 ):
-                    expected = light
+                    expected = heavy
                 elif "uses: ./.github/actions/ffmpeg" in block:
                     expected = ffmpeg6
                 self.assertEqual(expected, runs_on.group(0), f"{path}:{name}")
@@ -6051,9 +6051,6 @@ assert.equal(context.ACT_TIMER, null);
             # The drift report needs a Docker daemon and buildx; it stays on
             # the runner until the VM class with Docker exists.
             (".forgejo/workflows/rust-audit.yml", "base_image_drift"),
-            # Asserts the distribution FFmpeg 8 of ubuntu:26.04, in that
-            # container; the image carries the Jellyfin build instead.
-            (".forgejo/workflows/validation-nightly.yml", "ffmpeg8-pacing"),
         }
 
         def label_sets(where: str, block: str) -> list[tuple[str, ...]]:
@@ -6097,21 +6094,6 @@ assert.equal(context.ACT_TIMER, null);
                     # A matrix or reordered selector would hide the job from
                     # the rest of this test's reader.
                     self.assertIn("    runs-on: [" + ", ".join(expected_labels) + "]\n", header)
-                    if where == ".forgejo/workflows/validation-nightly.yml:ffmpeg8-pacing":
-                        self.assertEqual(selected, [light])
-                        self.assertRegex(header, r"/noirr/plurx-ubuntu@sha256:[0-9a-f]{64}\n")
-                        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096", header)
-                        self.assertIn("        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}", header)
-                        self.assertIn('          major: "8"', block)
-                        bootstrap = block.split("actions/checkout@", 1)[0]
-                        self.assertIn("nodejs", bootstrap)
-                        self.assertIn("node --version", bootstrap)
-                        self.assertIn("rustup", bootstrap)
-                        self.assertIn('tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"]', block)
-                        self.assertIn('rustup toolchain install --profile minimal --no-self-update "$channel"', block)
-                        self.assertIn("cargo test --locked -p plurxd-media-core --features cluster --lib", block)
-                        self.assertIn("ffmpeg::tests::nightly_runner_has_ffmpeg_readrate", block)
-                        self.assertIn("-- --exact --ignored --nocapture", block)
                     if (relative, name) in outside:
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")
@@ -6562,6 +6544,23 @@ assert.equal(context.ACT_TIMER, null);
         windows = read(".github/actions/windows-cross/action.yml")
         self.assertIn("if: inputs.compile-workspace != 'false'", windows)
         self.assertIn('default: "true"', windows)
+
+    def test_vm_exercises_the_distribution_ffmpeg8_readrate_contract(self):
+        block = workflow_job_blocks(".forgejo/workflows/validation-nightly.yml")["ffmpeg8-pacing"]
+        header = block.split("    steps:", 1)[0]
+        self.assertIn("    runs-on: [ci-fleet-plurx-heavy-v1]", header)
+        self.assertRegex(header, r"/noirr/plurx-ubuntu@sha256:[0-9a-f]{64}\n")
+        self.assertIn("        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}", header)
+        self.assertIn('          major: "8"', block)
+        bootstrap = block.split("actions/checkout@", 1)[0]
+        self.assertIn("nodejs", bootstrap)
+        self.assertIn("node --version", bootstrap)
+        self.assertIn("rustup", bootstrap)
+        self.assertIn('tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"]', block)
+        self.assertIn('rustup toolchain install --profile minimal --no-self-update "$channel"', block)
+        self.assertIn("cargo test --locked -p plurxd-media-core --features cluster --lib", block)
+        self.assertIn("ffmpeg::tests::nightly_runner_has_ffmpeg_readrate", block)
+        self.assertIn("-- --exact --ignored --nocapture", block)
 
     def test_every_ffmpeg_lane_pins_the_build_it_asserts_against(self):
         # An unpinned `apt-get install -y ffmpeg` on `ubuntu-latest` made the
