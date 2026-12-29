@@ -510,14 +510,14 @@ class SharedTitlePageTest {
         awaits("Resume")
         val before = vm.sharedWatchChanges.value
         rig.press(Key.Enter)
-        awaits("Juniper couldn't start this")
+        awaits("Juniper did not start this title")
         assertTrue(rig.shows("Try again carries on from 52:00."))
         assertEquals("Try again", rig.focused)
         sessions.clear()
         rig.press(Key.DirectionCenter)
         until("it asks again") { sessions.isNotEmpty() }
         assertEquals("from the same place", 3_120.0, sessions.first(), 0.0)
-        until("and says so again") { rig.shows("Juniper couldn't start this") && rig.focused == "Try again" }
+        until("and says so again") { rig.shows("Juniper did not start this title") && rig.focused == "Try again" }
         rig.press(Key.DirectionRight); rig.press(Key.DirectionCenter)
         awaits("Start over")
         assertEquals("Resume", rig.focused)
