@@ -51,6 +51,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
+#[cfg(all(target_os = "linux", test))]
+pub(crate) use worker::fixtures::CommitFault;
 #[cfg(target_os = "linux")]
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};

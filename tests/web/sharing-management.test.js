@@ -1,7 +1,7 @@
 "use strict";
 const fs=require("node:fs"),vm=require("node:vm"),assert=require("node:assert/strict"),{test}=require("node:test");
 const source=fs.readFileSync("crates/plurxd/src/web/pages/sharing-management.js","utf8"),catalogue=fs.readFileSync("crates/plurxd/src/web/pages/shared-libraries.js","utf8");
-const qrSource=fs.readFileSync("crates/plurxd/src/web/pages/sharing-qr.js","utf8"),encoder=fs.readFileSync("crates/plurxd/src/web/vendor/qrcodegen.js","utf8"),decoder=fs.readFileSync("crates/plurxd/src/web/vendor/jsQR.js","utf8");
+const qrSource=fs.readFileSync("crates/plurxd/src/web/pages/qr-code.js","utf8")+"\n"+fs.readFileSync("crates/plurxd/src/web/pages/sharing-qr.js","utf8"),encoder=fs.readFileSync("crates/plurxd/src/web/vendor/qrcodegen.js","utf8"),decoder=fs.readFileSync("crates/plurxd/src/web/vendor/jsQR.js","utf8");
 const id="11111111-1111-4111-8111-111111111111",server="22222222-2222-4222-8222-222222222222",epoch="33333333-3333-4333-8333-333333333333",claim="44444444-4444-4444-8444-444444444444",grant="55555555-5555-4555-8555-555555555555",large=9007199254740993n;
 const endpoint={ipv4:"100.127.255.254",ipv6:"fd7a:115c:a1e0::1",ts_fqdn:"source.private.ts.net",port:8443n,spki_sha256:"a".repeat(64)};
 function imported(){return {import:{id,source_server_id:server,catalogue_epoch:epoch,claim_id:claim,remote_grant_id:grant,source_name:"Source",state:"active",assignment_generation:large,lifecycle_generation:large,endpoint_generation:large,endpoints:[{...endpoint}]},pairing_code:"0123456789abcdef"};}
@@ -14,7 +14,7 @@ function harness(fetcher=async()=>reply({updated:true})){
   SETTINGS_DATA:{},SETTINGS_LOADED:new Set(),readAfterRequest:()=>({index:"",generation:1,epoch:0}),observeReadAfter(){},forgetReadAfter(){},clearLocalSession(){c.AUTH_GENERATION++;c.TOKEN=null;},
   esc:v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),setHead:()=>"",setCard:v=>v,cardHead:()=>"",document:{getElementById(id){return id==="sharing-connection"?connectionElement:element;}},fetch:async(path,options)=>{requests.push({path,options});return fetcher(path,options,c);}});
  c.window=c;c.self=c;
- vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrOlder:sharingQROlder,qrIcon:sharingQRIconModules,clearInvitation:sharingClearInvitation,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
+ vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrOlder:sharingQROlder,qrIcon:cinemaQRIconModules,clearInvitation:sharingClearInvitation,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
  const data={settings:{sharing_enabled:true},sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},sharingInvitations:{invitations:[]},sharingStatus:{listener:"ready",node_id:"node-a"}};
  c.m.panel(data);return {c,m:c.m,requests,element,connectionElement,data};
 }
@@ -434,7 +434,7 @@ test("a created invitation shows the small branded code, offers the older one an
  h.c.document.createElement=()=>({style:{},getContext:()=>ctx,toDataURL:()=>"data:image/png;base64,cG5n"});
  const text=row.invitation.slice(0,2777),invitation=h.m.state().invitation={id,invitation:text,invitation_qr:row.qr};
  h.m.paint();assert.match(h.element.innerHTML,/class="sharing-qr-image packed" style="width:min\(100%,303px\)"/);assert.equal(arcs,1);assert.match(h.element.innerHTML,/Show the larger code/);
- h.m.qrOlder(true);assert.match(h.element.innerHTML,/class="sharing-qr-image" style="width:min\(100%,724px\)"/);assert.equal(arcs,1);assert.match(h.element.innerHTML,/Show the small code/);
+ h.m.qrOlder(true);assert.match(h.element.innerHTML,/class="sharing-qr-image" style="width:min\(100%,724px\)"/);assert.equal(arcs,2);assert.match(h.element.innerHTML,/Show the small code/);
  h.m.qrOlder(false);assert.match(h.element.innerHTML,/sharing-qr-image packed/);
  h.m.clearInvitation();assert.deepEqual([invitation.invitation,invitation.invitation_qr,invitation.qrImage],["","",""]);
  // No packed text, or one this page cannot read back: the invitation text is drawn as before.
@@ -442,7 +442,7 @@ test("a created invitation shows the small branded code, offers the older one an
 });
 test("a large invitation shows its dense QR code at four whole pixels a module",()=>{
  const h=harness();
- h.c.document.createElement=()=>({style:{},getContext:()=>({fillRect(){}}),toDataURL:()=>"data:image/png;base64,cG5n"});
+ h.c.document.createElement=()=>({style:{},getContext:()=>new Proxy({},{get:()=>()=>{},set:()=>true}),toDataURL:()=>"data:image/png;base64,cG5n"});
  for(const [length,width] of [[600,null],[2777,181*4],[2953,185*4]]){
   const prefix="cinema-connect-v1:",text=prefix+"a".repeat(length-prefix.length);h.m.state().invitation={id,invitation:text};
   h.m.paint();const shown=/<img class="sharing-qr-image"(?: style="width:min\(100%,(\d+)px\)")? src=/.exec(h.element.innerHTML);

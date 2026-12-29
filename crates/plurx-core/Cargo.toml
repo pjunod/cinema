@@ -76,6 +76,7 @@ rustls-webpki = { version = "0.103.13", default-features = false, features = ["r
 walkdir = { workspace = true }
 regex = { workspace = true }
 quick-xml = { workspace = true }
+qrcode = { workspace = true }
 zip = { workspace = true }
 # Select zip's already-used pure-Rust DEFLATE backend when plurx-core is
 # tested alone (plurxd also depends on flate2, but feature unification must not

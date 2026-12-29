@@ -94,8 +94,9 @@ The `ci` stage of `Dockerfile` is the definition. Its build asserts each row.
 | Offline packages | under `/opt/plurx-ci`: an npm cache with the TypeScript that `tools/web-types` locks, and the pinned NumPy wheel as a file (x86_64; NumPy itself is not installed). A Firecracker guest cannot download either. Changing either pin needs a new digest before a VM job can use it. |
 | Other | git, curl, jq, openssl, tar, xz, gzip, perl, procps, mkvmerge, dovi_tool, Chromium for Playwright |
 
-Not in it: cargo-audit (so `rust-audit.yml` stays on the host) and cargo-fuzz
-(the nightly fuzz jobs' existing step compiles it per run).
+Not in it: cargo-audit and cargo-fuzz. Each audit job in `rust-audit.yml` downloads the
+pinned cargo-audit release binary and checks its SHA-256; the nightly fuzz
+jobs' existing step compiles cargo-fuzz per run.
 
 ## Publishing a new digest
 
@@ -146,7 +147,7 @@ neither group.
 | Job | Why |
 |---|---|
 | `media-runtime-public.yml` `copy` | Its subject is the runner host's Docker daemon (registry copy). A job container is given no daemon socket. |
-| `rust-audit.yml` `workspace`, `fuzz`, `scheduled` | `cargo audit`; the image has no cargo-audit. |
+| `rust-audit.yml` `base_image_drift` | The drift report needs a Docker daemon and buildx; it stays on the runner until the VM class with Docker exists. |
 | `ci-image.yml` probe job | It runs the image that workflow has just published, before any lane pins it. |
 | `validation-nightly.yml` `ffmpeg8-pacing` | Already in a container, `ubuntu:26.04`, because it asserts that distribution's FFmpeg 8 ([VALIDATION.md](../VALIDATION.md)). |
 

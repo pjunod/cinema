@@ -8847,15 +8847,15 @@ final class AppleClientTests: XCTestCase {
         for sink in receiver {
             XCTAssertEqual(sink.evidence,
                            AudioSinkEvidence(decode: true, offload: false, passthrough: false,
-                                             objects: false, decodeMaxChannels: ceilings[sink.codec]),
+                                             objects: false, decodeMaxChannels: ceilings[sink.codec],
+                                             losslessEncodeLayouts: sink.codec == "flac" ? ["5.1(side)", "7.1"] : nil),
                            sink.codec)
             XCTAssertFalse(sink.passthrough, sink.codec)
             XCTAssertEqual(sink.passthrough, sink.evidence?.passthrough, sink.codec)
         }
 
-        // Only the tvOS build, whose AVPlayer has the device receipt, declares
-        // the server's lossless FLAC re-encode tested, and only at the two
-        // layouts the receipt covers; no other codec declares one.
+        // Every build declares the server's lossless FLAC re-encode tested,
+        // only at the two layouts the receipts cover; no other codec does.
         let tv = Caps.audioSinks(route: AudioRouteFacts(outputChannels: 8, port: hdmi), tvOS: true)
         XCTAssertEqual(tv.filter { $0.evidence?.losslessEncodeLayouts != nil }.map(\.codec), ["flac"])
         XCTAssertEqual(tv.first { $0.codec == "flac" }?.evidence?.losslessEncodeLayouts, ["5.1(side)", "7.1"])
@@ -8891,6 +8891,8 @@ final class AppleClientTests: XCTestCase {
             for sink in route {
                 XCTAssertEqual(sink.evidence?.decodeMaxChannels, ceilings[sink.codec], sink.codec)
             }
+            // The player folds the lossless surround sound to this output itself.
+            XCTAssertEqual(route.first { $0.codec == "flac" }?.evidence?.losslessEncodeLayouts, ["5.1(side)", "7.1"])
             XCTAssertTrue(route.allSatisfy { $0.maxChannels == 2 && !$0.passthrough }, "\(channels)")
         }
         XCTAssertEqual(

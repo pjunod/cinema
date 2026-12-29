@@ -869,6 +869,7 @@ pub(super) async fn spawn_copy_reader_owner(
                 media_sequence: takeover.media_sequence,
                 owner_epoch: takeover.owner_epoch,
             });
+        let from_film_start = session.start_seconds == 0.0;
         // The clock the command was built for, which captions are cut against.
         let film_zero_seconds = session
             .frozen_presentation
@@ -928,6 +929,7 @@ pub(super) async fn spawn_copy_reader_owner(
                 copyseg::Limits::default(),
                 &source,
                 video,
+                from_film_start,
                 grants,
                 Some(worker_measurement),
                 retained,
