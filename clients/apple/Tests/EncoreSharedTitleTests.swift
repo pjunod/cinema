@@ -50,6 +50,8 @@ final class EncoreSharedTitleTests: XCTestCase {
     private var delivery = "available"
     private var watches: [Int: [String: Any]] = [:]
     private var status = 200
+    /// While set, an answer waits for it: the page stays busy as long as the test likes.
+    private var hold: DispatchSemaphore?
     /// What the server names an episode's series on its own answer; older ones send nothing.
     private var seriesName: String?
     private var pictures: [String: Data] = [:]
@@ -67,7 +69,8 @@ final class EncoreSharedTitleTests: XCTestCase {
         let names = ["night", "tide"] + (0..<8).map { "tone-\($0)" }
         for (index, name) in names.enumerated() { pictures[Self.letters[index]] = Self.picture(name) }
         SharedTitleHTTP.lock.withLock { SharedTitleHTTP.asked = [] }
-        SharedTitleHTTP.respond = { [weak self] request in try self?.answer(request) ?? (404, "application/json", Data("{}".utf8)) }
+        hold = nil
+        SharedTitleHTTP.respond = { [weak self] request in self?.hold?.wait(); return try self?.answer(request) ?? (404, "application/json", Data("{}".utf8)) }
     }
 
     override func tearDown() async throws {
@@ -284,6 +287,14 @@ final class EncoreSharedTitleTests: XCTestCase {
         controls(screen)[key]?.activate()
     }
 
+    /// Presses Try again and sees the page ask again, so a press that went
+    /// nowhere is not mistaken for a server that is slow to answer.
+    private func tryAgain(on screen: Screen) async throws {
+        let before = SharedTitleHTTP.requests.count
+        try await press("detail:retry", on: screen)
+        try await wait("Try again asks the server again") { SharedTitleHTTP.requests.count > before }
+    }
+
     private func snapshot(_ screen: Screen, _ name: String) throws {
         guard let directory = ProcessInfo.processInfo.environment["ENCORE_SNAPSHOT_DIR"], !directory.isEmpty else { return }
         let image = UIGraphicsImageRenderer(bounds: screen.window.bounds).image { _ in
@@ -367,7 +378,7 @@ final class EncoreSharedTitleTests: XCTestCase {
         XCTAssertTrue(keys.isSuperset(of: ["detail:watched", "detail:more"]))
         XCTAssertTrue(keys.isDisjoint(with: ["detail:play", "detail:start-over", "detail:selection"]), "\(keys.sorted())")
         delivery = "available"
-        controls(screen)["detail:retry"]?.activate()
+        try await tryAgain(on: screen)
         try await wait("It plays once its server can") { self.controls(screen)["detail:play"] != nil }
     }
 
@@ -381,8 +392,33 @@ final class EncoreSharedTitleTests: XCTestCase {
         try snapshot(screen, "shared-title-offline-card")
         XCTAssertEqual(Set(controls(screen).keys).intersection(["detail:more", "detail:watched", "detail:play"]), ["detail:more"])
         status = 200
-        controls(screen)["detail:retry"]?.activate()
+        try await tryAgain(on: screen)
         try await wait("It returns by itself") { self.controls(screen)["detail:play"] != nil }
+    }
+
+    /// The companion remote keeps the action it was given when the button was
+    /// last registered, which may have been while the page was reloading.
+    func testTryAgainHeldFromABusyPageStillAsksOnceThePageIsReady() async throws {
+        let title = try await SharedLibraryClient(testTransport: SharedTitleHTTP.session).page(films.identity).items[0]
+        XCTAssertNotNil(SharedItems.shared.item(title, in: films))
+        status = 503
+        let screen = try show(7, in: films)
+        try await wait("The page offers another try") { self.controls(screen)["detail:retry"] != nil }
+        try await settle(1)
+        let answer = DispatchSemaphore(value: 0)
+        hold = answer
+        try await tryAgain(on: screen)
+        try await settle(0.5)
+        let held = try XCTUnwrap(controls(screen)["detail:retry"], "The button stays while it is busy")
+        let asked = SharedTitleHTTP.requests.count
+        held.activate()
+        try await settle(0.3)
+        XCTAssertEqual(SharedTitleHTTP.requests.count, asked, "A busy page asks once")
+        hold = nil
+        answer.signal()
+        try await settle(1)
+        held.activate()
+        try await wait("The held action asks again") { SharedTitleHTTP.requests.count > asked }
     }
 
     func testAnUnreachableTitleOpenedColdIsAMessage() async throws {

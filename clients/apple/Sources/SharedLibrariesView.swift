@@ -1224,7 +1224,10 @@ struct SharedLibraryDetailView: View {
                               remotePreplay = false
                               Task { await play(start) }
                           },
-                          reload: { quiet in Task { await load(quiet: quiet) } })
+                          reload: { quiet in
+                              guard quiet || (!loading && !preparingRemote) else { return }
+                              Task { await load(quiet: quiet) }
+                          })
     }
 
     private var standardPage: some View {

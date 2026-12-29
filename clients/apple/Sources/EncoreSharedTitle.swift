@@ -429,7 +429,9 @@ struct EncoreSharedTitle: View {
             marking = false
         }
     }
-    private func retry() { if !busy { reload(false) } }
+    /// Whether the page is busy is its owner's to say when this runs: the
+    /// companion remote may hold this action from an earlier drawing.
+    private func retry() { reload(false) }
 
     private var primary: String? {
         guard let title else { return nil }
