@@ -7611,6 +7611,76 @@ test("the browser claims its output's channels for the codecs it decodes, never 
   assert.deepEqual(unknown.map((sink) => sink.max_channels), [2, 2], "unknown output stays stereo");
 });
 
+test("only a qualified Safari claims the lossless encode, and only on an HLS engine", () => {
+  const build = (userAgent, maxTouchPoints = 0) => new Function("navigator", [
+    shippedSource("browserLosslessLayouts"), shippedSource("browserAudioSinks"),
+    "return (transport, codecs='aac,flac,eac3') => browserAudioSinks(codecs, 8, transport);",
+  ].join("\n"))({ userAgent, maxTouchPoints });
+  const mac = v => `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/${v} Safari/605.1.15`;
+  const declared = sinks => sinks.filter(s => s.evidence.lossless_encode_layouts)
+    .map(s => [s.codec, s.max_channels, s.evidence.lossless_encode_layouts]);
+  const layouts = [["flac", 8, ["5.1(side)", "7.1"]]];
+  for (const version of ["27.3", "27.3.1", "27.10", "28.0"]) {
+    for (const transport of ["native", "hlsjs"]) {
+      assert.deepEqual(declared(build(mac(version))(transport)), layouts, `${version} ${transport}`);
+    }
+    for (const transport of [undefined, null, "progressive"]) {
+      assert.deepEqual(declared(build(mac(version))(transport)), [], "progressive playback has no receipt");
+    }
+  }
+  assert.deepEqual(declared(build(mac("27.2"))("native")), [], "older than the receipt");
+  assert.deepEqual(declared(build(mac("27.3"), 5)("native")), [], "an iPad has no receipt");
+  assert.deepEqual(declared(build(mac("27.3"))("native", "aac,eac3")), [], "no FLAC decoder, no claim");
+  const chrome = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
+  assert.deepEqual(declared(build(chrome)("hlsjs")), [], "Chrome has no receipt");
+  const safari = build(mac("27.3"));
+  assert.equal(policy.audioRouteChanged(safari("native"), safari("hlsjs")), false);
+  assert.equal(policy.audioRouteChanged(safari("native"), safari(null)), true, "the server reads the layouts");
+});
+
+asyncTest("Safari's create sends the lossless layouts and the installed claim does not reopen", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  for (const [codec, transport] of [["hevc", "native"], ["h264", "hlsjs"]]) {
+    const player = { method: "remux", copyHls: true, source: { video_codec: codec }, capsSnapshot: USABLE_CAPS_DOCUMENT };
+    const changes = [];
+    const h = new PlaybackContextFunction("PLAYER", "PlaybackPolicy", "navigator", "changes", [
+      'const PLAYBACK_ID="play", SERVER={}, PLAY_CAPS={acodec:"aac"}, PLAY_OPEN_GATE={current:()=>true};',
+      'const window={MediaSource:{isTypeSupported:t=>/fLaC|ec-3/.test(t)}};',
+      'const document={createElement:()=>({canPlayType:t=>/flac|ec-3/.test(t)?"probably":""})};',
+      'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";}',
+      'function browserOutputChannelsCached(){return 8;} function qualityForce(){return "auto";}',
+      'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+      'async function api(url, {body}){return {body};}',
+      'async function requestPlaybackMediaChange(p,change){changes.push(change);return true;}',
+      'async function openContinuousQualitySession(){return null;}',
+      ...["browserAudioCodecs","browserLosslessLayouts","browserAudioSinks","capsDocumentIsUsable","openSession","checkAudioRoute"].map(shippedSource),
+      'return {openSession, checkAudioRoute};',
+    ].join("\n"))(player, policy, navigator, changes);
+    const response = await h.openSession(7, { copy: true });
+    assert.equal(response.body.transport, transport);
+    const flac = response.body.caps.audio_sinks.find(sink => sink.codec === "flac");
+    assert.deepEqual(flac.evidence.lossless_encode_layouts, ["5.1(side)", "7.1"], `${transport} create`);
+    // What attaching the response installs (directed-change.js).
+    player.capsSnapshot = { ...player.capsSnapshot, ...player.sessionAudioClaims.get(response) };
+    player.sessionId = "s1";
+    assert.equal(await h.checkAudioRoute(player), false);
+    assert.equal(changes.length, 0, "the check compares the claim for the same engine");
+  }
+});
+
+test("MSE FLAC is found under the sample entry spelling Safari uses", () => {
+  const video = { createElement: () => ({ canPlayType: () => "" }) };
+  const only = spelling => ({ MediaSource: { isTypeSupported: type => type.includes("avc1") ? type.includes(`,${spelling}"`) : type.includes(`"${spelling}"`) } });
+  const at = SHIPPED_UI.indexOf("const MSE_VIDEO"), end = SHIPPED_UI.indexOf("// Which ladder describes THIS source.", at);
+  for (const spelling of ["fLaC", "flac"]) {
+    const h = new Function("window", "document", [SHIPPED_UI.slice(at, end), shippedSource("mseCodecKey"),
+      shippedSource("mseCanTake"), shippedSource("browserAudioCodecs"), "return {browserAudioCodecs, mseCanTake};"].join("\n"))(only(spelling), video);
+    assert.equal(h.browserAudioCodecs("hlsjs"), "aac,mp3,flac");
+    assert.equal(h.mseCanTake("h264", "flac", 8), true);
+    assert.equal(h.mseCanTake("h264", "aac", 8), false);
+  }
+});
+
 test("direct and progressive claims exclude MSE-only audio and retain native files", () => {
   const build = new Function("window", "document", [
     "function displayIsHdr(){return false;}",

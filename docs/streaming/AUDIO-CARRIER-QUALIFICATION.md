@@ -2,8 +2,9 @@
 
 **Status:** open. Qualified so far: encoded FLAC 7.1 and side 5.1 at 48 kHz on the
 muxed remux and its rolling copy fallback for AVPlayer on tvOS (receipts
-below, effort E-292F8E56AD). Only the
-tvOS build declares it, so no other player receives it.
+below, effort E-292F8E56AD), and for WebKit on macOS. Only
+the tvOS build and the web player in Safari on macOS declare it, so no other
+player receives it.
 
 Effort E-7C1CCB6AAD, brief
 [AUDIO-TRANSPORT-PARITY-PLAN.md](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1.
@@ -102,7 +103,7 @@ MSE, mpv/libavformat (version).
 | encoded VOD companion | AAC-LC at 44.1 and 48 kHz, AC-3 and E-AC-3 at 48 kHz | audio-only | brief 3.1, encoded VOD | existing split writer, player receipts pending |
 | encoded VOD companion | other codecs | audio-only | brief 3.1, encoded VOD | needs a qualified writer |
 | muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at a verified speaker layout | standard 7.1 refused, see below |
-| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; progressive and other players not run |
+| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | 7.1 and 5.1(side) at 48 kHz qualified on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build; also WebKit on macOS 27.3.1 (receipt below), declared by the web player in Safari; progressive and other players not run |
 | muxed remux | object render, `pcm_s24le` 7.1.4 (`ipcm`) | muxed HLS | TrueHD Atmos heights on a 12+ channel route (plan 3.2, rank 2b) | 48 kHz on AVPlayer tvOS 27, muxed HLS (receipt below), declared by the tvOS build only; other players, 9.1.6 and E-AC-3 JOC sources not run |
 
 **Who meets the open copy cells (2026-12-27).** A session that copies the
@@ -156,16 +157,18 @@ only when both hold:
   decoded `flac` or `alac` sink, with names from the rank's own layout list.
 
 A client that decodes FLAC but declares nothing keeps the lossy ladder, so a
-cell's receipt never extends to a player it did not cover. Today only the
-Apple tvOS build declares a layout, `5.1(side)` and `7.1` on FLAC (receipt
-below). iOS, Android, web and the Linux player declare none. Media pool
+cell's receipt never extends to a player it did not cover. Today the Apple
+tvOS build and the web player in Safari 27.3 or later on macOS declare
+`5.1(side)` and `7.1` on FLAC (receipts below). iOS, Android, other browsers
+and the Linux player declare none. Media pool
 protocol 29 carries the field (`media_pool.rs`, with its rollback note).
 
 The cells name the muxed remux, which both the HLS muxed copy and the
 progressive `stream.mp4` use. The tvOS client sends its claim only with HLS
 session requests and decisions, never on `stream.mp4`, and a request
 without a claim never reaches the lossless rank. Its declaration therefore
-covers exactly the HLS route the receipt ran on. A client that declares a
+covers exactly the HLS route the receipt ran on. The web player likewise adds
+its layouts only to an HLS create, for native HLS and hls.js. A client that declares a
 layout and also requests progressive audio with its claim needs its own
 progressive receipt first.
 
@@ -208,6 +211,43 @@ Effort E-292F8E56AD. Cells `(MuxedRemux, flac, 7.1, 48000)` and
   The split audio rendition, other players, and FLAC above 8
   channels (impossible) remain unqualified.
 - **Result:** pass.
+
+### Receipt: encoded FLAC in WebKit on macOS (2026-12-28)
+
+Effort E-7C1CCB6AAD. The web player uses two engines in Safari: native HLS for
+HEVC and hls.js for H.264. Both were run.
+
+- **Player and output:** a `WKWebView` on macOS 27.3.1 (26C91), the system
+  WebKit that Safari 27.3.1 uses, with the vendored hls.js 1.6.19. The
+  output was a Studio Display, which reports 8 channels. Playback was muted.
+- **Sources (synthetic, 60 s, 1080p):** HEVC and H.264, each with FLAC 7.1 and
+  `5.1(side)`, 24-bit, 48 kHz, 4096-sample blocks, one tone per channel in turn.
+  FFmpeg 9.1's HLS muxer wrote the fMP4 segments, with the FLAC arguments the
+  server uses.
+- **Playback:** HEVC and H.264 on native HLS and H.264 on hls.js, at both
+  layouts (six runs). Each played 6 s at normal speed and did three seeks
+  (41.3 s, 9.7 s, 50.2 s), done in under 0.1 s. No errors.
+- **Channels:** WebKit's `decodeAudioData` and AVFoundation's `AVAssetReader`
+  each decoded 6 and 8 channels, with every tone on its own channel. The other
+  channels read zero in WebKit.
+- **Control:** the same film with 40-sample FLAC blocks fails with a media
+  error, so an unreadable soundtrack is not silently skipped on native HLS.
+- **Spelling:** WebKit's `MediaSource.isTypeSupported` refuses
+  `codecs="flac"` and accepts `codecs="fLaC"`. The player asks for both.
+- **Source FLAC on hls.js:** the spelling fix also lets the server copy a FLAC
+  source to Safari's hls.js route. 48 kHz mono, 44.1 kHz stereo, and 96 kHz
+  stereo and 7.1 played and seeked without errors. At 96 kHz the clock lost
+  about half a second at the start, then ran at full speed.
+- **Listener check:** in Safari, on a Studio Display XDR that reports eight
+  output channels, 12-second MP4 clips of FLAC 7.1 and 5.1(side) were heard
+  with sound in every channel pair: front, side and rear for 7.1; front, centre
+  and surround for 5.1. LFE was not in the clips, and this was a file, not HLS.
+- **Not covered:** HLS in the Safari application, segments from plurxd, the
+  rolling copy fallback (it keeps the muxed answer, so Safari can get FLAC
+  there too), long play, stereo outputs (they keep the lossy
+  answer), iPhone and iPad. An H.264 film with several audio tracks uses split
+  audio, which re-encodes to AAC and has no lossless form.
+- **Result:** pass for the player half.
 
 ### Receipt: encoded FLAC on the rolling copy fallback, AVPlayer tvOS (2026-12-26)
 
