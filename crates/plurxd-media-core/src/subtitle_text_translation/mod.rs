@@ -290,7 +290,7 @@ pub async fn workers(state: &TextWorker<'_>) -> Result<Vec<Value>, ApiError> {
         "unknown"
     };
     Ok(vec![
-        json!({"node_id":state.local.node_id,"label":state.local.server_name,"boot_id":state.local.models.boot_id,"model_id":MODEL_ID,"status":status,"reason":if ready{None}else{Some(if bundle.is_err(){"model_missing"}else{"model_unverified"})}}),
+        json!({"node_id":state.local.node_id,"label":state.local.node_name,"boot_id":state.local.models.boot_id,"model_id":MODEL_ID,"status":status,"reason":if ready{None}else{Some(if bundle.is_err(){"model_missing"}else{"model_unverified"})}}),
     ])
 }
 

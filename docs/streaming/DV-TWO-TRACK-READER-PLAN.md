@@ -188,6 +188,25 @@ All 18 in each carried Dolby Vision metadata. The parser reported Profile
 10 with compatibility ID 6 on AV1 and Profile 8 with compatibility ID 4
 on HLG. Client playback of both remains open.
 
+### AV1 Profile 10 fallback
+
+The Profile 10.6 sample below has a PQ base that an HDR10 decoder can use.
+On a server with the HEVC strip filter, the Android capability document
+admitted an AV1 remux and the planner reported that it removed Dolby Vision.
+The copy recipe only installs that filter for HEVC. The first 60 pictures of
+a plain AV1 copy all retained Dolby Vision metadata.
+
+Applying `dovi_rpu=strip=1` to the complete AV1 sample with FFmpeg 9.1
+left 115 of 379 Dolby Vision metadata units in the bitstream. A temporal
+unit can contain several pictures. Counting decoded pictures alone missed
+most of the surviving metadata.
+
+Automatic playback now re-encodes the compatible base for clients that
+cannot use the source profile. The output grade follows the existing client
+and server limits. A client that accepts the original can still copy it.
+This check covers the decision and the copy bytes. Native Profile 10 playback
+and selective removal of AV1 metadata remain open.
+
 ### Initial source probes
 
 FFprobe 9.1 probed all streams and stream groups on the public FATE fixtures

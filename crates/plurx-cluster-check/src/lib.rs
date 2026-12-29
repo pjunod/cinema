@@ -98,6 +98,7 @@ use production_serving_fence::ServingFence;
 
 mod cluster_activity;
 mod failure_drills;
+mod held_leader;
 mod named_runner;
 #[cfg(test)]
 mod storage_evidence;
@@ -365,6 +366,7 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             }
             run_leader_shutdown_under_write_load_case(CONCURRENT_FOLLOWER_LANES).await
         }
+        Some("held-leader") => held_leader::run(args.get(2).map(String::as_str)).await,
         Some("learner") => run_learner_membership_case().await.map(|_| ()),
         Some("proxy-fixture") => failure_drills::run_proxy_fixture_command().await,
         Some("singleton") => run_singleton_takeover_case().await,
@@ -912,6 +914,7 @@ async fn controller() -> Result<()> {
     println!("cluster-check: four-voter leader self-leave with one survivor down");
     run_degraded_four_voter_leader_self_leave_case().await?;
     run_leader_shutdown_cases().await?;
+    held_leader::run(None).await?;
     println!("cluster-check: rolling quorum-watermark stream compatibility");
     run_quorum_watermark_rolling_compatibility_case().await?;
     println!("cluster-check: P3a three-column watermark compatibility");
@@ -5612,7 +5615,7 @@ async fn wait_for_handoff_candidates(cluster: &mut ClusterProcesses, observer: u
                         && !node.removal_pending
                         && node.apply_lag_entries == Some(0)
                 });
-            if ready && status.nodes.len() == 3 {
+            if ready && status.nodes.len() == cluster.nodes.len() {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -5629,18 +5632,27 @@ async fn wait_for_handoff_candidates(cluster: &mut ClusterProcesses, observer: u
 async fn start_leader_shutdown_cluster(
     label: &str,
 ) -> Result<(ClusterProcesses, tempfile::TempDir, u64)> {
+    start_heartbeating_cluster(label, 3).await
+}
+
+async fn start_heartbeating_cluster(
+    label: &str,
+    voters: u64,
+) -> Result<(ClusterProcesses, tempfile::TempDir, u64)> {
     let executable = harness_executable()?;
     let root = tempfile::tempdir().with_context(|| format!("{label} data root"))?;
-    let (mut cluster, _) = start_cluster_with_port_retry(&executable, root.path(), 3).await?;
+    let (mut cluster, _) = start_cluster_with_port_retry(&executable, root.path(), voters).await?;
     cluster.request(1, Request::Bootstrap).await?.require_ok()?;
-    for node_id in 2..=3 {
+    for node_id in 2..=voters {
         cluster
             .request(node_id, Request::Open)
             .await?
             .require_ok()?;
     }
-    cluster.wait_for_voters(&[1, 2, 3]).await?;
-    for node_id in 1..=3 {
+    cluster
+        .wait_for_voters(&(1..=voters).collect::<Vec<_>>())
+        .await?;
+    for node_id in 1..=voters {
         cluster
             .request(node_id, Request::StartHeartbeatLoop)
             .await?
@@ -8604,6 +8616,17 @@ pub enum Request {
     /// own elections off and, if it leads, hand leadership to a caught-up
     /// survivor under the one bound. The process keeps serving afterwards.
     ShutdownHandoff,
+    /// One write to the write-load table; an error is an ordinary answer.
+    ProbeWrite {
+        writer: u64,
+        seq: i64,
+    },
+    /// Bound this voter's own database, so its storage refuses what grows it.
+    LimitDatabasePages {
+        pages: u32,
+    },
+    /// The committed entry this voter's storage refuses, if any.
+    HeldEntry,
     /// Start one writer on this voter that inserts `(writer, seq)` rows into
     /// `c2_handoff_load` back to back through the ordinary client write path,
     /// forwarding to the leader when this voter follows.
@@ -8848,6 +8871,10 @@ pub enum Response {
         outcome: String,
         successor: Option<u64>,
         elapsed_ms: u64,
+    },
+    HeldEntry {
+        index: Option<u64>,
+        held_ms: u64,
     },
     /// What one writer saw: writes acknowledged, writes that returned an
     /// error (with the first error), and the slowest acknowledged write.
@@ -11659,6 +11686,25 @@ async fn handle_request(
         Request::CountWriteLoad { writer } => Ok(Response::Count {
             count: write_load::count(client, writer).await?,
         }),
+        Request::ProbeWrite { writer, seq } => {
+            Ok(match write_load::probe(client, writer, seq).await {
+                Ok(()) => Response::Ok,
+                Err(_) => Response::Flag { value: false },
+            })
+        }
+        Request::LimitDatabasePages { pages } => {
+            client.validation_limit_local_db_pages(pages).await?;
+            Ok(Response::Ok)
+        }
+        Request::HeldEntry => {
+            let held = *client.local_db_held_entry()?.borrow();
+            Ok(Response::HeldEntry {
+                index: held.map(|held| held.index),
+                held_ms: held.map_or(0, |held| {
+                    u64::try_from(held.since.elapsed().as_millis()).unwrap_or(u64::MAX)
+                }),
+            })
+        }
         Request::ShutdownHandoff => {
             let started = Instant::now();
             let outcome = membership_ref(membership)?.handoff_for_shutdown().await;

@@ -22,6 +22,9 @@ enum EncoreTVDetailMetrics {
 
 struct EncoreTVDetailLayout<Actions: View, Selection: View, Notice: View, Rows: View>: View {
     let ancestors: [Item]
+    /// Where a title with no ancestors was found: `Libraries › Films`. Text
+    /// only, so Up from the actions stays on them.
+    var place: [String] = []
     /// False until the page has placed its first focus on Resume.
     let ancestorsTakeFocus: Bool
     let title: String
@@ -29,8 +32,12 @@ struct EncoreTVDetailLayout<Actions: View, Selection: View, Notice: View, Rows: 
     /// Episode, year and running time; the quality pills follow on the line.
     let metadata: String
     let pills: [String]
+    /// The other server a shared title comes from, after the pills.
+    var from: String?
     let synopsis: String?
     let progress: MarqueeProgress?
+    /// Why the title cannot play, where its progress would be.
+    var problem: EncoreTitleProblem?
     let artwork: String?
     @ViewBuilder let actions: Actions
     @ViewBuilder let selection: Selection
@@ -63,6 +70,17 @@ struct EncoreTVDetailLayout<Actions: View, Selection: View, Notice: View, Rows: 
                     .padding(.bottom, 4)
                     .focusSection()
                     .marqueeProbe("detail:breadcrumb")
+            } else if !place.isEmpty {
+                HStack(spacing: 14) {
+                    ForEach(Array(place.enumerated()), id: \.offset) { index, name in
+                        if index > 0 { Image(systemName: "chevron.right").font(.system(size: 18, weight: .semibold)).accessibilityHidden(true) }
+                        Text(name).lineLimit(1)
+                    }
+                }
+                .font(.system(size: MarqueeTVMetrics.secondary, weight: .medium))
+                .foregroundStyle(Palette.muted)
+                .padding(.bottom, 8)
+                .accessibilityElement(children: .combine)
             }
             DetailTitle(title: title, logo: logo, size: TitleLogoSize.television) {
                 Text(title)
@@ -80,9 +98,12 @@ struct EncoreTVDetailLayout<Actions: View, Selection: View, Notice: View, Rows: 
                         .lineLimit(1)
                 }
                 if !pills.isEmpty { MarqueePillRow(pills: pills) }
+                if let from { EncoreFrom(serverName: from) }
             }
             .padding(.top, 14)
-            if let progress {
+            if let problem {
+                EncoreProblemLine(problem: problem).padding(.top, 26)
+            } else if let progress {
                 HStack(spacing: 20) {
                     ZStack(alignment: .leading) {
                         Capsule().fill(Palette.onBg.opacity(0.22))
@@ -175,9 +196,12 @@ struct EncoreTVSelectionLine: View {
 struct EncoreTVActionLabel: View {
     let symbol: String?
     let title: String
+    /// A start is on its way.
+    var busy = false
     var body: some View {
         HStack(spacing: 14) {
-            if let symbol { Image(systemName: symbol).font(.system(size: 24, weight: .semibold)) }
+            if busy { ProgressView() }
+            else if let symbol { Image(systemName: symbol).font(.system(size: 24, weight: .semibold)) }
             Text(title).lineLimit(1)
         }
         .fixedSize()
@@ -215,7 +239,7 @@ struct EncoreTVEpisodeRail: View {
                         ForEach(episodes) { episode in
                             let open = {
                                 if episode.id == current, let openCurrent { openCurrent() }
-                                else { navigation.navigate(to: .item(episode.id)) }
+                                else { navigation.navigate(to: episode.route) }
                             }
                             Button(action: open) { EncoreTVEpisodeCard(episode: episode, badge: badge(episode)) }
                                 .buttonStyle(MarqueeTVCardButtonStyle())

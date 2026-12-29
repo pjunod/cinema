@@ -106,8 +106,8 @@ final class ServerFeaturesTests: XCTestCase {
         }
         XCTAssertTrue(source.contains("guard tab.isVisible(model.features) else { return }"))
         XCTAssertTrue(source.contains("let visible = selectedTab.visibleSelection(model.features)"))
-        XCTAssertTrue(source.contains("if model.features.sharedLibraries {\n                    SharedLibrariesEntry()"))
+        XCTAssertTrue(source.contains("if model.features.sharedLibraries && model.layout != .encore {\n                    SharedLibrariesEntry()"))
         XCTAssertTrue(source.contains(".onChange(of: model.features) { _, _ in keepSelectionVisible() }"))
-        XCTAssertTrue(source.contains("let shared = model.features.sharedLibraries ? [\"libraries:shared\"] : []"))
+        XCTAssertTrue(source.contains("let shared = model.features.sharedLibraries && model.layout != .encore ? [\"libraries:shared\"] : []"))
     }
 }

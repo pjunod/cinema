@@ -11,6 +11,7 @@ struct EncoreLibraryBar: View {
     let showsTitle: Bool
     let wide: Bool
     let count: String?
+    var from: String? = nil
     let back: () -> Void
 
     var body: some View {
@@ -21,7 +22,7 @@ struct EncoreLibraryBar: View {
                     .accessibilityLabel("Back")
                     .accessibilityIdentifier("encore-back")
             }
-            if wide { EncoreLibraryTitle(title: title, count: count, beside: true) }
+            if wide { EncoreLibraryTitle(title: title, count: count, from: from, beside: true) }
             else if showsTitle { Text(title).font(.headline).foregroundStyle(Palette.onBg).lineLimit(1).frame(maxWidth: .infinity) }
             if !showsTitle || wide { Spacer(minLength: 0) }
             PhoneGearMenu()
@@ -36,15 +37,29 @@ struct EncoreLibraryBar: View {
 struct EncoreLibraryTitle: View {
     let title: String
     let count: String?
+    /// The server a shared library comes from, on the count's line.
+    var from: String? = nil
     var beside = false
     var body: some View {
+        if let from, !beside {
+            // Under the name, so it reads the same with and without a count.
+            VStack(alignment: .leading, spacing: 2) {
+                name
+                HStack(spacing: 10) { number; EncoreFrom(serverName: from, quiet: true) }.lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else { fitted }
+    }
+    private var fitted: some View {
         ViewThatFits(in: .horizontal) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 name.lineLimit(1)
                 if !beside { Spacer(minLength: 0) }
                 number.lineLimit(1)
+                // Whole, or the stacked form below is used instead.
+                if let from { EncoreFrom(serverName: from, quiet: true).fixedSize() }
             }
-            VStack(alignment: .leading, spacing: 2) { name; number }
+            VStack(alignment: .leading, spacing: 2) { name; number; if let from { EncoreFrom(serverName: from, quiet: true) } }
         }
         .frame(maxWidth: beside ? nil : .infinity, alignment: .leading)
     }

@@ -269,6 +269,10 @@ internal fun MainNav(
         nav.navigatePrimary(destination.route, destinations.map { it.route }, within = "live-tv".takeIf { encore })
         selectedPrimary = destination.id
     }
+    // A shared library's card. One whose server has not answered has no library to open yet; it offers another try.
+    fun openSharedLibrary(shelf: tv.plurx.app.ui.SharedShelf) {
+        shelf.row?.let { nav.navigate(tv.plurx.app.ui.sharedLibraryRoute(it)) }
+    }
     fun selectSource(ids: String, name: String) {
         // Already on this library's page, or on something opened from it. A
         // title opened from the overview's Latest shelf is neither.
@@ -427,12 +431,16 @@ internal fun MainNav(
         navigation(startDestination = "home", route = "viewer") {
         composable("libraries") { entry ->
             ViewerPage(nav, entry, behindBar = true) {
+            // Encore lists other servers' libraries among its own.
+            LaunchedEffect(encore, features.shared_libraries) { if (encore) vm.loadSharedShelves() }
             MeridianLibraries(
                 home.libraries, sourceNotice, { selectSource(it.id.toString(), it.name) },
                 items = home.libraryItems, totals = home.libraryTotals, loading = home.loading, error = home.error,
                 lastOpened = tv.plurx.app.ui.lastOpenedIds(selectedSource),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onSharedLibraries = if (encore && features.shared_libraries) ({ nav.navigate("shared-libraries") }) else null,
+                shared = if (encore) home.sharedShelves.values.flatten() else emptyList(),
+                onShared = ::openSharedLibrary,
+                onRetryShared = vm::loadSharedShelves,
             )
             }
         }
@@ -455,6 +463,12 @@ internal fun MainNav(
         composable("home") { entry ->
             // Plays the featured title from where it was left, or from its start.
             fun playFeatured(id: Long, startOver: Boolean) {
+                // Another server's title is started by its own page.
+                if (tv.plurx.app.data.SharedItems.isShared(id)) {
+                    vm.startSharedOnArrival(id, startOver)
+                    nav.navigate("detail/$id")
+                    return
+                }
                 val owner = entry.id
                 val authorization = Session.playbackAuthorization()
                 dvrScope.launch {
@@ -594,15 +608,34 @@ internal fun MainNav(
             )
             }
         }
+        composable(tv.plurx.app.ui.SHARED_LIBRARY_ROUTE) { entry ->
+            ViewerPage(nav, entry, behindBar = encore) {
+            if (encore) tv.plurx.app.ui.SharedLibraryScreen(
+                vm = vm,
+                library = remember(entry) { tv.plurx.app.ui.sharedLibraryOf(entry.arguments!!) },
+                onOpenItem = { id -> nav.navigate("detail/$id") },
+                onBack = { back(entry) },
+            ) else SharedLibrariesScreen(onBack = { back(entry) })
+            }
+        }
         composable("shared-libraries") { entry ->
-            ViewerPage(nav, entry) {
+            // Encore's shared libraries are on its Libraries page. This one can be left on the stack by a
+            // change of layout, or be restored with it.
+            if (encore) LaunchedEffect(entry) {
+                nav.navigate("libraries") { popUpTo("shared-libraries") { inclusive = true }; launchSingleTop = true }
+            } else ViewerPage(nav, entry) {
             SharedLibrariesScreen(onBack = { back(entry) })
             }
         }
         composable("sharing-settings") { entry ->
             ViewerPage(nav, entry) {
             SharedSharingSettingsScreen(onBack = { back(entry) },
-                onLibraries = { nav.navigate("shared-libraries") })
+                onLibraries = {
+                    // Encore's shared libraries are on its Libraries page.
+                    val libraries = destinations.firstOrNull { it.id == "libraries" }
+                    // A television with one library of each kind has no tab for the page.
+                    if (encore && libraries != null) selectPrimary(libraries) else nav.navigate(if (encore) "libraries" else "shared-libraries")
+                })
             }
         }
         composable("settings") { entry ->
@@ -685,7 +718,8 @@ internal fun MainNav(
                 navArgument("seedTitle") { type = NavType.StringType; nullable = true },
             ),
         ) { entry ->
-            ViewerPage(nav, entry) {
+            // Encore's phone page runs behind the floating bar, as Live TV does.
+            ViewerPage(nav, entry, behindBar = encore && !television) {
             LibraryChannelsScreen(
                 vm = vm,
                 seedItemId = entry.arguments?.getLong("seedId")?.takeIf { it > 0 },
@@ -695,6 +729,7 @@ internal fun MainNav(
                     nav.navigate("player/$itemId/$fileId/0?returnChannel=${Uri.encode(channelId)}")
                 },
                 onBack = { back(entry) },
+                onOpenItem = { id -> nav.navigate("detail/$id") },
             )
             }
         }
