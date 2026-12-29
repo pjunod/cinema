@@ -740,7 +740,14 @@ pub struct ResolvedQualityCatalog {
     pub(crate) selected_unavailable: Option<String>,
     /// Why rungs were left out (closed; the free text stays in this node's log).
     pub(crate) omissions: Vec<crate::media_pool::CatalogOmission>,
+    /// The Encode rungs are missing only because this source's facts were not
+    /// known by the deadline (FFprobe discovery or the scan was still
+    /// running). The catalog is unfinished, not a verdict on the title.
+    pub(crate) source_facts_pending: bool,
 }
+
+/// This source's facts were not known by the deadline; asking again can answer.
+struct SourceFactsPending;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -1383,15 +1390,23 @@ impl TranscodeManager {
             }
         }
 
+        let mut source_facts_pending = false;
         if !selected_copy && source_probes_allowed {
-            source_facts = self
+            source_facts = match self
                 .quality_catalog_source_facts(
                     file,
                     copy_source.as_ref(),
                     source_facts,
                     scan_deadline,
                 )
-                .await;
+                .await
+            {
+                Ok(facts) => facts,
+                Err(SourceFactsPending) => {
+                    source_facts_pending = true;
+                    None
+                }
+            };
             if source_facts.is_none()
                 && selected.is_some_and(|candidate| candidate.route == CandidateRoute::Encode)
             {
@@ -1589,7 +1604,12 @@ impl TranscodeManager {
                 }
             }
             let Some(facts) = source_facts.as_ref() else {
-                omissions.note(height, hdr_requested, Omit::SourceFacts, None);
+                omissions.note(
+                    height,
+                    hdr_requested,
+                    Omit::SourceFacts,
+                    source_facts_pending.then_some("not known by the catalog deadline"),
+                );
                 #[cfg(any(test, feature = "test-support"))]
                 if normalized_geometry {
                     note_catalog_omission(height, "facts", "source facts unavailable");
@@ -1922,6 +1942,7 @@ impl TranscodeManager {
             measured_candidate_outputs,
             create_receipts,
             omissions: omissions.omissions,
+            source_facts_pending,
         }
     }
 
@@ -1948,6 +1969,7 @@ impl TranscodeManager {
             measured_candidate_outputs: Vec::new(),
             create_receipts: None,
             omissions: omissions.omissions,
+            source_facts_pending: false,
         }
     }
 
@@ -2026,30 +2048,41 @@ impl TranscodeManager {
         source: Option<&crate::fragment_index_cluster::SourceFence>,
         stored: Option<DecodeFacts>,
         deadline: tokio::time::Instant,
-    ) -> Option<DecodeFacts> {
-        let facts = stored?;
+    ) -> Result<Option<DecodeFacts>, SourceFactsPending> {
+        let Some(facts) = stored else {
+            return Ok(None);
+        };
         if facts.codec() != Some("hevc")
             || facts.scan_type() != plurx_core::domain::ScanType::Unknown
             || facts.field_order().is_some_and(|order| order != "unknown")
         {
-            return Some(facts);
+            return Ok(Some(facts));
         }
         let Some(probe) = tokio::time::timeout_at(deadline, self.decode_probe_identity.settled())
             .await
-            .ok()?
+            .map_err(|_| SourceFactsPending)?
         else {
-            return Some(facts);
+            return Ok(Some(facts));
         };
         // Reopen against the already held object version and scanner identity;
         // this demuxer then owns an independent offset lane.
-        let source = source?.reopen(file).await.ok()?;
-        let catalog = DecodeCatalogMetadata::from_media_file(file).ok()?;
-        let handle = Arc::new(source.handle.try_clone().ok()?);
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let Ok(source) = source.reopen(file).await else {
+            return Ok(None);
+        };
+        let Ok(catalog) = DecodeCatalogMetadata::from_media_file(file) else {
+            return Ok(None);
+        };
+        let Ok(handle) = source.handle.try_clone().map(Arc::new) else {
+            return Ok(None);
+        };
         let fact_source = self.hooks.get().decode_fact_source(
             BoundPlanCaller::Vod
                 .decode_fact_source(handle, Arc::new(tokio::sync::Semaphore::new(1))),
         );
-        let collected = self
+        let collected = match self
             .decode_facts
             .get_or_probe(
                 probe,
@@ -2060,9 +2093,13 @@ impl TranscodeManager {
                 None,
             )
             .await
-            .ok()?;
+        {
+            Ok(collected) => collected,
+            Err(crate::decode_facts::DecodeFactError::Deadline) => return Err(SourceFactsPending),
+            Err(_) => return Ok(None),
+        };
         if !source.unchanged().await {
-            return None;
+            return Ok(None);
         }
         // Persist the verdict for this source revision, so the next plan reads
         // it from stored facts instead of probing the source again.
@@ -2081,7 +2118,7 @@ impl TranscodeManager {
                     .await,
             );
         }
-        Some(collected)
+        Ok(Some(collected))
     }
 
     pub async fn quality_source_facts(
@@ -5132,6 +5169,40 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                 assert!(restored
                     .iter()
                     .any(|row| row.recipe_digest == copied.recipe_digest));
+                // Running out of time is "not known yet", never a verdict on
+                // the title or a request to rescan it.
+                let timed_out = manager
+                    .quality_catalog_from_snapshot_with_probe_policy(
+                        &snapshot,
+                        &copy_caps,
+                        None,
+                        0,
+                        None,
+                        Presentation::Vod,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                        None,
+                    )
+                    .await;
+                assert!(timed_out.source_facts_pending);
+                let handle = Arc::new(std::fs::File::open(&media).expect("held source"));
+                let error = manager
+                    .probe_vod_source_with_budget(
+                        &snapshot.file,
+                        handle,
+                        Duration::from_millis(300),
+                        false,
+                        manager.decode_probe_identity.identity(),
+                    )
+                    .await
+                    .err()
+                    .expect("the slow held-source check runs out of time");
+                assert!(is_source_proof_pending_error(&error), "{error}");
+                assert!(vod_refusal(&error).is_none(), "{error}");
                 continue;
             }
             if case == "collection_error" {
@@ -5152,6 +5223,21 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                 assert!(
                     failed.iter().all(|row| row.route != CandidateRoute::Encode),
                     "a failed collection cannot offer an unstable CPU recipe"
+                );
+                let handle = Arc::new(std::fs::File::open(&media).expect("held source"));
+                let error = manager
+                    .probe_vod_source_once(
+                        &snapshot.file,
+                        handle,
+                        manager.decode_probe_identity.identity(),
+                    )
+                    .await
+                    .err()
+                    .expect("the refused held-source check fails");
+                assert_eq!(
+                    vod_refusal(&error).map(|(code, _)| code),
+                    Some("vod_source_rescan_required"),
+                    "a check that ran and failed still asks for a rescan"
                 );
                 std::fs::remove_file(probe_path.with_extension("blocked"))
                     .expect("restore collection");

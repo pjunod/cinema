@@ -81,12 +81,13 @@ const CLUSTER_REPLACEMENT_HOLD_CEILING: Duration = Duration::from_secs(120);
 const MAX_CLUSTER_REPLACEMENT_REENTRIES: usize = 4;
 const SERVING_FENCE_PREFIX: &str = "media serving authority is unavailable: ";
 const START_INFRASTRUCTURE_PREFIX: &str = "media session infrastructure is unavailable: ";
-/// A strict subset of the start-infrastructure class: this source's Dolby
-/// Vision pixel proof did not finish (a probe timed out, could not start, or
-/// exited non-zero). Nothing was learned about the source, so this is a
+/// A strict subset of the start-infrastructure class: a proof this start needs
+/// about its source did not finish. Either the Dolby Vision pixel proof (a
+/// probe timed out, could not start, or exited non-zero) or the held source's
+/// check against its scan (out of time). Nothing was learned about the source, so this is a
 /// "try again", never the `unsupported_build` verdict a refuted proof gives.
 const SOURCE_PROOF_PENDING_PREFIX: &str =
-    "media session infrastructure is unavailable: this source's Dolby Vision pixel proof did not finish: ";
+    "media session infrastructure is unavailable: this source's proof did not finish: ";
 /// How long descriptor-bound fact collection may borrow from a producer's
 /// deadline.
 ///
@@ -206,7 +207,7 @@ const SESSION_START_CLASS: crate::process_control::ChildClass =
     crate::process_control::ChildClass::Realtime;
 
 /// The held source probe a VOD start runs under `ENGINE_PROBE_TIMEOUT`. A
-/// viewer waits on it and a miss answers `vod_source_rescan_required`, so it
+/// viewer waits on it and a miss refuses or delays the start, so it
 /// is realtime (plan P-02 §3.2.2).
 const VOD_START_HELD_PROBE: crate::process_control::ChildWork =
     crate::process_control::ChildWork::realtime("held source probe for a session start");
