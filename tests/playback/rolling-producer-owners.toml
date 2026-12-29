@@ -3319,7 +3319,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 10
 "crates/plurxd-http/src/http/comingsoon.rs" = 1
 "crates/plurxd-http/src/http/desktop_control.rs" = 3
-"crates/plurxd-http/src/http/desktop_control/tests.rs" = 3
+"crates/plurxd-http/src/http/desktop_control/tests.rs" = 4
 "crates/plurxd-http/src/http/developer.rs" = 6
 # The owner-slot regression test runs the real manager reap_loop as a test task and aborts and joins it.
 # The slow-trial regression test runs the trial's cleanup as a second test task and joins it.
@@ -5466,8 +5466,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 16
 # Native SQLite adds one bounded inventory wait.
 "crates/plurxd-http/src/http/desktop_control.rs" = 8
-# Native SQLite adds three fixture timers.
-"crates/plurxd-http/src/http/desktop_control/tests.rs" = 10
+# Native SQLite adds four fixture timers.
+"crates/plurxd-http/src/http/desktop_control/tests.rs" = 11
 # The existing preparation budget bounds the local accepted-platform read.
 "crates/plurxd-http/src/http/developer.rs" = 5
 # direct_start_failure_tests.rs 7 -> 10: the owner-slot regression test bounds each release wait by
