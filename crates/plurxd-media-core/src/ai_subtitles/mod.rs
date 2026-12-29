@@ -62,14 +62,20 @@ pub async fn may_start_new(
         )
         .await?;
     if active >= MAX_ACTIVE_PER_USER {
-        return Err(ApiError::typed(
-            StatusCode::TOO_MANY_REQUESTS,
-            "ai_subtitles_busy",
-            format!(
-                "You already have {MAX_ACTIVE_PER_USER} AI subtitle jobs in progress; \
-                 wait for one to finish before starting another"
-            ),
-        ));
+        return Err(busy());
     }
     Ok(())
+}
+
+/// The refusal of a request past [`MAX_ACTIVE_PER_USER`].
+#[must_use]
+pub fn busy() -> ApiError {
+    ApiError::typed(
+        StatusCode::TOO_MANY_REQUESTS,
+        "ai_subtitles_busy",
+        format!(
+            "You already have {MAX_ACTIVE_PER_USER} AI subtitle jobs in progress; \
+             wait for one to finish before starting another"
+        ),
+    )
 }

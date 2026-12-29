@@ -1,8 +1,0 @@
-# CFNetwork printed the viewer's bearer token, because a request property carried it as a value it could not store.
-[[fixes]]
-id = "apple.read-after-token-log"
-commits = ["4ec4c6d289d038c3ef9bd9b7839ecf06db798482"]
-source = "clients/apple/Sources/ReadAfterHTTP.swift"
-source_anchor = "final class AuthorizationTable: @unchecked Sendable {"
-test = "clients/apple/Tests/ReadAfterHTTPTests.swift"
-test_anchor = "func testABoundRequestCarriesAPropertyListValueWithoutTheToken("

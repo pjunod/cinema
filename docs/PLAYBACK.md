@@ -982,13 +982,13 @@ Three details, each load-bearing:
   segments at exactly the rate they are consumed means the player's runway is
   whatever it fetched before playback began and never grows, so every hiccup
   after that is a stall. Worse on an Apple TV, which wants ~3 segments before
-  it starts at all. Now the session delivers a configurable head start
-  flat-out (`-readrate_initial_burst`, default 90 s, when the ffmpeg build honours
-  it — some builds declare the option but ignore it at runtime, detected by a
-  behavioural probe in `ffmpeg.rs`) and then settles to a small multiple of
-  real time (`-readrate`, default 2×), while the disk is bounded by the
-  ahead-window suspend below instead of by starving the viewer. An ffmpeg older
-  than 5.1 has neither flag and falls back to `-re`.
+  it starts at all. The session now runs flat-out for a configurable
+  head start (`-readrate_initial_burst`, default 90 s), then settles to
+  `-readrate` (default 2×). A probe in `ffmpeg.rs` checks that the build
+  honours the burst flag. Some builds accept it but ignore it. The ahead-window
+  suspend below bounds disk use. FFmpeg before 5.1 lacks both flags and
+  falls back to `-re`.
+  Source reads get the same burst ([why](streaming/STREAMING-PATH-MAP.md)).
 - **The ahead-window suspend.** Once a session is more than
   `playback.hls_ahead_max_secs` (default 180 s) of content ahead of the last
   segment the client fetched, the request-side flow controller SIGSTOPs its

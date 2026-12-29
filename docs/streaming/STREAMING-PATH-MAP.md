@@ -1,6 +1,6 @@
 # Streaming path map and start times
 
-**Status:** open · **Effort:** E-1632026A9A · **Latest fleet reading:** 2026-12-25 · **Checked against the code:** 2026-12-27
+**Status:** open · **Effort:** E-1632026A9A · **Latest fleet reading:** 2026-12-25 · **Checked against the code:** 2026-12-29
 
 Every path a title can take from Play to a picture, what selects each one, how
 long each takes on the fleet, and which are broken or off their intended path.
@@ -72,7 +72,9 @@ A start is four choices in a row. Each row of the tables is one choice and what 
 | Entry | What selects it | Effect on the start |
 |---|---|---|
 | Linux browser to the plurx player | the browser's "open in" preference is the plurx Player, the title is local Dolby Vision, and it is a cold Play with no player open; audiobooks and library channels stay in the browser | the page opens a `plurx-player://` link and the mpv row above applies. The app launch and the code exchange come first; not measured |
-| Next episode | web, Linux, Apple: autoplay or the Next button | an ordinary new start. The web player can fetch the next title's details ahead; a shared title is authorized again by its owner |
+| Next episode | web, Linux, Apple, Android and Android TV: autoplay or the Next button | an ordinary new start. The web player can fetch the next title's details ahead; a shared title is authorized again by its owner. Android can start the next playable episode in picture-in-picture |
+| Apple TV Top Shelf Play and Cinema Remote | a Play link or a remote play command | Apple opens the detail page and resolves the file and resume point before ordinary playback. The web remote plays the open item or opens its details with autoplay. Android accepts the command on the current detail page |
+| Binge | Start, Join or Pick Up opens the queue | Up Next starts the selected title through the ordinary player |
 | Audiobook | the item has several parts; the resume point picks the part | each part is its own start, so the listener pays one at every part boundary |
 | Another server address | Android, when a media request fails because the node cannot be reached | the same session is attached again through the next address; no new decision or create |
 | Linux player, a title with one copyable soundtrack | tried first as a single muxed stream; if the server would re-encode the sound, that session is deleted and the split form is created | up to two creates in one start |
@@ -106,10 +108,10 @@ A copy index is keyed by the source and the video recipe only. Rows that need an
 | Resume (start mid-file) | same engine, but slower: see 3.2 |
 | Explicit live request | not a start path. A client that asks for `presentation: "live"` is refused with 410 `live_presentation_removed`. The server asks for it itself in two cases, both for a session already playing on the rolling engine: a prepared quality or track change, and a takeover after the owner node is lost. Both need live recovery to be on |
 | Audio offset (the viewer's A/V sync correction) | never part of a first start: each playback begins at 0. Setting one in the web or Android player reopens the title at the same position, so the viewer pays a second start. A direct title moves to remux, or to transcode if the client cannot take that codec repackaged. Copied video keeps the same index, with its segments cached separately; the soundtrack is normally encoded to apply the shift. The native FEL and browser HDR10 split routes are not used. The Apple app has no such control. The Linux player's Audio sync is applied inside mpv, so it reopens nothing and the server never sees it |
-| Shared-library title, direct play | the original file, with no playlist, index or conversion. The viewer's server asks the owner for a decision, then for a start in which the owner repeats that decision and refuses anything but direct play. Every byte range is relayed through the viewer's server, so the link between the two servers is part of the start. Used by web, Apple and Android for a title with at most one soundtrack, no offset and no chosen subtitle (the web player rules out only a subtitle that has to be burned); the Apple app also excludes Dolby Vision. Otherwise the title takes the next row, or an encoded HLS session on the owner for a transcode verdict or a burn. The Linux player does not play shared titles. Not measured |
+| Shared-library title, direct play | the original file, with no playlist, index or conversion. The viewer's server asks the owner for a decision, then for a start in which the owner repeats that decision and refuses anything but direct play. Every byte range is relayed through the viewer's server, so the link between the two servers is part of the start. All three clients require a direct verdict, at most one soundtrack and no audio offset. The web player rules out a subtitle that needs burning. Android and Apple require no selected subtitle or explicit audio choice. Android also rules out audio conversion. Apple requires Auto or Original quality, a default soundtrack if the plan specifies one, and no Dolby Vision in the source or delivery. Otherwise the title takes the next row, or an encoded HLS session on the owner for a transcode verdict or a burn. The Linux player does not play shared titles. Not measured |
 | Shared-library title, copy HLS | owner node builds a growing copy from the requested position with the same 16 s / 48 s rule, and never reads the whole film first. A title whose HEVC settings change near the start is refused, and the viewer is asked to convert it |
 | Downloaded title (iPhone and iPad; Apple TV has no downloads) | played from the Downloads screen, from storage, with no decision, session or server request. The app checks that the package is complete, attaches it and seeks to the saved position; an incomplete one fails with "Download incomplete". The package is an H.264/AAC SDR encode of at most 1080p, made before the download, so none of that work is in the start. Android plays its own downloads the same way, from a cache-only player. The Apple app does not report first-frame times for these starts, so they are not measured |
-| Live TV | separate short-segment engine; not measured here |
+| Live TV | a new tuner probes the channel, a second viewer can join an open transport, and a returning viewer can use a cached plan. The server checks that plan before publishing and probes again on disagreement. Each viewer gets a copy or encode per track, together or split. Publication needs at least two segments spanning at least two target durations. Long gaps between keyframes can delay a copy. One tuner took 18.1 s for the first HEVC segment and 7.04 s for MPEG-2 (server observations in `live_tv.rs`, first frame unmeasured) |
 | Library channel | an ordinary HLS session on the scheduled title, started at the schedule's position; not measured separately |
 
 ## 3. Measured start times by path (14 days)
@@ -210,6 +212,14 @@ Ordered by measured cost.
    shorter window), so the window itself should not be shortened; the defect is that first
    plays reach it at all.
 
+   **For most titles that wait was a read limit, not the window (found 2026-12-28).** Only the
+   web player declares film telemetry. Until its first control, any other client's rolling
+   start had its source held to three times the film's bitrate per five-second epoch, after
+   16 MiB for the container index. For a 20 Mb/s film on a local SSD the first playlist took
+   15-16 s; a title under about 4 Mb/s mostly fitted in the 16 MiB. Rolling starts now read
+   `playback.hls_burst_secs` of film at source speed first (`rolling_source_request`), as
+   indexed starts already did, and the same film takes 1.0-1.5 s. The window is unchanged.
+
    A controlled reading on 2026-12-10 timed cold starts of unindexed 1080p
    SDR titles (H.264 and HEVC) from the create request to
    the first media playlist with a segment. Each title was started once, so no start could
@@ -259,7 +269,11 @@ Ordered by measured cost.
    (first play produces the index) and C1/C3 (queue coverage) are still open. Two causes
    have fixes: index work now takes turns on a full disk (PR 2960, live since
    26 December), and the HEVC census no longer spends its read limit on bytes that a seek
-   discards (PR 3036). Neither is re-measured yet.
+   discards (PR 3036). On 29 December, only one of the ten titles checked on
+   v0.13.0 had every route ready. Four requests were cancelled when a node was
+   removed, four were queued and one was pending. All ten files had current
+   sources and completed probes. The nine incomplete titles still need a fresh
+   index result before we can judge the read limit.
 3. **Titles shown as indexed can have used the rolling writer.** The initial
    reading had 14 HDR titles alternating between indexed and rolling starts.
    In the December 17 reading, 59 of 64 rolling starts recorded
@@ -293,11 +307,17 @@ Ordered by measured cost.
     find one track: 402 s for a 79.5 GB remux, against the 27 s the players keep asking.
     On 19 December a web viewer of a 4K remux was refused three times in 13 s and gave up on
     the subtitle. In a sample of 373 library files, 42 had picture subtitles and 31 had
-    nothing else. The track is now read through the cue index, as text tracks already were.
-    Not re-measured in production yet. The same read by background jobs took 12-70 s on
-    27 December, so a slow disk can still miss the first press; the extraction carries on
-    and the next press finds it. A film whose tracks this node already
-    extracted does not wait.
+    nothing else. The extractor now tries the cue index for picture tracks too.
+    On 29 December a cold request for 720p SDR with an embedded PGS track on v0.13.0
+    exhausted the 27 s budget. Three requests for the same start returned HTTP 503
+    (`startup_timeout`) at 10.0, 20.8 and 27.0 s. The server twice reported that
+    the track was still being built. Extraction failed after 202.4 s waiting to
+    claim a queued job. The cue reader then reported cancellation. This measures
+    the wait for a track, not the speed of a completed cue read. Background reads
+    took 12–70 s on 27 December. A track already extracted here skips that wait.
+    A second start on another node with a different PGS track from the same film
+    also exhausted 27 s. The two nodes logged the same queue failure after 162.3
+    and 165.7 s. Neither start returned a playlist.
 
 ## 5. What the reading can and cannot see
 

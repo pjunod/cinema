@@ -407,7 +407,7 @@ pub fn session_shape_guard(layout: Layout) -> String {
     session_shape_guard_for(layout, OutageFence::Standalone)
 }
 
-fn session_shape_guard_for(layout: Layout, outage: OutageFence) -> String {
+pub(crate) fn session_shape_guard_for(layout: Layout, outage: OutageFence) -> String {
     if layout == Layout::Principal {
         // Source's guard proves tables and required Source objects, but does
         // not reject extra session-family triggers/indexes. Close that shape

@@ -1,4 +1,5 @@
 import Foundation
+import CoreImage
 import XCTest
 @testable import plurx
 
@@ -226,6 +227,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertFalse(restarted.knows(target: target, grant: grant, epoch: epoch))
     }
 
+    @MainActor
     func testSafeLabelsAndQRNeverChangeServerOrTarget() throws {
         XCTAssertEqual(RemoteTextBounds.label("\n\u{0} \t"), "Untitled")
         XCTAssertEqual(RemoteTextBounds.label("  Film\n title "), "Film title")
@@ -237,6 +239,38 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertNil(RemotePairingQR.parse(payload, instance: "server-b", target: target))
         XCTAssertNil(RemotePairingQR.parse(payload, instance: "server-a", target: .init(ownerNodeID: "other", sessionID: target.sessionID, receiverEpoch: target.receiverEpoch)))
         XCTAssertTrue(payload.contains("#code="))
+        let image = try XCTUnwrap(RemotePairingQR.image(instance: "server-a", challenge: challenge))
+        XCTAssertEqual(try read(image), payload)
+        XCTAssertTrue(image === RemotePairingQR.image(instance: "server-a", challenge: challenge))
+        XCTAssertFalse(image === RemotePairingQR.image(instance: "server-b", challenge: challenge))
+    }
+    private func read(_ image: UIImage) throws -> String? {
+        let detector = try XCTUnwrap(CIDetector(ofType: CIDetectorTypeQRCode, context: CIContext(options: [.useSoftwareRenderer: true]),
+                                                options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]))
+        let found = detector.features(in: CIImage(cgImage: try XCTUnwrap(image.cgImage))).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        XCTAssertEqual(found.count, 1)
+        return found.first
+    }
+    /// Sign-in links, diagnostic downloads and support handoffs, and the larger sharing code with low correction.
+    func testEveryQRCodeStillReadsWithTheCinemaIconOnItsCenter() throws {
+        for (payload, low) in [
+            ("http://10.42.4.14:32400/#/link-device?code=K7QM2XRD&server=6f1c2f7e-52a1-4f0e-9d55-0a1b2c3d4e5f", false),
+            ("http://10.42.4.20:49152/0123456789abcdef0123456789abcdef", false),
+            ("https://support.example/r#" + String(repeating: "a1", count: 200), false),
+            ("cinema-connect-v1:" + String(repeating: "aB3_", count: 690), true)
+        ] {
+            let image = try XCTUnwrap(QRCodeImage.make(payload, low: low, scale: low ? 6 : 12))
+            XCTAssertEqual(try read(image), payload)
+            // The mark's red dash sits a little below the center of every code.
+            let code = try XCTUnwrap(image.cgImage), modules = code.width / (low ? 6 : 12) - 8
+            let icon = QRCodeImage.iconModules(low ? modules / 2 : modules) * (low ? 6 : 12)
+            let y = code.height / 2 + Int(Double(icon) * 0.88 * 138 / 1_024), x = code.width / 2 - Int(Double(icon) * 0.88 * 17 / 1_024)
+            var pixel = [UInt8](repeating: 0, count: 4)
+            let context = try XCTUnwrap(CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(code, in: CGRect(x: -x, y: y + 1 - code.height, width: code.width, height: code.height))
+            XCTAssertGreaterThan(Int(pixel[0]), 150); XCTAssertLessThan(Int(pixel[1]), 120)
+        }
     }
     func testNegativeZeroRejectedByCommandAndProductionNestedPollDecoder() throws {
         let values = try XCTUnwrap(try fixture()["valid"] as? [[String: Any]])

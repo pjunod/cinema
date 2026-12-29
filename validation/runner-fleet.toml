@@ -34,13 +34,13 @@
 # appear in the ansible inventory, so they are derived from `os` and `arch`
 # rather than repeated by hand.
 #
-# Exception: the existing dedicated Forgejo media1 registration is managed by
+# Exception: the legacy Forgejo media1 registration is managed by
 # its persistent runner configuration, as documented in RUNNER-DISK.md. Its
 # labels/child bounds must not be provisioned through the older GitHub Ansible
 # registration. The roster records placement; it does not activate a daemon.
 #
 # Runner names carry their host: `gha-<host>-<role>-<NN>`. Host names here
-# are the fleet's neutral names (`lab1`…`lab6`, `media1`, `maca`, `macb`); the
+# are the fleet's neutral names (`lab1`…`lab6`, `media1`, `media2`, `maca`, `macb`); the
 # ansible inventory maps each one to the machine it runs on, and the runners
 # are registered under these names. The spare laptops `x1e`, `x1c` and
 # `intelmac` carry those names on the machines themselves.
@@ -50,15 +50,16 @@ version = 1
 # Hosts that also run production plurx. hiqlite is a three-voter Raft store, so
 # a voter carrying a heavy CI lane is a quorum flake waiting for a busy
 # afternoon — the shape behind the artwork-fence failures. The voters are
-# `media1`, `lab4` and `lab6` (plurx runs on `lab6`; the older note that it was
-# retired there was wrong, corrected 2026-12-07).
+# `media2`, `lab4` and `lab6`. On 2026-12-28 media2 replaced media1. The
+# old runner registrations still identify media1, a separate machine.
+# A build guest inherits the physical host's voter status.
 #
 # `lab3` runs production plurx as the cluster's non-voting learner, so it is
 # not listed: a learner holds no vote, and AGENTS.md sends bounded builds to a
 # learner rather than a voter. It also hosts the forge and the curator
 # service, the most loaded node, so it carries no active Plurx CI runner (owner,
 # 2026-12-10).
-voter_hosts = ["lab6", "lab4", "media1"]
+voter_hosts = ["lab6", "lab4", "media2"]
 
 # Labels that select a heavy replicated-cluster lane. At most one runner per
 # physical host may carry one, and no voter may carry one at all. Two
@@ -416,7 +417,7 @@ labels = ["lab", "baremetal", "ubuntu-26.04"]
 # The former lab6 general and lab4 guests are retired; recovery must not
 # recreate the obsolete FFmpeg capability. The diagnostic guest remains.
 
-# --- media1: baremetal, production plurx voter -------------------------------
+# --- media1: baremetal, former production voter -------------------------------
 [[runners]]
 name = "gha-media1-general-01"
 host = "media1"

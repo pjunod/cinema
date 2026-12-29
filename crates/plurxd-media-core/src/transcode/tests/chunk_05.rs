@@ -5474,3 +5474,118 @@ async fn a_retry_playlist_names_the_lead_its_first_segment_shows() {
     let (_dir, other) = session(0);
     assert_eq!(other.served_picture_lead_ms(playlist).await, 0);
 }
+
+/// A rolling copy or encode of a film scanned at 8 Mb/s, from a client that has
+/// not declared film telemetry, as the Apple and Android apps start one.
+async fn undeclared_rolling_start(
+    encode: bool,
+    burst_secs: Option<&str>,
+    source: &std::path::Path,
+) -> (Arc<TranscodeManager>, String, Arc<Session>, tempfile::TempDir) {
+    use plurx_core::store::SqliteStore;
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let probe = plurx_core::domain::ProbeResult {
+        duration_ms: Some(60_000),
+        bitrate: Some(8_000_000),
+        container: Some("mp4".into()),
+        video_codec: Some("h264".into()),
+        width: Some(160),
+        height: Some(120),
+        ..Default::default()
+    };
+    let path = source.to_string_lossy();
+    let file_id = seed_file_with_probe_at(&store, &path, probe.clone()).await;
+    // The producer's source input holds the file the scanner recorded.
+    let recorded = store.get_file(file_id).await.expect("file").expect("file");
+    let metadata = std::fs::metadata(source).expect("film facts");
+    let mtime = crate::fragment_index_cluster::source_stamp(&metadata).mtime;
+    let file_id = store
+        .upsert_file(recorded.item_id, &path, metadata.len() as i64, mtime, &probe)
+        .await
+        .expect("film identity");
+    if let Some(burst_secs) = burst_secs {
+        store
+            .put_setting(keys::HLS_BURST_SECS, burst_secs)
+            .await
+            .expect("burst setting");
+    }
+    let work = crate::test_tempdir().expect("work");
+    let manager = Arc::new(
+        TranscodeManager::new(
+            store,
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        )
+        .with_source_identity("node".into(), uuid::Uuid::new_v4()),
+    );
+    let info = if encode {
+        manager
+            .start(file_id, 120, 0.0, None, None, "viewer", "undeclared")
+            .await
+    } else {
+        manager
+        .start_copy(
+            file_id,
+            0.0,
+            None,
+            CopySessionOptions {
+                transcode_audio: false,
+                preserve_dolby_vision: false,
+                convert_dolby_vision: false,
+                dual_layer_as_copied: false,
+                hdr10plus_generated: false,
+            },
+            "viewer",
+            "undeclared",
+        )
+        .await
+    }
+    .expect("rolling session starts");
+    let session = Arc::clone(
+        manager
+            .sessions
+            .lock()
+            .await
+            .get(&info.session_id)
+            .expect("live session"),
+    );
+    (manager, info.session_id, session, work)
+}
+
+/// A native player waits for 48 s of film before its first playlist. An app
+/// that sends no film telemetry reads as a transfer client until then, so
+/// without the startup burst its source was held to three times the film's
+/// bitrate per epoch and that wait took over ten seconds from any disk.
+#[tokio::test]
+async fn an_undeclared_rolling_start_reads_its_opening_at_source_speed() {
+    super::require_ffmpeg();
+    let media = crate::test_tempdir().expect("media");
+    let source = media.path().join("film.mp4");
+    write_real_video(&source, 4);
+    // Seconds of film each configuration may read before epoch pacing.
+    for (encode, setting, seconds) in [
+        (false, None, 90),
+        (false, Some("30"), 30),
+        (false, Some("0"), 0),
+        (true, None, 90),
+        (true, Some("30"), 30),
+    ] {
+        let (manager, session_id, session, _work) = undeclared_rolling_start(encode, setting, &source).await;
+        let observer = session
+            .source_request
+            .clone()
+            .expect("rolling source owner")
+            .register("startup-burst".to_owned())
+            .await
+            .expect("registered source")
+            .observer();
+        assert!(!observer.rolling_policy(), "no telemetry was declared");
+        assert_eq!(
+            observer.startup_burst_bytes(),
+            seconds * 1_000_000 + 16 * 1024 * 1024,
+            "encode={encode} HLS_BURST_SECS={setting:?}"
+        );
+        manager.stop_session(&session_id, "test_done").await;
+    }
+}

@@ -712,7 +712,7 @@ class Campaign:
             probe.bind((str(address), 0))
         self.verify_normal_bins(receipt)
         directories = self.test_env(metadata)
-        failed = False
+        failures = []
         harnesses = (
             ('sharing-plurxd', 'plurxd-http', 'plurxd_http', 'lib', ('sharing_',)),
             ('sharing-sharing_daemon_restart', 'plurxd', 'sharing_daemon_restart', 'test', ()),
@@ -722,12 +722,25 @@ class Campaign:
                 continue
             binary = self.artifact(receipt, package, target, kind)
             names = self.names(tag, binary, directories[package], ignored=True, filters=filters)
-            failed |= bool(self.run(tag, [binary, '--ignored', '--exact',
-                           *sorted(names), '--test-threads=1'], cwd=directories[package],
-                           bound=3600, check=False))
+            status = self.run(tag, [binary, '--ignored', '--exact', *sorted(names),
+                                    '--test-threads=1'], cwd=directories[package],
+                              bound=3600, check=False)
+            if status:
+                # Only campaign.log leaves the runner on failure. Include the
+                # selected libtest names, never fixture output or panic bodies.
+                failed = set()
+                with (self.output / 'logs' / (tag + '.log')).open(errors='replace') as log:
+                    for line in log:
+                        summary = line.strip()
+                        if summary.startswith('test ') and summary.endswith(' ... FAILED'):
+                            case = summary.removeprefix('test ').removesuffix(' ... FAILED')
+                            if case in names:
+                                failed.add(case)
+                detail = ', '.join(sorted(failed)) or 'no failed case reported'
+                failures.append(f'{tag} exited {status}: {detail}')
         self.verify_normal_bins(receipt)
-        if failed:
-            raise RuntimeError('one or more ignored sharing harnesses failed')
+        if failures:
+            raise RuntimeError('one or more ignored sharing harnesses failed: ' + '; '.join(failures))
 
     def augmented(self):
         expanded = self.output / 'expanded'

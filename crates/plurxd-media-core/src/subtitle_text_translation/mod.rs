@@ -166,11 +166,36 @@ pub async fn input_bytes(
         crate::process_control::ChildWork::realtime("existing subtitle translation input"),
     )
     .await?;
+    checked_input(bytes)
+}
+
+fn checked_input(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     if bytes.len() > MAX_INPUT {
         return Err("subtitle_too_large".into());
     }
     text::parse(&bytes)?;
     Ok(bytes)
+}
+
+/// [`input_bytes`] without starting an extraction. `None` when the embedded
+/// track has not been extracted yet; an error when it cannot be used, which
+/// includes an extraction that failed a moment ago.
+pub async fn cached_input_bytes(
+    state: &TextWorker<'_>,
+    file: &MediaFile,
+    index: i64,
+) -> Result<Option<Vec<u8>>, String> {
+    use crate::subtitles::{read_cached_vtt_with_store, sidecar_state, SidecarState};
+    match read_cached_vtt_with_store(state.subs_dir, file, index, &state.source.open_access())
+        .await?
+    {
+        Some(bytes) => checked_input(bytes).map(Some),
+        None => match sidecar_state(state.subs_dir, file, index).await {
+            SidecarState::Failed => Err("subtitle_unavailable".into()),
+            _ if file.downloaded_subtitle(index).is_some() => Err("subtitle_unavailable".into()),
+            _ => Ok(None),
+        },
+    }
 }
 /// Claimed inference reads only already-materialized subtitle artifacts. The
 /// pin protects the sidecar for the whole turn; the owned bytes remain exact
@@ -205,6 +230,25 @@ fn validate_artifact_input(bytes: Vec<u8>, expected_sha256: &str) -> Result<Vec<
 tokio::task_local! {
     #[doc(hidden)]
     pub static TEST_WORKER_OBSERVATIONS: Vec<Value>;
+}
+
+/// Whether this process has verified the text model it would translate with.
+/// Reads file metadata and the receipt only, so a waiting job can ask on every
+/// pass; the bundle is hashed when a job runs.
+pub(crate) async fn verified(
+    state: &TextWorker<'_>,
+) -> Result<bool, plurx_core::error::StoreError> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
+        return Ok(observations.iter().any(|w| w["status"] == "verified"));
+    }
+    let (status, _) = crate::subtitle_models::self_install::text_status(
+        state.local.store.as_ref(),
+        state.local.models,
+        state.local.node_id,
+    )
+    .await?;
+    Ok(status == "verified")
 }
 
 pub async fn workers(state: &TextWorker<'_>) -> Result<Vec<Value>, ApiError> {
