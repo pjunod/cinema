@@ -5371,6 +5371,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # subtitle_translation/manager.rs 8 -> 9 (one deadline).
 # Series names of shared episodes: sharing/series_titles.rs +1, a bound on how long a reply waits
 # for the names; past it the reply goes without them. It owns no task, timer task or process.
+# Shared reads take turns: sharing.rs +1, a bound on how long a read waits for the one before it.
+# It owns no task, timer task or process.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5606,7 +5608,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/https/admin.rs" = 3
 "crates/plurxd-http/src/https/transport.rs" = 7
 "crates/plurxd-http/src/lib.rs" = 8
-"crates/plurxd-http/src/sharing.rs" = 26
+"crates/plurxd-http/src/sharing.rs" = 27
 "crates/plurxd-http/src/sharing/series_titles.rs" = 1
 "crates/plurxd-http/src/sharing_connection_custody/daemon_tests.rs" = 1
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
