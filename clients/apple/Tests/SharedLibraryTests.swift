@@ -23,7 +23,67 @@ private final class SharedBrowseHTTP: URLProtocol {
     override func stopLoading() {}
 }
 
+/// B reads one sharing server for one request at a time: a second one that
+/// reaches it while the first is out is refused as busy. Answers take a moment,
+/// so requests sent together are seen together.
+private final class SharedBusyHTTP: URLProtocol {
+    static let lock = NSLock()
+    static var out: [String: Int] = [:]
+    static var mostAtOnce = 0, sent = 0, refuseFirst = 0
+    static func reset(refuseFirst: Int = 0) { lock.withLock { out = [:]; mostAtOnce = 0; sent = 0; Self.refuseFirst = refuseFirst } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let server = request.url!.pathComponents[5]
+        let refused: Bool = Self.lock.withLock {
+            Self.sent += 1
+            let taken = Self.out[server, default: 0] > 0 || Self.refuseFirst > 0
+            if Self.refuseFirst > 0 { Self.refuseFirst -= 1 }
+            Self.out[server, default: 0] += 1
+            Self.mostAtOnce = max(Self.mostAtOnce, Self.out.values.filter { $0 > 0 }.count)
+            return taken
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { [self] in
+            Self.lock.withLock { Self.out[server, default: 1] -= 1 }
+            let body: [String: Any] = refused ? ["code": "sharing_metadata_capacity", "message": "busy"]
+                : ["items": [], "next_cursor": NSNull(), "catalogue_revision": 1, "scope_generation": 1, "catalogue_generation": 1]
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: refused ? 429 : 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: body))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+    override func stopLoading() {}
+}
+
 final class SharedLibraryTests: XCTestCase {
+    private func busyClient() throws -> SharedLibraryClient {
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [SharedBusyHTTP.self]
+        return try SharedLibraryClient(testTransport: URLSession(configuration: config))
+    }
+
+    func testOneSharingServersReadsTakeTurnsAndServersLoadSideBySide() async throws {
+        SharedBusyHTTP.reset()
+        // Two screens, each with a client of its own.
+        let one = try busyClient(), two = try busyClient()
+        let second = SharedLibraryIdentity(importId: first.importId, serverId: first.serverId, catalogueEpoch: first.catalogueEpoch, libraryId: "7")
+        async let a = one.page(first)
+        async let b = two.page(second)
+        async let c = one.page(other)
+        _ = try await (a, b, c)
+        XCTAssertEqual(SharedBusyHTTP.sent, 3, "none was refused and asked again")
+        XCTAssertEqual(SharedBusyHTTP.mostAtOnce, 2, "the other server did not wait")
+    }
+
+    func testABusyRefusalIsAskedAgainAFewTimes() async throws {
+        SharedBusyHTTP.reset(refuseFirst: 1)
+        _ = try await busyClient().page(first)
+        XCTAssertEqual(SharedBusyHTTP.sent, 2)
+        SharedBusyHTTP.reset(refuseFirst: 99)
+        do { _ = try await busyClient().page(first); XCTFail("a refusal was accepted") }
+        catch { XCTAssertEqual((error as? APIError)?.refusalCode, "sharing_metadata_capacity") }
+        XCTAssertEqual(SharedBusyHTTP.sent, 4)
+    }
+
     func testActualWatchedWritesAdvanceAndRetireTheCommonAccountReceipt() async throws {
         SharedBrowseHTTP.commitIndex = "41"
         defer { SharedBrowseHTTP.commitIndex = nil; SharedBrowseHTTP.transportFailure = nil }
