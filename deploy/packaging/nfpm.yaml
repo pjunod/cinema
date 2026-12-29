@@ -62,6 +62,8 @@ contents:
   - src: /usr/lib/plurx/plurxd
     dst: /usr/bin/plurxd
     type: symlink
+  # Cinema's own Tailscale programs, when package-linux is given them.
+  # @tailscale
   - src: ./plurxd.service
     dst: /usr/lib/systemd/system/plurxd.service
     file_info:

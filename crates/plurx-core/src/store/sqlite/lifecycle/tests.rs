@@ -1,4 +1,5 @@
 use super::super::SqliteStore;
+use super::ConnectionLifecycle;
 use crate::storage::{open_native_store_at, NativeDirectoryLock};
 use std::sync::Arc;
 use std::time::Duration;
@@ -301,4 +302,70 @@ fn queued_sql_progresses_past_concurrent_close_waiters_with_one_blocking_worker(
             .expect("closed writer slot")
             .is_none());
     });
+}
+
+/// An upgrade asks whether earlier writes have landed. A reader that never
+/// finishes and a write admitted afterwards must not hold that answer up.
+#[tokio::test]
+async fn admitted_writes_are_awaited_without_readers_or_later_writes() {
+    let lifecycle = Arc::new(ConnectionLifecycle::default());
+    let reader = lifecycle.admit().expect("reader");
+    let earlier = lifecycle.admit_write().expect("earlier write");
+    let mut wait = Box::pin(lifecycle.wait_admitted_writes());
+    assert!(futures_pending(&mut wait).await);
+    let later = lifecycle.admit_write().expect("later write");
+    drop(earlier);
+    tokio::time::timeout(Duration::from_secs(5), &mut wait)
+        .await
+        .expect("only the earlier write is awaited");
+    let mut idle = Box::pin(lifecycle.wait_idle());
+    drop(later);
+    assert!(futures_pending(&mut idle).await, "the reader still counts");
+    drop(reader);
+    tokio::time::timeout(Duration::from_secs(5), idle)
+        .await
+        .expect("idle once every operation ended");
+}
+
+async fn futures_pending(future: &mut (impl std::future::Future<Output = ()> + Unpin)) -> bool {
+    tokio::select! {
+        biased;
+        () = future => false,
+        () = std::future::ready(()) => true,
+    }
+}
+
+/// The installer's shutdown check must answer while a long read, such as the
+/// background integrity check, is still running, and must still count a write
+/// whose caller has gone away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_inventory_waits_for_an_abandoned_write_but_not_for_a_reader() {
+    let directory = tempfile::tempdir().expect("directory");
+    let sqlite = Arc::new(SqliteStore::open(&directory.path().join("plurx.db")).expect("database"));
+    let _integrity_check = sqlite.lifecycle.admit().expect("long read");
+    let (started, observed) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let writer_store = Arc::clone(&sqlite);
+    let writer = tokio::spawn(async move {
+        writer_store
+            .with_conn(move |_| {
+                let _ = started.send(());
+                let _ = wait.recv();
+                Ok(())
+            })
+            .await
+    });
+    observed.await.expect("the write owns the connection");
+    writer.abort();
+    let _ = writer.await;
+    let mut inventory = Box::pin(sqlite.settled_adaptive_inventory_is_empty("node-a"));
+    let answered_early = tokio::time::timeout(Duration::from_millis(100), &mut inventory)
+        .await
+        .is_ok();
+    release.send(()).expect("release the abandoned write");
+    assert!(!answered_early);
+    assert!(tokio::time::timeout(Duration::from_secs(30), inventory)
+        .await
+        .expect("a running read does not hold the inventory up")
+        .expect("inventory"));
 }
