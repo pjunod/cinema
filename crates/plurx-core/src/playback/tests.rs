@@ -1918,6 +1918,41 @@ fn the_reason_names_the_grade_the_demotion_costs() {
     );
 }
 
+#[test]
+fn av1_profile_10_does_not_promise_a_metadata_strip_on_a_copy() {
+    let mut source = file("mp4", "av1", "aac");
+    source.bit_depth = Some(10);
+    source.hdr = Some("dolby_vision".into());
+    source.dolby_vision = DolbyVisionFacts {
+        profile: Some(10),
+        bl_compat_id: Some(6),
+        rpu_present: Some(true),
+        el_present: Some(false),
+        ..Default::default()
+    };
+    let mut client = caps_profile(
+        vec!["mp4".into()],
+        vec!["av1".into(), "hevc".into()],
+        vec!["aac".into()],
+        None,
+        true,
+        false,
+    );
+    client.dolby_vision_profiles = vec![5, 8];
+    let node = RenderCaps::proven(true);
+    let fallback = decide(&source, &client, &node);
+    assert_eq!(fallback.method, PlaybackMethod::Transcode, "{fallback:?}");
+    assert!(!fallback.preserve_dolby_vision);
+    assert!(!fallback.convert_dolby_vision);
+    assert!(fallback.reasons.iter().any(|r| r.contains("AV1")));
+
+    client.dolby_vision_profiles.push(10);
+    let native = decide(&source, &client, &node);
+    assert_eq!(native.method, PlaybackMethod::DirectPlay);
+    assert!(native.preserve_dolby_vision);
+    assert_eq!(native.delivered_dolby_vision_profile, Some(10));
+}
+
 /// A planned strip that gets overtaken must not keep describing itself.
 ///
 /// The strip branch says the compatible HDR base was "kept" — true of the
