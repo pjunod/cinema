@@ -30,7 +30,7 @@ struct RemotePairingApprovalView: View {
                 Text("Pair a Cinema phone").font(.title2.bold())
                 if let instance = remote.serverInstanceID,
                    let image = RemotePairingQR.image(instance: instance, challenge: challenge) {
-                    Image(uiImage: image).interpolation(.none).resizable().scaledToFit().frame(width: 240, height: 240)
+                    Image(uiImage: image).interpolation(.high).resizable().scaledToFit().frame(width: 260, height: 260)
                         .accessibilityLabel("Pairing QR code")
                 }
                 Text(challenge.code).font(.system(size: 44, weight: .bold, design: .monospaced))

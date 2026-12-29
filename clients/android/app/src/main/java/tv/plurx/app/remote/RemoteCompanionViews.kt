@@ -36,11 +36,9 @@ internal object RemotePairingQr {
     fun bitmap(challenge: JsonObject): Bitmap? = runCatching {
         val rows = challenge["qr_modules"]?.takeUnless { it == JsonNull }?.jsonArray?.map { it.jsonPrimitive.content } ?: return null
         require(rows.size in 21..177 && rows.all { it.length == rows.size && it.all { ch -> ch == '0' || ch == '1' } })
-        val scale = 6; val quiet = 4; val size = (rows.size + quiet * 2) * scale
-        Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { bitmap ->
-            bitmap.eraseColor(android.graphics.Color.WHITE)
-            rows.forEachIndexed { y, row -> row.forEachIndexed { x, ch -> if (ch == '1') repeat(scale) { dy -> repeat(scale) { dx -> bitmap.setPixel((x + quiet) * scale + dx, (y + quiet) * scale + dy, android.graphics.Color.BLACK) } } } }
-        }
+        val matrix = com.google.zxing.common.BitMatrix(rows.size + 8)
+        rows.forEachIndexed { y, row -> row.forEachIndexed { x, ch -> if (ch == '1') matrix.set(x + 4, y + 4) } }
+        tv.plurx.app.ui.brandedQrBitmap(matrix)
     }.getOrNull()
 }
 @Composable
@@ -61,7 +59,7 @@ internal fun RemoteRootOverlay(remote: RemoteClientModel, television: Boolean) {
                     else if (remote.pairingExpired) Text("This TV code expired. Get a new code to try again.")
                     else if (challenge != null) {
                         Text("Choose this TV in Cinema on your phone, then enter this code or scan the QR.")
-                        RemotePairingQr.bitmap(challenge)?.let { Image(it.asImageBitmap(), "TV pairing QR", Modifier.size(240.dp)) }
+                        RemotePairingQr.bitmap(challenge)?.let { Image(it.asImageBitmap(), "TV pairing QR", Modifier.size(240.dp), filterQuality = androidx.compose.ui.graphics.FilterQuality.High) }
                         Text(challenge.string("code"), style = MaterialTheme.typography.headlineLarge)
                         Text("Expires in two minutes. Approval stays on this TV.")
                     }
