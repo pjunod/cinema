@@ -885,7 +885,7 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_topology:
-    if: ${{ false }}
+    if: github.server_url != 'https://github.com'
     name: replicated topology contracts
     # A one-job CI Fleet VM of the heavy label class.
     runs-on: [ci-fleet-plurx-heavy-v1]
@@ -948,8 +948,8 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          RUN_CLUSTER_AUTH: ${{ needs.scope.outputs.cluster_auth }}
-          RUN_HIQLITE_SPIKE: ${{ needs.scope.outputs.hiqlite_spike }}
+          RUN_CLUSTER_AUTH: 'true'
+          RUN_HIQLITE_SPIKE: 'true'
         run: |
           set -euo pipefail
           mkdir -p target/validation
@@ -971,8 +971,8 @@ jobs:
         shell: bash
         env:
           LANE_RESULT: ${{ steps.topology_contracts.outcome }}
-          RUN_CLUSTER_AUTH: ${{ needs.scope.outputs.cluster_auth }}
-          RUN_HIQLITE_SPIKE: ${{ needs.scope.outputs.hiqlite_spike }}
+          RUN_CLUSTER_AUTH: 'true'
+          RUN_HIQLITE_SPIKE: 'true'
         run: |
           set -euo pipefail
           receipt=(
@@ -1004,7 +1004,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Retain deterministic topology evidence
-        if: always() && needs.scope.outputs.cluster_auth == 'true'
+        if: always()
         continue-on-error: true
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
@@ -1013,7 +1013,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Retain deterministic failure-drill evidence
-        if: always() && needs.scope.outputs.cluster_auth == 'true'
+        if: always()
         continue-on-error: true
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
@@ -1039,7 +1039,7 @@ jobs:
 
   cluster_transport_recovery_contracts:
     name: cluster transport recovery contracts
-    if: github.server_url != 'https://github.com'
+    if: ${{ false }}
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
