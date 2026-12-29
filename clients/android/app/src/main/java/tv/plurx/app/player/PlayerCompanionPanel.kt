@@ -45,9 +45,9 @@ import tv.plurx.app.ui.AppViewModel
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.catchingUnlessCancelled
 import tv.plurx.app.ui.compactRuntimeLabel
-import tv.plurx.app.ui.components.NetworkImage
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.TvIconButton
-import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.theme.VideoChrome
 
 /** The season the playing episode belongs to, in order; empty for anything else. */
@@ -220,7 +220,7 @@ private fun CompanionEpisodeRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.width(112.dp).aspectRatio(16f / 9f).clip(MaterialTheme.shapes.small).background(colors.surfaceHigh)) {
-            NetworkImage(imageUrl(episode.backdrop ?: episode.poster), Modifier.fillMaxSize())
+            ItemArtwork(episode.wideArt, Modifier.fillMaxSize())
         }
         Column(Modifier.weight(1f)) {
             Text(

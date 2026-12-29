@@ -16,26 +16,27 @@ enum class LibraryChannelOrdering {
     balanced_shuffle, release_order,
 }
 
+/** The server refuses a recipe with a field left out, so every one but an unset year is sent, whatever it holds. */
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class LibraryChannelRecipe(
-    val version: Int = 1,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val version: Int = 1,
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val subject: JsonElement = JsonNull,
-    val library_ids: List<Long> = emptyList(),
-    val kinds: List<String> = listOf("movie", "episode"),
-    val genres_any: List<String> = emptyList(),
-    val tags_any: List<String> = emptyList(),
-    val keywords_any: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val library_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val kinds: List<String> = listOf("movie", "episode"),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val genres_any: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val tags_any: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val keywords_any: List<String> = emptyList(),
     val year_min: Int? = null,
     val year_max: Int? = null,
-    val include_item_ids: List<Long> = emptyList(),
-    val include_show_ids: List<Long> = emptyList(),
-    val exclude_item_ids: List<Long> = emptyList(),
-    val exclude_show_ids: List<Long> = emptyList(),
-    val ordering: LibraryChannelOrdering = LibraryChannelOrdering.balanced_shuffle,
-    val include_specials: Boolean = false,
-    val auto_refresh: Boolean = true,
-    val match_all_in_scope: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val include_item_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val include_show_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val exclude_item_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val exclude_show_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val ordering: LibraryChannelOrdering = LibraryChannelOrdering.balanced_shuffle,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val include_specials: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val auto_refresh: Boolean = true,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val match_all_in_scope: Boolean = false,
 )
 
 @Serializable
@@ -57,6 +58,20 @@ data class LibraryChannelProgramme(
     val identity: String get() = "$channel_id:$generation_id:$cycle:$ordinal"
 }
 
+/** Every page of the server's guide for these channels between two instants. */
+suspend fun PlurxApi.libraryChannelGuide(ids: List<String>, startMs: Long, endMs: Long): List<LibraryChannelProgramme> = buildList {
+    // The server answers for twenty channels at a time.
+    ids.chunked(20).forEach { group ->
+        var cursor: String? = null
+        do {
+            val page = libraryChannelGuidePage(group.joinToString(","), startMs, endMs, cursor)
+            if (!page.isSuccessful) error("Guide request failed (${page.code()})")
+            addAll(page.body().orEmpty())
+            cursor = page.headers()["X-Plurx-Next-Cursor"]
+        } while (cursor != null)
+    }
+}.sortedBy { it.starts_at_ms }
+
 @Serializable
 data class LibraryChannel(
     val id: String,
@@ -72,6 +87,8 @@ data class LibraryChannel(
     val active_epoch_ms: Long? = null,
     val pending_generation_id: String? = null,
     val pending_epoch_ms: Long? = null,
+    /** `draft`, `queued`, `building`, `ready` or `failed`; absent from a server that does not say. */
+    val build_state: String? = null,
     val favourite: Boolean = false,
     val created_at_ms: Long = 0,
     val updated_at_ms: Long = 0,

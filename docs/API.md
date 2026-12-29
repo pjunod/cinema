@@ -5535,6 +5535,16 @@ extension applies to item details; catalogue pages keep their bounded summary
 records. The web detail page also renders the already-delivered year, genres,
 video, audio and subtitle facts.
 
+An episode's `item` in the Continue Watching and item detail replies carries
+`show_title`, its series' title, under the name Local episodes use. This
+server reads it from the Source as two more metadata batches (the seasons,
+then their shows) on the connection the reply came from, so any deployed
+Source supports it. The field is absent on other kinds, and on an episode
+whose season or show is missing, not shared or in another library, whose
+lookups failed or together took over 1.5 seconds, or which came after the
+reply's 200-item authority check was full. Absence never changes
+`availability`. Catalogue pages, children and `items:batch` do not carry it.
+
 Shared Auto decisions use a supported encoded plan when an HEVC remux has no
 usable HLS index: Shared playback cannot use Local's continuous progressive
 remux fallback. The Source selects the plan before initial preparation, with
@@ -5543,7 +5553,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 
 | Method | Absolute path | Operation |
 |---|---|---|
-| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names. Availability is explicitly unverified until the Source is read. |
+| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names, from this server's own active imports and assignments. No Source is contacted, so one that is away hides nothing. `availability` is always `unverified`: whether a Source is reachable is learned from its own `/shared/imports/{import}/libraries`, which answers 503 while it is away. |
 | GET | `/api/v1/shared/imports/{import}/libraries` | Read current Source libraries visible through this viewer's assignments. |
 | GET | `/api/v1/shared/imports/{import}/libraries/{library}/items` | Read a bounded catalogue page with its Source cursor. Optional `sort` (`title`, `added`, `year`, `resolution`) and `show` (`all`, `unwatched`, `inprogress`, `watched`). Rows carry `resolution` and this viewer's `watch`; the first page also returns `sorts` (the orders this Source offers) and, unfiltered, `total`. `watched` and `inprogress` come from this server's own history (at most 200, newest first). |
 | GET | `/api/v1/shared/imports/{import}/items/{item}/children` | Read a bounded page of children after authorizing the current parent item. |

@@ -34,9 +34,10 @@ import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.ui.components.MediaFactChip
-import tv.plurx.app.ui.components.NetworkImage
+import tv.plurx.app.ui.components.ItemArt
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.detailMediaFacts
-import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.posterArt
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
@@ -75,12 +76,12 @@ internal fun DetailTabletopTop(
     onSynopsisClipped: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val backdrop = item.backdrop
-    val poster = item.poster.takeIf { backdrop == null }
+    val backdrop = ItemArt.of(item, wide = true, either = false)
+    val poster = item.posterArt.takeIf { backdrop == null }
     val ground = Bg
     Box(modifier.background(ground)) {
         if (backdrop != null) {
-            NetworkImage(imageUrl(backdrop), Modifier.fillMaxSize())
+            ItemArtwork(backdrop, Modifier.fillMaxSize())
             // Back's scrim: the arrow holds 3:1 over the brightest frame.
             Column(Modifier.fillMaxWidth()) {
                 Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(ground.copy(alpha = 0.7f)))
@@ -92,8 +93,8 @@ internal fun DetailTabletopTop(
             Spacer(Modifier.height(64.dp))
             if (poster != null) {
                 // The poster whole, never cropped or stretched to the width.
-                NetworkImage(
-                    imageUrl(poster),
+                ItemArtwork(
+                    poster,
                     Modifier.weight(1f).fillMaxWidth().padding(bottom = 16.dp),
                     contentScale = ContentScale.Fit,
                 )

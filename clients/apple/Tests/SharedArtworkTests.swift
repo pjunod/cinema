@@ -16,7 +16,7 @@ private final class ArtworkHTTP: URLProtocol {
             guard let (mime, data) = try Self.respond(request) else { return }
             var headers = ["Content-Type": mime]
             if let key = Self.cacheKey, mime == "image/png" { headers["X-Plurx-Art-Cache-Key"] = key }
-            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: headers)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: mime == "busy" ? 429 : 200, httpVersion: nil, headerFields: headers)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data); client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
@@ -140,6 +140,50 @@ final class SharedArtworkTests: XCTestCase {
         XCTAssertNotNil(nextImage.image)
         XCTAssertEqual(networkReads, 2)
         XCTAssertNil(secondImage.image)
+    }
+
+    /// Every reader is busy: the picture is read when one is free, rather than
+    /// left blank for as long as its card is on screen.
+    @MainActor
+    func testAPictureRefusedForWantOfRoomWaitsForItsTurn() async throws {
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let ref = try JSONSerialization.jsonObject(with: encoder.encode(reference))
+        let detail: [String: Any] = ["item": ["source": "shared", "reference": ref, "title": "Source A", "kind": "movie", "genres": [], "art": [["kind": "poster", "variant": "w300", "url": url]], "poster_url": url], "files": [], "delivery_status": "unavailable"]
+        let image = png()
+        var reads = 0
+        ArtworkHTTP.respond = { request in
+            if request.url?.path == self.url { reads += 1; return ("image/png", image) }
+            return ("application/json", try JSONSerialization.data(withJSONObject: detail))
+        }
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [ArtworkHTTP.self]
+        let subject = try await SharedLibraryClient(testTransport: URLSession(configuration: config)).detail(reference).item.artworkSubject
+        var busy = try (0..<4).map { _ in try SharedArtworkBudget.compressed.acquire(SharedArtworkBudget.assetLimit) }
+        let state = SharedArtworkImageState()
+        let load = Task { await state.load(subject, backdrop: false) }
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertNil(state.image); XCTAssertEqual(reads, 0, "a fifth picture was read")
+        busy.removeAll()
+        await load.value
+        XCTAssertNotNil(state.image); XCTAssertEqual(reads, 1)
+        state.stop()
+    }
+
+    @MainActor func testAPictureRefusedAsBusyIsAskedForAgain() async throws {
+        let encoder = JSONEncoder(); encoder.keyEncodingStrategy = .convertToSnakeCase
+        let ref = try JSONSerialization.jsonObject(with: encoder.encode(reference))
+        let detail: [String: Any] = ["item": ["source": "shared", "reference": ref, "title": "Source A", "kind": "movie", "genres": [], "art": [["kind": "poster", "variant": "w300", "url": url]], "poster_url": url], "files": [], "delivery_status": "unavailable"]
+        let image = png()
+        var reads = 0
+        ArtworkHTTP.respond = { request in
+            if request.url?.path == self.url { reads += 1; return reads == 1 ? ("busy", Data()) : ("image/png", image) }
+            return ("application/json", try JSONSerialization.data(withJSONObject: detail))
+        }
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [ArtworkHTTP.self]
+        let subject = try await SharedLibraryClient(testTransport: URLSession(configuration: config)).detail(reference).item.artworkSubject
+        let state = SharedArtworkImageState()
+        await state.load(subject, backdrop: false)
+        XCTAssertNotNil(state.image); XCTAssertEqual(reads, 2)
+        state.stop()
     }
 
     func testActualInFlightTaskCancellationRetiresURLSessionAndAdmission() async throws {
