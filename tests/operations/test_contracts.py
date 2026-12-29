@@ -6107,6 +6107,8 @@ assert.equal(context.ACT_TIMER, null);
                         self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096", header)
                         self.assertIn("        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}", header)
                         self.assertIn('          major: "8"', block)
+                        self.assertIn("ffmpeg::tests::nightly_runner_has_ffmpeg_readrate", block)
+                        self.assertIn("-- --exact --ignored --nocapture", block)
                     if (relative, name) in outside:
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")
