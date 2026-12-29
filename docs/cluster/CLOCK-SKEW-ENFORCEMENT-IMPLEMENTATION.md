@@ -51,7 +51,9 @@ describe the source they were written against. On `main`:
   re-reads it every 10 s (`crates/plurxd/src/clock_offset.rs`); a failed read
   keeps the node's current mode. While off, every guarded decision is
   admitted and `/readyz` ignores the clock; would-be refusals are counted in
-  `plurx_cluster_clock_advisory_refusals_total`. Startup is always advisory.
+  `plurx_cluster_clock_advisory_refusals_total`. A starting node's own guard
+  is always advisory, but the leader that admits a new voter applies the
+  switch (see the 2026-12-28 note).
   The switch contradicts the design's §3.8 and awaits Paul's ruling (see the
   2026-10-04 relevance pass §2.2).
 - **Being corrected.** The 2026-10-04 close-out PR changes three behaviours
@@ -363,6 +365,37 @@ and enforcement itself are untouched; their ruling is separate):
   production shape: membership watch bound, directory absent ⇒ every peer a
   voter.
 - S-14 wiring pin: `removal_call_sites_bind_their_own_path_and_reconcile`.
+
+**2026-12-28 correction: no new voter could join an enforcing cluster.**
+`a39b8016eb` (2026-10-04) removed the joiner's wait for clock evidence,
+because a starting node cannot know the switch and must not be held up by an
+advisory guard. The leader still enforced. `AddLearner` changes the applied
+membership, which drops every sample the leader holds, and the joiner asked
+for its vote milliseconds after opening its HTTP listener. The leader refused
+with `Unknown`, the joiner exited, and no round ever measured it. One join
+failed this way on every one of at least eight starts.
+
+- *Wait on the leader's answer.* `promote_once_clock_is_measured` repeats the
+  request once a second while the leader answers `cluster_clock_unbounded`,
+  inside the unchanged startup deadline. The leader's answer is the only
+  evidence that also carries its mode, so an advisory leader causes no wait.
+- *Not a renewed ticket.* The leader builds that refusal in
+  `PreparedStartupMembershipAdmission::redeem`, before the change reaches
+  Raft, and each request captures its own original proof there. A request that
+  ends any other way may have been submitted and is still never repeated.
+- *Refusal stays.* The last request leaves `CLOCK_PROMOTION_RESERVE` of the
+  deadline, so a vote admitted late is not committed for a node that is about
+  to exit. After it the start fails with the leader's cause.
+- *Finalization.* The promotion changes the membership again, so the leader
+  refuses `finalize` until its next round. `finalize_once_clock_is_measured`
+  waits up to `CLOCK_JOIN_FINALIZE_WAIT` on the same code.
+
+Tests: `a_voter_joins_under_an_enforced_clock_guard_once_the_leader_has_measured_it`
+(two real nodes, the leader's first round held until it has refused),
+`a_joining_voter_waits_while_the_leader_has_not_measured_its_clock`,
+`a_joining_voter_the_leader_never_bounds_is_refused_with_the_cause`,
+`a_promotion_whose_outcome_is_unknown_is_never_submitted_again` and
+`join_finalization_waits_only_for_the_coordinators_clock_and_only_so_long`.
 
 ### E0 interfaces — local policy without an irreversible operation
 

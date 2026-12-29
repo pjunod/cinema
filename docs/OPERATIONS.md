@@ -2587,8 +2587,29 @@ clock. **On**: session
 takeover, the expired-session scan and membership changes are refused while
 the clock roster is not fully observed or an offset is outside the 2,000 ms
 bound, and `/readyz` answers 503 `clock unbounded` after two consecutive
-violating rounds; startup is never refused. Fenced removal of the member that
-is down still works. Whether this switch stays awaits Paul's ruling; see the
+violating rounds. Fenced removal of the member that is down still works.
+
+The guard never refuses the start of a node that is already a member. A **new
+voter** is different: the leader must admit its vote, and
+an enforcing leader does that only after it has measured the new node and
+every voter within the bound. Adding the node clears the leader's earlier
+measurements, so its first answer is normally a refusal. The new node logs
+`waiting for the cluster leader to measure this node's clock before promotion`
+and asks again every second, usually for a few seconds and at most until 10
+seconds before its 45-second admission deadline. If the leader still refuses then, startup ends
+with `startup promotion: cluster_clock_unbounded: …` and the cause, and the
+next start tries again: check NTP on every node, that every voter is up, and
+that the leader can reach the new node's HTTP address. Do not turn the guard
+off to get a node in. The leader counts each refusal in
+`plurx_cluster_clock_refusals_total{decision="membership_change"}`, so a few
+of them during a join are expected.
+
+The promotion changes the voter set, so the leader measures once more before
+it finalizes the join token; the new voter waits up to 30 seconds for that.
+If it runs out, the voter keeps serving, logs `token finalization is pending`
+and finalizes at its next start.
+
+Whether this switch stays awaits Paul's ruling; see the
 [enforcement plan](cluster/CLOCK-SKEW-ENFORCEMENT-IMPLEMENTATION.md)'s
 2026-10-04 note. These series say which mode a node is in and what it did:
 

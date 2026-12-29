@@ -1,0 +1,1 @@
+- **2026-12-28 · New voters join with the clock guard on:** Claude, E-0B50AD011D, `claude/voter-join-waits-for-clock`. A joining voter now waits, within its startup deadline, for the leader to measure its clock. Next: review, lane, land. [Ledger](../cluster/CLOCK-SKEW-ENFORCEMENT-IMPLEMENTATION.md).
