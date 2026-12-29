@@ -662,6 +662,9 @@ behind a non-default `semantic-search` feature; the branch was deleted after
 the run and nothing from it is merged. To re-measure (for example after a
 candle upgrade), dispatch `.forgejo/workflows/k08-build-measure.yml` on any
 branch; it measures both sides whenever plurxd has that feature.
+New measurements use the fast Rust gate's pinned image in a one-job VM
+with four CPUs and 16 GiB of memory. Compare both modes on the same commit
+under those limits. The original measurements below used a different host.
 
 **(d) The rayon pool, bounded without touching the global one.** The review
 proposes `rayon::ThreadPoolBuilder::new().num_threads(2).build_global()`.

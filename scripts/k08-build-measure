@@ -111,9 +111,14 @@ for u in sorted(units, key=lambda u: -u["duration"])[:12]:
 PY
 }
 
+if [[ "$mode" == serial ]]; then
+  export CARGO_BUILD_JOBS=1
+fi
+
 log "| measure | value | command |"
 log "|---|---|---|"
 log "| mode | $mode | runner $(hostname) · nproc $(nproc) · $(rustc -V) |"
+log "| Cargo check jobs | ${CARGO_BUILD_JOBS:-auto} | |"
 log "| head | $(git rev-parse HEAD) | semantic-search feature present: $has_feature |"
 cargo fetch --locked > "$out/fetch.log" 2>&1
 
@@ -137,6 +142,10 @@ case "$mode" in
       cold plurxd-shipped-check-cold cargo check --locked -p plurxd --features semantic-search
       size plurxd-shipped-check
     fi
+    if [[ -n "${K08_BUILD_JOBS:-}" ]]; then
+      export CARGO_BUILD_JOBS="$K08_BUILD_JOBS"
+      log "| Cargo build and test jobs | $CARGO_BUILD_JOBS | |"
+    fi
     steady_state plurxd
     if $has_feature; then
       steady_state plurxd-shipped --features semantic-search
@@ -144,7 +153,6 @@ case "$mode" in
     subtree_report "$out/workspace-check-timing.html"
     ;;
   serial)
-    export CARGO_BUILD_JOBS=1
     cold workspace-check-serial-cold cargo check --workspace --locked --all-targets --timings
     cp "$scratch/cargo-timings/cargo-timing.html" "$out/workspace-check-serial-timing.html"
     timed workspace-check-serial-warm cargo check --workspace --locked --all-targets
