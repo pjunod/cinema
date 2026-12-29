@@ -7157,9 +7157,8 @@ LIMIT 1
         if now_ms < 0 {
             return Err(invalid("invalid background maintenance time"));
         }
-        let request = encode(
-            &serde_json::json!({"now_ms": now_ms, "command_id": uuid::Uuid::new_v4().to_string()}),
-        )?;
+        let command_id = uuid::Uuid::new_v4().to_string();
+        let request = encode(&serde_json::json!({"now_ms": now_ms, "command_id": command_id}))?;
         let reconciled = super::background_jobs_subtitle::reconcile(self, &request).await?;
         // A removed node's stale-verdict sweep reopens hold their titles for
         // nobody; cancelling them settles each title again.
@@ -7191,7 +7190,28 @@ LIMIT 1
         {
             return Ok(reconciled || refreshed);
         }
-        self.queue_sql(MAINTENANCE_SQL.to_owned(), request, true, true)
+        let due = self
+            .queue_sql(
+                super::background_queue_upkeep::CANDIDATES_SQL.to_owned(),
+                encode(&super::background_queue_upkeep::candidates_request(
+                    &command_id,
+                    now_ms,
+                ))?,
+                false,
+                false,
+            )
+            .await?;
+        let (command, request) = match due.into_iter().next() {
+            Some(request) => (super::background_queue_upkeep::UPKEEP_SQL, request),
+            None => {
+                // Expected only until this replica has applied the install.
+                tracing::warn!(
+                    "queue maintenance command is not installed as committed; using the slower one"
+                );
+                (MAINTENANCE_SQL, request)
+            }
+        };
+        self.queue_sql(command.to_owned(), request, true, true)
             .await?;
         Ok(true)
     }

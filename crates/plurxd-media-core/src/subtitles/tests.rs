@@ -1240,6 +1240,150 @@ async fn a_cue_indexed_track_is_extracted_without_demuxing_the_source() {
     );
 }
 
+/// Burn a track from a cold cache; the sidecar's bytes and its cue times.
+async fn cold_burn(dir: &Path, file: &MediaFile, index: i64) -> (Vec<u8>, Vec<String>) {
+    let BurnSource::File(mut handle) = ensure_burn_source(
+        &dir.join(format!("burn-{}", file.id)),
+        file,
+        index,
+        None,
+        SIDECAR_JOIN_UNBOUNDED,
+        &crate::subtitle_source::StoreAccess::off(),
+        crate::process_control::ChildClass::Background,
+    )
+    .await
+    .expect("burn sidecar") else {
+        panic!("the track has cues to burn");
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut handle, &mut bytes).expect("sidecar bytes");
+    let copy = dir.join(format!("burn-{}.mks", file.id));
+    std::fs::write(&copy, &bytes).expect("sidecar copy");
+    let probed = std::process::Command::new(crate::ffmpeg::ffprobe_bin())
+        .args(["-v", "error", "-select_streams", "s:0"])
+        .args(["-show_entries", "packet=pts_time,duration_time"])
+        .args(["-of", "csv=p=0"])
+        .arg(&copy)
+        .output()
+        .expect("ffprobe");
+    assert!(probed.status.success(), "{probed:?}");
+    let cues = String::from_utf8(probed.stdout)
+        .expect("utf8")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    (bytes, cues)
+}
+
+/// The defect: a cold burn read the whole film to find one subtitle track —
+/// 402 s for a 79.5 GB remux — while the start waits 5 s for it. The track's
+/// own blocks give the same cues, at the same times, with the same fonts.
+#[tokio::test]
+async fn a_cue_indexed_burn_track_is_extracted_without_demuxing_the_source() {
+    use crate::mkv_sparse::fixture::{Block, Fixture};
+    if !ffmpeg_and_ffprobe_present().await {
+        eprintln!("skipping: ffmpeg/ffprobe not installed");
+        return;
+    }
+    let dir = crate::test_tempdir().expect("dir");
+    let font = b"plurx-embedded-font".repeat(64);
+    // `start` puts the container's first timestamp away from zero, which is
+    // what the two routes rebase differently.
+    let styled = |id, start: u64, frames: Vec<(u64, u64)>| {
+        let mut file = cue_indexed_file(
+            dir.path(),
+            id,
+            Fixture {
+                tracks: vec![
+                    (1, 2, "A_PCM/INT/LIT"),
+                    (2, 17, "S_TEXT/ASS"),
+                    (3, 17, "S_HDMV/PGS"),
+                ],
+                clusters: vec![
+                    (
+                        start,
+                        vec![Block::media(0), Block::text(2, 100, "first line", 900)],
+                    ),
+                    (
+                        start + 5000,
+                        vec![
+                            Block::media(0),
+                            Block::text(2, 250, "second line", 1200),
+                            Block::text(3, 300, "bitmap", 500),
+                        ],
+                    ),
+                    (
+                        start + 10_000,
+                        vec![Block::media(0), Block::text(2, 10, "third line", 800)],
+                    ),
+                ],
+                frames,
+                font: Some(("Embedded.ttf", font.clone())),
+                ..Default::default()
+            },
+        );
+        file.subtitle_streams = vec![subtitle(0, "ass"), subtitle(1, "hdmv_pgs_subtitle")];
+        file
+    };
+    let carries_font = |bytes: &[u8]| bytes.windows(font.len()).any(|part| part == font);
+
+    for (id, start) in [(9_120, 0), (9_130, 7_500)] {
+        // Ordinal 0 is the styled track, 1 the picture track.
+        for (index, expected) in [(0, 3), (1, 1)] {
+            let indexed = styled(id + index, start, vec![(2, 3), (3, 1)]);
+            let (bytes, cues) = cold_burn(dir.path(), &indexed, index).await;
+            assert_eq!(burn_routes_for_test(indexed.id), ["cue-index"]);
+            assert_eq!(cues.len(), expected, "every cue of the track: {cues:?}");
+            assert_eq!(
+                carries_font(&bytes),
+                index == 0,
+                "libass draws the styled track with its fonts; a picture needs none"
+            );
+
+            // The same bytes without the proof take the demux, and agree.
+            let unproven = styled(id + 5 + index, start, Vec::new());
+            let (demuxed, demuxed_cues) = cold_burn(dir.path(), &unproven, index).await;
+            assert_eq!(burn_routes_for_test(unproven.id), ["source"]);
+            assert!(carries_font(&demuxed));
+            assert_eq!(cues, demuxed_cues, "track {index}, start {start} ms");
+        }
+    }
+}
+
+/// A track the statistics prove empty burns nothing, and the film is not read
+/// to learn it.
+#[tokio::test]
+async fn a_cue_indexed_empty_track_burns_nothing_without_a_demux() {
+    use crate::mkv_sparse::fixture::{Block, Fixture};
+    if !ffmpeg_and_ffprobe_present().await {
+        eprintln!("skipping: ffmpeg/ffprobe not installed");
+        return;
+    }
+    let dir = crate::test_tempdir().expect("dir");
+    let file = cue_indexed_file(
+        dir.path(),
+        9_113,
+        Fixture {
+            clusters: vec![(0, vec![Block::media(0), Block::text(3, 300, "bitmap", 500)])],
+            frames: vec![(2, 0), (3, 1)],
+            ..Default::default()
+        },
+    );
+    let answer = ensure_burn_source(
+        &dir.path().join("burn"),
+        &file,
+        0,
+        None,
+        SIDECAR_JOIN_UNBOUNDED,
+        &crate::subtitle_source::StoreAccess::off(),
+        crate::process_control::ChildClass::Background,
+    )
+    .await
+    .expect("an empty track is an answer");
+    assert!(matches!(answer, BurnSource::Nothing));
+    assert!(burn_routes_for_test(file.id).is_empty());
+}
+
 /// The subset is staged in the sidecar's own cache directory. It used the
 /// system temporary directory, which the shipped unit makes read-only, so
 /// every indexed track fell back to demuxing the whole source there.

@@ -227,7 +227,7 @@
         "anchor": "Query::Transaction(req) => {",
         "scope": "arm",
         "item": "fn spawn_writer > arm",
-        "item_sha256": "d1e1e1962b8d168ef3af7583be88aa7f1b6ba4fbb880e9b2c10e50fb2df152fb"
+        "item_sha256": "4e857b9162173e827bc2afd8c8a0662e600654127452ed1ccd6d78482e5122b9"
       },
       {
         "table": "28 library completion conditional update",
@@ -860,6 +860,46 @@
         "scope": "item",
         "item": "fn send_reply",
         "item_sha256": "e76b46a91ce38e2a47b0700dfc6f9a0f73990891ce9f390a939f819c32eb916b"
+      },
+      {
+        "table": "same-file dependency of spawn_writer: writer.rs fn local_failure_kind",
+        "source": "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs",
+        "anchor": "fn local_failure_kind(error: &rusqlite::Error) -> Option<LocalFailure> {",
+        "scope": "item",
+        "item": "fn local_failure_kind",
+        "item_sha256": "9af8f4e520de55acbe4d481b8739f1d071b9fa7d4430917b73cb47aecabc9917"
+      },
+      {
+        "table": "same-file dependency of spawn_writer: writer.rs fn apply_error",
+        "source": "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs",
+        "anchor": "fn apply_error(error: rusqlite::Error, otherwise: impl FnOnce(rusqlite::Error) -> Error) -> Error {",
+        "scope": "item",
+        "item": "fn apply_error",
+        "item_sha256": "324d20ec1c73c3ae603649c82877a7066c67df9a98eeef2fa644e4f977d5450e"
+      },
+      {
+        "table": "same-file dependency of spawn_writer: writer.rs fn note_local_failure",
+        "source": "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs",
+        "anchor": "fn note_local_failure(",
+        "scope": "item",
+        "item": "fn note_local_failure",
+        "item_sha256": "212718abb00033996bed90cdc8d2aa878f335c1b33e5c7005b7f7cb71abeb75e"
+      },
+      {
+        "table": "same-file dependency of spawn_writer: writer.rs fn hold_entry_on_local_failure",
+        "source": "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs",
+        "anchor": "fn hold_entry_on_local_failure<T>(",
+        "scope": "item",
+        "item": "fn hold_entry_on_local_failure",
+        "item_sha256": "80dbdb45b050d94dc713ceada77bddcf9733848699ea9f8ea1e6b35d8f81ae2b"
+      },
+      {
+        "table": "same-file dependency of spawn_writer: writer.rs impl RebuildFlag > fn condemn",
+        "source": "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs",
+        "anchor": "fn condemn(&mut self) {",
+        "scope": "item",
+        "item": "impl RebuildFlag > fn condemn",
+        "item_sha256": "ac9b167312f05a71e2715057cd1adf670030a78eb523682d1f5c8874a51b9cd9"
       },
       {
         "table": "same-file dependency of spawn_writer: writer.rs #[cfg(debug_assertions)] fn check_stmt_params_count",

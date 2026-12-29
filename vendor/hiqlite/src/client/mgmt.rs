@@ -1056,6 +1056,7 @@ impl Client {
         {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
         }
         #[cfg(feature = "cache")]
         {
@@ -1081,6 +1082,7 @@ impl Client {
         {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
             while !state
                 .raft_db
                 .snapshot_executor
@@ -1362,6 +1364,7 @@ impl Client {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
 
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
             if !state
                 .raft_db
                 .snapshot_executor

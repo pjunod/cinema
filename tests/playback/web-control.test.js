@@ -2698,9 +2698,14 @@ async function main() {
     "a commit may not ride the exchange that ends the session");
   assert.equal(control.validAcknowledgement(ack("failed"), "active"), true);
   assert.equal(control.validAcknowledgement(ack("aborted"), "end"), true,
-    "an abort may ride the end — only `committed` may not");
+    "an abort may ride the end — `committed` and `switched` may not");
+  const switched=ack("switched",{first_frame_unix_ms:1_757_000_000_000});
+  assert.equal(control.validAcknowledgement(switched,"active"),true);
+  assert.equal(control.validAcknowledgement(switched,"end"),false);
+  assert.equal(control.validAcknowledgement(ack("switched"),"active"),false,
+    "switched without the frame it reports is a 400");
   assert.equal(control.validAcknowledgement(ack("prepared"), "active"), false,
-    "there is no sixth state");
+    "there is no seventh state");
   assert.equal(control.validAcknowledgement(
     Object.assign(ack("failed"), { action_id: "nope" }), "active"), false);
 
@@ -2943,6 +2948,7 @@ async function main() {
         shippedSource("preparedSettlementDone"), shippedSource("markPreparedSettlement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("flushPreparedSettlement"), shippedSource("cancelPreparedFirstFrame"),
         shippedSource("endingPlaybackControlSnapshot"),
@@ -3978,6 +3984,7 @@ async function main() {
         shippedSource("preparedSettlementDone"), shippedSource("markPreparedSettlement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("flushPreparedSettlement"), shippedSource("cancelPreparedFirstFrame"),
         shippedSource("endingPlaybackControlSnapshot"),
@@ -4486,6 +4493,7 @@ async function main() {
         shippedSource("streamHasVideo"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("preparedVideoElement"), shippedSource("ensurePreparedVideoElement"),
         shippedSource("preparedState"),

@@ -596,6 +596,55 @@ fn background_identity_sql() -> &'static str {
     AND job.lease_expires_ms>json_extract($1,'$.now_ms')
     AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||job.owner_node_id)"#
 }
+/// How long a pause waits for its charge. A write that lands later is still
+/// right, or does nothing once the lease is paused.
+const PAUSE_CHARGE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Charge the job for its read since the last renewal. The pause itself moves
+/// the lease out of `active`, which the charge trigger does not count, so a
+/// job that pauses more often than it renews would read almost for free.
+/// Only a key another group wants keeps charges, and only then is this a write.
+async fn charge_before_pause<T: QueueSql>(
+    store: &T,
+    token: &super::background_jobs::JobToken,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let body = encode(&serde_json::json!({"token": token, "now_ms": now_ms}))?;
+    let lease = format!(
+        "source_leases.lease_id='job:'||json_extract($1,'$.token.job_id')||':'||json_extract($1,'$.token.fence')
+          AND source_leases.owner_kind='job' AND source_leases.phase='active'
+          AND source_leases.renewed_at_ms<json_extract($1,'$.now_ms')
+          AND EXISTS(SELECT 1 FROM background_jobs job WHERE {})",
+        background_identity_sql()
+    );
+    let wanted = store
+        .queue_sql(
+            format!(
+                "SELECT 'true' AS result_json FROM source_leases,json_each(source_leases.resource_keys_json) held_key
+                  JOIN reader_turn_wants want ON want.resource_key=held_key.value AND want.grp!={group}
+                  WHERE {lease} LIMIT 1",
+                group = super::reader_turns::reader_turn_group!(
+                    "json_extract(source_leases.owner_json,'$.job_kind')"
+                ),
+            ),
+            body.clone(),
+            false,
+            false,
+        )
+        .await?;
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    store
+        .queue_transaction(vec![(
+            format!(
+                "UPDATE source_leases SET renewed_at_ms=json_extract($1,'$.now_ms') WHERE {lease}"
+            ),
+            body,
+        )])
+        .await
+}
+
 pub(super) async fn pause_background<T: QueueSql>(
     store: &T,
     token: super::background_jobs::JobToken,
@@ -604,6 +653,20 @@ pub(super) async fn pause_background<T: QueueSql>(
     token.validate()?;
     if now_ms < 0 {
         return Err(StoreError::Task("invalid source pause time".into()));
+    }
+    // The viewer it stops for matters more than one charge, so neither a
+    // failure nor a slow write keeps the job from giving its reader up.
+    match tokio::time::timeout(
+        PAUSE_CHARGE_WAIT,
+        charge_before_pause(store, &token, now_ms),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::debug!(%error, job_id = %token.job_id, "charging a pausing job's read");
+        }
+        Err(_) => tracing::debug!(job_id = %token.job_id, "charging a pausing job's read is slow"),
     }
     let body = encode(
         &serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"token":token,"now_ms":now_ms}),
@@ -618,6 +681,80 @@ pub(super) async fn pause_background<T: QueueSql>(
         .transpose()
         .map(|value| value.unwrap_or(false))
 }
+/// A key that keeps a paused job from going on.
+#[derive(Deserialize)]
+struct ResumeRefusal {
+    key: String,
+    /// The job's turn group; `None` for work that takes no turns.
+    grp: Option<String>,
+    /// A viewer is in the way, whatever the readers.
+    viewer: bool,
+    /// The group's want is missing or due to be written again.
+    stale: bool,
+}
+
+/// Why paused job `token` cannot have its reader back now, from this node's
+/// own rows. The owner asks about four times a second, and a proposal is a
+/// replicated write even when it is refused, so a refusal is settled here. A
+/// lagging answer costs one more ask, or a proposal the writer refuses.
+///
+/// When only taken readers or another group's turn are in the way, the job's
+/// group wants the key: otherwise whoever reads there is never charged, and
+/// it stays that group's turn.
+async fn resume_refused<T: QueueSql>(
+    store: &T,
+    token: &super::background_jobs::JobToken,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    let now = "json_extract($1,'$.now_ms')";
+    let key = "required.resource_key";
+    let group = super::reader_turns::reader_turn_group!("job.kind");
+    let sql = format!(
+        "SELECT json_object('key',key,'grp',grp,'viewer',json(CASE WHEN viewer THEN 'true' ELSE 'false' END),
+            'stale',json(CASE WHEN stale THEN 'true' ELSE 'false' END)) AS result_json
+         FROM (SELECT {key} AS key,{group} AS grp,{viewer} AS viewer,{stale} AS stale,{blocked} AS blocked
+          FROM background_jobs job JOIN background_source_pauses paused ON paused.job_id=job.id AND paused.fence=job.fence
+          JOIN background_job_required_resources required ON required.job_id=job.id AND {key} LIKE 'source_io%'
+          WHERE {identity} AND paused.phase='paused' AND NOT {live})
+         WHERE viewer OR blocked",
+        viewer = analysis_blocks(key, now),
+        stale = super::reader_turns::want_is_stale(key, group, now),
+        blocked =
+            super::reader_turns::paused_job_blocked_key(key, group, "job.owner_node_id", now),
+        identity = background_identity_sql(),
+        live = live_job_interest!("job.id", "job.fence", "json_extract($1,'$.now_ms')", current),
+    );
+    let refusals = store
+        .queue_sql(
+            sql,
+            encode(&serde_json::json!({"token": token, "now_ms": now_ms}))?,
+            false,
+            false,
+        )
+        .await?
+        .iter()
+        .map(|row| decode::<ResumeRefusal>(row))
+        .collect::<Result<Vec<_>, _>>()?;
+    if refusals.is_empty() {
+        return Ok(false);
+    }
+    if !refusals.iter().any(|refusal| refusal.viewer) {
+        let wants = refusals
+            .into_iter()
+            .filter(|refusal| refusal.stale)
+            .filter_map(|refusal| {
+                Some(super::reader_turns::Blocked {
+                    key: refusal.key,
+                    grp: refusal.grp?,
+                    joins: false,
+                })
+            })
+            .collect::<Vec<_>>();
+        super::reader_turns::write_wants(store, &wants, now_ms).await?;
+    }
+    Ok(true)
+}
+
 pub(super) async fn resume_background<T: QueueSql>(
     store: &T,
     token: super::background_jobs::JobToken,
@@ -626,6 +763,9 @@ pub(super) async fn resume_background<T: QueueSql>(
     token.validate()?;
     if now_ms < 0 {
         return Err(StoreError::Task("invalid source resume time".into()));
+    }
+    if resume_refused(store, &token, now_ms).await? {
+        return Ok(false);
     }
     let body = encode(
         &serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"token":token,"now_ms":now_ms}),
@@ -648,6 +788,12 @@ pub(super) async fn resume_background<T: QueueSql>(
         "job.owner_node_id",
         "json_extract($1,'$.now_ms')",
     );
+    // The writer decides again: a turn may have changed since the read above.
+    let turn = super::reader_turns::paused_job_turn(
+        "resource.value",
+        super::reader_turns::reader_turn_group!("job.kind"),
+        "json_extract($1,'$.now_ms')",
+    );
     let rows=store.queue_sql(format!(r#"INSERT INTO background_job_source_commands(id,operation,request_json,result_json)
       SELECT json_extract($1,'$.id'),'source_resume',$1,CASE WHEN EXISTS(SELECT 1 FROM background_jobs job
         JOIN background_source_pauses paused ON paused.job_id=job.id AND paused.fence=job.fence
@@ -658,7 +804,7 @@ pub(super) async fn resume_background<T: QueueSql>(
           OR (paused.phase='paused' AND json_array_length(paused.resource_keys_json)>0
           AND NOT EXISTS(SELECT 1 FROM (SELECT resource_key AS value FROM background_job_required_resources
             WHERE job_id=job.id AND resource_key LIKE 'source_io%') resource WHERE {blocked}
-            OR {holders} OR (NOT {live} AND {maintenance}))))) THEN 'true' ELSE 'false' END
+            OR {holders} OR (NOT {live} AND ({maintenance} OR {turn})))))) THEN 'true' ELSE 'false' END
       RETURNING result_json"#,identity=background_identity_sql()),body,true,true).await?;
     rows.first()
         .map(|row| decode(row))
@@ -2083,9 +2229,12 @@ mod source_tests {
                 .await
                 .expect("immediate foreground overlap")
                 .expect("foreground");
+        let writes = || store.0.lock().expect("connection").total_changes();
+        let before = writes();
         assert!(!resume_background(&store, job.clone(), 1003)
             .await
             .expect("resume blocked"));
+        assert_eq!(writes(), before, "a refused resume writes nothing");
         let mut stale = job.clone();
         stale.fence += 1;
         assert!(!resume_background(&store, stale, 1003)

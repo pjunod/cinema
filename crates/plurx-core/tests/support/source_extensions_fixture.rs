@@ -2141,6 +2141,19 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v180 queue upkeep command. Its table keeps no rows, and dropping
+/// it drops its triggers.
+fn rewind_queue_upkeep_to_v179(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("queue upkeep ordinal");
+    if version != 180 {
+        return;
+    }
+    conn.execute_batch("DROP TABLE queue_upkeep_commands; PRAGMA user_version=179;")
+        .expect("remove the queue upkeep command");
+}
+
 /// Remove the v179 reader turns. A want lasts a minute and a charge only as
 /// long as wants do, so the rewind discards no durable state.
 fn rewind_reader_turns_to_v178(conn: &rusqlite::Connection) {
@@ -2163,6 +2176,7 @@ fn rewind_reader_turns_to_v178(conn: &rusqlite::Connection) {
 /// Step v175 (terminal history sweep version 3) back to the version-2
 /// trigger and marker. Requests and the cursor stay.
 fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    rewind_queue_upkeep_to_v179(conn);
     rewind_reader_turns_to_v178(conn);
     rewind_empty_engine_receipts_to_v177(conn);
     rewind_device_sign_ins_to_v175(conn);
@@ -2366,7 +2380,7 @@ pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) 
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the reader turns (v179),
+    // Rewind appended extensions in reverse order: queue upkeep (v180), reader turns (v179),
     // speech engine receipts (v178), device sign-ins and their nearby opt-ins
     // (v177, v176), terminal history sweep version 3 (v175), binge and watch
     // signals (v174 through v169), the queue maintenance indexes (v168),
