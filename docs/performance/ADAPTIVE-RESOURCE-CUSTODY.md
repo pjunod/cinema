@@ -428,6 +428,24 @@ the refusal is definite. If the journal still cannot be read, the prepare stays
 unknown and held until the next pass. Resolving refunds nothing: the result goes
 back to its original bundle, and that producer's cleanup settles it.
 
+**Amendment, 2026-12-27 — a direct play the journal refused gives its slot
+back.** The retirement of a direct source that never opened its file asked for
+its prepare to succeed first. After a definite refusal it never could, so the
+daemon asked again every second, and the play kept one of the 64 owner slots
+and its memory charge until restart. Retirement now takes the refusal as its
+proof, as planning, copy and finite producers do: the open request is still
+unused, so nothing native exists to close, and no durable row exists to settle.
+Each role is refunded once, after its application owner has closed. If the
+refused prepare also carried the shared read domain, that domain takes no new
+source and leaves with its last member. An uncertain commit is not a refusal
+and stays held for the pass above.
+
+A prepare that was stored but may no longer open (its deadline passed during a
+slow commit, the capacity epoch moved, or the daemon is draining) kept its slot
+the same way. It is no longer cancelled under its living application owner. The
+source is refused, and its retirement records that it never opened and settles
+it. Retiring asks for no new admission.
+
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,
 corrupt, future or mismatched authority refuses without rebuilding an empty DB.

@@ -1233,6 +1233,13 @@ impl NodeResourceRuntime {
             {
                 return Err(error);
             }
+            // A direct source ends through its own retirement, which its
+            // application owner must leave first. A cancel here would also
+            // take the read domain away from the sources reading through it.
+            #[cfg(target_os = "linux")]
+            if bundle.roles.iter().any(direct_source::owns_role) {
+                return Err(error);
+            }
             // A late commit never bypasses current cap epoch/drain. Cancel each
             // intact Prepared member durably; cancellation midway retains the
             // exact pending transition and every unrefunded role.
@@ -1364,6 +1371,14 @@ impl NodeResourceRuntime {
                     if bundle.roles.iter().any(|role| {
                         role.planning_tasks.is_some() || role.planning_metadata.is_some()
                     }) {
+                        bundle.prepare.acknowledge(&self.journal)?;
+                        return Err(error.into());
+                    }
+                    // A direct source's daemon owner, response budget and
+                    // read-domain members outlive the refusal too. Its own
+                    // retirement refunds each role once they have closed.
+                    #[cfg(target_os = "linux")]
+                    if bundle.roles.iter().any(direct_source::owns_role) {
                         bundle.prepare.acknowledge(&self.journal)?;
                         return Err(error.into());
                     }
