@@ -80,11 +80,32 @@ pub struct PictureFacts<'a> {
     pub delivered: DeliveredPicture,
     pub upgrade: UpgradeOutlook,
     pub title_scan: TitleScan,
-    /// This node's stored FEL verdict covering the title's native recipe:
-    /// `None` while unmeasured. Only a Full FEL upgrade reads it, and this
-    /// node's plays decline a refused one. A peer with another encoder class
-    /// holds its own verdict, which the row does not consult.
-    pub fel_verdict: Option<FelOutcome>,
+    /// What this node's stored evidence says a Full FEL play on this device
+    /// would do: `None` while unmeasured. Only a Full FEL upgrade reads it. A
+    /// peer with another encoder class holds its own verdict, which the row
+    /// does not consult.
+    pub fel: Option<FelAnswer>,
+}
+
+/// What a play already knows about Full FEL before it starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelAnswer {
+    /// A stored verdict covers the recipe this device's play would request.
+    Measured(FelOutcome),
+    /// The play declines without asking for a measurement.
+    Declined(FelDecline),
+}
+
+/// Why a play declines Full FEL whatever a measurement would say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FelDecline {
+    /// This node cannot name a proved hardware encoder to rebuild with.
+    NoEncoder,
+    /// The complete-title scan found a minimal or inconsistent layer.
+    NoFullLayer,
+    /// The device's reported capabilities admit no recipe for the rebuilt
+    /// picture.
+    Device,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -100,8 +121,8 @@ pub enum PictureState {
     Preparing,
     /// The enhancement's Playback setting is off.
     OffInSettings,
-    /// Nothing will be added: the row shows only the format, and why when a
-    /// stored verdict refused Full FEL.
+    /// Nothing will be added: the row shows only the format, and why when
+    /// Play would decline Full FEL.
     None,
 }
 
@@ -201,6 +222,17 @@ fn refusal_label(refusal: FelRefusal) -> &'static str {
     }
 }
 
+/// Why a play declines Full FEL before any measurement, in the row's words.
+fn decline_label(decline: FelDecline) -> &'static str {
+    match decline {
+        FelDecline::NoEncoder => {
+            "this server cannot rebuild the enhancement layer with its current encoder"
+        }
+        FelDecline::NoFullLayer => "the title scan found no full enhancement layer",
+        FelDecline::Device => "this device does not report support for the rebuilt picture",
+    }
+}
+
 fn stage(
     id: &'static str,
     label: &'static str,
@@ -284,6 +316,10 @@ fn stages_for(
     stages
 }
 
+fn stays_converted(why: &str) -> String {
+    format!("Stays on the Dolby Vision 8.1 conversion: {why}")
+}
+
 /// Build the Picture row from facts the caller gathered.
 pub fn picture_outlook(facts: &PictureFacts<'_>) -> PictureOutlook {
     let now = now_label(&facts.source, &facts.delivered);
@@ -324,22 +360,31 @@ pub fn picture_outlook(facts: &PictureFacts<'_>) -> PictureOutlook {
             display_target_nits,
         } => {
             let what = upgrade_label(*destination, *display_target_nits);
+            let fel = facts
+                .fel
+                .filter(|_| *destination == DvDestination::Profile81);
+            // Nothing is prepared or measured for a play that declines, so the
+            // row has no steps to show.
+            if let Some(FelAnswer::Declined(decline)) = fel {
+                return PictureOutlook {
+                    next: Some(stays_converted(decline_label(decline))),
+                    ..plain(now)
+                };
+            }
             // Every destination is better once the title scan has run: Profile
             // 8.1 must know the layer is full and qualify its recipe, and
             // HDR10-E and SDR map shot by shot only from the title's statistics.
-            let fel_verdict = facts
-                .fel_verdict
-                .filter(|_| *destination == DvDestination::Profile81);
+            let fel_verdict = match fel {
+                Some(FelAnswer::Measured(outcome)) => Some(outcome),
+                _ => None,
+            };
             let stages = stages_for(*destination, &facts.title_scan, fel_verdict);
-            // The verdict is this node's for the title's native output. Whatever
-            // the scan's state, a play of that recipe declines a stored refusal,
+            // The verdict is this node's for the recipe this device's play asks
+            // for. Whatever the scan's state, that play declines a stored refusal,
             // so neither Play nor Prepare brings Full FEL from it.
             if let Some(FelOutcome::Refused(refusal)) = fel_verdict {
                 return PictureOutlook {
-                    next: Some(format!(
-                        "Stays on the Dolby Vision 8.1 conversion: {}",
-                        refusal_label(refusal)
-                    )),
+                    next: Some(stays_converted(refusal_label(refusal))),
                     stages,
                     ..plain(now)
                 };
@@ -414,7 +459,7 @@ mod tests {
             delivered: dv(7),
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::Recorded,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.now, "Dolby Vision · full FEL");
         assert_eq!(row.state, PictureState::Enhanced);
@@ -431,7 +476,7 @@ mod tests {
                 display_target_nits: None,
             },
             title_scan: TitleScan::NotQueued,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.now, "Dolby Vision 8.1");
         assert_eq!(row.next.as_deref(), Some("Full FEL after a title scan"));
@@ -451,7 +496,7 @@ mod tests {
                 display_target_nits: None,
             },
             title_scan,
-            fel_verdict,
+            fel: fel_verdict.map(FelAnswer::Measured),
         }
     }
 
@@ -501,6 +546,54 @@ mod tests {
     }
 
     #[test]
+    fn full_fel_is_not_promised_when_play_would_decline_it_unmeasured() {
+        for (decline, why) in [
+            (
+                FelDecline::NoEncoder,
+                "this server cannot rebuild the enhancement layer with its current encoder",
+            ),
+            (
+                FelDecline::NoFullLayer,
+                "the title scan found no full enhancement layer",
+            ),
+            (
+                FelDecline::Device,
+                "this device does not report support for the rebuilt picture",
+            ),
+        ] {
+            for scan in [TitleScan::Recorded, TitleScan::NotQueued] {
+                let row = picture_outlook(&PictureFacts {
+                    fel: Some(FelAnswer::Declined(decline)),
+                    ..full_fel(scan, None)
+                });
+                assert_eq!(row.now, "Dolby Vision 8.1");
+                assert_eq!(row.state, PictureState::None, "{decline:?}");
+                assert_eq!(
+                    row.next,
+                    Some(format!("Stays on the Dolby Vision 8.1 conversion: {why}"))
+                );
+                assert_eq!(row.action, None, "{decline:?} offers no Prepare");
+                assert!(row.stages.is_empty(), "{decline:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_fel_decline_does_not_touch_another_destination() {
+        let row = picture_outlook(&PictureFacts {
+            source: p7_fel(None),
+            delivered: HDR10,
+            upgrade: UpgradeOutlook::Admitted {
+                destination: DvDestination::Hdr10,
+                display_target_nits: None,
+            },
+            title_scan: TitleScan::Recorded,
+            fel: Some(FelAnswer::Declined(FelDecline::NoEncoder)),
+        });
+        assert_eq!(row.state, PictureState::UpgradesInPlay);
+    }
+
+    #[test]
     fn a_refused_title_offers_no_prepare_while_its_scan_is_outstanding() {
         for scan in [
             TitleScan::NotQueued,
@@ -530,7 +623,7 @@ mod tests {
                 job_id: "job-1".into(),
                 running: false,
             },
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.state, PictureState::Preparing);
         assert_eq!(row.action, None);
@@ -549,7 +642,7 @@ mod tests {
                 display_target_nits: None,
             },
             title_scan: TitleScan::Requested,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.state, PictureState::Preparing);
         assert_eq!(
@@ -575,7 +668,7 @@ mod tests {
                 display_target_nits: Some(600),
             },
             title_scan: TitleScan::Recorded,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.now, "HDR10");
         assert_eq!(
@@ -596,7 +689,7 @@ mod tests {
                 setting: "playback.dolby_vision_fel_reencode",
             },
             title_scan: TitleScan::Recorded,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.state, PictureState::OffInSettings);
         assert_eq!(
@@ -616,7 +709,7 @@ mod tests {
             delivered: HDR10,
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.now, "HDR10");
         assert_eq!(row.state, PictureState::None);
@@ -633,7 +726,7 @@ mod tests {
             delivered: SDR,
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.now, "SDR, tone-mapped");
         let sdr = picture_outlook(&PictureFacts {
@@ -641,7 +734,7 @@ mod tests {
             delivered: SDR,
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(sdr.now, "SDR");
     }
@@ -655,7 +748,7 @@ mod tests {
                 reason: "client does not report HLS fMP4 HEVC (hvc1)".into(),
             },
             title_scan: TitleScan::Recorded,
-            fel_verdict: None,
+            fel: None,
         });
         assert_eq!(row.state, PictureState::None);
         assert!(row.next.is_none());
@@ -668,7 +761,7 @@ mod tests {
             delivered: SDR,
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
-            fel_verdict: None,
+            fel: None,
         });
         let json = serde_json::to_value(&row).expect("row JSON");
         assert_eq!(json, serde_json::json!({"now": "SDR", "state": "none"}));
