@@ -2483,10 +2483,7 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission for PreparedRedu
                     "invalid exact reduction reference".into(),
                 ));
             }
-            let captured = self
-                .original
-                .as_ref()
-                .map_err(|error| clock_refusal_error(error))?;
+            let captured = self.original.as_ref().map_err(clock_refusal_error)?;
             let inner = self
                 .policy
                 .removal_owner
@@ -2511,17 +2508,14 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission for PreparedRedu
     }
 
     fn redeem(&self) -> Result<(), hiqlite::Error> {
-        let captured = self
-            .original
-            .as_ref()
-            .map_err(|error| clock_refusal_error(error))?;
+        let captured = self.original.as_ref().map_err(clock_refusal_error)?;
         let proof = self.proof.as_ref().ok_or_else(|| {
             hiqlite::Error::Error("exact reduction proof was not prepared".into())
         })?;
         self.policy
             .clock
             .admit_fenced_removal(captured, proof)
-            .map_err(|error| clock_refusal_error(error))
+            .map_err(clock_refusal_error)
     }
 }
 
@@ -2536,7 +2530,7 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission
                 .admit_for(ClockDecision::MembershipChange, self.original),
         }
         .map(|_| ())
-        .map_err(|error| clock_refusal_error(error))
+        .map_err(clock_refusal_error)
     }
 }
 
