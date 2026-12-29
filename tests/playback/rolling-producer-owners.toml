@@ -7632,6 +7632,10 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Selected soundtrack end (#3199): plan.rs +1 on a cold indexed plan.
+# The bounded FFmpeg probe owns the child through exit or timeout with its
+# source descriptor held. tests/copied_audio.rs +1 remux is joined by
+# testfixtures::run before the test serves any segment.
 # Probe exit classification (#3027): scan/probe.rs +1, a test runs a stub ffprobe script once per exit kind through the bounded capture and waits for it.
 # Client ingress origins (2026-12-24): http/cluster.rs +1, the test re-runs its own binary once under a fixture node name and waits for it.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
@@ -8321,8 +8325,10 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/vod/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/generation.rs" = 1
+"crates/plurxd-media-core/src/vod/plan.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 15
+"crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 2
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 2
