@@ -115,6 +115,16 @@ impl ProcessedCandidateHints {
     }
 }
 
+/// The facts of a session request that bound its processed envelope.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
+pub(super) struct EnvelopeDelivery {
+    /// The source's own pictures: no burned-in subtitle and no continuous
+    /// adaptive route.
+    pub(super) source_pictures: bool,
+    pub(super) finite_bitrate_limit_bps: Option<u32>,
+}
+
 impl TranscodeManager {
     /// Ordinary catalog and source-copy enhancement use the same current
     /// routing decision, including expiring learned decoder limits.
@@ -204,6 +214,38 @@ impl TranscodeManager {
         context: &ProcessedUpgradeAsk,
         incumbent_hevc_level_idc: Option<u8>,
     ) -> Result<transcode::EnhancementRateEnvelope, String> {
+        Self::processed_enhancement_envelope_for(
+            snapshot,
+            EnvelopeDelivery {
+                source_pictures: request.subtitle_burn.is_none()
+                    && request.continuous_media.is_none(),
+                finite_bitrate_limit_bps: request.finite_bitrate_limit_bps,
+            },
+            options,
+            input_has_audio,
+            strip_dovi,
+            destination,
+            held_video_bps,
+            context,
+            incumbent_hevc_level_idc,
+        )
+    }
+
+    /// The envelope of a play, or of the ordinary start the Picture row
+    /// describes, which has no session request yet.
+    #[cfg(any(target_os = "linux", test))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn processed_enhancement_envelope_for(
+        snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+        delivery: EnvelopeDelivery,
+        options: &TranscodeOptions,
+        input_has_audio: bool,
+        strip_dovi: bool,
+        destination: plurx_core::transcode::dv_processing::DvDestination,
+        held_video_bps: Option<u64>,
+        context: &ProcessedUpgradeAsk,
+        incumbent_hevc_level_idc: Option<u8>,
+    ) -> Result<transcode::EnhancementRateEnvelope, String> {
         let caps = context
             .canonical_caps
             .as_ref()
@@ -236,8 +278,7 @@ impl TranscodeManager {
                     == Some((i64::from(*width), i64::from(*height)))
         });
         let copy_allowed = native.is_some()
-            && request.subtitle_burn.is_none()
-            && request.continuous_media.is_none()
+            && delivery.source_pictures
             && Self::catalog_copy_decision(snapshot, file, caps, strip_dovi).1
             && copy_decoder_compatible(file, caps, rate);
         let (width, height) = transcode::output_size(file, options.target_height)
@@ -275,7 +316,7 @@ impl TranscodeManager {
                     }
                 }
             }
-            if let Some(limit) = request.finite_bitrate_limit_bps {
+            if let Some(limit) = delivery.finite_bitrate_limit_bps {
                 peak = Some(peak.map_or(u64::from(limit), |current| current.min(u64::from(limit))));
             }
             let video_peak = peak.map(|limit| limit.saturating_sub(audio_bps));
@@ -3523,6 +3564,176 @@ mod snapshot_catalog_regression {
         )
         .expect("actual encoded soundtrack");
         (snapshot, request, options)
+    }
+
+    /// The Picture row's recipe is the one the processed trial freezes for the
+    /// same device, so a device's own limits reach the row.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_picture_row_asks_for_the_recipe_this_devices_play_would() {
+        use plurx_core::playback::picture::{FelAnswer, FelDecline};
+        use plurx_core::transcode::dv_fel_qualification as q;
+        use plurx_core::transcode::dv_processing::DvDestination;
+
+        let (mut snapshot, mut request, options) = hdr10_source_quality_fixture().await;
+        snapshot
+            .settings
+            .insert(plurx_core::store::keys::DV_FEL_REENCODE.into(), "1".into());
+        snapshot.file.dolby_vision.level = Some(6);
+        let mut probe: serde_json::Value =
+            serde_json::from_str(snapshot.probe_json.as_deref().expect("source probe"))
+                .expect("probe JSON");
+        probe["streams"][0]["level"] = serde_json::json!(153);
+        probe["streams"][0]["time_base"] = serde_json::json!("1/1000");
+        probe["streams"][0]["start_pts"] = serde_json::json!(0);
+        snapshot.probe_json = Some(probe.to_string());
+        request.dv_processing_destination = Some(DvDestination::Profile81);
+        let mut ask = request.processed_upgrade_ask().expect("source-copy ask");
+        let mut caps = ask.canonical_caps.clone().expect("device caps");
+        caps.video[0].dv_profiles.push(8);
+
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let root = crate::test_tempdir().expect("work");
+        let manager = |name: &str, caps| {
+            TranscodeManager::new(
+                Arc::clone(&store),
+                root.path().join(name),
+                caps,
+                Pipeline::Cpu,
+            )
+            .with_hdr10_passthrough_vaapi(true)
+        };
+        let node = manager(
+            "hardware",
+            plurx_core::transcode::EncoderCaps {
+                vaapi: true,
+                vaapi_hdr_policy: Some(plurx_core::transcode::VaapiHdrPolicy::MesaRadeonsiVbaq),
+                vaapi_driver: Some("Mesa Gallium driver for AMD fixture (radeonsi)".into()),
+                ..Default::default()
+            },
+        );
+        let copy = (false, true, true);
+        let strip_dovi = crate::ffmpeg::has_dovi_rpu().await;
+        let mut targets = Vec::new();
+        for limit in [None, Some(100_000_000)] {
+            caps.video[0].max_bitrate_bps = limit;
+            ask.canonical_caps = Some(caps.clone());
+            let row = node
+                .device_fel_request(&snapshot, Some(&caps), copy)
+                .await
+                .expect("the device's recipe");
+            let play = TranscodeManager::processed_enhancement_envelope_with_ask(
+                &snapshot,
+                &request,
+                &options,
+                true,
+                strip_dovi,
+                DvDestination::Profile81,
+                None,
+                &ask,
+                None,
+            )
+            .expect("the play's envelope");
+            assert_eq!(row.envelope, play, "limit {limit:?}");
+            targets.push(row);
+        }
+        assert!(targets[1].envelope.peak_kbps() < targets[0].envelope.peak_kbps());
+
+        // An admission at the uncapped rate does not answer the capped device:
+        // its play is measured first. The uncapped device reads it.
+        let mut verdict = q::FelVerdict::unmeasurable(
+            targets[0].identity.clone(),
+            targets[0].source_size,
+            targets[0].source_mtime,
+            1,
+        );
+        verdict.admitted = true;
+        verdict.windows = vec![
+            q::WindowScore {
+                start_ms: 0,
+                served_mean: 1.0,
+                served_p99: 2.0,
+                dropped_mean: 3.0,
+                dropped_p99: 4.0,
+                samples: 2,
+            };
+            q::MIN_WINDOWS
+        ];
+        probe[q::VARIANTS_KEY] = serde_json::json!({ targets[0].identity.clone():
+            q::FelRecipeVerdict { request: targets[0].clone(), verdict, encoder: None } });
+        snapshot.probe_json = Some(probe.to_string());
+        assert_eq!(
+            node.native_fel_outlook(&snapshot, Some(&caps), copy, false)
+                .await,
+            None
+        );
+        caps.video[0].max_bitrate_bps = None;
+        assert_eq!(
+            node.native_fel_outlook(&snapshot, Some(&caps), copy, false)
+                .await,
+            Some(FelAnswer::Measured(q::FelOutcome::Admitted))
+        );
+        // Play's own gate answers both devices the same way.
+        let gate = |request| {
+            TranscodeManager::fel_gate(
+                true,
+                q::verdict_for(snapshot.probe_json.as_deref(), request),
+            )
+        };
+        assert!(matches!(
+            gate(&targets[0]),
+            crate::transcode::FelGate::Serve
+        ));
+        assert!(matches!(
+            gate(&targets[1]),
+            crate::transcode::FelGate::Measure
+        ));
+
+        // A node that cannot rebuild it, unless a peer can.
+        let software = manager("software", Default::default());
+        for (peer, answer) in [
+            (false, Some(FelAnswer::Declined(FelDecline::NoEncoder))),
+            (true, None),
+        ] {
+            assert_eq!(
+                software
+                    .native_fel_outlook(&snapshot, Some(&caps), copy, peer)
+                    .await,
+                answer
+            );
+        }
+        // Nor does a probe that names no recipe hide it.
+        let mut unread = snapshot.clone();
+        let mut document = probe.clone();
+        document["streams"][0]
+            .as_object_mut()
+            .expect("video stream")
+            .remove("start_pts");
+        unread.probe_json = Some(document.to_string());
+        for (manager, answer) in [
+            (&software, Some(FelAnswer::Declined(FelDecline::NoEncoder))),
+            (&node, None),
+        ] {
+            assert_eq!(
+                manager
+                    .native_fel_outlook(&unread, Some(&caps), copy, false)
+                    .await,
+                answer
+            );
+        }
+
+        // A display that lists Dolby Vision without HDR10 (Android sends no PQ
+        // for it) still gets the 8.1 copy, but Play finds no decoder entry for
+        // the rebuilt picture, on this node or a peer.
+        caps.video[0].present = vec![plurx_core::playback::Transfer::Sdr];
+        for peer in [false, true] {
+            assert_eq!(
+                node.native_fel_outlook(&snapshot, Some(&caps), copy, peer)
+                    .await,
+                Some(FelAnswer::Declined(FelDecline::Device))
+            );
+        }
     }
 
     #[tokio::test]

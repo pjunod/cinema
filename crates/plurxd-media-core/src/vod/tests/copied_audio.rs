@@ -8,6 +8,14 @@ async fn copied_truehd_restarts_at_every_entry_serve_the_continuous_bytes() {
     copied_audio_restarts_serve_the_continuous_bytes(truehd_file(), truehd_copy()).await;
 }
 
+/// The same laid out as a disc remux: ffmpeg guesses the decode time of the
+/// keyframe a restart lands on, and guesses late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copied_truehd_of_a_disc_remux_restarts_serve_the_continuous_bytes() {
+    use super::copied_audio::tests::{remux_truehd_file, truehd_copy};
+    copied_audio_restarts_serve_the_continuous_bytes(remux_truehd_file(), truehd_copy()).await;
+}
+
 /// The same for copied Opus whose frames change duration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copied_variable_opus_restarts_at_every_entry_serve_the_continuous_bytes() {
@@ -23,6 +31,90 @@ async fn copied_variable_opus_restarts_at_every_entry_serve_the_continuous_bytes
 async fn copied_audio_leading_the_picture_serves_the_continuous_bytes() {
     use super::copied_audio::tests::{copy_of, leading_opus_file};
     copied_audio_restarts_serve_the_continuous_bytes(leading_opus_file(), copy_of("opus")).await;
+}
+
+/// The second soundtrack sets the container duration. Neither copying the
+/// first nor converting it to AAC can produce that extra segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reordered_video_with_short_selected_audio_serves_every_planned_entry() {
+    use super::copied_audio::tests::{truehd_copy, truehd_file};
+    testfixtures::require_ffmpeg();
+    let base = crate::test_tempdir().expect("base");
+    let file = truehd_file();
+    let path = base.path().join("two-tracks.mkv");
+    testfixtures::run(
+        std::process::Command::new(testfixtures::ffmpeg())
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&file.path)
+            .args(["-t", "10", "-i"])
+            .arg(&file.path)
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=sample_rate=48000:duration=15",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-t",
+                "15",
+                "-c",
+                "copy",
+                "-c:a:1",
+                "aac",
+            ])
+            .arg(&path),
+    );
+    let mut file = MediaFile {
+        audio_streams: file.audio_streams,
+        ..media_file_at(path, 12_000)
+    };
+    file.audio_streams.push(plurx_core::domain::AudioStream {
+        index: 1,
+        codec: "aac".into(),
+        channels: Some(1),
+        ..Default::default()
+    });
+    let (store, index) = store_with_index(&file).await;
+    assert!(index.rows[0].first_cto.is_some_and(|offset| offset > 0));
+    file.duration_ms = Some(15_000);
+    for (copy, ordinal) in [(true, 0), (false, 0), (false, 1)] {
+        let cache = crate::test_tempdir().expect("cache");
+        let serve = local_serve(cache.path().to_path_buf(), Arc::clone(&store));
+        if copy {
+            create_once_prepared(&serve, cache.path(), &file, &truehd_copy(), "film").await;
+        } else {
+            let mut selected = request("film", 0.0);
+            selected.audio_index = Some(ordinal);
+            serve
+                .try_create(
+                    &selected,
+                    &file,
+                    &settings(),
+                    copied_audio_attribution(),
+                    "film".into(),
+                )
+                .await
+                .expect("AAC delivery");
+        }
+        let rendition = rendition_of(&serve, "film").await;
+        assert_eq!(
+            rendition
+                .plan
+                .entries
+                .iter()
+                .any(|entry| entry.kind == PlanEntryKind::AudioTail),
+            ordinal == 1,
+            "selected tail (copy={copy}, track={ordinal}): {:?}",
+            rendition.plan.entries.last()
+        );
+        for entry in 0..rendition.plan.len() {
+            assert!(fetch(&serve, "film", &segment_name(entry as u64)).await.len > 0);
+        }
+    }
 }
 
 fn copied_audio_request(
@@ -302,48 +394,4 @@ async fn evidence_a_generation_disagrees_with_is_prepared_again() {
         },
     )
     .await;
-}
-
-/// A Source start has no rolling first play: it waits for its evidence, and
-/// one whose deadline comes first leaves the pass running for the next.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_source_start_waits_for_its_copied_audio_evidence() {
-    use super::copied_audio::{
-        tests::{truehd_copy, truehd_file},
-        EvidenceWait,
-    };
-    testfixtures::require_ffmpeg();
-    let file = truehd_file();
-    let (store, _) = store_with_index(&file).await;
-    let base = crate::test_tempdir().expect("base");
-    let serve = local_serve(base.path().to_path_buf(), store);
-    let request = copied_audio_request("source", 0.0, &truehd_copy());
-
-    let late = serve
-        .prepare_source_copied_audio(&request, &file, Instant::now())
-        .await;
-    assert_eq!(late, Err(EvidenceWait::Deadline));
-
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let (first, joined) = tokio::join!(
-        serve.prepare_source_copied_audio(&request, &file, deadline),
-        serve.prepare_source_copied_audio(&request, &file, deadline),
-    );
-    assert_eq!((first, joined), (Ok(()), Ok(())));
-    assert!(prepared_evidence(base.path()).is_some());
-
-    // What the source holds is refused as the source's, at once.
-    let mut mislabelled = file.clone();
-    mislabelled.audio_streams[0].codec = "flac".into();
-    let request = copied_audio_request(
-        "mislabelled",
-        0.0,
-        &super::copied_audio::tests::copy_of("flac"),
-    );
-    assert!(matches!(
-        serve
-            .prepare_source_copied_audio(&request, &mislabelled, deadline)
-            .await,
-        Err(EvidenceWait::Source(_))
-    ));
 }

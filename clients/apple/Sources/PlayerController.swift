@@ -134,6 +134,7 @@ final class PlayerController: ObservableObject {
     /// property with a leaked transcode on the other side of it, and a test
     /// that cannot see the release cannot pin it.
     private let releaseHlsSession: @MainActor (AppModel, String) async -> Void
+    private let displayHDR: DisplayHDRSource
 
     init(
         player: AVPlayer = AVPlayer(),
@@ -179,9 +180,11 @@ final class PlayerController: ObservableObject {
         waitResumeSample: @escaping @MainActor () async -> Void = {
             try? await Task.sleep(for: PlayerController.resumeSampleDelay)
         },
-        displayWakeOwner: DisplayWakeOwner? = nil
+        displayWakeOwner: DisplayWakeOwner? = nil,
+        displayHDR: DisplayHDRSource = DisplayHDRSource()
     ) {
         self.player = player
+        self.displayHDR = displayHDR
         self.makePlayerItem = makePlayerItem
         displayWake = PlaybackDisplayWake(owner: displayWakeOwner)
         self.requestPlaybackDecision = { model, context, selection, quality, initialCapabilities in
@@ -424,6 +427,7 @@ final class PlayerController: ObservableObject {
     private var autoBlockedUntil: [String: Int] = [:]
     private var autoPreparing = false
     private var autoVoluntary = true
+    private var autoStepDown = AutoStepDownLedger()
     private var autoExposed = false
     private var autoMildSamples = 0
     private var autoTransferPressure = AutoTransferPressureEvidence()
@@ -959,8 +963,14 @@ final class PlayerController: ObservableObject {
     /// The whole client-side transaction: which staging is live, what is owed
     /// about it, and whether an offered one is a replay. `lazy` because it
     /// holds this controller as its host.
+    ///
+    /// Two clocks, deliberately: the readiness bounds run on the uptime clock
+    /// every other control bound uses, and the server's offer deadline runs on
+    /// `ContinuousClock`, which keeps counting while the device sleeps — as
+    /// the server's own deadline does.
     private(set) lazy var preparedReplacement = PreparedReplacementCoordinator(
-        host: self, now: PlaybackControlSession.monotonicMs)
+        host: self, now: PlaybackControlSession.monotonicMs,
+        deadlineNow: { ContinuousClock.now })
     /// A completed media-segment transaction, never an access-log average.
     struct AutoCompletedTransfer: Sendable {
         let bodyBytes: Int64
@@ -1455,6 +1465,9 @@ final class PlayerController: ObservableObject {
     /// runs. Scoped to one attached item, exactly like `attachmentRecovery`.
     private var blackFrameWatchdog = BlackFrameWatchdog()
     private var establishedHDRRetryAttempted = false
+    private var displayHDRUpgrade = DisplayHDRUpgradeState()
+    private var displayHDRUpgradeTask: Task<Void, Never>?
+    private var displayHDRObservation: [AnyCancellable] = []
     #if os(tvOS)
     private var displaySwitchFailureOwner: ObjectIdentifier?
     #endif
@@ -1464,6 +1477,8 @@ final class PlayerController: ObservableObject {
     private var ttffReason = "cold-start"
     private var diagnosticProbesEnabled = false
     private var stallObservation = PlaybackStallObservationState()
+    private var pictureLag = PictureLagMonitor()
+    private var pictureLagContext: PictureLagContext?
     /// An item that ends before its expected boundary gets one reopen. A
     /// second end at the same position finishes an otherwise uncorroborated
     /// local item, or stops a growing/known-duration stream visibly, instead
@@ -2047,6 +2062,7 @@ final class PlayerController: ObservableObject {
         attachmentRecovery.opened(at: startMs)
         blackFrameWatchdog.opened()
         establishedHDRRetryAttempted = false
+        startDisplayHDRObservation()
         stallObservation.reset()
         lastUncorroboratedEndMs = nil
         sameDeliveryStallRecovery.reset()
@@ -2666,6 +2682,55 @@ final class PlayerController: ObservableObject {
         displayTime.isValid, displayTime.seconds.isFinite
         else { return nil }
         return displayTime.seconds
+    }
+
+    /// Log how far the picture runs behind the clock. Read only: a device that
+    /// cannot keep up shows every frame late instead of dropping any, so the
+    /// access log's dropped count does not show it.
+    private func samplePictureLag(item: AVPlayerItem, playing: Bool) {
+        let attachment = ObjectIdentifier(item)
+        if !pictureLag.follows(attachment) {
+            finishPictureLag()
+            pictureLag.attach(attachment)
+        }
+        #if os(iOS)
+        if offlineId != nil { return }
+        #endif
+        let nowMs = PlaybackControlSession.monotonicMs()
+        // Each excluded state has another reader of the same video output, or
+        // no picture of ours on this device to measure.
+        let eligible = playing && surface.presenting && decision?.source?.videoCodec != nil
+            && seekState.pendingMs == nil && resumeAttempt == nil && startupSurfaceDestination == nil
+            && !isChangingStream && !player.isExternalPlaybackActive && !pictureInPictureIsActive
+            && UIApplication.shared.applicationState == .active
+        guard pictureLag.isDue(nowMs: nowMs, eligible: eligible),
+              let output = seekVideoOutput, item.outputs.contains(where: { $0 === output }) else { return }
+        let clock = output.itemTime(forHostTime: resumeNow())
+        let shown = sampleResumeVideoDisplaySeconds()
+        let sent = sessionStatus.flatMap { $0.id == sessionId ? $0.sentStream : nil }
+        let track = item.tracks.first { $0.assetTrack?.mediaType == .video }
+        let dropped = accessLogSample(for: item)?.values.numberOfDroppedVideoFrames
+        pictureLagContext = PictureLagContext(method: clientLogMethod, fileId: fileId,
+            vcodec: decision?.source?.videoCodec, encoder: encoder, sessionId: sessionId, attempt: playbackAttemptId)
+        let report = pictureLag.observe(PictureLagSample(
+            lagMs: shown.flatMap {
+                PictureLagSample.lagMs(clockSeconds: clock.seconds, shownSeconds: $0, rate: Double(player.rate))
+            },
+            framesPerSecond: track.map { Double($0.currentVideoFrameRate) },
+            expectedFramesPerSecond: sent?.video?.frameRate?.value.framesPerSecond,
+            droppedFrames: dropped.flatMap { $0 >= 0 ? $0 : nil },
+            rate: Double(player.rate)), nowMs: nowMs)
+        postPictureLag(report)
+    }
+
+    private func finishPictureLag() {
+        postPictureLag(pictureLag.finish())
+        pictureLagContext = nil
+    }
+
+    private func postPictureLag(_ report: PictureLagMonitor.Report?) {
+        guard let report, let context = pictureLagContext else { return }
+        postClientLog(ApplePictureLagLog(report, context: context))
     }
 
     /// Spend the single repair admission without choosing its route. Timer
@@ -3659,16 +3724,18 @@ final class PlayerController: ObservableObject {
             preparation: playbackControl.latestPreparation
         )
         switch step {
-        case .offered(let prepared):
+        case .offered(let prepared, let sentAt):
             // Idempotent against the reporter's own return path, which offers
             // the same staging from `onPreparedReplacement`: whichever arrives
-            // second is a replay and builds nothing. The offer decides whether
+            // second is a replay and builds nothing. Both carry the answer's
+            // send instant, so the deadline is set by whichever opens the
+            // staging, before anything is fetched. The offer decides whether
             // the prepared path actually took the change — a staging this
             // client has already settled, or one offered while a switch is in
             // flight, changes nothing, and returning true for those would drop
             // the viewer's tap.
             return preparedReplacement.offer(
-                prepared, filmPositionMs: positionForPlaybackIntent()
+                prepared, filmPositionMs: positionForPlaybackIntent(), sentAt: sentAt
             ).ownsTheChange
         case .reopen(let reason):
             noteSurfaceLogOnly("prepared_offer_ended:reason=\(Self.preparedOfferOutcome(reason)):seek_pending=\(seekState.pendingMs != nil)")
@@ -3972,6 +4039,156 @@ final class PlayerController: ObservableObject {
         deliveredAudioIndex = nil
     }
 
+    // MARK: - Display HDR upgrade
+
+    /// An Apple TV that has just woken can report no HDR for a while, and a
+    /// title opened then is tone-mapped to SDR. Follow the display's answer so
+    /// that title gets its HDR picture once the television is ready.
+    private func startDisplayHDRObservation() {
+        stopDisplayHDRObservation()
+        guard displayHDR.enabled else { return }
+        displayHDRObservation = [
+            AVPlayer.eligibleForHDRPlaybackDidChangeNotification,
+            .AVPlayerAvailableHDRModesDidChange,
+        ].map { name in
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.considerDisplayHDRUpgrade() }
+                }
+        }
+    }
+
+    private func stopDisplayHDRObservation() {
+        displayHDRObservation.removeAll()
+        displayHDRUpgradeTask?.cancel()
+        displayHDRUpgradeTask = nil
+        displayHDRUpgrade = DisplayHDRUpgradeState()
+    }
+
+    /// The choices a fresh decision has to be asked with.
+    private func displayHDRUpgradeRequest() -> DisplayHDRUpgradeState.Request {
+        .init(
+            selection: PrePlaySelection(audioIndex: selectedAudio,
+                                        subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff),
+            quality: selectedHeight.map(Self.initialQuality(height:))
+                ?? (selectedQualityIsOriginal ? .original : .auto)
+        )
+    }
+
+    /// Only ever from an SDR picture of an HDR source, and only when the SDR
+    /// came from the display's answer: a compatibility fallback stays put.
+    private func canUpgradeToDisplayHDR() -> Bool {
+        displayHDR.enabled && started && !displayHDRUpgrade.attempted
+            && DynamicRange.source(hdr: decision?.source?.hdr, hdrFormat: decision?.source?.hdrFormat) != nil
+            && !Self.isHDRDelivery(deliveredRange)
+            && decisionCaps?.display.hdr == false
+            && !forceCompatibilityTranscode && !forceCompatibleHDRBase
+            && player.currentItem != nil && !player.isExternalPlaybackActive && !isPlaybackBlocked
+            && displayHDR.claim().hdr
+    }
+
+    /// Asked when the display's answer changes and whenever a stream change
+    /// settles, so an answer that arrived during an open is not lost.
+    private func considerDisplayHDRUpgrade() {
+        guard displayHDRUpgradeTask == nil, !isChangingStream, canUpgradeToDisplayHDR(),
+              displayHDRUpgrade.mayAsk(displayHDRUpgradeRequest(), claim: displayHDR.claim()),
+              let model, let context = fileContext else { return }
+        let lifecycle = lifecycleGeneration
+        displayHDRUpgradeTask = Task { @MainActor [weak self] in
+            await self?.upgradeToDisplayHDR(model: model, context: context, lifecycle: lifecycle)
+            guard let self, self.isCurrentLifecycle(lifecycle), !Task.isCancelled else { return }
+            self.displayHDRUpgradeTask = nil
+            // A choice, a stream change or a further display answer may have
+            // overtaken that decision, or the request may have failed.
+            self.considerDisplayHDRUpgrade()
+        }
+    }
+
+    /// Ask again with the display's present answer and, only if that delivers
+    /// HDR, replace the stream once at the viewer's position. A refused
+    /// replacement leaves the SDR picture playing.
+    private func upgradeToDisplayHDR(model: AppModel, context: PlaybackFileContext, lifecycle: Int) async {
+        // HDR and Dolby Vision are announced separately. Ask for both at once,
+        // and wait longer each time so a server fault cannot spend every ask.
+        do { try await Task.sleep(for: displayHDR.quiet * (1 << displayHDRUpgrade.asks)) } catch { return }
+        guard isCurrentLifecycle(lifecycle), !isChangingStream, canUpgradeToDisplayHDR() else { return }
+        let principal = Session.shared.playbackAuthorization.generation
+        let asked = displayHDRUpgradeRequest(), attempt = snapshotAttempt()
+        let target = presentationTarget
+        displayHDRUpgrade.asks += 1
+        guard let fresh = try? await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display, operation: {
+            try await Caps.PresentationContext.$target.withValue(target) {
+                try await requestPlaybackDecision(model, context, asked.selection, asked.quality, nil)
+            }
+        }) else { return }
+        await waitForDisplaySwitch()
+        guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
+              Session.shared.playbackAuthorization.generation == principal,
+              !isChangingStream, canUpgradeToDisplayHDR(), asked == displayHDRUpgradeRequest(),
+              attemptStillCurrent(attempt, fence: .displayHDRDecision),
+              fresh.decision.fileId == fileId else { return }
+        guard fresh.caps.display.hdr, Self.isHDRDelivery(fresh.decision.deliveredDynamicRange),
+              !Self.subtitleBurnWouldDiscardHDR(
+                  selectedSubtitle, tracks: fresh.decision.subtitles ?? [],
+                  deliveredRange: fresh.decision.deliveredDynamicRange
+              ) else {
+            displayHDRUpgrade.answered = .init(
+                request: asked,
+                claim: .init(hdr: fresh.caps.display.hdr, dolbyVision: fresh.caps.display.dolbyVision)
+            )
+            return
+        }
+        // Its own task: `stop()` cancels this one, and a half-made replacement
+        // must still settle through the open's own ownership checks.
+        await Task { @MainActor in
+            await installDisplayHDRDecision(fresh, asked: asked, model: model, lifecycle: lifecycle)
+        }.value
+    }
+
+    private func installDisplayHDRDecision(
+        _ fresh: (decision: Decision, caps: DeviceCaps), asked: DisplayHDRUpgradeState.Request,
+        model: AppModel, lifecycle: Int
+    ) async {
+        guard isCurrentLifecycle(lifecycle), !isChangingStream, canUpgradeToDisplayHDR(),
+              asked == displayHDRUpgradeRequest(), let incumbent = player.currentItem else { return }
+        displayHDRUpgrade.attempted = true
+        noteSurfaceLogOnly("display_hdr_upgrade")
+        let previous = decision, previousCaps = decisionCaps
+        let candidate = autoDesiredCandidate, active = autoActiveCandidateId, policy = autoRouteProtocol
+        decision = fresh.decision
+        decisionCaps = fresh.caps
+        autoActiveCandidateId = fresh.decision.qualityCandidateId
+        autoRouteProtocol = fresh.decision.displayAwareAutoProtocol
+        autoDesiredCandidate = asked.quality == .auto && model.displayAwareAuto &&
+            model.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
+            ? Self.initialAutoCandidate(fresh.decision, compatibilityTranscode: forceCompatibilityTranscode) : nil
+        await reopen(at: positionForPlaybackIntent(), captionIncumbent: incumbent, provisionalDecision: true)
+        guard isCurrentLifecycle(lifecycle), player.currentItem === incumbent, !isChangingStream else { return }
+        decision = previous
+        decisionCaps = previousCaps
+        autoDesiredCandidate = standingAutoCandidate(candidate, compatibilityTranscode: forceCompatibilityTranscode)
+        autoActiveCandidateId = active
+        autoRouteProtocol = policy
+        // A seek or quality change queued during the refused create still owns
+        // its turn, against the decision the picture was opened with.
+        if let next = reopenQueue.takePending() {
+            await reopen(at: next.positionMs, intent: next.intent)
+        }
+    }
+
+    /// An item attached during a Match Content switch fails like one the
+    /// television cannot show. Bounded like `PlaybackDisplayCriteria.match`.
+    private func waitForDisplaySwitch() async {
+        #if os(tvOS)
+        let deadline = ContinuousClock.now + .seconds(6)
+        while PlaybackDisplayCriteria.activeManager()?.isDisplayModeSwitchInProgress == true,
+              ContinuousClock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+        #endif
+    }
+
     /// A system hold is over and the transport is still paused: make the
     /// visible intent agree, so the next Play is one ordinary resume — through
     /// the paused-retirement latch and the bounded resume like any other.
@@ -4026,9 +4243,11 @@ final class PlayerController: ObservableObject {
         subtitleTextTranslation.retire()
         let position = positionForPlaybackStop()
         recordDiagnosticPlayback("terminal", action: "stop")
+        finishPictureLag()
         diagnosticAuthorizationGeneration = nil
         cancelAutoCostCatalogRefresh()
         resetAudioRouteReopen()
+        stopDisplayHDRObservation()
         accessLogSampler.invalidate()
         lastPreparedAccessLogSequence = nil
         effectiveProcessing = nil
@@ -4531,7 +4750,8 @@ final class PlayerController: ObservableObject {
     }
 
     private func reopen(at position: Int, intent: PlayerOpenIntent = .normal,
-                        captionIncumbent: AVPlayerItem? = nil, applied: ((Bool) -> Void)? = nil) async {
+                        captionIncumbent: AVPlayerItem? = nil, provisionalDecision: Bool = false,
+                        applied: ((Bool) -> Void)? = nil) async {
         var attached = false
         defer { applied?(attached) }
         #if os(iOS)
@@ -4569,8 +4789,9 @@ final class PlayerController: ObservableObject {
                sessionId == incumbentSession, !isChangingStream,
                Self.refusalSurfaceOutcome(for: error)?.source != "auth_401_403",
                Self.refusalSurfaceOutcome(for: error)?.source != "media_owner_lost_410" {
-                // A direct route's provisional catalogue must be rolled back
-                // before the viewer's queued request can consult it.
+                // A provisional decision must be rolled back before the
+                // viewer's queued request can consult it.
+                if provisionalDecision { return }
                 if case .routeReopen(let ticket) = intent, ticket.previousSessionId == nil { return }
                 // The failed caption refresh restored the playable incumbent. A
                 // seek or quality change queued during create still owns its turn.
@@ -4622,6 +4843,7 @@ final class PlayerController: ObservableObject {
                 if seekState.markExecuted(generation: seekGeneration, targetMs: next) {
                     beginSeekPresentationMonitor(generation: seekGeneration, targetMs: next)
                 }
+                considerDisplayHDRUpgrade()
                 return
             }
             request = trailing
@@ -6242,6 +6464,7 @@ final class PlayerController: ObservableObject {
                 return
             }
             #endif
+            selectRefusedStepDownForStall()
             await reopen(
                 at: event.positionMs,
                 intent: .sameDeliveryRepair
@@ -8037,6 +8260,7 @@ final class PlayerController: ObservableObject {
                     self.report(self.currentMs)
                     self.reportObservedPlaybackStalls(at: self.currentMs)
                 }
+                self.samplePictureLag(item: item, playing: isActuallyPlaying)
         }
     }
 
@@ -10639,10 +10863,15 @@ extension PlayerController {
             // viewer-initiated path cannot disagree. A refusal here still
             // settles the staging: an unanswered one holds the server's only
             // preparation slot for 330 seconds.
-            onPreparedReplacement: { [weak self] action in
+            //
+            // Every answer carrying a `prepare` comes through here, replays
+            // included, with its request's send instant: this is where the
+            // offer deadline is set, and where a replay's smaller value
+            // shortens it before the replay is recognised as `.alreadyOpen`.
+            onPreparedReplacement: { [weak self] action, sentAt in
                 guard let self else { return }
                 self.preparedReplacement.offer(
-                    action, filmPositionMs: self.positionForPlaybackIntent()
+                    action, filmPositionMs: self.positionForPlaybackIntent(), sentAt: sentAt
                 )
             },
             onAcknowledgementDelivered: { [weak self] acknowledgement in
@@ -10871,6 +11100,7 @@ extension PlayerController {
     }
 
     private func resetAutoQualityBudgetForViewer() {
+        autoStepDown.reset()
         autoSwitchTimes.removeAll()
         autoLastSwitchMs = nil
         autoUpgradeSinceMs = nil
@@ -11002,6 +11232,7 @@ extension PlayerController {
             sessionId: sessionId, candidateId: chosen.id, previous: autoDesiredCandidate)
         autoBoundaryAttempt = boundary
         autoDesiredCandidate = chosen
+        autoStepDown.began(nil)
         autoPreparing = true
         autoVoluntary = true
         autoExposed = false
@@ -11239,13 +11470,14 @@ extension PlayerController {
         // whatever the runway: an original is costed by its declared source
         // rate, and a link below it is draining the buffer whether or not it
         // has reached ten seconds yet.
+        let producerPressure = autoActiveProductionPressure(status: sessionStatus,
+            observedAtMs: sessionStatusAgeMs.map { now - $0 }, nowMs: now,
+            sessionId: sessionId, candidateId: current.id, runwaySeconds: bufferedRunwaySeconds())
         guard let verdict = autoLinkPressureVerdict(current: current, eligible: eligible,
             transfer: transfer,
             transferCurrent: autoTransferPressureOwnerCurrent && transfer.map(autoTransferOriginCurrent) == true,
             sessionId: sessionId, candidateId: autoActiveCandidateId, mildSamples: autoMildSamples,
-            producerPressure: autoActiveProductionPressure(status: sessionStatus,
-                observedAtMs: sessionStatusAgeMs.map { now - $0 }, nowMs: now,
-                sessionId: sessionId, candidateId: current.id, runwaySeconds: bufferedRunwaySeconds()),
+            producerPressure: producerPressure,
             runwaySeconds: bufferedRunwaySeconds(), playbackRate: Double(player.rate),
             rejected: autoDecoderRejected, pressureOnly: pressureOnly, nowMs: now)
         else { return }
@@ -11254,6 +11486,7 @@ extension PlayerController {
         if severe, let transfer {
             autoUpgradeEvidence.cliff(completedAtMs: transfer.completedAtMs, nowMs: now)
         }
+        if reopenForRefusedStepDown(current: current, candidates: candidates, now: now) { return }
         let currentArea = Int64(current.width) * Int64(current.height)
         let aspect = Double(current.width) / Double(current.height)
         let neededWidth = min(Double(target.widthPx), Double(target.heightPx) * aspect)
@@ -11286,6 +11519,9 @@ extension PlayerController {
             autoLastEvaluation = (ObjectIdentifier(item), playbackAttemptId, now)
         }
         autoVoluntary = !pressure
+        let ask = pressure ? stepDownAsk(chosen, current: current, verdict: verdict,
+                                         producerPressure: producerPressure, now: now) : nil
+        autoStepDown.began(ask)
         autoPreparing = true
         autoExposed = false
         autoPreparedTargetRevision = target.revision
@@ -11297,6 +11533,7 @@ extension PlayerController {
             let offered = await self.offerPreparedQualityChange()
             guard self.attemptStillCurrent(offerAttempt, fence: .autoQualityOffer) else {
                 // The newer intent owns its flags; an old offer cannot clear them.
+                self.autoStepDown.withdrew(ask)
                 return
             }
             if !offered {
@@ -11305,8 +11542,120 @@ extension PlayerController {
                 self.autoPreparing = false
                 self.autoUpgradeSinceMs = nil
                 self.playbackControl.reportEvidence()
+                self.keepRefusedStepDown()
             }
         }
+    }
+
+    /// The evidence a refused step-down was asked on can expire during the
+    /// stall it predicted. Reopening the same delivery then repeats it, so the
+    /// step-down stands in when the stall's own evidence named no rung. Runs
+    /// in the caller's turn, behind the caller's own fence, and only once a
+    /// reopen is certain: a recovery that stops must not spend it.
+    private func selectRefusedStepDownForStall() {
+        let now = PlaybackControlSession.monotonicMs()
+        guard autoDesiredCandidate == nil || autoDesiredCandidate?.id == autoActiveCandidateId,
+              model?.displayAwareAuto == true, model?.autoAbr == true, autoRouteProtocol == "route-v1",
+              selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback, seekState.pendingMs == nil,
+              let refused = autoStepDown.refused, isCurrentStepDown(refused, now: now), let offered = autoCatalog,
+              case let candidates = measuredCostCatalog(offered),
+              let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId }),
+              // Decided on the real buffer: a stall with film still loaded is
+              // not this step-down's, and must not lower Auto.
+              case .reopen(let next) = refusedStepDownAction(refused, current: current, candidates: candidates, stalled: true, now: now)
+        else { return }
+        adoptRefusedStepDown(next)
+        noteSurfaceLogOnly("auto_quality_recovery:refused_step_down:\(next.id)")
+    }
+
+    private func stepDownAsk(_ chosen: QualityCandidate, current: QualityCandidate,
+                             verdict: AutoLinkPressureVerdict, producerPressure: Bool, now: Int) -> AutoRefusedStepDown? {
+        guard let sessionId, let item = player.currentItem,
+              let cause = autoStepDownFallbackCause(verdict, producerPressure: producerPressure) else { return nil }
+        return AutoRefusedStepDown(session: sessionId, attachment: ObjectIdentifier(item),
+            incumbentCandidate: current.id, candidate: chosen,
+            cause: cause, severe: verdict.severe, askedAtMs: now, viewerEpoch: viewerActionEpoch)
+    }
+
+    private func isCurrentStepDown(_ stepDown: AutoRefusedStepDown, now: Int) -> Bool {
+        stepDown.isCurrent(session: sessionId, attachment: player.currentItem.map(ObjectIdentifier.init),
+                           candidate: autoActiveCandidateId, nowMs: now)
+    }
+
+    /// An Auto preparation ended without a successor.
+    private func keepRefusedStepDown() {
+        let now = PlaybackControlSession.monotonicMs()
+        guard autoStepDown.failed(voluntary: autoVoluntary, exposed: autoExposed,
+                                  isCurrent: { isCurrentStepDown($0, now: now) }) != nil,
+              let kept = autoStepDown.refused else { return }
+        noteSurfaceLogOnly("auto_step_down_refused:\(kept.cause.rawValue):severe=\(kept.severe):runway=\(Int(bufferedRunwaySeconds() ?? -1)):\(kept.candidate.id)")
+        // The next player update decides, not this call: a failed successor is
+        // still attached here, and it is discarded right after.
+        autoNextTickMs = 0
+    }
+
+    private func refusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityCandidate,
+                                       candidates: [QualityCandidate], stalled: Bool, now: Int) -> AutoRefusedStepDownAction {
+        let runwaySeconds = bufferedRunwaySeconds()
+        let playbackRate = Double(player.rate)
+        let transfer = latestAutoCompletedTransfer
+        let producer = autoActiveProductionPressure(status: sessionStatus,
+            observedAtMs: sessionStatusAgeMs.map { now - $0 }, nowMs: now,
+            sessionId: sessionId, candidateId: current.id, runwaySeconds: runwaySeconds)
+        let verdict = autoLinkPressureVerdict(current: current, eligible: candidates, transfer: transfer,
+            transferCurrent: autoTransferPressureOwnerCurrent && transfer.map(autoTransferOriginCurrent) == true,
+            sessionId: sessionId, candidateId: autoActiveCandidateId,
+            mildSamples: autoTransferPressure.mildSamples(nowMs: now), producerPressure: producer,
+            runwaySeconds: runwaySeconds, playbackRate: playbackRate, rejected: autoDecoderRejected,
+            pressureOnly: false, nowMs: now)
+        return autoRefusedStepDownAction(refused, current: current, candidates: candidates, verdict: verdict,
+            producerPressure: producer, runwaySeconds: runwaySeconds, playbackRate: playbackRate,
+            rejected: autoDecoderRejected,
+            switchBudgetOpen: autoSwitchTimes.count < 6 && (autoLastSwitchMs.map { now - $0 >= 60_000 } ?? true),
+            needsFreshLink: !stalled && refused.viewerActed(since: viewerActionEpoch))
+    }
+
+    /// Runs only from the tick, whose guards already hold: Auto owns quality,
+    /// the picture is presenting, no seek is pending and nothing is staged.
+    /// True when a reopen was started, so the tick asks for nothing else.
+    private func reopenForRefusedStepDown(current: QualityCandidate, candidates: [QualityCandidate], now: Int) -> Bool {
+        guard let refused = autoStepDown.refused else { return false }
+        guard isCurrentStepDown(refused, now: now) else { autoStepDown.settled(); return false }
+        guard !isChangingStream else { return false }
+        switch refusedStepDownAction(refused, current: current, candidates: candidates, stalled: false, now: now) {
+        case .keepPlaying: return false
+        case .recovered: autoStepDown.settled(); return false
+        case .reopen(let next):
+            let attempt = snapshotAttempt()
+            Task { @MainActor [weak self] in
+                // Nothing is changed before this: whatever took the player
+                // during the hop keeps it, and the step-down stays owed.
+                guard let self, self.attemptStillCurrent(attempt, fence: .autoStepDownReopen),
+                      self.autoStepDown.refused == refused,
+                      self.isCurrentStepDown(refused, now: PlaybackControlSession.monotonicMs()),
+                      self.selectedHeight == nil, !self.selectedQualityIsOriginal, self.wantsPlayback,
+                      self.surface.presenting, self.seekState.pendingMs == nil, !self.isChangingStream,
+                      !self.autoPreparing, self.preparedPlayer == nil else { return }
+                self.adoptRefusedStepDown(next)
+                self.noteSurfaceLogOnly("auto_step_down_reopen:\(refused.cause.rawValue):\(next.id)")
+                await self.reopen(at: self.positionForPlaybackIntent())
+            }
+            return true
+        }
+    }
+
+    /// The caller reopens in the same turn. A reopen is a switch like any
+    /// other: it is charged to the hourly budget, and Auto may not climb
+    /// straight back into the rung it just left.
+    private func adoptRefusedStepDown(_ next: QualityCandidate) {
+        let now = PlaybackControlSession.monotonicMs()
+        autoStepDown.settled()
+        autoLastSwitchMs = now
+        autoSwitchTimes.append(now)
+        autoDesiredCandidate = next
+        autoPreparing = false
+        autoUpgradeSinceMs = nil
+        recipeRevision.change()
     }
 
     func playbackControlPlayerChanged() {
@@ -11503,6 +11852,17 @@ extension PlayerController: PreparedSuccessorHost {
                     MainActor.assumeIsolated {
                         self?.preparedReplacement.abandonWithoutFallback(.aborted)
                     }
+                },
+            // An interruption that never backgrounds (a lock that only went
+            // inactive, a system sheet) still lets the offer deadline run on.
+            // Recheck it the moment the app is active again, before the
+            // monitor's next step.
+            NotificationCenter.default
+                .publisher(for: UIApplication.didBecomeActiveNotification)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        _ = self?.preparedReplacement.expireIfDeadlineElapsed()
+                    }
                 }
         ]
     }
@@ -11527,6 +11887,7 @@ extension PlayerController: PreparedSuccessorHost {
             autoDesiredCandidate = nil
             autoPreparing = false
             autoUpgradeSinceMs = nil
+            if reason == .failed { keepRefusedStepDown() } else { autoStepDown.began(nil) }
         }
         if reason == .failed {
             let itemError = preparedSuccessorErrorDetail(preparedItem?.error as NSError?)
@@ -11542,7 +11903,8 @@ extension PlayerController: PreparedSuccessorHost {
             let elapsed = preparedOverlapStartedAtMs.map {
                 max(0, Int(ProcessInfo.processInfo.systemUptime * 1_000) - $0)
             }.map(String.init) ?? "unknown"
-            let cause = preparedItem?.status == .failed ? "item_failed"
+            let cause = preparedReplacement.reversibleDeadlineElapsed() ? "offer_deadline"
+                : preparedItem?.status == .failed ? "item_failed"
                 : preparedOverlapStartedAtMs != nil && preparedOverlapRemainingMs == 0 ? "overlap_deadline"
                 : remaining == 0 ? (preparedReplacement.phase == .building ? "metadata_deadline" : "readiness_deadline")
                 : "unclassified"
@@ -11611,9 +11973,11 @@ extension PlayerController: PreparedSuccessorHost {
             defer { observer.cancel() }
             // Subscribe before the initial status read. The timer uses the
             // coordinator's original open clock, not a fresh six seconds.
+            if self.preparedReplacement.expireIfDeadlineElapsed() { return }
             if item.status == .unknown {
                 let remaining = min(self.preparedReplacement.readinessRemainingMs() ?? 0,
-                                    self.preparedOverlapRemainingMs)
+                                    self.preparedOverlapRemainingMs,
+                                    self.preparedReplacement.reversibleDeadlineRemainingMs() ?? .max)
                 let ready = await withTaskGroup(of: Bool.self) { group in
                     group.addTask { @MainActor in
                         for await event in observer.events {
@@ -11632,6 +11996,7 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 guard !Task.isCancelled, self.preparedItem === item,
                       self.preparedPlayer === successor else { return }
+                if self.preparedReplacement.expireIfDeadlineElapsed() { return }
                 if !ready {
                     self.preparedReplacement.abandon(.failed)
                     return
@@ -11641,6 +12006,11 @@ extension PlayerController: PreparedSuccessorHost {
                 self.restorePreparedIncumbentBufferPreferenceIfOwnerMoved()
                 guard self.preparedItem === item,
                       self.preparedPlayer === successor else { return }
+                // Each staging step rechecks the server's offer deadline
+                // before it is dispatched, on the sleep-inclusive clock, so a
+                // wake after suspension withdraws at once rather than starting
+                // fresh work on a successor the server may have reaped.
+                if self.preparedReplacement.expireIfDeadlineElapsed() { return }
                 // A boundary preparation whose owner moved on is withdrawn,
                 // not failed.
                 if let boundary = self.autoBoundaryAttempt, !self.autoBoundaryIsCurrent(boundary) {
@@ -11731,7 +12101,8 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 let delayMs = min(
                     PreparedReplacementBounds.pollMs,
-                    self.preparedReplacement.readinessRemainingMs() ?? PreparedReplacementBounds.pollMs
+                    self.preparedReplacement.readinessRemainingMs() ?? PreparedReplacementBounds.pollMs,
+                    self.preparedReplacement.reversibleDeadlineRemainingMs() ?? PreparedReplacementBounds.pollMs
                 )
                 if delayMs > 0 {
                     try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
@@ -12118,6 +12489,15 @@ extension PlayerController: PreparedSuccessorHost {
         guard Double(abs(realPositionMs() - rendezvous.filmPositionMs)) <= frameDurationSeconds * 1_000 else {
             return preparedCommitFailure(at: "boundary", deltaMs: realPositionMs() - rendezvous.filmPositionMs)
         }
+        // The last reversible point: the incumbent is still the picture. Past
+        // the server's offer deadline nothing is exposed; the coordinator
+        // settles `failed`. From the promotion below, the deadline no longer
+        // applies and the reveal and settlement owners decide.
+        if preparedReplacement.reversibleDeadlineElapsed(for: action) {
+            noteSurfaceLogOnly("prepared_commit_failed:checkpoint=offer-deadline:delta_ms=unknown")
+            return .expiredBeforeExposure
+        }
+        preparedReplacement.noteExposing(action)
         restorePreparedIncumbentBufferPreference()
         let incumbentPlayer = player
         let incumbentVolume = incumbentPlayer.volume
@@ -12702,6 +13082,14 @@ extension PlayerController: PreparedSuccessorHost {
 
     func preparedSuccessorOwesAnExchange() {
         playbackControl.reportEvidence()
+    }
+
+    /// Local trace only. The server receives the ordinary `failed`; this line
+    /// is what tells a client-side expiry from any other failure in the log.
+    func notePreparedDeadlineExpired(_ action: PreparedReplacementAction, overdueMs: Int) {
+        let phase = String(describing: preparedReplacement.phase)
+        noteSurfaceLogOnly("prepared_successor_expired:reason=expired:stage=\(phase):overdue_ms=\(overdueMs)"
+            + ":automatic=\(autoPreparing)")
     }
 
     /// How long the viewer's picture was interrupted by a fallback.

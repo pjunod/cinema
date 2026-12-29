@@ -118,7 +118,7 @@ function sharingRetire(reason=""){
   SHARING_MANAGEMENT?.setupController?.abort(new Error("Sharing page retired"));
   if(SHARING_MANAGEMENT?.networkReadDeadlineTimer!=null&&typeof clearTimeout==="function")clearTimeout(SHARING_MANAGEMENT.networkReadDeadlineTimer);
   SHARING_MANAGEMENT?.networkReadController?.abort(new Error("Sharing page retired"));
-  if(SHARING_MANAGEMENT){const e=SHARING_MANAGEMENT.editor;if(e){e.text="";e.connection=null;e.waitingConnection=false;e.row=null;e.endpoints=[];e.matrix=null;e.selected=[];e.libraries=[];e.ready=false;}for(const r of [...SHARING_MANAGEMENT.imports,...SHARING_MANAGEMENT.exports])r.pairing_code="";if(SHARING_MANAGEMENT.invitation)SHARING_MANAGEMENT.invitation.invitation="";SHARING_MANAGEMENT.alive=false;SHARING_MANAGEMENT.revision++;SHARING_MANAGEMENT.editor=null;SHARING_MANAGEMENT.invitation=null;SHARING_MANAGEMENT.imports=[];SHARING_MANAGEMENT.exports=[];SHARING_MANAGEMENT=null;}
+  if(SHARING_MANAGEMENT){const e=SHARING_MANAGEMENT.editor;if(e){e.text="";e.connection=null;e.waitingConnection=false;e.row=null;e.endpoints=[];e.matrix=null;e.selected=[];e.libraries=[];e.ready=false;}for(const r of [...SHARING_MANAGEMENT.imports,...SHARING_MANAGEMENT.exports])r.pairing_code="";if(SHARING_MANAGEMENT.invitation)sharingQRForget(SHARING_MANAGEMENT.invitation);SHARING_MANAGEMENT.alive=false;SHARING_MANAGEMENT.revision++;SHARING_MANAGEMENT.editor=null;SHARING_MANAGEMENT.invitation=null;SHARING_MANAGEMENT.imports=[];SHARING_MANAGEMENT.exports=[];SHARING_MANAGEMENT=null;}
   if(typeof SETTINGS_DATA!=="undefined"){delete SETTINGS_DATA.sharingImports;delete SETTINGS_DATA.sharingExports;delete SETTINGS_DATA.sharingStatus;delete SETTINGS_DATA.sharingInvitations;for(const k of ["sharingImports","sharingExports","sharingStatus","sharingInvitations"]){SETTINGS_LOADED.delete(k);if(typeof SETTINGS_LOADS!=="undefined")SETTINGS_LOADS.delete(k);}}
   if(typeof document!=="undefined"){const node=document.getElementById("sharing-management");if(node){node.replaceChildren();if(reason)node.textContent=reason;}}
 }
@@ -136,9 +136,9 @@ async function sharingRequest(path,{method="GET",body=null,capture=sharingCaptur
   if(!sharingCurrent(capture))throw new Error("Sharing authorization changed");
   const parts=path.split("?");if(parts.length>2)throw new Error("Invalid management route");
   const segments=parts[0].split("/").slice(1);
-  let allowed=["/libraries","/users","/sharing/status","/sharing/imports","/sharing/exports","/sharing/invitations","/sharing/endpoints","/sharing/network-authorization","/sharing/nodes","/sharing/connection","/sharing/own-node"].includes(parts[0])||(parts[0]==="/system/logs"&&method==="GET");
+  let allowed=["/libraries","/users","/sharing/status","/sharing/imports","/sharing/exports","/sharing/invitations","/sharing/endpoints","/sharing/network-authorization","/sharing/nodes","/sharing/connection","/sharing/own-node","/sharing/route","/sharing/route/retire"].includes(parts[0])||(parts[0]==="/system/logs"&&method==="GET");
   if(segments[0]==="sharing"&&["imports","exports","invitations"].includes(segments[1])&&segments.length>=3&&segments.length<=4){
-    sharingUUID(segments[2]);allowed=segments.length===3||(segments[1]==="imports"&&["re-pair","rotate","assignments","libraries","endpoints","connection","name"].includes(segments[3]))||(segments[1]==="exports"&&["approve","libraries","name"].includes(segments[3]));
+    sharingUUID(segments[2]);allowed=segments.length===3||(segments[1]==="imports"&&["re-pair","rotate","assignments","libraries","endpoints","connection","name"].includes(segments[3]))||(segments[1]==="exports"&&["approve","libraries","name","device-links"].includes(segments[3]));
   }
   if(segments[0]==="sharing"&&segments[1]==="network-authorization"&&segments[2]==="stranded"&&segments.length===4&&method==="DELETE"){sharingUUID(segments[3]);allowed=true;}
   if(!allowed)throw new Error("Invalid management route");
@@ -312,10 +312,23 @@ function sharingAccountCheck(status,busy,cluster=null){
   if(cluster&&a.holder_in_cluster===false)return {kind:"bad",html:sharingCheckHTML("bad",label,SHARING_KEEPER_LEFT)};
   const keeper=cluster&&typeof a.holder_node_id==="string"?sharingNodeName(cluster.nodes,a.holder_node_id)||"one server in this cluster":"";
   if(keeper&&a.configured&&a.holder_reachable===false){const name=sharingNodeName(cluster.nodes,a.holder_node_id)||"One server in this cluster";return {kind:"bad",html:sharingCheckHTML("bad",label,name+", the server that keeps the key, can't be reached. Invitations to other Tailscale accounts wait until it is back. Existing shares keep working.",link("Update key"))};}
-  const problem=a.observation_error==="sharing_network_rate_limited"?"Tailscale is limiting this account's requests for now; Cinema checks again shortly.":a.observation_error==="sharing_network_authorization_required"?"Tailscale refused the saved API key. It may have expired.":a.observation_error?"The Tailscale account check failed ("+String(a.observation_error).replaceAll("_"," ")+").":a.last_error?"Removing ended Tailscale shares is failing ("+String(a.last_error).replaceAll("_"," ")+"); Cinema retries every 30 seconds.":"";
+  const problem=a.observation_error==="sharing_network_rate_limited"?"Tailscale is limiting this account's requests for now; Cinema checks again shortly.":a.observation_error==="sharing_network_authorization_required"?"Tailscale refused the saved API key. It may have expired.":a.observation_error?"The Tailscale account check failed ("+String(a.observation_error).replaceAll("_"," ")+").":"";
   if(!a.configured&&!problem)return {kind:"wait",html:sharingCheckHTML("wait",label,"Not set up. Only needed when the other person has their own Tailscale account.",link("Link account"))};
   const kept=keeper?" · the key is kept on "+keeper:"";
   return problem?{kind:"bad",html:sharingCheckHTML("bad",label,problem,link(a.configured?"Update key":"Link account"))}:{kind:"ok",html:sharingCheckHTML("ok",label,"Ready · your Tailscale account is linked"+(typeof a.tailnet==="string"?" ("+a.tailnet+")":"")+kept,link("Update key"))};
+}
+// Ended shares Tailscale still has. Never a reason not to invite someone, so
+// it has its own row, and none when the account row already names the cause.
+function sharingCleanupCheck(status,busy){
+  const a=status?.network_authorization,code=typeof a?.last_error==="string"?a.last_error:"";
+  if(!code||a.observation_error||a.holder_in_cluster===false||(a.configured&&a.holder_reachable===false))return null;
+  const link=t=>` <button type="button" class="linkbtn" onclick="sharingOpen('network')"${busy?" disabled":""}>${esc(t)}</button>`;
+  const row=(text,detail="")=>({kind:"bad",html:sharingCheckHTML("bad","Removing ended shares",text,detail)});
+  if(code==="sharing_network_authorization_required"&&(!a.configured||a.last_error_status==null||String(a.last_error_status)==="401"))return a.configured?row("Tailscale refused the saved API key, so ended shares stay listed there.",link("Update key")):row("Some shares have ended here but are still listed in Tailscale. Cinema needs a Tailscale API key to remove them.",link("Link account"));
+  if(code==="sharing_network_rate_limited")return row("Tailscale is limiting this account's requests for now. Cinema tries again by itself.");
+  const said=typeof a.last_error_message==="string"?a.last_error_message.replace(/[.\s]+$/,""):"",http=a.last_error_status!=null?"HTTP "+String(a.last_error_status):"";
+  if(!said&&!http)return row("Cinema could not finish removing ended shares from Tailscale ("+code.replaceAll("_"," ")+"). New invitations are not affected. Cinema tries again every 30 seconds.");
+  return row("Cinema could not finish removing ended shares. Tailscale answered"+(said?": “"+said+"”"+(http?" ("+http+")":""):" "+http)+". New invitations are not affected. Cinema tries again every 30 seconds.");
 }
 // Records of shares made under an account this Cinema can no longer act for.
 // Only an admin can drop them.
@@ -390,7 +403,14 @@ function sharingNodesHTML(s){
 }
 // One headline from the fields /sharing/status already returns, then the
 // problem and the steps to fix it for each state that is not ready.
+// During a switch the computer's Tailscale still carries sharing, so the new
+// device's sign-in steps are shown without blocking anything.
 function sharingTailscaleModel(status,busy=false,cluster=null){
+  const m=sharingConnectionModel(status,busy,cluster),setup=status?.host_setup;
+  if(setup?.switching!==true||m.kind==="ok"||setup.state==="disabled")return m;
+  return {...m,kind:"wait",mark:"…",title:"Moving to Cinema's own Tailscale device.",lead:"Sharing keeps using this computer's Tailscale until the new device is ready. "+m.lead,blocked:false};
+}
+function sharingConnectionModel(status,busy,cluster){
   const setup=status?.host_setup,phase=setup?.state,checked=setup?.checked_at_ms,age=checked==null?null:Date.now()-Number(checked);
   const own=setup?.own_node===true,id=sharingIdentity(status),host=id?.dns?id.dns.split(".")[0]:own?"Cinema's Tailscale device":"this computer",who=id?.login||id?.tailnet||"";
   const server=id?.dns?`<strong>${esc(id.dns)}</strong>${id.ipv4?" ("+esc(id.ipv4)+")":""}`:"";
@@ -400,7 +420,7 @@ function sharingTailscaleModel(status,busy=false,cluster=null){
   const stale=!!status?.observation_error||(age!=null&&(!Number.isFinite(age)||age>30000||age< -30000));
   // In a cluster the account row is drawn under "This cluster", not among
   // this server's checks; its problems still reach the headline.
-  const account=sharingAccountCheck(status,busy,cluster),accountCheck=cluster?[]:[account.html];
+  const account=sharingAccountCheck(status,busy,cluster),cleanup=sharingCleanupCheck(status,busy),accountCheck=cluster?[]:[account.html,...(cleanup?[cleanup.html]:[])];
   const tailscale=ok=>sharingCheckHTML(ok?"ok":"bad","Tailscale",ok?(own?"Cinema's own Tailscale device is running and signed in":"Running and signed in on this computer"):"Not connected");
   // Cinema in a container joins Tailscale as its own device; these lines
   // only appear for that device.
@@ -427,7 +447,7 @@ function sharingTailscaleModel(status,busy=false,cluster=null){
       return steps("Cinema joins Tailscale as its own device."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),[...list,"This page updates within 30 seconds."].filter(Boolean),"Not connected. Cinema's Tailscale device isn't signed in yet.");
     }
     const linkAccount=`<button type="button" class="linkbtn" onclick="sharingOpen('network')"${busy?" disabled":""}>Link your Tailscale account</button>`;
-    return steps("Cinema joins Tailscale as its own device. It needs nothing on the Docker host, only one sign-in."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),[linkAccount+" with an API key. Cinema then signs its device in by itself and keeps it signed in.",link?`Or <a href="${esc(link)}" target="_blank" rel="noopener noreferrer">sign Cinema's device in to Tailscale</a> yourself, as the same Tailscale user that owns your other Cinema devices.`:"Or wait a few seconds for a sign-in link to appear here.","This page updates within 30 seconds."],"Not connected. Cinema's Tailscale device isn't signed in yet.");
+    return steps("Cinema joins Tailscale as its own device. It needs nothing else on "+(setup?.container===true?"the Docker host":"this computer")+", only one sign-in."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),[linkAccount+" with an API key. Cinema then signs its device in by itself and keeps it signed in.",link?`Or <a href="${esc(link)}" target="_blank" rel="noopener noreferrer">sign Cinema's device in to Tailscale</a> yourself, as the same Tailscale user that owns your other Cinema devices.`:"Or wait a few seconds for a sign-in link to appear here.","This page updates within 30 seconds."],"Not connected. Cinema's Tailscale device isn't signed in yet.");
   }
   if(phase==="tailnet_locked")return steps("Tailnet Lock is on for your tailnet, and Cinema's new device has not been signed yet."+(detail?" <span class=\"muted\">"+esc(detail)+"</span>":""),["On one of your trusted Tailscale devices, run <code>tailscale lock status</code> to find Cinema's device.","Sign it with <code>tailscale lock sign</code> and its node key.","Cinema retries by itself."],"Not connected. Tailnet Lock is waiting for a signature.");
   if(phase==="port_conflict")return {kind:"bad",mark:"✗",title:"Almost ready. Other Cinemas can't reach this server yet.",lead:(who?`Tailscale is connected as <strong>${esc(who)}</strong>, but private`:"Private")+" port 32443 on this computer is already used by another Tailscale Serve rule.",steps:[`Remove the other Serve rule on port 32443 on <strong>${esc(host)}</strong>.`,"Choose Check again. Cinema sets up its own forwarding."],checks:[tailscale(true),sharingCheckHTML("bad","Reachable by other Cinemas","Port 32443 is in use by another rule"),...accountCheck],foot:foot+(foot?" · ":"")+"libraries shared with you still work",blocked:true};
@@ -439,8 +459,52 @@ function sharingTailscaleModel(status,busy=false,cluster=null){
   const reach=!listening?sharingCheckHTML("bad","Reachable by other Cinemas","Cinema's sharing listener is "+String(status.listener).replaceAll("_"," ")):manifest===null?sharingCheckHTML("wait","Reachable by other Cinemas","Publishing this server's private address…"):sharingCheckHTML("ok","Reachable by other Cinemas","Private port 32443 forwards to Cinema and this server's address is published");
   const checks=[tailscale(true),reach,...accountCheck,...extra];
   if(!listening||manifest===null)return {kind:"wait",mark:"…",title:"Almost ready. Publishing this server's address…",lead,checks,foot,blocked:true};
-  if(account.kind==="bad")return {kind:"warn",mark:"!",title:cluster?"Connected to Tailscale. The cluster's account link needs attention.":"Connected to Tailscale. One thing needs attention.",lead:lead+(lead?". ":"")+"Existing shares keep working.",checks,foot:foot+(foot?" · ":"")+"checks again every 30 seconds",blocked:false};
+  if(account.kind==="bad"||cleanup)return {kind:"warn",mark:"!",title:cluster&&account.kind!=="bad"?"Connected to Tailscale. Removing ended shares needs attention.":cluster?"Connected to Tailscale. The cluster's account link needs attention.":"Connected to Tailscale. One thing needs attention.",lead:lead+(lead?". ":"")+"Existing shares keep working.",checks,foot:foot+(foot?" · ":"")+"checks again every 30 seconds",blocked:false};
   return {kind:"ok",mark:"✓",title:"Connected to Tailscale. Sharing is ready.",lead,checks,foot:foot+(foot?" · ":"")+"checks again every 30 seconds",blocked:false};
+}
+// Which Tailscale carries this server's sharing, and the end of a switch. A
+// container has no choice, and a server that reports none is an older one.
+function sharingRouteHTML(s){
+  const setup=s.status?.host_setup;if(!setup||setup.container===true||!["host","own_node","unresolved"].includes(setup.route))return "";
+  const busy=!!s.busy,available=setup.own_node_available===true,old=typeof setup.retiring==="string"?setup.retiring:"";
+  const button=(label,mode)=>sharingButton(label,`sharingConfirm('route','${mode}')`,busy);
+  const wrap=body=>`<div id="sharing-route"><h3>How this server connects</h3>${body}</div>`;
+  if(sharingConfirming('route',"own_node"))return wrap(sharingConfirmHTML("<strong>Use Cinema's own Tailscale device?</strong> Sharing keeps working as it does now until the new device is ready. After that, each person you share with accepts one new Tailscale link; their old connection works until you end it here.","Use Cinema's own device","sharingSetRoute('own_node')"));
+  if(sharingConfirming('route',"host"))return wrap(sharingConfirmHTML("<strong>Use this computer's Tailscale?</strong> "+(setup.switching===true?"Sharing stays as it is now; nobody needs a new link.":old?"Cinema goes back to this computer's address, which still works for everyone who accepted it.":setup.route==="unresolved"?"If this server used this computer's Tailscale before, nobody needs a new link. If it used Cinema's own device, each person you share with loses the connection until they accept a new Tailscale link.":"Each person you share with must be able to reach this computer in Tailscale: they lose the connection until they accept a new Tailscale link.")+" Tailscale must be installed and signed in on this computer.","Use this computer's Tailscale","sharingSetRoute('host')"));
+  if(sharingConfirming('route',"retire"))return wrap(sharingConfirmHTML(`<strong>End the old connection through ${esc(old)}?</strong> Anyone who hasn't accepted the new Tailscale link loses the libraries you share until they do. With a saved Tailscale API key, Cinema also stops sharing this computer with them; shares you made yourself stay in the Tailscale admin console.`,"End old connection","sharingRetireRoute()"));
+  if(setup.route==="unresolved")return wrap(`<p>Cinema couldn't read which connection this server uses, so it isn't connecting to other Cinemas. Choose one.</p>${available?button("Use Cinema's own device","own_node"):""}${button("Use this computer's Tailscale","host")}`);
+  if(setup.route==="host")return wrap(`<p>Through the Tailscale installed on this computer. People you share with can see this computer in Tailscale.</p>${available?`<p class="hint">Cinema can use a Tailscale device of its own instead. People you share with then reach only Cinema, and this computer doesn't need Tailscale.</p>${button("Use Cinema's own device","own_node")}`:""}${setup.own_node_kept===true?`<p class="hint">Cinema's own Tailscale device is offline but still in your tailnet.</p>${sharingButton("Remove Cinema's Tailscale device","sharingRemoveOwnNode()",busy)}`:""}`);
+  if(setup.switching===true)return wrap(`<p>Moving to Cinema's own Tailscale device. Until it is ready, sharing keeps using this computer's Tailscale.</p>${button("Keep using this computer's Tailscale","host")}`);
+  if(old)return wrap(`<p>Through Cinema's own Tailscale device. The old connection through <strong>${esc(old)}</strong> still works.</p><p class="sx-do">What to do</p><ol class="sx-steps"><li>Under Libraries you are sharing, choose New device link for each person and send it to them.</li><li>They open the link and accept it in Tailscale.</li><li>When everyone has, end the old connection.</li></ol>${button("End old connection","retire")}${button("Go back to this computer's Tailscale","host")}`);
+  return wrap(`<p>Through Cinema's own Tailscale device. People you share with reach only Cinema, not this computer.</p>${button("Use this computer's Tailscale","host")}`);
+}
+const SHARING_ROUTE_REFUSED=Object.freeze({sharing_own_node_unavailable:"This Cinema was installed without its own Tailscale. Update Cinema first.",sharing_route_not_ready:"Cinema's own Tailscale device isn't ready, so the old connection was kept. Try again when it is.",sharing_route_last_address:"The old address is the only one published, so it was kept.",sharing_route_host_unavailable:"Tailscale on this computer isn't installed or didn't answer, so the connection was left as it is. Open Tailscale and try again.",sharing_generation_conflict:"Another server changed the addresses at the same time. Try again."});
+async function sharingRouteWork(path,options,flash){
+  await sharingWork(async(s)=>{
+    s.confirm=null;
+    try{await sharingRequest(path,{...options,capture:s.requestCapture});}
+    catch(error){const plain=SHARING_ROUTE_REFUSED[error.code];throw plain?new Error(plain):error;}
+    s.flash=flash;
+    try{s.status=await sharingManagementRead("/sharing/status",s.requestCapture);}catch(_){/* The next refresh shows it. */}
+  });
+}
+async function sharingSetRoute(route){await sharingRouteWork("/sharing/route",{method:"PUT",body:{route}},route==="host"?"This server uses this computer's Tailscale. Checking it takes a few seconds.":"Cinema is starting its own Tailscale device. This page updates by itself.");}
+async function sharingRetireRoute(){await sharingRouteWork("/sharing/route/retire",{method:"POST",body:{}},"The old address is gone. Cinema stops sharing this computer in Tailscale within a minute or so; if the server that keeps the Tailscale API key runs an older Cinema, end those shares in the Tailscale admin console.");}
+const SHARING_LINKS_REFUSED=Object.freeze({sharing_handoff_invalid_request:"The server that keeps the Tailscale API key runs an older Cinema. Update it first.",sharing_endpoints_unavailable:"No address of this Cinema is published yet. Wait until sharing is ready and try again.",sharing_generation_conflict:"Another server changed the addresses at the same time. Try again.",sharing_network_authorization_required:"Link your Tailscale account first, or share Cinema's device yourself in the Tailscale admin console.",sharing_network_device_mismatch:"The linked Tailscale account doesn't own every Cinema device. Sign them in as the same user.",sharing_network_outcome_unknown:"Tailscale didn't confirm an earlier link for this person. Check the device's shares in the Tailscale admin console, or send a new invitation.",sharing_handoff_rate_limited:"Wait a few seconds and try again."});
+async function sharingDeviceLinks(id){
+  await sharingWork(async(s)=>{
+    s.confirm=null;s.deviceLinks=null;let reply;
+    try{reply=await sharingRequest("/sharing/exports/"+sharingUUID(id)+"/device-links",{method:"POST",body:{},capture:s.requestCapture});}
+    catch(error){const plain=SHARING_LINKS_REFUSED[error.code];throw plain?new Error(plain):error;}
+    sharingNetworkRows(reply?.shares);
+    if(!Array.isArray(reply.accepted)||reply.accepted.length>4)throw new Error("Invalid private connection response");
+    s.deviceLinks={id,shares:reply.shares};
+  });
+}
+function sharingDeviceLinksHTML(s,id,name){
+  const links=s.deviceLinks;if(links?.id!==id)return "";
+  if(!links.shares.length)return `<div class="sx-panel"><p>${esc(name)} has already accepted this Cinema's Tailscale ${sharingReadyNodes(s).length>1?"devices":"device"}. Nothing to send.</p></div>`;
+  return `<div class="sx-panel"><p>Send ${links.shares.length>1?"these links":"this link"} to ${esc(name)}. They open ${links.shares.length>1?"each one":"it"} and accept the device with the Tailscale account their Cinema uses. Each link works once and isn't shown again.</p>${links.shares.map(r=>`<p><strong>${esc(r.ts_fqdn)}</strong><br><code>${esc(r.invite_url)}</code></p>`).join("")}</div>`;
 }
 function sharingTailscaleHTML(s){
   // A cluster splits the card: what the whole cluster shares, then each server.
@@ -450,9 +514,9 @@ function sharingTailscaleHTML(s){
   const network=s.editor?.mode==="network"?`<div class="sx-panel">${sharingEditorHTML(s.editor)}</div>`:"";
   const checks=m.checks?.length?`<ul class="sharing-checks sx-checks">${m.checks.join("")}</ul>`:"";
   const stranded=sharingStrandedHTML(s);
-  const body=split?`<h3>This cluster</h3><p class="hint">The same on every server.</p><ul class="sharing-checks sx-checks">${sharingAccountCheck(s.status,s.busy,scope).html}</ul>${stranded}${network}<h3>Servers in this cluster</h3><p class="hint">Each server has its own Tailscale device. The status at the top of this card is for the server showing this page.</p>${checks}${sharingNodesHTML(s)}`
+  const body=split?`<h3>This cluster</h3><p class="hint">The same on every server.</p><ul class="sharing-checks sx-checks">${sharingAccountCheck(s.status,s.busy,scope).html}${sharingCleanupCheck(s.status,s.busy)?.html||""}</ul>${stranded}${network}<h3>Servers in this cluster</h3><p class="hint">Each server has its own Tailscale device. The status at the top of this card is for the server showing this page.</p>${checks}${sharingNodesHTML(s)}`
     :checks+stranded+(cluster?'<p class="hint">Libraries and addresses are shared by the whole cluster; these checks are for the server showing this page.</p>':"")+network;
-  return `<div id="sharing-connection">${sharingCard(sharingCardHead("Tailscale connection")+`<div class="sx-status ${m.kind}" role="status"><span class="sx-status-mark" aria-hidden="true">${m.mark}</span><div class="sx-status-body"><h3>${esc(m.title)}</h3><p>${m.lead}</p>${steps}</div></div>${body}<div class="sx-statusfoot"><span class="muted">${esc(m.foot||"")}</span>${sharingButton(s.checking?"Checking…":"Check again","sharingCheckAgain()",!!s.checking)}</div>`)}</div>`;
+  return `<div id="sharing-connection">${sharingCard(sharingCardHead("Tailscale connection")+`<div class="sx-status ${m.kind}" role="status"><span class="sx-status-mark" aria-hidden="true">${m.mark}</span><div class="sx-status-body"><h3>${esc(m.title)}</h3><p>${m.lead}</p>${steps}</div></div>${body}${sharingRouteHTML(s)}<div class="sx-statusfoot"><span class="muted">${esc(m.foot||"")}</span>${sharingButton(s.checking?"Checking…":"Check again","sharingCheckAgain()",!!s.checking)}</div>`)}</div>`;
 }
 async function sharingCheckAgain(){
   const s=SHARING_MANAGEMENT;if(!s||s.checking||!sharingCurrent(s.capture))return;
@@ -538,7 +602,7 @@ async function sharingDelete(kind,id){
     sharingUUID(id);const c=s.requestCapture;
     if(kind==="import")await sharingMutation("/sharing/imports/"+id,"DELETE",null,c,"disabled");
     else if(kind==="export")await sharingMutation("/sharing/exports/"+id,"DELETE",null,c,"revoked");
-    else if(kind==="invitation"){await sharingMutation("/sharing/invitations/"+id,"DELETE",null,c,"cancelled");if(s.invitation?.id===id){s.invitation.invitation="";s.invitation=null;}}
+    else if(kind==="invitation"){await sharingMutation("/sharing/invitations/"+id,"DELETE",null,c,"cancelled");if(s.invitation?.id===id){sharingQRForget(s.invitation);s.invitation=null;}}
     else throw new Error("Unsupported Sharing delete");
     const name=kind==="import"?s.imports.find(r=>r.import.id===id)?.import.source_name:kind==="export"?s.exports.find(r=>r.grant.id===id)?.recipient_name:"";
     s.confirm=null;s.notice={kind:kind==="invitation"?"invitation":kind,text:kind==="invitation"?"Invitation revoked.":name?`Deleted the share ${kind==="import"?"from":"with"} ${name}. It no longer appears anywhere; the activity log keeps the record.`:""};
@@ -582,6 +646,8 @@ function sharingImportsHTML(s,blocked){
   return sharingCard(head+notices+`<div class="sx-list">${rows}</div>`,"sharing-imports");
 }
 function sharingToggleRow(id){const s=SHARING_MANAGEMENT;if(!s)return;s.openRows=s.openRows||new Set();if(s.openRows.has(id))s.openRows.delete(id);else s.openRows.add(id);sharingPaint();}
+// Offered on either connection: a switch in both directions needs new links.
+function sharingOffersDeviceLinks(s){const setup=s.status?.host_setup;return ["host","own_node"].includes(setup?.route)&&setup.switching!==true&&setup.state==="ready";}
 function sharingExportsHTML(s){
   const head=sharingCardHead("Libraries you are sharing","With other Cinemas. Each one sees only the libraries you choose.");
   const active=s.exports.map((row,i)=>({row,i})).filter(({row})=>row.grant.state==="active");
@@ -592,7 +658,7 @@ function sharingExportsHTML(s){
     const sub=`${names.length} ${names.length===1?"library":"libraries"} · ${esc(names.join(", "))}`;
     if(sharingConfirming("export",id))return sharingRowHTML(sharingMarkHTML(name,id),name,sharingPill("Sharing","ok"),sub,"",sharingConfirmHTML(`<strong>Delete the share with ${esc(name)}?</strong> ${esc(name)}'s Cinema loses ${esc(sharingList(names))} right away, including anything playing now. To share again you send a new invitation.`,"Delete share",`sharingDelete('export','${id}')`),"sx-deleting");
     const editor=sharingEditorIn(["scope"],row)?`<div class="sx-panel">${sharingEditorHTML(s.editor)}</div>`:"";
-    return sharingRowHTML(sharingMarkHTML(name,id),name,sharingPill("Sharing","ok"),sub,sharingButton("Libraries",`sharingOpen('scope',${i})`,s.busy)+sharingButton("Rename",`sharingRenameManaged('export',${i})`,s.busy)+sharingButton("Delete",`sharingConfirm('export','${id}')`,s.busy,"danger sm"),editor);
+    return sharingRowHTML(sharingMarkHTML(name,id),name,sharingPill("Sharing","ok"),sub,sharingButton("Libraries",`sharingOpen('scope',${i})`,s.busy)+sharingButton("Rename",`sharingRenameManaged('export',${i})`,s.busy)+(sharingOffersDeviceLinks(s)?sharingButton("New device link",`sharingConfirm('links','${id}')`,s.busy):"")+sharingButton("Delete",`sharingConfirm('export','${id}')`,s.busy,"danger sm"),editor+(sharingConfirming('links',id)?sharingConfirmHTML(`<strong>Make a new device link for ${esc(name)}?</strong> A link you sent them before that they haven't accepted stops working.`,"New device link",`sharingDeviceLinks('${id}')`):"")+sharingDeviceLinksHTML(s,id,name));
   }).join("");
   return sharingCard(head+notices+`<div class="sx-list">${rows}</div>`+toast,"sharing-exports");
 }
@@ -722,7 +788,7 @@ function sharingTroubleshootingHTML(s){
   const rows=s.everything?.rows?.length?`<ul class="sharing-checks sx-checks">${s.everything.rows.join("")}</ul>`:"";
   const help=(q,a)=>`<details class="setdetails" data-keep="help-${esc(q.slice(0,24))}"><summary>${esc(q)}</summary><div class="setdetails-body"><p>${a}</p></div></details>`;
   return sharingCard(sharingCardHead("Troubleshooting","Start here when a share isn't working.",sharingButton(busy?"Checking…":"Check everything now","sharingCheckEverything()",busy,"primary sm")+sharingButton("Copy diagnostics","sharingCopyDiagnostics()"))+rows+(s.diagnosticsNotice?`<p role="status" class="hint">${esc(s.diagnosticsNotice)}</p>`:"")
-    +help("Someone can't see the libraries I shared","Check that the share is listed under Libraries you are sharing with the libraries you expect. On their Cinema, an administrator chooses Viewers on the share and ticks who may watch each library. If their page says the share isn't reachable, both Cinemas need Tailscale connected.")
+    +help("Someone can't see the libraries I shared","Check that the share is listed under Libraries you are sharing with the libraries you expect. On their Cinema, an administrator chooses Viewers on the share and ticks who may watch each library. Whoever accepted the invitation is normally ticked already, except for libraries you added later. If their page says the share isn't reachable, both Cinemas need Tailscale connected.")
     +help("A library shared with me says “Not reachable”","Choose Check now on the row; the reason appears beside it. Usually the other Cinema is off or its Tailscale is disconnected. It comes back by itself once their Cinema reconnects.")
     +help("An invitation won't import","Invitations expire after a few days and work once. Ask for a new one. If the invitation includes a Tailscale share, accept it while signed in to the Tailscale account this server uses, then try again.")
     +`<details class="setdetails" data-keep="ts-addresses"${s.editor?.mode==="manifest"?" open":""}><summary>Advanced: this server's addresses and certificate</summary><div class="setdetails-body">${sharingAddressesHTML(s)}</div></details>`
@@ -876,7 +942,7 @@ async function sharingCopyInvitation(){
   sharingPaint();
   if(!copied){const input=/** @type {HTMLTextAreaElement|null} */ (document.getElementById("sharing-invitation-text"));input?.focus?.();input?.select?.();}
 }
-function sharingClearInvitation(){const s=SHARING_MANAGEMENT;if(s){if(s.invitation){s.invitation.invitation="";s.invitation.qrImage="";}s.invitation=null;sharingPaint();}}
+function sharingClearInvitation(){const s=SHARING_MANAGEMENT;if(s){if(s.invitation){sharingQRForget(s.invitation);}s.invitation=null;sharingPaint();}}
 async function sharingWork(work,action=""){
   sharingQRStop();
   const s=SHARING_MANAGEMENT;if(!s||s.busy||!sharingCurrent(s.capture))return;
@@ -901,7 +967,7 @@ async function sharingWork(work,action=""){
     }
   }
 }
-const SHARING_SAVED=Object.freeze({approve:"Pairing approved. They choose who can watch on their own Cinema.",scope:"Libraries saved.",matrix:"Viewers saved. They find it under Shared libraries.",rotate:"Credential replaced.",endpoints:"Source addresses saved. Connectivity has not been tested.",network:"Tailscale account saved.",disconnect:"Share deleted.",revoke:"Share deleted."});
+const SHARING_SAVED=Object.freeze({approve:"Pairing approved. Whoever accepted it becomes a viewer, and can add others on their own Cinema.",scope:"Libraries saved.",matrix:"Viewers saved. They find it under Shared libraries.",rotate:"Credential replaced.",endpoints:"Source addresses saved. Connectivity has not been tested.",network:"Tailscale account saved.",disconnect:"Share deleted.",revoke:"Share deleted."});
 async function sharingOpen(mode,index=0,draft=null){
   sharingQRStop();sharingStopConnection();
   const s=SHARING_MANAGEMENT;if(!s||s.busy||!sharingCurrent(s.capture))return;
@@ -1037,7 +1103,7 @@ function sharingEditorHTML(e){
   }else if(["rotate","disconnect","revoke"].includes(e.mode))content=`<p>${e.mode==="rotate"?"Replace this Source credential?":e.mode==="disconnect"?"Disconnect this Source and stop using its shared libraries?":"Revoke this recipient's library access?"}</p>`;
   const addresses=["manifest","endpoints"].includes(e.mode),inviting=e.mode==="invite",feedbackAtEnd=addresses||inviting,saving=e.busy&&e.action==="save";
   const error=e.error?`<p role="alert">${addresses&&!e.saved?(e.sent?"Save not confirmed. ":"Addresses not saved. "):inviting?(e.sent?"Invitation creation not confirmed. ":"Invitation not created. "):""}${esc(e.error)}</p>`:"";
-  const status=e.saved?(addresses?"Addresses saved. Connectivity has not been tested.":["import","repair"].includes(e.mode)?"Import saved.":e.mode==="approve"?"Pairing approved. The recipient must now assign viewers on their Cinema.":e.mode==="matrix"?"Viewer assignments saved. Open Shared libraries to browse.":"Saved."):saving?(inviting?"Creating invitation…":["import","repair"].includes(e.mode)?"Checking connection and importing invitation…":"Saving…"):e.waitingConnection?"Waiting for the private connection. The invitation has not been imported yet.":"";
+  const status=e.saved?(addresses?"Addresses saved. Connectivity has not been tested.":["import","repair"].includes(e.mode)?"Import saved.":e.mode==="approve"?"Pairing approved. Whoever accepted it becomes a viewer within a few seconds, and can add others on their Cinema.":e.mode==="matrix"?"Viewer assignments saved. Open Shared libraries to browse.":"Saved."):saving?(inviting?"Creating invitation…":["import","repair"].includes(e.mode)?"Checking connection and importing invitation…":"Saving…"):e.waitingConnection?"Waiting for the private connection. The invitation has not been imported yet.":"";
   const feedback=`<div id="sharing-editor-feedback" tabindex="-1">${error}<p role="status" aria-live="polite">${esc(status)}</p></div>`;
   const importing=["import","repair"].includes(e.mode);
   const saveLabel=addresses?(e.saved?"Saved":saving?"Saving…":"Save"):inviting?(saving?"Creating…":"Create invitation"):e.mode==="approve"?"Approve pairing":importing?(e.waitingConnection?"Waiting for connection…":e.connection?"Try connection again":"Import invitation"):"Save";
@@ -1129,10 +1195,11 @@ async function sharingReload(){await sharingWork(async(s)=>{
   if(!sharingCurrent(s.requestCapture))throw new Error("Sharing edit changed");s.status=status;s.error="";s.details=Object.create(null);
 });sharingScheduleBackground(false);}
 async function sharingRemoveOwnNode(){
-  if(typeof confirm==="function"&&!confirm("Remove Cinema's Tailscale device from your tailnet? People you share with lose the connection until you turn sharing on again, which adds a new device."))return;
+  const kept=SHARING_MANAGEMENT?.status?.host_setup?.own_node_kept===true;
+  if(typeof confirm==="function"&&!confirm(kept?"Remove Cinema's own Tailscale device from your tailnet? Sharing keeps using this computer's Tailscale.":"Remove Cinema's Tailscale device from your tailnet? People you share with lose the connection until you turn sharing on again, which adds a new device."))return;
   await sharingWork(async(s)=>{const reply=await sharingRequest("/sharing/own-node",{method:"DELETE",capture:s.requestCapture});if(typeof reply?.device_removed!=="boolean")throw new Error("Removal did not return a confirmed result");s.flash=reply.device_removed?"Cinema's Tailscale device was removed.":"Cinema forgot its Tailscale sign-in. No API key is saved, so remove the device in the Tailscale admin console too.";});
 }
-async function sharingCancelInvitation(){await sharingWork(async(s)=>{if(!s.invitation)throw new Error("No current invitation");await sharingMutation("/sharing/invitations/"+sharingUUID(s.invitation.id),"DELETE",null,s.requestCapture,"cancelled");s.invitation.invitation="";s.invitation=null;try{await sharingRefreshLists(s,s.requestCapture);}catch(_){/* The next refresh shows it. */}});}
+async function sharingCancelInvitation(){await sharingWork(async(s)=>{if(!s.invitation)throw new Error("No current invitation");await sharingMutation("/sharing/invitations/"+sharingUUID(s.invitation.id),"DELETE",null,s.requestCapture,"cancelled");sharingQRForget(s.invitation);s.invitation=null;try{await sharingRefreshLists(s,s.requestCapture);}catch(_){/* The next refresh shows it. */}});}
 
 async function sharingFreshExport(id,capture){
   sharingUUID(id);let next=null,seen=new Set();

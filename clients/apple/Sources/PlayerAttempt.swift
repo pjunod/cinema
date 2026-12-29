@@ -207,6 +207,9 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case autoMissingCostCatalogRefresh = "auto_missing_cost_catalog_refresh"
     /// An asynchronous Auto offer cannot alter a newer title or viewer intent.
     case autoQualityOffer = "auto_quality_offer"
+    /// The reopen that replaces a refused step-down belongs to the same title
+    /// and viewer action the step-down was asked for.
+    case autoStepDownReopen = "auto_step_down_reopen"
     /// `commitPreparedSuccessor`: failed exposure may restore only the
     /// incumbent belonging to this title and attachment. Preserve newer
     /// transport intent; the caller separately fences the recipe.
@@ -243,6 +246,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case directAudioDecision = "direct_audio_decision"
     case directAudioRefusal = "direct_audio_refusal"
     case directAudioCreate = "direct_audio_create"
+    /// The decision asked for because the display gained HDR.
+    case displayHDRDecision = "display_hdr_decision"
 
     /// The epochs this fence depends on — exactly the fields its old
     /// conjunction compared.
@@ -278,6 +283,7 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .autoCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoMissingCostCatalogRefresh: return [.lifecycle, .viewerAction]
         case .autoQualityOffer: return [.lifecycle, .viewerAction]
+        case .autoStepDownReopen: return [.lifecycle, .viewerAction]
         case .preparedPipelineRollback: return [.lifecycle, .open, .seek]
         case .preparedCommit: return [.viewerAction]
         case .retainedQualityRestart: return [.viewerAction]
@@ -293,6 +299,7 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .directAudioDecision: return [.open, .viewerAction]
         case .directAudioRefusal: return [.viewerAction]
         case .directAudioCreate: return [.viewerAction]
+        case .displayHDRDecision: return [.open]
         }
     }
 

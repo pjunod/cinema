@@ -19,7 +19,7 @@ final class MarqueeTests: XCTestCase {
         XCTAssertEqual(ViewerLayout.marquee.label, "Marquee")
         XCTAssertEqual(ViewerTheme.marquee.label, "Marquee")
         // Existing entries keep their ids, labels and order ahead of Marquee.
-        XCTAssertEqual(ViewerLayout.allCases.map(\.rawValue), ["standard", "meridian", "marquee"])
+        XCTAssertEqual(ViewerLayout.allCases.map(\.rawValue), ["standard", "meridian", "marquee", "encore"])
         XCTAssertEqual(ViewerTheme.allCases.prefix(4).map(\.rawValue), ["classic", "terminal", "noirr", "meridian"])
     }
 
@@ -54,11 +54,11 @@ final class MarqueeTests: XCTestCase {
 
     #if os(tvOS)
     /// Finding: a focused settings row's help and value were pale grey on white.
-    func testAFocusedSettingsRowUsesDarkInkUnderMarqueeOnly() {
+    /// The row is the same white in every layout, so the ink takes no layout.
+    func testAFocusedSettingsRowUsesDarkInkInEveryLayout() {
         let quiet = Color.gray
-        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: true, marquee: true), MarqueeTVFocus.ink)
-        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: false, marquee: true), quiet)
-        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: true, marquee: false), quiet)
+        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: true), MarqueeTVFocus.ink)
+        XCTAssertEqual(TVSettingsSecondaryText.color(quiet, focused: false), quiet)
     }
     #endif
 

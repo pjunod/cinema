@@ -635,6 +635,13 @@ enum Caps {
         }
     }
 
+    /// The display half of `snapshot`, spelled as its document spells it.
+    static var displayHDRClaim: DisplayHDRSource.Claim {
+        let hdr = displayIsHDR
+        return .init(hdr: hdr, dolbyVision: hdr && dolbyVisionIsAvailable
+            && VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
+    }
+
     private static var dolbyVisionIsAvailable: Bool {
         return AVPlayer.availableHDRModes.contains(.dolbyVision)
     }

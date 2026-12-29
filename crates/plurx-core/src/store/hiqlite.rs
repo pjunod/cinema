@@ -2814,6 +2814,7 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_waiter_consumer_index(admission)),
         |store, admission, _| Box::pin(store.install_dv_active_area_schema(admission)),
         |store, admission, _| Box::pin(store.install_maintenance_indexes(admission)),
+        |store, admission, _| Box::pin(store.install_queue_upkeep(admission)),
         // Binge first: the version-2 watch-signal triggers read its tables.
         |store, admission, _| Box::pin(store.install_binge_schema(admission)),
         |store, admission, _| Box::pin(store.install_watch_signal_schema(admission)),
@@ -6439,8 +6440,9 @@ impl HiqliteAuthStore {
     }
 
     /// The queue maintenance indexes standalone SQLite adds as v168. Indexes
-    /// change no rows and no query names one, so a catalog without them
-    /// gives the same results, only more slowly.
+    /// change no rows. Only the queue upkeep command names any, and it is not
+    /// used on a catalog without them, so such a catalog gives the same
+    /// results, only more slowly.
     async fn install_maintenance_indexes(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -6506,6 +6508,55 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "reader turn schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_queue_upkeep(&self) -> Result<bool, StoreError> {
+        let expected = super::background_queue_upkeep::objects();
+        let statements =
+            serde_json::to_string(&expected.iter().map(|(_, _, sql)| *sql).collect::<Vec<_>>())
+                .map_err(|error| StoreError::Task(error.to_string()))?;
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the command must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_queue_upkeep",
+                "SELECT count(*) AS count FROM sqlite_master WHERE sql IN (SELECT value FROM json_each($1))",
+                params!(statements),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == expected.len() as i64))
+    }
+
+    /// The queue upkeep command standalone SQLite adds as v180. Its searches
+    /// name two maintenance indexes, so it follows them.
+    async fn install_queue_upkeep(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_queue_upkeep().await? {
+            return Ok(());
+        }
+        // Objects of the same name with other text are replaced in the same
+        // transaction. The table keeps no rows, and dropping it drops its
+        // triggers.
+        let statements = std::iter::once("DROP TABLE IF EXISTS queue_upkeep_commands")
+            .chain(
+                super::background_queue_upkeep::objects()
+                    .into_iter()
+                    .map(|(_, _, sql)| sql),
+            )
+            .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+            .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_queue_upkeep().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "queue upkeep install did not settle".into(),
         ))
     }
 
@@ -8082,7 +8133,7 @@ impl HiqliteAuthStore {
             guard,
             params!(marker, rows[0].protocol_min, rows[0].protocol_max, before),
         )];
-        statements.extend(plan.into_iter().map(|sql| (sql, params!())));
+        statements.extend(plan.iter().cloned().map(|sql| (sql, params!())));
         statements.push((post, params!(expected.clone())));
         if fail_before_stamp {
             statements.push((
@@ -8117,15 +8168,9 @@ impl HiqliteAuthStore {
         let Some(failure) = failure else {
             return Ok(());
         };
-        // A concurrently accepted identical bridge is success only when BOTH
-        // its final marker and exact schema are durable. Preserve the original
-        // transaction error for all other outcomes, including failed rereads.
+        // Preserve the original transaction failure if the reread or proof fails.
         if let Ok(current) = self.read_lineage_snapshot().await {
-            if current.compatibility.schema_version == BRIDGED_LINEAGE_SCHEMA_VERSION
-                && current.compatibility.protocol_min == rows[0].protocol_min
-                && current.compatibility.protocol_max == rows[0].protocol_max
-                && current.fingerprint == expected
-            {
+            if current.confirms_bridge(&rows[0], &expected, &objects, &plan) {
                 return Ok(());
             }
         }
@@ -9767,7 +9812,10 @@ impl SettingsStore for HiqliteAuthStore {
     async fn get_or_init_setting(&self, key: &str, seed: &str) -> Result<String, StoreError> {
         crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
-        self.execute(
+        // Startup runs this on every boot and exits when it fails, so a brief
+        // stall must not. Replaying is exact: whether or not the timed-out
+        // attempt committed, the first row stays and the read returns it.
+        self.execute_idempotent(
             "get_or_init_setting",
             "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
              ON CONFLICT(key) DO NOTHING",
@@ -11239,6 +11287,34 @@ struct LineageSnapshot {
     compatibility: CompatibilityRow,
     objects: Vec<super::schema_lineage::SchemaObject>,
     fingerprint: String,
+}
+
+impl LineageSnapshot {
+    fn confirms_bridge(
+        &self,
+        previous: &CompatibilityRow,
+        expected: &str,
+        objects: &[super::schema_lineage::SchemaObject],
+        plan: &[String],
+    ) -> bool {
+        // The winner can leave v73 before the losing caller rereads. The
+        // intervening migrations leave the bridge witnesses unchanged.
+        let version = self.compatibility.schema_version;
+        if !(BRIDGED_LINEAGE_SCHEMA_VERSION..=AUTH_SCHEMA_VERSION).contains(&version)
+            || self.compatibility.protocol_min != previous.protocol_min
+            || self.compatibility.protocol_max != previous.protocol_max
+        {
+            return false;
+        }
+        if self.fingerprint == expected {
+            return true;
+        }
+        // Only the current-schema installer can extend the witnessed tables.
+        // Derive the exact installed spelling from our own verified plan.
+        matches!(version, AUTH_SCHEMA_BASELINE_VERSION | AUTH_SCHEMA_VERSION)
+            && super::schema_lineage::installed_bridge_fingerprint(objects, plan)
+                .is_ok_and(|installed| self.fingerprint == installed)
+    }
 }
 
 impl From<&mut Row<'_>> for LineageReadRow {

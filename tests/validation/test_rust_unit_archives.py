@@ -170,7 +170,7 @@ class WorkflowContractTests(unittest.TestCase):
         # Never in the archive job: its VM and every shard would wait for the listing.
         command = "python3 -m validation.rust_unit_archives sweep"
         self.assertEqual(self.workflow.count(command), 1)
-        verdict = self.workflow[self.workflow.index("\n  verdict:\n"):self.workflow.index("\n  rust_units_baseline:\n")]
+        verdict = self.workflow[self.workflow.index("\n  verdict:\n"):self.workflow.index("\n  rust_units_recheck:\n")]
         block = verdict[verdict.index("- name: Drop Rust unit archives older than two hours"):]
         block = block[:block.index("- name: Fail when")]
         for clause in ("if: always()", "continue-on-error: true", "timeout-minutes: 5", command):

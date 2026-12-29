@@ -13,8 +13,8 @@
 
 use plurx_core::domain::MediaFile;
 use plurx_core::playback::picture::{
-    picture_outlook, DeliveredPicture, PictureFacts, PictureOutlook, SourcePicture, TitleScan,
-    UpgradeOutlook,
+    picture_outlook, DeliveredPicture, FelAnswer, PictureFacts, PictureOutlook, SourcePicture,
+    TitleScan, UpgradeOutlook,
 };
 use plurx_core::playback::{Decision, DeviceCaps};
 use plurx_core::store::background_jobs::{JobKind, JobState};
@@ -41,18 +41,22 @@ pub(crate) async fn picture_for_decision(
         .as_ref()
         .filter(|_| file.dolby_vision.el_present == Some(true))
         .and_then(super::dto::dv_el_kind);
-    let upgrade = if dv {
+    let (upgrade, fel) = if dv {
         upgrade_outlook(state, file, decision, caps, probe_json).await
     } else {
-        UpgradeOutlook::None
+        (UpgradeOutlook::None, None)
     };
-    // The scan's state matters only to an upgrade that would run. The title
+    // The scan's state matters only to an upgrade that would run, so not to a
+    // Full FEL that Play declines whatever the scan finds. The title
     // scan reads only HEVC Dolby Vision 5, 7 and 8 sources with an RPU, so any
     // other source has nothing to prepare.
     let scannable = file.video_codec.as_deref() == Some("hevc")
         && matches!(file.dolby_vision.profile, Some(5 | 7 | 8))
         && file.dolby_vision.rpu_present != Some(false);
-    let title_scan = if !matches!(upgrade, UpgradeOutlook::Admitted { .. }) || !scannable {
+    let title_scan = if !matches!(upgrade, UpgradeOutlook::Admitted { .. })
+        || matches!(fel, Some(FelAnswer::Declined(_)))
+        || !scannable
+    {
         TitleScan::NotApplicable
     } else if probe
         .as_ref()
@@ -91,18 +95,6 @@ pub(crate) async fn picture_for_decision(
             }
         }
     };
-    // Full FEL's qualify stage reads this node's stored verdict, so a title
-    // already measured does not read as one the next play will measure.
-    let fel_verdict = match (&upgrade, probe_json) {
-        (
-            UpgradeOutlook::Admitted {
-                destination: plurx_core::transcode::dv_processing::DvDestination::Profile81,
-                ..
-            },
-            Some(probe),
-        ) => stored_fel_verdict(state, file, probe).await,
-        _ => None,
-    };
     Some(picture_outlook(&PictureFacts {
         source: SourcePicture {
             dv_profile: file
@@ -119,24 +111,14 @@ pub(crate) async fn picture_for_decision(
         },
         upgrade,
         title_scan,
-        fel_verdict,
+        fel,
     }))
-}
-
-#[cfg(target_os = "linux")]
-async fn stored_fel_verdict(state: &AppState, file: &MediaFile, probe: &str) -> Option<bool> {
-    state.transcode.native_fel_stored_verdict(file, probe).await
-}
-
-/// Hosts other than Linux never upgrade to Full FEL.
-#[cfg(not(target_os = "linux"))]
-async fn stored_fel_verdict(_: &AppState, _: &MediaFile, _: &str) -> Option<bool> {
-    None
 }
 
 /// The processed upgrade the HLS create would register for this delivery.
 /// A direct play never becomes an HLS session, so it never upgrades; hosts
-/// other than Linux do not process.
+/// other than Linux do not process. For Full FEL it also says what that play's
+/// own checks and stored verdict already answer on this node.
 #[cfg(target_os = "linux")]
 async fn upgrade_outlook(
     state: &AppState,
@@ -144,13 +126,13 @@ async fn upgrade_outlook(
     decision: &Decision,
     caps: Option<&DeviceCaps>,
     probe_json: Option<&str>,
-) -> UpgradeOutlook {
+) -> (UpgradeOutlook, Option<FelAnswer>) {
     use plurx_core::playback::PlaybackMethod;
     use plurx_core::transcode::dv_processing::{
         processed_destination, DvDestination, ProcessedDestination,
     };
     if decision.method == PlaybackMethod::DirectPlay {
-        return UpgradeOutlook::None;
+        return (UpgradeOutlook::None, None);
     }
     let planning = match state
         .store
@@ -164,7 +146,7 @@ async fn upgrade_outlook(
         {
             planning
         }
-        _ => return UpgradeOutlook::None,
+        _ => return (UpgradeOutlook::None, None),
     };
     let display = caps.and_then(|caps| caps.display.as_ref());
     let copy_contract = (decision.method != PlaybackMethod::Transcode).then_some((
@@ -177,7 +159,7 @@ async fn upgrade_outlook(
         display,
         copy_contract,
     );
-    match processed_destination(&inputs) {
+    let upgrade = match processed_destination(&inputs) {
         ProcessedDestination::None => UpgradeOutlook::None,
         ProcessedDestination::Disabled {
             destination,
@@ -201,7 +183,41 @@ async fn upgrade_outlook(
                 })
                 .flatten(),
         },
-    }
+    };
+    let fel = match (&upgrade, copy_contract) {
+        (
+            UpgradeOutlook::Admitted {
+                destination: DvDestination::Profile81,
+                ..
+            },
+            Some(copy_contract),
+        ) => {
+            // A start is placed on a peer only while the media pool is on, and
+            // the owner alone runs the upgrade: an owner without the encoder
+            // declines instead of handing it over. The roster is the cached
+            // one; nothing is asked of a peer here. The switch only words this
+            // row, so it comes from the applied view; if it cannot be read, the
+            // row does not call the work impossible.
+            let pool = crate::media_pool::MediaPoolDeps::from(state);
+            let may_place = state
+                .applied
+                .setting(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED)
+                .await
+                .map_or(true, |value| value.as_deref() == Some("1"));
+            let peer_may_own = may_place
+                && !state
+                    .media_pool
+                    .adaptive_fel_workers(&pool, true)
+                    .await
+                    .is_empty();
+            state
+                .transcode
+                .native_fel_outlook(&planning, caps, copy_contract, peer_may_own)
+                .await
+        }
+        _ => None,
+    };
+    (upgrade, fel)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -211,6 +227,6 @@ async fn upgrade_outlook(
     _decision: &Decision,
     _caps: Option<&DeviceCaps>,
     _probe_json: Option<&str>,
-) -> UpgradeOutlook {
-    UpgradeOutlook::None
+) -> (UpgradeOutlook, Option<FelAnswer>) {
+    (UpgradeOutlook::None, None)
 }

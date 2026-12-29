@@ -24,6 +24,9 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+/// An attempt's end. `reason` is kept as it was given, so the node log can
+/// name the check that refused; [`attempt_reason`] reduces it to the bounded
+/// code the job is settled with.
 fn failure(reason: &str) -> StoreError {
     StoreError::Task(reason.into())
 }
@@ -74,7 +77,7 @@ async fn infer(
     let mut prior = 0;
     loop {
         tokio::select! {
-            result=&mut inference=>{let output=result.map_err(|why|failure(safe_reason(&why)))?;phase(fence,SubtitlePhase::Validating,offset+total,overall).await?;return Ok(output);},
+            result=&mut inference=>{let output=result.map_err(|why|failure(&why))?;phase(fence,SubtitlePhase::Validating,offset+total,overall).await?;return Ok(output);},
             ()=&mut capacity=>{cancel.cancel();let _=inference.await;return Err(failure("waiting_for_playback_capacity"));},
             ()=tokio::time::sleep(Duration::from_millis(500))=>{let done=progress.load(Ordering::Acquire).min(total);if done!=prior{if let Err(error)=phase(fence,SubtitlePhase::Translating,offset+done,overall).await { cancel.cancel(); let _=inference.await; return Err(error); }prior=done;}}
         }
@@ -109,6 +112,19 @@ async fn current_source(
     }
     Ok(())
 }
+/// Whether this server would translate a job as the server that queued it
+/// would have. The model digest and the adapter contract fix what a translation
+/// says. The engine digest covers the whole server executable, so it differs
+/// after every upgrade; it is provenance and does not decide.
+fn same_recipe(bundle: &str, model: &str, adapter: &str) -> Result<(), StoreError> {
+    if bundle != model {
+        return Err(failure("model_changed"));
+    }
+    if adapter != ADAPTER_CONTRACT {
+        return Err(failure("engine_changed"));
+    }
+    Ok(())
+}
 async fn execute(
     state: &TextWorker<'_>,
     job_id: &str,
@@ -134,7 +150,7 @@ async fn execute(
                 ModelAction::Verify => artifacts::inspect(&state.local.models.root, cancel).await,
                 _ => return Err(failure("model_unverified")),
             }
-            .map_err(|why| failure(safe_reason(&why)))?;
+            .map_err(|why| failure(&why))?;
             if bundle.bundle_digest != *model_sha256 {
                 return Err(failure("model_changed"));
             }
@@ -150,24 +166,24 @@ async fn execute(
             let bundle = Arc::new(bundle);
             let before = super::engine_identity()
                 .await
-                .map_err(|why| failure(safe_reason(&why)))?;
+                .map_err(|why| failure(&why))?;
             phase(fence, SubtitlePhase::Verifying, 0, 3).await?;
             let keepalive: Arc<dyn Send + Sync> = admission.clone();
             let verification = engine::self_test(bundle.clone(), cancel.clone(), keepalive);
             tokio::pin!(verification);
             tokio::select! {
-                result=&mut verification=>result.map_err(|why|failure(safe_reason(&why)))?,
+                result=&mut verification=>result.map_err(|why|failure(&why))?,
                 ()=crate::subtitle_transcription::watch_speech_capacity(state.local.transcode,&admission)=>{cancel.cancel();let _=verification.await;return Err(failure("waiting_for_playback_capacity"));}
             }
             phase(fence, SubtitlePhase::Validating, 3, 3).await?;
             interrupted(cancel)?;
             let named = artifacts::inspect(&state.local.models.root, cancel)
                 .await
-                .map_err(|why| failure(safe_reason(&why)))?;
+                .map_err(|why| failure(&why))?;
             if named.identity() != bundle.identity()
                 || super::engine_identity()
                     .await
-                    .map_err(|why| failure(safe_reason(&why)))?
+                    .map_err(|why| failure(&why))?
                     != before
             {
                 return Err(failure("model_changed"));
@@ -201,7 +217,7 @@ async fn execute(
             source_language,
             target_language,
             model_sha256,
-            engine_sha256,
+            adapter_contract,
             ..
         }
         | JobPayload::SubtitleTextTranslateArtifact {
@@ -213,7 +229,7 @@ async fn execute(
             source_language,
             target_language,
             model_sha256,
-            engine_sha256,
+            adapter_contract,
             ..
         } => {
             let admission = admission.ok_or_else(|| failure("waiting_for_playback_capacity"))?;
@@ -224,12 +240,7 @@ async fn execute(
             {
                 return Err(failure("disabled"));
             }
-            if !super::workers(state)
-                .await
-                .map_err(|_| failure("model_unverified"))?
-                .iter()
-                .any(|worker| worker["status"] == "verified")
-            {
+            if !super::verified(state).await? {
                 return Err(failure("model_unverified"));
             }
             let file = state
@@ -251,24 +262,19 @@ async fn execute(
                 input_sha256,
             )
             .await
-            .map_err(|why| failure(safe_reason(&why)))?;
+            .map_err(|why| failure(&why))?;
             let cues = text::parse(&input).map_err(|_| failure("subtitle_invalid"))?;
             current_source(state, &file, &held).await?;
             let bundle = Arc::new(
                 artifacts::inspect(&state.local.models.root, cancel)
                     .await
-                    .map_err(|why| failure(safe_reason(&why)))?,
+                    .map_err(|why| failure(&why))?,
             );
-            if bundle.bundle_digest != *model_sha256 {
-                return Err(failure("model_changed"));
-            }
+            same_recipe(&bundle.bundle_digest, model_sha256, adapter_contract)?;
             let bundle_identity = bundle.identity();
             let engine = super::engine_identity()
                 .await
-                .map_err(|why| failure(safe_reason(&why)))?;
-            if engine.0 != *engine_sha256 {
-                return Err(failure("engine_changed"));
-            }
+                .map_err(|why| failure(&why))?;
             let mut translated = std::collections::BTreeMap::new();
             for saved in state
                 .local
@@ -297,10 +303,12 @@ async fn execute(
                     },
                 );
             }
-            let missing = (0..cues.len())
-                .filter(|index| !translated.contains_key(index))
-                .take(8)
+            let playheads = viewer_requests(state, job_id)
+                .await?
+                .into_iter()
+                .map(|request| request.position_ms)
                 .collect::<Vec<_>>();
+            let missing = next_slice(&cues, &translated, &playheads);
             if !missing.is_empty() {
                 let chunk = missing
                     .iter()
@@ -394,15 +402,15 @@ async fn execute(
                 input_sha256,
             )
             .await
-            .map_err(|why| failure(safe_reason(&why)))?;
+            .map_err(|why| failure(&why))?;
             if artifacts::inspect(&state.local.models.root, cancel)
                 .await
-                .map_err(|why| failure(safe_reason(&why)))?
+                .map_err(|why| failure(&why))?
                 .identity()
                 != bundle_identity
                 || super::engine_identity()
                     .await
-                    .map_err(|why| failure(safe_reason(&why)))?
+                    .map_err(|why| failure(&why))?
                     != engine
             {
                 return Err(failure("model_changed"));
@@ -465,10 +473,78 @@ fn first_slice(candidate: &plurx_core::store::background_jobs::BackgroundJob) ->
         == 0
 }
 
-/// Whether a viewer still waits on this text translation: a pending live
-/// request, not one whose player released it into a background finish
-/// (`IntentAccess::ReleaseTextViewer`).
+/// Cues translated and published together.
+const SLICE_CUES: usize = 8;
+
+/// The next cues to translate: the untranslated ones from a viewer's playhead
+/// onwards, then the ones before it. Each cue is translated on its own, so any
+/// order gives the same track. Viewers at different places take turns; with
+/// nobody watching, the work runs from the first cue.
+fn next_slice(
+    cues: &[text::TextCue],
+    translated: &std::collections::BTreeMap<usize, text::TextCue>,
+    playheads: &[i64],
+) -> Vec<usize> {
+    let playhead = if playheads.is_empty() {
+        0
+    } else {
+        playheads[translated.len().div_ceil(SLICE_CUES) % playheads.len()]
+    };
+    // Judge each cue, not a starting index: a sign that stays up for most of
+    // the film ends after every playhead without marking where the viewer is.
+    let (ahead, behind): (Vec<_>, Vec<_>) = (0..cues.len())
+        .filter(|index| !translated.contains_key(index))
+        .partition(|index| cues[*index].end_ms > playhead);
+    ahead.into_iter().chain(behind).take(SLICE_CUES).collect()
+}
+
+/// The request of each viewer waiting on this translation: where they are
+/// watching, and when they asked.
+async fn viewer_requests(
+    state: &TextWorker<'_>,
+    job_id: &str,
+) -> Result<Vec<plurx_core::store::ai_subtitles::Intent>, StoreError> {
+    use plurx_core::store::ai_subtitles::IntentAccess;
+    let now = crate::clock::clock_ms();
+    let mut requests = Vec::new();
+    for waiter in waiting_viewers(state, job_id).await? {
+        let Some(user) = waiter
+            .scope
+            .strip_prefix("subtitle-text-user:")
+            .and_then(|user| user.parse().ok())
+        else {
+            continue;
+        };
+        // A request made outside the AI subtitle API has no receipt here.
+        if let Some(intent) = state
+            .local
+            .store
+            .ai_subtitle_intent(
+                user,
+                now,
+                IntentAccess::Operation {
+                    id: waiter.request_id,
+                },
+            )
+            .await?
+        {
+            requests.push(intent);
+        }
+    }
+    Ok(requests)
+}
+
+/// Whether a viewer still waits on this text translation.
 async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, StoreError> {
+    Ok(!waiting_viewers(state, job_id).await?.is_empty())
+}
+
+/// The pending live requests on this text translation, not those whose player
+/// released them into a background finish (`IntentAccess::ReleaseTextViewer`).
+async fn waiting_viewers(
+    state: &TextWorker<'_>,
+    job_id: &str,
+) -> Result<Vec<plurx_core::store::background_jobs::JobWaiter>, StoreError> {
     let now = crate::clock::clock_ms();
     Ok(state
         .local
@@ -480,38 +556,87 @@ async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, St
         })
         .await?
         .waiters
-        .iter()
-        .any(|waiter| {
+        .into_iter()
+        .filter(|waiter| {
             waiter.consumer_kind == "subtitle_text_translation"
                 && waiter.state == "pending"
                 && waiter.deadline_ms.is_none_or(|deadline| deadline > now)
-        }))
+        })
+        .collect())
 }
 
+/// Which jobs a text pass runs. A viewer's lane never waits behind work
+/// nobody is watching; see `subtitle_translation::manager::worker_pass`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Translations a viewer waits on.
+    Viewer,
+    /// Model operations and translations whose viewer has left.
+    Background,
+}
+
+/// Runs the first job of `lane` that can run. Returns whether to look again
+/// soon: a job ran, or a viewer's slice was refused its turn.
 pub async fn worker_pass(
     state: &TextWorker<'_>,
+    lane: Lane,
     shutdown: &CancellationToken,
 ) -> Result<bool, StoreError> {
     let authority = std::sync::Arc::clone(&state.local.authority);
-    let candidates = state
-        .local
-        .store
-        .job_candidates(CandidateQuery {
+    let candidates = |kinds| {
+        state.local.store.job_candidates(CandidateQuery {
             node_id: state.local.node_id.to_owned(),
-            kinds: vec![
-                JobKind::SubtitleTextModelOperation,
-                JobKind::SubtitleTextTranslate,
-                JobKind::SubtitleTextTranslateArtifact,
-            ],
+            kinds,
             after: None,
             now_ms: crate::clock::clock_ms(),
             limit: 16,
             admissible_only: false,
         })
-        .await?;
-    for candidate in candidates.jobs {
+    };
+    // Model work goes first and has its own listing: translations wait for the
+    // model to be verified, so a long queue of them must not hide that job.
+    let mut jobs = candidates(vec![JobKind::SubtitleTextModelOperation])
+        .await?
+        .jobs;
+    let translations = candidates(vec![
+        JobKind::SubtitleTextTranslate,
+        JobKind::SubtitleTextTranslateArtifact,
+    ])
+    .await?
+    .jobs;
+    // After a restart the model is verified again before it may be used. Until
+    // then translations wait; claiming one would only fail it.
+    if !translations.is_empty() && super::verified(state).await? {
+        jobs.extend(translations);
+    }
+    let mut viewer_refused = false;
+    for candidate in jobs {
         let source = candidate.supported_payload()?;
-        if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
+        if shutdown.is_cancelled() {
+            continue;
+        }
+        if !authority.may_execute_job(source.kind()).await {
+            // A text model operation installs on the node it names, so only
+            // that node could run it; a learner, which runs no AI subtitle
+            // work (owner, 2026-12-19), settles its own. Translations stay
+            // queued: an administrator cancels and retries them on a voter.
+            if matches!(source, JobPayload::SubtitleTextModelOperation { .. })
+                && source.target_node_id() == Some(state.local.node_id)
+                && crate::subtitle_models::refuses_ai_subtitles_by_role(authority.as_ref()).await
+            {
+                tracing::info!(
+                    job_id = %candidate.id,
+                    "learner cancelled its own text model operation: learners run no AI subtitle work"
+                );
+                state
+                    .local
+                    .store
+                    .cancel_job(plurx_core::store::background_jobs::CancelJob {
+                        job_id: candidate.id.clone(),
+                        now_ms: crate::clock::clock_ms(),
+                    })
+                    .await?;
+            }
             continue;
         }
         let file_id = match &source {
@@ -523,6 +648,11 @@ pub async fn worker_pass(
             Some(_) => viewer_waiting(state, &candidate.id).await?,
             None => false,
         };
+        if viewer != (lane == Lane::Viewer)
+            || (!viewer && file_id.is_some() && state.local.models.translation.viewer_is_running())
+        {
+            continue;
+        }
         let ttfc = &state.local.models.translation.ttfc;
         let fresh = first_slice(&candidate);
         let mut waited = std::time::Duration::ZERO;
@@ -551,7 +681,10 @@ pub async fn worker_pass(
             }
             match admitted {
                 Some(admission) => Some(Arc::new(admission)),
-                None => continue,
+                None => {
+                    viewer_refused |= viewer;
+                    continue;
+                }
             }
         } else {
             None
@@ -580,12 +713,19 @@ pub async fn worker_pass(
         // A viewer job with no slice yet starts its time-to-first-cue trace;
         // one resumed from earlier slices has no first cue left to measure.
         if let (true, true, Some(file_id)) = (viewer, fresh, file_id) {
+            // The viewer's wait began with the request, which may have had to
+            // extract the source track before this job could exist.
+            let demand_at_ms = viewer_requests(state, &candidate.id)
+                .await?
+                .iter()
+                .map(|request| request.issued_at_ms)
+                .fold(candidate.created_at_ms, i64::min);
             ttfc.claimed(
                 Kind::Text,
                 &candidate.id,
                 0,
                 file_id,
-                candidate.created_at_ms,
+                demand_at_ms,
                 claimed_at_ms,
             );
         }
@@ -625,9 +765,11 @@ pub async fn worker_pass(
                 }
                 // A viewer's next slice is due at once (its yield asks for
                 // the next millisecond); do not leave it to the loop's poll.
+                // A model operation runs in the background lane, and may be
+                // the verification a viewer's translation waits for.
                 crate::subtitle_translation::manager::wake_after_viewer_progress(
                     &state.local.models.translation.wake,
-                    viewer,
+                    viewer || file_id.is_none(),
                 );
             }
             Ok(false) => {
@@ -638,27 +780,46 @@ pub async fn worker_pass(
                     .await;
             }
             Err(error) => {
+                let reason = attempt_reason(&error);
                 let settlement = unfinished_settlement(
-                    safe_reason(&error.to_string()),
+                    reason,
                     cancel.is_cancelled(),
+                    (&candidate.id, job.failed_attempts),
                     crate::clock::clock_ms(),
                 );
+                // The settled code is one of a fixed set; the error itself
+                // is the only record of which check refused or what the
+                // store said, so keep it in the node log.
+                if matches!(
+                    settlement,
+                    JobSettlement::Fail { .. } | JobSettlement::Retry { .. }
+                ) {
+                    tracing::warn!(job_id = %candidate.id, reason, %error, "subtitle text work failed");
+                }
                 let _ = fence.settle(settlement).await;
             }
         }
         active.finish().await;
         return Ok(true);
     }
-    Ok(false)
+    Ok(viewer_refused)
 }
-/// How an attempt that ended with `reason` settles. An interrupted attempt,
-/// or one waiting for playback capacity, goes back to the queue. A model
-/// operation names the worker boot it was made for, so after a restart the
-/// operation of the boot that ended is stopped, not failed (`worker_changed`):
-/// nothing went wrong with the model, and the restarted worker's
-/// self-install pass, or an administrator's Install or Verify, makes the
-/// operation again for the new boot. Anything else is a failure.
-fn unfinished_settlement(reason: &'static str, interrupted: bool, now_ms: i64) -> JobSettlement {
+/// How an attempt of job `id` that ended with `reason` settles. An
+/// interrupted attempt, or one waiting for playback capacity, goes back to
+/// the queue. A model operation names the worker boot it was made for, so
+/// after a restart the operation of the boot that ended is stopped, not
+/// failed (`worker_changed`): nothing went wrong with the model, and the
+/// restarted worker's self-install pass, or an administrator's Install or
+/// Verify, makes the operation again for the new boot. A cause that another
+/// attempt may not meet ([`passes_with_time`]) is charged and tried again
+/// after the back-off for the `failed` attempts so far, until the job's
+/// attempt limit fails it. Anything else is a failure at once.
+fn unfinished_settlement(
+    reason: &'static str,
+    interrupted: bool,
+    (id, failed): (&str, i64),
+    now_ms: i64,
+) -> JobSettlement {
     if interrupted || reason == "waiting_for_playback_capacity" {
         JobSettlement::Yield {
             error_code: Some(reason.into()),
@@ -669,10 +830,38 @@ fn unfinished_settlement(reason: &'static str, interrupted: bool, now_ms: i64) -
         JobSettlement::Stop {
             error_code: reason.into(),
         }
+    } else if passes_with_time(reason) {
+        JobSettlement::Retry {
+            error_code: reason.into(),
+            not_before_ms: now_ms
+                .saturating_add(crate::background_jobs::retry_delay_ms(id, failed)),
+        }
     } else {
         JobSettlement::Fail {
             error_code: reason.into(),
         }
+    }
+}
+
+/// Whether `reason` is a cause the same attempt may not meet again: the
+/// model download or the network under it, the model store held by another
+/// installer or not to be had, and a store read or write that failed. A
+/// bundle that does not verify, an engine that refuses and a full disk are
+/// answers; they fail at once.
+fn passes_with_time(reason: &str) -> bool {
+    matches!(
+        reason,
+        "model_download_failed" | "model_store_unavailable" | "store_unavailable"
+    )
+}
+
+/// The bounded code an attempt that ended in `error` is settled with. A
+/// reason this module or the model store gave is reduced by
+/// [`safe_reason`]; any other error is the store's own.
+fn attempt_reason(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::Task(reason) => safe_reason(reason),
+        _ => "store_unavailable",
     }
 }
 
@@ -695,23 +884,121 @@ pub(crate) fn safe_reason(message: &str) -> &'static str {
         "text_self_test_failed",
         "text_inference_timeout",
         "text_input_too_long",
+        "text_engine_failed",
         "slice_publication_refused",
         "model_changed",
         "engine_changed",
         "engine_unavailable",
         "inference_timeout",
         "output_invalid",
+        // The codes `model_store_reason` and `attempt_reason` give, so a
+        // settled code reads back as itself.
+        "model_download_failed",
+        "model_store_unavailable",
+        "model_verification_failed",
+        "insufficient_disk",
+        "store_unavailable",
     ] {
         if message.contains(reason) {
             return reason;
         }
     }
-    "text_translation_failed"
+    model_store_reason(message).unwrap_or("text_translation_failed")
+}
+
+/// The cause behind a reason of the model store or the packaged engine
+/// (`subtitle_models::artifacts`), which names the exact step: one bounded
+/// code for each cause an administrator can act on. A reason of no such
+/// family has none.
+fn model_store_reason(message: &str) -> Option<&'static str> {
+    let code = message.rsplit(": ").next().unwrap_or(message);
+    let family = |prefixes: &[&str]| prefixes.iter().any(|prefix| code.starts_with(prefix));
+    if family(&["model_download_", "model_redirect_"]) {
+        Some("model_download_failed")
+    } else if family(&["model_store_", "model_install_store_", "model_temporary_"]) {
+        Some("model_store_unavailable")
+    } else if family(&["model_disk_"]) {
+        Some("insufficient_disk")
+    } else if family(&["artifact_digest_", "artifact_length_"]) || code == "artifact_changed" {
+        Some("model_verification_failed")
+    } else if family(&["packaged_engine_", "managed_engine_", "engine_"]) {
+        Some("engine_unavailable")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ten-second cues, back to back.
+    fn cue(index: usize) -> text::TextCue {
+        text::TextCue {
+            id: index.to_string(),
+            start_ms: index as i64 * 10_000,
+            end_ms: (index as i64 + 1) * 10_000,
+            text: "Text".into(),
+        }
+    }
+
+    #[test]
+    fn a_text_translation_starts_at_its_viewers_playhead_and_follows_a_seek() {
+        let cues = (0..40).map(cue).collect::<Vec<_>>();
+        let mut translated = std::collections::BTreeMap::new();
+        let mut run = |playheads: &[i64]| {
+            let slice = next_slice(&cues, &translated, playheads);
+            translated.extend(slice.iter().map(|index| (*index, cues[*index].clone())));
+            slice
+        };
+        // The cue on screen at 3:25 is the 21st.
+        assert_eq!(run(&[205_000]), (20..28).collect::<Vec<_>>());
+        assert_eq!(run(&[215_000]), (28..36).collect::<Vec<_>>());
+        // A seek back is served next; what is already translated is skipped.
+        assert_eq!(run(&[50_000]), (5..13).collect::<Vec<_>>());
+        // Past the last cue still missing, it wraps to the beginning.
+        assert_eq!(run(&[390_000]), vec![39, 0, 1, 2, 3, 4, 13, 14]);
+        // Nobody watching: finish in film order.
+        assert_eq!(run(&[]), vec![15, 16, 17, 18, 19, 36, 37, 38]);
+        assert!(run(&[0]).is_empty());
+        assert!(translated.into_keys().eq(0..40), "every cue, in film order");
+    }
+
+    #[test]
+    fn viewers_at_different_places_take_turns() {
+        let cues = (0..80).map(cue).collect::<Vec<_>>();
+        let mut translated = std::collections::BTreeMap::new();
+        let mut firsts = Vec::new();
+        for _ in 0..4 {
+            let slice = next_slice(&cues, &translated, &[0, 400_000]);
+            firsts.push(slice[0]);
+            translated.extend(slice.into_iter().map(|index| (index, cues[index].clone())));
+        }
+        assert_eq!(firsts, vec![0, 40, 8, 48]);
+    }
+
+    #[test]
+    fn a_cue_that_stays_up_does_not_hold_the_work_at_its_start() {
+        let mut cues = (0..40).map(cue).collect::<Vec<_>>();
+        cues[1].end_ms = 400_000;
+        let mut translated = std::collections::BTreeMap::new();
+        let mut run = || {
+            let slice = next_slice(&cues, &translated, &[205_000]);
+            translated.extend(slice.iter().map(|index| (*index, cues[*index].clone())));
+            slice
+        };
+        assert_eq!(run(), vec![1, 20, 21, 22, 23, 24, 25, 26]);
+        assert_eq!(run(), (27..35).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_playhead_after_the_last_cue_works_from_the_beginning() {
+        let cues = (0..10).map(cue).collect::<Vec<_>>();
+        assert_eq!(
+            next_slice(&cues, &Default::default(), &[900_000]),
+            (0..8).collect::<Vec<_>>()
+        );
+    }
 
     /// A model operation left over from a worker boot that ended is stopped
     /// (the job ends cancelled, as a probe of a changed source does), never
@@ -719,12 +1006,13 @@ mod tests {
     /// real model failure still fails, and an interruption still yields.
     #[test]
     fn an_operation_of_an_ended_worker_boot_is_stopped_not_failed() {
-        let ended = unfinished_settlement(safe_reason("worker_changed"), false, 1_000);
+        let job = ("job", 0);
+        let ended = unfinished_settlement(safe_reason("worker_changed"), false, job, 1_000);
         assert!(
             matches!(&ended, JobSettlement::Stop { error_code } if error_code == "worker_changed"),
             "{ended:?}"
         );
-        let failed = unfinished_settlement(safe_reason("model_changed"), false, 1_000);
+        let failed = unfinished_settlement(safe_reason("model_changed"), false, job, 1_000);
         assert!(
             matches!(&failed, JobSettlement::Fail { error_code } if error_code == "model_changed"),
             "{failed:?}"
@@ -734,13 +1022,91 @@ mod tests {
             ("worker_interrupted", true),
             ("waiting_for_playback_capacity", false),
         ] {
-            let yielded = unfinished_settlement(reason, interrupted, 1_000);
+            let yielded = unfinished_settlement(reason, interrupted, job, 1_000);
             assert!(
                 matches!(&yielded, JobSettlement::Yield { error_code: Some(code), not_before_ms: 2_000, .. }
                     if code == reason),
                 "{reason}: {yielded:?}"
             );
         }
+    }
+
+    /// A failed model operation keeps its cause. What the model store or the
+    /// engine said is reduced to one code per cause, and a store error is
+    /// the store's, where all of them used to be `text_translation_failed`.
+    /// A download or a busy store is charged and tried again after the
+    /// back-off (5 s, 30 s, 2 min, then 10 min), so the job's attempts are
+    /// spent on causes that can pass; a bundle that does not verify, an
+    /// engine that refuses and a full disk fail at once.
+    #[test]
+    fn a_failed_model_operation_keeps_its_cause_and_only_a_passing_one_is_retried() {
+        let task = |reason: &str| attempt_reason(&failure(reason));
+        for (said, code, retried) in [
+            ("model_download_http_failure", "model_download_failed", true),
+            ("model_download_interrupted", "model_download_failed", true),
+            ("model_redirect_refused", "model_download_failed", true),
+            ("model_install_store_busy", "model_store_unavailable", true),
+            ("model_store_unavailable", "model_store_unavailable", true),
+            (
+                "model_temporary_unavailable",
+                "model_store_unavailable",
+                true,
+            ),
+            (
+                "artifact_digest_mismatch",
+                "model_verification_failed",
+                false,
+            ),
+            (
+                "artifact_length_mismatch",
+                "model_verification_failed",
+                false,
+            ),
+            ("model_disk_full", "insufficient_disk", false),
+            ("packaged_engine_unqualified", "engine_unavailable", false),
+            ("text_engine_failed", "text_engine_failed", false),
+            ("model_self_test_failed", "model_self_test_failed", false),
+            ("model_changed", "model_changed", false),
+            ("something_unforeseen", "text_translation_failed", false),
+        ] {
+            assert_eq!(task(said), code, "{said}");
+            assert_eq!(
+                safe_reason(code),
+                code,
+                "a settled code reads back as itself"
+            );
+            let settled = unfinished_settlement(code, false, ("job", 0), 1_000);
+            let matched = if retried {
+                matches!(&settled, JobSettlement::Retry { error_code, .. } if error_code == code)
+            } else {
+                matches!(&settled, JobSettlement::Fail { error_code } if error_code == code)
+            };
+            assert!(matched, "{said}: {settled:?}");
+        }
+        // The store's own error is not a reason of the work.
+        let store = attempt_reason(&StoreError::Database("database is locked".into()));
+        assert_eq!(store, "store_unavailable");
+        let mut waits = Vec::new();
+        for failed in 0..4 {
+            let JobSettlement::Retry { not_before_ms, .. } =
+                unfinished_settlement(store, false, ("job", failed), 1_000)
+            else {
+                panic!("a store error is tried again");
+            };
+            waits.push((not_before_ms - 1_000) / 1_000);
+        }
+        for (wait, floor) in waits.iter().zip([5, 30, 120, 600]) {
+            assert!(
+                (floor..floor + floor / 5 + 1).contains(wait),
+                "{waits:?}: {wait} s is not the {floor} s step"
+            );
+        }
+        // An interrupted attempt is handed back whatever it was doing.
+        let interrupted = unfinished_settlement("model_download_failed", true, ("job", 0), 1_000);
+        assert!(
+            matches!(interrupted, JobSettlement::Yield { .. }),
+            "{interrupted:?}"
+        );
     }
 
     /// A speech attempt on a GPU engine counts against the node's hardware
@@ -960,5 +1326,20 @@ mod tests {
         assert!(first_slice(&job));
         job.checkpoint = Some(serde_json::json!({"completed_cues": 8}));
         assert!(!first_slice(&job));
+    }
+
+    #[test]
+    fn only_the_model_and_adapter_decide_whether_an_older_servers_job_goes_on() {
+        assert!(same_recipe("model", "model", ADAPTER_CONTRACT).is_ok());
+        let reason =
+            |result: Result<(), StoreError>| safe_reason(&result.expect_err("refused").to_string());
+        assert_eq!(
+            reason(same_recipe("model", "other", ADAPTER_CONTRACT)),
+            "model_changed"
+        );
+        assert_eq!(
+            reason(same_recipe("model", "model", "candle-marian-0.12-v1")),
+            "engine_changed"
+        );
     }
 }

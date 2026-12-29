@@ -6,7 +6,7 @@ from unittest import mock
 
 import support  # noqa: F401  (puts plurx_player on the path)
 from plurx_player import badges
-from plurx_player.badges import provenance_facts, renderer_facts, server_enhancement, source_facts, video_facts
+from plurx_player.badges import audio_facts, provenance_facts, renderer_facts, server_enhancement, source_facts, video_facts
 from plurx_player.api import ApiError
 from plurx_player.playback import Playback
 
@@ -148,6 +148,37 @@ class RendererFacts(unittest.TestCase):
         self.assertIsNone(renderer_facts(None))
         self.assertIsNone(renderer_facts("closed-form CM v4.0 target=bad")["target_nits"])
         self.assertEqual(renderer_facts("closed-form CM v4.0 target=5e-05-1000 nits gamut=P3")["target_nits"], 1000)
+
+
+class AudioFacts(unittest.TestCase):
+    TRACKS = {"audio": [{"index": 0, "codec": "truehd", "title": None, "object_audio": "truehd_atmos"},
+                        {"index": 1, "codec": "eac3", "title": "Atmos", "object_audio": "eac3_joc"},
+                        {"index": 2, "codec": "dts", "title": "Dolby Atmos", "object_audio": "none"},
+                        {"index": 3, "codec": "dts", "object_audio": "dts_x"},
+                        {"index": 4, "codec": "truehd", "title": "Atmos"}]}
+
+    def session(self, kind="copy", opened=0, **delivery):
+        return {"opened_audio": opened, "delivered_audio": dict(
+            {"action": {"kind": kind, "codec": "eac3", "channels": 6}, "reason": "Sink takes it"}, **delivery)}
+
+    def test_direct_play_marks_objects_from_the_probe_and_never_from_titles(self):
+        self.assertEqual(audio_facts(self.TRACKS, None, 0),
+                         {"objects": ["Dolby Atmos", "Dolby Atmos", "", "DTS:X", ""]})
+        self.assertIsNone(audio_facts({}, None))
+
+    def test_a_session_says_what_is_delivered_and_why(self):
+        # The film's own E-AC-3 Atmos in place of the selected TrueHD.
+        self.assertEqual(audio_facts(self.TRACKS, self.session(source_index=1), 0),
+                         {"delivered": "Copy · EAC3 · 6 ch · Dolby Atmos", "reason": "Sink takes it",
+                          "playing": "Dolby Atmos"})
+        # An encode of an Atmos track carries no objects.
+        self.assertEqual(audio_facts(self.TRACKS, self.session("encode"), 0)["delivered"], "Encode · EAC3 · 6 ch")
+        self.assertEqual(audio_facts(self.TRACKS, self.session("encode"), 0)["playing"], "")
+        # mpv reports the sibling itself where the master carries only it.
+        self.assertEqual(audio_facts(self.TRACKS, self.session(source_index=1), 1)["playing"], "Dolby Atmos")
+        # The viewer moved to another rendition: the start's answer is not its answer.
+        self.assertIsNone(audio_facts(self.TRACKS, self.session(), 2))
+        self.assertIsNone(audio_facts(self.TRACKS, {"delivered_audio": "x"}, 0))
 
 
 class Provenance(unittest.TestCase):

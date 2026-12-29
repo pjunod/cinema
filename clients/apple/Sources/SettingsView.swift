@@ -16,6 +16,11 @@ private let languages: [Lang] = [
 ]
 private let subtitleLanguages: [Lang] = [Lang(id: "off", name: "Off")] + languages
 
+/// The audio languages Settings offers, for a layout that draws its own rows.
+enum SettingsLanguage {
+    static var audio: [(id: String, name: String)] { languages.map { ($0.id, $0.name) } }
+}
+
 enum AppBuildInfo {
     static func label(version: String?, build: String?) -> String {
         let version = version?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -100,18 +105,17 @@ private extension View {
 
 #if os(tvOS)
 /// tvOS fills a focused row with white, where the quiet grey cannot be read.
-/// Marquee puts dark ink on every focused control (contract §5).
+/// Every layout's row gets the same white, so every layout gets dark ink.
 struct TVSettingsSecondaryText: ViewModifier {
     let color: Color
     @Environment(\.isFocused) private var isFocused
-    @Environment(\.marqueeTV) private var marqueeTV
 
-    static func color(_ base: Color, focused: Bool, marquee: Bool) -> Color {
-        marquee && focused ? MarqueeTVFocus.ink : base
+    static func color(_ base: Color, focused: Bool) -> Color {
+        focused ? MarqueeTVFocus.ink : base
     }
 
     func body(content: Content) -> some View {
-        content.foregroundStyle(Self.color(color, focused: isFocused, marquee: marqueeTV))
+        content.foregroundStyle(Self.color(color, focused: isFocused))
     }
 }
 #endif
@@ -248,6 +252,7 @@ struct SettingsDisclosure<Content: View>: View {
 struct SettingsView: View {
     var category: TVSettingsCategory? = nil
     var entryRequest = 0
+    @Environment(\.encoreLayout) private var encoreLayout
     @FocusState private var focusedEntry: TVSettingsCategory?
     @FocusState private var focusedCategory: TVSettingsCategory?
     @State private var lastCategory = TVSettingsCategory.playback
@@ -332,7 +337,9 @@ struct SettingsView: View {
 
     @ViewBuilder var body: some View {
         #if os(tvOS)
-        if category == nil {
+        if category == nil, encoreLayout {
+            EncoreTVSettingsView()
+        } else if category == nil {
             HStack(alignment: .top, spacing: 28) {
                 List(TVSettingsCategory.allCases) { entry in
                     Button { selectedCategory = entry } label: {
@@ -373,7 +380,7 @@ struct SettingsView: View {
             }
         }
         #else
-        settingsForm
+        if encoreLayout { EncoreTouchSettingsView() } else { settingsForm }
         #endif
     }
 
@@ -516,8 +523,8 @@ struct SettingsView: View {
                     }
                 }
                 } else {
-                    Text(model.layout == .marquee
-                         ? "Marquee provides its own Home. Your Standard Home choice is remembered."
+                    Text(model.layout.isMarqueeFamily
+                         ? "\(model.layout.label) provides its own Home. Your Standard Home choice is remembered."
                          : "Meridian provides its own featured Home. Your Standard Home choice is remembered.")
                         .foregroundStyle(Palette.muted)
                 }
@@ -757,7 +764,7 @@ private extension View {
     }
 }
 
-private struct PGSAppearanceSettings: View {
+struct PGSAppearanceSettings: View {
     @AppStorage(PGSAppearance.sizeKey) private var size = 100
     @AppStorage(PGSAppearance.liftKey) private var lift = 0
     @AppStorage(PGSAppearance.brightnessKey) private var brightness = 100

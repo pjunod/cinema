@@ -224,6 +224,64 @@ private struct RemoteFocusChangeModifier: ViewModifier {
     }
 }
 
+#if os(tvOS)
+/// Gives a page its deliberate first focus (design reference section 3, rule 1).
+/// Opening a page with Select leaves the start to the platform, which takes the
+/// top left control whatever `defaultFocus` names. Once per visit, focus found
+/// on such a control moves to the page's own first item, when that has loaded
+/// and only if the viewer has not moved in the meantime. Coming back from a
+/// page pushed over this one is not a visit, so the opener keeps focus; coming
+/// back from another tab is one for a page that names its `tab`. A page pushed
+/// inside a tab also keeps the control the side panel chose for it.
+struct ArrivalFocus<Control: Hashable>: ViewModifier {
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    /// The tab this page is the root of. Nil for a page pushed inside a tab,
+    /// whose last control the coordinator restores by itself.
+    var tab: HomeTab? = nil
+    /// The control above the content that holds focus, if one does.
+    let landing: Control?
+    /// Focus is already on the content, so there is nothing to move.
+    let inContent: Bool
+    let ready: Bool
+    /// Moves focus; false when the item cannot take it yet.
+    let claim: () -> Bool
+    @State private var arrival = Arrival<Control>()
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: landing) { _, _ in settle() }
+            .onChange(of: inContent) { _, _ in settle() }
+            .onChange(of: ready) { _, _ in settle() }
+            .onDisappear { if let tab, navigation.selectedTab != tab { arrival = Arrival() } }
+    }
+
+    private func settle() {
+        let chosen = tab == nil && navigation.destinationFocusChosen
+        if arrival.settle(landing: landing, inContent: inContent || chosen, ready: ready), !claim() { arrival.reopen() }
+    }
+}
+
+struct Arrival<Control: Hashable> {
+    private(set) var pending = true
+    private var landedOn: Control?
+
+    /// The move did not happen, so the next change may try again.
+    mutating func reopen() { pending = true }
+
+    /// True once: when the page must take focus to its first item.
+    mutating func settle(landing: Control?, inContent: Bool, ready: Bool) -> Bool {
+        guard pending else { return false }
+        if inContent { pending = false; return false }
+        guard let landing else { return false }
+        if let landedOn, landedOn != landing { pending = false; return false }
+        landedOn = landing
+        guard ready else { return false }
+        pending = false
+        return true
+    }
+}
+#endif
+
 private struct RemotePhysicalInputChangeModifier: ViewModifier {
     @ObservedObject var activity: RemoteNavigationActivity
     let changed: (UInt64) -> Void
@@ -258,7 +316,24 @@ struct RemoteChoice: Identifiable {
     var returnFocus: String? = nil
     /// A second, quieter line under the label (a version's Dolby Vision facts).
     var detail: String? = nil
+    /// The heading this choice stands under. Choices that share one stay
+    /// together; a panel of one kind of choice leaves it out.
+    var section: String? = nil
+    /// What the choice is set to now, at the end of its row: `On`, `Off`.
+    var value: String? = nil
     let choose: () -> Void
+
+    /// The heading to draw above `choice`: only where its section begins.
+    static func heading(before choice: RemoteChoice, in choices: [RemoteChoice]) -> String? {
+        guard let section = choice.section, let at = choices.firstIndex(where: { $0.id == choice.id }) else { return nil }
+        return at > 0 && choices[at - 1].section == section ? nil : section
+    }
+
+    /// The last row of its section draws no line under it.
+    static func endsSection(_ choice: RemoteChoice, in choices: [RemoteChoice]) -> Bool {
+        guard let at = choices.firstIndex(where: { $0.id == choice.id }) else { return true }
+        return at + 1 == choices.count || choices[at + 1].section != choice.section
+    }
 }
 
 enum RemoteChoicePanelMetrics {
@@ -272,8 +347,38 @@ enum RemoteChoicePanelMetrics {
     static let coveredDim: Double = 0.6
     #else
     static let rowSpacing: CGFloat = 12
+    static let minimumWidth: CGFloat = 460
+    static let maximumWidth: CGFloat = 640
+    /// Clear space either side of the card on a screen narrower than its
+    /// preferred width.
+    static let screenMargin: CGFloat = 16
+
+    /// The card's width in `available`: as wide as its longest row between the
+    /// two bounds, and never wider than the space it is drawn in.
+    static func width(ideal: CGFloat, available: CGFloat?) -> CGFloat {
+        let preferred = min(maximumWidth, max(minimumWidth, ideal))
+        guard let available, available.isFinite else { return preferred }
+        return min(preferred, max(0, available - 2 * screenMargin))
+    }
     #endif
 }
+
+#if os(iOS)
+/// Sizes the choice card to its content inside the container that holds it. A
+/// frame with a minimum width ignores its container, so a 460 pt card ran off
+/// both edges of a 393 pt phone.
+private struct RemoteChoicePanelBounds: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let card = subviews.first else { return .zero }
+        let width = RemoteChoicePanelMetrics.width(
+            ideal: card.sizeThatFits(.unspecified).width, available: proposal.width)
+        return CGSize(width: width, height: card.sizeThatFits(.init(width: width, height: proposal.height)).height)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: .init(bounds.size))
+    }
+}
+#endif
 
 /// Content for the shared native presentation rather than a system Menu/Picker. Both input sources invoke
 /// the same choice closures, and selected values remain accessible.
@@ -287,6 +392,8 @@ struct RemoteChoicePanel: View {
     let scope: String
     let title: String
     let choices: [RemoteChoice]
+    /// Encore on television: the segments this list is one of.
+    var tabs: EncorePanelTabs? = nil
     var admission: () -> RemoteNavigationCoordinator.Outcome? = { nil }
     @Environment(\.remoteChoiceBackdrop) private var backdrop
     #if os(tvOS)
@@ -297,6 +404,7 @@ struct RemoteChoicePanel: View {
     /// Over video the card stays clear of the transport row beneath it.
     private var visibleRows: Int { backdrop == .video ? 8 : 11 }
     #endif
+    @Environment(\.encoreLayout) private var encoreLayout
     var body: some View {
         framedList
         .remoteChoiceFocusScope(focusNamespace)
@@ -312,15 +420,70 @@ struct RemoteChoicePanel: View {
             nativeChoice = key
         }
         .onAppear(perform: enterPanel)
+        .onChange(of: tabs?.selected) { _, _ in navigation.setOrder(scope: scope, keys: panelKeys, columns: 1) }
         .background(RemoteChoiceFocusReadiness(ready: nativePresentationReady).allowsHitTesting(false))
     }
+    private var headingCount: Int { choices.filter { RemoteChoice.heading(before: $0, in: choices) != nil }.count }
+
     /// Sized to its content: a short menu is a short card, and only a list
     /// longer than the card may grow scrolls inside a fixed height.
     @ViewBuilder
     private var framedList: some View {
         #if os(tvOS)
+        if encoreLayout { encorePanel } else { sidePanel }
+        #else
+        if encoreLayout {
+            // The native sheet or popover is the card; this is its list.
+            EncoreChoiceList(title: title, tabs: tabs) {
+                if choices.isEmpty, let waiting = tabs?.waiting {
+                    Text(waiting).foregroundStyle(Palette.muted).padding(20)
+                }
+                ForEach(choices) { choice in
+                    if let heading = RemoteChoice.heading(before: choice, in: choices) { EncoreChoiceHeading(text: heading) }
+                    choiceRow(choice)
+                }
+            }
+        } else {
+            card
+        }
+        #endif
+    }
+
+    #if os(tvOS)
+    /// Encore has no Close row: Back closes the panel.
+    @ViewBuilder private var encorePanel: some View {
+        let panel = EncoreSidePanel(title: title) {
+            if let tabs { EncoreSidePanelTabs(tabs: tabs, focus: $nativeChoice, admission: admission) }
+        } rows: {
+            if choices.isEmpty, let waiting = tabs?.waiting {
+                Text(waiting).font(.system(size: MarqueeTVMetrics.body)).foregroundStyle(Palette.muted).padding(20)
+            }
+            ForEach(choices) { choice in
+                if let heading = RemoteChoice.heading(before: choice, in: choices) {
+                    EncoreSidePanelHeading(text: heading, first: choice.id == choices.first?.id)
+                }
+                Button { navigation.performPhysicalAction { commit(choice) } } label: {
+                    EncoreSidePanelRow(label: choice.label, detail: choice.detail, value: choice.value, selected: choice.selected)
+                }
+                .buttonStyle(EncoreSidePanelRowStyle())
+                .focused($nativeChoice, equals: "choice:" + choice.id)
+                .remoteChoiceDefaultFocus(choice.selected || (!choices.contains(where: \.selected) && choice.id == choices.first?.id), in: focusNamespace)
+                .id("choice:" + choice.id)
+                .accessibilityIdentifier("choice:" + choice.id)
+                .accessibilityAddTraits(choice.selected ? .isSelected : [])
+                .accessibilityValue(choice.value ?? "")
+                .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
+                    commit(choice)
+                }
+            }
+        }
+        // Over a picture the panel is dark whatever the page's appearance is.
+        if backdrop == .video { panel.environment(\.colorScheme, .dark) } else { panel }
+    }
+
+    private var sidePanel: some View {
         Group {
-            if choices.count + 1 > visibleRows {
+            if choices.count + headingCount + 1 > visibleRows {
                 ScrollView { list }
             } else {
                 list
@@ -338,22 +501,40 @@ struct RemoteChoicePanel: View {
             RoundedRectangle(cornerRadius: RemoteChoicePanelMetrics.cornerRadius, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1)
         }
         .environment(\.colorScheme, .dark)
-        #else
-        Group {
+    }
+    #endif
+
+    #if os(iOS)
+    private func choiceRow(_ choice: RemoteChoice) -> some View {
+        EncoreChoiceRow(label: choice.label, detail: choice.detail, selected: choice.selected, isLast: RemoteChoice.endsSection(choice, in: choices), value: choice.value) {
+            navigation.performPhysicalAction { commit(choice) }
+        }
+        .focused($nativeChoice, equals: "choice:" + choice.id)
+        .id("choice:" + choice.id)
+        .accessibilityIdentifier("choice:" + choice.id)
+        .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
+            commit(choice)
+        }
+    }
+
+    private var card: some View {
+        RemoteChoicePanelBounds {
             if choices.count + 1 > visibleRows {
-                ScrollView { list }.frame(height: CGFloat(visibleRows) * 60 + 110)
+                ScrollView { list }.frame(maxHeight: CGFloat(visibleRows) * 60 + 110)
             } else {
-                list
+                // A short menu still outgrows a phone held sideways.
+                ViewThatFits(in: .vertical) {
+                    list
+                    ScrollView { list }
+                }
             }
         }
-        .frame(minWidth: 460, maxWidth: 640, alignment: .topLeading)
-        .fixedSize(horizontal: true, vertical: false)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Palette.outline, lineWidth: 1)
         }
-        #endif
     }
+    #endif
     private var list: some View {
         VStack(alignment: .leading, spacing: RemoteChoicePanelMetrics.rowSpacing) {
             Text(title)
@@ -368,6 +549,18 @@ struct RemoteChoicePanel: View {
                 .foregroundStyle(Palette.onBg)
                 .accessibilityAddTraits(.isHeader)
             ForEach(choices) { choice in
+                if let heading = RemoteChoice.heading(before: choice, in: choices) {
+                    Text(heading)
+                        #if os(tvOS)
+                        .font(.system(size: 23, weight: .semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.top, choice.id == choices.first?.id ? 0 : 18)
+                        #else
+                        .font(.footnote.weight(.semibold))
+                        #endif
+                        .foregroundStyle(Palette.muted)
+                        .accessibilityAddTraits(.isHeader)
+                }
                 Button {
                     navigation.performPhysicalAction { commit(choice) }
                 } label: {
@@ -383,6 +576,10 @@ struct RemoteChoicePanel: View {
                             if let detail = choice.detail {
                                 Text(detail).font(.system(size: 22, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(2)
                             }
+                        }
+                        if let value = choice.value {
+                            Spacer(minLength: 12)
+                            Text(value).font(.system(size: 23, weight: .medium)).opacity(0.7)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -407,6 +604,7 @@ struct RemoteChoicePanel: View {
                 .buttonStyle(RemoteChoiceRowStyle())
                 .accessibilityIdentifier("choice:" + choice.id)
                 .accessibilityAddTraits(choice.selected ? .isSelected : [])
+                .accessibilityValue(choice.value ?? "")
                 .remoteControl("choice:" + choice.id, label: choice.label, managesFocus: false, observesPhysicalActivation: false, admission: admission) {
                     commit(choice)
                 }
@@ -453,10 +651,15 @@ struct RemoteChoicePanel: View {
         #endif
         enterPanel()
     }
+    /// Encore's has no Close row; swiping, tapping outside or Back closes it.
+    private var closeKeys: [String] { encoreLayout ? [] : ["choice:close"] }
+    private var panelKeys: [String] {
+        (tabs?.tabs.map { EncorePanelTabs.key($0.id) } ?? []) + choices.map { "choice:" + $0.id } + closeKeys
+    }
     private func enterPanel() {
         navigation.enterChoicePanel(scope: scope,
-                                    keys: choices.map { "choice:" + $0.id } + ["choice:close"],
-                                    selected: choices.first(where: \.selected).map { "choice:" + $0.id })
+                                    keys: panelKeys,
+                                    selected: (choices.first(where: \.selected) ?? choices.first).map { "choice:" + $0.id })
     }
 }
 
@@ -526,9 +729,12 @@ extension EnvironmentValues {
 private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @Binding var isPresented: Bool
+    #if os(tvOS)
     @State private var token = UUID()
     @State private var presentedScope: String?
     @State private var modalIdentity: UUID?
+    #endif
+    @Environment(\.encoreLayout) private var encoreLayout
     let scope: String
     let backdrop: RemoteChoiceBackdrop
     let onDismiss: () -> Void
@@ -548,11 +754,17 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
             // One right-hand side panel for every choice, page or video: the
             // covered screen dims and the panel pins to the trailing edge.
             ZStack(alignment: .trailing) {
-                Color.black.opacity(RemoteChoicePanelMetrics.coveredDim).ignoresSafeArea()
-                panel()
-                    .environment(\.remoteChoiceBackdrop, backdrop)
-                    .padding(RemoteChoicePanelMetrics.edgeInset)
-                    .ignoresSafeArea()
+                Color.black.opacity(encoreLayout ? EncoreSidePanelMetrics.dim : RemoteChoicePanelMetrics.coveredDim).ignoresSafeArea()
+                if encoreLayout {
+                    panel()
+                        .environment(\.remoteChoiceBackdrop, backdrop)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+                } else {
+                    panel()
+                        .environment(\.remoteChoiceBackdrop, backdrop)
+                        .padding(RemoteChoicePanelMetrics.edgeInset)
+                        .ignoresSafeArea()
+                }
             }
             .presentationBackground(.clear)
             .background(RemoteOwnedPresentationProbe(navigation: navigation, token: token, scope: scope))
@@ -562,7 +774,11 @@ private struct RemoteChoicePresentation<Panel: View>: ViewModifier {
             .modifier(RemoteChoiceExitAdapter(navigation: navigation))
         }
         #else
-        content.overlay { if isPresented { panel() } }
+        content
+            .overlay { if isPresented && !encoreLayout { panel() } }
+            .encoreChoicePresentation(
+                isPresented: Binding(get: { isPresented && encoreLayout }, set: { if !$0 { isPresented = false } }),
+                scope: scope, onDismiss: onDismiss, panel: panel)
         #endif
     }
 }

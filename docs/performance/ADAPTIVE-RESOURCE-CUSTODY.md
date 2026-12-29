@@ -70,7 +70,8 @@ those owner rows and their registration order and checks the request
 fingerprint, so an edited audit fails. A different token, a non-init owner,
 an unknown boot or namespace, a witness registered or started earlier, and any
 graph with scratch, cgroup, tuner, remote or direct-source custody all stay
-held. A changed boot is not used. Native cgroup leaves are not P members; the
+held. A changed boot is not used to settle them; it only stops them from being
+charged or counted ([amendment of 2026-12-23](#current-refusal-and-platform-behavior)). Native cgroup leaves are not P members; the
 native factory's clean-parent check fences them. A start removes only the empty
 ones. The startup gate is unchanged.
 
@@ -190,8 +191,13 @@ Worker RPC/admission/publication composition remains open, not advertised ready.
 Unreconciled custody is contained per obligation; it never stops the daemon.
 A recovered job that startup cannot close keeps its original owner and its full
 ledger charge, its protected paths stay excluded from every sweeper
-(`protects_output_path`), and startup scratch cleanup preserves the managed
-scratch root while any recovered obligation exists. Everything else serves.
+(`protects_output_path`), and startup scratch cleanup skips exactly those paths,
+matched by path or, inside the scratch root, by inode, and the directories
+leading to them. It preserves a whole managed scratch root only when a held path
+covers that root, the held paths cannot be read, or the tree exceeds the cleanup
+ceiling on entries or depth. An entry that cleanup refuses, such as a symbolic
+link, normally fails startup; while a job is held it is logged and the rest of
+the scratch waits for a later start. Everything else serves.
 Only a journal or storage failure, which makes every charge untrustworthy,
 fails startup. A successful root wait or file close alone does not establish
 descendant extinction.
@@ -204,15 +210,36 @@ fixed planning graphs and rolling-copy graphs whose scratch already reached
 RetiredClosed (the daemon exited between scratch retirement and the graph's
 final settlement).
 
+The installation lock carries that proof, so `plurxd` keeps one duplicate of it
+until the process exits. Shutting down and dropping the store does not release
+it, and the next daemon cannot start while the old one still finishes blocking
+work.
+
+A rolling-copy close commits its scratch retirement and its graph settlement
+separately. The retired grace and the last application alias lie between them,
+so the two cannot share a transaction without hiding the retired scratch from
+startup recovery. A graceful shutdown closes that window instead: after HTTP has
+drained it retires every rolling copy, ends the grace and waits, for about 30
+seconds at most (5 when the database's Raft core has died), until no copy that can still settle is unsettled. A hard kill, or a
+copy that misses that deadline, is left to startup. If the old daemon was init of
+a PID namespace, as in a container, startup settles a copy whose scratch was
+already retired, and removes the output of any other copy as described below.
+Otherwise the copy stays held and charged.
+
 **Amendment, 2026-12-23 — a direct play of an ended daemon is not charged.**
 Startup proves that an earlier daemon has ended when it was init of a destroyed
 PID namespace (above) or ran on an earlier boot. It then charges nothing for
 that daemon's direct sources and read domains, which were only its own
 descriptors and threads. After a reboot the same holds for its fixed planning
-graphs. The change is ledger-only (`resource_custody/ended_processes.rs`): the
+graphs. The proof is process-local (`resource_custody/ended_processes.rs`): the
 journal keeps those rows unsettled and every start derives the answer again,
 because an older release refuses a journal that settles with a proof it does not
-know. They still count toward the journal's limit of 1,024 active obligations.
+know. The journal's own producer check skips the same rows: a planning graph
+that a reboot ended holds no producer slot, so it cannot refuse a producer that
+the ledger admits. (Until 2026-12-26 only the ledger skipped them. One leftover
+planning graph of unknown peak then made the journal refuse every new process
+producer, on every start.) They still count toward the journal's limit of 1,024
+active obligations.
 At that limit the journal refuses new work; it always opens. Startup warns with
 the count and the limit, and `resource_ownership.ended_custody` in the system
 report shows both, because `unreconciled_custody` leaves these rows out.
@@ -222,8 +249,40 @@ ended. A data directory on a filesystem without working locks is unsafe. Two
 live daemons could open it, and the second would write off work that the first
 still does.
 What has scratch or output, a contained root, hardware, a tuner or a remote
-attempt stays fully charged by this rule, because files outlive the proof. A
+attempt stays charged by this rule, because files outlive the proof. A
 daemon that was not PID 1 proves nothing on the same boot.
+
+**Amendment, 2026-12-28 — an encode or a copy that a reboot ended holds its
+files and no producer slot.** Its row has scratch, so the rule above keeps it.
+Until this change it was kept whole, with the unknown peak of a process that the
+reboot had ended. One such peak excludes every other producer, in the ledger and
+in the journal. So a host that went down during an encode, a rolling copy or an
+indexed copy refused every new one, at every later start, and nothing settled
+the row.
+
+A reboot ends every process of the earlier boot, whether or not the daemon was
+PID 1 and whether or not the job had a cgroup of its own. If the owner of such a
+producer, and every instance that adopted it, ran on an earlier boot, the ledger
+now charges only the job's `scratch_bytes`. Its processes, CPU, memory,
+descriptors and hardware sessions ended with the boot. The journal's producer
+check skips the same rows, from the same set
+(`ended_processes::rebooted_producers`). A tuner, a remote attempt or a row of
+the older untyped format stays charged in full. A rolling copy that is also
+proven extinct (amendment of 2026-12-20) keeps that rule's charge, with its
+memory and descriptors.
+
+A trial encode is treated the same, but keeps its trial group, because an older
+release refuses a journal with two. No new trial starts while the row is
+unsettled: a request gets no trial permit and uses ordinary admission. The group no longer refuses the ledger's support reservations,
+without which no contained producer starts.
+
+The proof is process-local, as above: nothing is written, and an older release
+opens the journal. The row still counts as unreconciled custody. Its output
+stays on disk, protected and never served, because this start does not remove
+it (see the table below). Each such reboot therefore adds a row and its scratch
+charge, towards the limit of 1,024 rows and the scratch limit. Startup warns with
+the count, and `resource_ownership.ended_custody.rebooted_producers` in the
+system report shows it.
 
 **Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
 container ended is removed at the next start.** An indexed copy counts as an
@@ -298,7 +357,7 @@ These stay held at every later start:
 | A write had already failed, a removal had an unknown result, or the output was being handed over for reuse | The record does not say what is on disk | None |
 | The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
 | A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
-| Anything after a reboot, and finished output after a container restart | Not part of this change | None |
+| Anything after a reboot, and finished output after a container restart | Not part of this change. An unfinished job is then charged for its files only (amendment of 2026-12-28) | None |
 
 No supported action releases the charge of a job that is held for good. Do not
 edit or delete the journal to get it back.

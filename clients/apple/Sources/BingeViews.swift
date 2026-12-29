@@ -205,7 +205,7 @@ struct BingeStrip: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, screenHPad)
+            .pageMargin()
             .padding(.vertical, 8)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("binge:strip")
@@ -1175,38 +1175,51 @@ struct BingeRail: View {
 
     static func key(_ card: BingeRailCard) -> String { "binge-rail:\(card.id)" }
 
+    #if os(tvOS)
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    private var posterWidth: CGFloat { model.posterSize.posterWidth }
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
+    private var posterWidth: CGFloat { shelfStyle.posterWidth(model.posterSize) }
+    #endif
+
     var body: some View {
         if !home.cards.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: headingGap) {
                 Text(BingeCopy.text("rail.title"))
                     #if os(tvOS)
                     .font(.system(size: 30, weight: .semibold))
                     #else
-                    .font(.headline.weight(.semibold))
+                    .font(shelfStyle.heading)
+                    .frame(minHeight: shelfStyle.headingHeight)
                     #endif
                     .foregroundColor(Palette.onBg)
                     .accessibilityAddTraits(.isHeader)
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(alignment: .top, spacing: spacing) {
                         ForEach(home.cards) { card in
                             cardView(card)
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                     #if os(tvOS)
                     .padding(.vertical, 28)
                     #endif
                 }
+                .encoreRail()
                 if let notice = home.notice {
                     Text(notice.text)
                         .font(.callout)
                         .foregroundStyle(notice.isError ? Palette.accent : Palette.onBg)
-                        .padding(.horizontal, screenHPad)
+                        .pageMargin()
                         .accessibilityIdentifier("binge-rail:message")
                 }
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, rowPadding)
             .accessibilityIdentifier("binge:rail")
             .tvNavigationFocusSection()
         }
@@ -1216,7 +1229,7 @@ struct BingeRail: View {
         #if os(tvOS)
         24
         #else
-        16
+        shelfStyle.spacing
         #endif
     }
 
@@ -1248,7 +1261,7 @@ struct BingeRail: View {
 
     private func cardBody(_ card: BingeRailCard) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            PosterCard(item: card.item, width: model.posterSize.posterWidth)
+            PosterCard(item: card.item, width: posterWidth)
             if let line = card.line {
                 Text(line).font(lineFont).foregroundStyle(Palette.muted).lineLimit(2)
             }
@@ -1259,7 +1272,7 @@ struct BingeRail: View {
                 Text(company).font(lineFont).foregroundStyle(Palette.muted).lineLimit(2)
             }
         }
-        .frame(width: model.posterSize.posterWidth, alignment: .leading)
+        .frame(width: posterWidth, alignment: .leading)
     }
 
     private var lineFont: Font {

@@ -18,18 +18,19 @@ turns that into a public listing, §5 does the same for Play. §4 explains the
 store-facing keys that land with this doc, so nobody deletes one later without
 knowing what it bought.
 
-## Post-merge beta channels — Forgejo submits changed mobile builds
+## Beta channels — Forgejo submits changed mobile builds every six hours
 
-[mobile-channels.yml](../.forgejo/workflows/mobile-channels.yml) runs after a
-push to `main` on Forgejo. It compares the complete push range using the same
-release-input paths as [the mobile-version validator](../validation/mobile_versions.py).
+[mobile-channels.yml](../.forgejo/workflows/mobile-channels.yml) runs every six
+hours on Forgejo, and on demand. It compares `main` with each platform's last
+upload, using the same release-input paths as
+[the mobile-version validator](../validation/mobile_versions.py), so merges
+between two runs go out as one build.
 Apple source, resources or project metadata select iOS and tvOS TestFlight;
 Android release source or build metadata select Google Play **internal testing**.
-Docs, native test changes and server changes alone do not allocate a signing
-runner. Build numbers are derived (`scripts/build-number`), so a tree with that
-script selects platforms by changed paths alone; an older tree skips a
-platform whose client paths changed after its last counter commit. The
-controller guard applies the same rules.
+Docs, native tests and server files the apps do not bundle upload nothing.
+Build numbers are derived (`scripts/build-number`), so a tree with that script
+selects by changed paths alone; an older tree skips a platform whose client
+paths changed after its last counter commit. The controller guard agrees.
 
 The job calls `media/mobile-channels.yml` in the private Ansible repository,
 selecting `cinema` only. This channel playbook is separate from the physical
@@ -153,24 +154,25 @@ the controller.
 **Queued runs and recovery.** Workflow concurrency queues this repository's
 releases without cancelling an upload. A controller file lock also refuses
 overlapping publishers using this entry point; other apps and manual channel
-runs must honor the same lock or run separately. A queued run publishes the
-latest `origin/main` containing its triggering commit, and includes subsequent
-mobile changes in its selection. The selected revision is passed to the
-private publisher. Rewritten history and non-ancestor baselines are refused
+runs must honor the same lock or run separately. A run publishes the latest
+`origin/main`, for platforms that
+[changed since their last upload](ci/MOBILE-SIGNING.md#which-platforms-publish).
+The publisher gets that revision. Rewritten history and non-ancestor baselines are refused
 when the run selects; the playbook's pre-upload check of main reads
 `pinned-source.git`, which stays at the selection, so it no longer sees later
-merges (they publish in their own run) or a mid-build force-push, which branch
+merges (the next run publishes them) or a mid-build force-push, which branch
 protection on `main` forbids. Successful upload receipts let retries skip
 version/build/platform/track combinations already submitted. The receipt is
-not a live store query: after a crash between store acceptance and receipt
-writing, inspect the store before retrying.
+not a live store query; [the next run retries](ci/MOBILE-SIGNING.md#which-platforms-publish)
+a platform that has none.
 
 Use Forgejo's **Run workflow** action on **mobile beta channels**, from
-`main`, to retry a mobile update. Supply its original push's full before-SHA
-as `base_sha`; recovery selects only platforms changed since that baseline.
-There is no build-all override. A manual run from any other branch is skipped.
+`main`, or CI Fleet's Releases page, to publish now. No inputs
+publish what changed since the last upload. To replace a bad build,
+[name its platforms and set `rebuild`](ci/MOBILE-SIGNING.md#which-platforms-publish).
+Runs from other branches are skipped.
 The workflow is disabled on the public GitHub mirror.
-It does not require attached devices and does not install apps on them.
+It needs no devices and installs nothing.
 
 **How to read the result.** `uploaded` means the store accepted submission;
 `already uploaded; receipt exists` names a previous submission. Apple still

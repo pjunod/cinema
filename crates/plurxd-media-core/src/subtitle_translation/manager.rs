@@ -3,7 +3,8 @@ use super::{artifacts, profile, runtime, Manager, StoreError, TranslationQuery, 
 use crate::background_jobs::{ActiveBackgroundJob, JobFence};
 use plurx_core::store::{
     background_jobs::{
-        CandidateQuery, ClaimJob, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
+        CandidateQuery, ClaimBlock, ClaimJob, EnqueueJob, JobKind, JobPayload, JobRequest,
+        JobSettlement,
     },
     subtitle_translation::{RangeRecipe, SourceProofKind, SourceRevision, TranslationProfile},
     subtitle_translation_mutation::{TranslationAction, TranslationMutation},
@@ -298,6 +299,17 @@ async fn reconcile_producer(
     operation_id: &str,
     user_id: i64,
 ) -> Result<(), StoreError> {
+    // Only a node that may run the preparation takes the work; a learner
+    // never does (owner, 2026-12-19). Viewer demand reaches this path
+    // without the library sweep's execution check.
+    if !state
+        .worker
+        .authority
+        .may_execute_job(JobKind::SubtitleTranslationPrepare)
+        .await
+    {
+        return Ok(());
+    }
     let Some(op) = read(
         state.worker.store.as_ref(),
         TranslationQuery::Operation {
@@ -329,11 +341,20 @@ async fn reconcile_producer(
         return Ok(());
     };
     if target != state.worker.node_id {
-        let Ok(outcome) = state.owners.owner(target).await else {
+        // A learner never keeps AI subtitle work (owner, 2026-12-19), even
+        // one whose older binary still claims it, so its fresh observation
+        // does not count: the fenced retarget below moves the work to this
+        // voter. A failed roster read defers, like a failed peer read.
+        let Ok(learner) = state.owners.learner(target).await else {
             return Ok(());
         };
-        if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
-            return Ok(());
+        if !learner {
+            let Ok(outcome) = state.owners.owner(target).await else {
+                return Ok(());
+            };
+            if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
+                return Ok(());
+            }
         }
     } else if op["preparation_state"] == "queued"
         || op["preparation_state"] == "running"
@@ -686,6 +707,7 @@ pub(super) async fn schedule_operations(
     }
     if let Some((recipe, preparation_job, revision)) = finish {
         queue_range(state, recipe, preparation_job, revision, 0).await?;
+        state.worker.models.translation.background_wake.notify_one();
     }
     Ok(demanded)
 }
@@ -940,7 +962,12 @@ pub(super) async fn execute(
             operation_epoch,
             ..
         } => {
-            let resolved_language = if spoken_language == "auto" {
+            worker
+                .models
+                .translation
+                .heads
+                .set(operation_id, Vec::new());
+            let spoken = if spoken_language == "auto" {
                 let spec = profile::model_spec_for(selected)?;
                 let playhead_ms = read(
                     worker.store.as_ref(),
@@ -962,6 +989,7 @@ pub(super) async fn execute(
                         admission,
                         use_vad: profile::uses_vad(selected),
                         playhead_ms,
+                        task: selected.task,
                     },
                     &spec,
                     fence,
@@ -996,6 +1024,8 @@ pub(super) async fn execute(
                 PrepareProof::Unconfirmed { key, kind, .. } => (key.clone(), *kind, None),
                 PrepareProof::Discarded => return Ok(false),
             };
+            let (resolved_language, head) =
+                spoken.map(|spoken| (spoken.language, spoken.head)).unzip();
             let bound = fence
                 .bind_translation_source(
                     source.clone(),
@@ -1008,6 +1038,11 @@ pub(super) async fn execute(
                 )
                 .await?;
             if bound {
+                worker
+                    .models
+                    .translation
+                    .heads
+                    .set(operation_id, head.unwrap_or_default());
                 match proof {
                     PrepareProof::Promoted { key } => worker.models.translation.adopt(&held, &key),
                     PrepareProof::Local => {
@@ -1148,8 +1183,39 @@ pub(super) async fn execute(
     }
 }
 
-/// One translation pass. Returns whether translation has live work (a
-/// demanded operation or a runnable job), which keeps the loop responsive.
+/// One page of this node's speech jobs from `cursor`, which moves past it.
+async fn next_candidates(
+    state: &Manager<'_>,
+    cursor: &tokio::sync::RwLock<Option<plurx_core::store::background_jobs::CandidateCursor>>,
+) -> Result<Vec<plurx_core::store::background_jobs::BackgroundJob>, StoreError> {
+    let after = cursor.read().await.clone();
+    let page = state
+        .worker
+        .store
+        .job_candidates(CandidateQuery {
+            node_id: state.worker.node_id.to_owned(),
+            // Model operations, including queued legacy translation actions,
+            // belong to `subtitle_models::worker_pass`.
+            kinds: vec![
+                JobKind::SubtitleTranslationPrepare,
+                JobKind::SubtitleTranslationRange,
+            ],
+            after,
+            now_ms: crate::clock::clock_ms(),
+            limit: 32,
+            admissible_only: false,
+        })
+        .await?;
+    *cursor.write().await = page.next;
+    Ok(page.jobs)
+}
+
+/// One pass of the viewer lane: schedule this node's operations and run the
+/// first job a viewer waits on. Finishing a title nobody waits on is
+/// [`finish_pass`], in a lane of its own: a viewer who asks while a finish
+/// runs must reach the capacity queue, which is what makes the finish yield.
+/// Returns whether translation has live work (a demanded operation or a
+/// runnable job), which keeps the loop responsive.
 pub async fn worker_pass(
     state: &Manager<'_>,
     shutdown: &CancellationToken,
@@ -1200,144 +1266,173 @@ pub async fn worker_pass(
     }
     let demanded = scheduled?;
     let authority = Arc::clone(&state.worker.authority);
-    let after = state
-        .worker
-        .models
-        .translation
-        .candidate_cursor
-        .read()
-        .await
-        .clone();
-    let candidates = state
-        .worker
-        .store
-        .job_candidates(CandidateQuery {
-            node_id: state.worker.node_id.to_owned(),
-            // Model operations, including queued legacy translation actions,
-            // belong to `subtitle_models::worker_pass`.
-            kinds: vec![
-                JobKind::SubtitleTranslationPrepare,
-                JobKind::SubtitleTranslationRange,
-            ],
-            after,
-            now_ms: crate::clock::clock_ms(),
-            limit: 32,
-            admissible_only: false,
-        })
+    let candidates =
+        next_candidates(state, &state.worker.models.translation.candidate_cursor).await?;
+    for candidate in candidates {
+        let Some((source, SpeechDemand::Viewer)) =
+            ready_candidate(state, shutdown, &authority, &candidate).await?
+        else {
+            continue;
+        };
+        if !may_ask_for_a_turn(reader_block(state, &candidate, &source).await?) {
+            continue;
+        }
+        let _running = state.worker.models.translation.viewer_running.lock().await;
+        let waited = std::time::Instant::now();
+        let admission = state
+            .worker
+            .transcode
+            .admit_progressive_speech(shutdown)
+            .await
+            .filter(|a| state.worker.transcode.speech_capacity_available(a));
+        let waited = waited.elapsed();
+        state.worker.models.translation.ttfc.permit_wait(
+            super::ttfc::Kind::Audio,
+            waited,
+            admission.is_some(),
+        );
+        let Some(admission) = admission else {
+            continue;
+        };
+        let admission = Arc::new(admission);
+        let mut ran = run_admitted(
+            state,
+            shutdown,
+            &authority,
+            &candidate,
+            &source,
+            Arc::clone(&admission),
+            Some(waited),
+        )
         .await?;
-    *state
-        .worker
-        .models
-        .translation
-        .candidate_cursor
-        .write()
-        .await = candidates.next;
-    // Viewer work never waits for the heavy turn, so it runs first. A
-    // requested finish queues for the next heavy turn only after every other
-    // candidate had its chance in this pass.
+        if ran == Ran::Progressed && matches!(source, JobPayload::SubtitleTranslationPrepare { .. })
+        {
+            // Best effort: the preparation's progress stands, and
+            // the pass reports it (and wakes the loop) either way.
+            match first_range_on_prepared_turn(state, shutdown, &authority, &source, admission)
+                .await
+            {
+                Ok(Some(range)) => ran = range,
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "carrying a viewer turn into its first range stopped");
+                }
+            }
+        }
+        if ran != Ran::Refused {
+            wake_after_viewer_progress(
+                &state.worker.models.translation.wake,
+                ran == Ran::Progressed,
+            );
+            return Ok(true);
+        }
+    }
+    Ok(demanded)
+}
+
+/// How one pass of the background lane ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishPass {
+    /// Nothing to finish.
+    Idle,
+    /// A finish waits for a viewer's job, a disk reader or capacity.
+    Blocked,
+    /// A finish ran, or its state changed.
+    Ran,
+}
+
+/// One pass of the background lane: finish a title whose viewer has left.
+/// It gives way to viewers twice over: it starts nothing while a viewer's job
+/// runs or can run here, and a running finish yields when a viewer queues for
+/// its capacity (`watch_speech_capacity`).
+pub async fn finish_pass(
+    state: &Manager<'_>,
+    shutdown: &CancellationToken,
+) -> Result<FinishPass, StoreError> {
+    if state.worker.models.translation.viewer_is_running() {
+        return Ok(FinishPass::Blocked);
+    }
+    let authority = Arc::clone(&state.worker.authority);
+    let candidates = next_candidates(state, &state.worker.models.translation.finish_cursor).await?;
     let mut finish = None;
-    for candidate in candidates.jobs {
+    for candidate in candidates {
         let Some((source, demand)) =
             ready_candidate(state, shutdown, &authority, &candidate).await?
         else {
             continue;
         };
+        let block = reader_block(state, &candidate, &source).await?;
         match demand {
-            SpeechDemand::Viewer => {
-                let waited = std::time::Instant::now();
-                let admission = state
-                    .worker
-                    .transcode
-                    .admit_progressive_speech(shutdown)
-                    .await
-                    .filter(|a| state.worker.transcode.speech_capacity_available(a));
-                let waited = waited.elapsed();
-                state.worker.models.translation.ttfc.permit_wait(
-                    super::ttfc::Kind::Audio,
-                    waited,
-                    admission.is_some(),
-                );
-                let Some(admission) = admission else {
-                    continue;
-                };
-                let admission = Arc::new(admission);
-                let mut ran = run_admitted(
-                    state,
-                    shutdown,
-                    &authority,
-                    &candidate,
-                    &source,
-                    Arc::clone(&admission),
-                    Some(waited),
-                )
-                .await?;
-                if ran == Ran::Progressed
-                    && matches!(source, JobPayload::SubtitleTranslationPrepare { .. })
-                {
-                    // Best effort: the preparation's progress stands, and
-                    // the pass reports it (and wakes the loop) either way.
-                    match first_range_on_prepared_turn(
-                        state, shutdown, &authority, &source, admission,
-                    )
-                    .await
-                    {
-                        Ok(Some(range)) => ran = range,
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::debug!(%error, "carrying a viewer turn into its first range stopped");
-                        }
-                    }
-                }
-                if ran != Ran::Refused {
-                    wake_after_viewer_progress(
-                        &state.worker.models.translation.wake,
-                        ran == Ran::Progressed,
-                    );
-                    return Ok(true);
-                }
-            }
+            SpeechDemand::Viewer if may_ask_for_a_turn(block) => return Ok(FinishPass::Blocked),
+            SpeechDemand::Viewer => {}
             SpeechDemand::Finish => {
-                // Inspect only until a runnable finish is found. Continue
-                // checking the page for viewers and stale jobs as before.
+                if block.is_some() {
+                    want_finish_reader(
+                        state.worker.store.as_ref(),
+                        state.worker.transcode,
+                        state.worker.node_id,
+                        &candidate.id,
+                    )
+                    .await;
+                }
                 if !matches!(finish, Some((true, _))) {
-                    let block = state
-                        .worker
-                        .store
-                        .claim_verdict(
-                            &candidate.id,
-                            source.kind(),
-                            state.worker.node_id,
-                            crate::clock::clock_ms(),
-                        )
-                        .await?
-                        .and_then(|v| v.block);
-                    if block.is_some() {
-                        crate::background_jobs::want_reader(
-                            state.worker.store.as_ref(),
-                            state.worker.node_id,
-                            std::slice::from_ref(&candidate.id),
-                        )
-                        .await;
-                    }
                     consider_finish(&mut finish, candidate, block);
                 }
             }
         }
     }
     let Some((_, candidate)) = finish else {
-        return Ok(demanded);
+        return Ok(FinishPass::Idle);
     };
-    Ok(finish_on_heavy_turn(state, shutdown, &authority, candidate).await? || demanded)
+    finish_on_heavy_turn(state, shutdown, &authority, candidate).await
+}
+
+/// Ask for the reader a finish waits on, unless this node's heavy turn is
+/// taken. The job that has the turn may be paused and waiting for the same
+/// reader, and would leave it to a finish that cannot start. The claim made
+/// once the finish has its turn asks again.
+async fn want_finish_reader(
+    store: &dyn Store,
+    transcode: &dyn crate::fragment_admission::SubtitleCapacity,
+    node_id: &str,
+    job_id: &String,
+) {
+    if transcode.heavy_turn_is_free() {
+        crate::background_jobs::want_reader(store, node_id, std::slice::from_ref(job_id)).await;
+    }
+}
+
+/// What refuses this job's claim now, by this node's own copy of the store.
+async fn reader_block(
+    state: &Manager<'_>,
+    candidate: &plurx_core::store::background_jobs::BackgroundJob,
+    source: &JobPayload,
+) -> Result<Option<ClaimBlock>, StoreError> {
+    Ok(state
+        .worker
+        .store
+        .claim_verdict(
+            &candidate.id,
+            source.kind(),
+            state.worker.node_id,
+            crate::clock::clock_ms(),
+        )
+        .await?
+        .and_then(|verdict| verdict.block))
+}
+
+/// Whether a viewer's job with this block asks for the heavy turn, which stops
+/// the background work that has it. A full disk is no reason to hold back: the
+/// reader may be that very work. Any other block would refuse the job after
+/// the work had stopped for it, again at every pass.
+fn may_ask_for_a_turn(block: Option<ClaimBlock>) -> bool {
+    matches!(block, None | Some(ClaimBlock::SourceHolders))
 }
 
 /// Keep the first reader-blocked finish in the heavy FIFO if nothing
 /// else can run. The current heavy owner may release that very reader.
 /// Admission is always checked again after the wait.
-fn consider_finish<T>(
-    choice: &mut Option<(bool, T)>,
-    candidate: T,
-    block: Option<plurx_core::store::background_jobs::ClaimBlock>,
-) {
+fn consider_finish<T>(choice: &mut Option<(bool, T)>, candidate: T, block: Option<ClaimBlock>) {
     use plurx_core::store::background_jobs::ClaimBlock;
     match block {
         None => *choice = Some((true, candidate)),
@@ -1349,10 +1444,9 @@ fn consider_finish<T>(
 }
 
 /// The longest one pass waits in the heavy queue for a requested finish.
-/// The shared daemon loop also runs text translation, model passes and
-/// job retirement, so the wait yields back to it at this cadence (the idle
-/// loop's) and the next pass, a second later, queues again. Viewer demand
-/// from a peer is picked up by that pass. A finish then loses a release only
+/// The background lane also runs text finishes, model passes and job
+/// retirement, so the wait yields back to it at this cadence and the next
+/// pass, a second later, queues again. A finish then loses a release only
 /// if one lands in that short gap: at worst one more producer title.
 const FINISH_TURN_SLICE: Duration = Duration::from_secs(15);
 
@@ -1363,8 +1457,7 @@ enum FinishTurn {
     /// Live or offline demand, or too little CPU, declined the admission
     /// (before queueing or when the turn arrived); no permit is held.
     Declined,
-    /// Shutdown, a translation wake or the end of this pass's wait slice
-    /// came first.
+    /// Shutdown or the end of this pass's wait slice came first.
     /// The queue position is given up; the next pass queues again.
     Interrupted,
 }
@@ -1376,7 +1469,6 @@ enum FinishTurn {
 async fn wait_for_finish_turn(
     transcode: &dyn crate::fragment_admission::SubtitleCapacity,
     shutdown: &CancellationToken,
-    wake: &tokio::sync::Notify,
     slice_ended: impl std::future::Future<Output = ()>,
 ) -> FinishTurn {
     tokio::select! {
@@ -1388,20 +1480,18 @@ async fn wait_for_finish_turn(
                 None => FinishTurn::Declined,
             }
         }
-        () = wake.notified() => FinishTurn::Interrupted,
         () = slice_ended => FinishTurn::Interrupted,
     }
 }
 
 /// Queue a requested finish for the next heavy turn, then claim and run it.
-/// Returns whether translation should be polled again promptly.
 async fn finish_on_heavy_turn(
     state: &Manager<'_>,
     shutdown: &CancellationToken,
     authority: &Arc<dyn plurx_core::cluster::coordination::ClusterJobAuthority>,
     candidate: plurx_core::store::background_jobs::BackgroundJob,
-) -> Result<bool, StoreError> {
-    tracing::info!(
+) -> Result<FinishPass, StoreError> {
+    tracing::debug!(
         job_id = %candidate.id,
         reason = "waiting_for_heavy_turn",
         "requested subtitle finish is queued for the next heavy turn"
@@ -1409,7 +1499,6 @@ async fn finish_on_heavy_turn(
     let turn = wait_for_finish_turn(
         state.worker.transcode,
         shutdown,
-        &state.worker.models.translation.wake,
         tokio::time::sleep(FINISH_TURN_SLICE),
     )
     .await;
@@ -1420,15 +1509,15 @@ async fn finish_on_heavy_turn(
                 job_id = %candidate.id,
                 "requested subtitle finish left the heavy-turn queue"
             );
-            return Ok(true);
+            return Ok(FinishPass::Ran);
         }
         FinishTurn::Declined => {
-            tracing::info!(
+            tracing::debug!(
                 job_id = %candidate.id,
                 reason = "heavy_turn_declined",
                 "requested subtitle finish declined its heavy turn (live or offline demand, or CPU)"
             );
-            return Ok(false);
+            return Ok(FinishPass::Blocked);
         }
     };
     // The wait can outlast the candidate: read the job again and validate it
@@ -1443,20 +1532,25 @@ async fn finish_on_heavy_turn(
     let ready = match fresh {
         Some(job) => ready_candidate(state, shutdown, authority, &job)
             .await?
-            .map(|(source, _)| (job, source)),
+            .map(|(source, demand)| (job, source, demand)),
         None => None,
     };
-    let Some((job, source)) = ready else {
+    let Some((job, source, demand)) = ready else {
         drop(admission);
         tracing::info!(
             job_id = %candidate.id,
             reason = "finish_candidate_stale",
             "requested subtitle finish no longer applies after its heavy turn"
         );
-        return Ok(true);
+        return Ok(FinishPass::Ran);
     };
-    tracing::info!(job_id = %job.id, "requested subtitle finish claimed its heavy turn");
-    Ok(run_admitted(
+    if matches!(demand, SpeechDemand::Viewer) || state.worker.models.translation.viewer_is_running()
+    {
+        // Its viewer came back during the wait and the viewer lane runs it,
+        // or another viewer's job took the lane.
+        return Ok(FinishPass::Blocked);
+    }
+    let ran = run_admitted(
         state,
         shutdown,
         authority,
@@ -1465,8 +1559,12 @@ async fn finish_on_heavy_turn(
         Arc::from(admission),
         None,
     )
-    .await?
-        != Ran::Refused)
+    .await?;
+    if ran == Ran::Refused {
+        return Ok(FinishPass::Blocked);
+    }
+    tracing::info!(job_id = %job.id, outcome = ?ran, "requested subtitle finish ran on its heavy turn");
+    Ok(FinishPass::Ran)
 }
 
 /// Whether a viewer's admission may carry on into its next job: the node is
@@ -1784,6 +1882,11 @@ async fn run_admitted(
                 let now = crate::clock::clock_ms();
                 if matches!(source, JobPayload::SubtitleTranslationPrepare { .. }) {
                     ttfc.prepared(operation_id, epoch, now);
+                    if state.worker.models.translation.heads.contains(operation_id) {
+                        if let Some(report) = ttfc.provisional(operation_id, epoch, now) {
+                            super::ttfc::log(&report, state.worker.node_id);
+                        }
+                    }
                 } else if let Some(report) = ttfc.published(
                     super::ttfc::Kind::Audio,
                     operation_id,
@@ -2042,10 +2145,134 @@ mod tests {
         assert!([&a, &b].iter().any(|d| demand_wants(d, 0, 30000)));
     }
 
+    #[test]
+    fn a_viewers_job_stops_background_work_only_when_that_can_help() {
+        for block in ClaimBlock::ALL {
+            assert_eq!(
+                may_ask_for_a_turn(Some(block)),
+                block == ClaimBlock::SourceHolders,
+                "{block:?}"
+            );
+        }
+        assert!(may_ask_for_a_turn(None));
+    }
+
+    /// Why finishing has a lane of its own: a viewer who asks while a finish
+    /// holds the node's heavy turn gets it as soon as the finish looks up,
+    /// not when its range ends. This needs both to be polled at once.
+    #[tokio::test]
+    async fn a_viewer_takes_the_turn_a_running_finish_holds() {
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        let store: Arc<dyn Store> =
+            Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        let shutdown = CancellationToken::new();
+        let FinishTurn::Granted(finish) =
+            wait_for_finish_turn(&manager, &shutdown, std::future::pending()).await
+        else {
+            panic!("an idle node grants the finish");
+        };
+        let running_finish = async {
+            crate::subtitle_transcription::watch_speech_capacity(&manager, &finish).await;
+            drop(finish);
+        };
+        let ((), viewer) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(running_finish, manager.admit_progressive_speech(&shutdown))
+        })
+        .await
+        .expect("the finish yields to the viewer");
+        assert!(viewer.is_some(), "and the viewer has its turn");
+    }
+
+    /// A finish that waits for the node's heavy turn asks for no reader: the
+    /// job that has the turn may be paused, waiting for that same reader.
+    #[tokio::test]
+    async fn a_finish_asks_for_a_reader_only_while_the_heavy_turn_is_free() {
+        use plurx_core::store::background_jobs::{EnqueueJob, JobKind, JobPayload, JobRequest};
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        // A running job has the disk's one reader.
+        let (store, running, active) = crate::background_jobs::tests::active().await;
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("one root reader");
+        let mut payload = store
+            .background_job(&running)
+            .await
+            .expect("read")
+            .expect("job")
+            .supported_payload()
+            .expect("typed payload");
+        let JobPayload::FragmentIndexBuild { cache_key, .. } = &mut payload else {
+            panic!("the fixture is an index build");
+        };
+        *cache_key = "e".repeat(64);
+        let waiting = uuid::Uuid::new_v4().to_string();
+        let now_ms = crate::clock::clock_ms();
+        store
+            .enqueue_job(EnqueueJob {
+                id: waiting.clone(),
+                payload,
+                dedupe_key: waiting.clone(),
+                priority: 1,
+                not_before_ms: now_ms,
+                now_ms,
+                request: JobRequest {
+                    scope: "waiting-finish".into(),
+                    request_id: waiting.clone(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: waiting.clone(),
+                    target_node_id: None,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("waiting job");
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        // A group whose want is fresh is offered no more jobs to ask with.
+        let asked = || async {
+            store
+                .jobs_waiting_for_reader(
+                    JobKind::FragmentIndexBuild,
+                    "node-a",
+                    crate::clock::clock_ms(),
+                    &Default::default(),
+                )
+                .await
+                .expect("waiting jobs")
+                .is_empty()
+        };
+        assert!(!asked().await, "the job waits for the reader");
+        let turn = manager
+            .background_heavy_gate()
+            .try_acquire_owned()
+            .expect("another job has the heavy turn");
+        want_finish_reader(store.as_ref(), &manager, "node-a", &waiting).await;
+        assert!(!asked().await, "it could not use a reader yet");
+        drop(turn);
+        want_finish_reader(store.as_ref(), &manager, "node-a", &waiting).await;
+        assert!(asked().await, "now it can");
+        active.finish().await;
+    }
+
     /// The pass's finish wait, against a real heavy lane whose producer
     /// re-takes the slot with a single try between titles: the waiting
-    /// finish claims the released turn. A translation wake or viewer demand
-    /// ends the wait without leaving a reservation behind.
+    /// finish claims the released turn. The end of its slice ends the wait
+    /// without leaving a reservation behind.
     #[tokio::test]
     async fn waiting_finish_claims_the_turn_a_title_retaker_releases() {
         use plurx_core::transcode::{EncoderCaps, Pipeline};
@@ -2061,7 +2288,6 @@ mod tests {
         );
         let gate = manager.background_heavy_gate();
         let shutdown = CancellationToken::new();
-        let wake = tokio::sync::Notify::new();
 
         let title = Arc::clone(&gate)
             .try_acquire_owned()
@@ -2069,7 +2295,6 @@ mod tests {
         let mut wait = Box::pin(wait_for_finish_turn(
             &manager,
             &shutdown,
-            &wake,
             std::future::pending(),
         ));
         std::future::poll_fn(|cx| {
@@ -2094,7 +2319,6 @@ mod tests {
         let mut wait = Box::pin(wait_for_finish_turn(
             &manager,
             &shutdown,
-            &wake,
             std::future::pending(),
         ));
         std::future::poll_fn(|cx| {
@@ -2102,10 +2326,9 @@ mod tests {
             Poll::Ready(())
         })
         .await;
-        wake.notify_one();
-        assert!(matches!(wait.await, FinishTurn::Interrupted));
-        let viewer = wait_for_finish_turn(&manager, &shutdown, &wake, std::future::ready(()));
-        assert!(matches!(viewer.await, FinishTurn::Interrupted));
+        drop(wait);
+        let ended = wait_for_finish_turn(&manager, &shutdown, std::future::ready(()));
+        assert!(matches!(ended.await, FinishTurn::Interrupted));
         drop(title);
         assert!(
             Arc::clone(&gate).try_acquire_owned().is_ok(),

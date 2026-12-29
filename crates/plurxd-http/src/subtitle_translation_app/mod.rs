@@ -13,7 +13,7 @@ use plurx_core::{
 };
 use serde_json::Value;
 
-fn local_worker(state: &AppState) -> LocalWorker<'_> {
+pub(crate) fn local_worker(state: &AppState) -> LocalWorker<'_> {
     LocalWorker {
         store: &state.store,
         node_id: &state.node_id,
@@ -47,6 +47,13 @@ pub(crate) async fn worker_pass(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<bool, StoreError> {
     manager::worker_pass(&manager_inputs(state), shutdown).await
+}
+
+pub(crate) async fn finish_pass(
+    state: &AppState,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<manager::FinishPass, StoreError> {
+    manager::finish_pass(&manager_inputs(state), shutdown).await
 }
 
 pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, ApiError> {

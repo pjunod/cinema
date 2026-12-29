@@ -36,6 +36,9 @@ final class TVMeridianNavigationTests: TVNavigationTestCase {
         remote.press(.select)
         let tools = app.buttons["library:view"]
         assertFocus(tools, in: app, context: "Changed source realizes its visible tools instead of a stale category opener")
+        // Focus could pass through the tools on its way to the first title.
+        sleep(2)
+        assertFocus(tools, in: app, context: "Focus stays on the tools once the changed source has loaded", timeout: 1)
         XCTAssertTrue(app.staticTexts["library-loaded-summary"].exists)
         reachForSetup(opener, in: app, limit: 8)
         remote.press(.select)

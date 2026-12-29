@@ -46,6 +46,7 @@ import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.Decision
 import tv.plurx.app.data.ClusterFailover
 import tv.plurx.app.data.ClusterNode
+import tv.plurx.app.data.chosenServerName
 import tv.plurx.app.data.DiscoveredCluster
 import tv.plurx.app.data.DiscoveredServer
 import tv.plurx.app.data.Features
@@ -135,6 +136,12 @@ data class HomeState(
     val binging: BingeHome? = null,
     val loading: Boolean = true,
     val error: String? = null,
+    /**
+     * Whether what is in progress and newly added has been answered once.
+     * Libraries land first and end [loading]; a page led by the title in
+     * progress has to know it does not have its subject yet.
+     */
+    val hubsLanded: Boolean = false,
 ) {
     /** Anything worth painting. A spinner over real content is a regression. */
     val hasContent: Boolean
@@ -320,6 +327,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** One dashboard load at a time — a refresh replaces the one in flight. */
     private var homeJob: Job? = null
+    /** A return to Home that waits its turn ([refreshHome]). */
+    private var homeReturn: Job? = null
+    private var homeAskedAt: Long? = null
     private var featuresJob: Job? = null
 
     private val originMoves = Session.observeOriginMoves {
@@ -499,7 +509,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val name = if (node == null) clusterTitle(cluster) else nodeLabel(cluster, node)
                     throw IOException("Couldn't reach $name")
                 }
-                connectToOrigin(address, expected, node?.let { nodeLabel(cluster, it) })
+                connectToOrigin(address, expected, node?.let { nodeLabel(cluster, it) }, clusterTitle(cluster))
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -528,8 +538,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clusterTitle(cluster: DiscoveredCluster): String =
-        cluster.clusterId?.let { _clusterFacts.value[it] }?.name?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cluster.fallbackTitle
+        cluster.title(cluster.clusterId?.let { _clusterFacts.value[it] }?.name)
 
     /** The cluster's own label for a node, when an earlier sign-in learned one
      *  for its address, before its discovered name. */
@@ -751,6 +760,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * refresh leaves the previous content up with an error beside it.
      */
     fun loadHome() {
+        homeReturn?.cancel()
+        homeAskedAt = SystemClock.elapsedRealtime()
         loadFeatures()
         homeJob?.cancel()
         _home.value = _home.value.copy(loading = true, error = null)
@@ -766,9 +777,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     // The Binging rail, the same way: a failure is no rail.
                     launch { refreshBinging() }
-                    // The reader's lists never cost Home its load.
-                    val watchlist = async { catchingUnlessCancelled { api().list("watchlist").items }.getOrDefault(emptyList()) }
-                    val favorites = async { catchingUnlessCancelled { api().list("favorite").items }.getOrDefault(emptyList()) }
+                    // The reader's lists never cost Home its load, and a list
+                    // that does not answer keeps the row it had.
+                    val watchlist = async { catchingUnlessCancelled { api().list("watchlist").items }.getOrNull() }
+                    val favorites = async { catchingUnlessCancelled { api().list("favorite").items }.getOrNull() }
                     val libraries = async { api().libraries() }
                     val libs = libraries.await()
                     _home.value = _home.value.copy(libraries = libs, loading = false)
@@ -781,7 +793,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             }.getOrNull()
                         }
                     }
-                    _home.value = _home.value.copy(hubs = hubs.await(), watchlist = watchlist.await(), favorites = favorites.await(), loading = false)
+                    // Every answer first: a row that lands while these are awaited must not be written over.
+                    val landed = hubs.await()
+                    val watching = watchlist.await()
+                    val liked = favorites.await()
+                    _home.value = _home.value.copy(
+                        hubs = landed, hubsLanded = true, loading = false,
+                        watchlist = watching ?: _home.value.watchlist,
+                        favorites = liked ?: _home.value.favorites,
+                    )
                     previews.forEach { (id, preview) ->
                         val page = preview.await()
                         _home.value = _home.value.copy(
@@ -803,6 +823,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _home.value = _home.value.copy(loading = false, error = e.message ?: "Failed to load")
                 }
             }
+        }
+    }
+
+    /**
+     * Home is on screen again. One load asks for eight things and every
+     * library's newest, so they are at least [HOME_REFRESH_MS] apart: a return
+     * sooner than that is answered once, when the time is over. It is not
+     * dropped, because what changed may have changed since the last one.
+     */
+    fun refreshHome() {
+        val wait = homeAskedAt?.let { it + HOME_REFRESH_MS - SystemClock.elapsedRealtime() } ?: 0
+        if (wait <= 0) return loadHome()
+        if (homeReturn?.isActive == true) return
+        val signedIn = Session.token
+        homeReturn = viewModelScope.launch {
+            delay(wait)
+            homeReturn = null
+            if (Session.token == signedIn) loadHome()
         }
     }
 
@@ -1610,12 +1648,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun episodePlayback(episode: Item): EpisodePlaybackTarget? = playableEpisode(listOf(episode))
 
     /** Home delegates to the same series/file/resume selectors as the detail screen. */
-    internal suspend fun homePlayback(itemId: Long): PlaybackTarget? {
+    /** [startOver] plays from the beginning whatever the watch position is. */
+    internal suspend fun homePlayback(itemId: Long, startOver: Boolean = false): PlaybackTarget? {
         val detail = itemDetail(itemId)
         seriesPlayback(detail)?.let { return it.playback }
         val item = detail.item
         if (!item.isPlayable) return null
-        val position = item.watch?.position_ms ?: 0L
+        val position = if (startOver) 0L else item.watch?.position_ms ?: 0L
         val file = playbackFile(item, detail.files, position) ?: return null
         val start = resumableStartMs(position, file.duration_ms ?: item.runtime_ms)
         return PlaybackTarget(item.id, file.id, if (item.isAudiobook) audiobookLocalPosition(start, file.part_offset_ms) else start)
@@ -1747,7 +1786,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { reportProgress(itemId, positionMs, durationMs, method) }
     }
 
-    private suspend fun connectToOrigin(normalized: String, expecting: String? = null, pinLabel: String? = null) {
+    /** [title] is what the picker called this server, for one that reports no chosen name. */
+    private suspend fun connectToOrigin(
+        normalized: String,
+        expecting: String? = null,
+        pinLabel: String? = null,
+        title: String? = null,
+    ) {
         signIns.advance()
         invalidateLibraryPager()
         // In memory and on disk, the token travels with the origin: this
@@ -1763,6 +1808,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         origin = normalized
         api = candidate
         adoptServerFacts(info)
+        serverName = serverName ?: title
         serverHostname = null
         if (identityOrigin.isEmpty() || !sameCluster(serverInstanceId, info.instance_id)) identityOrigin = normalized
         serverInstanceId = info.instance_id
@@ -1803,7 +1849,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun adoptServerFacts(info: Server) {
-        serverName = info.name
+        serverName = chosenServerName(info.name)
         Session.displayModeMatch = info.display_mode_match
         Session.displayAwareAuto = info.playback_display_aware_auto
         Session.autoAbr = info.playback_auto_abr
@@ -1885,7 +1931,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (known != info.instance_id) invalidateLibraryPager()
                 serverInstanceId = info.instance_id
                 adoptServerFacts(info)
-                serverName = node?.display_name ?: info.name
+                serverName = chosenServerName(node?.display_name) ?: serverName
                 serverHostname = node?.hostname
                 Session.configureCluster(info.instance_id, identityOrigin)
                 settings.saveServerIdentity(expectedOrigin, info.instance_id, expectedOrigin = expectedOrigin)
@@ -1941,6 +1987,9 @@ internal fun acceptHlsSessionPresentation(started: HlsStart): HlsStart = started
  * already on screen: its last node, the saved list, then this network.
  */
 private const val LAUNCH_VALIDATION_TIMEOUT_MS = 60_000L
+
+/** Long enough that stepping in and out of titles is one load, short enough to go unnoticed after a player. */
+internal const val HOME_REFRESH_MS = 5_000L
 
 /** Apply a capability response only to the authenticated profile that fetched it. */
 internal suspend fun refreshAuthenticatedServerInfo(

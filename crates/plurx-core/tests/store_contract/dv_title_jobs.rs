@@ -4780,7 +4780,7 @@ async fn a_title_stranded_on_a_same_generation_digest_returns_after_an_advance()
                 .attach_dv_title_viewer(viewer(1, 1_001))
                 .await
                 .expect("same-generation viewer"),
-            "{backend}: a viewer never rotates another scanner's binding"
+            "{backend}: a viewer never rotates a same-generation binding"
         );
         assert_eq!(
             store
@@ -4823,6 +4823,203 @@ async fn a_title_stranded_on_a_same_generation_digest_returns_after_an_advance()
             "{backend}: the previous scanner's job is not reused"
         );
         assert_eq!(title.scanner_digest.as_deref(), Some(installed.as_str()));
+    })
+    .await;
+}
+
+/// After a scanner advance, watching a title still bound to the predecessor
+/// moves it to the installed scanner and queues its scan at once, instead of
+/// leaving the viewer without priority until maintenance reaches the title.
+/// The worker's own rule holds: only a higher generation rebinds, never over
+/// another live viewer, and only for a recipe that still needs measuring.
+#[tokio::test]
+async fn a_viewer_rebinds_a_title_left_on_a_predecessor_scanner() {
+    for_each_backend(|store, backend| async move {
+        let previous = "a".repeat(64);
+        let installed = "c".repeat(64);
+        let file = seed_playback(&store, "title-viewer-rebind").await;
+        let stranded = bound(&store, file.id, &previous).await;
+        let EnqueueOutcome::Accepted {
+            job_id: old_job, ..
+        } = enqueue(&store, &stranded, &previous, 1_000).await
+        else {
+            panic!("the predecessor's work must enqueue");
+        };
+        let recipe = playback_recipe(&stranded);
+        let viewer = |name: &str, scanner: &str, generation, now| TitleViewerRequest {
+            file_id: file.id,
+            viewer: name.into(),
+            request: recipe.clone(),
+            scanner_digest: scanner.to_owned(),
+            scanner_generation: generation,
+            deadline_ms: now + 60_000,
+            now_ms: now,
+        };
+        // Binding the predecessor to its own revision answers only while the
+        // title is still its: a probe that changes nothing.
+        let still_bound = |now| {
+            let (store, previous) = (store.clone(), previous.clone());
+            async move {
+                store
+                    .bind_dv_title_demand(stranded.probe_revision, &previous, 1, now)
+                    .await
+                    .expect("predecessor binding")
+                    == Some(stranded.probe_revision)
+            }
+        };
+
+        assert!(!store
+            .attach_dv_title_viewer(viewer("new", &installed, 2, 1_001))
+            .await
+            .expect("unregistered recipe"));
+        assert!(
+            still_bound(1_002).await,
+            "{backend}: a viewer with nothing to measure rotates nothing"
+        );
+        assert!(store
+            .request_dv_fel_variant(file.id, &recipe)
+            .await
+            .expect("register the viewer's recipe"));
+        assert!(!store
+            .attach_dv_title_viewer(viewer("new", &installed, 1, 1_003))
+            .await
+            .expect("same generation"));
+        assert!(
+            still_bound(1_004).await,
+            "{backend}: the same generation never replaces a scanner"
+        );
+
+        assert!(store
+            .attach_dv_title_viewer(viewer("old", &previous, 1, 1_005))
+            .await
+            .expect("viewer of the predecessor"));
+        assert!(!store
+            .attach_dv_title_viewer(viewer("new", &installed, 2, 1_006))
+            .await
+            .expect("another viewer waits"));
+        assert!(
+            still_bound(1_007).await,
+            "{backend}: a live viewer keeps the scan it waits on"
+        );
+
+        // The other viewer stopped renewing.
+        assert!(
+            store
+                .attach_dv_title_viewer(viewer("new", &installed, 2, 61_006))
+                .await
+                .expect("rebind"),
+            "{backend}: the viewer moves the title to its newer scanner"
+        );
+        let live = store
+            .dv_title_playback_demands(0, 61_007, Some(file.id))
+            .await
+            .expect("live viewer demand");
+        assert_eq!(live.len(), 1, "{backend}");
+        assert_eq!(live[0].scanner_digest.as_deref(), Some(installed.as_str()));
+        assert_eq!(live[0].scanner_generation, 2, "{backend}");
+        assert_ne!(live[0].probe_revision, stranded.probe_revision, "{backend}");
+        assert_eq!(live[0].playback_recipes, vec![recipe.identity.clone()]);
+        let job = live[0].queued_job_id.clone().expect("fresh scan");
+        assert_ne!(job, old_job, "{backend}: the old scan is not reused");
+        assert_eq!(
+            store
+                .background_job(&old_job)
+                .await
+                .expect("old scan")
+                .expect("old scan is kept")
+                .state,
+            plurx_core::store::background_jobs::JobState::Cancelled,
+            "{backend}: the predecessor's scan ends with its binding"
+        );
+
+        assert!(
+            !store
+                .attach_dv_title_viewer(viewer("old", &previous, 1, 61_008))
+                .await
+                .expect("predecessor viewer"),
+            "{backend}: an older scanner never takes the title back"
+        );
+        assert!(store
+            .attach_dv_title_viewer(viewer("new", &installed, 2, 61_009))
+            .await
+            .expect("renewal"));
+        let renewed = store
+            .dv_title_playback_demands(0, 61_010, Some(file.id))
+            .await
+            .expect("renewed demand");
+        assert_eq!(renewed[0].probe_revision, live[0].probe_revision);
+        assert_eq!(
+            renewed[0].queued_job_id.as_deref(),
+            Some(job.as_str()),
+            "{backend}: a renewal joins the same scan"
+        );
+    })
+    .await;
+}
+
+/// A scan that failed under the predecessor scanner says nothing about the
+/// installed one: the same viewer may still move the title and wait again.
+#[tokio::test]
+async fn a_predecessors_failed_scan_does_not_stop_its_viewer_rebinding() {
+    for_each_backend(|store, backend| async move {
+        let previous = "a".repeat(64);
+        let installed = "c".repeat(64);
+        let file = seed_playback(&store, "title-viewer-rebind-failed").await;
+        let title = bound(&store, file.id, &previous).await;
+        let recipe = playback_recipe(&title);
+        assert!(store
+            .request_dv_fel_variant(file.id, &recipe)
+            .await
+            .expect("register"));
+        let viewer = |scanner: &str, generation, now| TitleViewerRequest {
+            file_id: file.id,
+            viewer: "viewer".into(),
+            request: recipe.clone(),
+            scanner_digest: scanner.to_owned(),
+            scanner_generation: generation,
+            deadline_ms: now + 60_000,
+            now_ms: now,
+        };
+        assert!(store
+            .attach_dv_title_viewer(viewer(&previous, 1, 1_000))
+            .await
+            .expect("first wait"));
+        let first = store
+            .dv_title_playback_demands(0, 1_001, Some(file.id))
+            .await
+            .expect("live")[0]
+            .queued_job_id
+            .clone()
+            .expect("queued scan");
+        let job = claim(&store, &first, 1_002).await;
+        assert!(store
+            .settle_job(SettleJob {
+                token: job.token.expect("owner"),
+                now_ms: 1_003,
+                settlement: JobSettlement::Stop {
+                    error_code: "unmeasurable".into()
+                }
+            })
+            .await
+            .expect("scan fails"));
+        assert!(!store
+            .attach_dv_title_viewer(viewer(&previous, 1, 1_004))
+            .await
+            .expect("the generation that failed stays settled"));
+        assert!(
+            store
+                .attach_dv_title_viewer(viewer(&installed, 2, 1_005))
+                .await
+                .expect("installed scanner"),
+            "{backend}"
+        );
+        let live = store
+            .dv_title_playback_demands(0, 1_006, Some(file.id))
+            .await
+            .expect("live again");
+        assert_eq!(live.len(), 1, "{backend}");
+        assert_ne!(live[0].queued_job_id.as_deref(), Some(first.as_str()));
+        assert_eq!(live[0].scanner_digest.as_deref(), Some(installed.as_str()));
     })
     .await;
 }

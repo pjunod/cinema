@@ -720,10 +720,15 @@ impl LocalDirectNode {
         }
     }
 
-    /// Open the file as a direct-play route does, then let it settle.
-    async fn play(&self) {
-        let manager = &self.state.transcode;
-        let opened = manager
+    /// Open the file as a direct-play route does.
+    async fn try_open(
+        &self,
+    ) -> Result<
+        crate::transcode::local_direct::LocalDirectOpen,
+        crate::transcode::local_direct::LocalDirectFailure,
+    > {
+        self.state
+            .transcode
             .open_local_direct(
                 self.state.resource_runtime.as_ref(),
                 plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding::Local {
@@ -733,6 +738,14 @@ impl LocalDirectNode {
                 &self.file,
                 Instant::now() + Duration::from_secs(25),
             )
+            .await
+    }
+
+    /// Open the file, then let it settle.
+    async fn play(&self) {
+        let manager = &self.state.transcode;
+        let opened = self
+            .try_open()
             .await
             .unwrap_or_else(|error| panic!("local direct open refused: {error:?}"));
         assert_eq!(opened.length, self.file.size as u64);
@@ -751,10 +764,14 @@ impl LocalDirectNode {
         })
         .await
         .expect("the direct play settles");
+        self.assert_no_charge();
+    }
+
+    fn assert_no_charge(&self) {
         assert_eq!(
             self.runtime.accounting().expect("ledger accounting").used,
             plurx_core::adaptive_resources::ResourceVector::default(),
-            "the settled play leaves no charge behind"
+            "a settled play leaves no charge behind"
         );
     }
 }
@@ -843,6 +860,61 @@ async fn a_direct_play_samples_capacity_again_when_the_first_sample_expires() {
     node.play().await;
 }
 
+/// A direct play with the daemon's maintenance loop running but never ticking
+/// after its first tick, so whatever frees an owner slot is a wakeup.
+struct TicklessDirectPlay {
+    node: LocalDirectNode,
+    reaper: tokio::task::JoinHandle<()>,
+}
+
+impl TicklessDirectPlay {
+    async fn start() -> Self {
+        let node = LocalDirectNode::open().await;
+        // The loop's immediate first tick calls back after it has reconciled
+        // the slots, so every slot freed later is freed by a wakeup.
+        let ticked = Arc::new(tokio::sync::Notify::new());
+        let reaper = tokio::spawn(
+            Arc::clone(&node.state.transcode).fixture_reap_loop_without_ticks({
+                let ticked = Arc::clone(&ticked);
+                Box::new(move || ticked.notify_one())
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(60), ticked.notified())
+            .await
+            .expect("the reap loop finishes its first pass");
+        Self { node, reaper }
+    }
+
+    fn custody(&self) -> (usize, usize) {
+        self.node.state.transcode.fixture_local_direct_custody()
+    }
+
+    async fn released(&self, what: String) {
+        // No tick can free a slot here, so this bound is only a hang guard: a
+        // settle writes the durable ledger, and a stalled host can hold one
+        // write for many seconds.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.custody() != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{what} still held 60 s after finishing: (active, settling) = {:?}; \
+                 no wakeup freed it",
+                self.custody()
+            )
+        });
+    }
+
+    async fn finish(self) {
+        self.reaper.abort();
+        let _ = self.reaper.await;
+        self.node.assert_no_charge();
+    }
+}
+
 /// A direct play is a run of range requests, each holding one of 64 owner
 /// slots until the manager reconciles it. Slots were reconciled only on the
 /// 15-second maintenance tick (two ticks to free one), so a player asking
@@ -853,158 +925,89 @@ async fn a_direct_play_samples_capacity_again_when_the_first_sample_expires() {
 /// one after another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finished_direct_ranges_free_their_owner_slots_without_waiting_for_the_tick() {
-    use plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBinding;
-    use plurx_core::adaptive_resources::ResourceVector;
-    use plurx_core::domain::MediaFile;
     const SLOTS: usize = 64;
-
-    let node = crate::test_runtime::RealRuntime::open().await;
-    let runtime = node.handle();
-    let root = crate::test_tempdir().expect("direct play root");
-    let path = root.path().join("direct-play.bin");
-    std::fs::write(&path, vec![0x5a_u8; 256 * 1024]).expect("direct play source");
-    let metadata = std::fs::metadata(&path).expect("direct play metadata");
-    let file = MediaFile {
-        audio_equivalence: Vec::new(),
-        downloaded_subtitles: Vec::new(),
-        id: 1,
-        item_id: 1,
-        path,
-        size: metadata.len() as i64,
-        mtime: metadata
-            .modified()
-            .expect("mtime")
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("unix mtime")
-            .as_secs() as i64,
-        duration_ms: None,
-        container: None,
-        video_codec: None,
-        video_codec_tag: None,
-        field_order: None,
-        video_profile: None,
-        width: None,
-        height: None,
-        bit_depth: None,
-        hdr: None,
-        hdr_format: None,
-        max_cll: None,
-        max_fall: None,
-        mastering_max_luminance: None,
-        luminance_source: None,
-        hdr10plus_authored: None,
-        bitrate: None,
-        audio_streams: vec![],
-        subtitle_streams: vec![],
-        scanned_at: 1,
-        audio_offset_ms: 0,
-        probed: true,
-        dolby_vision: Default::default(),
-    };
-    let store: Arc<dyn plurx_core::store::Store> =
-        Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("direct play store"));
-    let state = crate::test_state::new_with_runtime(
-        "test".into(),
-        store,
-        crate::dirs::Dirs {
-            artwork: root.path().join("artwork"),
-            transcode: root.path().join("transcode"),
-            cache: root.path().join("cache"),
-            subs: root.path().join("subs"),
-            runtime_cache: root.path().join("runtime"),
-            renditions: root.path().join("renditions"),
-        },
-        "test-node".into(),
-        Default::default(),
-        Default::default(),
-        Arc::new(crate::logbuf::LogBuffer::new(64)),
-        Some(Arc::clone(&runtime)),
-    );
-    let manager = Arc::clone(&state.transcode);
-    // The loop's immediate first tick calls back after it has reconciled the
-    // slots, so every slot freed below is freed by a wakeup and not by a tick.
-    let ticked = Arc::new(tokio::sync::Notify::new());
-    let reaper = tokio::spawn(Arc::clone(&manager).fixture_reap_loop_without_ticks({
-        let ticked = Arc::clone(&ticked);
-        Box::new(move || ticked.notify_one())
-    }));
-    tokio::time::timeout(Duration::from_secs(60), ticked.notified())
-        .await
-        .expect("the reap loop finishes its first pass");
-
-    let open = || {
-        manager.open_local_direct(
-            state.resource_runtime.as_ref(),
-            DirectSourceBinding::Local {
-                authenticated_user_id: 7,
-                file_id: file.id,
-            },
-            &file,
-            Instant::now() + Duration::from_secs(25),
-        )
-    };
-    let released = |what: String| {
-        let manager = Arc::clone(&manager);
-        async move {
-            // No tick can free a slot here, so this bound is only a hang
-            // guard: a settle writes the durable ledger, and a stalled host
-            // can hold one write for many seconds.
-            tokio::time::timeout(Duration::from_secs(60), async {
-                while manager.fixture_local_direct_custody() != (0, 0) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "{what} still held 60 s after finishing: (active, settling) = {:?}; \
-                     no wakeup freed it",
-                    manager.fixture_local_direct_custody()
-                )
-            });
-        }
-    };
+    let play = TicklessDirectPlay::start().await;
 
     // Every slot held at once: the next range is refused, as seen live.
     let mut held = Vec::with_capacity(SLOTS);
     for range in 0..SLOTS {
-        match open().await {
+        match play.node.try_open().await {
             Ok(opened) => held.push(opened),
             Err(error) => panic!("held range {range} refused: {error:?}"),
         }
     }
-    assert_eq!(manager.fixture_local_direct_custody(), (SLOTS, 0));
-    assert!(open().await.is_err(), "a 65th concurrent range has no slot");
+    assert_eq!(play.custody(), (SLOTS, 0));
+    assert!(
+        play.node.try_open().await.is_err(),
+        "a 65th concurrent range has no slot"
+    );
 
     // They finish, and every slot comes back without a tick.
     drop(held);
-    released(format!("one of {SLOTS} finished ranges")).await;
+    play.released(format!("one of {SLOTS} finished ranges"))
+        .await;
 
     // A player's run of back-to-back ranges, more than there are slots.
     for range in 0..SLOTS + 8 {
-        match open().await {
+        match play.node.try_open().await {
             Ok(opened) => drop(opened),
             Err(error) => panic!("range {range} refused: {error:?}"),
         }
-        released(format!("range {range}")).await;
+        play.released(format!("range {range}")).await;
     }
 
     // A real player does not wait for that. Its next range lands a few
     // milliseconds after the last one ended, while the shared read domain is
     // still settling, and has to open all the same.
     for range in 0..200_u64 {
-        match open().await {
+        match play.node.try_open().await {
             Ok(opened) => drop(opened),
             Err(error) => panic!("range {range}, soon after the last, refused: {error:?}"),
         }
         tokio::time::sleep(Duration::from_millis(range % 20)).await;
     }
-    released("the last of the player's ranges".into()).await;
-    reaper.abort();
-    let _ = reaper.await;
+    play.released("the last of the player's ranges".into())
+        .await;
+    play.finish().await;
+}
+
+/// The wakeup that frees a slot must come after Tokio has marked the slot's
+/// task finished. Sent by the task itself it came before, and a host that
+/// took the task's thread away in between let the reap loop, awake on another
+/// worker, spend the wakeup on a task it could not join yet: the slot stayed
+/// held until the 15-second tick. Each task here is held at that point, with
+/// its worker's queue handed to another thread, for several times as long as
+/// the loop used to keep looking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_direct_range_task_that_returns_slowly_still_frees_its_owner_slot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let play = TicklessDirectPlay::start().await;
+    let returns = Arc::new(AtomicUsize::new(0));
+    let returning = {
+        let returns = Arc::clone(&returns);
+        move || {
+            returns.fetch_add(1, Ordering::SeqCst);
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(500)));
+        }
+    };
+    *play
+        .node
+        .state
+        .transcode
+        .test_hooks()
+        .local_direct_task_returning
+        .lock()
+        .expect("returning hook") = Some(Arc::new(returning));
+    match play.node.try_open().await {
+        Ok(opened) => drop(opened),
+        Err(error) => panic!("range refused: {error:?}"),
+    }
+    play.released("a range whose tasks return slowly".into())
+        .await;
     assert_eq!(
-        runtime.accounting().expect("ledger accounting").used,
-        ResourceVector::default(),
-        "every settled range leaves no charge behind"
+        returns.load(Ordering::SeqCst),
+        2,
+        "the original worker and its settle were each held once"
     );
+    play.finish().await;
 }

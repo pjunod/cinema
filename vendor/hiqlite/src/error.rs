@@ -97,6 +97,11 @@ pub enum Error {
     /// known rather than ambiguous.
     #[error("RequestNotDispatched: {0}")]
     RequestNotDispatched(Cow<'static, str>),
+    /// This node's own storage or memory failed while it applied a committed
+    /// entry. The state machine holds the entry and never returns this to a
+    /// client. Last in the enum: the variants before it are a wire format.
+    #[error("LocalStorage: {message}")]
+    LocalStorage { message: String, rebuild: bool },
 }
 
 impl Error {
@@ -174,6 +179,7 @@ impl IntoResponse for Error {
             Error::WAL(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::WebSocket(_) => StatusCode::BAD_REQUEST,
             Error::RequestNotDispatched(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Error::LocalStorage { .. } => StatusCode::SERVICE_UNAVAILABLE,
         };
 
         (status, Json(self)).into_response()

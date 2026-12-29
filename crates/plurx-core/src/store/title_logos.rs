@@ -59,6 +59,12 @@ pub(crate) const CURRENT: &str = "SELECT logo.filename FROM title_logos_r1 logo 
      JOIN items i ON i.id = logo.item_id AND i.tmdb_id = logo.tmdb_id \
      WHERE logo.item_id = $1 AND logo.filename IS NOT NULL";
 
+/// [`CURRENT`] for a JSON array of item ids, for a page that shows many.
+pub(crate) const CURRENT_FOR_ITEMS: &str = "SELECT logo.item_id, logo.filename \
+     FROM title_logos_r1 logo \
+     JOIN items i ON i.id = logo.item_id AND i.tmdb_id = logo.tmdb_id \
+     WHERE logo.item_id IN (SELECT value FROM json_each($1)) AND logo.filename IS NOT NULL";
+
 /// Matched movies and shows never asked about under their current TMDB id,
 /// newest first, then those whose retry is due. An item still waiting for its
 /// first enrichment is left until then, since that may yet correct its id.

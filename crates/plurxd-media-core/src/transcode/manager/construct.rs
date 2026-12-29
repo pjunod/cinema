@@ -78,6 +78,10 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         TranscodeManager::admit_background_progressive_speech_queued(self, cancel).await
     }
 
+    fn heavy_turn_is_free(&self) -> bool {
+        self.fragment_worker_may_start()
+    }
+
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         TranscodeManager::speech_capacity_observation(self).await
     }
@@ -1807,12 +1811,14 @@ impl TranscodeManager {
     /// a producer that re-takes the slot at each title boundary, so the finish
     /// queues for the next safe heavy turn as other queued maintenance does.
     /// Awaiting the turn holds no CPU reservation; live and offline demand
-    /// still win, both before queueing and when the turn is granted.
+    /// still win, both before queueing and when the turn is granted. So does
+    /// a watched text translation, whose later slices only try the slot once.
     pub(crate) async fn admit_background_progressive_speech_queued(
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission> {
         if self.admissions.live_is_waiting()
+            || self.viewer_text_recent()
             || self
                 .offline_waiting
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1824,7 +1830,7 @@ impl TranscodeManager {
             () = cancel.cancelled() => return None,
             permit = self.queued_maintenance_turn() => permit?,
         };
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.viewer_text_recent() {
             return None;
         }
         self.admit_speech_with_heavy(heavy, 4).await
@@ -1969,7 +1975,6 @@ impl TranscodeManager {
     }
 
     /// A watched text translation asked for a slice within the last minute.
-    #[cfg(unix)]
     fn viewer_text_recent(&self) -> bool {
         self.viewer_text_asked
             .borrow()
@@ -2539,7 +2544,12 @@ impl TranscodeManager {
             && self.pretranscode_publication_yield_reason().is_none()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        test,
+        feature = "test-support"
+    ))]
     pub fn pause_background_for_upgrade(&self) -> crate::admission::BackgroundPause {
         self.admissions.pause_background_for_upgrade()
     }

@@ -1975,28 +1975,43 @@ async fn restored_join_admission_fixture() {
 }
 
 #[cfg(feature = "hiqlite-store")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     use axum::routing::post;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    const TIMEOUT: Duration = Duration::from_millis(50);
+    // Only the accepted request moves the clock, so the client cannot time out
+    // before the coordinator has the request, however slow the machine is.
+    let _clock_held = crate::occupy_blocking_thread();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("join mock listener");
     let address = listener.local_addr().expect("join mock address");
+    let received = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::clone(&received);
     tokio::spawn(async move {
         let app = axum::Router::new().route(
             "/join",
-            post(|| async { std::future::pending::<axum::http::StatusCode>().await }),
+            post(move || async move {
+                requests.fetch_add(1, Ordering::Relaxed);
+                tokio::time::advance(TIMEOUT).await;
+                std::future::pending::<axum::http::StatusCode>().await
+            }),
         );
         let _ = axum::serve(listener, app).await;
     });
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(50))
-        .timeout(Duration::from_millis(50))
+        .connect_timeout(TIMEOUT)
+        .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("bounded test client");
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
 
     let error = post_join_url(
         &client,
@@ -2009,7 +2024,12 @@ async fn an_accepted_join_that_never_answers_is_reported_as_ambiguous() {
     assert!(matches!(error, StoreError::Migration(_)));
     assert!(error.to_string().contains("join_request_ambiguous"));
     assert!(error.to_string().contains("re-run the same staged join"));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(started.elapsed(), TIMEOUT);
+    assert_eq!(
+        received.load(Ordering::Relaxed),
+        1,
+        "an accepted join is never sent twice"
+    );
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -3109,6 +3129,99 @@ fn readdress_leaves_a_missing_state_machine_after_a_crash_to_hiqlite() {
             .exists()
             && !activated.path().join(HIQLITE_INCOMING_DIRNAME).exists(),
         "a missing state machine was rebuilt as a sole voter"
+    );
+}
+
+/// A sole voter keeps its database after a crash, because that image is whole.
+/// One Hiqlite marked as damaged or half-applied is not: the snapshot and the
+/// log repair it, so they must survive and the image must not be adopted.
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn readdress_leaves_a_condemned_state_machine_to_hiqlite() {
+    let dir = tempfile::tempdir().expect("port probe dir");
+    let config_probe = membership_test_config(dir.path());
+    let local = ClusterPeer {
+        raft_id: 1,
+        raft_address: format!("127.0.0.1:{}", config_probe.cluster.raft_bind.port()),
+        api_address: format!("127.0.0.1:{}", config_probe.cluster.api_bind.port()),
+    };
+    let membership = LocalMembership {
+        version: 1,
+        cluster_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+        node_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+        raft_id: 1,
+        local: local.clone(),
+        bootstrap: vec![local],
+        join_token_digest: None,
+        role: ClusterRole::Voter,
+    };
+    let activated = activated_dir_for_readdress(&membership);
+    let state_machine = activated
+        .path()
+        .join(HIQLITE_ACTIVE_DIRNAME)
+        .join("state_machine");
+    std::fs::create_dir_all(state_machine.join("snapshots")).expect("snapshots dir");
+    std::fs::create_dir_all(state_machine.join("db")).expect("database dir");
+    let database = state_machine.join("db").join(HIQLITE_DATABASE_FILENAME);
+    let connection = Connection::open(&database).expect("database");
+    connection
+        .execute_batch(
+            "CREATE TABLE cluster_nodes (raft_id INTEGER, removed_at INTEGER);
+             CREATE TABLE _metadata (key TEXT, data BLOB);",
+        )
+        .expect("state machine without peers");
+    drop(connection);
+    let telemetry = activated
+        .path()
+        .join(HIQLITE_ACTIVE_DIRNAME)
+        .join("telemetry.db");
+    Connection::open(telemetry)
+        .expect("telemetry")
+        .execute_batch("CREATE TABLE samples (at INTEGER)")
+        .expect("telemetry schema");
+    let snapshot_id = "01a2906f-54c2-7732-9457-698584ae5a45";
+    let snapshot = state_machine.join("snapshots").join(snapshot_id);
+    Connection::open(&snapshot)
+        .expect("local snapshot")
+        .execute_batch(
+            "CREATE TABLE _metadata (key TEXT, data BLOB);
+             INSERT INTO _metadata VALUES ('meta', x'00');",
+        )
+        .expect("snapshot metadata");
+    std::fs::write(state_machine.join("snapshots").join("current"), snapshot_id)
+        .expect("current snapshot pointer");
+    std::fs::write(state_machine.join("lock"), []).expect("lock");
+    std::fs::write(state_machine.join("lock.rebuild"), []).expect("rebuild mark");
+
+    let mut config = membership_test_config(activated.path());
+    config.cluster.advertise_host = "127.0.0.1".to_owned();
+    config.cluster.raft_bind = config_probe.cluster.raft_bind;
+    config.cluster.api_bind = config_probe.cluster.api_bind;
+    readdress_single_voter_if_needed(&config).expect("recovery is left to Hiqlite");
+    for kept in ["lock", "lock.rebuild", "snapshots/current"] {
+        assert!(state_machine.join(kept).exists(), "{kept} was discarded");
+    }
+    assert!(
+        !activated
+            .path()
+            .join(HIQLITE_READDRESS_BACKUP_DIRNAME)
+            .exists()
+            && !activated.path().join(HIQLITE_INCOMING_DIRNAME).exists(),
+        "a condemned image was adopted"
+    );
+
+    config.cluster.advertise_host = "192.0.2.10".to_owned();
+    let message = readdress_single_voter_if_needed(&config)
+        .expect_err("the rebuild comes before an address change")
+        .to_string();
+    assert!(message.contains("must be rebuilt first"), "{message}");
+
+    let active = activated.path().join(HIQLITE_ACTIVE_DIRNAME);
+    assert!(has_intact_state_machine_snapshot(&active).expect("intact snapshot"));
+    std::fs::write(&snapshot, b"image").expect("damage the snapshot");
+    assert!(
+        !has_intact_state_machine_snapshot(&active).expect("damaged snapshot"),
+        "the only database would be given up for a snapshot that cannot be restored"
     );
 }
 

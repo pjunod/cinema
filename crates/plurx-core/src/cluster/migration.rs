@@ -323,6 +323,12 @@ impl SelectedStore {
         )
     }
 
+    /// Keep the installation locked until this process exits, even after this
+    /// store is shut down and dropped. For the daemon only.
+    pub fn retain_daemon_lock_until_process_exit(&self) -> Result<(), StoreError> {
+        crate::storage::native::retain_lock_until_process_exit(&self._daemon_lock)
+    }
+
     /// Read-only watch-state replication projection for the server API.
     #[must_use]
     pub fn replication_monitor(&self) -> status::ReplicationMonitor {
@@ -1834,6 +1840,12 @@ fn install_default_crypto_provider() {
 /// A node with peers is left to Hiqlite, whose catch-up from the leader is the
 /// correct recovery there and does not fork membership.
 ///
+/// **Condemned state machine.** Hiqlite marks a database it found damaged, or
+/// left with half of an entry applied, beside its lock file. Preserving that
+/// image would keep the damage and discard the snapshot and log that repair
+/// it, so with an intact local snapshot recovery is left to Hiqlite here too.
+/// Without one, the image is the only copy of the activated data and is preserved.
+///
 /// **Missing state machine.** If the database is already gone (auto-heal
 /// deleted it and a crash landed before the rebuild wrote it back), there is
 /// nothing to preserve and the peer count is unknown. With the address
@@ -1875,6 +1887,30 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     };
     if !address_changed && !ungraceful_shutdown {
         return Ok(());
+    }
+
+    if ungraceful_shutdown && path_exists(&active.join("state_machine").join("lock.rebuild"))? {
+        if has_intact_state_machine_snapshot(&active)? {
+            if address_changed {
+                return Err(StoreError::Migration(
+                    "cluster.advertise_host changed, but this node's database is damaged or \
+                     half-applied and must be rebuilt first; start once with the previous \
+                     advertise_host (or without one, if none was set), then change the address"
+                        .to_owned(),
+                ));
+            }
+            tracing::warn!(
+                "this node's database is damaged or half-applied; Hiqlite rebuilds it from the \
+                 latest local snapshot and the local Raft log, and catches up from the leader if \
+                 this node has peers"
+            );
+            return Ok(());
+        }
+        tracing::error!(
+            "this node's database is damaged or half-applied and there is no intact local \
+             snapshot to rebuild it from; a sole voter keeps it as it is, because it is the only copy. \
+             Restore this node from a backup"
+        );
     }
 
     let marker = read_activation_marker(&active)?;
@@ -2118,6 +2154,48 @@ fn has_local_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
         return Ok(false);
     };
     path_exists(&snapshots.join(id.to_string()))
+}
+
+/// Whether the snapshot Hiqlite would restore can be read from end to end.
+/// Hiqlite deletes the database before it opens that snapshot, so a sole voter
+/// must not give up a damaged database for a snapshot that is damaged too.
+#[cfg(feature = "hiqlite-store")]
+fn has_intact_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
+    if !has_local_state_machine_snapshot(active)? {
+        return Ok(false);
+    }
+    let snapshots = active.join("state_machine").join("snapshots");
+    let pending = snapshots.join("pending");
+    let pointer = if path_exists(&pending)? {
+        pending
+    } else {
+        snapshots.join("current")
+    };
+    let value = std::fs::read_to_string(&pointer)
+        .map_err(|error| migration_io("reading", &pointer, error))?;
+    let Ok(id) = uuid::Uuid::parse_str(value.trim()) else {
+        return Ok(false);
+    };
+    let snapshot = snapshots.join(id.to_string());
+    let verdict = Connection::open_with_flags(
+        &snapshot,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|connection| {
+        connection.query_row("SELECT data FROM _metadata WHERE key = 'meta'", [], |_| {
+            Ok(())
+        })?;
+        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+    });
+    let intact = matches!(&verdict, Ok(verdict) if verdict == "ok");
+    if !intact {
+        tracing::error!(
+            snapshot = %snapshot.display(),
+            ?verdict,
+            "the local state-machine snapshot is damaged"
+        );
+    }
+    Ok(intact)
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -9769,7 +9847,7 @@ pub mod status {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn idle_observer_republishes_and_stops_on_cancellation() {
             let (_sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9803,7 +9881,7 @@ pub mod status {
                 .expect("observer task");
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watch_change_publishes_without_waiting_for_the_fallback_tick() {
             let (sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9823,7 +9901,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while snapshots.load(Ordering::Relaxed) < 1 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9834,7 +9912,7 @@ pub mod status {
                 .expect("publish watch change");
             tokio::time::timeout(Duration::from_millis(100), async {
                 while snapshots.load(Ordering::Relaxed) < 2 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9849,7 +9927,7 @@ pub mod status {
                 .expect("observer task");
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn closed_watch_records_one_error_and_exits_without_spinning() {
             let (sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9864,14 +9942,17 @@ pub mod status {
                 std::future::pending(),
                 Duration::from_millis(1),
             ));
-            tokio::time::timeout(Duration::from_millis(100), task)
-                .await
-                .expect("closed watch must not spin")
-                .expect("observer task");
+            // Counted in scheduler turns: a loop that spins keeps the runtime
+            // busy, so a paused clock would never reach a timeout.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(task.is_finished(), "closed watch must not spin");
+            task.await.expect("observer task");
             assert_eq!(metrics.snapshot().errors, 1);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watermark_sampler_cancellation_publishes_neither_value_nor_error() {
             let metrics = PassiveRaftMetrics::new(true);
             assert!(metrics.publish(&local_sample(7, Some(42), Some(1))));
@@ -9893,7 +9974,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while calls.load(Ordering::Relaxed) == 0 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9906,6 +9987,8 @@ pub mod status {
             let view = metrics.snapshot();
             assert_eq!(view.watermark, None);
             assert_eq!(view.watermark_errors, 0);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.quorum_attempt().latest_outcome, Some("cancelled"));
         }
 
         #[tokio::test(start_paused = true)]
@@ -9975,7 +10058,7 @@ pub mod status {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watermark_sampler_timeout_keeps_the_source_absent() {
             let metrics = PassiveRaftMetrics::new(true);
             assert!(metrics.publish(&local_sample(7, Some(42), Some(1))));
@@ -9996,13 +10079,16 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while metrics.snapshot().watermark_errors == 0 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
             .expect("sampler timeout recorded");
             cancel.send(()).expect("cancel sampler");
-            task.await.expect("sampler task");
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .expect("sampler cancellation timeout")
+                .expect("sampler task");
             let view = metrics.snapshot();
             assert_eq!(view.watermark, None);
             assert!(view.watermark_errors >= 1);

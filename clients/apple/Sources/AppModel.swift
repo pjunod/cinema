@@ -44,6 +44,10 @@ final class AppModel: ObservableObject {
     @Published var titleActionError: String?
     @Published var comingSoon: [ComingSoonEntry] = []
     @Published var libraries: [Library] = []
+    /// Whether another server's libraries are shared with this viewer. Nil
+    /// until the server has answered; Encore on television then keeps one
+    /// Libraries tab, so nothing is out of reach meanwhile.
+    @Published var hasSharedLibraries: Bool?
     @Published var libraryPreviews: [Int: [Item]] = [:]
     @Published var homeLoading = true
     @Published var homeError: String?
@@ -129,6 +133,12 @@ final class AppModel: ObservableObject {
         self.resolveServer = resolveServer
         self.logoutRequest = logoutRequest
         discovery = ServerDiscovery()
+        #if os(tvOS) && DEBUG && targetEnvironment(simulator)
+        // A UI journey's fixture server is gone when the next journey starts.
+        // Waiting for that saved address costs the whole 30 s request timeout.
+        // Neither Release nor a real Apple TV has this seam.
+        if ProcessInfo.processInfo.arguments.contains("-plurx.uiForgetServer") { settings.clearServer() }
+        #endif
         origin = settings.origin
         username = settings.username
         userId = settings.userId
@@ -440,7 +450,8 @@ final class AppModel: ObservableObject {
         /// Nil when a newer sign-in took over.
         func attempt(_ address: String) async -> Bool? {
             tried = address
-            let connected = await connect(address, expecting: cluster.clusterId, pinLabel: node.map { discovery.label(of: $0) })
+            let connected = await connect(address, expecting: cluster.clusterId, pinLabel: node.map { discovery.label(of: $0) },
+                                          title: discovery.title(of: cluster))
             // `connect` is an authentication of its own; adopt it unless
             // another one began meanwhile.
             guard authenticationGeneration == generation &+ 1 else { return nil }
@@ -520,9 +531,11 @@ final class AppModel: ObservableObject {
         return try await discovery.resolve(server)
     }
 
-    /// Returns whether the login screen for that server is up.
+    /// Returns whether the login screen for that server is up. `title` is what
+    /// the picker called it, for a server that reports no chosen name.
     @discardableResult
-    func connect(_ raw: String, expecting clusterId: String? = nil, pinLabel: String? = nil) async -> Bool {
+    func connect(_ raw: String, expecting clusterId: String? = nil, pinLabel: String? = nil,
+                 title: String? = nil) async -> Bool {
         let normalized = Self.normalizeOrigin(raw)
         guard !normalized.isEmpty else { return false }
         let generation = beginAuthentication()
@@ -554,6 +567,7 @@ final class AppModel: ObservableObject {
             api = connectedAPI
             Session.shared.setCredentials(origin: resolved, token: nil)
             adoptFacts(info)
+            serverName = serverName ?? title
             userId = nil
             // The persisted half of the same invariant. A relaunch between here
             // and the login below must not be able to hand server A's bearer to
@@ -1090,7 +1104,7 @@ final class AppModel: ObservableObject {
     }
 
     private func adoptFacts(_ info: ServerInfo) {
-        serverName = info.name
+        serverName = PlurxClientDefaults.chosenServerName(info.name)
         serverHostname = nil
         displayAwareAuto = info.playbackDisplayAwareAuto == true
         autoAbr = info.playbackAutoAbr == true
@@ -1261,7 +1275,7 @@ final class AppModel: ObservableObject {
         Task { [weak self] in
             guard let self, generation == self.authenticationGeneration else { return }
             if let node = try? await self.requireAPI().serverNode(), generation == self.authenticationGeneration {
-                self.serverName = node.displayName ?? self.serverName
+                self.serverName = PlurxClientDefaults.chosenServerName(node.displayName) ?? self.serverName
                 self.serverHostname = node.hostname
             }
             guard generation == self.authenticationGeneration else { return }
@@ -1284,7 +1298,7 @@ final class AppModel: ObservableObject {
         }
         adoptFacts(info)
         if let node = try? await requireAPI().serverNode(), generation == authenticationGeneration {
-            serverName = node.displayName ?? info.name
+            serverName = PlurxClientDefaults.chosenServerName(node.displayName) ?? serverName
             serverHostname = node.hostname
         }
         await refreshClusterIngress()

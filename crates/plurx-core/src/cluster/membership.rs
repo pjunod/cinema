@@ -1412,7 +1412,8 @@ impl ClusterJobAuthority for MembershipManager {
         if self.may_run_cluster_jobs().await {
             return true;
         }
-        if !kind.permits_artifact_execution()
+        // A learner runs immutable work except AI subtitles (owner, 2026-12-19).
+        if !kind.permits_learner_execution()
             || self.local_maintenance_active()
             || !matches!(
                 self.local_serving_role().await,
@@ -3415,6 +3416,40 @@ impl IngressCustodyMembers {
             false,
         )
     }
+
+    /// The registering member still publishes this exact registry boot, on the
+    /// clock [`Self::write_guard`] binds and with the same allowance for a
+    /// heartbeat that commits after that clock was sampled.
+    pub fn boot_guard(
+        &self,
+        node_parameter: usize,
+        boot_parameter: usize,
+        cutoff_parameter: usize,
+        observed_at_parameter: usize,
+    ) -> String {
+        current_ingress_boot_predicate(
+            node_parameter,
+            boot_parameter,
+            cutoff_parameter,
+            observed_at_parameter,
+        )
+    }
+}
+
+fn current_ingress_boot_predicate(
+    node_parameter: usize,
+    boot_parameter: usize,
+    cutoff_parameter: usize,
+    observed_at_parameter: usize,
+) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM cluster_nodes n \
+         JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at \
+         WHERE n.node_id=${node_parameter} AND n.removed_at IS NULL \
+         AND n.last_seen_at BETWEEN ${cutoff_parameter} \
+         AND ${observed_at_parameter} + {SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS} \
+         AND c.capability=${boot_parameter})"
+    )
 }
 
 /// Actual current-roster witness exclusively for purpose-key factory writes.

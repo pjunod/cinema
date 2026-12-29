@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 import urllib.parse
@@ -32,6 +33,13 @@ VERSION = 1
 MAX_BYTES = 4 * 1024 * 1024
 MAX_TESTS = 20000
 MAX_PAGES = 20
+MAX_REQUESTS = 200
+# One GET may be sent three times, which takes at most 48 s against a silent
+# forge. One API client may also spend only six retries in all, which add under
+# two minutes; qualification.py has no client and makes three GETs per binding.
+GET_TIMEOUT = 15
+GET_ATTEMPTS = 3
+MAX_RETRIES = 6
 SUITES = {"validation": "tests/validation", "operations": "tests/operations"}
 REVIEWED_SKIPS = Path(__file__).resolve().parents[1] / "tests/ci-image-skips.toml"
 JOB_PREFIX = "Python unit receipts"
@@ -118,6 +126,39 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ReceiptError("Receipt API redirect refused")
 
 
+def transient(error):
+    """Whether a GET got no usable answer, so that asking again may get one.
+
+    An HTTP status is an answer, and so is a refused certificate or redirect.
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead))
+
+
+def read_get(opener, url, headers, limit, may_retry=lambda: True):
+    """Read at most `limit` bytes of one GET, retrying only transient failures."""
+    for attempt in range(1, GET_ATTEMPTS + 1):
+        # A proxy handler rewrites the Request it is given, so never reuse one.
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(request, timeout=GET_TIMEOUT) as response:
+                data = response.read(limit)
+                missing = getattr(response, "length", None)
+            if missing and len(data) < limit:
+                # A sized read returns a cut Content-Length body without raising.
+                raise http.client.IncompleteRead(data, missing)
+            return data
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == GET_ATTEMPTS or not transient(error) or not may_retry():
+                raise
+            # Path only: a query, a reason or a header may carry a secret.
+            print(f"{type(error).__name__} at {urllib.parse.urlsplit(url).path}; "
+                  f"asking again ({attempt + 1} of {GET_ATTEMPTS})", file=sys.stderr)
+        time.sleep(attempt)
+
+
 class API:
     def __init__(self, root, repository, token):
         parsed = urllib.parse.urlsplit(root)
@@ -133,23 +174,29 @@ class API:
         self.token = token
         self.opener = urllib.request.build_opener(NoRedirect())
         self.requests = 0
+        self.retries = 0
+
+    def may_retry(self):
+        """Spend one retry, which is also one request of the budget."""
+        if self.retries >= MAX_RETRIES or self.requests >= MAX_REQUESTS:
+            return False
+        self.retries += 1
+        self.requests += 1
+        return True
 
     def bytes(self, path, query=None):
         self.requests += 1
-        require(self.requests <= 200, "Receipt request budget exhausted")
-        require((path == "" or path.startswith("/")) and ".." not in path
-                and len(path) <= 1024 and re.fullmatch(r"[A-Za-z0-9_./-]*", path),
+        require(self.requests <= MAX_REQUESTS, "Receipt request budget exhausted")
+        require((path == "" or path.startswith("/"))
+                and ".." not in urllib.parse.unquote(path) and len(path) <= 1024
+                and re.fullmatch(r"(?:[A-Za-z0-9_./-]|%[0-9A-F]{2})*", path),
                 "Unsafe API path")
         url = self.root + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        request = urllib.request.Request(url, headers={
-            "Authorization": "token " + self.token,
-            "Accept": "application/json",
-        })
+        headers = {"Authorization": "token " + self.token, "Accept": "application/json"}
         try:
-            with self.opener.open(request, timeout=15) as response:
-                data = response.read(MAX_BYTES + 1)
+            data = read_get(self.opener, url, headers, MAX_BYTES + 1, self.may_retry)
         except urllib.error.HTTPError as error:
             # Never include URL query, response body, headers, reason or token.
             raise ReceiptHTTPError(error.code, "/repos/" + self.repository + path) from None
@@ -204,6 +251,18 @@ class API:
             if len(batch) < 50:
                 return items
         raise ReceiptError("Evidence pagination limit reached")
+
+
+def branch_tip(api, branch):
+    """The live commit of one branch, or None when the forge has no such branch."""
+    try:
+        row = api.get("/branches/" + urllib.parse.quote(branch, safe=""))
+    except ReceiptHTTPError as error:
+        if error.status == 404:
+            return None
+        raise
+    require(row["name"] == branch, "Forge answered for another branch")
+    return sha(row["commit"]["id"])
 
 
 def artifact_json(data):
@@ -800,6 +859,24 @@ def reviewed_skips():
     return {names[row["suite"]] + ":" + row["test"] for row in rows}
 
 
+def failed_units(suite_name, result):
+    """The `suite:test` IDs that made a result fail, subtests under their test."""
+    broken = [test for test, _ in result.failures + result.errors] + result.unexpectedSuccesses
+    return {suite_name + ":" + (test.test_case if isinstance(test, unittest.case._SubTest) else test).id()
+            for test in broken}
+
+
+def print_failed_units(failed, shown=5):
+    """Name the failed tests on the step's last line.
+
+    The suites run one after the other and print thousands of lines, so a
+    failure in the first is otherwise followed by the second one's `OK`.
+    """
+    names = sorted(failed)
+    more = f" and {len(names) - shown} more" if len(names) > shown else ""
+    print(f"Python units failed: {len(names)}: " + ", ".join(names[:shown]) + more, flush=True)
+
+
 class RecordingResult(unittest.TextTestResult):
     def __init__(self, *args, journal, path, suite, known_ids, success_checks=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -872,7 +949,7 @@ def execute(journal, path, suites=None):
     allowed_skips = reviewed_skips()
     if isolated_case is not None:
         allowed_skips.discard("operations:" + isolated_case.id())
-    failed = False
+    failed = set()
     for suite_name in SUITES:
         tests = inventories[suite_name]
         skipped = set()
@@ -880,7 +957,8 @@ def execute(journal, path, suites=None):
         ids = [test.id() for test in tests]
         require(len(ids) == len(set(ids)), "Duplicate discovered test IDs")
         pending = [test for test in tests if suite_name + ":" + test.id() not in journal["passes"]]
-        print(f"{suite_name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}")
+        print(f"{suite_name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}",
+              flush=True)  # a killed job keeps it
         if pending:
             if isolated_case is not None and suite_name == "operations":
                 pending = [isolated_case if test.id() == isolated_case.id() else test for test in pending]
@@ -896,14 +974,17 @@ def execute(journal, path, suites=None):
                     skipped.add(test_key)
                     print(f"reviewed skip: {test_key} ({reason})")
                 else:
-                    failed = True
+                    failed.add(test_key)
                     print(f"skipped without review, so this run fails: {test_key} ({reason})")
-            failed |= not result.wasSuccessful() or bool(result.expectedFailures)
+            failed |= failed_units(suite_name, result)
+            failed |= {suite_name + ":" + test.id() for test, _ in result.expectedFailures}
         require(all(suite_name + ":" + test_id in journal["passes"]
                     or suite_name + ":" + test_id in skipped for test_id in ids)
                 or failed, "Unknown unit outcome")
     journal["complete"] = True
     atomic_json(path, journal)
+    if failed:
+        print_failed_units(failed)
     return 1 if failed else 0
 
 

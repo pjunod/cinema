@@ -1,6 +1,6 @@
 # Playback info — one sentence when frames keep dropping
 
-**Status:** accepted by the owner 2026-12-21; built on web and Android, Apple open · **Written:** 2026-12-21 ·
+**Status:** accepted by the owner 2026-12-21; built on web and Android, Apple open (§8, logging only) · **Written:** 2026-12-21 ·
 **Owner:** Claude, effort `E-7E65CF2210` · **Amends:**
 [PLAYBACK-INFO-DESIGN.md](PLAYBACK-INFO-DESIGN.md) §2.1, §2.4, §4 and §5
 
@@ -34,7 +34,7 @@ The Playback health page opens with the same sentence and the suggestion:
 | Frames keep dropping, and the viewer can choose a lower quality | Frames keep dropping during playback. | Try a lower quality. |
 | Frames keep dropping, and there is no lower quality to choose | Frames keep dropping during playback. | None |
 | Auto is reopening the stream because of the drops | None until the new stream plays | None |
-| Nothing found, or the player cannot count dropped frames | None | None |
+| Nothing found, or the player cannot tell | None | None |
 
 - The glyph on the first line keeps its meaning, which is buffering. The two
   lines can both carry one. While the player is buffering, the first line
@@ -50,7 +50,7 @@ The Playback health page opens with the same sentence and the suggestion:
 
 ## 2. When it appears and when it goes
 
-Apple and Android already decide when drops are sustained, in
+Apple and Android already have a rule for sustained drops, in
 `AutoDecodePressureWindow`
 ([Apple](../../clients/apple/Sources/PlayerControllerSupport.swift),
 [Android](../../clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt)).
@@ -107,7 +107,7 @@ Auto is on.
 | Surface | Dropped-frame count | Work |
 | --- | --- | --- |
 | Web | `getVideoPlaybackQuality()` | Port the window to JavaScript. Keep it apart from the [frame-drop recorder](FRAME-DROP-RECORDER.md), which the viewer can turn off. |
-| Apple | AVPlayer's access log | Add the second window. First confirm on a device that the count rises: the design (§8) and the fixture both say this player does not report it, while Auto already depends on it. |
+| Apple | None that can be used: AVPlayer's access log stays at 0 when the device cannot keep up | A different sentence, from how far the picture runs behind the clock (§8). |
 | Android | Media3's decoder counters | Add the second window. |
 | Linux player | mpv's renderer and decoder counts | Later. It has its own panel outside the shared fixture. |
 
@@ -173,8 +173,7 @@ its effort lands.
    D, R, T and C and never draws an empty one.
 2. **Android, then Apple.** *Check:* the same cases on each client's window,
    one test that the sentence shows on Original quality, and one that the
-   television pages do not change when it appears. Apple starts with
-   the device check in §3.
+   television pages do not change when it appears. Apple follows §8.
 3. **On a real device per surface.** *Check:* a title that the device cannot
    play smoothly shows the sentence on Original, and a normal title played for
    30 minutes never does. The second check matters more: a false warning is
@@ -191,3 +190,92 @@ its effort lands.
   §5.13 does, and the
   [comparison lab document](CINEMA-COMPARISON-LAB.md#playback-info-evidence)
   already describes it.
+
+## 8. Apple: the picture falls behind instead
+
+The owner accepted this section on 2026-12-27. The readings are built and
+nothing is drawn yet.
+
+On an iPhone Air (iOS 27.3), an overloaded AVPlayer dropped no frames. It showed
+every frame, later and later. Each test frame carried its number in the picture,
+and the number on screen was read when playback paused after 10 seconds:
+
+| Clip | Picture behind the clock | `currentVideoFrameRate` | Access log's dropped count |
+| --- | --- | --- | --- |
+| 4K, 24 fps | 0.03 s | 24 | 0 |
+| 4K, 60 fps | 0.00 s | 60 | 0 |
+| 8K, 60 fps | 1.9 s | 48 | 0 |
+| 4K, 60 fps, beside five more | 4.4 s | 32 | 0 |
+
+So "Frames keep dropping" would be false on Apple. The sentence there is:
+
+| Sentence | Suggestion |
+| --- | --- |
+| The picture keeps falling behind during playback. | Try a lower quality, when the viewer can choose one. |
+
+**The evidence is the lag itself:** the playback clock minus the display time of
+the newest frame, from the video output the player already keeps on its item. It
+needs no expected frame rate. That matters because the server names one only for
+video it encodes, and a copied or directly played original is where a device is
+most likely to be overloaded.
+
+**First, log only.** `PictureLagMonitor` takes a reading every 2 seconds, after 4
+seconds of undisturbed playback, and never during a seek, resume, stream change,
+external playback, picture in picture or the background. The lag is in real time
+at any playback speed. It posts a `picture_lag` client log:
+
+- when two readings in a row are at least 0.5 seconds late, at most once a
+  minute;
+- once a minute while that lasts;
+- when two readings in a row are under 0.5 seconds again;
+- as a summary when the item is replaced or stopped, if it had at least 5
+  readings.
+
+A reading with no new frame counts as unread, not as no lag. These numbers are
+starting points; the device checks settle them.
+
+**Checked on an iPhone Air (iOS 27.3) on 2026-12-27,** with titles from a real
+library, a debug build, and every reading recorded. No reading reached 0.1
+seconds, none was unread, and none could have raised a `behind` line:
+
+| Title | Played | Readings | Furthest behind |
+| --- | --- | --- | --- |
+| 25 fps, 4K HDR10 | 30 min | 741 | 8 ms |
+| 50 fps, HD | 30 min | 729 | 8 ms |
+| 23.976 fps, 4K Dolby Vision profile 8 | 30 min | 737 | 42 ms |
+| 29.97 fps, HD, direct play | 30 min | 737 | 33 ms |
+| 23.976 fps, 4K Dolby Vision profile 7, 101 Mb/s | 5 min | 125 | 42 ms |
+| 4K Dolby Vision profile 5 | 3 min | 74 | 41 ms |
+| 4K HDR10+ | 3 min | 74 | 41 ms |
+
+- The output gives frames to read for HDR and Dolby Vision.
+- Pausing, seeking by 30 seconds, three seeks in a row, leaving the app and
+  picture in picture stopped the readings each time. They came back 4 to 5
+  seconds after playback was undisturbed again, at 3 to 32 ms.
+- Leaving the app always started picture in picture, so the background without
+  it was not seen.
+- A server restart in the middle of a title attached a new item, and the readings
+  started again without a false value.
+- Closing the player posted its `summary` to the server.
+
+**Still owed on the iPhone:** 59.94 fps, because no such title was found;
+variable frame rate; interlaced sources; AirPlay; a speed of 1.5, if the player
+offers one; and memory over long titles.
+
+**No real title has made this phone fall behind,** the 101 Mb/s one included. So
+the sentence is shown to stay quiet when it should, and not yet to appear when it
+should: only the made clips above did that.
+
+**Before the sentence is drawn:**
+
+- the same checks on an Apple TV, with its frame-rate matching;
+- a real title a device cannot keep up with, for more than 2 minutes, to see
+  whether the lag levels off and whether the dropped count then rises;
+- memory, in the app and in the system's display process, with and without the
+  readings. On the iPhone Air this is done for 35 seconds of 4K at 60 fps SDR and
+  24 fps HDR10: the display process peaked at 373 to 388 MB with the readings and
+  369 to 412 MB without. Apple TV still needs it.
+
+Auto's trigger on Apple still waits for dropped frames, so it does not see this
+either. The server also refuses decode evidence that names no dropped frames.
+That needs its own change to both.

@@ -2559,7 +2559,11 @@ private final class SilentLoopbackOrigin: @unchecked Sendable {
     private var connections: [NWConnection] = []
     private let answer: Data?
     init(answer: String? = nil) throws {
-        listener = try NWListener(using: .tcp, on: .any)
+        // On every interface, another local process that opens this port on
+        // 127.0.0.1 would be sent these connections and answer them.
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
         self.answer = answer.map { Data($0.utf8) }
     }
     func start() async throws -> UInt16 {

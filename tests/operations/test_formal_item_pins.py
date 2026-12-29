@@ -418,6 +418,35 @@ def mapped_rows() -> list[tuple[str, str, dict[str, str]]]:
     return rows
 
 
+class MappingRefusalTests(unittest.TestCase):
+    """The lanes send `check-mapping`'s JSON to a file, so a refusal is also said on stderr."""
+
+    def check(self, drift: list[str]) -> tuple[int, dict, str]:
+        output, errors = io.StringIO(), io.StringIO()
+        with (mock.patch.object(formal, "mapping_inputs", return_value=(drift, {})),
+              mock.patch.object(formal, "changed_paths", return_value=[]),
+              contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
+            status = formal.mapping_check(None, "operation-progress")
+        return status, json.loads(output.getvalue()), errors.getvalue()
+
+    def test_a_refusal_names_its_reason_on_stderr(self):
+        reason = "authority source drift requires review: a.rs :: fn b (table 1)"
+        status, result, errors = self.check([reason])
+        self.assertEqual((status, result["source_drift"]), (1, [reason]))
+        self.assertEqual(errors, f"check-formal: operation-progress mapping refused: 1 problem(s): {reason}\n")
+
+    def test_a_long_refusal_stays_on_one_bounded_line(self):
+        status, result, errors = self.check([f"row {n}\n" + "x" * 900 for n in range(8)])
+        self.assertEqual((status, len(result["source_drift"])), (1, 8))
+        self.assertEqual(errors.count("\n"), 1)
+        self.assertLess(len(errors), 1700)
+        self.assertTrue(errors.endswith("; and 3 more\n"), errors[-40:])
+
+    def test_a_reviewed_mapping_says_nothing_on_stderr(self):
+        status, _result, errors = self.check([])
+        self.assertEqual((status, errors), (0, ""))
+
+
 class ReviewedEscapeTests(unittest.TestCase):
     """Edits the review of the first item-pin migration got past `check-mapping`.
 

@@ -7,10 +7,10 @@ enhancement track needs stream association before route selection and a
 two-track reader before composition. This plan covers backlog P57 and
 E-F50C4EBE88 AC-3.
 
-**Status:** open (2026-12-26). In production; the one two-track film in the library
-starts as Dolby Vision 8.1 from zero and part-way
-([results](#the-film-in-production)). Starts from a copy index and playback on a
-physical device are not checked yet. A film
+**Status:** open (2026-12-29). The library's one two-track film starts as
+Dolby Vision 8.1 through the API from both a rolling copy and a copy index,
+at the beginning and an hour in ([results](#the-film-in-production)).
+The display mode on a physical device still needs verification. A film
 whose layers are in two tracks scans as Dolby Vision and plays through the
 same converting copy and FEL renderer as a single-track Profile 7 film. The
 [offline reader](../../tools/dv_processing/diagnostics/two_track_reader/README.md)
@@ -143,6 +143,22 @@ server's encoder, the reconstruction's mean error is higher than with the
 enhancement layer dropped, although its p99 is slightly lower. The film keeps
 playing as Profile 8.1.
 
+### Starts from a copy index
+
+On 2026-12-27, build `613514677a` served *13 Hours* as Dolby Vision 8.1
+with E-AC-3 using the same Apple TV capabilities. The session response
+identified the indexed route (`vod: true`). The earlier decision response
+reported `vod_indexed: false` even when the session used an index.
+
+| Requested position | First segment | Pictures with Dolby Vision metadata | Spacing between pictures |
+|---|---|---|---|
+| 0 s | 2.7 s | 201 of 201 | 41.708–41.709 ms |
+| 3600 s | 4.3 s | 311 of 311 | 41.708–41.709 ms |
+
+Route selection varied by server and attempt. A separate start from zero
+on the same build used the rolling copy. The indexed samples verify metadata
+delivery. The TV's output mode still needs a device check.
+
 ## Qualification
 
 - Compare a cold seek with a linear decode oracle on a two-track Matroska
@@ -158,6 +174,19 @@ playing as Profile 8.1.
   source association, route, and actual reader or player behavior for
   dual-track MKV/MP4, dual-PID TS, Profile 10 AV1 and SDR/HLG base layers.
   Profile 10 is a separate single-layer AV1 case.
+
+### Stream selection and decoded metadata
+
+On 2026-12-29 the scanner's layer selection and configuration parser read
+FFprobe stream documents for the five samples below. They selected video
+stream 0 as the base and stream 1 as the enhancement in both the MP4 and
+the transport stream. They selected no separate enhancement track for
+the single-track Matroska control, the iPhone capture or the AV1 encode.
+
+FFprobe also decoded the first 18 pictures of the AV1 and iPhone samples.
+All 18 in each carried Dolby Vision metadata. The parser reported Profile
+10 with compatibility ID 6 on AV1 and Profile 8 with compatibility ID 4
+on HLG. Client playback of both remains open.
 
 ### Initial source probes
 

@@ -44,6 +44,7 @@ state. `plurxd` gathers the facts:
 | What plays now | the `Decision` (`delivered_dynamic_range`, `delivered_dolby_vision_profile`) |
 | Source format | `MediaFile.dolby_vision`, `hdr`; FEL/MEL from the title scan in the probe |
 | Upgrade the server would attempt | the processed-upgrade gates the create path runs, reached through one shared function over the planning snapshot and catalog request (Linux only; elsewhere "none") |
+| Whether Play would decline Full FEL | `native_fel_outlook`: the title scan's layer kind, the rate envelope this device admits, this node's encoder (or a peer the media pool may place the play on), and the stored verdict for the recipe this device's play would request |
 | Off in settings | `dv_processing_preflight` → `PreferenceDisabled`, naming the setting |
 | Work the upgrade needs | title scan present (`plurx_dv_title_v1`, levels); otherwise the file's `dv_title_scan` job from `dv_title_demand_for_file` |
 
@@ -51,7 +52,8 @@ States: `enhanced` (what plays now is already the enhanced picture),
 `upgrades_in_play` (available; switches seconds after Play starts),
 `can_prepare` (needs a title scan that is not queued), `preparing` (the scan
 is queued or running), `off_in_settings`, and `none` (the row shows only the
-format).
+format, or, when Play would decline Full FEL for this device on this node, that
+it stays on the Dolby Vision 8.1 conversion and why).
 
 ### Prepare is a one-time analysis request
 

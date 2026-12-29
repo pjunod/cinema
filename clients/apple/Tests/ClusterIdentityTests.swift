@@ -85,12 +85,12 @@ final class ClusterIdentityTests: XCTestCase {
     private func host(_ origin: String) -> String { URL(string: origin)!.host! }
 
     /// One healthy node. The ingress list starts with the node that answers.
-    private func cluster(_ origin: String, id: String = "cluster-a", presents: Bool = false) {
+    private func cluster(_ origin: String, id: String = "cluster-a", name serverName: String = "Living Room", presents: Bool = false) {
         let nodes = [origin] + [a, b, c].filter { $0 != origin }
         let labels = [a: "lab1", b: "lab2", c: "lab3"]
         let entries = nodes.map { #"{"url":"\#($0)","label":"\#(labels[$0] ?? "x")"}"# }.joined(separator: ",")
         let name = host(origin)
-        ClusterHTTP.answer(name, "/api/v1/server", #"{"instance_id":"\#(id)","name":"Living Room","present_nodes":\#(presents)}"#)
+        ClusterHTTP.answer(name, "/api/v1/server", #"{"instance_id":"\#(id)","name":"\#(serverName)","present_nodes":\#(presents)}"#)
         ClusterHTTP.answer(name, "/api/v1/me", #"{"id":1,"username":"viewer"}"#)
         ClusterHTTP.answer(name, "/api/v1/libraries", "[]")
         ClusterHTTP.answer(name, "/api/v1/auth/login", #"{"token":"bearer","user":{"id":1,"username":"viewer"}}"#)
@@ -172,6 +172,28 @@ final class ClusterIdentityTests: XCTestCase {
             XCTAssertEqual(model.discovery.presentsNodes(row), presents)
         }
         XCTAssertTrue(ClusterHTTP.tokenHosts().isEmpty)
+    }
+
+    /// Every server nobody named reports "plurx", so that answer must not
+    /// replace the hostname each one announces, before or after it is chosen.
+    func testServersOnTheDefaultNameAreListedByHostname() async throws {
+        for reported in ["plurx", " PLURX ", ""] {
+            cluster(a, name: reported); cluster(b, id: "cluster-b", name: reported)
+            let model = makeModel(addresses: ["lab1 · 10.42.0.1": a, "lab2 · 10.42.0.2": b])
+            let rows = DiscoveredCluster.group([
+                service("lab1 · 10.42.0.1", id: "cluster-a"), service("lab2 · 10.42.0.2", id: "cluster-b")])
+            for row in rows { await model.describe(row) }
+            XCTAssertEqual(model.discovery.facts.count, 2, "both servers answered")
+            XCTAssertEqual(rows.map { model.discovery.title(of: $0) }, ["lab1", "lab2"])
+            await model.connect(to: rows[1])
+            XCTAssertEqual(model.phase, .needLogin)
+            XCTAssertEqual(model.serverName, "lab2", "the login screen names the row that was chosen")
+            await model.connect(a)
+            XCTAssertEqual(model.phase, .needLogin)
+            XCTAssertNil(model.serverName, "a typed address is shown as it is")
+        }
+        let nameless = DiscoveredCluster.group([service("plurx · 10.42.0.3", id: "cluster-c")])
+        XCTAssertEqual(nameless[0].fallbackTitle, "plurx · 10.42.0.3", "only the address tells it apart")
     }
 
     func testConnectingToARowTriesItsNodesAndSkipsAnotherServer() async throws {
