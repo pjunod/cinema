@@ -119,6 +119,9 @@ struct StorageCleanup {
 /// Actual staged listeners and their spawned connections survive Client handoff.
 #[derive(Default)]
 pub(crate) struct StartupListenerOwner {
+    // A detached split-brain check holds AppState, including the SQLite read
+    // pool and mapped logs. Even an idle one prevents activation on Windows.
+    monitors: Vec<tokio::task::JoinHandle<()>>,
     listeners: Vec<(
         tokio::task::JoinHandle<()>,
         axum_server::Handle<std::net::SocketAddr>,
@@ -126,6 +129,11 @@ pub(crate) struct StartupListenerOwner {
 }
 
 impl StartupListenerOwner {
+    #[cfg(any(feature = "sqlite", feature = "cache"))]
+    pub(crate) fn track_monitors(&mut self, tasks: [tokio::task::JoinHandle<()>; 2]) {
+        self.monitors.extend(tasks);
+    }
+
     pub(crate) fn track(
         &mut self,
         task: tokio::task::JoinHandle<()>,
@@ -135,6 +143,10 @@ impl StartupListenerOwner {
     }
 
     pub(crate) fn stop_admitting(&self) {
+        // Stop the watchdog before its worker. Neither runs durable work.
+        for task in &self.monitors {
+            task.abort();
+        }
         for (_, handle) in &self.listeners {
             handle.graceful_shutdown(None);
         }
@@ -155,6 +167,14 @@ impl StartupListenerOwner {
             }
         }
         self.listeners.clear();
+        for monitor in &mut self.monitors {
+            if let Err(error) = monitor.await {
+                if !error.is_cancelled() {
+                    return Err(crate::Error::Error(error.to_string().into()));
+                }
+            }
+        }
+        self.monitors.clear();
         Ok(())
     }
 }
@@ -655,6 +675,27 @@ where
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
+
+    #[tokio::test]
+    async fn staged_shutdown_releases_monitor_state_before_storage_publication() {
+        let state = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&state);
+        let worker = tokio::spawn(async move {
+            let _state = state;
+            std::future::pending::<()>().await;
+        });
+        let watchdog = tokio::spawn(std::future::pending::<()>());
+        let worker_observer = worker.abort_handle();
+        let watchdog_observer = watchdog.abort_handle();
+        let mut owner = super::StartupListenerOwner::default();
+        owner.track_monitors([watchdog, worker]);
+        assert!(weak.upgrade().is_some());
+        owner.stop_admitting();
+        owner.finish().await.expect("both monitors joined");
+        assert!(worker_observer.is_finished() && watchdog_observer.is_finished());
+        assert!(weak.upgrade().is_none());
+    }
+
     async fn producer_test_state(root: &std::path::Path) -> super::SqliteState {
         super::SqliteState::new(
             &root.join("data").to_string_lossy(),
