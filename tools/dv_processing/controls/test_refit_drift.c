@@ -113,40 +113,47 @@ int main(int argc, char **argv) {
   // Drop the first reference after the IDR. Identify the rejected packet
   // through the actual HEVC decoder, including frame-worker delay.
   for (int workers = 1; workers <= 4; workers += 3) {
+    // Fork before starting frame workers. The helper exits on the failure.
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child) {
+      int status;
+      assert(waitpid(child, &status, 0) == child);
+      assert(WIFEXITED(status) && WEXITSTATUS(status) == DV_EXIT_PAIRING);
+      continue;
+    }
+    AVFormatContext *input = NULL;
+    assert(avformat_open_input(&input, argv[2], NULL, NULL) == 0);
+    struct refit_reader reader = {0};
+    assert(refit_reader_open(&reader, input->streams[0], 0));
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
     AVCodecContext *decoder = avcodec_alloc_context3(codec);
-    assert(codec && decoder && avcodec_parameters_to_context(decoder, par) == 0);
+    assert(codec && decoder && avcodec_parameters_to_context(decoder, reader.split->par_out) == 0);
     decoder->thread_type = FF_THREAD_FRAME;
     decoder->thread_count = workers;
     decoder->err_recognition = AV_EF_CAREFUL | AV_EF_EXPLODE;
     assert(avcodec_open2(decoder, codec, NULL) == 0);
     AVFrame *frame = av_frame_alloc();
     assert(frame);
-    AVFormatContext *input = NULL;
-    assert(avformat_open_input(&input, argv[2], NULL, NULL) == 0);
-    bool refused = false;
+    refit_io.read_limit = UINT64_C(1) << 30;
     for (unsigned i = 0; i < 16; i++) {
       AVPacket packet = {0};
       assert(av_read_frame(input, &packet) == 0);
       if (!i) refit_anchor_pts = packet.pts;
-      int result = avcodec_send_packet(decoder, coded[i + (i >= 1)]);
-      if (result == AVERROR_INVALIDDATA) {
-        refit_io.read_limit = UINT64_C(1) << 30;
-        expect_exit(input, &packet, result, 4);
-        refused = true;
-        av_packet_unref(&packet);
-        break;
-      }
-      assert(result >= 0);
+      AVPacket split = {0};
+      assert(av_packet_ref(&split, &packet) == 0);
+      assert(av_bsf_send_packet(reader.split, &split) == 0);
+      assert(av_bsf_receive_packet(reader.split, &split) == 0);
+      assert(split.pts == packet.pts);
+      int result = avcodec_send_packet(decoder, &split);
+      check_submission(result, input, &packet);
+      av_packet_unref(&split);
       while ((result = avcodec_receive_frame(decoder, frame)) >= 0)
         av_frame_unref(frame);
       assert(result == AVERROR(EAGAIN));
       av_packet_unref(&packet);
     }
-    avformat_close_input(&input);
-    av_frame_free(&frame);
-    avcodec_free_context(&decoder);
-    assert(refused);
+    _exit(99);  // No rejected packet: the control no longer tests the fault.
   }
   for (unsigned i = 0; i < 24; i++)
     av_packet_free(&coded[i]);
