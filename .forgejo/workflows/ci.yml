@@ -613,16 +613,6 @@ jobs:
   # Off until the change that turns it on lands. The CI Fleet scheduler takes a
   # VM job's size from main's workflows, so a branch can run this fan-out from
   # ci.yml only once main's ci.yml calls it.
-  rust_units:
-    if: ${{ false }}
-    name: Rust unit fan-out
-    uses: ./.forgejo/workflows/rust-units.yml
-    with:
-      base: ${{ github.sha }}
-      scope: workspace
-      adopt: false
-    secrets: inherit
-
   check:
     if: ${{ false }}
     name: Rust unit and SQLite contracts
@@ -646,7 +636,8 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}
+      matrix:
+        partition: [core]
     env:
       CARGO_BUILD_JOBS: "1"
       RUST_TEST_THREADS: "2"
@@ -859,15 +850,6 @@ jobs:
   # finished on 2026-11-25, with 499 tests in 118 minutes; every later run that
   # nobody cancelled hit its deadline. A predecessor continuation adopts its
   # earlier run's Store result instead (`store_retained`).
-  cluster_store_shards:
-    if: ${{ false }}
-    name: required replicated Store shard graph
-    uses: ./.forgejo/workflows/store-shards.yml
-    with:
-      measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}
-    secrets:
-      CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-
   cluster_store:
     if: ${{ false }}
     name: replicated Store contracts
