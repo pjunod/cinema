@@ -112,6 +112,19 @@ async fn current_source(
     }
     Ok(())
 }
+/// Whether this server would translate a job as the server that queued it
+/// would have. The model digest and the adapter contract fix what a translation
+/// says. The engine digest covers the whole server executable, so it differs
+/// after every upgrade; it is provenance and does not decide.
+fn same_recipe(bundle: &str, model: &str, adapter: &str) -> Result<(), StoreError> {
+    if bundle != model {
+        return Err(failure("model_changed"));
+    }
+    if adapter != ADAPTER_CONTRACT {
+        return Err(failure("engine_changed"));
+    }
+    Ok(())
+}
 async fn execute(
     state: &TextWorker<'_>,
     job_id: &str,
@@ -204,7 +217,7 @@ async fn execute(
             source_language,
             target_language,
             model_sha256,
-            engine_sha256,
+            adapter_contract,
             ..
         }
         | JobPayload::SubtitleTextTranslateArtifact {
@@ -216,7 +229,7 @@ async fn execute(
             source_language,
             target_language,
             model_sha256,
-            engine_sha256,
+            adapter_contract,
             ..
         } => {
             let admission = admission.ok_or_else(|| failure("waiting_for_playback_capacity"))?;
@@ -227,12 +240,7 @@ async fn execute(
             {
                 return Err(failure("disabled"));
             }
-            if !super::workers(state)
-                .await
-                .map_err(|_| failure("model_unverified"))?
-                .iter()
-                .any(|worker| worker["status"] == "verified")
-            {
+            if !super::verified(state).await? {
                 return Err(failure("model_unverified"));
             }
             let file = state
@@ -262,16 +270,11 @@ async fn execute(
                     .await
                     .map_err(|why| failure(&why))?,
             );
-            if bundle.bundle_digest != *model_sha256 {
-                return Err(failure("model_changed"));
-            }
+            same_recipe(&bundle.bundle_digest, model_sha256, adapter_contract)?;
             let bundle_identity = bundle.identity();
             let engine = super::engine_identity()
                 .await
                 .map_err(|why| failure(&why))?;
-            if engine.0 != *engine_sha256 {
-                return Err(failure("engine_changed"));
-            }
             let mut translated = std::collections::BTreeMap::new();
             for saved in state
                 .local
@@ -300,10 +303,12 @@ async fn execute(
                     },
                 );
             }
-            let missing = (0..cues.len())
-                .filter(|index| !translated.contains_key(index))
-                .take(8)
+            let playheads = viewer_requests(state, job_id)
+                .await?
+                .into_iter()
+                .map(|request| request.position_ms)
                 .collect::<Vec<_>>();
+            let missing = next_slice(&cues, &translated, &playheads);
             if !missing.is_empty() {
                 let chunk = missing
                     .iter()
@@ -468,10 +473,78 @@ fn first_slice(candidate: &plurx_core::store::background_jobs::BackgroundJob) ->
         == 0
 }
 
-/// Whether a viewer still waits on this text translation: a pending live
-/// request, not one whose player released it into a background finish
-/// (`IntentAccess::ReleaseTextViewer`).
+/// Cues translated and published together.
+const SLICE_CUES: usize = 8;
+
+/// The next cues to translate: the untranslated ones from a viewer's playhead
+/// onwards, then the ones before it. Each cue is translated on its own, so any
+/// order gives the same track. Viewers at different places take turns; with
+/// nobody watching, the work runs from the first cue.
+fn next_slice(
+    cues: &[text::TextCue],
+    translated: &std::collections::BTreeMap<usize, text::TextCue>,
+    playheads: &[i64],
+) -> Vec<usize> {
+    let playhead = if playheads.is_empty() {
+        0
+    } else {
+        playheads[translated.len().div_ceil(SLICE_CUES) % playheads.len()]
+    };
+    // Judge each cue, not a starting index: a sign that stays up for most of
+    // the film ends after every playhead without marking where the viewer is.
+    let (ahead, behind): (Vec<_>, Vec<_>) = (0..cues.len())
+        .filter(|index| !translated.contains_key(index))
+        .partition(|index| cues[*index].end_ms > playhead);
+    ahead.into_iter().chain(behind).take(SLICE_CUES).collect()
+}
+
+/// The request of each viewer waiting on this translation: where they are
+/// watching, and when they asked.
+async fn viewer_requests(
+    state: &TextWorker<'_>,
+    job_id: &str,
+) -> Result<Vec<plurx_core::store::ai_subtitles::Intent>, StoreError> {
+    use plurx_core::store::ai_subtitles::IntentAccess;
+    let now = crate::clock::clock_ms();
+    let mut requests = Vec::new();
+    for waiter in waiting_viewers(state, job_id).await? {
+        let Some(user) = waiter
+            .scope
+            .strip_prefix("subtitle-text-user:")
+            .and_then(|user| user.parse().ok())
+        else {
+            continue;
+        };
+        // A request made outside the AI subtitle API has no receipt here.
+        if let Some(intent) = state
+            .local
+            .store
+            .ai_subtitle_intent(
+                user,
+                now,
+                IntentAccess::Operation {
+                    id: waiter.request_id,
+                },
+            )
+            .await?
+        {
+            requests.push(intent);
+        }
+    }
+    Ok(requests)
+}
+
+/// Whether a viewer still waits on this text translation.
 async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, StoreError> {
+    Ok(!waiting_viewers(state, job_id).await?.is_empty())
+}
+
+/// The pending live requests on this text translation, not those whose player
+/// released them into a background finish (`IntentAccess::ReleaseTextViewer`).
+async fn waiting_viewers(
+    state: &TextWorker<'_>,
+    job_id: &str,
+) -> Result<Vec<plurx_core::store::background_jobs::JobWaiter>, StoreError> {
     let now = crate::clock::clock_ms();
     Ok(state
         .local
@@ -483,12 +556,13 @@ async fn viewer_waiting(state: &TextWorker<'_>, job_id: &str) -> Result<bool, St
         })
         .await?
         .waiters
-        .iter()
-        .any(|waiter| {
+        .into_iter()
+        .filter(|waiter| {
             waiter.consumer_kind == "subtitle_text_translation"
                 && waiter.state == "pending"
                 && waiter.deadline_ms.is_none_or(|deadline| deadline > now)
-        }))
+        })
+        .collect())
 }
 
 /// Which jobs a text pass runs. A viewer's lane never waits behind work
@@ -509,26 +583,60 @@ pub async fn worker_pass(
     shutdown: &CancellationToken,
 ) -> Result<bool, StoreError> {
     let authority = std::sync::Arc::clone(&state.local.authority);
-    let candidates = state
-        .local
-        .store
-        .job_candidates(CandidateQuery {
+    let candidates = |kinds| {
+        state.local.store.job_candidates(CandidateQuery {
             node_id: state.local.node_id.to_owned(),
-            kinds: vec![
-                JobKind::SubtitleTextModelOperation,
-                JobKind::SubtitleTextTranslate,
-                JobKind::SubtitleTextTranslateArtifact,
-            ],
+            kinds,
             after: None,
             now_ms: crate::clock::clock_ms(),
             limit: 16,
             admissible_only: false,
         })
-        .await?;
+    };
+    // Model work goes first and has its own listing: translations wait for the
+    // model to be verified, so a long queue of them must not hide that job.
+    let mut jobs = candidates(vec![JobKind::SubtitleTextModelOperation])
+        .await?
+        .jobs;
+    let translations = candidates(vec![
+        JobKind::SubtitleTextTranslate,
+        JobKind::SubtitleTextTranslateArtifact,
+    ])
+    .await?
+    .jobs;
+    // After a restart the model is verified again before it may be used. Until
+    // then translations wait; claiming one would only fail it.
+    if !translations.is_empty() && super::verified(state).await? {
+        jobs.extend(translations);
+    }
     let mut viewer_refused = false;
-    for candidate in candidates.jobs {
+    for candidate in jobs {
         let source = candidate.supported_payload()?;
-        if shutdown.is_cancelled() || !authority.may_execute_job(source.kind()).await {
+        if shutdown.is_cancelled() {
+            continue;
+        }
+        if !authority.may_execute_job(source.kind()).await {
+            // A text model operation installs on the node it names, so only
+            // that node could run it; a learner, which runs no AI subtitle
+            // work (owner, 2026-12-19), settles its own. Translations stay
+            // queued: an administrator cancels and retries them on a voter.
+            if matches!(source, JobPayload::SubtitleTextModelOperation { .. })
+                && source.target_node_id() == Some(state.local.node_id)
+                && crate::subtitle_models::refuses_ai_subtitles_by_role(authority.as_ref()).await
+            {
+                tracing::info!(
+                    job_id = %candidate.id,
+                    "learner cancelled its own text model operation: learners run no AI subtitle work"
+                );
+                state
+                    .local
+                    .store
+                    .cancel_job(plurx_core::store::background_jobs::CancelJob {
+                        job_id: candidate.id.clone(),
+                        now_ms: crate::clock::clock_ms(),
+                    })
+                    .await?;
+            }
             continue;
         }
         let file_id = match &source {
@@ -605,12 +713,19 @@ pub async fn worker_pass(
         // A viewer job with no slice yet starts its time-to-first-cue trace;
         // one resumed from earlier slices has no first cue left to measure.
         if let (true, true, Some(file_id)) = (viewer, fresh, file_id) {
+            // The viewer's wait began with the request, which may have had to
+            // extract the source track before this job could exist.
+            let demand_at_ms = viewer_requests(state, &candidate.id)
+                .await?
+                .iter()
+                .map(|request| request.issued_at_ms)
+                .fold(candidate.created_at_ms, i64::min);
             ttfc.claimed(
                 Kind::Text,
                 &candidate.id,
                 0,
                 file_id,
-                candidate.created_at_ms,
+                demand_at_ms,
                 claimed_at_ms,
             );
         }
@@ -650,9 +765,11 @@ pub async fn worker_pass(
                 }
                 // A viewer's next slice is due at once (its yield asks for
                 // the next millisecond); do not leave it to the loop's poll.
+                // A model operation runs in the background lane, and may be
+                // the verification a viewer's translation waits for.
                 crate::subtitle_translation::manager::wake_after_viewer_progress(
                     &state.local.models.translation.wake,
-                    viewer,
+                    viewer || file_id.is_none(),
                 );
             }
             Ok(false) => {
@@ -814,6 +931,74 @@ fn model_store_reason(message: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ten-second cues, back to back.
+    fn cue(index: usize) -> text::TextCue {
+        text::TextCue {
+            id: index.to_string(),
+            start_ms: index as i64 * 10_000,
+            end_ms: (index as i64 + 1) * 10_000,
+            text: "Text".into(),
+        }
+    }
+
+    #[test]
+    fn a_text_translation_starts_at_its_viewers_playhead_and_follows_a_seek() {
+        let cues = (0..40).map(cue).collect::<Vec<_>>();
+        let mut translated = std::collections::BTreeMap::new();
+        let mut run = |playheads: &[i64]| {
+            let slice = next_slice(&cues, &translated, playheads);
+            translated.extend(slice.iter().map(|index| (*index, cues[*index].clone())));
+            slice
+        };
+        // The cue on screen at 3:25 is the 21st.
+        assert_eq!(run(&[205_000]), (20..28).collect::<Vec<_>>());
+        assert_eq!(run(&[215_000]), (28..36).collect::<Vec<_>>());
+        // A seek back is served next; what is already translated is skipped.
+        assert_eq!(run(&[50_000]), (5..13).collect::<Vec<_>>());
+        // Past the last cue still missing, it wraps to the beginning.
+        assert_eq!(run(&[390_000]), vec![39, 0, 1, 2, 3, 4, 13, 14]);
+        // Nobody watching: finish in film order.
+        assert_eq!(run(&[]), vec![15, 16, 17, 18, 19, 36, 37, 38]);
+        assert!(run(&[0]).is_empty());
+        assert!(translated.into_keys().eq(0..40), "every cue, in film order");
+    }
+
+    #[test]
+    fn viewers_at_different_places_take_turns() {
+        let cues = (0..80).map(cue).collect::<Vec<_>>();
+        let mut translated = std::collections::BTreeMap::new();
+        let mut firsts = Vec::new();
+        for _ in 0..4 {
+            let slice = next_slice(&cues, &translated, &[0, 400_000]);
+            firsts.push(slice[0]);
+            translated.extend(slice.into_iter().map(|index| (index, cues[index].clone())));
+        }
+        assert_eq!(firsts, vec![0, 40, 8, 48]);
+    }
+
+    #[test]
+    fn a_cue_that_stays_up_does_not_hold_the_work_at_its_start() {
+        let mut cues = (0..40).map(cue).collect::<Vec<_>>();
+        cues[1].end_ms = 400_000;
+        let mut translated = std::collections::BTreeMap::new();
+        let mut run = || {
+            let slice = next_slice(&cues, &translated, &[205_000]);
+            translated.extend(slice.iter().map(|index| (*index, cues[*index].clone())));
+            slice
+        };
+        assert_eq!(run(), vec![1, 20, 21, 22, 23, 24, 25, 26]);
+        assert_eq!(run(), (27..35).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_playhead_after_the_last_cue_works_from_the_beginning() {
+        let cues = (0..10).map(cue).collect::<Vec<_>>();
+        assert_eq!(
+            next_slice(&cues, &Default::default(), &[900_000]),
+            (0..8).collect::<Vec<_>>()
+        );
+    }
 
     /// A model operation left over from a worker boot that ended is stopped
     /// (the job ends cancelled, as a probe of a changed source does), never
@@ -1144,5 +1329,20 @@ mod tests {
         assert!(first_slice(&job));
         job.checkpoint = Some(serde_json::json!({"completed_cues": 8}));
         assert!(!first_slice(&job));
+    }
+
+    #[test]
+    fn only_the_model_and_adapter_decide_whether_an_older_servers_job_goes_on() {
+        assert!(same_recipe("model", "model", ADAPTER_CONTRACT).is_ok());
+        let reason =
+            |result: Result<(), StoreError>| safe_reason(&result.expect_err("refused").to_string());
+        assert_eq!(
+            reason(same_recipe("model", "other", ADAPTER_CONTRACT)),
+            "model_changed"
+        );
+        assert_eq!(
+            reason(same_recipe("model", "model", "candle-marian-0.12-v1")),
+            "engine_changed"
+        );
     }
 }

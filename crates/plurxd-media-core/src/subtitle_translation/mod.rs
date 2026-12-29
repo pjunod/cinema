@@ -6,6 +6,7 @@ pub mod profile;
 mod promotion;
 mod read_attestation;
 pub(crate) use read_attestation::ReadPreparationSlot;
+pub mod head;
 pub mod runtime;
 pub mod sweep;
 pub mod ttfc;
@@ -53,6 +54,8 @@ pub struct Runtime {
     pub background_wake: Notify,
     /// Time to first cue of this boot's viewer work, audio and text.
     pub ttfc: ttfc::Ttfc,
+    /// First captions shown until the real range at the playhead lands.
+    pub heads: head::Heads,
     /// Cue read leases this node holds, reused across a viewer's polls.
     pub cue_leases: cue_lease::CueLeases,
     operation_cursor: RwLock<Option<String>>,
@@ -123,6 +126,7 @@ impl Runtime {
             wake: Notify::new(),
             background_wake: Notify::new(),
             ttfc: ttfc::Ttfc::default(),
+            heads: head::Heads::default(),
             cue_leases: cue_lease::CueLeases::default(),
         }
     }
@@ -411,6 +415,11 @@ pub trait TranslationOwners: Sync {
         Option<crate::subtitle_models::OwnerAvailability>,
         plurxd_cluster::cluster::ClusterError,
     >;
+
+    /// Whether the applied Raft membership lists `target` as a learner. A
+    /// learner never keeps AI subtitle work (owner, 2026-12-19), whatever
+    /// its own binary claims, so the manager treats it as an absent owner.
+    async fn learner(&self, target: &str) -> Result<bool, plurxd_cluster::cluster::ClusterError>;
 }
 
 pub struct Manager<'a> {

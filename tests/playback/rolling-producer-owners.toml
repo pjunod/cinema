@@ -3307,6 +3307,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/desktop_control.rs" = 2
 # Fix Match owns the scan and artwork leases through publication and release.
 "crates/plurxd-http/src/discovery.rs" = 3
+"crates/plurxd-http/src/http/ai_subtitles/text_start.rs" = 1
 "crates/plurxd-http/src/http/analysis.rs" = 1
 "crates/plurxd-http/src/http/annotations.rs" = 1
 "crates/plurxd-http/src/http/audio_window.rs" = 1
@@ -3319,7 +3320,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 10
 "crates/plurxd-http/src/http/comingsoon.rs" = 1
 "crates/plurxd-http/src/http/desktop_control.rs" = 3
-"crates/plurxd-http/src/http/desktop_control/tests.rs" = 3
+"crates/plurxd-http/src/http/desktop_control/tests.rs" = 4
 "crates/plurxd-http/src/http/developer.rs" = 6
 # The owner-slot regression test runs the real manager reap_loop as a test task and aborts and joins it.
 # The slow-trial regression test runs the trial's cleanup as a second test task and joins it.
@@ -5451,6 +5452,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/activity_starts.rs" = 1
 # Fix Match bounds its initial provider enrichment while holding the two leases.
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 3
+"crates/plurxd-http/src/http/ai_subtitles/text_start.rs" = 2
 "crates/plurxd-http/src/http/annotations.rs" = 1
 "crates/plurxd-http/src/http/audio_window.rs" = 1
 "crates/plurxd-http/src/http/audio_window_tests.rs" = 4
@@ -5466,8 +5468,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 16
 # Native SQLite adds one bounded inventory wait.
 "crates/plurxd-http/src/http/desktop_control.rs" = 8
-# Native SQLite adds three fixture timers.
-"crates/plurxd-http/src/http/desktop_control/tests.rs" = 10
+# Native SQLite adds four fixture timers.
+"crates/plurxd-http/src/http/desktop_control/tests.rs" = 11
 # The existing preparation budget bounds the local accepted-platform read.
 "crates/plurxd-http/src/http/developer.rs" = 5
 # direct_start_failure_tests.rs 7 -> 10: the owner-slot regression test bounds each release wait by
@@ -5593,12 +5595,14 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 2
 "crates/plurxd-http/src/http/stream/tests.rs" = 23
-"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 5
+"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 10
 "crates/plurxd-http/src/http/system.rs" = 1
 "crates/plurxd-http/src/http/system/tests.rs" = 2
 "crates/plurxd-http/src/http/tests.rs" = 42
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 6
-"crates/plurxd-http/src/http/transcode_copies.rs" = 4
+# +1: the pause before a busy holder is asked again; the copy's cancel and
+# deadline bound it.
+"crates/plurxd-http/src/http/transcode_copies.rs" = 5
 "crates/plurxd-http/src/https/admin.rs" = 3
 "crates/plurxd-http/src/https/transport.rs" = 7
 "crates/plurxd-http/src/lib.rs" = 8
@@ -8283,8 +8287,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/subtitle_ride_along/testing.rs" = 1
 "crates/plurxd-media-core/src/subtitle_ride_along/tests.rs" = 6
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 5
-# The ninth is a test fixture: it runs FFmpeg once to write a primed Matroska file and awaits it.
-"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 9
+# One is a test fixture: it runs FFmpeg once to write a primed Matroska file and awaits it.
+# One is the provisional caption pass at the playhead: 30 s limit, awaited and reaped by the bounded runner.
+"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 10
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 2
 "crates/plurxd-media-core/src/subtitles.rs" = 4
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 7
@@ -8566,7 +8571,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd-http/src/http/trakt.rs" = 1
-"crates/plurxd-http/src/http/transcode_copies.rs" = 1
+# The copy answer tests build and read HTTP statuses (+4); nothing is launched.
+"crates/plurxd-http/src/http/transcode_copies.rs" = 5
 "crates/plurxd-http/src/http/web.rs" = 3
 "crates/plurxd-http/src/https/redirect.rs" = 12
 "crates/plurxd-http/src/https/transport.rs" = 3

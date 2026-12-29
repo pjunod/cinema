@@ -2814,6 +2814,7 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_waiter_consumer_index(admission)),
         |store, admission, _| Box::pin(store.install_dv_active_area_schema(admission)),
         |store, admission, _| Box::pin(store.install_maintenance_indexes(admission)),
+        |store, admission, _| Box::pin(store.install_queue_upkeep(admission)),
         // Binge first: the version-2 watch-signal triggers read its tables.
         |store, admission, _| Box::pin(store.install_binge_schema(admission)),
         |store, admission, _| Box::pin(store.install_watch_signal_schema(admission)),
@@ -6439,8 +6440,9 @@ impl HiqliteAuthStore {
     }
 
     /// The queue maintenance indexes standalone SQLite adds as v168. Indexes
-    /// change no rows and no query names one, so a catalog without them
-    /// gives the same results, only more slowly.
+    /// change no rows. Only the queue upkeep command names any, and it is not
+    /// used on a catalog without them, so such a catalog gives the same
+    /// results, only more slowly.
     async fn install_maintenance_indexes(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -6506,6 +6508,55 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "reader turn schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_queue_upkeep(&self) -> Result<bool, StoreError> {
+        let expected = super::background_queue_upkeep::objects();
+        let statements =
+            serde_json::to_string(&expected.iter().map(|(_, _, sql)| *sql).collect::<Vec<_>>())
+                .map_err(|error| StoreError::Task(error.to_string()))?;
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the command must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_queue_upkeep",
+                "SELECT count(*) AS count FROM sqlite_master WHERE sql IN (SELECT value FROM json_each($1))",
+                params!(statements),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == expected.len() as i64))
+    }
+
+    /// The queue upkeep command standalone SQLite adds as v180. Its searches
+    /// name two maintenance indexes, so it follows them.
+    async fn install_queue_upkeep(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_queue_upkeep().await? {
+            return Ok(());
+        }
+        // Objects of the same name with other text are replaced in the same
+        // transaction. The table keeps no rows, and dropping it drops its
+        // triggers.
+        let statements = std::iter::once("DROP TABLE IF EXISTS queue_upkeep_commands")
+            .chain(
+                super::background_queue_upkeep::objects()
+                    .into_iter()
+                    .map(|(_, _, sql)| sql),
+            )
+            .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+            .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_queue_upkeep().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "queue upkeep install did not settle".into(),
         ))
     }
 

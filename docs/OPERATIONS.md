@@ -1535,6 +1535,8 @@ needs two voters to commit and still tolerates one voter failure. Eligibility
 for singleton work is re-derived from committed Raft membership on every
 decision, not from the role the process booted with.
 
+It runs no [AI subtitle work](features/AI-SUBTITLES-PLAN.md#learners) either.
+
 #### Eligibility and readiness
 
 The learner route matrix is fail-closed. A route not listed here returns `503

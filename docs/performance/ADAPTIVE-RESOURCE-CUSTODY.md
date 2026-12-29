@@ -249,8 +249,40 @@ ended. A data directory on a filesystem without working locks is unsafe. Two
 live daemons could open it, and the second would write off work that the first
 still does.
 What has scratch or output, a contained root, hardware, a tuner or a remote
-attempt stays fully charged by this rule, because files outlive the proof. A
+attempt stays charged by this rule, because files outlive the proof. A
 daemon that was not PID 1 proves nothing on the same boot.
+
+**Amendment, 2026-12-28 — an encode or a copy that a reboot ended holds its
+files and no producer slot.** Its row has scratch, so the rule above keeps it.
+Until this change it was kept whole, with the unknown peak of a process that the
+reboot had ended. One such peak excludes every other producer, in the ledger and
+in the journal. So a host that went down during an encode, a rolling copy or an
+indexed copy refused every new one, at every later start, and nothing settled
+the row.
+
+A reboot ends every process of the earlier boot, whether or not the daemon was
+PID 1 and whether or not the job had a cgroup of its own. If the owner of such a
+producer, and every instance that adopted it, ran on an earlier boot, the ledger
+now charges only the job's `scratch_bytes`. Its processes, CPU, memory,
+descriptors and hardware sessions ended with the boot. The journal's producer
+check skips the same rows, from the same set
+(`ended_processes::rebooted_producers`). A tuner, a remote attempt or a row of
+the older untyped format stays charged in full. A rolling copy that is also
+proven extinct (amendment of 2026-12-20) keeps that rule's charge, with its
+memory and descriptors.
+
+A trial encode is treated the same, but keeps its trial group, because an older
+release refuses a journal with two. No new trial starts while the row is
+unsettled: a request gets no trial permit and uses ordinary admission. The group no longer refuses the ledger's support reservations,
+without which no contained producer starts.
+
+The proof is process-local, as above: nothing is written, and an older release
+opens the journal. The row still counts as unreconciled custody. Its output
+stays on disk, protected and never served, because this start does not remove
+it (see the table below). Each such reboot therefore adds a row and its scratch
+charge, towards the limit of 1,024 rows and the scratch limit. Startup warns with
+the count, and `resource_ownership.ended_custody.rebooted_producers` in the
+system report shows it.
 
 **Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
 container ended is removed at the next start.** An indexed copy counts as an
@@ -325,7 +357,7 @@ These stay held at every later start:
 | A write had already failed, a removal had an unknown result, or the output was being handed over for reuse | The record does not say what is on disk | None |
 | The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
 | A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
-| Anything after a reboot, and finished output after a container restart | Not part of this change | None |
+| Anything after a reboot, and finished output after a container restart | Not part of this change. An unfinished job is then charged for its files only (amendment of 2026-12-28) | None |
 
 No supported action releases the charge of a job that is held for good. Do not
 edit or delete the journal to get it back.

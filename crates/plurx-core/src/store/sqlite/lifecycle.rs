@@ -1,4 +1,5 @@
 //! Private ownership of SQLite operations and actual connection closure.
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
@@ -9,16 +10,28 @@ use crate::error::StoreError;
 struct Operations {
     closing: bool,
     active: usize,
+    next_write: u64,
+    /// Admission order of the writer operations that have not finished.
+    writes: BTreeSet<u64>,
 }
 
 #[derive(Default)]
 pub(super) struct ConnectionLifecycle {
     operations: Mutex<Operations>,
-    idle: tokio::sync::Notify,
+    /// Signalled when a write finishes and when the last operation does.
+    finished: tokio::sync::Notify,
     pub(super) close_owner: Mutex<()>,
 }
 impl ConnectionLifecycle {
+    /// Admit work that cannot write: a reader or an integrity check.
     pub(super) fn admit(self: &Arc<Self>) -> Result<Operation, StoreError> {
+        self.admit_operation(false)
+    }
+    /// Admit work on the writer connection.
+    pub(super) fn admit_write(self: &Arc<Self>) -> Result<Operation, StoreError> {
+        self.admit_operation(true)
+    }
+    fn admit_operation(self: &Arc<Self>, writes: bool) -> Result<Operation, StoreError> {
         let mut state = self
             .operations
             .lock()
@@ -30,7 +43,16 @@ impl ConnectionLifecycle {
             .active
             .checked_add(1)
             .ok_or_else(|| StoreError::Task("SQLite operation ownership overflow".into()))?;
-        Ok(Operation(Arc::clone(self)))
+        let write = writes.then(|| {
+            let ticket = state.next_write;
+            state.next_write += 1;
+            state.writes.insert(ticket);
+            ticket
+        });
+        Ok(Operation {
+            lifecycle: Arc::clone(self),
+            write,
+        })
     }
     pub(super) fn begin_close(&self) {
         self.operations
@@ -39,20 +61,33 @@ impl ConnectionLifecycle {
             .closing = true;
     }
     pub(super) async fn wait_idle(&self) {
+        self.wait_until(|state| state.active == 0).await;
+    }
+    /// Wait for the writes admitted before this call. Readers and later
+    /// writes do not extend the wait.
+    pub(super) async fn wait_admitted_writes(&self) {
+        let next = self
+            .operations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_write;
+        self.wait_until(|state| state.writes.first().is_none_or(|oldest| *oldest >= next))
+            .await;
+    }
+    async fn wait_until(&self, done: impl Fn(&Operations) -> bool) {
         loop {
-            let idle = self.idle.notified();
-            tokio::pin!(idle);
-            idle.as_mut().enable();
-            if self
-                .operations
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .active
-                == 0
-            {
+            let finished = self.finished.notified();
+            tokio::pin!(finished);
+            finished.as_mut().enable();
+            if done(
+                &self
+                    .operations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ) {
                 return;
             }
-            idle.await;
+            finished.await;
         }
     }
     #[cfg(test)]
@@ -65,17 +100,23 @@ impl ConnectionLifecycle {
 }
 
 /// Moved into the actual blocking worker, never retained only by its waiter.
-pub(super) struct Operation(Arc<ConnectionLifecycle>);
+pub(super) struct Operation {
+    lifecycle: Arc<ConnectionLifecycle>,
+    write: Option<u64>,
+}
 impl Drop for Operation {
     fn drop(&mut self) {
         let mut state = self
-            .0
+            .lifecycle
             .operations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.active -= 1;
-        if state.active == 0 {
-            self.0.idle.notify_waiters();
+        let wrote = self
+            .write
+            .is_some_and(|ticket| state.writes.remove(&ticket));
+        if wrote || state.active == 0 {
+            self.lifecycle.finished.notify_waiters();
         }
     }
 }
