@@ -1180,6 +1180,21 @@ test("a refused or failing key is never reported as not set up",async()=>{
   assert.match(accountRow(html),text);assert.doesNotMatch(html,/Not set up\./);
  }
 });
+test("copying diagnostics keeps the Tailscale message on screen and only copies the cleanup code and status",async()=>{
+ const message="Device cinema-den belongs to viewer@example.invalid";
+ const status=clusterStatus("node-a",{pending_cleanup:1n,last_error:"sharing_network_unavailable",last_error_status:400n,last_error_message:message});
+ status.host_setup.checked_at_ms=BigInt(Date.now());
+ const h=await clusterPage([nodeRow("node-a","alpha")],status);
+ let copied;
+ h.c.navigator={clipboard:{writeText:async text=>{copied=text;}}};
+ await vm.runInContext("sharingCopyDiagnostics()",h.c);
+ const account=JSON.parse(copied).status.network_authorization;
+ assert.equal(account.last_error_status,400);
+ assert.equal(account.last_error,"sharing_network_unavailable");
+ assert.doesNotMatch(copied,/cinema-den|viewer@example/);
+ assert.ok(h.element.innerHTML.includes(message));
+ assert.match(h.element.innerHTML,/Review.*before sharing/);
+});
 test("ended shares that stay at Tailscale have their own row with its answer, never an invitation problem",async()=>{
  const cleanupRow=html=>html.match(/<li[^>]*>(?:(?!<\/li>).)*Removing ended shares(?:(?!<\/li>).)*<\/li>/)?.[0];
  const page=async patch=>(await clusterPage([nodeRow("node-a","alpha")],clusterStatus("node-a",patch))).element.innerHTML;
