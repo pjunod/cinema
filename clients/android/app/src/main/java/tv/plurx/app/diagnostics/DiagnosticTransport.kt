@@ -21,6 +21,11 @@ import kotlin.coroutines.resumeWithException
 internal class DiagnosticTransport(private val app: Context, private val namespace: String, val authorization: Session.PlaybackAuthorization = Session.playbackAuthorization()) {
     class Failure(val status: Int = 0, message: String = "Report connection failed. Retry or save this local report.") : Exception(message)
     companion object {
+        // Preserve the incident timestamp in the ZIP but include the retry.
+        fun snapshotEnd(capture: DiagnosticCapture): Long =
+            if (capture.mode == "reproduction") capture.incidentMs + (capture.windowMs.coerceIn(600000, 900000) - 600000)
+            else capture.incidentMs
+
         fun snapshotCorrelations(events: List<DiagnosticEvent>): List<JsonPrimitive> =
             events.asReversed().asSequence()
                 .mapNotNull { it.facts["correlation"] as? JsonPrimitive }
@@ -121,7 +126,7 @@ internal class DiagnosticTransport(private val app: Context, private val namespa
                 suspend fun create(includeRelated: Boolean) = json(
                     authorization.origin, "/api/v1/diagnostics/snapshots", cinema = true,
                     body = buildJsonObject {
-                        put("incident_at_ms", capture.incidentMs)
+                        put("incident_at_ms", snapshotEnd(capture))
                         put("window_ms", 600000)
                         put("include_system", includeSystem)
                         labels.firstOrNull()?.let { put("correlation", it) }

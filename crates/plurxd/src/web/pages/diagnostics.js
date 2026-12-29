@@ -90,7 +90,9 @@ async function diagnosticCollect(run,includeSystem) {
       if(typeof label==='string'&&/^s-[0-9a-f]{64}$/.test(label))labels.add(label);
     }
     const [correlation,...related]=labels;
-    const body={incident_at_ms:Date.parse(run.capture.captured_at),window_ms:Math.min(600000,run.capture.window_ms),include_system:includeSystem,...(correlation?{correlation}:{})};
+    // The original report time stays frozen when reproduction appends events.
+    const extension=run.capture.mode==='reproduction'?Math.min(300000,Math.max(0,run.capture.window_ms-600000)):0;
+    const body={incident_at_ms:Date.parse(run.capture.captured_at)+extension,window_ms:Math.min(600000,run.capture.window_ms),include_system:includeSystem,...(correlation?{correlation}:{})};
     const create=fields=>api('/diagnostics/snapshots',{method:'POST',body:fields,signal:run.controller.signal});
     let job;
     try{job=await create(related.length?{...body,related}:body);}
@@ -98,8 +100,9 @@ async function diagnosticCollect(run,includeSystem) {
       if(error.status!==400||!related.length||!diagnosticCurrent(run))throw error;
       job=await create(body); // Older servers reject unknown request fields.
     }
-    if(!diagnosticCurrent(run))return;snapshotId=job.id;
-    const deadline=performance.now()+6000;while(diagnosticCurrent(run)&&performance.now()<deadline){const result=await api('/diagnostics/snapshots/'+job.id,{signal:run.controller.signal});if(!diagnosticCurrent(run))return;if(result.state!=='pending'){if(result.version!==CinemaDiagnosticWire.version||!Array.isArray(result.events)||result.events.length>10000)throw new Error('Invalid projection');result.events=result.events.map(e=>CinemaDiagnosticWire.event(JSON.stringify(e)));if(serial===run.snapshotSerial)run.server=result;break;}await new Promise(resolve=>setTimeout(resolve,250));}
+    snapshotId=job.id;
+    if(!diagnosticCurrent(run)||serial!==run.snapshotSerial)return;
+    const deadline=performance.now()+6000;while(diagnosticCurrent(run)&&serial===run.snapshotSerial&&performance.now()<deadline){const result=await api('/diagnostics/snapshots/'+job.id,{signal:run.controller.signal});if(!diagnosticCurrent(run))return;if(result.state!=='pending'){if(result.version!==CinemaDiagnosticWire.version||!Array.isArray(result.events)||result.events.length>10000)throw new Error('Invalid projection');result.events=result.events.map(e=>CinemaDiagnosticWire.event(JSON.stringify(e)));if(serial===run.snapshotSerial)run.server=result;break;}await new Promise(resolve=>setTimeout(resolve,250));}
   }catch(_){if(diagnosticCurrent(run)&&serial===run.snapshotSerial)run.server={state:'unavailable',components:[{name:'server',state:'unavailable',reason:'connection_failed'}],events:[]};}finally{const id=snapshotId;if(/^[a-f0-9-]{36}$/.test(id||'')&&run.generation===AUTH_GENERATION){const cleanup=new AbortController();const timer=setTimeout(()=>cleanup.abort(),1000);try{await api('/diagnostics/snapshots/'+id,{method:'DELETE',signal:cleanup.signal});}catch(_){}finally{clearTimeout(timer);}}}diagnosticCoverage(run);
 }
 async function diagnosticBundle(run) {

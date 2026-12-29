@@ -8,7 +8,12 @@ final class DiagnosticCaptureTests: XCTestCase {
         for label in labels + [labels[7]] {
             recorder.record("playback", "state", ["correlation": .text(label)])
         }
-        let events = recorder.freeze().events
+        var retry = recorder.freeze()
+        XCTAssertEqual(DiagnosticTransport.snapshotEnd(retry), retry.incidentMs)
+        retry.mode = "reproduction"
+        retry.windowMs = 720_000
+        XCTAssertEqual(DiagnosticTransport.snapshotEnd(retry), retry.incidentMs + 120_000)
+        let events = retry.events
         XCTAssertEqual(DiagnosticTransport.snapshotCorrelations(events), [7, 9, 8, 6, 5, 4, 3, 2].map { labels[$0] })
         XCTAssertTrue(DiagnosticTransport.snapshotCorrelations([]).isEmpty)
     }

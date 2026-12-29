@@ -701,23 +701,33 @@ async fn collect(
             async move {
                 let peer = peer?;
                 let base = peer.http_base?;
-                let bytes = serde_json::to_vec(&scope).ok()?;
-                let answer = transport
-                    .request(
-                        &peer.node_id,
-                        &base,
-                        reqwest::Method::POST,
-                        PEER_PATH,
-                        bytes,
-                        deadline_after(Duration::from_secs(2)),
-                        PEER_BYTES,
-                        PeerAuthMode::ExactRequestAndMemberResponse,
-                    )
-                    .await
-                    .ok()?;
-                if !answer.status.is_success() {
-                    return None;
-                }
+                let deadline = deadline_after(Duration::from_secs(2));
+                let mut legacy = false;
+                let answer = loop {
+                    let answer = transport
+                        .request(
+                            &peer.node_id,
+                            &base,
+                            reqwest::Method::POST,
+                            PEER_PATH,
+                            serde_json::to_vec(&scope).ok()?,
+                            deadline,
+                            PEER_BYTES,
+                            PeerAuthMode::ExactRequestAndMemberResponse,
+                        )
+                        .await
+                        .ok()?;
+                    if answer.status.is_success() {
+                        break answer;
+                    }
+                    if answer.status != StatusCode::BAD_REQUEST || scope.related.is_empty() {
+                        return None;
+                    }
+                    // A worker from before multi-session reports accepts the
+                    // primary only. The retry shares the original deadline.
+                    scope.related.clear();
+                    legacy = true;
+                };
                 let value = strict_json(&answer.body, PEER_BYTES).ok()?;
                 let mut projection: Projection = serde_json::from_value(value).ok()?;
                 if projection.version != VERSION || projection.events.len() > 2000 {
@@ -735,17 +745,30 @@ async fn collect(
                         .facts
                         .insert("node".into(), format!("node-{}", index + 2).into());
                 }
+                if legacy && projection.state == "complete" {
+                    projection.state = "partial".into();
+                    projection.components.clear();
+                }
                 Some(projection)
             }
         })
         .collect();
     let futures = stream::iter(requests).buffer_unordered(4);
     futures_util::pin_mut!(futures);
-    let mut missing = 0;
+    let mut missing = false;
+    let mut partial = None;
     while let Some(peer) = futures.next().await {
         if let Some(peer) = peer {
             if peer.state != "complete" {
-                missing += 1;
+                let overflow = peer
+                    .components
+                    .iter()
+                    .any(|c| c.reason.as_deref() == Some("overflow"));
+                if overflow {
+                    partial = Some("overflow");
+                } else {
+                    partial.get_or_insert("context_unavailable");
+                }
             }
             if let (Ok(local), Ok(dropped)) = (
                 result.dropped_events.parse::<u64>(),
@@ -755,10 +778,10 @@ async fn collect(
             }
             result.events.extend(peer.events);
         } else {
-            missing += 1;
+            missing = true;
         }
     }
-    if missing > 0 || omitted {
+    if missing || omitted || partial.is_some() {
         result.state = "partial".into();
         result.components.push(Component {
             name: "workers".into(),
@@ -766,8 +789,10 @@ async fn collect(
             reason: Some(
                 if omitted {
                     "node_limit"
-                } else {
+                } else if missing {
                     "peer_unavailable"
+                } else {
+                    partial.unwrap_or("context_unavailable")
                 }
                 .into(),
             ),

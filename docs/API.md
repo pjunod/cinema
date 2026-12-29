@@ -5856,7 +5856,8 @@ private/no-store; snapshot and provisioning request JSON is limited to 16 KiB.
 
 Ordinary snapshots select only positively attributed events for that user.
 A signed-in report can ask for the last eight distinct playback sessions in
-its capture, newest first. The primary `correlation` is required when sending
+its capture, newest first. A reproduction uses the end of its frozen recording
+as the snapshot cutoff. The server window stays at ten minutes. The primary `correlation` is required when sending
 `related`. Each label is `s-` followed by 64 lowercase hexadecimal digits.
 The server checks each session separately against the viewer's retained route
 receipts, including after teardown. Missing sessions yield partial coverage

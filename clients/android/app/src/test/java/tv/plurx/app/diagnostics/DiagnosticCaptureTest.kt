@@ -14,7 +14,11 @@ class DiagnosticCaptureTest {
         for (label in labels + labels[7]) {
             recorder.record("playback", "state", mapOf("correlation" to JsonPrimitive(label)))
         }
-        val events = recorder.freeze().events
+        val frozen = recorder.freeze()
+        assertEquals(frozen.incidentMs, DiagnosticTransport.snapshotEnd(frozen))
+        val retry = frozen.copy(mode = "reproduction", windowMs = 720000)
+        assertEquals(frozen.incidentMs + 120000, DiagnosticTransport.snapshotEnd(retry))
+        val events = retry.events
         assertEquals(listOf(7, 9, 8, 6, 5, 4, 3, 2).map { JsonPrimitive(labels[it]) },
             DiagnosticTransport.snapshotCorrelations(events))
         assertTrue(DiagnosticTransport.snapshotCorrelations(emptyList()).isEmpty())

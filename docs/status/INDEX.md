@@ -4,6 +4,7 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 
 | First recorded | Effort | Now in |
 |---|---|---|
+| 2026-11-07 | Playback start: one engine, index by first play, one clock | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-19 | Dolby Vision F+ curve fit (FEL RPU re-fit) | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-09 | HDR enhancement source budget | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-12 | Fast-lane throughput | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |

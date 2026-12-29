@@ -194,11 +194,12 @@ test('report requests both retry sessions and falls back once on a legacy server
     }});
   vm.runInContext(slice(source,'function diagnosticSnapshot(', 'async function diagnosticBundle('),context);
   const run={token:'member',controller:new AbortController(),capture:{
-    captured_at:'2026-12-29T16:54:00Z',window_ms:600000,
+    captured_at:'2026-12-29T16:54:00Z',mode:'reproduction',window_ms:720000,
     events:[0,1,2,3,4,5,6,7,8,9,7].map(n=>({facts:{correlation:label(n)}})).concat({facts:{correlation:'private'}})
   }};
   await context.diagnosticSnapshot(run);
   assert.equal(requests.length,2);
+  assert.equal(requests[0].incident_at_ms,Date.parse(run.capture.captured_at)+120000);
   assert.equal(requests[0].correlation,label(7));
   assert.deepEqual(Array.from(requests[0].related),[9,8,6,5,4,3,2].map(label));
   assert.equal(requests[1].correlation,label(7));

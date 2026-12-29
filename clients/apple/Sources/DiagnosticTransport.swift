@@ -202,6 +202,12 @@ final class DiagnosticTransport: NSObject, URLSessionTaskDelegate, @unchecked Se
         guard DiagnosticWire.matches(value.invitation, "^[a-f0-9]{64}$"), value.expires_in_ms <= 86_400_000 else { throw Failure.invalid }
         try current(); guard let saved = String(data: try JSONEncoder().encode(InvitationAuthority(origin: try Self.origin(origin), secret: value.invitation)), encoding: .utf8), Self.vault(reportID + ":invitation", scope: scope).write(saved) else { throw Failure.storage }
     }
+    // The archive keeps the opening time. A reproduction extends the
+    // frozen window by up to five minutes after that incident.
+    static func snapshotEnd(_ capture: DiagnosticCapture) -> UInt64 {
+        guard capture.mode == "reproduction" else { return capture.incidentMs }
+        return capture.incidentMs + (min(900_000, max(600_000, capture.windowMs)) - 600_000)
+    }
     static func snapshotCorrelations(_ events: [DiagnosticEvent]) -> [String] {
         var labels: [String] = []
         for event in events.reversed() {
@@ -215,7 +221,7 @@ final class DiagnosticTransport: NSObject, URLSessionTaskDelegate, @unchecked Se
     }
     func snapshot(_ capture: DiagnosticCapture, includeSystem: Bool = false) async throws -> Projection {
         guard authorization.token != nil, capture.namespace != "anonymous" else { throw Failure.unavailable }
-        var fields: [String: Any] = ["incident_at_ms": capture.incidentMs, "window_ms": 600_000, "include_system": includeSystem]
+        var fields: [String: Any] = ["incident_at_ms": Self.snapshotEnd(capture), "window_ms": 600_000, "include_system": includeSystem]
         let labels = Self.snapshotCorrelations(capture.events)
         fields["correlation"] = labels.first
         if labels.count > 1 { fields["related"] = Array(labels.dropFirst()) }
