@@ -743,7 +743,6 @@ impl LocalDirectNode {
 
     /// Open the file, then let it settle.
     async fn play(&self) {
-        let manager = &self.state.transcode;
         let opened = self
             .try_open()
             .await
