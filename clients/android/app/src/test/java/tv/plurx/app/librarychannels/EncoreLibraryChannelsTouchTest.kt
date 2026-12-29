@@ -8,11 +8,19 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -213,6 +221,21 @@ class EncoreLibraryChannelsTouchTest {
         listOf("From start", "Channels", "More").forEach { assertEquals(it, line("Pause"), line(it), 1f) }
         fun top(text: String) = compose.onAllNodes(hasText(text), useUnmergedTree = true).onFirst().fetchSemanticsNode().boundsInRoot.top
         assertTrue(top("Night Ferry") > top("Harbor Nights · On now"))
+    }
+
+    /** The rail leaves a frame after full screen opens; a video surface resized in place can keep its old size. */
+    @Test @Config(qualifiers = TABLET) fun theFullScreenPictureIsMadeForTheSizeItIsDrawnAt() {
+        var rail by mutableStateOf(88.dp)
+        val made = mutableListOf<Int>()
+        compose.setContent {
+            Box(Modifier.padding(start = rail)) {
+                PictureOfThisSize { BoxWithConstraints { val width = constraints.maxWidth; remember { made += width } } }
+            }
+        }
+        compose.waitForIdle()
+        rail = 0.dp
+        compose.waitForIdle()
+        assertEquals(listOf(1192, 1280), made)
     }
 
     private fun saysNothingOfThePlayers() = listOf("server-now", "boundary", "Rejoin", "Following live", "HTTP")

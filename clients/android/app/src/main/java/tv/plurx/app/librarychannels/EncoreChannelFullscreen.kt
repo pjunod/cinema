@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -20,6 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -145,7 +147,7 @@ internal fun EncoreChannelFullscreen(
                 } else Modifier.focusRequester(pictureFocus).focusProperties { canFocus = alone }.focusable(),
             ),
     ) {
-        picture()
+        PictureOfThisSize(picture)
         if (alone && !said) return@Box
         val channel = going ?: watching
         // A paused picture can be behind the schedule, so it is named by what was joined.
@@ -203,4 +205,15 @@ internal fun EncoreChannelFullscreen(
             onBack = onLeave.takeIf { touch },
         )
     }
+}
+
+/**
+ * [picture], made again for each size it is given. Full screen is first laid
+ * out beside a tablet's rail, which leaves a frame later, and a video surface
+ * resized in place can keep drawing at its old size, small and off centre
+ * (see LiveTvPlayerSurface). One made at its size has no older size to keep.
+ */
+@Composable
+internal fun PictureOfThisSize(picture: @Composable () -> Unit) = BoxWithConstraints(Modifier.fillMaxSize()) {
+    key(constraints) { picture() }
 }
