@@ -3298,6 +3298,17 @@ curl -fsS -X DELETE "$PLURX/api/v1/cluster/nodes/$NODE_ID" \
   -H "Authorization: Bearer $PLURX_ADMIN_TOKEN" | jq .
 ```
 
+#### What removal does to the node's queued work
+
+Once the removal is final, the cluster settles what waited for the node, so none
+of it stays in Needs attention; a removal that is refused and rolled back
+touches nothing. A job that only that node could use (its prepared audio or
+video output, a copy of an artifact to it, a speech model on it) is cancelled
+with `node_removed`; a server that needs the same thing asks for its own. A job
+an administrator had only pinned there loses the pin and runs on any server. A
+failed index request that named the node is no longer counted, because running
+it again could not help.
+
 #### What removal does to the node's offline downloads
 
 Removal resolves the departing node's offline packages before the membership

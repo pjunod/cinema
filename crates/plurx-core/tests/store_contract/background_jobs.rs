@@ -1,7 +1,8 @@
 use super::{for_each_backend, seed_file, set_storage_domains};
 #[cfg(feature = "hiqlite-contract-tests")]
 use super::{
-    open_contract_hiqlite_store, populated_current_import_fixture, ContractCluster, HIQLITE_CASE,
+    open_contract_hiqlite_store, populated_current_import_fixture, ContractCluster,
+    CONTRACT_API_SECRET, HIQLITE_CASE,
 };
 use plurx_core::domain::PretranscodeRequirements;
 use plurx_core::store::background_jobs::*;
@@ -1481,6 +1482,11 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             // Its target moved on, but node-b runs that digest and may claim it.
             (request("elsewhere", "node-a", "node-b-engine"), REAL),
             (request("fenced", "node-removed", "live-engine"), REAL),
+            // A copy coordinator names no engine; its removed target ends it too.
+            (
+                request("fenced-copy", "node-removed", "coordination-contract:1"),
+                REAL,
+            ),
             (
                 NewAnalysisRequest {
                     file_id: moved_id,
@@ -1556,6 +1562,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         let dead = [
             "retired",
             "fenced",
+            "fenced-copy",
             "moved",
             "pipeline_superseded",
             "source_superseded",
@@ -8621,6 +8628,219 @@ async fn background_jobs_transcription_publication_is_atomic_namespaced_and_stop
         }
     })
     .await;
+}
+
+/// A job only a removed server could run is cancelled and its waiter with it;
+/// one an administrator only pinned there runs elsewhere. A server whose
+/// removal is not final, fenced as it already is, keeps all its work.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test]
+async fn hiqlite_settle_ends_jobs_that_wait_for_a_removed_server() {
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let store = open_contract_hiqlite_store(&cluster).await;
+    store
+        .validation_reset_contract_state()
+        .await
+        .expect("reset replicated contract state");
+    let raw = hiqlite::Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        true,
+        None,
+    )
+    .await
+    .expect("connect raw replicated client");
+    raw.execute(
+        "CREATE TABLE IF NOT EXISTS cluster_nodes (node_id TEXT PRIMARY KEY, removed_at INTEGER)",
+        hiqlite::params!(),
+    )
+    .await
+    .expect("the membership table");
+    for node in ["node-gone", "node-leaving"] {
+        raw.execute(
+            "INSERT INTO cluster_nodes (node_id, removed_at) VALUES ($1, NULL)",
+            hiqlite::params!(node),
+        )
+        .await
+        .expect("a member");
+    }
+    let store: std::sync::Arc<dyn plurx_core::store::Store> = std::sync::Arc::new(store);
+    let (_, file_id) = seed_file(&store, "removed-server").await;
+    let intent = EncodedOutputIntent {
+        target_node_id: "node-gone".into(),
+        target_height: 360,
+        requested_height: Some(360),
+        copy_for_burn: None,
+        audio_index: None,
+        audio_offset_ms: 0,
+        audio_claim: plurx_core::playback::audio::AudioClaim {
+            muxed_copy: None,
+            hls_truehd_sample_entry: None,
+            decoders: vec!["aac".into()],
+            sinks: vec![],
+        },
+        audio_delivery: plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
+            action: plurx_core::playback::audio::AudioAction::None,
+            downmix: None,
+            reason: "no_audio".into(),
+        },
+        subtitle_burn: None,
+        subtitle_digest: None,
+        hdr10_requested: false,
+        grade: plurx_core::transcode::OutputGrade::Sdr,
+        normalized_geometry: false,
+        profile: None,
+        width: 640,
+        height: 360,
+        plan_digest: "a".repeat(64),
+        executable_digest: "b".repeat(64),
+        engine_digest: "c".repeat(64),
+        candidate_id: None,
+        candidate_digest: None,
+    };
+    let output = JobPayload::EncodedOutputPrepare {
+        encoded_output_version: 1,
+        file_id,
+        source_generation: "source:1".into(),
+        source_size: 10_000,
+        source_mtime: 1,
+        source_object_version: "object:1".into(),
+        policy_generation: "policy:1".into(),
+        intent,
+        candidate_catalog: None,
+        scratch_bytes: 1_000,
+        reason: "recent_demand".into(),
+    };
+    let audio = |node: &str| JobPayload::AudioPacketPrepare {
+        file_id,
+        source_size: 10_000,
+        source_mtime: 1,
+        source_object_version: "a".repeat(64),
+        demand_key: "b".repeat(64),
+        contract: "c".repeat(64),
+        target_node_id: node.into(),
+    };
+    let build = JobPayload::FragmentIndexBuild {
+        file_id,
+        source_generation: "source:1".into(),
+        source_size: 10_000,
+        source_mtime: 1,
+        source_sha256: "d".repeat(64),
+        cache_key: "e".repeat(64),
+        pipeline_digest: "f".repeat(64),
+    };
+    let model = |node: &str| JobPayload::SubtitleModelOperation {
+        translation_profile: None,
+        action: plurx_core::store::background_jobs_transcription::ModelAction::Install,
+        model_id: format!("model-{node}"),
+        catalog_revision: "catalog-v1".into(),
+        model_sha256: "a".repeat(64),
+        adapter_contract: "whisper.cpp-1.9.2-cpu-v1".into(),
+        target_node_id: node.into(),
+    };
+    let mut ids = Vec::new();
+    for payload in [
+        output,
+        audio("node-gone"),
+        model("node-gone"),
+        audio("node-leaving"),
+        audio("node-here"),
+        build,
+    ] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let node = payload.target_node_id().map(str::to_owned);
+        let outcome = store
+            .enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload,
+                dedupe_key: id.clone(),
+                priority: 1,
+                not_before_ms: 1_000,
+                now_ms: 1_000,
+                request: JobRequest {
+                    scope: "removed-server".into(),
+                    request_id: id.clone(),
+                    request_digest: "a".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: id.clone(),
+                    target_node_id: node,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("enqueue");
+        assert!(
+            matches!(outcome, EnqueueOutcome::Accepted { .. }),
+            "{outcome:?}"
+        );
+        ids.push(id);
+    }
+    let pinned = &ids[5];
+    assert!(store
+        .pin_background_job(pinned, Some("node-gone"), 1_001)
+        .await
+        .expect("pin"));
+    // Both removals have begun; neither is final.
+    for node in ["node-gone", "node-leaving"] {
+        store
+            .put_setting(&format!("internal.cluster_job_owner_removed.{node}"), "1")
+            .await
+            .expect("fence");
+    }
+    let begun = super::contract_applied_index(&raw).await;
+    store.settle_analysis_requests(1_002).await.expect("settle");
+    assert_eq!(
+        super::contract_applied_index(&raw).await,
+        begun,
+        "a removal that may still be rolled back touches no job"
+    );
+    raw.execute(
+        "UPDATE cluster_nodes SET removed_at = 1003 WHERE node_id = $1",
+        hiqlite::params!("node-gone"),
+    )
+    .await
+    .expect("the removal is final");
+    store.settle_analysis_requests(1_004).await.expect("settle");
+    for (index, id) in ids.iter().enumerate() {
+        let job = store.background_job(id).await.expect("read").expect("job");
+        let waiters = store
+            .job_waiters(WaiterQuery {
+                job_id: id.clone(),
+                after: None,
+                limit: 10,
+            })
+            .await
+            .expect("waiters")
+            .waiters;
+        assert_eq!(waiters.len(), 1, "job {index}");
+        if index < 3 {
+            assert_eq!(job.state, JobState::Cancelled, "job {index}");
+            assert_eq!(job.last_error_code.as_deref(), Some("node_removed"));
+            assert_eq!(waiters[0].state, "cancelled", "job {index}");
+        } else {
+            assert_eq!(job.state, JobState::Queued, "job {index}");
+            assert_eq!(job.last_error_code, None, "job {index}");
+            assert_eq!(waiters[0].state, "pending", "job {index}");
+        }
+    }
+    let after = store.job_overview(1_005, None).await.expect("overview");
+    assert!(
+        after.nodes.iter().all(|count| count.node_id != "node-gone"),
+        "the pin is gone: {:?}",
+        after.nodes
+    );
+    let settled = super::contract_applied_index(&raw).await;
+    store.settle_analysis_requests(1_006).await.expect("settle");
+    assert_eq!(
+        super::contract_applied_index(&raw).await,
+        settled,
+        "nothing is owed now, so nothing is replicated"
+    );
 }
 
 #[tokio::test]

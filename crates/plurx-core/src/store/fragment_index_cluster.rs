@@ -2480,6 +2480,8 @@ pub(crate) fn analysis_failure_actionable_sql(row: &str, live: &str) -> String {
           AND NOT {verdict} \
           AND NOT {unclaimable} \
           AND NOT {settled} \
+          AND NOT ({row}.component = 'fragment_index' AND EXISTS (SELECT 1 FROM settings \
+            WHERE key = '{REMOVED_TARGET_FENCE_PREFIX}' || {row}.target_node_id)) \
           AND EXISTS (SELECT 1 FROM files source WHERE source.id = {row}.file_id \
             AND source.size = {row}.source_size AND source.mtime = {row}.source_mtime))"
     )

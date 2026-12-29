@@ -3423,6 +3423,95 @@ const PIN_JOB_SQL: &str = r#"UPDATE background_jobs SET target_node_id = json_ex
       WHERE key = 'internal.cluster_job_owner_removed.' || json_extract($1, '$.node_id')))
   RETURNING 'true' AS result_json"#;
 
+/// Whether `background_jobs` waits, queued, for a node whose removal is final.
+/// The settings fence is not enough: it is written when a removal begins, and
+/// a removal can still be refused and rolled back. An offline download's
+/// placement is not an administrator's pin; the download's own settlement
+/// moves or ends it.
+#[cfg(feature = "hiqlite-store")]
+macro_rules! waits_for_departed_node_sql {
+    () => {
+        "EXISTS (SELECT 1 FROM cluster_nodes WHERE removed_at IS NOT NULL)
+    AND state = 'queued' AND target_node_id IS NOT NULL AND revision < 9223372036854775807
+    AND target_node_id IN (SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM background_job_waiters waiter
+      WHERE waiter.job_id = background_jobs.id AND waiter.state = 'pending'
+        AND waiter.consumer_kind = 'offline_preparation')"
+    };
+}
+
+/// The node a job's payload names; an output preparation names it in its
+/// intent. NULL for a job any node can run.
+#[cfg(feature = "hiqlite-store")]
+macro_rules! payload_node_sql {
+    () => {
+        "COALESCE(json_extract(payload_json, '$.target_node_id'),
+        json_extract(payload_json, '$.intent.target_node_id'))"
+    };
+}
+
+#[cfg(feature = "hiqlite-store")]
+const DEPARTED_NODE_JOBS_OWED_SQL: &str = concat!(
+    "SELECT 'true' AS result_json FROM background_jobs WHERE ",
+    waits_for_departed_node_sql!(),
+    " AND created_at_ms <= json_extract($1, '$.now_ms') LIMIT 1"
+);
+
+#[cfg(feature = "hiqlite-store")]
+const SETTLE_DEPARTED_NODE_JOBS_SQL: &str = concat!(
+    "UPDATE background_jobs SET
+    state = CASE WHEN ",
+    payload_node_sql!(),
+    " IS NULL THEN state ELSE 'cancelled' END,
+    last_error_code = CASE WHEN ",
+    payload_node_sql!(),
+    " IS NULL THEN last_error_code ELSE 'node_removed' END,
+    target_node_id = CASE WHEN ",
+    payload_node_sql!(),
+    " IS NULL THEN NULL ELSE target_node_id END,
+    revision = revision + 1,
+    updated_at_ms = MAX(updated_at_ms, json_extract($1, '$.now_ms'))
+  WHERE id IN (SELECT id FROM background_jobs WHERE ",
+    waits_for_departed_node_sql!(),
+    " ORDER BY created_at_ms, id LIMIT 128)
+  RETURNING 'true' AS result_json"
+);
+
+/// Settles queued jobs that wait for a node membership has removed; returns
+/// how many. A job whose payload names that node makes something only it could
+/// use, so it is cancelled; one an administrator only pinned there loses the
+/// pin and runs anywhere. The store must hold the membership tables.
+#[cfg(feature = "hiqlite-store")]
+pub(super) async fn settle_jobs_of_departed_nodes<T: QueueSql>(
+    store: &T,
+    now_ms: i64,
+) -> Result<usize, StoreError> {
+    let request = encode(&serde_json::json!({ "now_ms": now_ms }))?;
+    // Asked first, so a pass with nothing to settle replicates nothing. It
+    // must use `$1`, which is always bound. A replica that lags leaves the job to the next pass.
+    if store
+        .queue_sql(
+            DEPARTED_NODE_JOBS_OWED_SQL.to_owned(),
+            request.clone(),
+            false,
+            false,
+        )
+        .await?
+        .is_empty()
+    {
+        return Ok(0);
+    }
+    Ok(store
+        .queue_sql(
+            SETTLE_DEPARTED_NODE_JOBS_SQL.to_owned(),
+            request,
+            true,
+            true,
+        )
+        .await?
+        .len())
+}
+
 /// Per-node job counts for the overview: running by owner, queued only where
 /// the job is pinned or targeted to the node.
 const NODE_JOB_COUNTS_SQL: &str = r#"SELECT json_object('node_id', node_id,

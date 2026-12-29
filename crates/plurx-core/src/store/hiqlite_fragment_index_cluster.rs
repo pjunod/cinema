@@ -1713,8 +1713,9 @@ impl HiqliteAuthStore {
     }
 
     /// [`Self::retire_analysis_requests_where`] for every node membership
-    /// has removed. A store used before membership created `cluster_nodes`
-    /// (the store contract, a fresh install) has no removed node to consult.
+    /// has removed, and the settlement of the queued jobs that wait for one. A
+    /// store used before membership created `cluster_nodes` (the store
+    /// contract, a fresh install) has no removed node to consult.
     async fn retire_requests_of_removed_nodes(
         &self,
         method: &'static str,
@@ -1734,6 +1735,13 @@ impl HiqliteAuthStore {
             .is_some_and(|row| row.0 != 0);
         if !membership {
             return Ok(0);
+        }
+        // Their queued jobs too. Housekeeping beside the requests: a failure
+        // here must not stop them from being retired.
+        match super::background_jobs::settle_jobs_of_departed_nodes(self, now_ms).await {
+            Ok(0) => {}
+            Ok(settled) => tracing::info!(settled, "settled a removed node's queued jobs"),
+            Err(error) => tracing::warn!(%error, "settling a removed node's queued jobs"),
         }
         // Every pass asks this, and a removed node almost never has a request
         // left. Replicating the update regardless would make every node apply
