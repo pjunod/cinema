@@ -16,9 +16,9 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    # Run 5447 passed 213 commands; the next feature target was still compiling
-    # at 30 minutes. Full completion time remains unmeasured.
-    timeout-minutes: 60
+    # The same tests as ci.yml's cluster_wal, whose longest passing run took 86
+    # minutes with a warm cache.
+    timeout-minutes: 130
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
