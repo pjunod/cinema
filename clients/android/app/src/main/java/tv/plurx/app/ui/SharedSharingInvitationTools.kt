@@ -7,9 +7,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -27,7 +24,6 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import com.google.zxing.RGBLuminanceSource
-import com.google.zxing.common.BitMatrix
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -197,27 +193,7 @@ internal fun writeSharingInvitationImage(directory: File, bitmap: Bitmap): File 
 internal fun sharingInvitationBitmap(text: String): Bitmap {
     val matrix = sharingInvitationQR(text)
     if (text.startsWith(SharedSharingPackedInvitation.PREFIX)) return brandedQrBitmap(matrix)
-    val pixels = IntArray(matrix.width * matrix.height) { i -> if (matrix[i % matrix.width, i / matrix.width]) android.graphics.Color.BLACK else android.graphics.Color.WHITE }
-    return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
-}
-
-/** A one-pixel-a-module code at twelve pixels a module, with `docs/brand/icon-master.svg` on its center. */
-private fun brandedQrBitmap(matrix: BitMatrix): Bitmap {
-    val scale = 12
-    val bitmap = Bitmap.createBitmap(matrix.width * scale, matrix.height * scale, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bitmap); canvas.drawColor(Color.WHITE)
-    val paint = Paint().apply { color = Color.BLACK }
-    for (y in 0 until matrix.height) for (x in 0 until matrix.width) if (matrix[x, y]) {
-        canvas.drawRect((x * scale).toFloat(), (y * scale).toFloat(), ((x + 1) * scale).toFloat(), ((y + 1) * scale).toFloat(), paint)
-    }
-    val width = (sharingQRIconModules(matrix.width - 8) * scale).toFloat(); val left = (bitmap.width - width) / 2
-    paint.color = Color.WHITE; canvas.drawRect(left, left, left + width, left + width, paint)
-    canvas.translate(left + width * 0.06f, left + width * 0.06f); canvas.scale(width * 0.88f / 1024, width * 0.88f / 1024)
-    paint.isAntiAlias = true; paint.color = 0xFF0A0A0C.toInt(); canvas.drawRoundRect(0f, 0f, 1024f, 1024f, 205f, 205f, paint)
-    paint.style = Paint.Style.STROKE; paint.strokeCap = Paint.Cap.ROUND
-    paint.color = 0xFFEDEDEF.toInt(); paint.strokeWidth = 110f; canvas.drawArc(262f, 262f, 762f, 762f, 45f, 270f, false, paint)
-    paint.color = 0xFFE5484D.toInt(); paint.strokeWidth = 48f; canvas.drawLine(445f, 650f, 545f, 650f, paint)
-    return bitmap
+    return brandedQrBitmap(matrix, scale = 6, low = text.toByteArray(Charsets.UTF_8).size > SHARING_QR_MEDIUM_BYTES)
 }
 
 private fun readSharingInvitationImage(context: Context, uri: android.net.Uri): String {
