@@ -95,7 +95,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The nearby table of device sign-ins checks its committed shape: one more.
     // `settings_with_prefix` lists the sharing key holder's share records,
     // which its caller changes and removes: one more.
-    ("hiqlite.rs", 134),
+    // The queue upkeep command checks its committed statements: one more.
+    ("hiqlite.rs", 135),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -637,6 +638,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("subtitle_translation_index_count", STARTUP),
     ("has_waiter_consumer_index", STARTUP),
     ("has_maintenance_indexes", STARTUP),
+    ("has_queue_upkeep", STARTUP),
     ("reader_turn_schema", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
