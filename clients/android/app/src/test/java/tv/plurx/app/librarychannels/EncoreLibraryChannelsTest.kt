@@ -256,6 +256,7 @@ class EncoreLibraryChannelsTest {
         assertNull(channelFailureReason("Unable to resolve host"))
         // The server's own words name its files and its schedule, so only the code is read.
         assertEquals("Its file is missing or has changed.", channelFailureReason("the pinned file for this occurrence is missing or changed (scheduled_media_unavailable, HTTP 422)"))
+        assertEquals("Its file is missing or has changed.", channelFailureReason("the source could not be held for encoded preparation: opening /films/Green Hour (1972).mp4: No such file or directory (os error 2) (vod_source_rescan_required, HTTP 409)"))
         assertNull(channelFailureReason("vod engine unattested (vod_engine_unattested, HTTP 503)"))
     }
 
