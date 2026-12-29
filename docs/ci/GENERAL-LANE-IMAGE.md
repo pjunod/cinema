@@ -149,7 +149,6 @@ neither group.
 | `media-runtime-public.yml` `copy` | Its subject is the runner host's Docker daemon (registry copy). A job container is given no daemon socket. |
 | `rust-audit.yml` `base_image_drift` | The drift report needs a Docker daemon and buildx; it stays on the runner until the VM class with Docker exists. |
 | `ci-image.yml` probe job | It runs the image that workflow has just published, before any lane pins it. |
-| `validation-nightly.yml` `ffmpeg8-pacing` | The light VM uses the fleet mirror of Ubuntu 26.04 for the distribution's [FFmpeg 8 test](../VALIDATION.md). |
 
 The `[…, general, high-cpu]` jobs (image builds, release packaging, and the
 `index` and `resolve` jobs that use Buildx) are a different label set and are
