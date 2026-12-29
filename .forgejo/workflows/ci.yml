@@ -72,8 +72,9 @@ concurrency:
   # truth value of the expression, collapsing unrelated PRs into `ci-true`.
   # `github.ref` is already stable for repeated events of one PR and distinct
   # across PR, main, and tag refs, so it supplies the intended isolation
-  # without an expression-level fallback.
-  group: ci-${{ github.ref }}
+  # without an expression-level fallback. A coverage run on main names its
+  # commit, so it runs beside an ordinary main run instead of queueing behind it.
+  group: ci-${{ github.ref }}-${{ inputs.coverage_main_sha }}
   # A final promotion candidate must survive a newer event long enough to
   # retain a diagnostic result. Ordinary PRs and main pushes still supersede
   # their older work. Workflow concurrency is
