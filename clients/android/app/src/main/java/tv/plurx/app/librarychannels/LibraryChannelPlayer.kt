@@ -251,7 +251,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                     problem = null,
                 )
                 player.setMediaItem(
-                    MediaItem.Builder().setUri(started.playback.playlist_url)
+                    MediaItem.Builder().setUri(Session.url(started.playback.playlist_url))
                         .setMimeType(MimeTypes.APPLICATION_M3U8).build(),
                 )
                 player.prepare()
