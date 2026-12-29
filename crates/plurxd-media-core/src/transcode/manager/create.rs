@@ -3135,6 +3135,20 @@ impl TranscodeManager {
         Self::processed_upgrade_gates_with_ask(request, planning, hdr10_intent, ask.as_ref())
     }
 
+    /// Whether the client reports the container and transport of processed
+    /// output. The converted 8.1 copy a reconstruction replaces already
+    /// established the client's Dolby Vision HLS signalling; HDR10-E is new
+    /// HEVC.
+    #[cfg(target_os = "linux")]
+    pub(super) fn client_takes_processed_output(
+        caps: &plurx_core::playback::DeviceCaps,
+        profile81: bool,
+    ) -> bool {
+        (profile81 || caps.accepts_hvc1_fmp4_hls())
+            && caps.containers.iter().any(|container| container == "mp4")
+            && caps.transports.iter().any(|transport| transport == "hls")
+    }
+
     pub fn processed_upgrade_gates_with_ask(
         request: &SessionRequest,
         planning: &plurx_core::store::PlaybackPlanningSnapshot,
@@ -3251,12 +3265,7 @@ impl TranscodeManager {
             let Some(caps) = original.canonical_caps.as_ref() else {
                 return Err("the client did not report its playback capabilities".into());
             };
-            // The converted 8.1 copy this replaces already established the
-            // client's Dolby Vision HLS signalling; HDR10-E is new HEVC.
-            if !profile81 && !caps.accepts_hvc1_fmp4_hls()
-                || !caps.containers.iter().any(|container| container == "mp4")
-                || !caps.transports.iter().any(|transport| transport == "hls")
-            {
+            if !Self::client_takes_processed_output(caps, profile81) {
                 return Err(
                     "the client does not report HLS fMP4 HEVC (hvc1), which processed output needs"
                         .into(),
