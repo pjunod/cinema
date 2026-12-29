@@ -623,11 +623,31 @@ async fn native_sqlite_upgrade_drains_and_writes_a_clean_receipt() {
         } => {}
     }
     assert!(state.cluster.try_restart_admission().await.is_none());
+    // An accepted write outlasts the interactive inventory limit. The upgrade
+    // waits for it within its own drain budget instead of refusing.
+    let blocker = rusqlite::Connection::open(config.storage.data_dir.join("plurx.db"))
+        .expect("second database connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the database write lock");
+    let mut slow_write = Box::pin(state.store.put_setting("upgrade.slow", "landed"));
+    tokio::select! {
+        biased;
+        _ = &mut slow_write => panic!("the write lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(NATIVE_OUTAGE_INVENTORY_TIMEOUT + Duration::from_secs(2)).await;
+        blocker.execute_batch("ROLLBACK").expect("release the lock");
+    });
     drop(admission);
-    let Json(prepared) = tokio::time::timeout(Duration::from_secs(5), preparation)
+    let Json(prepared) = tokio::time::timeout(Duration::from_secs(30), preparation)
         .await
         .expect("native upgrade drain")
         .unwrap_or_else(|error| panic!("native shutdown preparation: {}", error.2));
+    release.await.expect("lock holder");
+    // Whether it landed or spent its busy timeout, it has settled.
+    let _ = slow_write.await;
     let expected_generation = format!(
         "native:{}",
         state.cluster.native_source_boot().expect("native boot")
