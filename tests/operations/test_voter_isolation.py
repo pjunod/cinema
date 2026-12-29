@@ -249,7 +249,6 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # The fast Rust gate, its image probe and the jobs below take a smaller container, so that
     # their VM fits more workers (docs/ci/RUST-GATE-IMAGE.md). Only the memory bound differs.
     GATE_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
-                           (".forgejo/workflows/lint.yml", "lint"),
                            (".forgejo/workflows/rust-gate-image.yml", "probe"),
                            (".forgejo/workflows/main-fast-lane.yml", "worker_control_proof"),
                            (".forgejo/workflows/ci.yml", "check"),
@@ -257,6 +256,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                            (".forgejo/workflows/ci.yml", "web_layout")})
     GATE_CAPS = {**CAPS, "--memory": "16g", "--memory-swap": "16g"}
     GATE_EFFECTIVE = {**EFFECTIVE, "memory.max": "17179869184"}
+    # The manual lint run takes one Clippy driver at a time: the largest needs about 7 GiB, so
+    # 10 GiB holds it. CI Fleet's catalog gives its VM 2 GiB more (docs/ci/GENERAL-LANE-IMAGE.md).
+    LINT_JOB = (".forgejo/workflows/lint.yml", "lint")
+    LINT_CAPS = {**CAPS, "--memory": "10g", "--memory-swap": "10g", "--cpus": "3", "--cpuset-cpus": "0-2"}
+    LINT_EFFECTIVE = {**EFFECTIVE, "memory.max": "10737418240", "cpu.max": "300000 100000",
+                      "cpuset.cpus.effective": "0-2"}
     # The Rust unit archive job has two routes, and a repository variable picks one: the compile
     # pool with the bounds above, or a VM the AWS overflow scaler launches for that one job, with
     # its own. The job's runner label, its container, the bounds it checks and the runner pool it
@@ -365,10 +370,12 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
 
     def caps_of(self, path, name):
         return (self.GATE_CAPS if (path, name) in self.GATE_JOBS
+                else self.LINT_CAPS if (path, name) == self.LINT_JOB
                 else self.POOL_ARCHIVE_CAPS if (path, name) == self.ARCHIVE_JOB else self.CAPS)
 
     def effective_of(self, path, name):
         return (self.GATE_EFFECTIVE if (path, name) in self.GATE_JOBS
+                else self.LINT_EFFECTIVE if (path, name) == self.LINT_JOB
                 else self.POOL_ARCHIVE_EFFECTIVE if (path, name) == self.ARCHIVE_JOB else self.EFFECTIVE)
 
     def verifier(self, job, package=False):
@@ -509,6 +516,18 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse(started)
                     script = script.replace("memory.max=17179869184 ", "memory.max=21474836480 ")
+                if (path, name) == self.LINT_JOB:
+                    # The same check with lint's own memory and CPU bounds, and no other difference.
+                    result, started = self.run_verifier(script, values=self.LINT_EFFECTIVE)
+                    self.assertEqual((result.returncode, started), (0, True), result.stderr)
+                    result, started = self.run_verifier(script)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(started)
+                    lint_bounds = ("memory.max=10737418240 memory.swap.max=0 "
+                                   "'cpu.max=300000 100000' cpuset.cpus.effective=0-2 ")
+                    self.assertEqual(script.count(lint_bounds), 1)
+                    script = script.replace(lint_bounds, "memory.max=21474836480 memory.swap.max=0 "
+                                                         "'cpu.max=400000 100000' cpuset.cpus.effective=0-3 ")
                 if (path, name) == self.ARCHIVE_JOB:
                     # Any CPUs its slice allows, and no other difference.
                     self.assertNotIn("cpuset", script)
@@ -534,6 +553,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         self.assertEqual([a.split()[0] for a, _ in differing], ["runs-on:", "options:", "for", "want=none"])
         # Each route's checked values are its container's options, not a second set of numbers.
         for caps, effective in ((self.CAPS, self.EFFECTIVE), (self.GATE_CAPS, self.GATE_EFFECTIVE),
+                                (self.LINT_CAPS, self.LINT_EFFECTIVE),
                                 (self.ARCHIVE_CAPS, self.ARCHIVE_EFFECTIVE)):
             self.assertEqual(effective, {
                 "memory.max": str(int(caps["--memory"].removesuffix("g")) * 1024**3), "memory.swap.max": "0",
