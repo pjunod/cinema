@@ -363,6 +363,10 @@ one-job CI Fleet Firecracker VM (2 vCPU / 5 GiB; the container gets 2 CPUs and
 3 GiB, and two whole CPUs is the floor below which a three-voter startup times
 out) on a non-voter slot that the fleet's Store policy lists. The slot's
 budget is what keeps several shards on one machine from oversubscribing it.
+The schema-lineage test, the topology, transport recovery and WAL jobs, and
+`vod_web` each run in a one-job VM of the `ci-fleet-plurx-heavy-v1` label class
+(4 CPUs, 20 GiB). Each recovery role job has a 225-minute timeout and a
+12600-second role budget, because the VM stops 14400 seconds after it starts.
 The worked example below is from when the
 shard count was bounded by the slots.
 

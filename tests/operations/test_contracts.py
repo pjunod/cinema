@@ -2210,8 +2210,13 @@ assert.equal(context.ACT_TIMER, null);
         vod_web = workflow.split("\n  vod_web:", 1)[1].split(
             "\n  web_layout:", 1
         )[0]
-        # A capacity edge: both Chromium gates can land on one physical host.
-        self.assertIn("needs: [scope, structure, web_layout]", vod_web)
+        # Both Chromium gates have a VM of their own, so neither waits for the other.
+        self.assertIn("    needs: [scope, structure]\n", vod_web)
+        self.assertIn("    runs-on: [ci-fleet-plurx-heavy-v1]\n", vod_web)
+        vod_job = workflow_job_blocks(".forgejo/workflows/ci.yml")["vod_web"]
+        self.assertNotIn("disk-gb:", vod_job)
+        self.assertNotIn("actions/setup-node", vod_job)
+        self.assertNotIn("actions/cache@", vod_job)
         self.assertIn("--cpuset-cpus 0-3", vod_web)
         self.assertIn("--cpuset-cpus 0-3", web_layout)
         self.assertNotIn("group: plurx-browser-heavy", web_layout)
@@ -4072,7 +4077,7 @@ assert.equal(context.ACT_TIMER, null);
         # Every caller gets it: a mode without it would drop the only
         # end-to-end test of the schema-lineage bridge.
         self.assertNotRegex(lineage, r"(?m)^    if: .*inputs")
-        self.assertEqual(self_hosted_label_sets(lineage), [("ci-nonvoter-store",)])
+        self.assertEqual(runner_fleet_module.workflow_label_sets(lineage), [("ci-fleet-plurx-heavy-v1",)])
         self.assertIn('RUST_MIN_STACK: "8388608"', lineage)
         self.assertIn("PLURX_EXPECT_TEST_NAMES: narrow_schema_lineage_bridge_preserves_and_refuses", lineage)
         self.assertIn("scripts/require-test-count cargo test --locked -p plurx-core", lineage)
@@ -4445,18 +4450,19 @@ assert.equal(context.ACT_TIMER, null);
         action = read(".github/actions/playwright/action.yml")
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
 
-        # The Playwright pip pin and the browser-bundle cache key must move
-        # together, or a version bump silently reuses the wrong browsers.
+        # The browser bundle comes from the CI image, so the workflow's
+        # Playwright pin and the image's must move together, and no job cache
+        # may put another bundle in front of it.
         action_pin = re.search(r'PLAYWRIGHT_VERSION: \$\{\{ inputs\.version \}\}', action)
-        workflow_pin = re.search(
+        workflow_pins = set(re.findall(
             r"uses: \./\.github/actions/playwright\n\s+with:\n\s+version: \"(\d+\.\d+\.\d+)\"",
             workflow,
-        )
-        cache_pin = re.search(r"playwright-\$\{\{ runner\.os \}\}-(\d+\.\d+\.\d+)", workflow)
+        ))
+        image_pin = re.search(r"'playwright==(\d+\.\d+\.\d+)'", read("Dockerfile"))
         self.assertIsNotNone(action_pin)
-        self.assertIsNotNone(workflow_pin)
-        self.assertIsNotNone(cache_pin)
-        self.assertEqual(workflow_pin.group(1), cache_pin.group(1))
+        self.assertIsNotNone(image_pin)
+        self.assertEqual(workflow_pins, {image_pin.group(1)})
+        self.assertNotIn("ms-playwright", workflow)
         self.assertIn("PLURX_PLAYBACK_CHROME=$chromium", action)
         self.assertIn('test -x "$chromium"', action)
         self.assertNotIn("exit 0", action)
@@ -4757,7 +4763,7 @@ assert.equal(context.ACT_TIMER, null);
         for job in (contracts, voter, learner, recovery):
             self.assertIn("needs.scope.outputs.cluster_auth == 'true'", job)
             self.assertIn(
-                "runs-on: [ci-nonvoter-store]", job
+                "runs-on: [ci-fleet-plurx-heavy-v1]", job
             )
             self.assertIn("rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5", job)
             self.assertNotIn("persistent-eligible", job)
@@ -4792,8 +4798,10 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--profile transport-recovery", learner)
         self.assertIn("RECOVERY_CARGO_PROFILE=transport-recovery", voter)
         self.assertIn("RECOVERY_CARGO_PROFILE=transport-recovery", learner)
-        self.assertIn("role_budget=$(( 13800 - elapsed ))", voter)
-        self.assertIn("role_budget=$(( 13800 - elapsed ))", learner)
+        # The one-job VM stops 14400 s after it starts, boot and image pull included.
+        for role in (voter, learner):
+            self.assertIn("role_budget=$(( 12600 - elapsed ))", role)
+            self.assertRegex(role, r"(?m)^    timeout-minutes: 225$")
         self.assertIn("voter-diagnostics", voter)
         self.assertIn("learner-diagnostics", learner)
         self.assertIn("retention-days: 14", voter)
@@ -5444,16 +5452,17 @@ assert.equal(context.ACT_TIMER, null);
                 ):
                     expected = apple
                 elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "check", "cluster_daemon", "web_layout"
+                    "check", "cluster_daemon", "web_layout", "vod_web", "cluster_wal",
+                    "cluster_topology",
+                    "cluster_transport_recovery_contracts",
+                    "cluster_transport_recovery_voter",
+                    "cluster_transport_recovery_learner",
+                    "cluster_transport_recovery",
                 }:
                     # Container-bounded heavy jobs run in a one-job CI Fleet VM
                     # of the heavy label class. The daemon suite's pinned image
                     # retains shipped FFmpeg 8.
                     expected = heavy
-                elif path == ".forgejo/workflows/ci.yml" and name == "vod_web":
-                    # Its Cargo cache demands 45 GB free, more than the
-                    # class's 40 GiB guest disk.
-                    expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif path == ".forgejo/workflows/ci.yml" and name == "package_smoke":
@@ -5467,19 +5476,14 @@ assert.equal(context.ACT_TIMER, null);
                     expected = "    runs-on: [ci-fleet-plurx-store-v1]"
                 elif (
                     path == ".forgejo/workflows/store-shards.yml"
-                    and name in {"build", "lineage"}
+                    and name == "build"
                 ):
                     expected = ci_store
-                elif path == ".forgejo/workflows/ci.yml" and name in {
-                    "cluster_topology",
-                    "cluster_transport_recovery_contracts",
-                    "cluster_transport_recovery_voter",
-                    "cluster_transport_recovery_learner",
-                    "cluster_transport_recovery",
-                }:
-                    expected = ci_store
-                elif path == ".forgejo/workflows/ci.yml" and name == "cluster_wal":
-                    expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
+                elif (
+                    path == ".forgejo/workflows/store-shards.yml"
+                    and name == "lineage"
+                ):
+                    expected = heavy
                 elif (
                     path in {
                         ".forgejo/workflows/ci.yml",
@@ -5853,7 +5857,7 @@ assert.equal(context.ACT_TIMER, null);
             runner_fleet_module.label_classes({"label_classes": [row, row]})
 
     def test_a_class_job_whose_cargo_cache_outgrows_the_guest_disk_is_refused(self):
-        # vod_web's Cargo cache refuses to start below 45 GB free; a 40 GiB heavy
+        # A Cargo cache that refuses to start below 45 GB free cannot run: a 40 GiB heavy
         # guest also holds the unpacked image, so every attempt would fail.
         row = {"label": "ci-fleet-plurx-heavy-v1", "max_vcpus": 4, "max_memory_mib": 22528,
                "max_disk_gib": 40, "guest_overhead_mib": 2048}
@@ -6645,7 +6649,7 @@ assert.equal(context.ACT_TIMER, null);
         )[0]
         self.assertIn("libssl-dev", ci_stage)
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
-        checked = set()
+        checked, with_ffmpeg = set(), set()
         for name, block in jobs.items():
             # Only job containers execute native dependency actions. The coverage
             # host passes the same image to scripts/unit-coverage instead.
@@ -6660,10 +6664,23 @@ assert.equal(context.ACT_TIMER, null);
             with self.subTest(job=name):
                 dependency = "uses: ./.github/actions/rust-native-deps"
                 self.assertIn(dependency, block)
-                # Provision before the first compiler-capable local action.
-                self.assertLess(block.index(dependency), block.index("uses: ./.github/actions/ffmpeg"))
+                # Provision before the first compiler-capable local action, or,
+                # in a job without one, before the first Cargo command.
+                if "uses: ./.github/actions/ffmpeg" in block:
+                    self.assertLess(block.index(dependency), block.index("uses: ./.github/actions/ffmpeg"))
+                    with_ffmpeg.add(name)
+                else:
+                    first_build = re.search(
+                        r"(?m)^ +(?:run: )?(?:cargo build |make |python3 -m validation\.job_scratch )", block)
+                    self.assertLess(block.index(dependency), first_build.start())
                 checked.add(name)
-        self.assertEqual(checked, {"check", "cluster_daemon", "web_layout", "vod_web"})
+        media = {"check", "cluster_daemon", "web_layout", "vod_web"}
+        self.assertEqual(with_ffmpeg, media)
+        self.assertEqual(checked, media | {
+            "cluster_topology", "cluster_transport_recovery_contracts",
+            "cluster_transport_recovery_voter", "cluster_transport_recovery_learner",
+            "cluster_transport_recovery", "cluster_wal",
+        })
         action = read(".github/actions/rust-native-deps/action.yml")
         self.assertIn("pkg-config --exists openssl", action)
         self.assertIn("#include <openssl/ssl.h>", action)

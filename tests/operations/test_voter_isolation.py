@@ -230,7 +230,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # stays on the two-carrier compile pool.
     HEAVY_CLASS_ROUTE = "[ci-fleet-plurx-heavy-v1]"
     HEAVY_CLASS_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_baseline",
-                                  "worker_control_proof", "web_layout"})
+                                  "worker_control_proof", "web_layout", "vod_web", "cluster_wal",
+                                  "cluster_topology", "cluster_transport_recovery_contracts",
+                                  "cluster_transport_recovery_voter", "cluster_transport_recovery_learner",
+                                  "cluster_transport_recovery", "lineage"})
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
     COMPILE_JOBS = frozenset({"rust_units_archive"})
     # Jobs that size Cargo from their verified container instead of pinning
@@ -635,22 +638,25 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
 
     def test_store_routes_exclude_legacy_voter_labels_and_fan_shards_out_to_ci_fleet_vms(self):
         from validation.runner_fleet import eligible, self_hosted_label_sets
-        jobs = ((".forgejo/workflows/store-shards.yml", "build"),
-                (".forgejo/workflows/store-shards.yml", "lineage"),
+        legacy = {"self-hosted", "Linux", "X64", "lab", "incus", "baremetal", "ci-store"}
+        build = self_hosted_label_sets(self.job(".forgejo/workflows/store-shards.yml", "build"))
+        self.assertEqual(build, [("ci-nonvoter-store",)])
+        self.assertFalse(eligible(legacy, build[0]))
+        # The lineage and cluster jobs run in one-job VMs of the heavy label class.
+        jobs = ((".forgejo/workflows/store-shards.yml", "lineage"),
                 (".forgejo/workflows/ci.yml", "cluster_topology"),
                 (".forgejo/workflows/ci.yml", "cluster_transport_recovery_contracts"),
                 (".forgejo/workflows/ci.yml", "cluster_transport_recovery_voter"),
                 (".forgejo/workflows/ci.yml", "cluster_transport_recovery_learner"),
-                (".forgejo/workflows/ci.yml", "cluster_transport_recovery"))
-        legacy = {"self-hosted", "Linux", "X64", "lab", "incus", "baremetal", "ci-store"}
+                (".forgejo/workflows/ci.yml", "cluster_transport_recovery"),
+                (".forgejo/workflows/ci.yml", "cluster_wal"),
+                (".forgejo/workflows/cluster-wal-backstop.yml", "cluster_wal"))
         for path, name in jobs:
             with self.subTest(workflow=path, job=name):
-                selectors = self_hosted_label_sets(self.job(path, name))
-                self.assertEqual(len(selectors), 1)
-                self.assertIn("ci-nonvoter-store", selectors[0])
-                self.assertNotIn("ci-store", selectors[0])
-                self.assertFalse(eligible(legacy, selectors[0]))
-                self.assertEqual(selectors[0], ("ci-nonvoter-store",))
+                block = self.job(path, name)
+                self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", block), [self.HEAVY_CLASS_ROUTE])
+                self.assert_bounded_container_options(block.split("    steps:\n", 1)[0])
+                self.verifier(block)
         shards = self.job(".forgejo/workflows/store-shards.yml", "shard")
         # The shards run the shared binary in one-job CI Fleet VMs; no persistent runner carries the label.
         self.assertIn("    runs-on: [ci-fleet-plurx-store-v1]\n", shards)

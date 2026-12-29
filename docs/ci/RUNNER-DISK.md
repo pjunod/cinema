@@ -103,7 +103,9 @@ Only the Rust unit build archive (`rust_units_archive`) still requests this
 pool: it needs more than the 20 GiB its container may use, so it does not fit
 the heavy label class below. The three `rust_compile` gates, `cluster_daemon`,
 the unit suite `check`, `worker_control_proof`, `web_layout`, the
-gate-image `probe` and `rust_units_baseline` run in one-job CI Fleet
+gate-image `probe`, `rust_units_baseline`, `cluster_topology`, the four
+`cluster_transport_recovery_*` jobs, `cluster_wal` (and its manual backstop),
+the Store schema `lineage` job and `vod_web` run in one-job CI Fleet
 Firecracker VMs of the `ci-fleet-plurx-heavy-v1` label class (a 4 vCPU /
 22 GiB guest with a Cargo cache disk; its row is in
 `validation/runner-fleet.toml`). Their `container.options` and first-step
@@ -112,8 +114,8 @@ pool names no CPUs: its runner's slice does, so two builds of one host need not
 share four. The fast gate of `main-fast-lane.yml`,
 the image `probe`, `check`, `cluster_daemon`, `worker_control_proof` and `web_layout` pin
 16 GiB instead, in an 18 GiB guest. The static carriers of the pool are lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
-paused; see its row in `validation/runner-fleet.toml`. Host-mode and package jobs
-and `vod_web` (its Cargo cache demands 45 GB free, more than the class's 40 GiB guest disk) stay on the heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
+paused; see its row in `validation/runner-fleet.toml`. Host-mode and package
+jobs stay on the heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
 the dedicated `ci-nonvoter-release-amd64` pool. lab5 shares 30 GiB and cores 0-3 with other runners
 and a `plurxd`; its worker adds `--oom-score-adj=500` so the kernel picks a CI
 container before `plurxd`. Watch lab5 memory and root disk.
@@ -521,9 +523,8 @@ moves.
 
 `disk-gb` is a per-lane input and the janitor has one number for the host, so
 a lane asking for more than the janitor reserves keeps a band of its own.
-**`vod_web` asks for 45 G** for Playwright browsers and an ffmpeg build.
-Nightly deep validation and mutation also reserve 45 G for their audited
-SDK package export and shipping runtime build. All three lanes need this
+Nightly deep validation and mutation reserve 45 G for their audited
+SDK package export and shipping runtime build. Both lanes need this
 room on top of the workspace; nothing reclaims the
 25–45 G gap on their behalf. Raising `REQUIRED_GB` to 45 would put it over
 half a 78 GB guest, so that demand would be reported and ignored. Placement

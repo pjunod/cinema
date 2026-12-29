@@ -870,12 +870,10 @@ class JanitorContractCase(unittest.TestCase):
         over half the disk on a 78 GB guest -- but it has to be named here, so
         that adding another one is a decision rather than an accident.
 
-        `vod_web` asks for 45 G because it carries Playwright browsers and an
-        ffmpeg build on top of the workspace. Nothing reclaims the gap between
-        25 G and 45 G on its behalf; that lane needs a runner with the room,
-        which is placement rather than pruning. Nightly deep validation and
-        mutation use the same 45 G bar for the audited SDK export and the
-        shipping runtime CI images.
+        Nightly deep validation and mutation ask for 45 G for the audited SDK
+        export and the shipping runtime CI images. Nothing reclaims the gap
+        between 25 G and 45 G on their behalf; those lanes need a runner with
+        the room, which is placement rather than pruning.
 
         The exception is counted, not just named. Keying on the value alone
         let a *second*, unrelated lane copy `disk-gb: "45"` and pass in
@@ -884,9 +882,8 @@ class JanitorContractCase(unittest.TestCase):
         """
         known_larger = {
             "45": (
-                "vod_web: Playwright browsers plus an ffmpeg build; "
                 "nightly-deep, nightly-mutation: audited SDK export and shipping runtime CI images",
-                3,
+                2,
             ),
         }
 
