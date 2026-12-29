@@ -322,7 +322,10 @@ jobs:
       # chose, which until this job was every machine CI had.
       - name: Assert the pacing capability contract on ffmpeg 8
         run: |
-          cargo test --locked -p plurxd-media-core --lib \
+          # The media library test target also compiles the replicated
+          # membership and migration fixtures. This isolated job has no
+          # other workspace member to enable their cluster feature.
+          cargo test --locked -p plurxd-media-core --features cluster --lib \
             ffmpeg::tests::nightly_runner_has_ffmpeg_readrate \
             -- --exact --ignored --nocapture
 
