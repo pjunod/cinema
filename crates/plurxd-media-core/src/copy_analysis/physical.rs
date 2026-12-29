@@ -128,17 +128,17 @@ impl ActivePhase {
         let phase_sequence = expected_sequence
             .checked_add(1)
             .ok_or("copy phase sequence exhausted")?;
-        let lease_id = format!(
-            "{}:{phase_sequence}",
+        let owner_key =
             plurx_core::store::background_jobs_resources::background_owner_key(&attempted_owner)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+        let lease_id = plurx_core::store::background_jobs_resources::analysis_phase_lease_id(
+            &owner_key,
+            phase_sequence,
         );
         let attempted = AnalysisPhysicalPhase {
             claim,
             source: source.clone(),
-            phase_sequence: expected_sequence
-                .checked_add(1)
-                .ok_or("copy phase sequence exhausted")?,
+            phase_sequence,
             custody: plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken {
                 custody_id: lease_id,
                 owner: attempted_owner,

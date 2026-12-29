@@ -290,7 +290,10 @@ pub(super) async fn begin_phase<T: QueueSql>(
     let owner_key = super::background_jobs_resources::background_owner_key(&owner)?;
     // One lease per physical phase, so a delayed release of an earlier
     // phase can never delete a later phase's lease.
-    let lease_id = format!("{owner_key}:{}", expected_sequence + 1);
+    let lease_id = super::background_jobs_resources::analysis_phase_lease_id(
+        &owner_key,
+        expected_sequence + 1,
+    );
     let body = encode(
         &serde_json::json!({"claim":claim,"source":source,"expected_sequence":expected_sequence,"custody_id":lease_id,"now_ms":now_ms,"owner":owner,"owner_key":owner_key}),
     )?;
