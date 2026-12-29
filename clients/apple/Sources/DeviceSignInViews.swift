@@ -108,7 +108,7 @@ struct DeviceSignInPanel: View {
 
     @ViewBuilder
     private func code(_ link: DeviceSignInLink) -> some View {
-        if let image = QRCodeImage.make(link.payload) {
+        if let image = QRCodeImage.displayImage(link.payload) {
             Image(uiImage: image)
                 .interpolation(.high)
                 .resizable()

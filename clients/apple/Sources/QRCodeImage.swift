@@ -4,6 +4,21 @@ import UIKit
 /// Every QR code the app draws: whole pixels a module, a white quiet zone of four modules, and the Cinema icon on its
 /// center. The icon needs medium correction; a code with `low` correction carries one half as wide.
 enum QRCodeImage {
+    // SwiftUI refreshes sign-in and pairing while polling. Keep only the current screen codes.
+    @MainActor private static let images: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 2
+        return cache
+    }()
+
+    @MainActor
+    static func displayImage(_ payload: String) -> UIImage? {
+        if let image = images.object(forKey: payload as NSString) { return image }
+        guard let image = make(payload) else { return nil }
+        images.setObject(image, forKey: payload as NSString)
+        return image
+    }
+
     static func make(_ payload: String, low: Bool = false, scale: Int = 12) -> UIImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(payload.utf8)

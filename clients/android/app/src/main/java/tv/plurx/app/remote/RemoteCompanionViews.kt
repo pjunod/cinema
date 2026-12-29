@@ -59,7 +59,7 @@ internal fun RemoteRootOverlay(remote: RemoteClientModel, television: Boolean) {
                     else if (remote.pairingExpired) Text("This TV code expired. Get a new code to try again.")
                     else if (challenge != null) {
                         Text("Choose this TV in Cinema on your phone, then enter this code or scan the QR.")
-                        RemotePairingQr.bitmap(challenge)?.let { Image(it.asImageBitmap(), "TV pairing QR", Modifier.size(240.dp), filterQuality = androidx.compose.ui.graphics.FilterQuality.High) }
+                        remember(challenge["qr_modules"]) { RemotePairingQr.bitmap(challenge) }?.let { Image(it.asImageBitmap(), "TV pairing QR", Modifier.size(240.dp), filterQuality = androidx.compose.ui.graphics.FilterQuality.High) }
                         Text(challenge.string("code"), style = MaterialTheme.typography.headlineLarge)
                         Text("Expires in two minutes. Approval stays on this TV.")
                     }

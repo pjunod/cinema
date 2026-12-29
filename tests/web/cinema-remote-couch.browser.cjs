@@ -38,7 +38,7 @@ test("real MAIN physical Pair entry and approval retain network restriction and 
       const requests=[];const target={owner_node_id:"fixture",session_id:"00000000-0000-4000-8000-000000000001",receiver_epoch:"00000000-0000-4000-8000-000000000002"};
       let CINEMA_WEB_RECEIVER={target,generation:1,eligible:()=>true,proof:()=>({}),fence:()=>{},challenge:null,pairings:[],client:{request:async(path,options)=>{requests.push({path,body:options.body});return {};}}};
       function liveTvHost(){return null;}function cinemaRemoteIdentity(){return {instance:"fixture",user:"1"};}function cinemaRemoteLocalEnabled(){return true;}function esc(value){return String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');}`});
-    for(const file of ["core/remote-guard.js","core/remote-navigation.js","core/remote-router.js","pages/remote-pairing.js"])await page.addScriptTag({content:fs.readFileSync(path.join(web,file),"utf8")});
+    for(const file of ["core/remote-guard.js","core/remote-navigation.js","core/remote-router.js","pages/qr-code.js","pages/remote-pairing.js"])await page.addScriptTag({content:fs.readFileSync(path.join(web,file),"utf8")});
     await page.addScriptTag({content:fs.readFileSync(path.resolve(__dirname,"../../clients/desktop-remote/extension/bridge.js"),"utf8").replaceAll("export function ","function ")});
     await page.evaluate(()=>{location.hash="#/";CinemaRemote.snapshot();CinemaRemote.focusById("local:pair-entry");installBridge("fixture-epoch");});
     assert.equal(await page.evaluate(()=>CinemaRemote.dispatch({type:"select"},{...CinemaRemote.snapshot(),source:"local_cec"})),"restricted_surface");

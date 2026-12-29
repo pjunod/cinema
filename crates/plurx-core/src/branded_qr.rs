@@ -3,7 +3,7 @@
 //! The pages and apps that draw their own follow the same rule: medium correction or better, and an icon a fifth of
 //! the code wide, which leaves the correction room to spare for glare and blur.
 
-use qrcode::{render::svg, EcLevel, QrCode};
+use qrcode::{render::svg, EcLevel, QrCode, Version};
 
 /// `docs/brand/icon-master.svg` without its background, which the caller draws rounded.
 const MARK: &str = r##"<path d="M689 335 A250 250 0 1 0 689 689" fill="none" stroke="#ededef" stroke-width="110" stroke-linecap="round"/><path d="M445 650 H545" fill="none" stroke="#e5484d" stroke-width="48" stroke-linecap="round"/>"##;
@@ -15,13 +15,12 @@ fn icon_modules(size: usize) -> usize {
 
 /// `text` as an SVG image at least `min_side` wide, or `None` when it does not fit one code.
 pub fn svg(text: &str, min_side: usize) -> Option<String> {
-    // The smallest code has too little medium correction to lose the modules under the icon.
-    let level = if text.len() <= 14 {
-        EcLevel::Q
-    } else {
-        EcLevel::M
-    };
-    let code = QrCode::with_error_correction_level(text.as_bytes(), level).ok()?;
+    // Numeric runs such as a port can fit version 1 even in a longer address.
+    // Leave room for scan errors after the icon covers the center modules.
+    let mut code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::M).ok()?;
+    if code.version() == Version::Normal(1) {
+        code = QrCode::with_version(text.as_bytes(), Version::Normal(2), EcLevel::Q).ok()?;
+    }
     let size = code.width();
     let module = min_side.div_ceil(size + 8).max(1);
     let image = code
@@ -62,6 +61,8 @@ mod tests {
     fn the_icon_covers_a_fifth_of_the_code_in_whole_modules_at_its_center() {
         // (text, modules wide): the first would fit the smallest code at medium correction, which has too little.
         for (text, size) in [
+            ("http://nas".to_owned(), 25),
+            ("http://pi:32400".to_owned(), 25),
             ("http://nas:80".to_owned(), 25),
             ("http://10.42.4.14:32400".to_owned(), 25),
             ("x".repeat(300), 69),

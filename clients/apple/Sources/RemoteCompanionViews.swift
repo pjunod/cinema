@@ -58,9 +58,10 @@ enum RemotePairingQR {
         url.fragment = "code=" + challenge.code
         return url.string
     }
+    @MainActor
     static func image(instance: String, challenge: CinemaRemoteChallenge) -> UIImage? {
         guard let payload = payload(instance: instance, challenge: challenge) else { return nil }
-        return QRCodeImage.make(payload)
+        return QRCodeImage.displayImage(payload)
     }
     static func parse(_ payload: String, instance: String, target: CinemaRemoteTarget) -> (UUID, String)? {
         guard payload.utf8.count <= 2_048, let url = URLComponents(string: payload), url.scheme == "cinema-remote", url.host == "pair", url.user == nil, url.password == nil else { return nil }

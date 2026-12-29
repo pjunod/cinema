@@ -227,6 +227,7 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertFalse(restarted.knows(target: target, grant: grant, epoch: epoch))
     }
 
+    @MainActor
     func testSafeLabelsAndQRNeverChangeServerOrTarget() throws {
         XCTAssertEqual(RemoteTextBounds.label("\n\u{0} \t"), "Untitled")
         XCTAssertEqual(RemoteTextBounds.label("  Film\n title "), "Film title")
@@ -240,6 +241,8 @@ final class RemoteReceiverTests: XCTestCase {
         XCTAssertTrue(payload.contains("#code="))
         let image = try XCTUnwrap(RemotePairingQR.image(instance: "server-a", challenge: challenge))
         XCTAssertEqual(try read(image), payload)
+        XCTAssertTrue(image === RemotePairingQR.image(instance: "server-a", challenge: challenge))
+        XCTAssertFalse(image === RemotePairingQR.image(instance: "server-b", challenge: challenge))
     }
     private func read(_ image: UIImage) throws -> String? {
         let detector = try XCTUnwrap(CIDetector(ofType: CIDetectorTypeQRCode, context: CIContext(options: [.useSoftwareRenderer: true]),
