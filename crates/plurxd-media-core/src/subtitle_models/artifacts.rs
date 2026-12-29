@@ -1138,14 +1138,44 @@ mod local {
         Ok(())
     }
 
+    /// Another process installing here, or a copy of our own descriptor.
+    const STORE_BUSY: &str = "model_install_store_busy";
+    const STORE_LOCK_WAIT: Duration = Duration::from_secs(5);
+
     fn lock_directory(directory: &SecureDirectory) -> Result<(), String> {
         // SAFETY: a held directory descriptor. The lock belongs to this open
         // file description and remains live in cloned SecureDirectory handles
         // until every installer/allocator owner has actually retired.
         if unsafe { libc::flock(directory.raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("model_install_store_busy_or_unavailable".into());
+            let error = std::io::Error::last_os_error();
+            return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
+                STORE_BUSY.into()
+            } else {
+                "model_store_unavailable".into()
+            });
         }
         Ok(())
+    }
+
+    /// Take the store lock, waiting out a holder that is about to let go. A
+    /// child process started while the lock was held carries a copy of the
+    /// descriptor until it execs, so the lock can outlive its release by a
+    /// moment. Failing on that cost a node its model for a whole retry delay.
+    async fn lock_directory_waiting(
+        directory: &SecureDirectory,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + STORE_LOCK_WAIT;
+        loop {
+            match lock_directory(directory) {
+                Err(error) if error == STORE_BUSY && tokio::time::Instant::now() < deadline => {}
+                settled => return settled,
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err("model_install_cancelled".into()),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
     }
 
     async fn existing_or_retire_corrupt(
@@ -1285,7 +1315,7 @@ mod local {
         let _guard = tokio::select! { _ = cancel.cancelled() => return Err("model_install_cancelled".into()), guard = INSTALL.lock() => guard };
         cancelled(cancel)?;
         let directory = model_directory(root).await?;
-        lock_directory(&directory)?;
+        lock_directory_waiting(&directory, cancel).await?;
         retire_interrupted(&directory).await?;
         if let Some(model) = existing_or_retire_corrupt(root, &directory, spec, cancel).await? {
             cancelled(cancel)?;
@@ -2227,6 +2257,58 @@ mod local {
             );
             drop(first);
             lock_directory(&other).expect("prior owner gone");
+        }
+
+        #[tokio::test]
+        async fn a_check_waits_until_the_last_store_handle_is_dropped() {
+            let temporary_root = tempfile::tempdir().expect("root");
+            let root = temporary_root
+                .path()
+                .canonicalize()
+                .expect("canonical")
+                .join("models");
+            let bytes = b"installed model";
+            let model = spec(bytes);
+            let directory = model_directory(&root).await.expect("directory");
+            std::fs::write(root.join(format!("{}.bin", model.sha256)), bytes).expect("model");
+            lock_directory(&directory).expect("installer lock");
+            // Keep the same open file description alive, just as a forked child does.
+            let inherited = directory.clone();
+            drop(directory);
+            let cancel = CancellationToken::new();
+            let check = install_model(&root, &model, &cancel);
+            tokio::pin!(check);
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut check)
+                .await
+                .is_err());
+            drop(inherited);
+            let installed = check.await.expect("installer can now verify the model");
+            assert_eq!(installed.sha256, model.sha256);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_busy_store_wait_is_cancellable_and_bounded() {
+            let root = tempfile::tempdir().expect("root");
+            let path = root
+                .path()
+                .canonicalize()
+                .expect("canonical")
+                .join("models");
+            let holder = model_directory(&path).await.expect("holder");
+            lock_directory(&holder).expect("lock");
+            let waiter = model_directory(&path).await.expect("waiter");
+            let cancel = CancellationToken::new();
+            let waiting = lock_directory_waiting(&waiter, &cancel);
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            cancel.cancel();
+            assert_eq!(waiting.await.unwrap_err(), "model_install_cancelled");
+
+            let start = tokio::time::Instant::now();
+            let result = lock_directory_waiting(&waiter, &CancellationToken::new()).await;
+            assert_eq!(result.unwrap_err(), STORE_BUSY);
+            assert!(start.elapsed() >= STORE_LOCK_WAIT);
+            assert!(start.elapsed() < STORE_LOCK_WAIT + Duration::from_millis(50));
         }
 
         #[test]
