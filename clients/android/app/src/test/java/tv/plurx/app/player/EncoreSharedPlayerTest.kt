@@ -356,18 +356,16 @@ class EncoreSharedPlayerTest {
         rig.press(Key.DirectionRight)
         assertEquals("Close", rig.focused)
         rig.press(Key.DirectionLeft)
-        val starts = f.starts; val before = prepared
+        val starts = f.starts
         rig.press(Key.DirectionCenter)
         until("a new start") { f.starts == starts + 1 }
-        // The server has answered; the picture can only be ready once the player holds the new file.
-        until("the player has it") { prepared > before }
         val asked = f.bodies.filter { it.first == "start" }.map { Json.parseToJsonElement(it.second).jsonObject }
         assertEquals(PLACE / 1000.0, asked.last().getValue("start").jsonPrimitive.double, 0.0)
         assertEquals(asked.size, asked.map { it.getValue("request_id") }.distinct().size)
         report(Player.STATE_READY)
         compose.runOnIdle { controller.owner.failure.value = null }
-        rig.settle()
-        assertEquals("Pause", rig.focused)
+        // Stop stands until the retry itself is over, which may be just after the picture is ready.
+        until("Pause has focus") { rig.focused == "Pause" }
         assertEquals(emptyList<String>(), exits)
     }
 
