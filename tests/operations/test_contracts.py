@@ -5478,6 +5478,8 @@ assert.equal(context.ACT_TIMER, null);
                     "cluster_transport_recovery",
                 }:
                     expected = ci_store
+                elif path == ".forgejo/workflows/lint.yml" and name == "lint":
+                    expected = heavy
                 elif path == ".forgejo/workflows/ci.yml" and name == "cluster_wal":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif (
