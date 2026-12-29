@@ -141,8 +141,7 @@ label = "ci-fleet-plurx-wal-v1"
 trust = "content"
 
 # The separate-daemon sharing restart test, directly in a one-job VM because
-# sharing behaves differently inside a container. The measured qualification
-# requires its success at the same commit (validation/native_restart.py).
+# sharing behaves differently inside a container. Coverage does not wait for it.
 [[ephemeral_jobs]]
 workflow = ".forgejo/workflows/sharing-restart-native.yml"
 job = "sharing_restart"
