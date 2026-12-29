@@ -299,6 +299,17 @@ async fn reconcile_producer(
     operation_id: &str,
     user_id: i64,
 ) -> Result<(), StoreError> {
+    // Only a node that may run the preparation takes the work; a learner
+    // never does (owner, 2026-12-19). Viewer demand reaches this path
+    // without the library sweep's execution check.
+    if !state
+        .worker
+        .authority
+        .may_execute_job(JobKind::SubtitleTranslationPrepare)
+        .await
+    {
+        return Ok(());
+    }
     let Some(op) = read(
         state.worker.store.as_ref(),
         TranslationQuery::Operation {
@@ -330,11 +341,20 @@ async fn reconcile_producer(
         return Ok(());
     };
     if target != state.worker.node_id {
-        let Ok(outcome) = state.owners.owner(target).await else {
+        // A learner never keeps AI subtitle work (owner, 2026-12-19), even
+        // one whose older binary still claims it, so its fresh observation
+        // does not count: the fenced retarget below moves the work to this
+        // voter. A failed roster read defers, like a failed peer read.
+        let Ok(learner) = state.owners.learner(target).await else {
             return Ok(());
         };
-        if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
-            return Ok(());
+        if !learner {
+            let Ok(outcome) = state.owners.owner(target).await else {
+                return Ok(());
+            };
+            if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
+                return Ok(());
+            }
         }
     } else if op["preparation_state"] == "queued"
         || op["preparation_state"] == "running"
@@ -942,7 +962,12 @@ pub(super) async fn execute(
             operation_epoch,
             ..
         } => {
-            let resolved_language = if spoken_language == "auto" {
+            worker
+                .models
+                .translation
+                .heads
+                .set(operation_id, Vec::new());
+            let spoken = if spoken_language == "auto" {
                 let spec = profile::model_spec_for(selected)?;
                 let playhead_ms = read(
                     worker.store.as_ref(),
@@ -964,6 +989,7 @@ pub(super) async fn execute(
                         admission,
                         use_vad: profile::uses_vad(selected),
                         playhead_ms,
+                        task: selected.task,
                     },
                     &spec,
                     fence,
@@ -998,6 +1024,8 @@ pub(super) async fn execute(
                 PrepareProof::Unconfirmed { key, kind, .. } => (key.clone(), *kind, None),
                 PrepareProof::Discarded => return Ok(false),
             };
+            let (resolved_language, head) =
+                spoken.map(|spoken| (spoken.language, spoken.head)).unzip();
             let bound = fence
                 .bind_translation_source(
                     source.clone(),
@@ -1010,6 +1038,11 @@ pub(super) async fn execute(
                 )
                 .await?;
             if bound {
+                worker
+                    .models
+                    .translation
+                    .heads
+                    .set(operation_id, head.unwrap_or_default());
                 match proof {
                     PrepareProof::Promoted { key } => worker.models.translation.adopt(&held, &key),
                     PrepareProof::Local => {
@@ -1334,10 +1367,11 @@ pub async fn finish_pass(
             SpeechDemand::Viewer => {}
             SpeechDemand::Finish => {
                 if block.is_some() {
-                    crate::background_jobs::want_reader(
+                    want_finish_reader(
                         state.worker.store.as_ref(),
+                        state.worker.transcode,
                         state.worker.node_id,
-                        std::slice::from_ref(&candidate.id),
+                        &candidate.id,
                     )
                     .await;
                 }
@@ -1351,6 +1385,21 @@ pub async fn finish_pass(
         return Ok(FinishPass::Idle);
     };
     finish_on_heavy_turn(state, shutdown, &authority, candidate).await
+}
+
+/// Ask for the reader a finish waits on, unless this node's heavy turn is
+/// taken. The job that has the turn may be paused and waiting for the same
+/// reader, and would leave it to a finish that cannot start. The claim made
+/// once the finish has its turn asks again.
+async fn want_finish_reader(
+    store: &dyn Store,
+    transcode: &dyn crate::fragment_admission::SubtitleCapacity,
+    node_id: &str,
+    job_id: &String,
+) {
+    if transcode.heavy_turn_is_free() {
+        crate::background_jobs::want_reader(store, node_id, std::slice::from_ref(job_id)).await;
+    }
 }
 
 /// What refuses this job's claim now, by this node's own copy of the store.
@@ -1833,6 +1882,11 @@ async fn run_admitted(
                 let now = crate::clock::clock_ms();
                 if matches!(source, JobPayload::SubtitleTranslationPrepare { .. }) {
                     ttfc.prepared(operation_id, epoch, now);
+                    if state.worker.models.translation.heads.contains(operation_id) {
+                        if let Some(report) = ttfc.provisional(operation_id, epoch, now) {
+                            super::ttfc::log(&report, state.worker.node_id);
+                        }
+                    }
                 } else if let Some(report) = ttfc.published(
                     super::ttfc::Kind::Audio,
                     operation_id,
@@ -2134,6 +2188,85 @@ mod tests {
         .await
         .expect("the finish yields to the viewer");
         assert!(viewer.is_some(), "and the viewer has its turn");
+    }
+
+    /// A finish that waits for the node's heavy turn asks for no reader: the
+    /// job that has the turn may be paused, waiting for that same reader.
+    #[tokio::test]
+    async fn a_finish_asks_for_a_reader_only_while_the_heavy_turn_is_free() {
+        use plurx_core::store::background_jobs::{EnqueueJob, JobKind, JobPayload, JobRequest};
+        use plurx_core::transcode::{EncoderCaps, Pipeline};
+        // A running job has the disk's one reader.
+        let (store, running, active) = crate::background_jobs::tests::active().await;
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("one root reader");
+        let mut payload = store
+            .background_job(&running)
+            .await
+            .expect("read")
+            .expect("job")
+            .supported_payload()
+            .expect("typed payload");
+        let JobPayload::FragmentIndexBuild { cache_key, .. } = &mut payload else {
+            panic!("the fixture is an index build");
+        };
+        *cache_key = "e".repeat(64);
+        let waiting = uuid::Uuid::new_v4().to_string();
+        let now_ms = crate::clock::clock_ms();
+        store
+            .enqueue_job(EnqueueJob {
+                id: waiting.clone(),
+                payload,
+                dedupe_key: waiting.clone(),
+                priority: 1,
+                not_before_ms: now_ms,
+                now_ms,
+                request: JobRequest {
+                    scope: "waiting-finish".into(),
+                    request_id: waiting.clone(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: waiting.clone(),
+                    target_node_id: None,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("waiting job");
+        let work = crate::test_tempdir().expect("work");
+        let manager = crate::transcode::TranscodeManager::new(
+            Arc::clone(&store),
+            work.path().to_path_buf(),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        );
+        // A group whose want is fresh is offered no more jobs to ask with.
+        let asked = || async {
+            store
+                .jobs_waiting_for_reader(
+                    JobKind::FragmentIndexBuild,
+                    "node-a",
+                    crate::clock::clock_ms(),
+                    &Default::default(),
+                )
+                .await
+                .expect("waiting jobs")
+                .is_empty()
+        };
+        assert!(!asked().await, "the job waits for the reader");
+        let turn = manager
+            .background_heavy_gate()
+            .try_acquire_owned()
+            .expect("another job has the heavy turn");
+        want_finish_reader(store.as_ref(), &manager, "node-a", &waiting).await;
+        assert!(!asked().await, "it could not use a reader yet");
+        drop(turn);
+        want_finish_reader(store.as_ref(), &manager, "node-a", &waiting).await;
+        assert!(asked().await, "now it can");
+        active.finish().await;
     }
 
     /// The pass's finish wait, against a real heavy lane whose producer

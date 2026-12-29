@@ -192,8 +192,17 @@ setting, the other methods with libavcodec's default.
 | `seek_mid_stream` | `closed_b3_k8` / `closed_b3_k8` | 18 | 1 worker: 17 exact; 4 workers: 14 exact | 1 worker: 17 exact; 4 workers: 14 exact | 1 worker: 17 exact; 4 workers: 14 exact | 1 worker: 17 exact; 4 workers: 14 exact | 1 worker: 17 exact; 4 workers: 14 exact |
 | `el_decoder_late` | `closed_b0_k8` / `closed_b0_k8` (EL: 8 workers) | 24 | 24 exact | 24 exact | 1 worker: 6 exact, 18 base-only; 4 workers: 23 exact, 1 base-only | 1 worker: 0 exact, 24 base-only; 4 workers: 23 exact, 1 base-only | 1 worker: 7 exact, 17 base-only; 4 workers: 24 exact |
 | `el_decoder_beyond_window` | `closed_b0_k8` / `closed_b0_k8` (EL: 20 workers) | 32 | refused (pairing): pair window capacity | refused (pairing): pair window capacity | 6 exact, 26 base-only | 1 worker: 0 exact, 32 base-only; 4 workers: 6 exact, 26 base-only | 7 exact, 25 base-only |
+| `layer_drift` | `closed_b0_k8` missing BL 7 and EL 15 | 23 | 15 exact, **8 wrong** | refused (pairing): layers share no random-access start | 15 exact, 8 base-only | 15 exact, **8 wrong** | 15 exact, **8 wrong** |
 
-Over the 140 runs (4,438 decoded frames, FFmpeg 9.1):
+The drift control removes the last base picture before one IDR and the last
+enhancement picture before the next. Neither loss breaks a reference chain.
+The two layers still have 23 pictures each. The EL inherits the BL timestamp
+and duration in every AU. The encoded luma identifies the eight wrong pairs: BL 8–15
+meet EL 7–14. Both layers restart together at picture 16. This tests silent
+drift and resynchronization with clean decoding. It does not simulate a
+missing reference or prove the metadata belongs to either picture.
+
+Over the original 140 runs, before adding the drift control (4,438 decoded frames, FFmpeg 9.1):
 
 - Every frame came back with the tag and the timestamps of the packet that
   held its picture, at one, four, eight and twenty frame workers, across
@@ -213,11 +222,12 @@ helper's setting: see the next section.
 
 ## What it shows
 
-- **The strict rule makes no wrong pair and outputs no BL picture alone** in
-  any of the twenty-one scenarios or the fourteen real-decoder cases. On the
-  model it completes seven and refuses fourteen, eight of them as typed
-  pairing refusals. Both properties are asserted for every run, apart from
-  the tables.
+- **The strict rule can accept the wrong picture.** The twenty-one model
+  scenarios and the original fourteen real-decoder cases produced no wrong
+  pairs under strict pairing. The drift control produces eight with either
+  worker count. The identity method refuses at the first unshared IDR.
+  A matching timestamp proves which AU carried the picture, not which base
+  picture it enhances.
 - **A layer that starts away from a random-access picture is not a typed
   refusal.** In `start_at_base_only_random_access` decoding starts where
   only the BL has a random-access picture. With the helper's
@@ -281,9 +291,11 @@ reproducible timing case: BL `[0,0,40] [1,40,30] [2,70,50]` beside EL
 census states, and `identity` and the prototype restore all three pairs.
 `au_without_el` has the shape of the staged missing-EL control: one AU
 without an EL picture is a typed pairing refusal, which no timing repair can
-help. The census found no real window that a timing repair could recover
-(four archived windows: two paired exactly, two refused at the packet check),
-so the recovered cases here remain synthetic.
+help. In the four archived windows, two paired exactly and two refused at the
+packet check. The [later library census](../fel_census/README.md#library-result-december-2026)
+found layer drift after a missing base picture. The synthetic drift control
+keeps both decoders running to expose wrong pairs. The measured title instead
+failed in the decoder. No timing repair can recreate the missing base picture.
 
 ## Limits
 

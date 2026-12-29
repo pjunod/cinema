@@ -12,6 +12,26 @@ fn choose_target<'a>(key: &str, nodes: &'a [String], holders: &[String]) -> Opti
         .map(String::as_str)
 }
 
+/// The nodes that could keep a copy: those with room for a rendition that do
+/// not already hold another generation of it.
+fn copy_candidates(
+    artifact: &plurx_core::store::background_jobs_preparation::HotArtifact,
+    nodes: &[String],
+    available: &std::collections::HashMap<String, i64>,
+) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|node| !artifact.occupied.contains(node))
+        .filter(|node| {
+            !artifact.artifact_key.starts_with("transcode:")
+                || available
+                    .get(*node)
+                    .is_some_and(|free| *free >= artifact.bytes)
+        })
+        .cloned()
+        .collect()
+}
+
 pub(super) struct Prediction {
     pub discovery: crate::produce::DiscoveryCandidate,
     pub file_id: Option<i64>,
@@ -236,16 +256,7 @@ impl JobManager {
                 if live_holders.len() != 1 || artifact.pending_copy {
                     continue;
                 }
-                let candidates = nodes
-                    .iter()
-                    .filter(|node| {
-                        !artifact.artifact_key.starts_with("transcode:")
-                            || available
-                                .get(*node)
-                                .is_some_and(|free| *free >= artifact.bytes)
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
+                let candidates = copy_candidates(&artifact, &nodes, &available);
                 let Some(target) =
                     choose_target(&artifact.artifact_key, &candidates, &live_holders)
                 else {
@@ -319,5 +330,27 @@ mod tests {
             Some(selected)
         );
         assert_eq!(choose_target("artifact", &nodes, &nodes), None);
+    }
+
+    #[test]
+    fn a_rendition_is_not_copied_to_a_node_that_holds_another_generation_or_has_no_room() {
+        let nodes: Vec<String> = ["a", "b", "c", "d"].map(String::from).into();
+        let artifact = plurx_core::store::background_jobs_preparation::HotArtifact {
+            artifact_key: "transcode:recipe:manifest".into(),
+            bytes: 10,
+            holders: vec!["a".into()],
+            occupied: vec!["b".into()],
+            demanded_at_ms: 0,
+            pending_copy: false,
+        };
+        let available = [("a", 99), ("b", 99), ("c", 9), ("d", 10)]
+            .map(|(node, free)| (node.to_owned(), free))
+            .into();
+        let candidates = copy_candidates(&artifact, &nodes, &available);
+        assert_eq!(candidates, ["a", "d"]);
+        assert_eq!(
+            choose_target(&artifact.artifact_key, &candidates, &artifact.holders),
+            Some("d")
+        );
     }
 }

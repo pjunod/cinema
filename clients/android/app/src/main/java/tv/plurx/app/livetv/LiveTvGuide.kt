@@ -110,6 +110,8 @@ data class LiveTvGridRow(
     val cells: List<LiveTvGridCell>,
     /** The station's logo from the same guide the cells came from; null draws the callsign. */
     val logo: String? = null,
+    /** What a row without programmes says, when it is not that the guide has none. */
+    val note: String? = null,
 )
 
 data class LiveTvGridLayout(
@@ -447,6 +449,18 @@ object LiveTvGuideReducer {
         (row.cells.firstOrNull { it.programme.start <= at && at < it.programme.end }
             ?: row.cells.minByOrNull { kotlin.math.abs(programmeMidpoint(it.programme) - at) })?.programme?.start,
     )
+
+    /**
+     * Where focus goes when new guide data removed the tile it was on: the
+     * programme standing at the same time, or for a row that had no programmes
+     * until now, the one on air. The same target when nothing was removed.
+     */
+    fun keptFocus(row: LiveTvGridRow, current: LiveTvGuideFocusTarget, anchorTime: Long?): LiveTvGuideFocusTarget {
+        if (current.channelHeader || row.cells.any { it.programme.start == current.programmeStart }) return current
+        val at = current.programmeStart?.let { anchorTime ?: it }
+            ?: (row.cells.firstOrNull { it.airing } ?: row.cells.firstOrNull())?.programme?.start ?: return current
+        return guideCellAt(row, at)
+    }
 
     /**
      * Where a remote enters the guide: the cell it was [left] on, or what now

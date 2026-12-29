@@ -224,6 +224,64 @@ private struct RemoteFocusChangeModifier: ViewModifier {
     }
 }
 
+#if os(tvOS)
+/// Gives a page its deliberate first focus (design reference section 3, rule 1).
+/// Opening a page with Select leaves the start to the platform, which takes the
+/// top left control whatever `defaultFocus` names. Once per visit, focus found
+/// on such a control moves to the page's own first item, when that has loaded
+/// and only if the viewer has not moved in the meantime. Coming back from a
+/// page pushed over this one is not a visit, so the opener keeps focus; coming
+/// back from another tab is one for a page that names its `tab`. A page pushed
+/// inside a tab also keeps the control the side panel chose for it.
+struct ArrivalFocus<Control: Hashable>: ViewModifier {
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    /// The tab this page is the root of. Nil for a page pushed inside a tab,
+    /// whose last control the coordinator restores by itself.
+    var tab: HomeTab? = nil
+    /// The control above the content that holds focus, if one does.
+    let landing: Control?
+    /// Focus is already on the content, so there is nothing to move.
+    let inContent: Bool
+    let ready: Bool
+    /// Moves focus; false when the item cannot take it yet.
+    let claim: () -> Bool
+    @State private var arrival = Arrival<Control>()
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: landing) { _, _ in settle() }
+            .onChange(of: inContent) { _, _ in settle() }
+            .onChange(of: ready) { _, _ in settle() }
+            .onDisappear { if let tab, navigation.selectedTab != tab { arrival = Arrival() } }
+    }
+
+    private func settle() {
+        let chosen = tab == nil && navigation.destinationFocusChosen
+        if arrival.settle(landing: landing, inContent: inContent || chosen, ready: ready), !claim() { arrival.reopen() }
+    }
+}
+
+struct Arrival<Control: Hashable> {
+    private(set) var pending = true
+    private var landedOn: Control?
+
+    /// The move did not happen, so the next change may try again.
+    mutating func reopen() { pending = true }
+
+    /// True once: when the page must take focus to its first item.
+    mutating func settle(landing: Control?, inContent: Bool, ready: Bool) -> Bool {
+        guard pending else { return false }
+        if inContent { pending = false; return false }
+        guard let landing else { return false }
+        if let landedOn, landedOn != landing { pending = false; return false }
+        landedOn = landing
+        guard ready else { return false }
+        pending = false
+        return true
+    }
+}
+#endif
+
 private struct RemotePhysicalInputChangeModifier: ViewModifier {
     @ObservedObject var activity: RemoteNavigationActivity
     let changed: (UInt64) -> Void
@@ -263,6 +321,8 @@ struct RemoteChoice: Identifiable {
     var section: String? = nil
     /// What the choice is set to now, at the end of its row: `On`, `Off`.
     var value: String? = nil
+    /// The panel stays up: the choice is one step of several, or adds rows.
+    var staysOpen = false
     let choose: () -> Void
 
     /// The heading to draw above `choice`: only where its section begins.
@@ -336,7 +396,11 @@ struct RemoteChoicePanel: View {
     let choices: [RemoteChoice]
     /// Encore on television: the segments this list is one of.
     var tabs: EncorePanelTabs? = nil
+    /// Encore: one plain sentence under the title. It takes no focus.
+    var note: String? = nil
     var admission: () -> RemoteNavigationCoordinator.Outcome? = { nil }
+    /// Encore: what the choices are about, above them. It takes no focus.
+    var heading: AnyView? = nil
     @Environment(\.remoteChoiceBackdrop) private var backdrop
     #if os(tvOS)
     /// The shared right-hand side panel: full height, 640 pt wide; a list
@@ -362,7 +426,8 @@ struct RemoteChoicePanel: View {
             nativeChoice = key
         }
         .onAppear(perform: enterPanel)
-        .onChange(of: tabs?.selected) { _, _ in navigation.setOrder(scope: scope, keys: panelKeys, columns: 1) }
+        // Rows can arrive while the panel is up.
+        .onChange(of: panelKeys) { _, keys in navigation.setOrder(scope: scope, keys: keys, columns: 1) }
         .background(RemoteChoiceFocusReadiness(ready: nativePresentationReady).allowsHitTesting(false))
     }
     private var headingCount: Int { choices.filter { RemoteChoice.heading(before: $0, in: choices) != nil }.count }
@@ -376,7 +441,8 @@ struct RemoteChoicePanel: View {
         #else
         if encoreLayout {
             // The native sheet or popover is the card; this is its list.
-            EncoreChoiceList(title: title, tabs: tabs) {
+            EncoreChoiceList(title: title, note: note, tabs: tabs) {
+                heading
                 if choices.isEmpty, let waiting = tabs?.waiting {
                     Text(waiting).foregroundStyle(Palette.muted).padding(20)
                 }
@@ -394,9 +460,10 @@ struct RemoteChoicePanel: View {
     #if os(tvOS)
     /// Encore has no Close row: Back closes the panel.
     @ViewBuilder private var encorePanel: some View {
-        let panel = EncoreSidePanel(title: title) {
+        let panel = EncoreSidePanel(title: title, note: note) {
             if let tabs { EncoreSidePanelTabs(tabs: tabs, focus: $nativeChoice, admission: admission) }
         } rows: {
+            heading
             if choices.isEmpty, let waiting = tabs?.waiting {
                 Text(waiting).font(.system(size: MarqueeTVMetrics.body)).foregroundStyle(Palette.muted).padding(20)
             }
@@ -585,6 +652,7 @@ struct RemoteChoicePanel: View {
         guard navigation.choiceActionAdmitted(scope: scope, key: "choice:" + choice.id) else { return }
         #endif
         choice.choose()
+        if choice.staysOpen { return }
         navigation.closeModal(returnFocus: choice.returnFocus)
     }
     private func nativePresentationReady() {

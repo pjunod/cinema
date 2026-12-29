@@ -188,7 +188,7 @@ fun ConnectScreen(vm: AppViewModel, busy: Boolean, error: String?) {
                 val facts = cluster.clusterId?.let { clusterFacts[it] }
                 key(cluster.id) {
                     ServerRow(
-                        title = facts?.name?.trim()?.takeIf { it.isNotEmpty() } ?: cluster.fallbackTitle,
+                        title = cluster.title(facts?.name),
                         detail = if (cluster.nodes.size == 1) cluster.nodes.first().detail else "Cinema server",
                         enabled = !busy,
                         onClick = { vm.connect(cluster) },

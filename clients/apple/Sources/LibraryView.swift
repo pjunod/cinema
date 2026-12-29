@@ -38,6 +38,10 @@ struct LibraryView: View {
     @State private var contentBookmark: String?
     @State private var toolbarReturn: String?
     @State private var contentOwnedFocus = false
+    #if os(tvOS)
+    @State private var toolbarFocus: String?
+    @State private var titleFocused = false
+    #endif
     @State private var preparingJump = false
     @State private var jumpGroups: [LibraryGroup] = []
     @State private var searchNonce = UUID()
@@ -186,9 +190,23 @@ struct LibraryView: View {
             }
             .onChange(of: rows) { _, _ in updateRemoteOrder() }
             .onChange(of: gridColumns) { _, _ in updateRemoteOrder() }
+            #if os(tvOS)
+            // Rows shows its titles after the page has taken focus, so the
+            // platform had already started on View. Encore arrives by itself.
+            .modifier(ArrivalFocus(landing: toolbarFocus, inContent: titleFocused || encoreTV, ready: !visibleItems.isEmpty) {
+                guard let key = contentBookmark ?? visibleItems.first.map({ "item:\($0.id)" }) else { return false }
+                updateRemoteOrder()
+                return remoteNavigation.focusControl(scope: remoteScope, key: key)
+            })
+            #endif
             .onRemoteFocusChange(remoteNavigation) {
-                guard remoteNavigation.activeScope == remoteScope,
-                      let key = remoteNavigation.focusedKey else { return }
+                guard remoteNavigation.activeScope == remoteScope else { return }
+                #if os(tvOS)
+                // Also when nothing here holds focus, such as on the rail.
+                titleFocused = remoteNavigation.focusedKey?.hasPrefix("item:") == true
+                toolbarFocus = titleFocused ? nil : remoteNavigation.focusedKey
+                #endif
+                guard let key = remoteNavigation.focusedKey else { return }
                 contentOwnedFocus = key.hasPrefix("item:")
                 guard key.hasPrefix("item:"),
                       let id = Int(key.dropFirst(5)) else { return }
@@ -258,8 +276,12 @@ struct LibraryView: View {
                             .padding(.top, EncoreTVBrowseMetrics.contentGap)
                             .padding(.bottom, 60)
                     } else {
-                    tvPreamble
-                    stateContent.padding(.bottom, 36)
+                        // Around the preamble too: Back on Clear filters or Retry
+                        // left the library.
+                        VStack(alignment: .leading, spacing: 12) {
+                            tvPreamble
+                            stateContent.padding(.bottom, 36)
+                        }
                         .remoteContentBack(to: "library:view") {
                             // Where Back left the content; Down returns there.
                             toolbarReturn = contentBookmark
@@ -445,7 +467,7 @@ struct LibraryView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: cardSpacing) {
                                 ForEach(rowItems(group)) { item in
-                                    NavigationLink(value: Route.item(item.id)) {
+                                    NavigationLink(value: item.route) {
                                         if collection.supportsRecordedSort {
                                             LandscapeCard(item: item, width: landscapeWidth)
                                         } else {
@@ -459,7 +481,7 @@ struct LibraryView: View {
                                     #if os(tvOS)
                                     .focused($focusedItem, equals: item.id)
                                     #endif
-                                    .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
+                                    .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: item.route) }
                                 }
                                 #if os(tvOS)
                                 if group.items.count > Self.tvRowCap {
@@ -503,7 +525,7 @@ struct LibraryView: View {
         } else {
             LazyVGrid(columns: columns, alignment: .leading, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                 ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
-                    NavigationLink(value: Route.item(item.id)) {
+                    NavigationLink(value: item.route) {
                         PosterCard(item: item, width: posterWidth)
                     }
                     .posterButtonStyle()
@@ -513,7 +535,7 @@ struct LibraryView: View {
                     #if os(tvOS)
                     .focused($focusedItem, equals: item.id)
                     #endif
-                    .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
+                    .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: item.route) }
                     .onAppear {
                         visibleIndices.insert(index)
                         Task { await state.fetchUntil(LibraryGridPrefetch.exclusiveCount(lastVisibleIndex: index, columns: gridColumns)) }
@@ -1015,7 +1037,7 @@ private struct LibraryGroupView: View {
                     LazyVGrid(columns: columns,
                               alignment: encoreTV ? .leading : .center, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                         ForEach(items) { item in
-                            NavigationLink(value: Route.item(item.id)) {
+                            NavigationLink(value: item.route) {
                                 if landscape {
                                     LandscapeCard(item: item, width: cardWidth)
                                 } else {
@@ -1025,7 +1047,7 @@ private struct LibraryGroupView: View {
                                 .titleQuickActions(item)
                                 .id(item.id)
                                 .accessibilityIdentifier("item:\(item.id)")
-                                .remoteControl("item:\(item.id)", label: item.title) { navigation.navigate(to: .item(item.id)) }
+                                .remoteControl("item:\(item.id)", label: item.title) { navigation.navigate(to: item.route) }
                         }
                     }
                 }

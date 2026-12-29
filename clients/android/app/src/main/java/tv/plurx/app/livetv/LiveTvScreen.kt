@@ -682,7 +682,7 @@ fun LiveTvScreen(
             // vocabulary. A press on a hidden overlay is consumed whatever it
             // decides, so the focus engine cannot move focus behind a picture
             // that is showing no chrome.
-            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop) { input ->
+            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop, surface = surface) { input ->
                 val handled = applyOutcome(LiveTvInputPolicy.route(surface, inputState(), input))
                 if (!handled && fullscreen && overlayVisible) lastInteraction += 1
                 handled
@@ -1642,7 +1642,7 @@ private fun LiveTvSegment(
 }
 
 @Composable
-private fun LiveTvMobileSchedule(
+internal fun LiveTvMobileSchedule(
     channel: LiveTvChannel?,
     channels: List<LiveTvChannel>,
     guide: LiveTvGuide?,
@@ -2944,6 +2944,8 @@ private fun LiveTvOverlay(
     }
     val encore = LocalEncoreTv.current
     val guideFocus = remember { FocusRequester() }
+    val pagingFocus = remember { FocusRequester() }
+    val closeFocus = remember { FocusRequester() }
     val guideGrid: @Composable (Modifier) -> Unit = { at ->
         BoxWithConstraints(at) {
             val dimensions = if (encore || LocalEncoreTouch.current) encoreGuideDimensions(maxWidth) else LiveTvGridMetrics.forTelevision(maxWidth)
@@ -2985,7 +2987,8 @@ private fun LiveTvOverlay(
                 navigationTarget = guideFocusTarget,
                 navigationAnchorTime = guideAnchorTime,
                 onNavigationState = onGuideNavigation,
-                onToolbarBoundary = { if (!encore) guideFocus.requestFocus() },
+                pagingFocus = pagingFocus,
+                abovePaging = closeFocus.takeUnless { encore },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -3015,7 +3018,11 @@ private fun LiveTvOverlay(
         if (nextChannel != null) add("live-overlay:next")
     })
     val type = LiveTvTypography.current()
-    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide && !showingInfo && !moreOpen)
+    // The guide closes to the button that opened it, whatever was opened before it.
+    if (temporaryGuide) returnToInfo = false
+    // Not keyed on More: its menu is a window of its own and hands focus back
+    // to More, which asking again here took away.
+    RequestInitialFocus(if (returnToInfo) infoFocus else guideFocus, enabled = !temporaryGuide)
     Column(
         Modifier
             .fillMaxSize()
@@ -3093,7 +3100,7 @@ private fun LiveTvOverlay(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(Modifier.weight(1f))
-                        TextButton(modifier = Modifier.remoteAction("live-guide:close", "Close guide") { onClosePanel(); RemoteOutcome.Applied }, onClick = onClosePanel, compact = true) {
+                        TextButton(modifier = Modifier.focusRequester(closeFocus).focusProperties { down = pagingFocus; left = pagingFocus }.remoteAction("live-guide:close", "Close guide") { onClosePanel(); RemoteOutcome.Applied }, onClick = onClosePanel, compact = true) {
                             Text("Close", style = type.primary)
                         }
                     }

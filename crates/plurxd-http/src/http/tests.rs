@@ -8118,6 +8118,49 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     assert_eq!(system["display_name"], "Living Room");
 }
 
+/// Settings → Subtitles → Server details called every server "plurx": each
+/// node reported the server name, which they all share. An admin is told the
+/// machine; a household member is told only the node id.
+#[tokio::test]
+async fn ai_subtitle_server_details_name_the_machine_for_an_admin_only() {
+    let mut state = test_state_without_router();
+    state.server_name = "plurx".into();
+    state.node_hostname = Some("lab6".into());
+    let node_id = state.node_id.clone();
+    let app = router(state);
+    let admin = setup_admin(&app).await;
+    let (status, user) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({ "username": "kid", "password": "longenough" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    let (status, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({ "username": "kid", "password": "longenough", "device": "Tablet" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    let kid = login["token"].as_str().expect("kid token");
+
+    for (token, label) in [(admin.as_str(), "lab6"), (kid, node_id.as_str())] {
+        let (status, body) = call(&app, get("/api/v1/ai-subtitles/settings", Some(token))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let nodes = body["readiness"]["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 1, "{body}");
+        assert_eq!(nodes[0]["node_id"], node_id.as_str());
+        assert_eq!(nodes[0]["label"], label);
+    }
+}
+
 #[tokio::test]
 async fn setup_then_login_flow() {
     let app = test_app();
@@ -14679,15 +14722,15 @@ async fn authenticated_client_log_stays_bound_to_captured_credential_generation(
         .create_user("paul", &replacement_hash, true)
         .await
         .expect("replacement user");
-    assert_eq!(replacement.id, original.id, "numeric id must be reused");
+    assert_ne!(replacement.id, original.id, "a user id is never reused");
     let same_second_replacement_generation = plurx_core::domain::CredentialGeneration::derive(
-        replacement.id,
+        original.id,
         original.created_at,
         &replacement.password_hash,
     );
     assert_ne!(
         same_second_replacement_generation, original_generation,
-        "the generation must distinguish replacement credentials even at the same second"
+        "the generation must distinguish credentials even at the same id and second"
     );
     let replacement_generation = plurx_core::domain::CredentialGeneration::derive(
         replacement.id,
@@ -15154,9 +15197,7 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     ));
     // An own node that is not ready must fail closed rather than using an
     // ordinary network route, on every test host.
-    state
-        .sharing
-        .observe_own_node(crate::test_temp_path("sharing-probe-node.sock"));
+    state.sharing.set_route(crate::sharing_route::Saved::OWN);
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let invitation = Invitation {

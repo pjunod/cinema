@@ -148,6 +148,8 @@ struct PlurxAPI {
     }()
 
     private func makeURL(_ path: String, query: [URLQueryItem] = []) -> URL? {
+        // A shared title's id means nothing to a server; see `SharedItems`.
+        guard !path.split(separator: "/").contains(where: { (Int($0) ?? 0) < 0 }) else { return nil }
         ServerTrust.allowFirstUse(origin: origin)
         guard var comps = URLComponents(string: origin + "/api/v1/" + path) else { return nil }
         if !query.isEmpty { comps.queryItems = query }

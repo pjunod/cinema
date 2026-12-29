@@ -18,6 +18,8 @@ internal data class LibraryGridState(
     val total: Int = 0,
     val complete: Boolean = false,
     val error: String? = null,
+    /** Whether [total] is known: another server counts only a whole list. */
+    val counted: Boolean = true,
 )
 
 /** Owned by AppViewModel so a configuration change retains loaded pages. */
@@ -26,15 +28,15 @@ internal class LibraryPager(
     val sort: String,
     private val scope: CoroutineScope,
     private val fetch: suspend (Long, Int, String) -> Page,
-) {
+) : LibraryList {
     private val merge = LibraryMerge(ids, sort)
     private val mutex = Mutex()
     private val mutable = MutableStateFlow(LibraryGridState())
-    val state: StateFlow<LibraryGridState> = mutable
+    override val state: StateFlow<LibraryGridState> = mutable
     private var drive: Job? = null
     @Volatile private var invalidated = false
 
-    suspend fun ensure(visibleThrough: Int) = mutex.withLock {
+    override suspend fun ensure(visibleThrough: Int) = mutex.withLock {
         if (invalidated) return@withLock
         try {
             while (merge.decided.size < visibleThrough && !merge.complete) {
@@ -69,7 +71,7 @@ internal class LibraryPager(
         mutable.value = LibraryGridState()
     }
 
-    fun setDriveToCompletion(enabled: Boolean) {
+    override fun setDriveToCompletion(enabled: Boolean) {
         drive?.cancel()
         drive = if (enabled && !invalidated) scope.launch { ensure(Int.MAX_VALUE) } else null
     }

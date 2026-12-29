@@ -30,12 +30,9 @@ internal fun sharingInvitationQR(text: String): BitMatrix {
     val size = text.toByteArray(Charsets.UTF_8).size
     require(size <= SHARING_QR_MAX_BYTES) { "Invitation is too large for one QR code" }
     val correction = if (size > SHARING_QR_MEDIUM_BYTES) ErrorCorrectionLevel.L else ErrorCorrectionLevel.M
-    return QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 768, 768,
+    return QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 0, 0,
         mapOf(EncodeHintType.ERROR_CORRECTION to correction, EncodeHintType.MARGIN to 4))
 }
-
-/** The width of the square the Cinema icon covers, in modules: a fifth of the code, and odd to sit on its center. */
-internal fun sharingQRIconModules(size: Int): Int = size / 10 * 2 + 1
 
 /**
  * The text of the one QR code in an uploaded image. Searching a dense code (four serving nodes, version 39) for finder

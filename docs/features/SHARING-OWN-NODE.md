@@ -1,9 +1,9 @@
 # Sharing own node — Docker Cinema joins Tailscale itself, no host worker
 
-**Status:** approved 2026-12-18 (key expiry disabled, untagged device); slices A–F implemented, lab6 acceptance open · **Updated:** 2026-12-18
+**Status:** Docker slices A–F implemented; direct macOS and Linux installs (section 5) implemented, not yet run against real Tailscale · **Updated:** 2026-12-24
 
-Supersedes the Docker half of [host setup](SHARING-HOST-SETUP.md). The native
-macOS and native Linux service paths are unchanged.
+Supersedes the Docker half of [host setup](SHARING-HOST-SETUP.md). Direct macOS
+and Linux installs may use either path ([section 5](#5-direct-macos-and-linux-installs)).
 
 ## 1. Problem
 
@@ -43,13 +43,14 @@ Docker Cinema runs **its own Tailscale node** inside its own container:
 5. Inbound: the existing managed-native code path configures Serve **on Cinema's
    own node** (`serve --bg --tcp=32443 tcp://127.0.0.1:32444`). The listener stays
    the default `host_loopback` profile inside the container.
-6. Outbound: plurxd dials peers through the node's loopback SOCKS5 listener
-   (`--socks5-server=127.0.0.1:<fixed port>`), a new `PinnedEgress::OwnNode`
-   variant. Before trusting the port, plurxd checks that its own child is the
-   process listening on it. Numeric targets only; pinned TLS and source-UUID
-   checks are unchanged. Tailnet name lookups (`sharing_dns.rs`, today UDP to the
-   fixed resolver with a TCP retry) use the node's LocalAPI peer status in this
-   mode, because SOCKS carries no UDP.
+6. Outbound: plurxd asks the node, over its private control socket, to connect to
+   the peer (`POST /localapi/v0/dial`, as `tailscale nc` does), in
+   `PinnedEgress::OwnNode`. The node opens no proxy port, which any program could
+   use. Every dial checks that Cinema's own child is the process answering.
+   Numeric targets only; pinned TLS and source-UUID checks are unchanged. The
+   node dials an address it does not know over the host's ordinary network, so
+   plurxd first asks it whether the address is a device of its tailnet (`whois`)
+   and takes names from its device list instead of DNS.
 7. Device invites share **Cinema's node**, not the Docker host: the endpoint
    Cinema publishes is its own node's address, which `select_devices` already
    matches against the provider inventory.
@@ -71,7 +72,7 @@ tailnet member indefinitely once expiry is disabled.
 |---|---|
 | Root systemd worker per registration | none |
 | Host `tailscale serve` rule | Serve on Cinema's node, inside the container |
-| Host iptables egress guard + `require_host_egress_guard` | replaced by an in-process rule: sharing dials only `is_tailnet_address` targets, only through the child's SOCKS port, and fails closed when the child is down. The SOCKS listener itself would dial non-tailnet targets, so this rule, not routing, is the guarantee |
+| Host iptables egress guard + `require_host_egress_guard` | replaced by an in-process rule: sharing dials only `is_tailnet_address` targets, only through the child's control socket, and fails closed when the child is down. The node itself would dial non-tailnet targets, so this rule, not routing, is the guarantee |
 | Private Compose bridge, static IP, `127.0.0.1:32444` publication, generated `docker-compose.sharing-host.json` | none; ordinary Compose service |
 | `request.json` / `report.json` + root-ownership authentication | none; plurxd reads its own child's LocalAPI |
 | Recipients reach the whole Docker host | recipients reach only Cinema's node |
@@ -274,12 +275,112 @@ not a return to the host worker.
 **Visibility.** A new device named `cinema-<name>` appears in the owner's admin
 console. Settings → Sharing shows its name, address, online state and expiry.
 
-## 5. Native paths
+## 5. Direct macOS and Linux installs
 
-macOS and native Linux service installs keep using the host's Tailscale exactly
-as today; `HostMode::ManagedNative` / `UnmanagedNative` are untouched. Only
-`HostMode::ExternalContainer` is replaced by `HostMode::OwnNode`, selected when
-plurxd runs in a container. A native install never starts its own node.
+A package or app carries `tailscale` and `tailscaled` beside `plurxd`. Cinema
+runs only those: a Tailscale found on `PATH` belongs to the host and is never
+used as Cinema's own node.
+
+**Which Tailscale carries sharing** (`sharing_route.rs`). Decided per server from
+its own files, before any sharing socket can open, and saved in
+`<data>/sharing-route.json`. The first match wins:
+
+1. a container: its own node;
+2. the saved choice;
+3. an own node's state that is not marked unused: its own node;
+4. a trace of an earlier install (`sharing-host/`, the sharing TLS key, or a
+   configured sharing address or interface): the host's Tailscale;
+5. a new install that carries the programs: its own node;
+6. a build without them: the host's Tailscale, with nothing saved. Its first
+   sharing pass leaves `sharing-host/`, so from then on rule 4 keeps it on the
+   host even when a later build carries the programs.
+
+A choice that cannot be read dials nothing, and Settings asks for it again. So an
+upgrade never moves an existing install, and a new one needs nothing on its host.
+After a switch back to the host, the node's state stays until the owner removes
+the device; `sharing-node/unused` marks it, so that a lost choice does not move
+sharing to the node again.
+
+**Ports and privileges.** Everything is as in Docker, with no root and no second
+service, except WireGuard's UDP port: 41643, which leaves 41641 to the host's
+Tailscale.
+
+**Who can use the node.** Its control socket lies in a directory that only
+Cinema's user can enter, so other accounts of the machine cannot reach the
+tailnet through it. Programs running as Cinema's user could; they can read
+Cinema's data as well. The first version used a loopback SOCKS5 port instead. A
+trial on a Mac (2026-12-24) showed that any program could use that port, so it is
+gone, in Docker too.
+
+**Speed over Wi-Fi.** The node's own TCP (gVisor's) sent a shared film at a
+fraction of a Wi-Fi link's speed. Measured on 2026-12-25 from a MacBook Pro to a
+MacBook Air on one Wi-Fi network, one connection: 4-53 Mbit/s, where the host's
+Tailscale app reached 114-168. A 71 Mbit/s film stalled. Two causes:
+
+- Slow start ended at the first rise in delay of 4-16 ms. Wi-Fi delay varies by
+  far more, so the rate stopped growing almost at once.
+- A pause longer than the retransmission timeout cut the rate. gVisor saw that
+  the timeout was false, but only counted it.
+
+`deploy/packaging/tailscale-gvisor-wifi.patch` fixes the first: slow start resumes
+when the delay that ended it goes away within 20 round trips. A loss, a timeout,
+or a sender that runs out of data cancels the return, so a real queue or a pause
+in a film does not trigger it. The second is left to gVisor (gvisor/gvisor#17022):
+the undo this patch once had could also reverse the response to a real loss.
+
+Measured on 2026-12-26 with the same change on current gVisor, without Tailscale
+around it (gvisor/gvisor#18985): 45 alternating pairs over that Wi-Fi network went
+from a median of 85 to 232 Mbit/s, faster in 42 of the 45. Resent segments rose
+from 0.04% to 0.33% and timeouts from 10 to 43 over the 45 runs of each. In
+20,880 simulated transfers, steady links, bursts and outages were unchanged
+(1.000) and links with varying delay were 1.58 times as fast, with about twice the
+queueing delay at the 95th percentile. The patch itself, on the gVisor that
+Tailscale 1.104.7 uses, was simulated the same day over 4,000 transfers: steady
+links, bursts and outages unchanged (1.000), varying delay 1.96 times as fast
+(1.80-2.14) with 2.6 times the queueing delay. An unchanged flow sharing a link
+with a patched one kept 0.996 of its usual share (0.977-1.014) over 120 seeds; the
+first 40 alone gave 0.969 (0.936-1.001), below the 0.95 set beforehand, which is
+why the other 80 were run. The patch has not yet carried a film in a
+built Tailscale. `TS_NETSTACK_ENABLE_RACK` made the real link slower.
+
+A third cause is not fixed here. After a loss, gVisor walks every unacknowledged
+segment for each ACK, so at the larger windows the patch allows, ACKs queue and
+the retransmission timer fires although the resend arrived. gvisor/gvisor#19026
+proposes an index for that. It changed no speed on this Wi-Fi link within the
+noise (+11 Mbit/s, interval -25 to +49), and it is about 1,500 lines of new TCP
+code, so the patch does not carry it until gVisor has reviewed it.
+
+Only the macOS build carries the patch. The Linux packages and the Docker images
+use Tailscale's own programs, which have the same code, so a sender there is
+expected to be as slow towards a Wi-Fi viewer.
+
+**A child left behind.** Linux ends the child with its parent. macOS has no such
+rule, so before starting a node Cinema asks the control socket in its private
+directory which process answers, and ends it if it is a `tailscaled`.
+
+**Switching an existing install.** The owner chooses it in Settings.
+
+1. The host's Tailscale carries sharing until the new device has been ready once.
+   From then on the host is no fallback.
+2. Both addresses stay published. New invitations carry only the new one.
+3. For each share the owner sends one new device link, which the recipient
+   accepts once. Cinema's certificate and grants do not change.
+4. The owner ends the old connection: the address is unpublished, Cinema's Serve
+   rule is removed from the host, and the host device's shares end.
+
+A Cinema that already publishes four addresses cannot add the new one, so this
+server stays on the host's Tailscale. Until step 4 the owner can go back with
+nothing lost. After it, going back needs a new device link for each share again.
+Going back is refused when the computer has no Tailscale installed, because
+nothing waits for the host to be ready as step 1 does for the node; a host that
+is installed but signed out is accepted and shows as needing sign-in. A new
+device link replaces one the recipient has not accepted, so Settings asks first.
+The host device's shares in step 4 end on the next cleanup pass of the server
+that keeps the API key, not at the click; they are matched by the device's name
+at that pass, so a device renamed in between keeps its shares until the owner
+ends them in the Tailscale admin console.
+In a cluster, update the server that keeps the API key before switching another:
+an older one cannot create device links.
 
 ## 6. Migration for existing host-worker installs
 
@@ -324,8 +425,8 @@ Built in one PR (noirr/plurx#2672). The cluster key hand-off followed in its
 own PR (effort E-6950CFD928). The host-share re-issue with its cutover ordering
 (the step 4 open item) is still deferred; it only matters for a host that
 completed the old install, which lab6 is not. Slice D
-resolves names with DNS over TCP to 100.100.100.100 through the node's SOCKS
-port instead of LocalAPI.
+first resolved names with DNS over TCP to 100.100.100.100 and connected through a
+SOCKS5 port; the control socket replaced both (sections 2 and 5).
 
 | Slice | Content | Focused checks |
 |---|---|---|
@@ -377,7 +478,7 @@ addressed above.
 - the egress claim reworded (the SOCKS listener is not a tailnet-only route);
 - DNS resolution for own-node mode;
 - direct-path acceptance;
-- a fixed SOCKS port with an ownership check;
+- a fixed SOCKS port with an ownership check (since replaced by the control socket);
 - duplicate-state detection;
 - `--uninstall` marked as new work;
 - the restart, expired-key and fail-closed acceptance cases.
