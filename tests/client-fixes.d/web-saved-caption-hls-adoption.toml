@@ -1,0 +1,8 @@
+# hls.js adopted the saved caption's <track> and emptied or doubled its cues.
+[[fixes]]
+id = "web.saved-caption-is-not-adopted-by-hls"
+commits = ["91c4e1a0c575ad81434ecb3379bac0e605529c03"]
+source = "crates/plurxd/src/web/player/audio-sync.js"
+source_anchor = "if(!me.hls) tr.label=subLabelFor(s,index);"
+test = "tests/web/caption-controls.test.js"
+test_anchor = "a remembered saved caption is not handed to hls.js under its rendition's name"
