@@ -90,6 +90,10 @@ pub struct PlanningOwnershipDiagnostics {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct EndedCustodyDiagnostics {
     pub unsettled: usize,
+    /// Encodes and copies that a reboot ended. Unlike `unsettled` they are
+    /// unreconciled custody: their files stay on disk and charged as scratch.
+    /// They take journal rows too.
+    pub rebooted_producers: usize,
     pub active_limit: usize,
 }
 
@@ -220,9 +224,10 @@ impl NodeResourceRuntime {
                 unix_ms,
             )))
         };
-        // Start with unknown physical capacity and the validated journal. Only
-        // the exact extinct-copy proof can remove an old active producer from
-        // admission accounting, and only under the canonical scratch fence.
+        // Start with unknown physical capacity and the validated journal. An
+        // old active producer leaves admission accounting only by the exact
+        // extinct-copy proof, under the canonical scratch fence, or because the
+        // host has rebooted since (`ended_processes`).
         #[cfg(target_os = "linux")]
         let quarantined_extinct_copies: BTreeSet<_> = recovered
             .obligations
@@ -254,12 +259,26 @@ impl NodeResourceRuntime {
                 "ended work of earlier runs is not charged, but still takes journal rows; new work is refused when none is free"
             );
         }
+        #[cfg(target_os = "linux")]
+        if !journal.rebooted_producers().is_empty() {
+            tracing::warn!(
+                target: "plurxd::resource_runtime",
+                rebooted_producers = journal.rebooted_producers().len(),
+                recovered = recovered.obligations.len(),
+                active_limit = crate::resource_custody::ACTIVE_OBLIGATION_LIMIT,
+                "encodes or copies that a reboot ended refuse no new producer, but their files stay on disk and charged as scratch, and each takes a journal row"
+            );
+        }
         let (ledger, recovered_bindings) = restore_accounting_after_exits(
             0,
             Metric::Unknown(UnknownReason::InsufficientEvidence),
             &recovered,
             |id| quarantined_extinct_copies.contains(&id),
             &ended_obligations,
+            #[cfg(target_os = "linux")]
+            journal.rebooted_producers(),
+            #[cfg(not(target_os = "linux"))]
+            &BTreeSet::new(),
         )?;
         let affected_owners = super::owner_inventory::OwnerInventory::new();
         let recovered_inventory = affected_owners
@@ -426,6 +445,10 @@ impl NodeResourceRuntime {
     pub fn ended_custody(&self) -> EndedCustodyDiagnostics {
         EndedCustodyDiagnostics {
             unsettled: self.ended_obligations.len(),
+            #[cfg(target_os = "linux")]
+            rebooted_producers: self.journal.rebooted_producers().len(),
+            #[cfg(not(target_os = "linux"))]
+            rebooted_producers: 0,
             active_limit: crate::resource_custody::ACTIVE_OBLIGATION_LIMIT,
         }
     }
@@ -473,10 +496,11 @@ impl NodeResourceRuntime {
 
     /// The daemon's startup step after open: reconcile every supported exact
     /// recovery. A recovered job that stays unreconciled never stops the
-    /// daemon: its obligation keeps its full ledger charge (admission cannot
-    /// reuse that capacity), its paths stay excluded from every sweeper through
-    /// [`Self::protects_output_path`], and startup scratch cleanup leaves the
-    /// paths it holds in place ([`Self::held_recovered_paths`]). Only that
+    /// daemon: its obligation keeps its ledger charge (admission cannot reuse
+    /// that capacity; after a reboot it is the files alone), its paths stay
+    /// excluded from every sweeper through [`Self::protects_output_path`], and
+    /// startup scratch cleanup leaves the paths it holds in place
+    /// ([`Self::held_recovered_paths`]). Only that
     /// job's own resources are withheld; everything else serves. Errors that
     /// mean the journal itself cannot be trusted still fail startup. The daemon
     /// and the restart tests both call exactly this.
@@ -722,17 +746,26 @@ fn restore_accounting_with_extinct_copies(
     recovered: &RecoverySnapshot,
     is_extinct_copy: impl Fn(Uuid) -> bool,
 ) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
-    restore_accounting_after_exits(epoch, cap, recovered, is_extinct_copy, &BTreeSet::new())
+    restore_accounting_after_exits(
+        epoch,
+        cap,
+        recovered,
+        is_extinct_copy,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
 }
 
 /// An `ended` obligation gets a binding but no entry, exactly as if it had
-/// been refunded: whatever asks for its charge finds none.
+/// been refunded: whatever asks for its charge finds none. A `rebooted`
+/// producer keeps an entry for its files alone.
 fn restore_accounting_after_exits(
     epoch: u64,
     cap: Metric<ResourceVector>,
     recovered: &RecoverySnapshot,
     is_extinct_copy: impl Fn(Uuid) -> bool,
     ended: &BTreeSet<Uuid>,
+    rebooted: &BTreeSet<Uuid>,
 ) -> Result<(ResourceLedger, BTreeMap<Uuid, ReservationBinding>), AdmissionRefusal> {
     let invalid = AdmissionRefusal::Unavailable;
     if recovered.journal_id.is_nil()
@@ -851,6 +884,12 @@ fn restore_accounting_after_exits(
                 // The old process has exited. Its scratch, memory and handles
                 // stay charged while the original output remains protected.
                 resources = charge;
+                memory_claim = super::MemoryClaim::KnownBounded {
+                    active_producer: false,
+                };
+            } else if rebooted.contains(&record.obligation_id) {
+                // The host has rebooted since. Only the files are left.
+                resources = crate::resource_custody::rebooted_producer_capacity(resources);
                 memory_claim = super::MemoryClaim::KnownBounded {
                     active_producer: false,
                 };
