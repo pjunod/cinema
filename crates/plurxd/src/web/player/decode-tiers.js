@@ -284,9 +284,22 @@ function browserLosslessLayouts(transport){
     return qualified?["5.1(side)","7.1"]:[];
   }catch(e){ return []; }
 }
+// The server's 7.1.4 PCM render of an Atmos track's objects, for Safari on
+// macOS (same receipt document, its own entry). Native HLS only: that is what
+// was tested. WebKit takes the 12 channels and macOS places them on the
+// output, heights included where it has them (a Studio Display reports 8
+// channels: 5.1 and two heights) and folded into the bed where it does not. So
+// the claim is the 12 channels this route takes, not the 8 it reports. An
+// output under 8 keeps the answer it had.
+function browserHeightSinks(transport, channels){
+  if(transport!=="native"||channels<8||!browserLosslessLayouts(transport).length) return [];
+  return [{codec:"pcm_s24le", max_channels:12, passthrough:false, sample_rates_hz:[48000],
+    evidence:{decode:true, offload:false, passthrough:false, objects:false,
+      decode_max_channels:12, object_render_layouts:["7.1.4"]}}];
+}
 // `transport` is the HLS engine the claim is for, or absent for a decision or
-// a progressive file.
-function browserAudioSinks(acodec, outputChannels, transport){
+// a progressive file. `heights` is false once this film's height render failed.
+function browserAudioSinks(acodec, outputChannels, transport, heights=true){
   const raw=Math.floor(Number(outputChannels));
   const channels=Number.isFinite(raw)?Math.min(8,Math.max(2,raw)):2;
   const losslessEvidence=codec=>{
@@ -297,7 +310,8 @@ function browserAudioSinks(acodec, outputChannels, transport){
     .map(codec=>({codec, max_channels:Math.min(channels,codec==="mp3"?2:codec==="ac3"?6:8),
       passthrough:false, sample_rates_hz:[44100,48000],
       evidence:{decode:true, offload:false, passthrough:false, objects:false,
-        ...losslessEvidence(codec)}}));
+        ...losslessEvidence(codec)}}))
+    .concat(transport&&heights?browserHeightSinks(transport,channels):[]);
 }
 // The decision and progressive query describe <video src>. Only an HLS
 // create can rely on the selected HLS engine. Raw FLAC and WebM/Ogg Opus
@@ -1665,9 +1679,11 @@ async function checkAudioRoute(p){
   const local=!p.sessionId&&!p.copyHls&&(p.method==="direct_play"||p.method==="remux");
   // Use the same native evidence the devicechange listener installed in
   // currentCapsDocument. An MSE-only claim would reopen every native file.
-  const transport=local?null:plannedHlsTransport(hevcCopy);
+  // A prepared switch can change the engine and keep the claim. The question
+  // is whether the output changed, so ask it of the engine the claim names.
+  const transport=local?null:p.audioClaimTransport||plannedHlsTransport(hevcCopy);
   const acodec=local?PLAY_CAPS.acodec:browserAudioCodecs(transport);
-  const current=browserAudioSinks(acodec, browserOutputChannelsCached(), transport);
+  const current=browserAudioSinks(acodec, browserOutputChannelsCached(), transport, p.heightRenderFailedFile!==p.fileId);
   const incumbent=p.capsSnapshot||null, sessionId=p.sessionId||null;
   const pendingOpen=!!(p.pendingOpenAttempt&&PLAY_OPEN_GATE.current(p.pendingOpenAttempt));
   const localAttachment=local&&p.started&&!p.sharedDirect&&!p.pendingMediaChange&&
@@ -1734,6 +1750,18 @@ async function checkAudioRoute(p){
     if(p.sessionId===sessionId&&p.capsSnapshot===claimed) p.capsSnapshot=incumbent;
   }
   return checkAudioRoute(p).then(()=>attached);
+}
+// The server renders an Atmos track's heights live, with a decoder that may
+// refuse a track FFmpeg plays. That ends the session's producer. Withdraw the
+// height claim for this film and reopen in place: the same request then gets
+// the lossless bed. Once per film, so a failure of the bed is handled as ever.
+// Resolves false when this session was not a height render, or did not reopen.
+async function replaceFailedHeightRender(p){
+  if(!p||PLAYER!==p||p.heightRenderFailedFile===p.fileId||!playbackHeightRender(p)) return false;
+  p.heightRenderFailedFile=p.fileId;
+  clientLog(Object.assign({level:"warn",event:"height_render_failed",
+    message:"the 7.1.4 render failed; reopening with the lossless bed"},playbackContext()));
+  return checkAudioRoute(p);
 }
 // Desired media is not the media currently attached. Keep the entire pending
 // route until it attaches; a newer seek/track command inherits it even on VOD.

@@ -863,6 +863,7 @@
                   !!evidence.objects,
                   evidence.decode_max_channels ?? null,
                   [...(evidence.lossless_encode_layouts || [])].sort(),
+                  [...(evidence.object_render_layouts || [])].sort(),
                 ]
               : null,
             limits ? [limits.version, [...new Set(paths)].sort()] : null,
