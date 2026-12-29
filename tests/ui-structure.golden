@@ -160,6 +160,7 @@ catalog|activity@1280x860|focus|022|a "Open the queue →"
 catalog|activity@1280x860|focus|023|a "All finished work →"
 catalog|activity@1280x860|focus|024|<wrap>
 catalog|activity@1280x860|req|GET /api/v1/activity/detail|2
+catalog|activity@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|activity@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 catalog|activity@1280x860|req|GET /api/v1/dvr/attention|1
 catalog|activity@1280x860|req|GET /api/v1/dvr/recordings|1
@@ -288,6 +289,7 @@ catalog|activity@390x780|focus|019|a.px-tab "Shared"
 catalog|activity@390x780|focus|020|a.px-tab.on "Activity"
 catalog|activity@390x780|focus|021|<wrap>
 catalog|activity@390x780|req|GET /api/v1/activity/detail|2
+catalog|activity@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|activity@390x780|req|GET /api/v1/cluster/jobs/overview|2
 catalog|activity@390x780|req|GET /api/v1/dvr/attention|1
 catalog|activity@390x780|req|GET /api/v1/dvr/recordings|1
@@ -469,6 +471,7 @@ catalog|analysis@1280x860|focus|042|button.ghost.sm "Collapse all"
 catalog|analysis@1280x860|focus|043|<wrap>
 catalog|analysis@1280x860|req|GET /api/v1/activity/detail|2
 catalog|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
+catalog|analysis@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 catalog|analysis@1280x860|req|GET /api/v1/cluster/jobs|1
 catalog|analysis@1280x860|req|GET /api/v1/dvr/attention|1
@@ -653,6 +656,7 @@ catalog|analysis@390x780|focus|042|a.px-tab.on "Activity"
 catalog|analysis@390x780|focus|043|<wrap>
 catalog|analysis@390x780|req|GET /api/v1/activity/detail|2
 catalog|analysis@390x780|req|GET /api/v1/analysis/coverage|1
+catalog|analysis@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
 catalog|analysis@390x780|req|GET /api/v1/cluster/jobs|1
 catalog|analysis@390x780|req|GET /api/v1/dvr/attention|1
@@ -667,8 +671,13 @@ catalog|auth@1280x860|dom|^ > div#app|1
 catalog|auth@1280x860|dom|details.connectqr > img|1
 catalog|auth@1280x860|dom|details.connectqr > p[text]|2
 catalog|auth@1280x860|dom|details.connectqr > summary[text]|1
-catalog|auth@1280x860|dom|div#app > div.center|1
-catalog|auth@1280x860|dom|div.center > form#af.auth.card|1
+catalog|auth@1280x860|dom|div#app > div.center.with-device|1
+catalog|auth@1280x860|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+catalog|auth@1280x860|dom|div#device-signin-body > p.devicecode[text]|1
+catalog|auth@1280x860|dom|div#device-signin-body > p.muted[text]|1
+catalog|auth@1280x860|dom|div#device-signin-body > p[role=status text]|1
+catalog|auth@1280x860|dom|div.center.with-device > form#af.auth.card|1
+catalog|auth@1280x860|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 catalog|auth@1280x860|dom|form#af.auth.card > button#ab[text]|1
 catalog|auth@1280x860|dom|form#af.auth.card > details.connectqr|1
 catalog|auth@1280x860|dom|form#af.auth.card > div#aerr.err|1
@@ -679,18 +688,28 @@ catalog|auth@1280x860|dom|form#af.auth.card > input#p[type=password]|1
 catalog|auth@1280x860|dom|form#af.auth.card > input#u|1
 catalog|auth@1280x860|dom|form#af.auth.card > label[text]|2
 catalog|auth@1280x860|dom|form#af.auth.card > p.muted[text]|1
+catalog|auth@1280x860|dom|p.muted[text] > b[text]|1
+catalog|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+catalog|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 catalog|auth@1280x860|focus|000|input#u
 catalog|auth@1280x860|focus|001|input#p
 catalog|auth@1280x860|focus|002|summary "Connect an app with a QR code"
 catalog|auth@1280x860|focus|003|button#ab "Sign in"
 catalog|auth@1280x860|focus|004|<wrap>
 catalog|auth@1280x860|req|GET /api/v1/server|1
+catalog|auth@1280x860|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+catalog|auth@1280x860|req|POST /api/v1/auth/device-sign-ins|1
 catalog|auth@390x780|dom|^ > div#app|1
 catalog|auth@390x780|dom|details.connectqr > img|1
 catalog|auth@390x780|dom|details.connectqr > p[text]|2
 catalog|auth@390x780|dom|details.connectqr > summary[text]|1
-catalog|auth@390x780|dom|div#app > div.center|1
-catalog|auth@390x780|dom|div.center > form#af.auth.card|1
+catalog|auth@390x780|dom|div#app > div.center.with-device|1
+catalog|auth@390x780|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+catalog|auth@390x780|dom|div#device-signin-body > p.devicecode[text]|1
+catalog|auth@390x780|dom|div#device-signin-body > p.muted[text]|1
+catalog|auth@390x780|dom|div#device-signin-body > p[role=status text]|1
+catalog|auth@390x780|dom|div.center.with-device > form#af.auth.card|1
+catalog|auth@390x780|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 catalog|auth@390x780|dom|form#af.auth.card > button#ab[text]|1
 catalog|auth@390x780|dom|form#af.auth.card > details.connectqr|1
 catalog|auth@390x780|dom|form#af.auth.card > div#aerr.err|1
@@ -701,12 +720,17 @@ catalog|auth@390x780|dom|form#af.auth.card > input#p[type=password]|1
 catalog|auth@390x780|dom|form#af.auth.card > input#u|1
 catalog|auth@390x780|dom|form#af.auth.card > label[text]|2
 catalog|auth@390x780|dom|form#af.auth.card > p.muted[text]|1
+catalog|auth@390x780|dom|p.muted[text] > b[text]|1
+catalog|auth@390x780|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+catalog|auth@390x780|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 catalog|auth@390x780|focus|000|input#u
 catalog|auth@390x780|focus|001|input#p
 catalog|auth@390x780|focus|002|summary "Connect an app with a QR code"
 catalog|auth@390x780|focus|003|button#ab "Sign in"
 catalog|auth@390x780|focus|004|<wrap>
 catalog|auth@390x780|req|GET /api/v1/server|1
+catalog|auth@390x780|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+catalog|auth@390x780|req|POST /api/v1/auth/device-sign-ins|1
 catalog|category@1280x860|dom|^ > div#app|1
 catalog|category@1280x860|dom|a > span.px-lbl[text]|10
 catalog|category@1280x860|dom|a > svg.px-ico[aria-hidden=true]|10
@@ -882,6 +906,7 @@ catalog|category@1280x860|focus|043|div.poster.k-movie.unw "TS The Signal 2021 1
 catalog|category@1280x860|focus|044|div.poster.k-movie.unw "SF Signal Fire 2003 180p"
 catalog|category@1280x860|focus|045|<wrap>
 catalog|category@1280x860|req|GET /api/v1/activity|2
+catalog|category@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|category@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|category@1280x860|req|GET /api/v1/features|1
 catalog|category@1280x860|req|GET /api/v1/libraries/<id>/items|2
@@ -1054,6 +1079,7 @@ catalog|category@390x780|focus|034|a.px-tab "Shared"
 catalog|category@390x780|focus|035|a.px-tab "Activity"
 catalog|category@390x780|focus|036|<wrap>
 catalog|category@390x780|req|GET /api/v1/activity|2
+catalog|category@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|category@390x780|req|GET /api/v1/dvr/overview|1
 catalog|category@390x780|req|GET /api/v1/features|1
 catalog|category@390x780|req|GET /api/v1/libraries/<id>/items|2
@@ -1193,6 +1219,7 @@ catalog|home@1280x860|focus|029|a.px-seeall "See all 1"
 catalog|home@1280x860|focus|030|div.poster.k-show.unw "SH Signal Hill 2019"
 catalog|home@1280x860|focus|031|<wrap>
 catalog|home@1280x860|req|GET /api/v1/activity|2
+catalog|home@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|home@1280x860|req|GET /api/v1/binge|1
 catalog|home@1280x860|req|GET /api/v1/coming-soon|1
 catalog|home@1280x860|req|GET /api/v1/dvr/overview|1
@@ -1339,6 +1366,7 @@ catalog|home@390x780|focus|027|a.px-tab "Shared"
 catalog|home@390x780|focus|028|a.px-tab "Activity"
 catalog|home@390x780|focus|029|<wrap>
 catalog|home@390x780|req|GET /api/v1/activity|2
+catalog|home@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|home@390x780|req|GET /api/v1/binge|1
 catalog|home@390x780|req|GET /api/v1/coming-soon|1
 catalog|home@390x780|req|GET /api/v1/dvr/overview|1
@@ -1547,6 +1575,7 @@ catalog|item@1280x860|focus|033|button.ghost.sm "+ English"
 catalog|item@1280x860|focus|034|summary "More actions"
 catalog|item@1280x860|focus|035|<wrap>
 catalog|item@1280x860|req|GET /api/v1/activity|2
+catalog|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|item@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|item@1280x860|req|GET /api/v1/features|1
 catalog|item@1280x860|req|GET /api/v1/files/<id>/preparation|1
@@ -1752,6 +1781,7 @@ catalog|item@390x780|focus|030|a.px-tab "Shared"
 catalog|item@390x780|focus|031|a.px-tab "Activity"
 catalog|item@390x780|focus|032|<wrap>
 catalog|item@390x780|req|GET /api/v1/activity|2
+catalog|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|item@390x780|req|GET /api/v1/dvr/overview|1
 catalog|item@390x780|req|GET /api/v1/features|1
 catalog|item@390x780|req|GET /api/v1/files/<id>/preparation|1
@@ -1931,6 +1961,7 @@ catalog|library@1280x860|focus|037|button.ghost.sm "Scroll H right"
 catalog|library@1280x860|focus|038|div.poster.k-movie "H Heat 1995 180p"
 catalog|library@1280x860|focus|039|<wrap>
 catalog|library@1280x860|req|GET /api/v1/activity|2
+catalog|library@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|library@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|library@1280x860|req|GET /api/v1/features|1
 catalog|library@1280x860|req|GET /api/v1/libraries/<id>/items|1
@@ -2098,6 +2129,7 @@ catalog|library@390x780|focus|030|a.px-tab "Shared"
 catalog|library@390x780|focus|031|a.px-tab "Activity"
 catalog|library@390x780|focus|032|<wrap>
 catalog|library@390x780|req|GET /api/v1/activity|2
+catalog|library@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|library@390x780|req|GET /api/v1/dvr/overview|1
 catalog|library@390x780|req|GET /api/v1/features|1
 catalog|library@390x780|req|GET /api/v1/libraries/<id>/items|1
@@ -2228,6 +2260,7 @@ catalog|live-tv-grid@1280x860|focus|023|button.lt-cell.airing "The Long Game · 
 catalog|live-tv-grid@1280x860|focus|024|button.lt-cell "Studio Sessions · 1:00 PM–2:00 PM"
 catalog|live-tv-grid@1280x860|focus|025|<wrap>
 catalog|live-tv-grid@1280x860|req|GET /api/v1/activity|2
+catalog|live-tv-grid@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|live-tv-grid@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|live-tv-grid@1280x860|req|GET /api/v1/dvr/reminders|1
 catalog|live-tv-grid@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -2361,6 +2394,7 @@ catalog|live-tv-grid@390x780|focus|023|a.px-tab "Shared"
 catalog|live-tv-grid@390x780|focus|024|a.px-tab "Activity"
 catalog|live-tv-grid@390x780|focus|025|<wrap>
 catalog|live-tv-grid@390x780|req|GET /api/v1/activity|2
+catalog|live-tv-grid@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|live-tv-grid@390x780|req|GET /api/v1/dvr/overview|1
 catalog|live-tv-grid@390x780|req|GET /api/v1/dvr/reminders|1
 catalog|live-tv-grid@390x780|req|GET /api/v1/dvr/schedule|1
@@ -2490,6 +2524,7 @@ catalog|live-tv@1280x860|focus|021|button.lt-row "Local News 7.1 · Local News E
 catalog|live-tv@1280x860|focus|022|button.lt-row "Public Television 10.2 · Public Television Th
 catalog|live-tv@1280x860|focus|023|<wrap>
 catalog|live-tv@1280x860|req|GET /api/v1/activity|2
+catalog|live-tv@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|live-tv@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|live-tv@1280x860|req|GET /api/v1/dvr/reminders|1
 catalog|live-tv@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -2619,6 +2654,7 @@ catalog|live-tv@390x780|focus|021|a.px-tab "Shared"
 catalog|live-tv@390x780|focus|022|a.px-tab "Activity"
 catalog|live-tv@390x780|focus|023|<wrap>
 catalog|live-tv@390x780|req|GET /api/v1/activity|2
+catalog|live-tv@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|live-tv@390x780|req|GET /api/v1/dvr/overview|1
 catalog|live-tv@390x780|req|GET /api/v1/dvr/reminders|1
 catalog|live-tv@390x780|req|GET /api/v1/dvr/schedule|1
@@ -2807,6 +2843,7 @@ catalog|player@1280x860|focus|006|button#pblarger.picon "Larger"
 catalog|player@1280x860|focus|007|button#pbfs.picon "Fullscreen"
 catalog|player@1280x860|focus|008|<wrap>
 catalog|player@1280x860|req|GET /api/v1/activity|2
+catalog|player@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|player@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|player@1280x860|req|GET /api/v1/features|1
 catalog|player@1280x860|req|GET /api/v1/files/<id>/direct|1
@@ -3000,6 +3037,7 @@ catalog|player@390x780|focus|005|button#pbpip.picon "Picture in picture"
 catalog|player@390x780|focus|006|button#pbfs.picon "Fullscreen"
 catalog|player@390x780|focus|007|<wrap>
 catalog|player@390x780|req|GET /api/v1/activity|2
+catalog|player@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|player@390x780|req|GET /api/v1/dvr/overview|1
 catalog|player@390x780|req|GET /api/v1/features|1
 catalog|player@390x780|req|GET /api/v1/files/<id>/direct|1
@@ -3115,6 +3153,7 @@ catalog|search@1280x860|focus|016|div.poster.k-movie.unw "SF Signal Fire 2003"
 catalog|search@1280x860|focus|017|div.poster.k-movie.unw "TS The Signal 2021"
 catalog|search@1280x860|focus|018|<wrap>
 catalog|search@1280x860|req|GET /api/v1/activity|2
+catalog|search@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|search@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|search@1280x860|req|GET /api/v1/features|1
 catalog|search@1280x860|req|GET /api/v1/me|1
@@ -3220,6 +3259,7 @@ catalog|search@390x780|focus|016|a.px-tab "Shared"
 catalog|search@390x780|focus|017|a.px-tab "Activity"
 catalog|search@390x780|focus|018|<wrap>
 catalog|search@390x780|req|GET /api/v1/activity|2
+catalog|search@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|search@390x780|req|GET /api/v1/dvr/overview|1
 catalog|search@390x780|req|GET /api/v1/features|1
 catalog|search@390x780|req|GET /api/v1/me|1
@@ -3364,6 +3404,7 @@ catalog|settings-developer@1280x860|focus|029|summary "Details"
 catalog|settings-developer@1280x860|focus|030|input#hevc-unverified
 catalog|settings-developer@1280x860|focus|031|<wrap>
 catalog|settings-developer@1280x860|req|GET /api/v1/activity|2
+catalog|settings-developer@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 catalog|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|settings-developer@1280x860|req|GET /api/v1/features|2
@@ -3508,6 +3549,7 @@ catalog|settings-developer@390x780|focus|029|a.px-tab "Shared"
 catalog|settings-developer@390x780|focus|030|a.px-tab "Activity"
 catalog|settings-developer@390x780|focus|031|<wrap>
 catalog|settings-developer@390x780|req|GET /api/v1/activity|2
+catalog|settings-developer@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 catalog|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
 catalog|settings-developer@390x780|req|GET /api/v1/features|2
@@ -3698,6 +3740,7 @@ catalog|settings@1280x860|focus|044|button.ghost "Load library roots"
 catalog|settings@1280x860|focus|045|button.ghost "Save storage domains"
 catalog|settings@1280x860|focus|046|<wrap>
 catalog|settings@1280x860|req|GET /api/v1/activity|2
+catalog|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|settings@1280x860|req|GET /api/v1/dv-conversions|1
 catalog|settings@1280x860|req|GET /api/v1/dvr/overview|1
 catalog|settings@1280x860|req|GET /api/v1/features|2
@@ -3890,6 +3933,7 @@ catalog|settings@390x780|focus|044|a.px-tab "Shared"
 catalog|settings@390x780|focus|045|a.px-tab "Activity"
 catalog|settings@390x780|focus|046|<wrap>
 catalog|settings@390x780|req|GET /api/v1/activity|2
+catalog|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 catalog|settings@390x780|req|GET /api/v1/dv-conversions|1
 catalog|settings@390x780|req|GET /api/v1/dvr/overview|1
 catalog|settings@390x780|req|GET /api/v1/features|2
@@ -3992,6 +4036,7 @@ classic|activity@1280x860|focus|019|a "Open the queue →"
 classic|activity@1280x860|focus|020|a "All finished work →"
 classic|activity@1280x860|focus|021|<wrap>
 classic|activity@1280x860|req|GET /api/v1/activity/detail|2
+classic|activity@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|activity@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 classic|activity@1280x860|req|GET /api/v1/dvr/attention|1
 classic|activity@1280x860|req|GET /api/v1/dvr/recordings|1
@@ -4092,6 +4137,7 @@ classic|activity@390x780|focus|018|a "Open the queue →"
 classic|activity@390x780|focus|019|a "All finished work →"
 classic|activity@390x780|focus|020|<wrap>
 classic|activity@390x780|req|GET /api/v1/activity/detail|2
+classic|activity@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|activity@390x780|req|GET /api/v1/cluster/jobs/overview|2
 classic|activity@390x780|req|GET /api/v1/dvr/attention|1
 classic|activity@390x780|req|GET /api/v1/dvr/recordings|1
@@ -4249,6 +4295,7 @@ classic|analysis@1280x860|focus|042|button.ghost.sm "Collapse all"
 classic|analysis@1280x860|focus|043|<wrap>
 classic|analysis@1280x860|req|GET /api/v1/activity/detail|2
 classic|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
+classic|analysis@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 classic|analysis@1280x860|req|GET /api/v1/cluster/jobs|1
 classic|analysis@1280x860|req|GET /api/v1/dvr/attention|1
@@ -4408,6 +4455,7 @@ classic|analysis@390x780|focus|041|button.ghost.sm "Collapse all"
 classic|analysis@390x780|focus|042|<wrap>
 classic|analysis@390x780|req|GET /api/v1/activity/detail|2
 classic|analysis@390x780|req|GET /api/v1/analysis/coverage|1
+classic|analysis@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
 classic|analysis@390x780|req|GET /api/v1/cluster/jobs|1
 classic|analysis@390x780|req|GET /api/v1/dvr/attention|1
@@ -4422,8 +4470,13 @@ classic|auth@1280x860|dom|^ > div#app|1
 classic|auth@1280x860|dom|details.connectqr > img|1
 classic|auth@1280x860|dom|details.connectqr > p[text]|2
 classic|auth@1280x860|dom|details.connectqr > summary[text]|1
-classic|auth@1280x860|dom|div#app > div.center|1
-classic|auth@1280x860|dom|div.center > form#af.auth.card|1
+classic|auth@1280x860|dom|div#app > div.center.with-device|1
+classic|auth@1280x860|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+classic|auth@1280x860|dom|div#device-signin-body > p.devicecode[text]|1
+classic|auth@1280x860|dom|div#device-signin-body > p.muted[text]|1
+classic|auth@1280x860|dom|div#device-signin-body > p[role=status text]|1
+classic|auth@1280x860|dom|div.center.with-device > form#af.auth.card|1
+classic|auth@1280x860|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 classic|auth@1280x860|dom|form#af.auth.card > button#ab[text]|1
 classic|auth@1280x860|dom|form#af.auth.card > details.connectqr|1
 classic|auth@1280x860|dom|form#af.auth.card > div#aerr.err|1
@@ -4434,18 +4487,28 @@ classic|auth@1280x860|dom|form#af.auth.card > input#p[type=password]|1
 classic|auth@1280x860|dom|form#af.auth.card > input#u|1
 classic|auth@1280x860|dom|form#af.auth.card > label[text]|2
 classic|auth@1280x860|dom|form#af.auth.card > p.muted[text]|1
+classic|auth@1280x860|dom|p.muted[text] > b[text]|1
+classic|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+classic|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 classic|auth@1280x860|focus|000|input#u
 classic|auth@1280x860|focus|001|input#p
 classic|auth@1280x860|focus|002|summary "Connect an app with a QR code"
 classic|auth@1280x860|focus|003|button#ab "Sign in"
 classic|auth@1280x860|focus|004|<wrap>
 classic|auth@1280x860|req|GET /api/v1/server|1
+classic|auth@1280x860|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+classic|auth@1280x860|req|POST /api/v1/auth/device-sign-ins|1
 classic|auth@390x780|dom|^ > div#app|1
 classic|auth@390x780|dom|details.connectqr > img|1
 classic|auth@390x780|dom|details.connectqr > p[text]|2
 classic|auth@390x780|dom|details.connectqr > summary[text]|1
-classic|auth@390x780|dom|div#app > div.center|1
-classic|auth@390x780|dom|div.center > form#af.auth.card|1
+classic|auth@390x780|dom|div#app > div.center.with-device|1
+classic|auth@390x780|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+classic|auth@390x780|dom|div#device-signin-body > p.devicecode[text]|1
+classic|auth@390x780|dom|div#device-signin-body > p.muted[text]|1
+classic|auth@390x780|dom|div#device-signin-body > p[role=status text]|1
+classic|auth@390x780|dom|div.center.with-device > form#af.auth.card|1
+classic|auth@390x780|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 classic|auth@390x780|dom|form#af.auth.card > button#ab[text]|1
 classic|auth@390x780|dom|form#af.auth.card > details.connectqr|1
 classic|auth@390x780|dom|form#af.auth.card > div#aerr.err|1
@@ -4456,12 +4519,17 @@ classic|auth@390x780|dom|form#af.auth.card > input#p[type=password]|1
 classic|auth@390x780|dom|form#af.auth.card > input#u|1
 classic|auth@390x780|dom|form#af.auth.card > label[text]|2
 classic|auth@390x780|dom|form#af.auth.card > p.muted[text]|1
+classic|auth@390x780|dom|p.muted[text] > b[text]|1
+classic|auth@390x780|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+classic|auth@390x780|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 classic|auth@390x780|focus|000|input#u
 classic|auth@390x780|focus|001|input#p
 classic|auth@390x780|focus|002|summary "Connect an app with a QR code"
 classic|auth@390x780|focus|003|button#ab "Sign in"
 classic|auth@390x780|focus|004|<wrap>
 classic|auth@390x780|req|GET /api/v1/server|1
+classic|auth@390x780|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+classic|auth@390x780|req|POST /api/v1/auth/device-sign-ins|1
 classic|category@1280x860|dom|^ > div#app|1
 classic|category@1280x860|dom|button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*] > span.lookword[text]|1
 classic|category@1280x860|dom|button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*] > span.tsw|1
@@ -4606,6 +4674,7 @@ classic|category@1280x860|focus|039|div.poster.k-movie.unw "TS The Signal 2021 1
 classic|category@1280x860|focus|040|div.poster.k-movie.unw "SF Signal Fire 2003 180p"
 classic|category@1280x860|focus|041|<wrap>
 classic|category@1280x860|req|GET /api/v1/activity|2
+classic|category@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|category@1280x860|req|GET /api/v1/dvr/overview|1
 classic|category@1280x860|req|GET /api/v1/features|1
 classic|category@1280x860|req|GET /api/v1/libraries/<id>/items|2
@@ -4749,6 +4818,7 @@ classic|category@390x780|focus|032|div.poster.k-movie.unw "TS The Signal 2021 18
 classic|category@390x780|focus|033|div.poster.k-movie.unw "SF Signal Fire 2003 180p"
 classic|category@390x780|focus|034|<wrap>
 classic|category@390x780|req|GET /api/v1/activity|2
+classic|category@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|category@390x780|req|GET /api/v1/dvr/overview|1
 classic|category@390x780|req|GET /api/v1/features|1
 classic|category@390x780|req|GET /api/v1/libraries/<id>/items|2
@@ -4860,6 +4930,7 @@ classic|home@1280x860|focus|027|a.muted "· view all (1)"
 classic|home@1280x860|focus|028|div.poster.k-show.unw "SH Signal Hill 2019"
 classic|home@1280x860|focus|029|<wrap>
 classic|home@1280x860|req|GET /api/v1/activity|2
+classic|home@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|home@1280x860|req|GET /api/v1/binge|1
 classic|home@1280x860|req|GET /api/v1/coming-soon|1
 classic|home@1280x860|req|GET /api/v1/dvr/overview|1
@@ -4979,6 +5050,7 @@ classic|home@390x780|focus|026|a.muted "· view all (1)"
 classic|home@390x780|focus|027|div.poster.k-show.unw "SH Signal Hill 2019"
 classic|home@390x780|focus|028|<wrap>
 classic|home@390x780|req|GET /api/v1/activity|2
+classic|home@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|home@390x780|req|GET /api/v1/binge|1
 classic|home@390x780|req|GET /api/v1/coming-soon|1
 classic|home@390x780|req|GET /api/v1/dvr/overview|1
@@ -5160,6 +5232,7 @@ classic|item@1280x860|focus|031|button.ghost.sm "+ English"
 classic|item@1280x860|focus|032|summary "More actions"
 classic|item@1280x860|focus|033|<wrap>
 classic|item@1280x860|req|GET /api/v1/activity|2
+classic|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|item@1280x860|req|GET /api/v1/dvr/overview|1
 classic|item@1280x860|req|GET /api/v1/features|1
 classic|item@1280x860|req|GET /api/v1/files/<id>/preparation|1
@@ -5340,6 +5413,7 @@ classic|item@390x780|focus|030|button.ghost.sm "+ English"
 classic|item@390x780|focus|031|summary "More actions"
 classic|item@390x780|focus|032|<wrap>
 classic|item@390x780|req|GET /api/v1/activity|2
+classic|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|item@390x780|req|GET /api/v1/dvr/overview|1
 classic|item@390x780|req|GET /api/v1/features|1
 classic|item@390x780|req|GET /api/v1/files/<id>/preparation|1
@@ -5485,6 +5559,7 @@ classic|library@1280x860|focus|033|button.ghost.sm "Scroll H right"
 classic|library@1280x860|focus|034|div.poster.k-movie "H Heat 1995 180p"
 classic|library@1280x860|focus|035|<wrap>
 classic|library@1280x860|req|GET /api/v1/activity|2
+classic|library@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|library@1280x860|req|GET /api/v1/dvr/overview|1
 classic|library@1280x860|req|GET /api/v1/features|1
 classic|library@1280x860|req|GET /api/v1/libraries/<id>/items|1
@@ -5620,6 +5695,7 @@ classic|library@390x780|focus|028|button.ghost.sm "View all H items"
 classic|library@390x780|focus|029|div.poster.k-movie "H Heat 1995 180p"
 classic|library@390x780|focus|030|<wrap>
 classic|library@390x780|req|GET /api/v1/activity|2
+classic|library@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|library@390x780|req|GET /api/v1/dvr/overview|1
 classic|library@390x780|req|GET /api/v1/features|1
 classic|library@390x780|req|GET /api/v1/libraries/<id>/items|1
@@ -5729,6 +5805,7 @@ classic|live-tv-grid@1280x860|focus|023|button.lt-cell.airing "The Long Game · 
 classic|live-tv-grid@1280x860|focus|024|button.lt-cell "Studio Sessions · 1:00 PM–2:00 PM"
 classic|live-tv-grid@1280x860|focus|025|<wrap>
 classic|live-tv-grid@1280x860|req|GET /api/v1/activity|2
+classic|live-tv-grid@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|live-tv-grid@1280x860|req|GET /api/v1/dvr/overview|1
 classic|live-tv-grid@1280x860|req|GET /api/v1/dvr/reminders|1
 classic|live-tv-grid@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -5840,6 +5917,7 @@ classic|live-tv-grid@390x780|focus|022|button.lt-cell.airing "The Long Game · 1
 classic|live-tv-grid@390x780|focus|023|button.lt-cell "Studio Sessions · 1:00 PM–2:00 PM"
 classic|live-tv-grid@390x780|focus|024|<wrap>
 classic|live-tv-grid@390x780|req|GET /api/v1/activity|2
+classic|live-tv-grid@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|live-tv-grid@390x780|req|GET /api/v1/dvr/overview|1
 classic|live-tv-grid@390x780|req|GET /api/v1/dvr/reminders|1
 classic|live-tv-grid@390x780|req|GET /api/v1/dvr/schedule|1
@@ -5948,6 +6026,7 @@ classic|live-tv@1280x860|focus|021|button.lt-row "Local News 7.1 · Local News E
 classic|live-tv@1280x860|focus|022|button.lt-row "Public Television 10.2 · Public Television Th
 classic|live-tv@1280x860|focus|023|<wrap>
 classic|live-tv@1280x860|req|GET /api/v1/activity|2
+classic|live-tv@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|live-tv@1280x860|req|GET /api/v1/dvr/overview|1
 classic|live-tv@1280x860|req|GET /api/v1/dvr/reminders|1
 classic|live-tv@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -6055,6 +6134,7 @@ classic|live-tv@390x780|focus|020|button.lt-row "Local News 7.1 · Local News Ev
 classic|live-tv@390x780|focus|021|button.lt-row "Public Television 10.2 · Public Television Th
 classic|live-tv@390x780|focus|022|<wrap>
 classic|live-tv@390x780|req|GET /api/v1/activity|2
+classic|live-tv@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|live-tv@390x780|req|GET /api/v1/dvr/overview|1
 classic|live-tv@390x780|req|GET /api/v1/dvr/reminders|1
 classic|live-tv@390x780|req|GET /api/v1/dvr/schedule|1
@@ -6221,6 +6301,7 @@ classic|player@1280x860|focus|006|button#pblarger.picon "Larger"
 classic|player@1280x860|focus|007|button#pbfs.picon "Fullscreen"
 classic|player@1280x860|focus|008|<wrap>
 classic|player@1280x860|req|GET /api/v1/activity|2
+classic|player@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|player@1280x860|req|GET /api/v1/dvr/overview|1
 classic|player@1280x860|req|GET /api/v1/features|1
 classic|player@1280x860|req|GET /api/v1/files/<id>/direct|1
@@ -6392,6 +6473,7 @@ classic|player@390x780|focus|005|button#pbpip.picon "Picture in picture"
 classic|player@390x780|focus|006|button#pbfs.picon "Fullscreen"
 classic|player@390x780|focus|007|<wrap>
 classic|player@390x780|req|GET /api/v1/activity|2
+classic|player@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|player@390x780|req|GET /api/v1/dvr/overview|1
 classic|player@390x780|req|GET /api/v1/features|1
 classic|player@390x780|req|GET /api/v1/files/<id>/direct|1
@@ -6488,6 +6570,7 @@ classic|search@1280x860|focus|016|div.poster.k-movie.unw "SF Signal Fire 2003"
 classic|search@1280x860|focus|017|div.poster.k-movie.unw "TS The Signal 2021"
 classic|search@1280x860|focus|018|<wrap>
 classic|search@1280x860|req|GET /api/v1/activity|2
+classic|search@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|search@1280x860|req|GET /api/v1/dvr/overview|1
 classic|search@1280x860|req|GET /api/v1/features|1
 classic|search@1280x860|req|GET /api/v1/me|1
@@ -6575,6 +6658,7 @@ classic|search@390x780|focus|017|div.poster.k-movie.unw "SF Signal Fire 2003"
 classic|search@390x780|focus|018|div.poster.k-movie.unw "TS The Signal 2021"
 classic|search@390x780|focus|019|<wrap>
 classic|search@390x780|req|GET /api/v1/activity|2
+classic|search@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|search@390x780|req|GET /api/v1/dvr/overview|1
 classic|search@390x780|req|GET /api/v1/features|1
 classic|search@390x780|req|GET /api/v1/me|1
@@ -6697,6 +6781,7 @@ classic|settings-developer@1280x860|focus|029|summary "Details"
 classic|settings-developer@1280x860|focus|030|input#hevc-unverified
 classic|settings-developer@1280x860|focus|031|<wrap>
 classic|settings-developer@1280x860|req|GET /api/v1/activity|2
+classic|settings-developer@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 classic|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
 classic|settings-developer@1280x860|req|GET /api/v1/features|2
@@ -6818,6 +6903,7 @@ classic|settings-developer@390x780|focus|028|summary "Details"
 classic|settings-developer@390x780|focus|029|input#hevc-unverified
 classic|settings-developer@390x780|focus|030|<wrap>
 classic|settings-developer@390x780|req|GET /api/v1/activity|2
+classic|settings-developer@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 classic|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
 classic|settings-developer@390x780|req|GET /api/v1/features|2
@@ -6986,6 +7072,7 @@ classic|settings@1280x860|focus|044|button.ghost "Load library roots"
 classic|settings@1280x860|focus|045|button.ghost "Save storage domains"
 classic|settings@1280x860|focus|046|<wrap>
 classic|settings@1280x860|req|GET /api/v1/activity|2
+classic|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|settings@1280x860|req|GET /api/v1/dv-conversions|1
 classic|settings@1280x860|req|GET /api/v1/dvr/overview|1
 classic|settings@1280x860|req|GET /api/v1/features|2
@@ -7155,6 +7242,7 @@ classic|settings@390x780|focus|043|button.ghost "Load library roots"
 classic|settings@390x780|focus|044|button.ghost "Save storage domains"
 classic|settings@390x780|focus|045|<wrap>
 classic|settings@390x780|req|GET /api/v1/activity|2
+classic|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 classic|settings@390x780|req|GET /api/v1/dv-conversions|1
 classic|settings@390x780|req|GET /api/v1/dvr/overview|1
 classic|settings@390x780|req|GET /api/v1/features|2
@@ -7301,6 +7389,7 @@ marquee|activity@1280x860|focus|023|a "Open the queue →"
 marquee|activity@1280x860|focus|024|a "All finished work →"
 marquee|activity@1280x860|focus|025|<wrap>
 marquee|activity@1280x860|req|GET /api/v1/activity/detail|2
+marquee|activity@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|activity@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 marquee|activity@1280x860|req|GET /api/v1/dvr/attention|1
 marquee|activity@1280x860|req|GET /api/v1/dvr/recordings|1
@@ -7437,6 +7526,7 @@ marquee|activity@390x780|focus|014|a.mq-link.mq-bar-item "Live TV"
 marquee|activity@390x780|focus|015|button.mq-link.mq-bar-item "Search"
 marquee|activity@390x780|focus|016|<wrap>
 marquee|activity@390x780|req|GET /api/v1/activity/detail|2
+marquee|activity@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|activity@390x780|req|GET /api/v1/cluster/jobs/overview|2
 marquee|activity@390x780|req|GET /api/v1/dvr/attention|1
 marquee|activity@390x780|req|GET /api/v1/dvr/recordings|1
@@ -7632,6 +7722,7 @@ marquee|analysis@1280x860|focus|043|button.ghost.sm "Collapse all"
 marquee|analysis@1280x860|focus|044|<wrap>
 marquee|analysis@1280x860|req|GET /api/v1/activity/detail|2
 marquee|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
+marquee|analysis@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 marquee|analysis@1280x860|req|GET /api/v1/cluster/jobs|1
 marquee|analysis@1280x860|req|GET /api/v1/dvr/attention|1
@@ -7824,6 +7915,7 @@ marquee|analysis@390x780|focus|037|button.mq-link.mq-bar-item "Search"
 marquee|analysis@390x780|focus|038|<wrap>
 marquee|analysis@390x780|req|GET /api/v1/activity/detail|2
 marquee|analysis@390x780|req|GET /api/v1/analysis/coverage|1
+marquee|analysis@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
 marquee|analysis@390x780|req|GET /api/v1/cluster/jobs|1
 marquee|analysis@390x780|req|GET /api/v1/dvr/attention|1
@@ -7838,8 +7930,13 @@ marquee|auth@1280x860|dom|^ > div#app|1
 marquee|auth@1280x860|dom|details.connectqr > img|1
 marquee|auth@1280x860|dom|details.connectqr > p[text]|2
 marquee|auth@1280x860|dom|details.connectqr > summary[text]|1
-marquee|auth@1280x860|dom|div#app > div.center|1
-marquee|auth@1280x860|dom|div.center > form#af.auth.card|1
+marquee|auth@1280x860|dom|div#app > div.center.with-device|1
+marquee|auth@1280x860|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+marquee|auth@1280x860|dom|div#device-signin-body > p.devicecode[text]|1
+marquee|auth@1280x860|dom|div#device-signin-body > p.muted[text]|1
+marquee|auth@1280x860|dom|div#device-signin-body > p[role=status text]|1
+marquee|auth@1280x860|dom|div.center.with-device > form#af.auth.card|1
+marquee|auth@1280x860|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 marquee|auth@1280x860|dom|form#af.auth.card > button#ab[text]|1
 marquee|auth@1280x860|dom|form#af.auth.card > details.connectqr|1
 marquee|auth@1280x860|dom|form#af.auth.card > div#aerr.err|1
@@ -7850,18 +7947,28 @@ marquee|auth@1280x860|dom|form#af.auth.card > input#p[type=password]|1
 marquee|auth@1280x860|dom|form#af.auth.card > input#u|1
 marquee|auth@1280x860|dom|form#af.auth.card > label[text]|2
 marquee|auth@1280x860|dom|form#af.auth.card > p.muted[text]|1
+marquee|auth@1280x860|dom|p.muted[text] > b[text]|1
+marquee|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+marquee|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 marquee|auth@1280x860|focus|000|input#u
 marquee|auth@1280x860|focus|001|input#p
 marquee|auth@1280x860|focus|002|summary "Connect an app with a QR code"
 marquee|auth@1280x860|focus|003|button#ab "Sign in"
 marquee|auth@1280x860|focus|004|<wrap>
 marquee|auth@1280x860|req|GET /api/v1/server|1
+marquee|auth@1280x860|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+marquee|auth@1280x860|req|POST /api/v1/auth/device-sign-ins|1
 marquee|auth@390x780|dom|^ > div#app|1
 marquee|auth@390x780|dom|details.connectqr > img|1
 marquee|auth@390x780|dom|details.connectqr > p[text]|2
 marquee|auth@390x780|dom|details.connectqr > summary[text]|1
-marquee|auth@390x780|dom|div#app > div.center|1
-marquee|auth@390x780|dom|div.center > form#af.auth.card|1
+marquee|auth@390x780|dom|div#app > div.center.with-device|1
+marquee|auth@390x780|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+marquee|auth@390x780|dom|div#device-signin-body > p.devicecode[text]|1
+marquee|auth@390x780|dom|div#device-signin-body > p.muted[text]|1
+marquee|auth@390x780|dom|div#device-signin-body > p[role=status text]|1
+marquee|auth@390x780|dom|div.center.with-device > form#af.auth.card|1
+marquee|auth@390x780|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 marquee|auth@390x780|dom|form#af.auth.card > button#ab[text]|1
 marquee|auth@390x780|dom|form#af.auth.card > details.connectqr|1
 marquee|auth@390x780|dom|form#af.auth.card > div#aerr.err|1
@@ -7872,12 +7979,17 @@ marquee|auth@390x780|dom|form#af.auth.card > input#p[type=password]|1
 marquee|auth@390x780|dom|form#af.auth.card > input#u|1
 marquee|auth@390x780|dom|form#af.auth.card > label[text]|2
 marquee|auth@390x780|dom|form#af.auth.card > p.muted[text]|1
+marquee|auth@390x780|dom|p.muted[text] > b[text]|1
+marquee|auth@390x780|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+marquee|auth@390x780|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 marquee|auth@390x780|focus|000|input#u
 marquee|auth@390x780|focus|001|input#p
 marquee|auth@390x780|focus|002|summary "Connect an app with a QR code"
 marquee|auth@390x780|focus|003|button#ab "Sign in"
 marquee|auth@390x780|focus|004|<wrap>
 marquee|auth@390x780|req|GET /api/v1/server|1
+marquee|auth@390x780|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+marquee|auth@390x780|req|POST /api/v1/auth/device-sign-ins|1
 marquee|category@1280x860|dom|^ > div#app|1
 marquee|category@1280x860|dom|a.mq-bar-item.mq-link > span.mq-label[text]|2
 marquee|category@1280x860|dom|a.mq-bar-item.mq-link > svg.px-ico[aria-hidden=true]|2
@@ -8065,6 +8177,7 @@ marquee|category@1280x860|focus|043|div.poster.k-movie.unw "TS The Signal 2021 1
 marquee|category@1280x860|focus|044|div.poster.k-movie.unw "SF Signal Fire 2003 180p"
 marquee|category@1280x860|focus|045|<wrap>
 marquee|category@1280x860|req|GET /api/v1/activity|2
+marquee|category@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|category@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|category@1280x860|req|GET /api/v1/features|1
 marquee|category@1280x860|req|GET /api/v1/libraries/<id>/items|2
@@ -8243,6 +8356,7 @@ marquee|category@390x780|focus|028|a.mq-link.mq-bar-item "Live TV"
 marquee|category@390x780|focus|029|button.mq-link.mq-bar-item "Search"
 marquee|category@390x780|focus|030|<wrap>
 marquee|category@390x780|req|GET /api/v1/activity|2
+marquee|category@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|category@390x780|req|GET /api/v1/dvr/overview|1
 marquee|category@390x780|req|GET /api/v1/features|1
 marquee|category@390x780|req|GET /api/v1/libraries/<id>/items|2
@@ -8404,6 +8518,7 @@ marquee|home@1280x860|focus|031|a.px-seeall "see all 1"
 marquee|home@1280x860|focus|032|div.poster.k-show.unw "SH Signal Hill 2019"
 marquee|home@1280x860|focus|033|<wrap>
 marquee|home@1280x860|req|GET /api/v1/activity|2
+marquee|home@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|home@1280x860|req|GET /api/v1/binge|1
 marquee|home@1280x860|req|GET /api/v1/coming-soon|1
 marquee|home@1280x860|req|GET /api/v1/dvr/overview|1
@@ -8565,6 +8680,7 @@ marquee|home@390x780|focus|022|a.mq-link.mq-bar-item "Live TV"
 marquee|home@390x780|focus|023|button.mq-link.mq-bar-item "Search"
 marquee|home@390x780|focus|024|<wrap>
 marquee|home@390x780|req|GET /api/v1/activity|2
+marquee|home@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|home@390x780|req|GET /api/v1/binge|1
 marquee|home@390x780|req|GET /api/v1/coming-soon|1
 marquee|home@390x780|req|GET /api/v1/dvr/overview|1
@@ -8799,6 +8915,7 @@ marquee|item@1280x860|focus|027|button.mq-selection "Audio, subtitles and versio
 marquee|item@1280x860|focus|028|summary "Technical details"
 marquee|item@1280x860|focus|029|<wrap>
 marquee|item@1280x860|req|GET /api/v1/activity|2
+marquee|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|item@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|item@1280x860|req|GET /api/v1/features|1
 marquee|item@1280x860|req|GET /api/v1/files/<id>/preparation|1
@@ -9024,6 +9141,7 @@ marquee|item@390x780|focus|018|a.mq-link.mq-bar-item "Live TV"
 marquee|item@390x780|focus|019|button.mq-link.mq-bar-item "Search"
 marquee|item@390x780|focus|020|<wrap>
 marquee|item@390x780|req|GET /api/v1/activity|2
+marquee|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|item@390x780|req|GET /api/v1/dvr/overview|1
 marquee|item@390x780|req|GET /api/v1/features|1
 marquee|item@390x780|req|GET /api/v1/files/<id>/preparation|1
@@ -9217,6 +9335,7 @@ marquee|library@1280x860|focus|037|button.ghost.sm "Scroll H right"
 marquee|library@1280x860|focus|038|div.poster.k-movie "H Heat 1995 180p"
 marquee|library@1280x860|focus|039|<wrap>
 marquee|library@1280x860|req|GET /api/v1/activity|2
+marquee|library@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|library@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|library@1280x860|req|GET /api/v1/features|1
 marquee|library@1280x860|req|GET /api/v1/libraries/<id>/items|1
@@ -9392,6 +9511,7 @@ marquee|library@390x780|focus|024|a.mq-link.mq-bar-item "Live TV"
 marquee|library@390x780|focus|025|button.mq-link.mq-bar-item "Search"
 marquee|library@390x780|focus|026|<wrap>
 marquee|library@390x780|req|GET /api/v1/activity|2
+marquee|library@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|library@390x780|req|GET /api/v1/dvr/overview|1
 marquee|library@390x780|req|GET /api/v1/features|1
 marquee|library@390x780|req|GET /api/v1/libraries/<id>/items|1
@@ -9545,6 +9665,7 @@ marquee|live-tv-grid@1280x860|focus|024|button.lt-cell.airing "The Long Game · 
 marquee|live-tv-grid@1280x860|focus|025|button.lt-cell "Studio Sessions · 1:00 PM–2:00 PM"
 marquee|live-tv-grid@1280x860|focus|026|<wrap>
 marquee|live-tv-grid@1280x860|req|GET /api/v1/activity|2
+marquee|live-tv-grid@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|live-tv-grid@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|live-tv-grid@1280x860|req|GET /api/v1/dvr/reminders|1
 marquee|live-tv-grid@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -9695,6 +9816,7 @@ marquee|live-tv-grid@390x780|focus|018|a.mq-link.mq-bar-item "Live TV"
 marquee|live-tv-grid@390x780|focus|019|button.mq-link.mq-bar-item "Search"
 marquee|live-tv-grid@390x780|focus|020|<wrap>
 marquee|live-tv-grid@390x780|req|GET /api/v1/activity|2
+marquee|live-tv-grid@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|live-tv-grid@390x780|req|GET /api/v1/dvr/overview|1
 marquee|live-tv-grid@390x780|req|GET /api/v1/dvr/reminders|1
 marquee|live-tv-grid@390x780|req|GET /api/v1/dvr/schedule|1
@@ -9847,6 +9969,7 @@ marquee|live-tv@1280x860|focus|022|button.lt-row "Local News 7.1 · Local News E
 marquee|live-tv@1280x860|focus|023|button.lt-row "Public Television 10.2 · Public Television Th
 marquee|live-tv@1280x860|focus|024|<wrap>
 marquee|live-tv@1280x860|req|GET /api/v1/activity|2
+marquee|live-tv@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|live-tv@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|live-tv@1280x860|req|GET /api/v1/dvr/reminders|1
 marquee|live-tv@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -9993,6 +10116,7 @@ marquee|live-tv@390x780|focus|016|a.mq-link.mq-bar-item "Live TV"
 marquee|live-tv@390x780|focus|017|button.mq-link.mq-bar-item "Search"
 marquee|live-tv@390x780|focus|018|<wrap>
 marquee|live-tv@390x780|req|GET /api/v1/activity|2
+marquee|live-tv@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|live-tv@390x780|req|GET /api/v1/dvr/overview|1
 marquee|live-tv@390x780|req|GET /api/v1/dvr/reminders|1
 marquee|live-tv@390x780|req|GET /api/v1/dvr/schedule|1
@@ -10212,6 +10336,7 @@ marquee|player@1280x860|focus|006|button#pblarger.picon "Larger"
 marquee|player@1280x860|focus|007|button#pbfs.picon "Fullscreen"
 marquee|player@1280x860|focus|008|<wrap>
 marquee|player@1280x860|req|GET /api/v1/activity|2
+marquee|player@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|player@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|player@1280x860|req|GET /api/v1/features|1
 marquee|player@1280x860|req|GET /api/v1/files/<id>/direct|1
@@ -10436,6 +10561,7 @@ marquee|player@390x780|focus|005|button#pbpip.picon "Picture in picture"
 marquee|player@390x780|focus|006|button#pbfs.picon "Fullscreen"
 marquee|player@390x780|focus|007|<wrap>
 marquee|player@390x780|req|GET /api/v1/activity|2
+marquee|player@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|player@390x780|req|GET /api/v1/dvr/overview|1
 marquee|player@390x780|req|GET /api/v1/features|1
 marquee|player@390x780|req|GET /api/v1/files/<id>/direct|1
@@ -10568,6 +10694,7 @@ marquee|search@1280x860|focus|017|div.poster.k-movie.unw "SF Signal Fire 2003"
 marquee|search@1280x860|focus|018|div.poster.k-movie.unw "TS The Signal 2021"
 marquee|search@1280x860|focus|019|<wrap>
 marquee|search@1280x860|req|GET /api/v1/activity|2
+marquee|search@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|search@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|search@1280x860|req|GET /api/v1/features|1
 marquee|search@1280x860|req|GET /api/v1/me|1
@@ -10685,6 +10812,7 @@ marquee|search@390x780|focus|012|a.mq-link.mq-bar-item "Live TV"
 marquee|search@390x780|focus|013|button.mq-link.mq-bar-item "Search"
 marquee|search@390x780|focus|014|<wrap>
 marquee|search@390x780|req|GET /api/v1/activity|2
+marquee|search@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|search@390x780|req|GET /api/v1/dvr/overview|1
 marquee|search@390x780|req|GET /api/v1/features|1
 marquee|search@390x780|req|GET /api/v1/me|1
@@ -10846,6 +10974,7 @@ marquee|settings-developer@1280x860|focus|030|summary "Details"
 marquee|settings-developer@1280x860|focus|031|input#hevc-unverified
 marquee|settings-developer@1280x860|focus|032|<wrap>
 marquee|settings-developer@1280x860|req|GET /api/v1/activity|2
+marquee|settings-developer@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 marquee|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|settings-developer@1280x860|req|GET /api/v1/features|2
@@ -11001,6 +11130,7 @@ marquee|settings-developer@390x780|focus|024|a.mq-link.mq-bar-item "Live TV"
 marquee|settings-developer@390x780|focus|025|button.mq-link.mq-bar-item "Search"
 marquee|settings-developer@390x780|focus|026|<wrap>
 marquee|settings-developer@390x780|req|GET /api/v1/activity|2
+marquee|settings-developer@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 marquee|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
 marquee|settings-developer@390x780|req|GET /api/v1/features|2
@@ -11208,6 +11338,7 @@ marquee|settings@1280x860|focus|045|button.ghost "Load library roots"
 marquee|settings@1280x860|focus|046|button.ghost "Save storage domains"
 marquee|settings@1280x860|focus|047|<wrap>
 marquee|settings@1280x860|req|GET /api/v1/activity|2
+marquee|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|settings@1280x860|req|GET /api/v1/dv-conversions|1
 marquee|settings@1280x860|req|GET /api/v1/dvr/overview|1
 marquee|settings@1280x860|req|GET /api/v1/features|2
@@ -11411,6 +11542,7 @@ marquee|settings@390x780|focus|039|a.mq-link.mq-bar-item "Live TV"
 marquee|settings@390x780|focus|040|button.mq-link.mq-bar-item "Search"
 marquee|settings@390x780|focus|041|<wrap>
 marquee|settings@390x780|req|GET /api/v1/activity|2
+marquee|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 marquee|settings@390x780|req|GET /api/v1/dv-conversions|1
 marquee|settings@390x780|req|GET /api/v1/dvr/overview|1
 marquee|settings@390x780|req|GET /api/v1/features|2
@@ -11531,6 +11663,7 @@ meridian|activity@1280x860|focus|023|a "Open the queue →"
 meridian|activity@1280x860|focus|024|a "All finished work →"
 meridian|activity@1280x860|focus|025|<wrap>
 meridian|activity@1280x860|req|GET /api/v1/activity/detail|2
+meridian|activity@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|activity@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 meridian|activity@1280x860|req|GET /api/v1/dvr/attention|1
 meridian|activity@1280x860|req|GET /api/v1/dvr/recordings|1
@@ -11641,6 +11774,7 @@ meridian|activity@390x780|focus|014|button.ghost "Search"
 meridian|activity@390x780|focus|015|button.ghost "More"
 meridian|activity@390x780|focus|016|<wrap>
 meridian|activity@390x780|req|GET /api/v1/activity/detail|2
+meridian|activity@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|activity@390x780|req|GET /api/v1/cluster/jobs/overview|2
 meridian|activity@390x780|req|GET /api/v1/dvr/attention|1
 meridian|activity@390x780|req|GET /api/v1/dvr/recordings|1
@@ -11812,6 +11946,7 @@ meridian|analysis@1280x860|focus|043|button.ghost.sm "Collapse all"
 meridian|analysis@1280x860|focus|044|<wrap>
 meridian|analysis@1280x860|req|GET /api/v1/activity/detail|2
 meridian|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
+meridian|analysis@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 meridian|analysis@1280x860|req|GET /api/v1/cluster/jobs|1
 meridian|analysis@1280x860|req|GET /api/v1/dvr/attention|1
@@ -11980,6 +12115,7 @@ meridian|analysis@390x780|focus|037|button.ghost "More"
 meridian|analysis@390x780|focus|038|<wrap>
 meridian|analysis@390x780|req|GET /api/v1/activity/detail|2
 meridian|analysis@390x780|req|GET /api/v1/analysis/coverage|1
+meridian|analysis@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
 meridian|analysis@390x780|req|GET /api/v1/cluster/jobs|1
 meridian|analysis@390x780|req|GET /api/v1/dvr/attention|1
@@ -11994,8 +12130,13 @@ meridian|auth@1280x860|dom|^ > div#app|1
 meridian|auth@1280x860|dom|details.connectqr > img|1
 meridian|auth@1280x860|dom|details.connectqr > p[text]|2
 meridian|auth@1280x860|dom|details.connectqr > summary[text]|1
-meridian|auth@1280x860|dom|div#app > div.center|1
-meridian|auth@1280x860|dom|div.center > form#af.auth.card|1
+meridian|auth@1280x860|dom|div#app > div.center.with-device|1
+meridian|auth@1280x860|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+meridian|auth@1280x860|dom|div#device-signin-body > p.devicecode[text]|1
+meridian|auth@1280x860|dom|div#device-signin-body > p.muted[text]|1
+meridian|auth@1280x860|dom|div#device-signin-body > p[role=status text]|1
+meridian|auth@1280x860|dom|div.center.with-device > form#af.auth.card|1
+meridian|auth@1280x860|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 meridian|auth@1280x860|dom|form#af.auth.card > button#ab[text]|1
 meridian|auth@1280x860|dom|form#af.auth.card > details.connectqr|1
 meridian|auth@1280x860|dom|form#af.auth.card > div#aerr.err|1
@@ -12006,18 +12147,28 @@ meridian|auth@1280x860|dom|form#af.auth.card > input#p[type=password]|1
 meridian|auth@1280x860|dom|form#af.auth.card > input#u|1
 meridian|auth@1280x860|dom|form#af.auth.card > label[text]|2
 meridian|auth@1280x860|dom|form#af.auth.card > p.muted[text]|1
+meridian|auth@1280x860|dom|p.muted[text] > b[text]|1
+meridian|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+meridian|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 meridian|auth@1280x860|focus|000|input#u
 meridian|auth@1280x860|focus|001|input#p
 meridian|auth@1280x860|focus|002|summary "Connect an app with a QR code"
 meridian|auth@1280x860|focus|003|button#ab "Sign in"
 meridian|auth@1280x860|focus|004|<wrap>
 meridian|auth@1280x860|req|GET /api/v1/server|1
+meridian|auth@1280x860|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+meridian|auth@1280x860|req|POST /api/v1/auth/device-sign-ins|1
 meridian|auth@390x780|dom|^ > div#app|1
 meridian|auth@390x780|dom|details.connectqr > img|1
 meridian|auth@390x780|dom|details.connectqr > p[text]|2
 meridian|auth@390x780|dom|details.connectqr > summary[text]|1
-meridian|auth@390x780|dom|div#app > div.center|1
-meridian|auth@390x780|dom|div.center > form#af.auth.card|1
+meridian|auth@390x780|dom|div#app > div.center.with-device|1
+meridian|auth@390x780|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+meridian|auth@390x780|dom|div#device-signin-body > p.devicecode[text]|1
+meridian|auth@390x780|dom|div#device-signin-body > p.muted[text]|1
+meridian|auth@390x780|dom|div#device-signin-body > p[role=status text]|1
+meridian|auth@390x780|dom|div.center.with-device > form#af.auth.card|1
+meridian|auth@390x780|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 meridian|auth@390x780|dom|form#af.auth.card > button#ab[text]|1
 meridian|auth@390x780|dom|form#af.auth.card > details.connectqr|1
 meridian|auth@390x780|dom|form#af.auth.card > div#aerr.err|1
@@ -12028,12 +12179,17 @@ meridian|auth@390x780|dom|form#af.auth.card > input#p[type=password]|1
 meridian|auth@390x780|dom|form#af.auth.card > input#u|1
 meridian|auth@390x780|dom|form#af.auth.card > label[text]|2
 meridian|auth@390x780|dom|form#af.auth.card > p.muted[text]|1
+meridian|auth@390x780|dom|p.muted[text] > b[text]|1
+meridian|auth@390x780|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+meridian|auth@390x780|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 meridian|auth@390x780|focus|000|input#u
 meridian|auth@390x780|focus|001|input#p
 meridian|auth@390x780|focus|002|summary "Connect an app with a QR code"
 meridian|auth@390x780|focus|003|button#ab "Sign in"
 meridian|auth@390x780|focus|004|<wrap>
 meridian|auth@390x780|req|GET /api/v1/server|1
+meridian|auth@390x780|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+meridian|auth@390x780|req|POST /api/v1/auth/device-sign-ins|1
 meridian|category@1280x860|dom|^ > div#app|1
 meridian|category@1280x860|dom|a > span.md-label[text]|6
 meridian|category@1280x860|dom|a > span[text]|1
@@ -12201,6 +12357,7 @@ meridian|category@1280x860|focus|043|div.poster.k-movie.unw "TS The Signal 2021 
 meridian|category@1280x860|focus|044|div.poster.k-movie.unw "SF Signal Fire 2003 180p"
 meridian|category@1280x860|focus|045|<wrap>
 meridian|category@1280x860|req|GET /api/v1/activity|2
+meridian|category@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|category@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|category@1280x860|req|GET /api/v1/features|1
 meridian|category@1280x860|req|GET /api/v1/libraries/<id>/items|2
@@ -12359,6 +12516,7 @@ meridian|category@390x780|focus|028|button.ghost "Search"
 meridian|category@390x780|focus|029|button.ghost "More"
 meridian|category@390x780|focus|030|<wrap>
 meridian|category@390x780|req|GET /api/v1/activity|2
+meridian|category@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|category@390x780|req|GET /api/v1/dvr/overview|1
 meridian|category@390x780|req|GET /api/v1/features|1
 meridian|category@390x780|req|GET /api/v1/libraries/<id>/items|2
@@ -12507,6 +12665,7 @@ meridian|home@1280x860|focus|033|a.muted "· view all (1)"
 meridian|home@1280x860|focus|034|div.poster.k-show.unw "SH Signal Hill 2019"
 meridian|home@1280x860|focus|035|<wrap>
 meridian|home@1280x860|req|GET /api/v1/activity|2
+meridian|home@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|home@1280x860|req|GET /api/v1/binge|1
 meridian|home@1280x860|req|GET /api/v1/coming-soon|1
 meridian|home@1280x860|req|GET /api/v1/dvr/overview|1
@@ -12655,6 +12814,7 @@ meridian|home@390x780|focus|024|button.ghost "Search"
 meridian|home@390x780|focus|025|button.ghost "More"
 meridian|home@390x780|focus|026|<wrap>
 meridian|home@390x780|req|GET /api/v1/activity|2
+meridian|home@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|home@390x780|req|GET /api/v1/binge|1
 meridian|home@390x780|req|GET /api/v1/coming-soon|1
 meridian|home@390x780|req|GET /api/v1/dvr/overview|1
@@ -12859,6 +13019,7 @@ meridian|item@1280x860|focus|035|button.ghost.sm "+ English"
 meridian|item@1280x860|focus|036|summary "More actions"
 meridian|item@1280x860|focus|037|<wrap>
 meridian|item@1280x860|req|GET /api/v1/activity|2
+meridian|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|item@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|item@1280x860|req|GET /api/v1/features|1
 meridian|item@1280x860|req|GET /api/v1/files/<id>/preparation|1
@@ -13054,6 +13215,7 @@ meridian|item@390x780|focus|026|button.ghost "Search"
 meridian|item@390x780|focus|027|button.ghost "More"
 meridian|item@390x780|focus|028|<wrap>
 meridian|item@390x780|req|GET /api/v1/activity|2
+meridian|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|item@390x780|req|GET /api/v1/dvr/overview|1
 meridian|item@390x780|req|GET /api/v1/features|1
 meridian|item@390x780|req|GET /api/v1/files/<id>/preparation|1
@@ -13225,6 +13387,7 @@ meridian|library@1280x860|focus|037|button.ghost.sm "Scroll H right"
 meridian|library@1280x860|focus|038|div.poster.k-movie "H Heat 1995 180p"
 meridian|library@1280x860|focus|039|<wrap>
 meridian|library@1280x860|req|GET /api/v1/activity|2
+meridian|library@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|library@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|library@1280x860|req|GET /api/v1/features|1
 meridian|library@1280x860|req|GET /api/v1/libraries/<id>/items|1
@@ -13378,6 +13541,7 @@ meridian|library@390x780|focus|024|button.ghost "Search"
 meridian|library@390x780|focus|025|button.ghost "More"
 meridian|library@390x780|focus|026|<wrap>
 meridian|library@390x780|req|GET /api/v1/activity|2
+meridian|library@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|library@390x780|req|GET /api/v1/dvr/overview|1
 meridian|library@390x780|req|GET /api/v1/features|1
 meridian|library@390x780|req|GET /api/v1/libraries/<id>/items|1
@@ -13504,6 +13668,7 @@ meridian|live-tv-grid@1280x860|focus|024|button.lt-cell.airing "The Long Game ·
 meridian|live-tv-grid@1280x860|focus|025|button.lt-cell "Studio Sessions · 1:00 PM–2:00 PM"
 meridian|live-tv-grid@1280x860|focus|026|<wrap>
 meridian|live-tv-grid@1280x860|req|GET /api/v1/activity|2
+meridian|live-tv-grid@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|live-tv-grid@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|live-tv-grid@1280x860|req|GET /api/v1/dvr/reminders|1
 meridian|live-tv-grid@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -13627,6 +13792,7 @@ meridian|live-tv-grid@390x780|focus|018|button.ghost "Search"
 meridian|live-tv-grid@390x780|focus|019|button.ghost "More"
 meridian|live-tv-grid@390x780|focus|020|<wrap>
 meridian|live-tv-grid@390x780|req|GET /api/v1/activity|2
+meridian|live-tv-grid@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|live-tv-grid@390x780|req|GET /api/v1/dvr/overview|1
 meridian|live-tv-grid@390x780|req|GET /api/v1/dvr/reminders|1
 meridian|live-tv-grid@390x780|req|GET /api/v1/dvr/schedule|1
@@ -13752,6 +13918,7 @@ meridian|live-tv@1280x860|focus|022|button.lt-row "Local News 7.1 · Local News 
 meridian|live-tv@1280x860|focus|023|button.lt-row "Public Television 10.2 · Public Television Th
 meridian|live-tv@1280x860|focus|024|<wrap>
 meridian|live-tv@1280x860|req|GET /api/v1/activity|2
+meridian|live-tv@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|live-tv@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|live-tv@1280x860|req|GET /api/v1/dvr/reminders|1
 meridian|live-tv@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -13871,6 +14038,7 @@ meridian|live-tv@390x780|focus|016|button.ghost "Search"
 meridian|live-tv@390x780|focus|017|button.ghost "More"
 meridian|live-tv@390x780|focus|018|<wrap>
 meridian|live-tv@390x780|req|GET /api/v1/activity|2
+meridian|live-tv@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|live-tv@390x780|req|GET /api/v1/dvr/overview|1
 meridian|live-tv@390x780|req|GET /api/v1/dvr/reminders|1
 meridian|live-tv@390x780|req|GET /api/v1/dvr/schedule|1
@@ -14055,6 +14223,7 @@ meridian|player@1280x860|focus|006|button#pblarger.picon "Larger"
 meridian|player@1280x860|focus|007|button#pbfs.picon "Fullscreen"
 meridian|player@1280x860|focus|008|<wrap>
 meridian|player@1280x860|req|GET /api/v1/activity|2
+meridian|player@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|player@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|player@1280x860|req|GET /api/v1/features|1
 meridian|player@1280x860|req|GET /api/v1/files/<id>/direct|1
@@ -14244,6 +14413,7 @@ meridian|player@390x780|focus|005|button#pbpip.picon "Picture in picture"
 meridian|player@390x780|focus|006|button#pbfs.picon "Fullscreen"
 meridian|player@390x780|focus|007|<wrap>
 meridian|player@390x780|req|GET /api/v1/activity|2
+meridian|player@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|player@390x780|req|GET /api/v1/dvr/overview|1
 meridian|player@390x780|req|GET /api/v1/features|1
 meridian|player@390x780|req|GET /api/v1/files/<id>/direct|1
@@ -14358,6 +14528,7 @@ meridian|search@1280x860|focus|017|div.poster.k-movie.unw "SF Signal Fire 2003"
 meridian|search@1280x860|focus|018|div.poster.k-movie.unw "TS The Signal 2021"
 meridian|search@1280x860|focus|019|<wrap>
 meridian|search@1280x860|req|GET /api/v1/activity|2
+meridian|search@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|search@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|search@1280x860|req|GET /api/v1/features|1
 meridian|search@1280x860|req|GET /api/v1/me|1
@@ -14457,6 +14628,7 @@ meridian|search@390x780|focus|012|button.ghost "Search"
 meridian|search@390x780|focus|013|button.ghost "More"
 meridian|search@390x780|focus|014|<wrap>
 meridian|search@390x780|req|GET /api/v1/activity|2
+meridian|search@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|search@390x780|req|GET /api/v1/dvr/overview|1
 meridian|search@390x780|req|GET /api/v1/features|1
 meridian|search@390x780|req|GET /api/v1/me|1
@@ -14594,6 +14766,7 @@ meridian|settings-developer@1280x860|focus|030|summary "Details"
 meridian|settings-developer@1280x860|focus|031|input#hevc-unverified
 meridian|settings-developer@1280x860|focus|032|<wrap>
 meridian|settings-developer@1280x860|req|GET /api/v1/activity|2
+meridian|settings-developer@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 meridian|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|settings-developer@1280x860|req|GET /api/v1/features|2
@@ -14725,6 +14898,7 @@ meridian|settings-developer@390x780|focus|024|button.ghost "Search"
 meridian|settings-developer@390x780|focus|025|button.ghost "More"
 meridian|settings-developer@390x780|focus|026|<wrap>
 meridian|settings-developer@390x780|req|GET /api/v1/activity|2
+meridian|settings-developer@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 meridian|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
 meridian|settings-developer@390x780|req|GET /api/v1/features|2
@@ -14908,6 +15082,7 @@ meridian|settings@1280x860|focus|045|button.ghost "Load library roots"
 meridian|settings@1280x860|focus|046|button.ghost "Save storage domains"
 meridian|settings@1280x860|focus|047|<wrap>
 meridian|settings@1280x860|req|GET /api/v1/activity|2
+meridian|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|settings@1280x860|req|GET /api/v1/dv-conversions|1
 meridian|settings@1280x860|req|GET /api/v1/dvr/overview|1
 meridian|settings@1280x860|req|GET /api/v1/features|2
@@ -15087,6 +15262,7 @@ meridian|settings@390x780|focus|039|button.ghost "Search"
 meridian|settings@390x780|focus|040|button.ghost "More"
 meridian|settings@390x780|focus|041|<wrap>
 meridian|settings@390x780|req|GET /api/v1/activity|2
+meridian|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 meridian|settings@390x780|req|GET /api/v1/dv-conversions|1
 meridian|settings@390x780|req|GET /api/v1/dvr/overview|1
 meridian|settings@390x780|req|GET /api/v1/features|2
@@ -15190,6 +15366,7 @@ theater|activity@1280x860|focus|019|a "Open the queue →"
 theater|activity@1280x860|focus|020|a "All finished work →"
 theater|activity@1280x860|focus|021|<wrap>
 theater|activity@1280x860|req|GET /api/v1/activity/detail|2
+theater|activity@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|activity@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 theater|activity@1280x860|req|GET /api/v1/dvr/attention|1
 theater|activity@1280x860|req|GET /api/v1/dvr/recordings|1
@@ -15292,6 +15469,7 @@ theater|activity@390x780|focus|019|a.on "Activity"
 theater|activity@390x780|focus|020|a "Settings"
 theater|activity@390x780|focus|021|<wrap>
 theater|activity@390x780|req|GET /api/v1/activity/detail|2
+theater|activity@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|activity@390x780|req|GET /api/v1/cluster/jobs/overview|2
 theater|activity@390x780|req|GET /api/v1/dvr/attention|1
 theater|activity@390x780|req|GET /api/v1/dvr/recordings|1
@@ -15450,6 +15628,7 @@ theater|analysis@1280x860|focus|042|button.ghost.sm "Collapse all"
 theater|analysis@1280x860|focus|043|<wrap>
 theater|analysis@1280x860|req|GET /api/v1/activity/detail|2
 theater|analysis@1280x860|req|GET /api/v1/analysis/coverage|1
+theater|analysis@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|analysis@1280x860|req|GET /api/v1/cluster/jobs/overview|2
 theater|analysis@1280x860|req|GET /api/v1/cluster/jobs|1
 theater|analysis@1280x860|req|GET /api/v1/dvr/attention|1
@@ -15611,6 +15790,7 @@ theater|analysis@390x780|focus|042|a "Settings"
 theater|analysis@390x780|focus|043|<wrap>
 theater|analysis@390x780|req|GET /api/v1/activity/detail|2
 theater|analysis@390x780|req|GET /api/v1/analysis/coverage|1
+theater|analysis@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|analysis@390x780|req|GET /api/v1/cluster/jobs/overview|2
 theater|analysis@390x780|req|GET /api/v1/cluster/jobs|1
 theater|analysis@390x780|req|GET /api/v1/dvr/attention|1
@@ -15625,8 +15805,13 @@ theater|auth@1280x860|dom|^ > div#app|1
 theater|auth@1280x860|dom|details.connectqr > img|1
 theater|auth@1280x860|dom|details.connectqr > p[text]|2
 theater|auth@1280x860|dom|details.connectqr > summary[text]|1
-theater|auth@1280x860|dom|div#app > div.center|1
-theater|auth@1280x860|dom|div.center > form#af.auth.card|1
+theater|auth@1280x860|dom|div#app > div.center.with-device|1
+theater|auth@1280x860|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+theater|auth@1280x860|dom|div#device-signin-body > p.devicecode[text]|1
+theater|auth@1280x860|dom|div#device-signin-body > p.muted[text]|1
+theater|auth@1280x860|dom|div#device-signin-body > p[role=status text]|1
+theater|auth@1280x860|dom|div.center.with-device > form#af.auth.card|1
+theater|auth@1280x860|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 theater|auth@1280x860|dom|form#af.auth.card > button#ab[text]|1
 theater|auth@1280x860|dom|form#af.auth.card > details.connectqr|1
 theater|auth@1280x860|dom|form#af.auth.card > div#aerr.err|1
@@ -15637,18 +15822,28 @@ theater|auth@1280x860|dom|form#af.auth.card > input#p[type=password]|1
 theater|auth@1280x860|dom|form#af.auth.card > input#u|1
 theater|auth@1280x860|dom|form#af.auth.card > label[text]|2
 theater|auth@1280x860|dom|form#af.auth.card > p.muted[text]|1
+theater|auth@1280x860|dom|p.muted[text] > b[text]|1
+theater|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+theater|auth@1280x860|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 theater|auth@1280x860|focus|000|input#u
 theater|auth@1280x860|focus|001|input#p
 theater|auth@1280x860|focus|002|summary "Connect an app with a QR code"
 theater|auth@1280x860|focus|003|button#ab "Sign in"
 theater|auth@1280x860|focus|004|<wrap>
 theater|auth@1280x860|req|GET /api/v1/server|1
+theater|auth@1280x860|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+theater|auth@1280x860|req|POST /api/v1/auth/device-sign-ins|1
 theater|auth@390x780|dom|^ > div#app|1
 theater|auth@390x780|dom|details.connectqr > img|1
 theater|auth@390x780|dom|details.connectqr > p[text]|2
 theater|auth@390x780|dom|details.connectqr > summary[text]|1
-theater|auth@390x780|dom|div#app > div.center|1
-theater|auth@390x780|dom|div.center > form#af.auth.card|1
+theater|auth@390x780|dom|div#app > div.center.with-device|1
+theater|auth@390x780|dom|div#device-signin-body > canvas#device-signin-qr[role=img aria-label=*]|1
+theater|auth@390x780|dom|div#device-signin-body > p.devicecode[text]|1
+theater|auth@390x780|dom|div#device-signin-body > p.muted[text]|1
+theater|auth@390x780|dom|div#device-signin-body > p[role=status text]|1
+theater|auth@390x780|dom|div.center.with-device > form#af.auth.card|1
+theater|auth@390x780|dom|div.center.with-device > section#device-signin.auth.card.devicesignin|1
 theater|auth@390x780|dom|form#af.auth.card > button#ab[text]|1
 theater|auth@390x780|dom|form#af.auth.card > details.connectqr|1
 theater|auth@390x780|dom|form#af.auth.card > div#aerr.err|1
@@ -15659,12 +15854,17 @@ theater|auth@390x780|dom|form#af.auth.card > input#p[type=password]|1
 theater|auth@390x780|dom|form#af.auth.card > input#u|1
 theater|auth@390x780|dom|form#af.auth.card > label[text]|2
 theater|auth@390x780|dom|form#af.auth.card > p.muted[text]|1
+theater|auth@390x780|dom|p.muted[text] > b[text]|1
+theater|auth@390x780|dom|section#device-signin.auth.card.devicesignin > div#device-signin-body|1
+theater|auth@390x780|dom|section#device-signin.auth.card.devicesignin > h2[text]|1
 theater|auth@390x780|focus|000|input#u
 theater|auth@390x780|focus|001|input#p
 theater|auth@390x780|focus|002|summary "Connect an app with a QR code"
 theater|auth@390x780|focus|003|button#ab "Sign in"
 theater|auth@390x780|focus|004|<wrap>
 theater|auth@390x780|req|GET /api/v1/server|1
+theater|auth@390x780|req|POST /api/v1/auth/device-sign-ins/<id>/poll|1
+theater|auth@390x780|req|POST /api/v1/auth/device-sign-ins|1
 theater|category@1280x860|dom|^ > div#app|1
 theater|category@1280x860|dom|button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*] > span.lookword[text]|1
 theater|category@1280x860|dom|button.ghost.lookbtn.sm[aria-haspopup=menu aria-label=*] > span.tsw|1
@@ -15810,6 +16010,7 @@ theater|category@1280x860|focus|039|div.poster.k-movie.unw "TS The Signal 2021 1
 theater|category@1280x860|focus|040|div.poster.k-movie.unw "SF Signal Fire 2003 180p"
 theater|category@1280x860|focus|041|<wrap>
 theater|category@1280x860|req|GET /api/v1/activity|2
+theater|category@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|category@1280x860|req|GET /api/v1/dvr/overview|1
 theater|category@1280x860|req|GET /api/v1/features|1
 theater|category@1280x860|req|GET /api/v1/libraries/<id>/items|2
@@ -15955,6 +16156,7 @@ theater|category@390x780|focus|033|a "Activity"
 theater|category@390x780|focus|034|a "Settings"
 theater|category@390x780|focus|035|<wrap>
 theater|category@390x780|req|GET /api/v1/activity|2
+theater|category@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|category@390x780|req|GET /api/v1/dvr/overview|1
 theater|category@390x780|req|GET /api/v1/features|1
 theater|category@390x780|req|GET /api/v1/libraries/<id>/items|2
@@ -16081,6 +16283,7 @@ theater|home@1280x860|focus|029|a.muted "· VIEW ALL (1)"
 theater|home@1280x860|focus|030|div.poster.k-show.unw "SH Signal Hill 2019"
 theater|home@1280x860|focus|031|<wrap>
 theater|home@1280x860|req|GET /api/v1/activity|2
+theater|home@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|home@1280x860|req|GET /api/v1/binge|1
 theater|home@1280x860|req|GET /api/v1/coming-soon|1
 theater|home@1280x860|req|GET /api/v1/dvr/overview|1
@@ -16216,6 +16419,7 @@ theater|home@390x780|focus|029|a "Activity"
 theater|home@390x780|focus|030|a "Settings"
 theater|home@390x780|focus|031|<wrap>
 theater|home@390x780|req|GET /api/v1/activity|2
+theater|home@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|home@390x780|req|GET /api/v1/binge|1
 theater|home@390x780|req|GET /api/v1/coming-soon|1
 theater|home@390x780|req|GET /api/v1/dvr/overview|1
@@ -16399,6 +16603,7 @@ theater|item@1280x860|focus|030|button.ghost.sm "+ English"
 theater|item@1280x860|focus|031|summary "More actions"
 theater|item@1280x860|focus|032|<wrap>
 theater|item@1280x860|req|GET /api/v1/activity|2
+theater|item@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|item@1280x860|req|GET /api/v1/dvr/overview|1
 theater|item@1280x860|req|GET /api/v1/features|1
 theater|item@1280x860|req|GET /api/v1/files/<id>/preparation|1
@@ -16582,6 +16787,7 @@ theater|item@390x780|focus|030|a "Activity"
 theater|item@390x780|focus|031|a "Settings"
 theater|item@390x780|focus|032|<wrap>
 theater|item@390x780|req|GET /api/v1/activity|2
+theater|item@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|item@390x780|req|GET /api/v1/dvr/overview|1
 theater|item@390x780|req|GET /api/v1/features|1
 theater|item@390x780|req|GET /api/v1/files/<id>/preparation|1
@@ -16728,6 +16934,7 @@ theater|library@1280x860|focus|033|button.ghost.sm "Scroll H right"
 theater|library@1280x860|focus|034|div.poster.k-movie "H Heat 1995 180p"
 theater|library@1280x860|focus|035|<wrap>
 theater|library@1280x860|req|GET /api/v1/activity|2
+theater|library@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|library@1280x860|req|GET /api/v1/dvr/overview|1
 theater|library@1280x860|req|GET /api/v1/features|1
 theater|library@1280x860|req|GET /api/v1/libraries/<id>/items|1
@@ -16865,6 +17072,7 @@ theater|library@390x780|focus|029|a "Activity"
 theater|library@390x780|focus|030|a "Settings"
 theater|library@390x780|focus|031|<wrap>
 theater|library@390x780|req|GET /api/v1/activity|2
+theater|library@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|library@390x780|req|GET /api/v1/dvr/overview|1
 theater|library@390x780|req|GET /api/v1/features|1
 theater|library@390x780|req|GET /api/v1/libraries/<id>/items|1
@@ -16975,6 +17183,7 @@ theater|live-tv-grid@1280x860|focus|023|button.lt-cell.airing "The Long Game · 
 theater|live-tv-grid@1280x860|focus|024|button.lt-cell "Studio Sessions · 1:00 PM–2:00 PM"
 theater|live-tv-grid@1280x860|focus|025|<wrap>
 theater|live-tv-grid@1280x860|req|GET /api/v1/activity|2
+theater|live-tv-grid@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|live-tv-grid@1280x860|req|GET /api/v1/dvr/overview|1
 theater|live-tv-grid@1280x860|req|GET /api/v1/dvr/reminders|1
 theater|live-tv-grid@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -17088,6 +17297,7 @@ theater|live-tv-grid@390x780|focus|023|a "Activity"
 theater|live-tv-grid@390x780|focus|024|a "Settings"
 theater|live-tv-grid@390x780|focus|025|<wrap>
 theater|live-tv-grid@390x780|req|GET /api/v1/activity|2
+theater|live-tv-grid@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|live-tv-grid@390x780|req|GET /api/v1/dvr/overview|1
 theater|live-tv-grid@390x780|req|GET /api/v1/dvr/reminders|1
 theater|live-tv-grid@390x780|req|GET /api/v1/dvr/schedule|1
@@ -17197,6 +17407,7 @@ theater|live-tv@1280x860|focus|021|button.lt-row "Local News 7.1 · Local News E
 theater|live-tv@1280x860|focus|022|button.lt-row "Public Television 10.2 · Public Television Th
 theater|live-tv@1280x860|focus|023|<wrap>
 theater|live-tv@1280x860|req|GET /api/v1/activity|2
+theater|live-tv@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|live-tv@1280x860|req|GET /api/v1/dvr/overview|1
 theater|live-tv@1280x860|req|GET /api/v1/dvr/reminders|1
 theater|live-tv@1280x860|req|GET /api/v1/dvr/schedule|1
@@ -17306,6 +17517,7 @@ theater|live-tv@390x780|focus|021|a "Activity"
 theater|live-tv@390x780|focus|022|a "Settings"
 theater|live-tv@390x780|focus|023|<wrap>
 theater|live-tv@390x780|req|GET /api/v1/activity|2
+theater|live-tv@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|live-tv@390x780|req|GET /api/v1/dvr/overview|1
 theater|live-tv@390x780|req|GET /api/v1/dvr/reminders|1
 theater|live-tv@390x780|req|GET /api/v1/dvr/schedule|1
@@ -17472,6 +17684,7 @@ theater|player@1280x860|focus|006|button#pblarger.picon "Larger"
 theater|player@1280x860|focus|007|button#pbfs.picon "Fullscreen"
 theater|player@1280x860|focus|008|<wrap>
 theater|player@1280x860|req|GET /api/v1/activity|2
+theater|player@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|player@1280x860|req|GET /api/v1/dvr/overview|1
 theater|player@1280x860|req|GET /api/v1/features|1
 theater|player@1280x860|req|GET /api/v1/files/<id>/direct|1
@@ -17643,6 +17856,7 @@ theater|player@390x780|focus|005|button#pbpip.picon "Picture in picture"
 theater|player@390x780|focus|006|button#pbfs.picon "Fullscreen"
 theater|player@390x780|focus|007|<wrap>
 theater|player@390x780|req|GET /api/v1/activity|2
+theater|player@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|player@390x780|req|GET /api/v1/dvr/overview|1
 theater|player@390x780|req|GET /api/v1/features|1
 theater|player@390x780|req|GET /api/v1/files/<id>/direct|1
@@ -17739,6 +17953,7 @@ theater|search@1280x860|focus|016|div.poster.k-movie.unw "SF Signal Fire 2003"
 theater|search@1280x860|focus|017|div.poster.k-movie.unw "TS The Signal 2021"
 theater|search@1280x860|focus|018|<wrap>
 theater|search@1280x860|req|GET /api/v1/activity|2
+theater|search@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|search@1280x860|req|GET /api/v1/dvr/overview|1
 theater|search@1280x860|req|GET /api/v1/features|1
 theater|search@1280x860|req|GET /api/v1/me|1
@@ -17825,6 +18040,7 @@ theater|search@390x780|focus|016|a "Activity"
 theater|search@390x780|focus|017|a "Settings"
 theater|search@390x780|focus|018|<wrap>
 theater|search@390x780|req|GET /api/v1/activity|2
+theater|search@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|search@390x780|req|GET /api/v1/dvr/overview|1
 theater|search@390x780|req|GET /api/v1/features|1
 theater|search@390x780|req|GET /api/v1/me|1
@@ -17949,6 +18165,7 @@ theater|settings-developer@1280x860|focus|029|summary "Details"
 theater|settings-developer@1280x860|focus|030|input#hevc-unverified
 theater|settings-developer@1280x860|focus|031|<wrap>
 theater|settings-developer@1280x860|req|GET /api/v1/activity|2
+theater|settings-developer@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|settings-developer@1280x860|req|GET /api/v1/developer/readiness|1
 theater|settings-developer@1280x860|req|GET /api/v1/dvr/overview|1
 theater|settings-developer@1280x860|req|GET /api/v1/features|2
@@ -18073,6 +18290,7 @@ theater|settings-developer@390x780|focus|029|a "Activity"
 theater|settings-developer@390x780|focus|030|a.on "Settings"
 theater|settings-developer@390x780|focus|031|<wrap>
 theater|settings-developer@390x780|req|GET /api/v1/activity|2
+theater|settings-developer@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|settings-developer@390x780|req|GET /api/v1/developer/readiness|1
 theater|settings-developer@390x780|req|GET /api/v1/dvr/overview|1
 theater|settings-developer@390x780|req|GET /api/v1/features|2
@@ -18243,6 +18461,7 @@ theater|settings@1280x860|focus|044|button.ghost "Load library roots"
 theater|settings@1280x860|focus|045|button.ghost "Save storage domains"
 theater|settings@1280x860|focus|046|<wrap>
 theater|settings@1280x860|req|GET /api/v1/activity|2
+theater|settings@1280x860|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|settings@1280x860|req|GET /api/v1/dv-conversions|1
 theater|settings@1280x860|req|GET /api/v1/dvr/overview|1
 theater|settings@1280x860|req|GET /api/v1/features|2
@@ -18415,6 +18634,7 @@ theater|settings@390x780|focus|044|a "Activity"
 theater|settings@390x780|focus|045|a.on "Settings"
 theater|settings@390x780|focus|046|<wrap>
 theater|settings@390x780|req|GET /api/v1/activity|2
+theater|settings@390x780|req|GET /api/v1/auth/device-sign-ins/nearby|1
 theater|settings@390x780|req|GET /api/v1/dv-conversions|1
 theater|settings@390x780|req|GET /api/v1/dvr/overview|1
 theater|settings@390x780|req|GET /api/v1/features|2

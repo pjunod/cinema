@@ -20,8 +20,10 @@ import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
@@ -44,13 +46,13 @@ internal class PreparedFrameRenderersFactory(
         enableDecoderFallback: Boolean, audioSink: AudioSink, eventHandler: Handler,
         eventListener: AudioRendererEventListener, out: ArrayList<Renderer>,
     ) {
-        if (refusesTunneling == null || extensionRendererMode != EXTENSION_RENDERER_MODE_OFF) {
+        if (extensionRendererMode != EXTENSION_RENDERER_MODE_OFF) {
             super.buildAudioRenderers(context, extensionRendererMode, mediaCodecSelector,
                 enableDecoderFallback, audioSink, eventHandler, eventListener, out)
             return
         }
-        out.add(RefusedTunnelingAudioRenderer(context, codecAdapterFactory, mediaCodecSelector,
-            enableDecoderFallback, eventHandler, eventListener, audioSink, refusesTunneling))
+        out.add(PlurxAudioRenderer(context, codecAdapterFactory, mediaCodecSelector,
+            enableDecoderFallback, eventHandler, eventListener, audioSink, refusesTunneling ?: { false }))
     }
     override fun getCodecAdapterFactory(): MediaCodecAdapter.Factory {
         val original = super.getCodecAdapterFactory()
@@ -119,7 +121,29 @@ internal class PreparedFrameRenderersFactory(
 }
 
 /**
- * Media3's sound renderer, except that it does not offer tunnelling for a
+ * The largest FLAC block [streamInfo] allows, stored without compression, or
+ * null when it is not a FLAC header. Fragmented MP4 states no sample size, so
+ * Media3 leaves the decoder's own input buffer: 32 KiB on Android's FLAC
+ * decoder, where a 24-bit 7.1 block of 4096 samples is about twice that and
+ * ends playback (`InsufficientCapacityException`, API 37, 2026-12-28).
+ */
+internal fun flacMaxInputSize(streamInfo: ByteArray?): Int? {
+    // "fLaC", a four-byte block header, then STREAMINFO.
+    if (streamInfo == null || streamInfo.size < 8 + 34 ||
+        String(streamInfo, 0, 4, Charsets.ISO_8859_1) != "fLaC") return null
+    fun byte(at: Int) = streamInfo[8 + at].toInt() and 0xff
+    val blockSamples = (byte(2) shl 8) or byte(3)
+    val channels = ((byte(12) shr 1) and 0x07) + 1
+    val bits = (((byte(12) and 0x01) shl 4) or (byte(13) shr 4)) + 1
+    if (blockSamples == 0) return null
+    // A stereo difference channel carries one more bit per sample; the rest is
+    // room for the frame and subframe headers and the checksums.
+    return blockSamples * channels * ((bits + 7) / 8) + blockSamples / 8 + 256
+}
+
+/**
+ * Media3's sound renderer, except that it gives a FLAC decoder room for a
+ * whole block ([flacMaxInputSize]), and does not offer tunnelling for a
  * format whose tunnelled start is known to fail here ([refuses]).
  *
  * Media3 asks each renderer what it supports, and tunnels only what they all
@@ -128,7 +152,7 @@ internal class PreparedFrameRenderersFactory(
  * was opened and closed again 0.2 s later, and sound written to it in that
  * time would have taken the device's audio down.
  */
-internal class RefusedTunnelingAudioRenderer(
+internal class PlurxAudioRenderer(
     context: Context,
     codecAdapterFactory: MediaCodecAdapter.Factory,
     mediaCodecSelector: MediaCodecSelector,
@@ -139,6 +163,15 @@ internal class RefusedTunnelingAudioRenderer(
     private val refuses: (Format) -> Boolean,
 ) : MediaCodecAudioRenderer(context, codecAdapterFactory, mediaCodecSelector, enableDecoderFallback,
     eventHandler, eventListener, audioSink) {
+    override fun getCodecMaxInputSize(
+        codecInfo: MediaCodecInfo, format: Format, streamFormats: Array<Format>,
+    ): Int {
+        val known = super.getCodecMaxInputSize(codecInfo, format, streamFormats)
+        if (format.sampleMimeType != MimeTypes.AUDIO_FLAC) return known
+        return streamFormats.mapNotNull { flacMaxInputSize(it.initializationData.firstOrNull()) }
+            .fold(known, ::maxOf)
+    }
+
     override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int {
         val support = super.supportsFormat(mediaCodecSelector, format)
         if (RendererCapabilities.getTunnelingSupport(support) == RendererCapabilities.TUNNELING_NOT_SUPPORTED ||

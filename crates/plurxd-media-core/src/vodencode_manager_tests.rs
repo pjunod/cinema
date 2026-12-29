@@ -5716,6 +5716,32 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         ..reopen_request(file_id, "split-admission", "unused", "unused")
     };
 
+    // A phone may decode eight channels even on its stereo speakers. The
+    // split's AAC fallback would replace the muxed lossless delivery.
+    let mut lossless = req.clone();
+    lossless.prepare_vod_copy_layout();
+    if let SessionKind::Copy { aac, .. } = &mut lossless.kind {
+        *aac = true;
+    }
+    lossless.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+        action: plurx_core::playback::audio::AudioAction::Encode {
+            codec: "flac".into(),
+            channels: 8,
+            layout: Some("7.1".into()),
+            bitrate_kbps: 9216,
+            sample_rate: 48000,
+        },
+        downmix: None,
+        reason: "qualified muxed FLAC".into(),
+        source_index: None,
+    });
+    assert!(!crate::transcode::split_copy_eligible(&lossless, &file));
+    assert!(manager
+        .prepare_vod_split_soundtracks(&lossless, &file, None)
+        .await
+        .expect("keep the muxed FLAC encode")
+        .is_empty());
+
     let soundtracks = manager
         .prepare_vod_split_soundtracks(&req, &file, None)
         .await

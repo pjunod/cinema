@@ -71,7 +71,8 @@ final class HomeFeaturePresentation: ObservableObject {
     }
 
     func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?, fromStart: Bool) {
-        guard !startsPlayback else { return }
+        // A shared title plays from its own page (`requestPlayback(_:)`).
+        guard itemID > 0, !startsPlayback else { return }
         request = PlayRequest(itemID: itemID, capabilities: capabilities, fromStart: fromStart)
     }
 

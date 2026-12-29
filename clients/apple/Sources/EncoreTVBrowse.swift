@@ -67,6 +67,8 @@ enum EncoreTVBrowseMetrics {
 struct EncoreTVToolbar<Controls: View>: View {
     let title: String
     var count: String?
+    /// The server a shared library comes from, said once beside the count.
+    var from: String? = nil
     @ViewBuilder let controls: Controls
 
     var body: some View {
@@ -84,6 +86,7 @@ struct EncoreTVToolbar<Controls: View>: View {
                         .foregroundStyle(Palette.muted)
                         .accessibilityIdentifier("library-loaded-summary")
                 }
+                if let from { EncoreFrom(serverName: from, quiet: true) }
             }
             .lineLimit(1)
             Spacer(minLength: 16)
