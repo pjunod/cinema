@@ -1,6 +1,6 @@
 # The Cinema icon on every QR code
 
-Issue: #PRNUM
+Issue: #3191
 
 Every QR code on iPhone, iPad and Apple TV now has the Cinema icon in its center:
 signing in another device, pairing a phone with the TV, saving a diagnostic ZIP,

@@ -54,7 +54,7 @@ mod tests {
                 .collect()
         };
         let side = numbers(r#"<svg [^>]*?\bwidth="(\d+)""#)[0];
-        let icon = numbers(r#"<rect x="(\d+)" y="\d+" width="(\d+)""#);
+        let icon = numbers(r#"<svg x="(\d+)" y="\d+" width="(\d+)""#);
         (side, icon[0], icon[1])
     }
 
