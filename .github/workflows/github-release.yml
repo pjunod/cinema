@@ -926,6 +926,61 @@ jobs:
           "PLURX_FFMPEG=$($ffmpeg.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "PLURX_FFPROBE=$ffprobe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           & $ffmpeg.FullName -hide_banner -version | Select-Object -First 1
+      - name: Verify private file setup on fresh, empty fixture objects
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP 'private-file-check'
+          New-Item -ItemType Directory -Path "$dir/src" -Force | Out-Null
+          Set-Location $dir
+          $src = "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/crates/plurx-core"
+          $toml = (Invoke-WebRequest "$src/Cargo.toml").Content
+          $code = (Invoke-WebRequest "$src/src/fs_secure_windows.rs").Content
+          if ($toml -is [byte[]]) { $toml = [Text.Encoding]::UTF8.GetString($toml) }
+          if ($code -is [byte[]]) { $code = [Text.Encoding]::UTF8.GetString($code) }
+          $deps = [regex]::Match($toml,'(?ms)^windows-sys = \{.*?^\] \}').Value
+          if (-not $deps) { throw 'missing Windows SDK binding' }
+          @"
+          [package]
+          name="file-owner-check"
+          version="0.1.0"
+          edition="2021"
+          [dependencies]
+          $deps
+          "@ | Set-Content Cargo.toml
+          $stop = $code.IndexOf('/// Stable Windows file identity')
+          if ($stop -le 0) { throw 'missing filesystem test boundary' }
+          $code = $code.Substring(0,$stop)
+          $check = @'
+          fn main() {
+              for directory in [false, true] {
+                  let path = std::env::temp_dir().join(if directory { "fixture-folder" } else { "fixture.dat" });
+                  if directory { std::fs::create_dir(&path).unwrap(); }
+                  else { std::fs::write(&path, b"playback fixture").unwrap(); }
+                  let path = path.canonicalize().unwrap();
+                  let file = match open_security_path(&path, directory) {
+                      Err(e) => { println!("directory={directory} open: {e}"); continue; }
+                      Ok(handle) => handle,
+                  };
+                  println!("directory={directory} owner check: {:?}", require_current_process_owner(&file));
+                  println!("directory={directory} apply private permissions: {:?}", harden_owned_handle(&file));
+                  drop(file);
+                  if !directory { println!("file readable: {:?}", open_path(&path, false).map(|_| ())); }
+              }
+          }
+          '@
+          $current = 'FILE_READ_ATTRIBUTES | WRITE_DAC_ACCESS | SYNCHRONIZE'
+          $readOwner = 'FILE_READ_ATTRIBUTES | windows_sys::Win32::Storage::FileSystem::READ_CONTROL | WRITE_DAC_ACCESS | SYNCHRONIZE'
+          if (-not $code.Contains($current)) { throw 'unknown handle policy' }
+          foreach ($variant in @('original','query owner')) {
+            Write-Output "Handle: $variant"
+            $source = if ($variant -eq 'original') { $code } else { $code.Replace($current, $readOwner) }
+            $env:TMP = (New-Item -ItemType Directory -Path (Join-Path $dir $variant)).FullName
+            $env:TEMP = $env:TMP
+            ($source + $check) | Set-Content src/main.rs
+            cargo run --quiet
+            if ($LASTEXITCODE -ne 0) { throw "fixture check failed: $variant" }
+          }
       - name: Run every test executable
         shell: pwsh
         run: |
