@@ -23,6 +23,28 @@ an earlier generation cannot be used after a flush. No pairs are exposed
 until both decoders drain and the full window has checked out. Confirmed MEL
 skips the pairing and EL decode path.
 
+## Restart with an independently verified reference
+
+The [drift control](../fel_pair_matrix/README.md#results-on-real-decoders)
+loses a base picture and later an enhancement picture. Between the losses,
+timestamps alone admit eight wrong pairs. A one-packet delay can persist
+across multiple IDRs, and picture order counts reset at each IDR.
+
+The offline `pair_recover_late_el` control starts at two closed IDRs one AU
+apart. It requires a complete, verified receipt for the same intact group
+from an independent source. It compares the coded pictures in each layer's
+own order, checks the base timeline and the timing inherited by the delayed
+packets, then binds replay to the actual source positions and timestamps.
+The enhancement witness must cover the associated RPU and its effective
+state. A displaced IDR or a similar scene cut cannot supply this witness.
+
+The fixture supplies the reference and uses small identity tokens in place
+of digests. All 96 reconstructed samples match the aligned control. Changing
+a witness, breaking the AU sequence or changing an inherited duration
+invalidates the recovery. This experiment supplies no reference for the
+failed library title. It covers closed groups after the gap and skips the
+undecodable interval.
+
 ## Local controls
 
 Run from the repo root. Use an existing, owned external scratch directory.

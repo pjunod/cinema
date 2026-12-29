@@ -123,6 +123,45 @@ static inline enum pair_result pair_scan(
   return out->result = PAIR_OK;
 }
 
+// A displaced closed group can be replayed against an independently
+// verified intact reference for the same edit. A layer offset, even at two
+// successive IDRs, is insufficient. The reference binds the base timeline
+// and both coded identities in their own submission orders. Here the EL
+// witness includes the RPU that travels with it, including inherited state.
+// The caller must establish those witnesses independently of AU timing.
+static inline enum pair_result pair_recover_late_el(
+    struct pair_receipt *out, const struct pair_receipt *reference,
+    const struct pair_picture *bl, const struct pair_picture *el, size_t count) {
+  *out = (struct pair_receipt){.result = PAIR_INCOMPLETE};
+  if (!reference || reference->result != PAIR_OK || !count ||
+      count > PAIR_LIMIT || count != reference->count)
+    return out->result;
+  for (size_t i = 0; i < count; i++) {
+    const struct pair_picture b = reference->coded[PAIR_BL][i];
+    const struct pair_picture e = reference->coded[PAIR_EL][i];
+    if (bl[i].au == UINT64_MAX || el[i].au != bl[i].au + 1 ||
+        (i && bl[i].au != bl[i - 1].au + 1))
+      return out->result = PAIR_DISCONTINUITY;
+    if (bl[i].closed_idr != (i == 0) || el[i].closed_idr != (i == 0))
+      return out->result = PAIR_ANCHOR;
+    if (!b.witness || !e.witness || bl[i].witness != b.witness ||
+        el[i].witness != e.witness || bl[i].poc != b.poc || el[i].poc != e.poc)
+      return out->result = PAIR_IDENTITY;
+    if (!pair_valid_time(bl[i]) || !pair_valid_time(el[i]) ||
+        !pair_same_time(bl[i].time, b.time) ||
+        (i && !pair_same_time(bl[i].time, el[i - 1].time)))
+      return out->result = PAIR_TIMING;
+  }
+  // Preserve the scan's POC mapping, but recheck the actual source AUs and
+  // inherited timestamps at submission, including the EL lookahead packet.
+  *out = *reference;
+  for (size_t i = 0; i < count; i++) {
+    out->coded[PAIR_BL][i] = bl[i];
+    out->coded[PAIR_EL][i] = el[i];
+  }
+  return PAIR_OK;
+}
+
 // The decoder adapter transports the exact token assigned to an admitted AU.
 // It may see a repaired PTS/duration but cannot mint or recover a lost token.
 struct pair_token {

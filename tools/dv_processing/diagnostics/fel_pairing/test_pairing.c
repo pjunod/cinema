@@ -76,12 +76,11 @@ static void compose_reference(const struct sample *bl, const struct sample *el,
   assert(frc_compose(&p, &b, &e, &out) == NULL);
 }
 
-static void render(const struct fixture *f, uint16_t result[FIXTURE_COUNT][24]) {
-  struct pair_receipt receipt;
+static void render_verified(const struct fixture *f, const struct pair_receipt *receipt,
+                            uint16_t result[FIXTURE_COUNT][24]) {
   struct pair_runtime rt = {0};
   struct pair_submission sent[PAIR_LAYERS][FIXTURE_COUNT];
-  assert(scan(&receipt, f) == PAIR_OK);
-  assert(pair_begin(&rt, &receipt) == PAIR_OK);
+  assert(pair_begin(&rt, receipt) == PAIR_OK);
   for (size_t i = 0; i < FIXTURE_COUNT; i++) {
     assert(pair_submit(&rt, PAIR_BL, f->bl[i], &sent[PAIR_BL][i]) == PAIR_OK);
     assert(pair_same_time(sent[PAIR_BL][i].time, timeline[f->bl[i].poc]));
@@ -106,6 +105,47 @@ static void render(const struct fixture *f, uint16_t result[FIXTURE_COUNT][24]) 
     assert(((const struct sample *)e)->poc == (int)i);
     compose_reference(b, e, result[i]);
   }
+}
+
+static void render(const struct fixture *f, uint16_t result[FIXTURE_COUNT][24]) {
+  struct pair_receipt receipt;
+  assert(scan(&receipt, f) == PAIR_OK);
+  render_verified(f, &receipt, result);
+}
+
+static void test_late_epoch(void) {
+  struct fixture f = fixture_from_order(el_order);
+  struct pair_receipt reference, proof;
+  assert(scan(&reference, &f) == PAIR_OK);
+  uint16_t expected[FIXTURE_COUNT][24], actual[FIXTURE_COUNT][24];
+  render_verified(&f, &reference, expected);
+
+  // The last EL packet shares the next BL epoch's first AU. The scanner
+  // supplies the complete closed group for each layer in its own order.
+  for (size_t i = 0; i < FIXTURE_COUNT; i++) {
+    f.el[i].au++;
+    f.el[i].time = i + 1 < FIXTURE_COUNT ? f.bl[i + 1].time
+                                         : (struct pair_time){window.end, 40};
+  }
+  assert(scan(&proof, &f) == PAIR_ANCHOR);
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT) == PAIR_OK);
+  render_verified(&f, &proof, actual);
+  assert(!memcmp(expected, actual, sizeof(actual)));
+
+  // Reset POC and inherited timestamps survive a substitution from a
+  // different epoch. A changed enhancement or RPU must invalidate the proof.
+  f.el[2].witness++;
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT) == PAIR_IDENTITY);
+  struct pair_runtime rt = {0};
+  assert(pair_begin(&rt, &proof) == PAIR_IDENTITY);
+  closed(&rt);
+  f.el[2].witness--;
+  f.el[2].au++;
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT) == PAIR_DISCONTINUITY);
+  f.el[2].au--;
+  f.el[1].time.duration++;
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT) == PAIR_TIMING);
+  assert(pair_recover_late_el(&proof, NULL, f.bl, f.el, FIXTURE_COUNT) == PAIR_INCOMPLETE);
 }
 
 static void test_reorder_and_pixels(void) {
@@ -406,6 +446,7 @@ static void test_bound(void) {
 
 int main(void) {
   test_reorder_and_pixels();
+  test_late_epoch();
   test_census_control();
   test_scan_refusals();
   test_decode_refusals_and_restart();
