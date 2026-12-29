@@ -137,6 +137,10 @@ class ItemFocusReturnTest {
         val shared = pager()
         library(LibraryPresentation.Rows) { shared }
         compose.onNodeWithText("Alpha 001").assertIsFocused()
+        // The first poster is focusable after one page (five rows). Index 5
+        // belongs to the second page, loaded by the Rows background collector.
+        compose.waitUntil(10_000) { ShadowLooper.idleMainLooper(); shared.state.value.complete }
+        settle()
         compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("Alpha 001")) and hasAnyDescendant(hasText("Blpha 001"))).performScrollToIndex(5)
         openAndReturn("Flpha 003")
     }

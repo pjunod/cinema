@@ -136,6 +136,15 @@ class LiveTvFullscreenFocusTest {
 
     private fun assertInFullscreen() = compose.waitUntil(5_000) { shown("Previous channel") || shown("Next channel") }
 
+    private fun returnToGuidePage() {
+        // The system delivers Back asynchronously. Wait for the first press to
+        // hide the controls before sending the one that leaves full screen.
+        remote.back()
+        compose.waitUntil(5_000) { !shown("Previous channel") && !shown("Next channel") }
+        remote.back()
+        compose.waitUntil(5_000) { shown("Films 0") }
+    }
+
     @Test fun backFromFullScreenReturnsToTheGuideCellLastUsed() {
         watchNews()
         openGuidePage()
@@ -144,9 +153,7 @@ class LiveTvFullscreenFocusTest {
         val left = remote.focused()
         remote.select()
         assertInFullscreen()
-        remote.back()
-        remote.back()
-        compose.waitUntil(5_000) { shown("Films 0") }
+        returnToGuidePage()
         remote.awaitFocus("Back from full screen returns to $left") { it == left }
     }
 
@@ -158,9 +165,7 @@ class LiveTvFullscreenFocusTest {
         rest(buttons("Select · Fullscreen").fetchSemanticsNodes().let { if (it.isEmpty()) compose.onAllNodes(hasClickAction())[pictureIndex()] else buttons("Select · Fullscreen").onFirst() })
         remote.select()
         assertInFullscreen()
-        remote.back()
-        remote.back()
-        compose.waitUntil(5_000) { shown("Films 0") }
+        returnToGuidePage()
         remote.awaitFocus("Back from full screen returns to the programme last used") { it.contains("Films 0") }
     }
 
