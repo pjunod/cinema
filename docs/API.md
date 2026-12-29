@@ -449,7 +449,9 @@ candidate must not attach a saved token, and the answer must carry nothing a
 stranger should not read. The cluster's other ingress origins are therefore
 *not* here — they live behind `GET /api/v1/cluster/ingress` (§19).
 
-Fields: `name`, `version` (bare semver, which is what clients compare), `build`
+Fields: `name` (the configured name; the default `plurx` means nobody chose
+one, so a client must not list or title a server with it: use the announced
+hostname), `version` (bare semver, which is what clients compare), `build`
 (git description), `built_at`, `instance_id`, `node_id`,
 `cluster_advertisement`, `present_nodes` (the replicated
 `cluster.present_nodes` switch, default `false`: whether Plex clients are
