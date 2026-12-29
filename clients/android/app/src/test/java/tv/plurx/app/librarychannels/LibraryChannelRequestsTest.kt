@@ -5,11 +5,15 @@ import androidx.test.core.app.ApplicationProvider
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -17,9 +21,16 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 import tv.plurx.app.data.LibraryChannel
+import tv.plurx.app.data.LibraryChannelDefinition
+import tv.plurx.app.data.LibraryChannelFavourite
+import tv.plurx.app.data.LibraryChannelPreviewRequest
+import tv.plurx.app.data.LibraryChannelRebuild
 import tv.plurx.app.data.LibraryChannelRecipe
+import tv.plurx.app.data.LibraryChannelUpdate
+import tv.plurx.app.data.LibraryChannelVisibility
 import tv.plurx.app.data.Net
 import tv.plurx.app.data.Session
+import tv.plurx.app.data.SubjectPreviewRequest
 
 /** What the server's own channels are asked for, over HTTP, and what is played from the answer. */
 @RunWith(RobolectricTestRunner::class)
@@ -70,5 +81,41 @@ class LibraryChannelRequestsTest {
         while (player.player.currentMediaItem == null && player.state.value.problem == null && System.currentTimeMillis() < until) { ShadowLooper.idleMainLooper(); Thread.sleep(20) }
         assertEquals(null, player.state.value.problem)
         assertEquals("$origin/api/v1/hls/s1/index.m3u8", player.player.currentMediaItem?.localConfiguration?.uri.toString())
+    }
+
+    /**
+     * The recipes are the ones the server's own test reads
+     * (`subject_absence_preserves_intent_without_changing_request_replay_hash`).
+     * It refuses one with a field missing, however ordinary its value; only a
+     * year that is not set may be left out.
+     */
+    @Test fun aRecipeIsSentWithEveryFieldTheServerRequires() = runBlocking {
+        val api = Net.api(origin)
+        val cases = Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("channel-subject-wire.json")).readText()).jsonObject.getValue("cases").jsonArray
+        for (case in cases.map { it.jsonObject.getValue("recipe").jsonObject }.filter { "subject" in it }) {
+            val recipe = Net.json.decodeFromJsonElement(LibraryChannelRecipe.serializer(), case)
+            val accepted = JsonObject(case.filterNot { it.key.startsWith("year_") && it.value == JsonNull })
+            sent.clear()
+            runCatching { api.previewLibraryChannel(LibraryChannelPreviewRequest(recipe)) }
+            runCatching { api.createSubjectPreview(SubjectPreviewRequest(recipe)) }
+            runCatching { api.createLibraryChannel(LibraryChannelDefinition(name = "n", description = "", visibility = LibraryChannelVisibility.personal, enabled = false, recipe = recipe)) }
+            runCatching { api.updateLibraryChannel("a", LibraryChannelUpdate(expected_revision = 0, name = "n", description = "", visibility = LibraryChannelVisibility.personal, enabled = false, recipe = recipe)) }
+            assertEquals(setOf("POST /preview", "POST /subject-previews", "POST ", "PUT /a"), sent.keys.toSet())
+            sent.forEach { (call, body) -> assertEquals(call, accepted, body["recipe"]) }
+            assertTrue(sent.getValue("POST /subject-previews").containsKey("request_id"))
+            assertTrue(sent.getValue("POST ").keys.containsAll(listOf("request_id", "name", "enabled", "visibility", "description")))
+            assertTrue(sent.getValue("PUT /a").keys.containsAll(listOf("expected_revision", "request_id", "name", "enabled")))
+        }
+    }
+
+    /** The other changes a channel is sent, each with what the server does not fill in itself. */
+    @Test fun aFavoriteAndAScheduleChangeAreSentWhole() = runBlocking {
+        val api = Net.api(origin)
+        runCatching { api.setLibraryChannelFavourite("a", LibraryChannelFavourite(false)) }
+        assertEquals(setOf("favourite"), sent.getValue("PUT /a/favourite").keys)
+        for (activation in listOf("next_programme", "next_rotation")) {
+            runCatching { api.rebuildLibraryChannel("a", LibraryChannelRebuild(0, activation = activation)) }
+            assertTrue(sent.getValue("POST /a/rebuild").keys.containsAll(listOf("expected_revision", "request_id", "activation")))
+        }
     }
 }
