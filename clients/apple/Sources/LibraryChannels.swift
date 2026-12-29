@@ -383,10 +383,10 @@ final class LibraryChannelPlayerController: ObservableObject {
         self.model = model
         if profileOrigin != model.origin || api == nil {
             await stop()
-            api = model.requireAPI()
             profileOrigin = model.origin
             playbackId = UUID().uuidString
         }
+        api = model.requireAPI()
         await refresh()
     }
 

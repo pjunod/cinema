@@ -312,3 +312,21 @@ source = "clients/android/app/src/main/java/tv/plurx/app/ui/LibrariesOverview.kt
 source_anchor = "if (card.shared != null) CountLine(card, MaterialTheme.typography.labelMedium, stacked = true)"
 test = "clients/android/app/src/test/java/tv/plurx/app/ui/EncoreSharedLibrariesTest.kt"
 test_anchor = "fun aTelevisionsCardPutsItsServerUnderItsCount()"
+
+# Resume on Home, then Back before a slow server answered: the title started playing the next time it was opened.
+[[fixes]]
+id = "android.encore-shared-start-left-behind"
+commits = ["a0c9295b146dd48955931036c95b69c61844a9bf"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedDetailScreen.kt"
+source_anchor = "onDispose { if (activity?.isChangingConfigurations != true) vm.dropSharedStart(itemId) }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SharedTitlePageTest.kt"
+test_anchor = "fun aStartLeftBeforeThePageLoadedDoesNotStartLater()"
+
+# After a second failed start, Try again went back to where the last start began and lost the viewer's place.
+[[fixes]]
+id = "apple.encore-shared-place-through-failed-retry"
+commits = ["b6d44e9704c94d014d2ad103b38b8d69d01a2046"]
+source = "clients/apple/Sources/EncoreSharedPlayer.swift"
+source_anchor = "if EncoreSharedStall.clockIsThePlace(starved: starved, retrying: retrying, attached: controller.playback != nil) {"
+test = "clients/apple/Tests/EncorePlayerLiveTests.swift"
+test_anchor = "func testTheKeptPlaceIsNotReadFromAPlayerThatHoldsNothing()"
