@@ -1,5 +1,7 @@
 package tv.plurx.app.ui
 
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasText
 import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.mutableStateOf
@@ -77,6 +79,15 @@ class EncoreSharedLibrariesTest {
         assertTrue(rig.shows("Paper Lanterns"))
         rig.press(Key.DirectionCenter)
         assertEquals(listOf("Films"), opened)
+    }
+
+    /** A television's card is too narrow for both on one line, and no line ends in a dot. */
+    @Test fun aTelevisionsCardPutsItsServerUnderItsCount() {
+        page(touch = false)
+        val count = compose.onNode(hasText("312 movies"), useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        val from = compose.onNode(hasText("From Juniper"), useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
+        assertTrue("$from is under $count", from.top >= count.bottom)
+        compose.onAllNodes(hasText("312 movies ·"), useUnmergedTree = true).assertCountEquals(0)
     }
 
     @Test fun anOfflineServersCardStaysAndTriesAgain() {
