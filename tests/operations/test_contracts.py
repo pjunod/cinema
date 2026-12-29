@@ -6106,6 +6106,8 @@ assert.equal(context.ACT_TIMER, null);
                         bootstrap = block.split("actions/checkout@", 1)[0]
                         self.assertIn("nodejs", bootstrap)
                         self.assertIn("node --version", bootstrap)
+                        self.assertIn("rustup", bootstrap)
+                        self.assertIn("rustup toolchain install --profile minimal --no-self-update", block)
                         self.assertIn("ffmpeg::tests::nightly_runner_has_ffmpeg_readrate", block)
                         self.assertIn("-- --exact --ignored --nocapture", block)
                     if (relative, name) in outside:
