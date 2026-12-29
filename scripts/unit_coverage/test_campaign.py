@@ -212,6 +212,35 @@ class CollectorGuards(unittest.TestCase):
         self.assertFalse((collector.output / 'cov.json').exists())
         self.assertFalse((collector.output / 'receipt.json').exists())
 
+    def test_sharing_failure_names_only_selected_cases_and_keeps_exit_status(self):
+        collector = object.__new__(campaign.Campaign)
+        collector.args = argparse.Namespace(qualification=True)
+        collector.env = {'PLURX_SHARING_FIXTURE_IP': '100.127.250.2'}
+        collector.output = self.directory
+        (self.directory / 'logs').mkdir()
+        collector.records = []
+        collector.root = self.root
+
+        def run(*args, stdout, **kwargs):
+            stdout.write('test sharing::resume ... FAILED\n'
+                         'test unrelated ... FAILED\nprivate fixture detail\n')
+            return subprocess.CompletedProcess(args, 101)
+
+        with patch.dict(campaign.os.environ, collector.env), \
+             patch.object(campaign.socket, 'socket'), \
+             patch.object(collector, 'verify_normal_bins'), \
+             patch.object(collector, 'test_env', return_value={'plurxd-http': '.'}), \
+             patch.object(collector, 'artifact', return_value='plurxd_http'), \
+             patch.object(collector, 'names', return_value={'sharing::resume', 'sharing::browse'}), \
+             patch.object(campaign.subprocess, 'run', side_effect=run):
+            with self.assertRaises(RuntimeError) as error:
+                collector.sharing({}, {})
+        self.assertIn('sharing-plurxd exited 101: sharing::resume', str(error.exception))
+        self.assertNotIn('unrelated', str(error.exception))
+        self.assertNotIn('private fixture detail', str(error.exception))
+        self.assertEqual(collector.records[-1]['exit_status'], 101)
+        self.assertFalse((collector.output / 'receipt.json').exists())
+
     def test_only_qualification_leaves_the_daemon_restart_test_to_its_vm(self):
         for qualification, expected in ((True, ['plurxd_http']),
                                         (False, ['plurxd_http', 'sharing_daemon_restart'])):
