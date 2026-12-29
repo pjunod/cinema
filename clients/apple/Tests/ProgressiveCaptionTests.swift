@@ -467,7 +467,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         fixture.offeredRoute = "text"
         fixture.completeOperation = true
         await configure()
-        owner.waitForAIPoll = { try await Task.sleep(for: .milliseconds(10)) }
+        owner.waitForAIPoll = { _ in try await Task.sleep(for: .milliseconds(10)) }
         var attempts = 0
         XCTAssertTrue(owner.requestAI { id, index in
             XCTAssertEqual(id, self.fixture.asset)
@@ -512,6 +512,14 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [stored, original]), 0)
         XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered], exact: true))
         XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered, stored], exact: true), 2)
+    }
+
+    func testAViewerWaitingForTheFirstCaptionPollsEverySecond() {
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 0, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 600_000, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 640_000, position: 600_000), .seconds(2))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: 620_000, readyToMs: 640_000, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: false, readyFromMs: nil, readyToMs: 0, position: 600_000), .seconds(2))
     }
 
     func testDownloadRouteHandsOffWithoutStartingAViewerLoop() async throws {
@@ -1035,7 +1043,7 @@ final class ProgressiveCaptionTests: XCTestCase {
                 """.utf8))
             }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) })
         let captions = controller.progressiveCaptions
-        captions.waitForAIPoll = { try await Task.sleep(for: .milliseconds(10)) }
+        captions.waitForAIPoll = { _ in try await Task.sleep(for: .milliseconds(10)) }
         captionOwners.append(captions)
         let injected = try XCTUnwrap(transport)
         let model = AppModel(startServices: false, makeAPI: { _ in
