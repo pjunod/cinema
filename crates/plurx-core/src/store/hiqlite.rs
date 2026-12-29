@@ -8133,7 +8133,7 @@ impl HiqliteAuthStore {
             guard,
             params!(marker, rows[0].protocol_min, rows[0].protocol_max, before),
         )];
-        statements.extend(plan.into_iter().map(|sql| (sql, params!())));
+        statements.extend(plan.iter().cloned().map(|sql| (sql, params!())));
         statements.push((post, params!(expected.clone())));
         if fail_before_stamp {
             statements.push((
@@ -8168,15 +8168,9 @@ impl HiqliteAuthStore {
         let Some(failure) = failure else {
             return Ok(());
         };
-        // A concurrently accepted identical bridge is success only when BOTH
-        // its final marker and exact schema are durable. Preserve the original
-        // transaction error for all other outcomes, including failed rereads.
+        // Preserve the original transaction failure if the reread or proof fails.
         if let Ok(current) = self.read_lineage_snapshot().await {
-            if current.compatibility.schema_version == BRIDGED_LINEAGE_SCHEMA_VERSION
-                && current.compatibility.protocol_min == rows[0].protocol_min
-                && current.compatibility.protocol_max == rows[0].protocol_max
-                && current.fingerprint == expected
-            {
+            if current.confirms_bridge(&rows[0], &expected, &objects, &plan) {
                 return Ok(());
             }
         }
@@ -11293,6 +11287,34 @@ struct LineageSnapshot {
     compatibility: CompatibilityRow,
     objects: Vec<super::schema_lineage::SchemaObject>,
     fingerprint: String,
+}
+
+impl LineageSnapshot {
+    fn confirms_bridge(
+        &self,
+        previous: &CompatibilityRow,
+        expected: &str,
+        objects: &[super::schema_lineage::SchemaObject],
+        plan: &[String],
+    ) -> bool {
+        // The winner can leave v73 before the losing caller rereads. The
+        // intervening migrations leave the bridge witnesses unchanged.
+        let version = self.compatibility.schema_version;
+        if !(BRIDGED_LINEAGE_SCHEMA_VERSION..=AUTH_SCHEMA_VERSION).contains(&version)
+            || self.compatibility.protocol_min != previous.protocol_min
+            || self.compatibility.protocol_max != previous.protocol_max
+        {
+            return false;
+        }
+        if self.fingerprint == expected {
+            return true;
+        }
+        // Only the current-schema installer can extend the witnessed tables.
+        // Derive the exact installed spelling from our own verified plan.
+        matches!(version, AUTH_SCHEMA_BASELINE_VERSION | AUTH_SCHEMA_VERSION)
+            && super::schema_lineage::installed_bridge_fingerprint(objects, plan)
+                .is_ok_and(|installed| self.fingerprint == installed)
+    }
 }
 
 impl From<&mut Row<'_>> for LineageReadRow {
