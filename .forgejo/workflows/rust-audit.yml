@@ -46,7 +46,7 @@ jobs:
             --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
             --output "$dir/cargo-audit.tgz" \
             "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION.tgz"
-          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --status
+          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --strict
           tar -xzf "$dir/cargo-audit.tgz" -C "$dir" --strip-components=1
           rm -- "$dir/cargo-audit.tgz"
           "$dir/cargo-audit" audit --version | grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"
@@ -113,7 +113,7 @@ jobs:
             --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
             --output "$dir/cargo-audit.tgz" \
             "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION.tgz"
-          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --status
+          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --strict
           tar -xzf "$dir/cargo-audit.tgz" -C "$dir" --strip-components=1
           rm -- "$dir/cargo-audit.tgz"
           "$dir/cargo-audit" audit --version | grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"
@@ -124,9 +124,10 @@ jobs:
         with:
           token: ${{ secrets.FORGEJO_TOKEN }}
           working-directory: fuzz
+      # From the root: inside `fuzz`, rustup would first download the nightly
+      # that `fuzz/rust-toolchain.toml` pins, just to start cargo-audit.
       - name: Audit the fuzz lockfile
-        working-directory: fuzz
-        run: cargo audit
+        run: cargo audit --file fuzz/Cargo.lock
       - name: Restore persistent runner workspace ownership
         if: always()
         run: |
@@ -163,7 +164,7 @@ jobs:
             --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
             --output "$dir/cargo-audit.tgz" \
             "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION.tgz"
-          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --status
+          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --strict
           tar -xzf "$dir/cargo-audit.tgz" -C "$dir" --strip-components=1
           rm -- "$dir/cargo-audit.tgz"
           "$dir/cargo-audit" audit --version | grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"

@@ -5347,7 +5347,12 @@ assert.equal(context.ACT_TIMER, null);
                 )[0]
                 self.assertIn("continue-on-error: true", reporter)
         self.assertIn("run: cargo audit", jobs["workspace"])
-        self.assertIn("run: cargo audit", jobs["fuzz"])
+        self.assertIn("run: cargo audit --file fuzz/Cargo.lock\n", jobs["fuzz"])
+        # Inside `fuzz`, rustup would download that directory's nightly.
+        self.assertNotRegex(
+            jobs["fuzz"].split("- name: Audit the fuzz lockfile", 1)[1].split("\n      -", 1)[0],
+            r"working-directory:",
+        )
         self.assertIn(
             "run: cargo audit --file target/rust-audit/Cargo.lock", scheduled
         )
@@ -5379,8 +5384,13 @@ assert.equal(context.ACT_TIMER, null);
                 )
                 self.assertLess(
                     body.index('"$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" '
-                               "| sha256sum --check --status"),
+                               "| sha256sum --check --strict"),
                     body.index("tar -xzf"),
+                )
+                self.assertIn(
+                    '"$dir/cargo-audit" audit --version '
+                    '| grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"',
+                    body,
                 )
                 self.assertIn('echo "$dir" >> "$GITHUB_PATH"', body)
 
