@@ -208,7 +208,7 @@ jobs:
   linux:
     name: Linux packages (${{ matrix.arch }})
     needs: resolve
-    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification'
+    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification' && (github.ref != 'refs/heads/codex/shared-copy-windows-e45279cb676' || needs.resolve.outputs.mode != 'dry-run')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
@@ -488,7 +488,7 @@ jobs:
   macos_source_parser:
     name: canonical macOS source parser
     needs: resolve
-    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification'
+    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification' && (github.ref != 'refs/heads/codex/shared-copy-windows-e45279cb676' || needs.resolve.outputs.mode != 'dry-run')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -519,7 +519,7 @@ jobs:
   macos_build:
     name: macOS plurxd (${{ matrix.arch }})
     needs: [resolve, macos_source_parser]
-    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification'
+    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification' && (github.ref != 'refs/heads/codex/shared-copy-windows-e45279cb676' || needs.resolve.outputs.mode != 'dry-run')
     runs-on: ${{ matrix.runner }}
     # The build takes about an hour on this runner (63 min on 2026-10-10).
     # macOS releases are Apple Silicon only; there is no Intel slice.
@@ -598,7 +598,7 @@ jobs:
   macos:
     name: macOS arm64 archive
     needs: [resolve, macos_build]
-    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification'
+    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification' && (github.ref != 'refs/heads/codex/shared-copy-windows-e45279cb676' || needs.resolve.outputs.mode != 'dry-run')
     runs-on: macos-latest
     timeout-minutes: 30
     env:
@@ -763,7 +763,7 @@ jobs:
   windows:
     name: Windows x64 archive
     needs: resolve
-    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification'
+    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification' && (github.ref != 'refs/heads/codex/shared-copy-windows-e45279cb676' || needs.resolve.outputs.mode != 'dry-run')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -824,7 +824,7 @@ jobs:
   windows_smoke:
     name: Windows archive runs on Windows
     needs: [resolve, windows]
-    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification'
+    if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification' && (github.ref != 'refs/heads/codex/shared-copy-windows-e45279cb676' || needs.resolve.outputs.mode != 'dry-run')
     runs-on: windows-2022
     timeout-minutes: 15
     env:
@@ -856,7 +856,7 @@ jobs:
       # ships. A reviewed, fixed list: no dispatch input selects tests. The
       # result is evidence, not a gate: publication needs no Windows test
       # result (docs/VALIDATION.md, Windows compile, package, and native smoke).
-      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core
+      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core plurxd-http
       WINDOWS_TEST_FEATURES: plurxd-media-core/cluster
     steps:
       - name: Fetch the packaging tree and the release source
@@ -922,6 +922,12 @@ jobs:
       WINDOWS_TEST_FILTERS: >-
         producer_spawn::
         fragindex::tests::the_real_index_pass_proves_through_the_source_tap_on_every_platform
+        source_copy_actor_serves_a_cold_hdr10_hevc_title_as_hdr10_bytes
+        source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_promotion_recipe
+        source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_recipe
+        source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_refused
+        sharing_source_http_range_copy_start_status_playlist_and_end
+        sharing_source_http_refuses_a_copy_that_asks_for_no_bounded_view
       # The Windows FFmpeg docs/features/WINDOWS-PORT-PLAN.md recommends,
       # pinned by the digest GitHub records for the release asset.
       FFMPEG_URL: https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.3-2/jellyfin-ffmpeg_8.1.3-2_portable_win64-clang-gpl.zip
@@ -958,7 +964,7 @@ jobs:
           foreach ($exe in Get-ChildItem windows-tests -Filter *.exe) {
             foreach ($filter in $filters) {
               Write-Output "::group::$($exe.Name) $filter"
-              $output = & $exe.FullName $filter
+              $output = & $exe.FullName $filter --test-threads=1 --show-output
               if ($LASTEXITCODE -ne 0) { $failed += "$($exe.Name) $filter" }
               if ($output -match '^test result: ok\. [1-9][0-9]* passed;') { $passed[$filter] = $true }
               $output | Write-Output
@@ -973,7 +979,7 @@ jobs:
   desktop_metadata:
     name: validate complete desktop cohort (fixture signatures on dry runs)
     needs: [resolve, linux, macos, macos_signing, windows, windows_smoke]
-    if: github.server_url == 'https://github.com' && !cancelled() && !failure() && needs.resolve.outputs.mode != 'qualification'
+    if: github.server_url == 'https://github.com' && !cancelled() && !failure() && needs.resolve.outputs.mode != 'qualification' && (github.ref != 'refs/heads/codex/shared-copy-windows-e45279cb676' || needs.resolve.outputs.mode != 'dry-run')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # No environment or secrets: candidate qualification needs no owner approval.

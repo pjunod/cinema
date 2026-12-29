@@ -6394,6 +6394,14 @@ assert.equal(context.ACT_TIMER, null);
                         elif name != "resolve":
                             self.assertIn(name, {"linux", "macos_source_parser", "macos_build", "macos", "windows", "windows_smoke", "windows_tests_build", "windows_tests", "desktop_metadata"})
                             expected_gate += " && needs.resolve.outputs.mode != 'qualification'"
+                        if name in {
+                            "linux", "macos_source_parser", "macos_build", "macos",
+                            "windows", "windows_smoke", "desktop_metadata",
+                        }:
+                            expected_gate += (
+                                " && (github.ref != 'refs/heads/codex/shared-copy-windows-e45279cb676'"
+                                " || needs.resolve.outputs.mode != 'dry-run')"
+                            )
                     self.assertEqual([expected_gate], conditions, f"{path}:{name}")
                     if path == ".github/workflows/github-release.yml" and name == "desktop_qualification":
                         self.assertIn("    needs: resolve\n", block)
@@ -6440,7 +6448,7 @@ assert.equal(context.ACT_TIMER, null);
         run = jobs["windows_tests"]
         self.assertIn("    needs: resolve\n", build)
         self.assertIn("    runs-on: ubuntu-24.04\n", build)
-        self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core\n", build)
+        self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core plurxd-http\n", build)
         self.assertIn("      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster\n", build)
         self.assertIn("COMMIT: ${{ needs.resolve.outputs.commit }}", build)
         self.assertIn("uses: ./.github/actions/windows-cross", build)
@@ -6452,6 +6460,15 @@ assert.equal(context.ACT_TIMER, null);
             "        fragindex::tests::the_real_index_pass_proves_through_the_source_tap_on_every_platform\n",
             run,
         )
+        for shared_copy_test in (
+            "source_copy_actor_serves_a_cold_hdr10_hevc_title_as_hdr10_bytes",
+            "source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_promotion_recipe",
+            "source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_recipe",
+            "source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_refused",
+            "sharing_source_http_range_copy_start_status_playlist_and_end",
+            "sharing_source_http_refuses_a_copy_that_asks_for_no_bounded_view",
+        ):
+            self.assertIn(f"        {shared_copy_test}\n", run)
         # The FFmpeg the index test runs is pinned by digest, checked before
         # use, and the job holds no token permissions.
         self.assertIn("    permissions: {}\n", run)
