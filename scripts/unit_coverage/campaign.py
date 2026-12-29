@@ -38,7 +38,7 @@ QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmen
 QUALIFIED_ELSEWHERE = {'store_contract', 'schema_lineage_upgrade', 'cluster_activation', 'cluster_activity'}
 # Sharing sends a container's egress through its own node, so this daemon test
 # cannot pass in the campaign's Docker container. sharing-restart-native.yml
-# runs it in a VM, and the coverage report requires that run at the same commit.
+# runs it in a VM on its own. It adds no coverage data, so coverage does not wait for it.
 QUALIFIED_NATIVELY = {'sharing_daemon_restart'}
 HERE = Path(__file__).resolve().parent
 AUGMENTED = (
