@@ -3413,6 +3413,197 @@ async fn activity_later_runs_request_failures_and_continuations_agree() {
     .await;
 }
 
+/// An administrator's retry of an index build is a forced generation, whose
+/// key is its own, so it never repeats the failed build's. Once its request
+/// has a job, that job is still the failed build's later run: live it is the
+/// retry, failed it is the one failure counted. A build of the same file for
+/// another pipeline is other work.
+#[tokio::test]
+async fn a_forced_index_build_is_the_later_run_of_the_failed_one() {
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "forced-later-run").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let source = "a".repeat(64);
+        let build = |request: Option<plurx_core::store::AnalysisRequest>, digest: &str, at| {
+            let pipeline = digest.repeat(64);
+            let cache_key = match &request {
+                Some(request) => plurx_core::store::cluster_fragment_index_generation_key(
+                    file.id,
+                    file.size,
+                    file.mtime,
+                    &source,
+                    &pipeline,
+                    &request.requested_generation,
+                ),
+                None => plurx_core::store::cluster_fragment_index_key(
+                    file.id, file.size, file.mtime, &source, &pipeline,
+                ),
+            }
+            .expect("key");
+            let forced = request.is_some();
+            EnqueueFragmentJob {
+                job: plurx_core::store::NewClusterFragmentIndexJob {
+                    cache_key,
+                    file_id: file.id,
+                    source_size: file.size,
+                    source_mtime: file.mtime,
+                    source_sha256: source.clone(),
+                    pipeline_sha256: pipeline,
+                    priority: if forced { "forced" } else { "normal" }.into(),
+                    trigger: if forced { "admin" } else { "background" }.into(),
+                    target_node_id: "node-a".into(),
+                    not_before_ms: at,
+                    created_at_ms: at,
+                },
+                analysis_request: request,
+                repair: false,
+                now_ms: at,
+            }
+        };
+        let forced = |id: &str, at: i64| {
+            let store = store.clone();
+            let request = plurx_core::store::NewAnalysisRequest {
+                request_id: id.into(),
+                file_id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: "engine".into(),
+                video_identity: "video".into(),
+                requested_generation: id.into(),
+                priority: "forced".into(),
+                trigger: "admin".into(),
+                force_rebuild: true,
+                target_node_id: "node-a".into(),
+                not_before_ms: at,
+                created_at_ms: at,
+            };
+            async move {
+                store
+                    .enqueue_analysis_request(&request)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: request: {error}"));
+                let claimed = store
+                    .claim_analysis_request("node-a", at, at + 1_000)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: the request is claimable"));
+                assert_eq!(claimed.request_id, request.request_id, "{backend}");
+                claimed
+            }
+        };
+        let admit = |input: EnqueueFragmentJob| {
+            let store = store.clone();
+            async move {
+                let outcome = store
+                    .enqueue_fragment_job(input)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: admit: {error}"));
+                let EnqueueOutcome::Accepted { job_id, .. } = outcome else {
+                    panic!("{backend}: not accepted: {outcome:?}")
+                };
+                job_id
+            }
+        };
+        let fail = |job_id: String, now_ms: i64| {
+            let store = store.clone();
+            async move {
+                let ClaimOutcome::Claimed { job } = store
+                    .claim_job(ClaimJob {
+                        job_id,
+                        expected_revision: 0,
+                        node_id: "node-a".into(),
+                        boot_id: uuid::Uuid::new_v4().to_string(),
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind: JobKind::FragmentIndexBuild,
+                        payload_version: 1,
+                        now_ms,
+                        dispatched_at_ms: now_ms,
+                    })
+                    .await
+                    .expect("claim the build")
+                else {
+                    panic!("{backend}: build not claimed")
+                };
+                assert!(
+                    store
+                        .fail_fragment_job(FragmentJobFailure {
+                            token: job.token.expect("token"),
+                            code:
+                                plurx_core::content_analysis::IndexFailureCode::IndexProcessFailed,
+                            transient_allowlisted: false,
+                            diagnostic: Default::default(),
+                            now_ms: now_ms + 1,
+                        })
+                        .await
+                        .expect("fail the build"),
+                    "{backend}"
+                );
+            }
+        };
+        let causes = |now_ms: i64| {
+            let store = store.clone();
+            async move {
+                let observation = store.job_overview(now_ms, None).await.expect("overview");
+                observation
+                    .causes
+                    .iter()
+                    .filter(|cause| cause.kind == "fragment_index_build")
+                    .map(|cause| (cause.count, cause.retry_pending, cause.retrying))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let original = admit(build(None, "b", 1_000)).await;
+        fail(original.clone(), 1_001).await;
+        let other = admit(build(None, "c", 1_010)).await;
+        assert_eq!(
+            store.latest_job_run(&original).await.expect("later run"),
+            None,
+            "{backend}: another pipeline's build is other work"
+        );
+        fail(other, 1_011).await;
+        assert_eq!(causes(1_020).await, vec![(2, 2, 0)], "{backend}");
+
+        let request = forced("again", 2_000).await;
+        let retry = admit(build(Some(request), "b", 2_001)).await;
+        let run = store
+            .latest_job_run(&original)
+            .await
+            .expect("later run")
+            .unwrap_or_else(|| panic!("{backend}: the forced build is a later run"));
+        assert_eq!(
+            (run.job_id.as_deref(), run.live()),
+            (Some(retry.as_str()), true),
+            "{backend}: {run:?}"
+        );
+        assert_eq!(
+            causes(2_002).await,
+            vec![(2, 1, 1)],
+            "{backend}: the failure being retried offers no second retry"
+        );
+
+        fail(retry.clone(), 2_003).await;
+        assert_eq!(
+            causes(2_010).await,
+            vec![(2, 2, 0)],
+            "{backend}: the work that failed again is counted once"
+        );
+        let run = store
+            .latest_job_run(&original)
+            .await
+            .expect("later run")
+            .expect("the forced build");
+        assert_eq!(run.job_id.as_deref(), Some(retry.as_str()), "{backend}");
+        assert_eq!(
+            store.latest_job_run(&retry).await.expect("later run"),
+            None,
+            "{backend}: the older build is not the newer one's retry"
+        );
+    })
+    .await;
+}
+
 /// The self-install pass keys each model operation by the worker boot and its
 /// count of failures, so the operation that replaces a failed one never
 /// repeats its key. A newer operation for the same node and model is still

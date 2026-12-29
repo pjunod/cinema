@@ -36,6 +36,7 @@ BUILD = (
 
 RESTARTS = "adaptive_resources::runtime::operations::copy_vod::container_restart_tests::"
 DIRECT = "adaptive_resources::runtime::direct_source::tests::"
+SETTLES = "adaptive_resources::runtime::operations::copy_vod::restart_tests::"
 LEAVES = "process::containment::linux::tests::"
 
 NAMESPACE_TESTS = (
@@ -47,6 +48,7 @@ NAMESPACE_TESTS = (
     RESTARTS + "a_copy_that_stays_held_keeps_its_reduced_charge_after_a_second_kill",
     RESTARTS + "a_removal_or_commit_that_fails_holds_the_job_until_the_next_start",
     RESTARTS + "an_unproven_end_or_another_identity_keeps_the_output_and_its_charge",
+    SETTLES + "copy_stopped_before_settlement_is_settled_in_a_new_pid_namespace",
 )
 # The first one counts the cgroups that the others can leave behind on a failure.
 CONTAINED_TESTS = (

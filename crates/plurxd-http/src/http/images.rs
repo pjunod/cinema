@@ -1965,7 +1965,10 @@ fn peer_auth_from_headers(headers: &HeaderMap) -> Option<ArtworkPeerAuth> {
     })
 }
 
-fn peer_artwork_url(peer: &str, filename: &str) -> Option<reqwest::Url> {
+/// The path prefix [`peer_artwork_url`] asks under, before the one name.
+pub(super) const PEER_PATH_PREFIX: &str = "/api/v1/cluster/artwork/";
+
+pub(super) fn peer_artwork_url(peer: &str, filename: &str) -> Option<reqwest::Url> {
     let mut url = reqwest::Url::parse(peer).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;

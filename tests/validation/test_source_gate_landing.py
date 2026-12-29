@@ -1,5 +1,6 @@
 """A green commit-status string cannot supply authenticated manual landing."""
 import copy
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -26,6 +27,29 @@ class SourceGateLandingTests(unittest.TestCase):
         with self.assertRaises(landing.LandRefused):
             landing.require_green(forge, 42, 'a' * 40, 'waiver', output.append,
                                   source_gate_run=10, root=Path('.'), main='b' * 40)
+
+    def test_landing_reads_only_the_landing_branch(self):
+        head, main = 'a' * 40, 'b' * 40
+        repo = {'id': 1, 'owner': {'id': 3}, 'full_name': 'owner/repo'}
+        event = {'ref': 'refs/heads/codex/work', 'inputs': {
+            'promotion_pr': '42', 'promotion_head_sha': head, 'promotion_base_sha': main}}
+        documents = {'': repo, '/pulls/42': {'head': {'ref': 'codex/work'}, 'body': ''},
+                     '/actions/runs/10': {'id': 10, 'workflow_id': 'ci.yml', 'status': 'success', 'repository': repo,
+                                          'trigger_event': 'workflow_dispatch', 'commit_sha': head,
+                                          'prettyref': 'codex/work', 'event_payload': json.dumps(event)},
+                     '/branches/main': {'name': 'main', 'commit': {'id': main}},
+                     '/branches/codex%2Fwork': {'name': 'codex/work', 'commit': {'id': head}}}
+        api = Mock()
+        api.get.side_effect = lambda path: documents[path]
+        api.pages.side_effect = r.ReceiptError('Evidence pagination limit reached')
+        passed = RuntimeError('the branch check passed')
+        with patch.object(source.retention, 'git_bytes', side_effect=passed):
+            with self.assertRaises(RuntimeError) as caught:
+                source.verify(api, 42, head, main, '.', 10)
+            self.assertIs(caught.exception, passed)
+            documents['/branches/codex%2Fwork']['commit']['id'] = 'e' * 40
+            with self.assertRaisesRegex(r.ReceiptError, 'main or branch moved'):
+                source.verify(api, 42, head, main, '.', 10)
 
     def test_missing_artifact_or_required_surface_refuses_manual_success(self):
         api = Mock()

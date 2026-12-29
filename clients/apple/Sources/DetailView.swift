@@ -2792,9 +2792,7 @@ struct DetailView: View {
 
     private static func preferredAudioTrack(_ file: MediaFile) -> AudioTrack? {
         let tracks = file.audioStreams ?? []
-        return tracks.first(where: {
-            $0.title?.localizedCaseInsensitiveContains("atmos") == true
-        }) ?? tracks.first(where: { $0.default }) ?? tracks.first
+        return tracks.first(where: { $0.objectAudioName != nil }) ?? tracks.first(where: { $0.default }) ?? tracks.first
     }
 
     static func itemMetadataBadges(

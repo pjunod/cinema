@@ -922,6 +922,10 @@ Three PRs, each shippable alone, each with its own review:
 
 - **Making the extraction itself faster.** It is an array read at line rate.
   Any design that claims to speed it up is wrong about what it is doing.
+  *Superseded 2026-12-27:* true of a demux, but a Matroska file indexes its
+  subtitle blocks, so the burn now reads those
+  ([SUBTITLE-CUE-INDEX-RCA.md](SUBTITLE-CUE-INDEX-RCA.md)) and demuxes only a
+  file without a usable index.
 - **Windowed extraction for the burn path.** The module's own measurement says
   a window past the midpoint costs as much as the whole track, and a burn needs
   the whole timeline anyway.

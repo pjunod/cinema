@@ -384,11 +384,28 @@ local function enhancement_state(view)
     return active,details,sorted
 end
 local CHANNELS={[8]='7.1',[7]='6.1',[6]='5.1',[2]='2.0',[1]='Mono'}
+-- Object audio of the playing track by the server's probe fact, never by its
+-- title: of the delivered track in a session, of the same-numbered file track
+-- in a direct play, and nothing when the two lists do not match.
+local function playing_objects(view)
+    local facts=table_of(view.facts.audio)
+    if type(facts.playing)=='string' then return facts.playing end
+    local at,count=nil,0
+    for _,track in ipairs(table_of(prop('track-list'))) do
+        if type(track)=='table' and track.type=='audio' and not track.external then
+            count=count+1
+            if track.selected then at=count end
+        end
+    end
+    local objects=table_of(facts.objects)
+    return at and count==#objects and type(objects[at])=='string' and objects[at] or ''
+end
 -- dynamic-range.js playbackAudioChip, on the track mpv is playing.
-local function audio_pill(track)
+local function audio_pill(track,objects)
     if not track then return nil end
     local codec,mark=clean(track.codec):lower(),nil
-    if clean(track.title):lower():find('atmos',1,true) then mark='ATMOS'
+    if objects=='Dolby Atmos' then mark='ATMOS'
+    elseif objects~='' then mark=clean(objects)
     elseif codec=='eac3' or codec=='e-ac-3' then mark='DD+'
     elseif codec=='ac3' or codec=='ac-3' then mark='DD'
     elseif codec=='truehd' then mark='TRUEHD'
@@ -411,7 +428,7 @@ local function quality_pills(view)
     if range then range.rank=1; pills[#pills+1]=range end
     for _,label in ipairs(badge_labels((enhancement_state(view)),view)) do pills[#pills+1]={text=label,colour=PILL.enh,rank=2} end
     if view.pending then pills[#pills+1]={text=view.pending.label,colour=PILL.enh,rank=2} end
-    local audio=audio_pill(view.audio)
+    local audio=audio_pill(view.audio,playing_objects(view))
     if audio then audio.rank=4; pills[#pills+1]=audio end
     return pills
 end
@@ -511,6 +528,14 @@ local function playback_info()
     row('Renderer',joined(observed(prop('current-vo')),observed(prop('current-gpu-context'))))
     local hw=observed(prop('hwdec-current'))
     row('Decoder',hw=='no' and 'Software (mpv)' or hw)
+    -- The server's answer for this session: copied or converted, and why.
+    local sound=table_of(view.facts.audio)
+    if type(sound.delivered)=='string' then
+        row('Delivered audio',clean(sound.delivered))
+        if type(sound.reason)=='string' then
+            for _,line in ipairs(wrapped(clean(sound.reason),columns)) do r[#r+1]={text=line} end
+        end
+    end
     row('Decoded audio',audio_format(table_prop('audio-params')))
     heading('Output')
     local state

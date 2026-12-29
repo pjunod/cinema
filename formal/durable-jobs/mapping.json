@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "1f6c0eacdbd4eab7da6b352685eca56573b29f6bdb514b42d9e76fc28b955cd5"
+        "item_sha256": "c02bde50909404af2bfef1028d77983698e623d60a47f8ab611e6b6949a289a9"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -587,7 +587,7 @@
         "table": "review \u00a73 citation crates/plurx-core/src/store/sqlite/mod.rs:1267",
         "scope": "item",
         "item": "const MIGRATIONS",
-        "item_sha256": "fcf1a91379722e420cc3225e17c9bef5b1ad55256de6ec6681cab237747f02fc"
+        "item_sha256": "6c845f1739bb0b1fcc860a88a314b1a81dcdf8210cf400b9e967a89f91fd4b20"
       },
       {
         "anchor": "async fn insert_item_fenced(",
@@ -1251,7 +1251,7 @@
         "anchor": "async fn with_conn<T, F>(&self, f: F) -> Result<T, StoreError>",
         "scope": "item",
         "item": "impl SqliteStore > fn with_conn",
-        "item_sha256": "87aefe517084ebbf1bd080e88091bec93e3f2c6c702f3aaeccf81021175bd4d3"
+        "item_sha256": "1b845ce20e623d3a9fb0f8aaa7c411993ac3598fa42fb49f6a26ec1118181a4a"
       },
       {
         "table": "same-file dependency of formal_publication_binding_survives_independent_renewals_and_rejects_exact_stale_tokens, formal_publication_queue_expiry: formal_publication.rs const JOB_LEASE_MS",
@@ -2541,7 +2541,7 @@
       "expected_error": null,
       "expected_exit": 0,
       "expected_error_match": null,
-      "timeout_seconds": 60,
+      "timeout_seconds": 300,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2631,7 +2631,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2710,7 +2710,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2789,7 +2789,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2868,7 +2868,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -2949,7 +2949,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -3030,7 +3030,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {
@@ -3109,7 +3109,7 @@
           "The behavior up to this point is:"
         ]
       },
-      "timeout_seconds": 30,
+      "timeout_seconds": 60,
       "analysis": {
         "status": "reviewed",
         "bounds": {

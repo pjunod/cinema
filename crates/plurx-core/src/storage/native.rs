@@ -142,6 +142,31 @@ impl NativeDirectoryLock {
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+
+    /// Keep this directory locked until the process exits, however many
+    /// handles are dropped first. See [`retain_lock_until_process_exit`].
+    pub fn retain_until_process_exit(&self) -> Result<(), StoreError> {
+        retain_lock_until_process_exit(&self._file)
+    }
+}
+
+/// Leak one duplicate of a held installation lock, so only the kernel releases
+/// it, when the process ends.
+///
+/// Startup reads a newly acquired lock as proof that the previous daemon has
+/// exited (`resource_custody::planning_exit`). A graceful shutdown drops the
+/// store, and with it every owned handle, while the runtime can still be
+/// finishing blocking work; without this the next daemon could start and settle
+/// jobs the old one was still touching. Only the daemon calls this: a library
+/// caller that reopens a directory in one process must release it by dropping.
+pub(crate) fn retain_lock_until_process_exit(file: &File) -> Result<(), StoreError> {
+    let retained = file.try_clone().map_err(|error| {
+        StoreError::Migration(format!(
+            "retaining the installation lock until process exit: {error}"
+        ))
+    })?;
+    std::mem::forget(retained);
+    Ok(())
 }
 
 fn is_lock_busy(error: &StoreError) -> bool {

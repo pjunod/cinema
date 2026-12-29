@@ -1,0 +1,12 @@
+{
+  "version": "1.104.7",
+  "linux": {
+    "amd64": "e56693ff74a64f2591b7e819c280635a100aae1ddfb0ef058fcd052b7cd8d16c",
+    "arm64": "d6bed2720310b328b861f943d7b4016c5358a9bad60575eb51e8143b79068484"
+  },
+  "macos": {
+    "module_sum": "h1:YqImcXyNIe25x7Qwei8PgbtkjFd3pKed9cFY0Flkitc=",
+    "go": "1.27.4",
+    "go_darwin_arm64_sha256": "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4"
+  }
+}

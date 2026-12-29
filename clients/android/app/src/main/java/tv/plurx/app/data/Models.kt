@@ -271,6 +271,8 @@ data class AudioStream(
     val language: String? = null,
     val title: String? = null,
     val default: Boolean = false,
+    /** What object audio the server's probe found; null when it does not know. Never read from [title]. */
+    val object_audio: String? = null,
 )
 
 @Serializable
@@ -534,6 +536,8 @@ data class AudioTrack(
     val language: String? = null,
     val title: String? = null,
     val default: Boolean = false,
+    /** As [AudioStream.object_audio]. */
+    val object_audio: String? = null,
 )
 
 @Serializable
