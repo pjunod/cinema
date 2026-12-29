@@ -425,7 +425,7 @@ class Campaign:
                         RUSTUP_TOOLCHAIN=RUST, PYTHONDONTWRITEBYTECODE='1',
                         CARGO_TERM_COLOR='never', PLURX_BUILD_SHA=args.source_commit,
                         PLURX_BUILD_REF='main', SOURCE_DATE_EPOCH=str(args.source_epoch),
-                        PLURX_SHARING_FIXTURE_IP='100.127.250.2')
+                        PLURX_SHARING_FIXTURE_IP=args.fixture_ip)
         self.env['PATH'] = self.env['CARGO_HOME'] + '/bin:' + self.env.get('PATH', '/usr/bin:/bin')
         self.env['LLVM_PROFILE_FILE'] = str(self.output / 'profiles/%p-%m.profraw')
 
@@ -876,6 +876,7 @@ class Campaign:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--fixture-ip', choices=('100.127.250.2', '100.127.251.2'), default='100.127.250.2')
     parser.add_argument('--source-archive', type=Path, required=True)
     parser.add_argument('--source-sha256', required=True)
     parser.add_argument('--source-commit', required=True)
