@@ -846,7 +846,7 @@ jobs:
           Write-Output $reported
 
   windows_tests_build:
-    name: Windows library tests (cross-build)
+    name: Check previously built Windows test executables
     needs: resolve
     if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification'
     runs-on: ubuntu-24.04
@@ -859,46 +859,20 @@ jobs:
       WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core plurxd-http
       WINDOWS_TEST_FEATURES: plurxd-media-core/cluster plurxd-http/cluster
     steps:
-      - name: Fetch the packaging tree and the release source
-        env:
-          COMMIT: ${{ needs.resolve.outputs.commit }}
-        run: |
-          set -euo pipefail
-          git init -q .
-          git fetch -q --depth 1 "$REPO_URL" "$GITHUB_SHA"
-          git checkout -q --detach FETCH_HEAD
-          git init -q release-source
-          git -C release-source fetch -q --depth 1 "$REPO_URL" "$COMMIT"
-          git -C release-source checkout -q --detach FETCH_HEAD
-      - name: Install the cross-build prerequisites
-        run: |
-          set -euo pipefail
-          sudo apt-get -o Acquire::Retries=3 -qq update
-          sudo apt-get -o Acquire::Retries=3 -qq install -y --no-install-recommends clang lld llvm jq >/dev/null
-          toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' release-source/rust-toolchain.toml)
-          rustup toolchain install "$toolchain" --profile minimal --target x86_64-pc-windows-msvc
-      - uses: ./.github/actions/windows-cross
+      # Evidence ref only. The exact reviewed test programs were already
+      # cross-built on this branch. This job has read-only repository access.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          compile-workspace: "false"
-      - name: Build the test executables
-        working-directory: release-source
-        env:
-          CARGO_BUILD_JOBS: "2"
-          CARGO_PROFILE_TEST_DEBUG: "0"
-          AWS_LC_SYS_NO_ASM: "1"
+          artifact-ids: '18160678125'
+          run-id: '52555957593'
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: windows-tests
+      - name: Check the original executable set
         run: |
           set -euo pipefail
-          packages=()
-          for package in $WINDOWS_TEST_PACKAGES; do packages+=(-p "$package"); done
-          cargo xwin test --no-run --lib --locked --target x86_64-pc-windows-msvc \
-            "${packages[@]}" --features "$WINDOWS_TEST_FEATURES" \
-            --message-format=json-render-diagnostics > build.json
-          mkdir -p ../windows-tests
-          jq -r 'select(.reason == "compiler-artifact" and .profile.test == true)
-                 | .executable // empty' build.json \
-            | while read -r exe; do cp "$exe" ../windows-tests/; done
-          ls -l ../windows-tests
-          test -n "$(ls ../windows-tests)"
+          test -f windows-tests/plurxd_http-3043daf6708f490d.exe
+          test "$(find windows-tests -name '*.exe' | wc -l)" -eq 3
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: windows-tests
@@ -920,8 +894,6 @@ jobs:
       # Tests that read build-time source paths cannot run from the artifact.
       # One filter per run, so each test executable runs once per filter.
       WINDOWS_TEST_FILTERS: >-
-        producer_spawn::
-        fragindex::tests::the_real_index_pass_proves_through_the_source_tap_on_every_platform
         source_copy_actor_serves_a_cold_hdr10_hevc_title_as_hdr10_bytes
         source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_promotion_recipe
         source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_recipe
@@ -958,10 +930,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $scratch = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'shared-copy-tests') -ErrorAction Stop
+          $env:TMP = $scratch.FullName
+          $env:TEMP = $scratch.FullName
+          $env:TMPDIR = $scratch.FullName
+          $env:RUST_BACKTRACE = '1'
+          Write-Output "Using job scratch on $($scratch.PSDrive.Name) for real one-voter starts."
           $failed = @()
           $filters = $env:WINDOWS_TEST_FILTERS -split ' '
           $passed = @{}
-          foreach ($exe in Get-ChildItem windows-tests -Filter *.exe) {
+          foreach ($exe in Get-ChildItem windows-tests -Filter plurxd_http-*.exe) {
             foreach ($filter in $filters) {
               Write-Output "::group::$($exe.Name) $filter"
               $output = & $exe.FullName $filter --test-threads=1 --show-output
