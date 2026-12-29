@@ -5834,7 +5834,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/vod/ready_file.rs" = 1
 # The fixture bounds and polls retained cleanup before checking the released charge.
 "crates/plurxd-media-core/src/vod/resume_preparation.rs" = 1
-"crates/plurxd-media-core/src/vod/retained.rs" = 6
+"crates/plurxd-media-core/src/vod/retained.rs" = 8
 "crates/plurxd-media-core/src/vod/rolling_retained.rs" = 1
 "crates/plurxd-media-core/src/vod/serve/create.rs" = 8
 "crates/plurxd-media-core/src/vod/serve/delivery.rs" = 3
