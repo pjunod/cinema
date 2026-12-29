@@ -989,6 +989,7 @@ Three details, each load-bearing:
   real time (`-readrate`, default 2×), while the disk is bounded by the
   ahead-window suspend below instead of by starving the viewer. An ffmpeg older
   than 5.1 has neither flag and falls back to `-re`.
+  Source reads get the same burst ([why](streaming/STREAMING-PATH-MAP.md)).
 - **The ahead-window suspend.** Once a session is more than
   `playback.hls_ahead_max_secs` (default 180 s) of content ahead of the last
   segment the client fetched, the request-side flow controller SIGSTOPs its
