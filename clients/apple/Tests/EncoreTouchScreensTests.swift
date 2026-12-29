@@ -348,7 +348,8 @@ final class EncoreTouchScreensTests: XCTestCase {
         wait("The page follows the channel") { self.controls(screen)["channels:channel-full"] != nil }
         LibraryChannelPlayerController.shared.testingProblem(.joinFailed(channels[0], reason: "Your server is busy with other playback."))
         wait("The failure is on the page") { self.controls(screen)["channels:channel-retry"] != nil }
-        XCTAssertNil(LibraryChannelPlayerController.shared.watching)
+        // The page shows the failure first; the channel is let go once its stop has run.
+        wait("The channel is stopped") { LibraryChannelPlayerController.shared.watching == nil }
     }
 
     private func watchHarbor(_ channel: LibraryChannel) {
