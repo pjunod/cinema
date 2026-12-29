@@ -410,8 +410,9 @@ internal fun EncoreLibraryChannels(
                     "Favorites", { favoritesOnly = !favoritesOnly }, selected = favoritesOnly,
                     icon = if (favoritesOnly) Icons.Filled.Star else Icons.Filled.StarBorder,
                 )
-                EncoreChip(null, { moreOpen = true }, icon = Icons.Filled.MoreHoriz, description = "More")
             }
+            // With no views to switch, an empty page still needs somewhere for focus to be.
+            if (state.channels.isNotEmpty() || switcher?.views?.size == 1) EncoreChip(null, { moreOpen = true }, icon = Icons.Filled.MoreHoriz, description = "More")
         }
         when {
             loading -> ChannelSkeleton()

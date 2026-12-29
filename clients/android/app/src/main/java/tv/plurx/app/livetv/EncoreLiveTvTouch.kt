@@ -65,10 +65,11 @@ import tv.plurx.app.ui.theme.SurfaceHi
  * The channel row is EncoreLiveTv.kt's, the lists and actions LiveTvScreen's.
  */
 
-/** Live TV's views in one switcher; the page on screen is [shown]. */
+/** Live TV's views in one switcher; the page on screen is [shown]. A server with only one of them has nothing to switch, so nothing is drawn. */
 @Composable
 internal fun EncoreLiveTvSegments(shown: LiveTvView, onView: (LiveTvView) -> Unit, modifier: Modifier = Modifier, wide: Boolean = false, item: (Int) -> Modifier = { Modifier }) {
     val views = LocalLiveTvSwitcher.current?.views ?: listOf(LiveTvView.OnNow, LiveTvView.Guide, LiveTvView.Recordings)
+    if (views.size < 2) return
     EncoreSegments(
         views.map { it.label }, views.indexOf(shown), { if (views[it] != shown) onView(views[it]) },
         if (wide) modifier.widthIn(max = 128.dp * views.size).fillMaxWidth() else modifier.fillMaxWidth(), fontSize = if (wide) 15.sp else 14.sp, item = item,

@@ -114,7 +114,8 @@ import tv.plurx.app.ui.theme.SurfaceHi
 /**
  * The one line above every view of Live TV on a television: the views, what
  * the tuner is doing, and the page's own actions at the far edge. Down from
- * the tab pill enters it on the view on screen.
+ * the tab pill enters it on the view on screen, or on the first action where
+ * the server has only one view and there is nothing to switch.
  */
 @Composable
 internal fun EncoreLiveTvHeader(
@@ -133,7 +134,7 @@ internal fun EncoreLiveTvHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (views.size > 1) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             views.forEach { view ->
                 EncoreChip(
                     view.label, { if (view != shown) onView(view) }, selected = view == shown,
@@ -144,9 +145,10 @@ internal fun EncoreLiveTvHeader(
         // Two lines, so a tuner's refusal is read whole and not cut short.
         Text(
             status, color = Muted, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            modifier = Modifier.weight(1f).padding(start = if (views.size > 1) 8.dp else 0.dp, end = 8.dp),
         )
-        actions()
+        if (views.size > 1) actions()
+        else Row(Modifier.focusRequester(viewFocus).focusGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp), content = actions)
     }
 }
 

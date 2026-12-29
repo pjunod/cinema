@@ -206,6 +206,9 @@ setting's value, and the title page's tracks.
 - **Moves:** as On now: Left from the list goes to the actions under the
   picture, and Right from the last of them returns to the channel. Up from the
   first channel goes to `Channels` in the switcher.
+- **A server with no live television:** there is no switcher, because Channels is
+  the only view. Up from the first channel, and Down from the tab pill, go to the
+  first of the page's actions; with no channels yet, focus arrives on `More`.
 - **Back:** returns to the view it was opened from.
 
 ### Live TV, full screen (`EncoreLiveTv.kt`)

@@ -125,12 +125,14 @@ class EncoreLibraryChannelsTouchTest {
         files = listOf(MediaFileDto(id = id, filename = "f", width = 3840, height = 2160)),
     )
 
+    private var views: List<LiveTvView> = LiveTvView.entries
+
     private fun open(from: LibraryChannelPlayerState) {
         field("api").set(controller, server())
         state = from
         rig.host(touch = true) {
             val current by controller.state.collectAsState()
-            CompositionLocalProvider(LocalLiveTvSwitcher provides LiveTvSwitcher(LiveTvView.entries) { did += "view $it" }) {
+            CompositionLocalProvider(LocalLiveTvSwitcher provides LiveTvSwitcher(views) { did += "view $it" }) {
                 EncoreLibraryChannelsTouch(
                     controller, current, { item, file, channel -> did += "play $item $file $channel" },
                     detail = ::detail, guide = { _, start, end -> programmes.filter { it.ends_at_ms > start && it.starts_at_ms < end } },
@@ -258,6 +260,18 @@ class EncoreLibraryChannelsTouchTest {
     @Test @Config(qualifiers = TABLET) fun aTabletSaysUnderThePictureThatAPausedChannelMovedOn() {
         open(playing)
         movedOn()
+    }
+
+    /** A server without live television has only this view, and a switch with one choice does nothing. */
+    @Test fun aServerWithOnlyChannelsHasNoViewsToSwitchBetween() {
+        views = listOf(LiveTvView.Channels)
+        open(idle)
+        assertFalse(says("Channels"))
+        assertTrue(shows("New channel"))
+        state = LibraryChannelPlayerState(message = "No Library channels yet. An administrator can make the first one.")
+        rig.settle()
+        assertFalse(says("Channels"))
+        assertTrue(shows("Make a channel"))
     }
 
     /** Full screen says it in the page's words, and brings back controls that were put away. */
