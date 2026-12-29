@@ -6109,6 +6109,7 @@ assert.equal(context.ACT_TIMER, null);
                         self.assertIn("rustup", bootstrap)
                         self.assertIn('tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"]', block)
                         self.assertIn('rustup toolchain install --profile minimal --no-self-update "$channel"', block)
+                        self.assertIn("cargo test --locked -p plurxd-media-core --features cluster --lib", block)
                         self.assertIn("ffmpeg::tests::nightly_runner_has_ffmpeg_readrate", block)
                         self.assertIn("-- --exact --ignored --nocapture", block)
                     if (relative, name) in outside:
