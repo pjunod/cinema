@@ -16,26 +16,27 @@ enum class LibraryChannelOrdering {
     balanced_shuffle, release_order,
 }
 
+/** The server refuses a recipe with a field left out, so every one but an unset year is sent, whatever it holds. */
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class LibraryChannelRecipe(
-    val version: Int = 1,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val version: Int = 1,
     @EncodeDefault(EncodeDefault.Mode.ALWAYS) val subject: JsonElement = JsonNull,
-    val library_ids: List<Long> = emptyList(),
-    val kinds: List<String> = listOf("movie", "episode"),
-    val genres_any: List<String> = emptyList(),
-    val tags_any: List<String> = emptyList(),
-    val keywords_any: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val library_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val kinds: List<String> = listOf("movie", "episode"),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val genres_any: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val tags_any: List<String> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val keywords_any: List<String> = emptyList(),
     val year_min: Int? = null,
     val year_max: Int? = null,
-    val include_item_ids: List<Long> = emptyList(),
-    val include_show_ids: List<Long> = emptyList(),
-    val exclude_item_ids: List<Long> = emptyList(),
-    val exclude_show_ids: List<Long> = emptyList(),
-    val ordering: LibraryChannelOrdering = LibraryChannelOrdering.balanced_shuffle,
-    val include_specials: Boolean = false,
-    val auto_refresh: Boolean = true,
-    val match_all_in_scope: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val include_item_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val include_show_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val exclude_item_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val exclude_show_ids: List<Long> = emptyList(),
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val ordering: LibraryChannelOrdering = LibraryChannelOrdering.balanced_shuffle,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val include_specials: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val auto_refresh: Boolean = true,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS) val match_all_in_scope: Boolean = false,
 )
 
 @Serializable

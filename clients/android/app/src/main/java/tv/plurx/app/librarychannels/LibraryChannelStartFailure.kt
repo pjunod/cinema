@@ -46,7 +46,7 @@ internal fun channelFailureReason(message: String): String? {
     val said = Regex("""^(.*) \((?:([a-z0-9_]+), )?HTTP \d+\)$""").find(message) ?: return null
     return when (said.groupValues[2]) {
         "file_missing" -> "Its file is missing."
-        "scheduled_media_unavailable" -> "Its file is missing or has changed."
+        "scheduled_media_unavailable", "vod_source_rescan_required" -> "Its file is missing or has changed."
         "channel_unavailable" -> if ("Settings" in said.groupValues[1]) "Channels are switched off on your server." else "This channel is switched off."
         "channel_empty" -> "Nothing is scheduled on this channel."
         "channel_store_unavailable" -> "Your server can't read its channels right now."

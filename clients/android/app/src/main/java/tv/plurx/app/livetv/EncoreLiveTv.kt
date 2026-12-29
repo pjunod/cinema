@@ -66,6 +66,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -113,7 +114,8 @@ import tv.plurx.app.ui.theme.SurfaceHi
 /**
  * The one line above every view of Live TV on a television: the views, what
  * the tuner is doing, and the page's own actions at the far edge. Down from
- * the tab pill enters it on the view on screen.
+ * the tab pill enters it on the view on screen, or on the first action where
+ * the server has only one view and there is nothing to switch.
  */
 @Composable
 internal fun EncoreLiveTvHeader(
@@ -132,7 +134,7 @@ internal fun EncoreLiveTvHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (views.size > 1) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             views.forEach { view ->
                 EncoreChip(
                     view.label, { if (view != shown) onView(view) }, selected = view == shown,
@@ -143,9 +145,10 @@ internal fun EncoreLiveTvHeader(
         // Two lines, so a tuner's refusal is read whole and not cut short.
         Text(
             status, color = Muted, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            modifier = Modifier.weight(1f).padding(start = if (views.size > 1) 8.dp else 0.dp, end = 8.dp),
         )
-        actions()
+        if (views.size > 1) actions()
+        else Row(Modifier.focusRequester(viewFocus).focusGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp), content = actions)
     }
 }
 
@@ -620,6 +623,8 @@ internal fun EncorePictureOverlay(
     place: String? = null,
     /** Under a finger, what is on stands at the top beside this way back, with what follows across from it. */
     onBack: (() -> Unit)? = null,
+    /** Something to tell about what is on, said over the bar. */
+    note: String? = null,
 ) {
     val controls = remember { mutableMapOf<String, FocusRequester>() }
     fun focusOf(key: String) = controls.getOrPut(key) { FocusRequester() }
@@ -644,7 +649,9 @@ internal fun EncorePictureOverlay(
             return@Box
         }
         RemoteOrder(if (panel == null) actions.filter { it.remote }.map { "live-overlay:${it.key}" } else emptyList())
-        if (onBack != null) EncoreOverlayHeading(onBack, title, status, facts, airing.next)
+        // A phone held upright has room for neither: what follows across from the title, nor every control's words.
+        val narrow = touch && LocalConfiguration.current.screenWidthDp < 480
+        if (onBack != null) EncoreOverlayHeading(onBack, title, status, facts, airing.next, nextBelow = narrow)
         Column(
             Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = edge).padding(bottom = bottom),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -658,6 +665,7 @@ internal fun EncorePictureOverlay(
                 )
                 facts()
             }
+            note?.let { Text(it, color = Color.White, fontSize = 14.sp, lineHeight = 19.sp) }
             airing.now?.let { programme ->
                 Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(liveTvTime(programme.start), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -693,7 +701,7 @@ internal fun EncorePictureOverlay(
                     actions.forEachIndexed { index, action ->
                         if (index == first) Spacer(Modifier.weight(1f))
                         val at = Modifier.focusRequester(focusOf(action.key))
-                        if (action.round) EncoreRoundControl(action.icon, action.label, action.filled, action.act, at)
+                        if (action.round || narrow && action.end) EncoreRoundControl(action.icon, action.label, action.filled, action.act, at)
                         else EncoreButton(action.label, action.act, at, icon = action.icon)
                     }
                 }
@@ -731,8 +739,18 @@ private fun BoxScope.EncoreOverlayHeading(
     status: @Composable RowScope.() -> Unit,
     facts: @Composable RowScope.() -> Unit,
     next: LiveTvProgramme?,
+    /** What follows stands under the rest instead of across from it. */
+    nextBelow: Boolean,
 ) {
     val scrim = MaterialTheme.colorScheme.scrim
+    val follows = @Composable { at: Modifier ->
+        next?.let {
+            Row(at.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Next ${liveTvTime(it.start)}", color = EncoreOverPicture, fontSize = 13.sp, maxLines = 1)
+                Text(it.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
     Row(
         Modifier.align(Alignment.TopStart).fillMaxWidth()
             .background(Brush.verticalGradient(listOf(scrim.copy(alpha = 0.8f), scrim.copy(alpha = 0f))))
@@ -744,13 +762,9 @@ private fun BoxScope.EncoreOverlayHeading(
             Text(title, color = Color.White, fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp), content = status)
             Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), content = facts)
+            if (nextBelow) follows(Modifier)
         }
-        next?.let {
-            Row(Modifier.padding(top = 4.dp).widthIn(max = 260.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Next ${liveTvTime(it.start)}", color = EncoreOverPicture, fontSize = 13.sp, maxLines = 1)
-                Text(it.title, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
+        if (!nextBelow) follows(Modifier.widthIn(max = 260.dp))
     }
 }
 

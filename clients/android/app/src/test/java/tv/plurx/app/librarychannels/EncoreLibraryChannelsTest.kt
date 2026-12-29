@@ -83,6 +83,8 @@ class EncoreLibraryChannelsTest {
         get() = controller.state.value
         set(value) { (field("mutableState").get(controller) as MutableStateFlow<LibraryChannelPlayerState>).value = value }
 
+    private var views: List<LiveTvView> = LiveTvView.entries
+
     /** Without a [server] a start goes nowhere, which is a start that failed; with one it is under way until the test ends it. */
     private fun open(from: LibraryChannelPlayerState, server: Boolean = false) {
         field("api").set(controller, if (!server) null else java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, method, arguments ->
@@ -92,7 +94,7 @@ class EncoreLibraryChannelsTest {
         state = from
         rig.host {
             val current by controller.state.collectAsState()
-            CompositionLocalProvider(LocalLiveTvSwitcher provides LiveTvSwitcher(LiveTvView.entries) {}) {
+            CompositionLocalProvider(LocalLiveTvSwitcher provides LiveTvSwitcher(views) {}) {
                 EncoreLibraryChannels(
                     controller, current, { item, file, channel -> played += Triple(item, file, channel) },
                     detail = { id ->
@@ -256,6 +258,7 @@ class EncoreLibraryChannelsTest {
         assertNull(channelFailureReason("Unable to resolve host"))
         // The server's own words name its files and its schedule, so only the code is read.
         assertEquals("Its file is missing or has changed.", channelFailureReason("the pinned file for this occurrence is missing or changed (scheduled_media_unavailable, HTTP 422)"))
+        assertEquals("Its file is missing or has changed.", channelFailureReason("the source could not be held for encoded preparation: opening /films/Green Hour (1972).mp4: No such file or directory (os error 2) (vod_source_rescan_required, HTTP 409)"))
         assertNull(channelFailureReason("vod engine unattested (vod_engine_unattested, HTTP 503)"))
     }
 
@@ -270,6 +273,33 @@ class EncoreLibraryChannelsTest {
         state = state.copy(message = "The programme changed while paused. Resume to rejoin live.", problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, harbor)); rig.settle()
         assertTrue(rig.shows("Harbor Nights has moved on. Resume joins what is on now."))
         assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
+    }
+
+    /** A server without live television: no switch with one choice, and focus still has somewhere to be. */
+    @Test fun aServerWithOnlyChannelsGoesUpToThePagesActions() {
+        views = listOf(LiveTvView.Channels)
+        open(playing)
+        assertFocus("Harbor Nights"); assertTrue(nothingSays("Channels"))
+        rig.press(Key.DirectionUp); assertFocus("View")
+        rig.press(Key.DirectionRight); assertFocus("Favorites")
+        rig.press(Key.DirectionRight); assertFocus("More")
+    }
+
+    @Test fun aServerWithOnlyChannelsAndNoneYetStillTakesFocus() {
+        views = listOf(LiveTvView.Channels)
+        open(LibraryChannelPlayerState(message = "No Library channels yet. An administrator can make the first one."))
+        assertTrue(rig.shows("No channels yet")); assertFocus("More")
+        rig.press(Key.DirectionCenter); assertFocus("Refresh channels")
+    }
+
+    @Test fun fullScreenSaysThatAPausedChannelMovedOn() {
+        open(playing)
+        rig.press(Key.DirectionCenter); assertFocus("Pause")
+        rig.press(Key.DirectionCenter); assertTrue(state.paused)
+        rig.pressBack(); assertTrue(nothingSays("Resume live"))
+        state = state.copy(problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, harbor)); rig.settle()
+        assertTrue(rig.shows("Harbor Nights has moved on. Resume joins what is on now."))
+        assertFocus("Resume live"); assertTrue(nothingSays("Night Ferry"))
     }
 
     @Test fun aProgrammeThatEndsEarlySaysWhatIsNext() {

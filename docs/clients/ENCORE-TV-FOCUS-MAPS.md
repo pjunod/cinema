@@ -244,6 +244,9 @@ setting's value, and the title page's tracks.
   returns to it; any other opens a panel on its first choice: `Play now` (on
   now: `Watch <channel>`, then `Watch from start`), then `Watch <channel>` and
   `Open <title>`. Back closes it onto the cell.
+- **A server with no live television:** there is no switcher, because Channels is
+  the only view. Up from the first channel, and Down from the tab pill, go to the
+  first of the page's actions; with no channels yet, focus arrives on `More`.
 - **Back:** returns to the view Channels was opened from.
 
 ### Channels, full screen (`EncoreChannelFullscreen.kt`)

@@ -231,8 +231,8 @@ private fun channelStatus(state: LibraryChannelPlayerState, loading: Boolean, em
 
 private fun channelCount(count: Int) = "$count ${if (count == 1) "channel" else "channels"}"
 
-/** What a viewer is told under the picture's title, when there is something to tell. */
-private fun channelNote(state: LibraryChannelPlayerState, schedule: ChannelSchedule): String? {
+/** What a viewer is told under the picture's title, when there is something to tell. Full screen says some of it too. */
+internal fun channelNote(state: LibraryChannelPlayerState, schedule: ChannelSchedule): String? {
     val problem = state.problem ?: return null
     val name = problem.channel?.name ?: return null
     return when (problem.kind) {
@@ -410,8 +410,9 @@ internal fun EncoreLibraryChannels(
                     "Favorites", { favoritesOnly = !favoritesOnly }, selected = favoritesOnly,
                     icon = if (favoritesOnly) Icons.Filled.Star else Icons.Filled.StarBorder,
                 )
-                EncoreChip(null, { moreOpen = true }, icon = Icons.Filled.MoreHoriz, description = "More")
             }
+            // With no views to switch, an empty page still needs somewhere for focus to be.
+            if (state.channels.isNotEmpty() || switcher?.views?.size == 1) EncoreChip(null, { moreOpen = true }, icon = Icons.Filled.MoreHoriz, description = "More")
         }
         when {
             loading -> ChannelSkeleton()

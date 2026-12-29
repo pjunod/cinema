@@ -583,7 +583,8 @@ private fun LibraryChannelEditor(
                         .onFailure { message = said(it, "Couldn't reshuffle. Try again.") }
                 }
             }) { Text("Reshuffle next rotation") }
-            TextButton(enabled = !busy, onClick = {
+            var confirmDelete by remember { mutableStateOf(false) }
+            fun delete() {
                 scope.launch {
                     runCatching { vm.api().deleteLibraryChannel(existing.id, existing.revision) }
                         .onSuccess {
@@ -591,7 +592,18 @@ private fun LibraryChannelEditor(
                             onSaved()
                         }.onFailure { message = said(it, "Couldn't delete this channel. Try again.") }
                 }
-            }) { Text("Delete channel") }
+            }
+            TextButton(enabled = !busy, onClick = { if (encore) confirmDelete = true else delete() }) { Text("Delete channel") }
+            if (confirmDelete) androidx.compose.material3.AlertDialog(
+                onDismissRequest = { confirmDelete = false },
+                title = { Text("Delete ${existing.name}?") },
+                text = {
+                    val whose = if (existing.visibility == LibraryChannelVisibility.shared) " for every viewer" else ""
+                    Text("The channel and its schedule are removed$whose. Its titles stay in your library. This cannot be undone.")
+                },
+                confirmButton = { TextButton(onClick = { confirmDelete = false; delete() }) { Text("Delete channel") } },
+                dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Keep") } },
+            )
         }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

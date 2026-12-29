@@ -8,15 +8,24 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onFirst
@@ -116,12 +125,14 @@ class EncoreLibraryChannelsTouchTest {
         files = listOf(MediaFileDto(id = id, filename = "f", width = 3840, height = 2160)),
     )
 
+    private var views: List<LiveTvView> = LiveTvView.entries
+
     private fun open(from: LibraryChannelPlayerState) {
         field("api").set(controller, server())
         state = from
         rig.host(touch = true) {
             val current by controller.state.collectAsState()
-            CompositionLocalProvider(LocalLiveTvSwitcher provides LiveTvSwitcher(LiveTvView.entries) { did += "view $it" }) {
+            CompositionLocalProvider(LocalLiveTvSwitcher provides LiveTvSwitcher(views) { did += "view $it" }) {
                 EncoreLibraryChannelsTouch(
                     controller, current, { item, file, channel -> did += "play $item $file $channel" },
                     detail = ::detail, guide = { _, start, end -> programmes.filter { it.ends_at_ms > start && it.starts_at_ms < end } },
@@ -203,6 +214,32 @@ class EncoreLibraryChannelsTouchTest {
         assertTrue(shows("New channel"))
     }
 
+    /** A narrow phone upright: every control on one line, and what follows under what is on rather than in its way. */
+    @Test @Config(qualifiers = "w360dp-h740dp-port-mdpi") fun fullScreenFitsAnUprightPhone() {
+        open(playing)
+        rig.tap("Full screen")
+        fun line(control: String) = compose.onAllNodes((hasContentDescription(control) or hasText(control)) and hasClickAction()).onFirst()
+            .fetchSemanticsNode().boundsInRoot.center.y
+        listOf("From start", "Channels", "More").forEach { assertEquals(it, line("Pause"), line(it), 1f) }
+        fun top(text: String) = compose.onAllNodes(hasText(text), useUnmergedTree = true).onFirst().fetchSemanticsNode().boundsInRoot.top
+        assertTrue(top("Night Ferry") > top("Harbor Nights · On now"))
+    }
+
+    /** The rail leaves a frame after full screen opens; a video surface resized in place can keep its old size. */
+    @Test @Config(qualifiers = TABLET) fun theFullScreenPictureIsMadeForTheSizeItIsDrawnAt() {
+        var rail by mutableStateOf(88.dp)
+        val made = mutableListOf<Int>()
+        compose.setContent {
+            Box(Modifier.padding(start = rail)) {
+                PictureOfThisSize { BoxWithConstraints { val width = constraints.maxWidth; remember { made += width } } }
+            }
+        }
+        compose.waitForIdle()
+        rail = 0.dp
+        compose.waitForIdle()
+        assertEquals(listOf(1192, 1280), made)
+    }
+
     private fun saysNothingOfThePlayers() = listOf("server-now", "boundary", "Rejoin", "Following live", "HTTP")
         .forEach { assertFalse(it, shows(it)) }
 
@@ -223,6 +260,54 @@ class EncoreLibraryChannelsTouchTest {
     @Test @Config(qualifiers = TABLET) fun aTabletSaysUnderThePictureThatAPausedChannelMovedOn() {
         open(playing)
         movedOn()
+    }
+
+    /** A server without live television has only this view, and a switch with one choice does nothing. */
+    @Test fun aServerWithOnlyChannelsHasNoViewsToSwitchBetween() {
+        views = listOf(LiveTvView.Channels)
+        open(idle)
+        assertFalse(says("Channels"))
+        assertTrue(shows("New channel"))
+        state = LibraryChannelPlayerState(message = "No Library channels yet. An administrator can make the first one.")
+        rig.settle()
+        assertFalse(says("Channels"))
+        assertTrue(shows("Make a channel"))
+    }
+
+    /** Full screen says it in the page's words, and brings back controls that were put away. */
+    @Test fun fullScreenSaysThatAPausedChannelMovedOn() {
+        open(playing)
+        rig.tap("Full screen")
+        rig.tap("Pause")
+        assertTrue(shows("Night Ferry")); assertFalse(shows("moved on"))
+        rig.pressBack()
+        assertFalse(shows("Resume live"))
+        state = state.copy(problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, harbor))
+        rig.settle()
+        assertTrue(shows("Harbor Nights has moved on. Resume joins what is on now."))
+        assertTrue(shows("Resume live"))
+        // What followed has started by now, so it is not still to come.
+        assertFalse(shows("Night Ferry"))
+        state = state.copy(paused = false, problem = null)
+        rig.settle()
+        assertFalse(shows("moved on"))
+    }
+
+    @Test fun deletingAChannelAsksFirst() {
+        val asked = mutableListOf<String>()
+        val vm = rig.viewModel { name, _ -> asked += name; if (name == "deleteLibraryChannel") Unit else error(name) }
+        AppViewModel::class.java.getDeclaredField("origin").apply { isAccessible = true }.set(vm, "http://127.0.0.1:9")
+        rig.host(touch = true) { LibraryChannelsScreen(vm, onWatchFromStart = { _, _, _ -> }, onBack = {}) }
+        state = idle; rig.settle()
+        fun toDelete() { rig.tap("More"); rig.tap("Edit channel"); repeat(2) { rig.tap("Next") }; rig.tap("Delete channel") }
+        toDelete()
+        assertTrue(shows("Delete Harbor Nights?")); assertTrue(shows("This cannot be undone."))
+        assertFalse("deleteLibraryChannel" in asked)
+        rig.tap("Keep")
+        assertFalse(shows("Delete Harbor Nights?")); assertFalse("deleteLibraryChannel" in asked)
+        // The dialog's own button is the one in front.
+        rig.tap("Delete channel"); rig.tap("Delete channel")
+        assertEquals(1, asked.count { it == "deleteLibraryChannel" })
     }
 
     @Test fun aJoinIsSaidAndAFailedOneNamesNothingOfThePlayers() {
