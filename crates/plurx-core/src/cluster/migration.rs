@@ -6083,8 +6083,9 @@ fn create_backup(
     }
     drop(destination);
 
-    File::open(temporary_path)
-        .and_then(|file| file.sync_all())
+    // SQLite is closed. On Windows the flush needs a write-capable file
+    // handle, and publication needs a write-through same-volume move.
+    crate::storage::durability::sync_regular(temporary_path)
         .map_err(|error| migration_io("syncing", temporary_path, error))?;
     let backup_sha256 = sha256_file(temporary_path)?;
     let backup_path = migration_dir.join(format!("plurx-v{schema_version}-{backup_sha256}.db"));
@@ -6099,7 +6100,11 @@ fn create_backup(
         }
         remove_file_if_present(temporary_path)?;
     } else {
-        match std::fs::rename(temporary_path, &backup_path) {
+        #[cfg(windows)]
+        let publish = crate::storage::durability::publish_new_file(temporary_path, &backup_path);
+        #[cfg(not(windows))]
+        let publish = std::fs::rename(temporary_path, &backup_path);
+        match publish {
             Ok(()) => {}
             Err(error) if backup_path.exists() => {
                 let existing_sha256 = sha256_file(&backup_path)?;
