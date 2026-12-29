@@ -306,7 +306,11 @@ jobs:
       # Use the distro installer and the checked-in pin. The VM can fetch
       # the compiler from static.rust-lang.org without the shell bootstrap.
       - name: Install the repository toolchain
-        run: rustup toolchain install --profile minimal --no-self-update
+        run: |
+          set -euo pipefail
+          channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+          rustup toolchain install --profile minimal --no-self-update "$channel"
+          rustc --version | grep -F "rustc $channel "
       - uses: https://github.com/Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
           key: nightly-ffmpeg8
