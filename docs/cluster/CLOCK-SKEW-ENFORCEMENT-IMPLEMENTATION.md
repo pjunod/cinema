@@ -397,6 +397,26 @@ Tests: `a_voter_joins_under_an_enforced_clock_guard_once_the_leader_has_measured
 `a_promotion_whose_outcome_is_unknown_is_never_submitted_again` and
 `join_finalization_waits_only_for_the_coordinators_clock_and_only_so_long`.
 
+### Joining under the guard
+
+What an operator sees when a new voter joins and the leader enforces:
+
+- The leader's first answer is normally a refusal, because adding the node
+  cleared its measurements. The node asks again every second, usually for a
+  few seconds, and stops 10 seconds before its 45-second admission deadline.
+- If the leader still refuses, startup ends with
+  `startup promotion: cluster_clock_unbounded: …` and the leader's cause. The
+  next start tries again. Check NTP on every node, that every voter is up, and
+  that the leader can reach the new node's HTTP address.
+- After the promotion the node waits up to 30 seconds for the leader to
+  measure the new voter set and finalize the join token. If that runs out the
+  voter keeps serving, logs `token finalization is pending`, and finalizes at
+  a later start.
+- The leader counts each refusal in
+  `plurx_cluster_clock_refusals_total{decision="membership_change"}`, so a few
+  during a join are expected.
+- A node that is already a member is not refused at startup.
+
 ### E0 interfaces — local policy without an irreversible operation
 
 The 2026-10-01 review correction invalidates current evidence and advances
