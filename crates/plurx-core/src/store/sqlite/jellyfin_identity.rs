@@ -107,6 +107,7 @@ mod tests {
         );
         drop(conn);
         let reopened = SqliteStore::open(&path).expect("identity restart fixture");
+        reopened.forget_retired_user_ids().await;
         let replacement = reopened
             .create_user("replacement", "hash", false)
             .await

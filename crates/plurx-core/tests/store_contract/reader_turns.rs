@@ -828,6 +828,155 @@ async fn plays_indexes_do_not_follow_one_another_past_waiting_work_on_every_back
     .await;
 }
 
+/// The worker of a play's index renews its claim, and the lease of its read.
+async fn renew_play(
+    store: &dyn Store,
+    (claim, _): &(AnalysisCoordinationClaim, AnalysisCoordinationSource),
+    now_ms: i64,
+) {
+    assert!(store
+        .renew_analysis_coordination(claim, now_ms, now_ms + 100_000_000)
+        .await
+        .expect("renew"));
+}
+
+/// Production, 2026-12-28: plays' indexes held the disk's one reader in 114 of
+/// 180 samples. The time was charged to ordinary index builds, which finished
+/// twice while 1,156 waited.
+#[tokio::test]
+async fn an_index_build_does_not_pay_for_a_plays_index_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "played-charge").await;
+        let store = store.as_ref();
+        let build = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let levels = queue(store, JobKind::DvLevelsScan, disk, START).await;
+        let first = played(store, disk, NODE).await;
+        let second = played(store, disk, "node-b").await;
+
+        let phase = begin(store, &first, START).await.expect("a free reader");
+        let mut now = START;
+        for _ in 0..3 {
+            assert!(want(store, &build, now).await, "{backend}: {now}");
+            assert!(want(store, &levels, now).await, "{backend}: {now}");
+            now += WANT_REFRESH_MS;
+            renew_play(store, &first, now).await;
+        }
+        assert!(want(store, &levels, now).await, "{backend}");
+        assert!(store
+            .finish_analysis_source_phase(phase)
+            .await
+            .expect("end"));
+
+        assert!(
+            begin(store, &second, now + 1).await.is_none(),
+            "{backend}: the next play waits for what the first one read"
+        );
+        // Dolby Vision has read nothing, so a build charged for the play
+        // would be refused here.
+        assert!(
+            claim(store, &build, now + 1).await.is_some(),
+            "{backend}: the build was not charged for the play"
+        );
+    })
+    .await;
+}
+
+/// The triggers charge a lease only while another group than its own waits,
+/// and to them a play's index and a build are one group. With only builds
+/// waiting, plays would be free and follow one another for ever.
+#[tokio::test]
+async fn plays_give_way_when_only_index_builds_wait_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "played-builds").await;
+        let store = store.as_ref();
+        let build = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let more_builds = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let output = queue(store, JobKind::TranscodePrepare, disk, START).await;
+        let first = played(store, disk, NODE).await;
+        let second = played(store, disk, "node-b").await;
+
+        let phase = begin(store, &first, START).await.expect("a free reader");
+        let mut now = START;
+        for _ in 0..3 {
+            assert!(want(store, &build, now).await, "{backend}: {now}");
+            now += WANT_REFRESH_MS;
+            renew_play(store, &first, now).await;
+        }
+        assert!(want(store, &build, now).await, "{backend}");
+        assert!(store
+            .finish_analysis_source_phase(phase)
+            .await
+            .expect("end"));
+
+        // The next play asks while the reader is kept for the builds. Asking
+        // must not wipe out what the first one read.
+        assert!(begin(store, &second, now + 1).await.is_none(), "{backend}");
+        assert!(ask(store, &second, now + 1).await, "{backend}: it asks");
+        assert!(
+            begin(store, &second, now + 2).await.is_none(),
+            "{backend}: its group read last"
+        );
+        let token = claim(store, &output, now + 2).await.unwrap_or_else(|| {
+            panic!("{backend}: preparation waits only for a play whose turn it is")
+        });
+        release(store, token, now + 2).await;
+        let token = claim(store, &build, now + 3).await.expect("the build");
+
+        // Once the builds have read as much, it is the play's turn.
+        let mut token = token;
+        for _ in 0..4 {
+            now += WANT_REFRESH_MS;
+            ask(store, &second, now).await;
+            token = renew(store, token, now).await;
+        }
+        assert!(want(store, &more_builds, now).await, "{backend}");
+        release(store, token, now).await;
+        assert!(
+            claim(store, &more_builds, now + 1).await.is_none(),
+            "{backend}: the builds read last"
+        );
+        assert!(
+            begin(store, &second, now + 1).await.is_some(),
+            "{backend}: the play's turn"
+        );
+    })
+    .await;
+}
+
+/// A play's index gives its reader up after its slice, and only when another
+/// group is due it.
+#[tokio::test]
+async fn a_plays_index_stops_after_its_slice_when_others_wait_on_every_backend() {
+    for_each_backend(|store, backend| async move {
+        let disk = film(&store, "played-slice").await;
+        let store = store.as_ref();
+        let build = queue(store, JobKind::FragmentIndexBuild, disk, START).await;
+        let play = played(store, disk, NODE).await;
+        let phase = begin(store, &play, START).await.expect("a free reader");
+        let over = |at| {
+            let phase = phase.clone();
+            async move {
+                store
+                    .analysis_phase_turn_is_over(&phase, at)
+                    .await
+                    .expect("turn")
+            }
+        };
+        let end = START + SLICE_MS;
+        assert!(!over(end).await, "{backend}: nobody waits");
+        assert!(want(store, &build, end - 60_000 + 1).await, "{backend}");
+        renew_play(store, &play, end - 1).await;
+        assert!(want(store, &build, end - 1).await, "{backend}");
+        assert!(!over(end - 1).await, "{backend}: within its slice");
+        assert!(over(end).await, "{backend}: the build's turn");
+        assert!(
+            !over(end + 120_000).await,
+            "{backend}: the build stopped asking"
+        );
+    })
+    .await;
+}
+
 /// A job that paused for a viewer gave its reader up. It asks for it back
 /// often, so without a turn it would always beat a queued job of another kind.
 #[tokio::test]

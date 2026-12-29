@@ -1,8 +1,0 @@
-# The arrows could not reach the player's pending-enhancement chip.
-[[fixes]]
-id = "android.tv-player-reaches-the-enhancement-chip"
-commits = ["a82d76882c8dbfab4d88b291dedb13162c40b8d2"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
-source_anchor = 'aboveTimeline(markerOffered(), enhancementChipOffered())?.let(::focus)'
-test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerAboveTimelineTest.kt"
-test_anchor = 'fun upGoesToTheMarkerThenToThePendingEnhancement() {'

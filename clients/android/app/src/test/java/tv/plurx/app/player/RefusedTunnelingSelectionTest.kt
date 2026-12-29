@@ -61,7 +61,7 @@ class RefusedTunnelingSelectionTest {
 
     /** Whether each of picture and sound is configured tunnelled when [sound] is selected. */
     private fun tunnels(sound: Format, refused: Set<String>): List<Boolean?> {
-        val renderer = RefusedTunnelingAudioRenderer(context, MediaCodecAdapter.Factory.getDefault(context),
+        val renderer = PlurxAudioRenderer(context, MediaCodecAdapter.Factory.getDefault(context),
             MediaCodecSelector.DEFAULT, true, null, null, sink) { it.sampleMimeType in refused }
         val selector = DefaultTrackSelector(context)
         selector.init(TrackSelector.InvalidationListener { }, DefaultBandwidthMeter.Builder(context).build())

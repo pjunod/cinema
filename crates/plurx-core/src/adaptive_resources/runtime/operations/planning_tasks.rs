@@ -1402,7 +1402,10 @@ impl NodeResourceRuntime {
 
     /// Called from the existing transcode maintenance pass. This never enters
     /// new native work. The cursor avoids one unknown owner starving others.
+    /// An uncertain prepare of ANY producer is resolved first: until then the
+    /// journal refuses every new one.
     pub async fn maintain_planning_cleanup(&self, deadline: Instant) {
+        self.resolve_uncertain_prepares(deadline).await;
         let mut first = None;
         for _ in 0..8 {
             if Instant::now() >= deadline {

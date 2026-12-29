@@ -682,7 +682,7 @@ fun LiveTvScreen(
             // vocabulary. A press on a hidden overlay is consumed whatever it
             // decides, so the focus engine cannot move focus behind a picture
             // that is showing no chrome.
-            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop) { input ->
+            .liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop, surface = surface) { input ->
                 val handled = applyOutcome(LiveTvInputPolicy.route(surface, inputState(), input))
                 if (!handled && fullscreen && overlayVisible) lastInteraction += 1
                 handled

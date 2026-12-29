@@ -505,6 +505,25 @@ class OperationsContractCase(unittest.TestCase):
             script.index("page.wait_for_timeout(settle_ms)"),
         )
 
+    def test_ui_baseline_device_poll_is_stable_without_masking_extra_sign_ins(self):
+        contract = runpy.run_path(
+            str(ROOT / "scripts/ui-baseline"), run_name="ui_baseline_device_contract"
+        )
+        path = contract["api_path"]
+        counted = contract["counted_api_calls"]
+        create = "POST /api/v1/auth/device-sign-ins"
+        nearby = "GET /api/v1/auth/device-sign-ins/nearby"
+        poll = "POST /api/v1/auth/device-sign-ins/<id>/poll"
+        first = "/api/v1/auth/device-sign-ins/42a557a3-6672-455d-aa1f-86587b34b399/poll"
+        second = "/api/v1/auth/device-sign-ins/d25579a2-d17c-4267-836e-8272e67acb6a/poll"
+        self.assertEqual("POST " + path(first), poll)
+        self.assertEqual(path(first), path(second))
+        self.assertEqual(path(first.replace("/poll", "/claim")), first.replace("/poll", "/claim"))
+        self.assertEqual(counted("auth", {}, [create, poll]), {create: 1, poll: 1})
+        self.assertEqual(counted("auth", {}, [create, create, poll, poll]), {create: 2, poll: 1})
+        self.assertEqual(counted("auth", {}, [create]), {create: 1})
+        self.assertEqual(counted("home", {}, [nearby, nearby]), {nearby: 2})
+
     def test_ui_baseline_preserves_exact_periodic_route_request_counts(self):
         contract = runpy.run_path(
             str(ROOT / "scripts/ui-baseline"), run_name="ui_baseline_request_contract"
@@ -1637,23 +1656,21 @@ assert.equal(context.ACT_TIMER, null);
         self.assertRegex(derived, r"(?m)^# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:[0-9a-f]{64}$")
 
     def test_base_image_pin_drift_is_reported_weekly_and_gates_nothing(self):
-        # A pin nobody looks at is a stale pin. The weekly dependency audit is
-        # the job that already exists to say "upstream moved", so the report
-        # rides it -- and rides it without a verdict, because updating the
-        # userland the daemon ships is a decision, not a build failure.
+        # A pin nobody looks at is a stale pin. The weekly dependency audit's
+        # workflow already exists to say "upstream moved", so the report runs
+        # there -- and without a verdict, because updating the userland the
+        # daemon ships is a decision, not a build failure.
         workflow = read(".forgejo/workflows/rust-audit.yml")
         step = workflow.split("- name: Report base-image pin drift")
         self.assertEqual(len(step), 2, "the drift report step is missing")
         body = step[1].split("- name:")[0]
         self.assertIn("continue-on-error: true", body)
-        # `continue-on-error` does not make a step run after an earlier one
-        # failed; only a status condition does. Without it the report is
-        # skipped in exactly the weeks the audit it rides on goes red.
-        self.assertRegex(
-            body,
-            r"(?m)^\s+if: \$\{\{ (!cancelled\(\)|always\(\)) \}\}\s*$",
-            "the drift report is skipped whenever an earlier audit step fails",
-        )
+        # Its own job, so no audit step or job can skip it.
+        job = workflow_job_blocks(".forgejo/workflows/rust-audit.yml")["base_image_drift"]
+        self.assertIn("- name: Report base-image pin drift", job)
+        self.assertIn("if: github.event_name == 'schedule'", job)
+        self.assertNotRegex(job, r"(?m)^    needs:")
+        self.assertNotRegex(body, r"(?m)^\s+if:")
         self.assertIn("scripts/image-base-drift Dockerfile", step[1])
         self.assertTrue((ROOT / "scripts/image-base-drift").exists())
 
@@ -3857,7 +3874,7 @@ assert.equal(context.ACT_TIMER, null);
                            "labels": ["ci-nonvoter-compile-amd64"], "implicit_labels": False}
         store = {"name": "fixture-store", "host": "lab2", "os": "Linux", "arch": "X64",
                  "labels": ["ci-nonvoter-store"]}
-        protected = ["media1", "lab3", "lab4", "lab6"]
+        protected = ["media2", "lab3", "lab4", "lab6"]
         backup = {**lab1, "name": "fixture-release-backup", "host": "jump1",
                   "labels": [label for label in lab1["labels"] if label != "incus"]}
 
@@ -5349,10 +5366,52 @@ assert.equal(context.ACT_TIMER, null);
                 )[0]
                 self.assertIn("continue-on-error: true", reporter)
         self.assertIn("run: cargo audit", jobs["workspace"])
-        self.assertIn("run: cargo audit", jobs["fuzz"])
+        self.assertIn("run: cargo audit --file fuzz/Cargo.lock\n", jobs["fuzz"])
+        # Inside `fuzz`, rustup would download that directory's nightly.
+        self.assertNotRegex(
+            jobs["fuzz"].split("- name: Audit the fuzz lockfile", 1)[1].split("\n      -", 1)[0],
+            r"working-directory:",
+        )
         self.assertIn(
             "run: cargo audit --file target/rust-audit/Cargo.lock", scheduled
         )
+        # The CI image carries no cargo-audit. Each job puts the pinned,
+        # checksummed release binary on PATH before the reporter, which would
+        # otherwise compile the latest release from source.
+        self.assertIn('\n  CARGO_AUDIT_VERSION: "0.23.0"\n', workflow)
+        self.assertIn(
+            "\n  CARGO_AUDIT_SHA256: "
+            "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59\n",
+            workflow,
+        )
+        for name in ("workspace", "fuzz", "scheduled"):
+            with self.subTest(pinned_cargo_audit=name):
+                self.assertIn("    runs-on: [ci-fleet-plurx-light-v1]\n", jobs[name])
+                self.assertIn(
+                    "      options: --memory 4g --cpus 3 --pids-limit 4096\n", jobs[name]
+                )
+                install = jobs[name].split("- name: Install the pinned cargo-audit", 1)
+                self.assertEqual(2, len(install))
+                self.assertNotIn("rustsec/audit-check@", install[0])
+                body = install[1].split("\n      -", 1)[0]
+                self.assertNotIn("continue-on-error", body)
+                self.assertIn(
+                    "https://github.com/rustsec/rustsec/releases/download/"
+                    "cargo-audit/v$CARGO_AUDIT_VERSION/cargo-audit-x86_64-unknown-"
+                    "linux-gnu-v$CARGO_AUDIT_VERSION.tgz",
+                    body,
+                )
+                self.assertLess(
+                    body.index('"$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" '
+                               "| sha256sum --check --strict"),
+                    body.index("tar -xzf"),
+                )
+                self.assertIn(
+                    '"$dir/cargo-audit" audit --version '
+                    '| grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"',
+                    body,
+                )
+                self.assertIn('echo "$dir" >> "$GITHUB_PATH"', body)
 
     def test_ci_jobs_use_the_intended_runner_trust_boundary(self):
         def local(*labels):
@@ -5438,6 +5497,8 @@ assert.equal(context.ACT_TIMER, null);
                     "cluster_transport_recovery",
                 }:
                     expected = ci_store
+                elif path == ".forgejo/workflows/lint.yml" and name == "lint":
+                    expected = heavy
                 elif path == ".forgejo/workflows/ci.yml" and name == "cluster_wal":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif (
@@ -5523,13 +5584,17 @@ assert.equal(context.ACT_TIMER, null);
                 # publications failed there on 2026-12-26.
                 self.assertEqual(release_high_cpu, runs_on.group(0), f"{path}:{name}")
 
-        for name, block in workflow_job_blocks(
-            ".forgejo/workflows/rust-audit.yml"
-        ).items():
+        audit_jobs = workflow_job_blocks(".forgejo/workflows/rust-audit.yml")
+        # `base_image_drift` runs no Cargo (it only asks a registry for
+        # digests), so it provisions no toolchain.
+        self.assertEqual(
+            {"workspace", "fuzz", "scheduled", "base_image_drift"}, set(audit_jobs)
+        )
+        for name in ("workspace", "fuzz", "scheduled"):
             self.assertIn(
                 "uses: https://github.com/dtolnay/rust-toolchain@"
                 "4716b85f2fac3e324e64fa2810f6b5c3905760a5",
-                block,
+                audit_jobs[name],
                 f"rust-audit:{name} does not provision the pinned Cargo toolchain",
             )
 
@@ -5870,7 +5935,7 @@ assert.equal(context.ACT_TIMER, null);
         fleet = runner_fleet()
         runners = fleet["runners"]
         voters = set(fleet["voter_hosts"])
-        self.assertTrue(voters)
+        self.assertEqual(voters, {"lab4", "lab6", "media2"})
 
         names = [runner["name"] for runner in runners]
         self.assertEqual(len(names), len(set(names)), "duplicate runner name")
@@ -5880,7 +5945,7 @@ assert.equal(context.ACT_TIMER, null);
                 # runner cannot be filed under the wrong machine and quietly
                 # buy a second slot for its host.
                 # One legacy registration kept its name after moving to a
-                # voter. Pin both its physical host and its limited labels.
+                # former voter. Pin both its physical host and its limited labels.
                 if runner["name"] == "gha-lab3-effort-compile-01":
                     self.assertEqual(runner["host"], "media1")
                     self.assertEqual(runner["labels"], ["lab", "baremetal", "ubuntu-26.04"])
@@ -6007,10 +6072,9 @@ assert.equal(context.ACT_TIMER, null);
             # Runs the image `ci-image.yml` has just published, before any
             # lane pins it, with the same options, credential and shell.
             (".forgejo/workflows/ci-image.yml", "probe"),
-            # `cargo audit`: the image carries no cargo-audit.
-            (".forgejo/workflows/rust-audit.yml", "workspace"),
-            (".forgejo/workflows/rust-audit.yml", "fuzz"),
-            (".forgejo/workflows/rust-audit.yml", "scheduled"),
+            # The drift report needs a Docker daemon and buildx; it stays on
+            # the runner until the VM class with Docker exists.
+            (".forgejo/workflows/rust-audit.yml", "base_image_drift"),
             # Asserts the distribution FFmpeg 8 of ubuntu:26.04, in that
             # container; the image carries the Jellyfin build instead.
             (".forgejo/workflows/validation-nightly.yml", "ffmpeg8-pacing"),

@@ -51,6 +51,7 @@ import tv.plurx.app.data.CreateSessionReq
 import tv.plurx.app.data.Decision
 import tv.plurx.app.data.ClusterFailover
 import tv.plurx.app.data.ClusterNode
+import tv.plurx.app.data.chosenServerName
 import tv.plurx.app.data.DiscoveredCluster
 import tv.plurx.app.data.DiscoveredServer
 import tv.plurx.app.data.Features
@@ -527,7 +528,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     val name = if (node == null) clusterTitle(cluster) else nodeLabel(cluster, node)
                     throw IOException("Couldn't reach $name")
                 }
-                connectToOrigin(address, expected, node?.let { nodeLabel(cluster, it) })
+                connectToOrigin(address, expected, node?.let { nodeLabel(cluster, it) }, clusterTitle(cluster))
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -556,8 +557,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clusterTitle(cluster: DiscoveredCluster): String =
-        cluster.clusterId?.let { _clusterFacts.value[it] }?.name?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cluster.fallbackTitle
+        cluster.title(cluster.clusterId?.let { _clusterFacts.value[it] }?.name)
 
     /** The cluster's own label for a node, when an earlier sign-in learned one
      *  for its address, before its discovered name. */
@@ -1927,7 +1927,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { reportProgress(itemId, positionMs, durationMs, method) }
     }
 
-    private suspend fun connectToOrigin(normalized: String, expecting: String? = null, pinLabel: String? = null) {
+    /** [title] is what the picker called this server, for one that reports no chosen name. */
+    private suspend fun connectToOrigin(
+        normalized: String,
+        expecting: String? = null,
+        pinLabel: String? = null,
+        title: String? = null,
+    ) {
         signIns.advance()
         invalidateLibraryPager()
         // In memory and on disk, the token travels with the origin: this
@@ -1943,6 +1949,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         origin = normalized
         api = candidate
         adoptServerFacts(info)
+        serverName = serverName ?: title
         serverHostname = null
         if (identityOrigin.isEmpty() || !sameCluster(serverInstanceId, info.instance_id)) identityOrigin = normalized
         serverInstanceId = info.instance_id
@@ -1983,7 +1990,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun adoptServerFacts(info: Server) {
-        serverName = info.name
+        serverName = chosenServerName(info.name)
         Session.displayModeMatch = info.display_mode_match
         Session.displayAwareAuto = info.playback_display_aware_auto
         Session.autoAbr = info.playback_auto_abr
@@ -2065,7 +2072,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (known != info.instance_id) invalidateLibraryPager()
                 serverInstanceId = info.instance_id
                 adoptServerFacts(info)
-                serverName = node?.display_name ?: info.name
+                serverName = chosenServerName(node?.display_name) ?: serverName
                 serverHostname = node?.hostname
                 Session.configureCluster(info.instance_id, identityOrigin)
                 settings.saveServerIdentity(expectedOrigin, info.instance_id, expectedOrigin = expectedOrigin)
