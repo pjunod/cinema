@@ -2825,13 +2825,15 @@ async fn sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_co
     }
 }
 
-#[tokio::test]
-async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_titles() {
+const OFFLINE_VIEWER_TOKEN: &str = "synthetic-continue-login";
+
+/// B with one viewer assigned a library, and part-way through a title, on each
+/// of two active imports whose Sources cannot be reached.
+async fn two_offline_sources() -> (AppState, i64, Vec<uuid::Uuid>) {
     use plurx_core::{
         secrets::SharingSecretPurpose,
         store::sharing_catalogue::{RemoteWatch, RemoteWatchUpdate},
     };
-    let _serial = BODY_FIXTURES.lock().await;
     let (_, state) = super::super::tests::test_app_with_state();
     state
         .store
@@ -2843,7 +2845,7 @@ async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_title
         .create_user("continue-current-viewer", "synthetic-hash", false)
         .await
         .expect("viewer");
-    let token = "synthetic-continue-login";
+    let token = OFFLINE_VIEWER_TOKEN;
     state
         .store
         .create_token(&plurx_core::auth::hash_token(token), user.id, None)
@@ -2948,33 +2950,126 @@ async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_title
             .expect("B history");
         imports.push(import);
     }
+    (state, user.id, imports)
+}
+
+async fn offline_viewer_get(app: &Router, path: &str) -> (StatusCode, Value) {
+    let connection = crate::SharingConnectionCancellation::new();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("authorization", format!("Bearer {OFFLINE_VIEWER_TOKEN}"))
+                .extension(connection.clone())
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (status, serde_json::from_slice(&bytes).expect("JSON"))
+}
+
+/// The list is B's own assignments, so a Source that is away hides neither its
+/// own row nor another Source's; only B's authority decides what is listed.
+#[tokio::test]
+async fn sharing_assigned_libraries_list_answers_while_sources_are_away() {
+    let _serial = BODY_FIXTURES.lock().await;
+    let (state, user, imports) = two_offline_sources().await;
+    let app = super::super::router(state.clone());
+    let path = "/api/v1/shared/libraries";
+    let (status, list) = offline_viewer_get(&app, path).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let rows = list["libraries"].as_array().expect("libraries");
+    assert_eq!(rows.len(), 2);
+    for import in &imports {
+        let row = rows
+            .iter()
+            .find(|row| row["import_id"] == json!(import))
+            .expect("every assigned import is listed");
+        assert_eq!(row["library_id"], "12");
+        assert_eq!(row["availability"], "unverified");
+        // Which Source is away is learned from its own route.
+        let (status, _) =
+            offline_viewer_get(&app, &format!("/api/v1/shared/imports/{import}/libraries")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let captured = state
+        .store
+        .sharing_imports()
+        .await
+        .expect("imports")
+        .into_iter()
+        .find(|import| import.id == imports[0])
+        .expect("import");
+    // The first import's library moves to another account.
+    let other = state
+        .store
+        .create_user("other-viewer", "synthetic-hash", false)
+        .await
+        .expect("other viewer");
+    state
+        .store
+        .assign_share_viewers(
+            imports[0],
+            2,
+            vec![Assignment {
+                library_id: source_id("12").expect("ID"),
+                user_id: other.id,
+            }],
+            2000,
+        )
+        .await
+        .expect("move assignment");
+    let (status, list) = offline_viewer_get(&app, path).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = list["libraries"].as_array().expect("libraries");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["import_id"], json!(imports[1]));
+    // An assignment lost while the list was being built still refuses it.
+    let lost = receiver_scope(
+        &captured,
+        vec![source_id("12").expect("ID")],
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("captured scope")
+    .scope;
+    assert!(receiver_json_scoped(
+        &state,
+        OFFLINE_VIEWER_TOKEN,
+        user,
+        vec![lost],
+        Vec::new(),
+        json!({}),
+    )
+    .await
+    .is_err());
+    state
+        .store
+        .delete_token(&plurx_core::auth::hash_token(OFFLINE_VIEWER_TOKEN))
+        .await
+        .expect("logout");
+    let (status, _) = offline_viewer_get(&app, path).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sharing_continue_http_keeps_offline_groups_separate_without_stale_titles() {
+    let _serial = BODY_FIXTURES.lock().await;
+    let (state, _, imports) = two_offline_sources().await;
+    let token = OFFLINE_VIEWER_TOKEN;
     let app = super::super::router(state.clone());
     let call = |path: String| {
         let app = app.clone();
-        let connection = crate::SharingConnectionCancellation::new();
-        async move {
-            let response = app
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header("authorization", format!("Bearer {token}"))
-                        .extension(connection.clone())
-                        .body(Body::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            let status = response.status();
-            let bytes = response
-                .into_body()
-                .collect()
-                .await
-                .expect("body")
-                .to_bytes();
-            let value: Value = serde_json::from_slice(&bytes).expect("JSON");
-            drop(connection);
-            (status, value)
-        }
+        async move { offline_viewer_get(&app, &path).await }
     };
     let start = std::time::Instant::now();
     let (status, index) = call("/api/v1/shared/continue-watching".into()).await;

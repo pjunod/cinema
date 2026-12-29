@@ -2393,6 +2393,9 @@ async fn viewer_watched(
         _ => Err(missing()),
     }
 }
+/// B's own list of what this viewer is assigned. It carries nothing read from a
+/// Source, so B's current login, import and assignment authority decides it
+/// alone. Asking the Sources too made one that was away refuse the whole list.
 async fn viewer_assigned_libraries(
     State(state): State<AppState>,
     super::extract::AuthUser(user): super::extract::AuthUser,
@@ -2413,22 +2416,18 @@ async fn viewer_assigned_libraries(
             .await
             .map_err(unavailable)?;
         if !assigned.is_empty() {
-            scopes.push(receiver_scope(
-                &import,
-                assigned.clone(),
-                Vec::new(),
-                Vec::new(),
-            )?);
+            scopes.push(receiver_scope(&import, assigned.clone(), Vec::new(), Vec::new())?.scope);
         }
         for library in assigned {
             libraries.push(json!({"import_id":import.id,"server_id":import.source_server_id,"catalogue_epoch":import.catalogue_epoch,"library_id":library,"source_name":import.source_name,"availability":"unverified"}));
         }
     }
-    receiver_json(
+    receiver_json_scoped(
         &state,
         &token,
         user.id,
         scopes,
+        Vec::new(),
         json!({"libraries":libraries}),
     )
     .await

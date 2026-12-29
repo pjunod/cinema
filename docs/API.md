@@ -5536,7 +5536,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 
 | Method | Absolute path | Operation |
 |---|---|---|
-| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names. Availability is explicitly unverified until the Source is read. |
+| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names, from this server's own active imports and assignments. No Source is contacted, so one that is away hides nothing. `availability` is always `unverified`: whether a Source is reachable is learned from its own `/shared/imports/{import}/libraries`, which answers 503 while it is away. |
 | GET | `/api/v1/shared/imports/{import}/libraries` | Read current Source libraries visible through this viewer's assignments. |
 | GET | `/api/v1/shared/imports/{import}/libraries/{library}/items` | Read a bounded catalogue page with its Source cursor. Optional `sort` (`title`, `added`, `year`, `resolution`) and `show` (`all`, `unwatched`, `inprogress`, `watched`). Rows carry `resolution` and this viewer's `watch`; the first page also returns `sorts` (the orders this Source offers) and, unfiltered, `total`. `watched` and `inprogress` come from this server's own history (at most 200, newest first). |
 | GET | `/api/v1/shared/imports/{import}/items/{item}/children` | Read a bounded page of children after authorizing the current parent item. |
