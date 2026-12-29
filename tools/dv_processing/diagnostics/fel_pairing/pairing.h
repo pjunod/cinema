@@ -131,9 +131,10 @@ static inline enum pair_result pair_scan(
 // The caller must establish those witnesses independently of AU timing.
 static inline enum pair_result pair_recover_late_el(
     struct pair_receipt *out, const struct pair_receipt *reference,
-    const struct pair_picture *bl, const struct pair_picture *el, size_t count) {
+    const struct pair_picture *bl, const struct pair_picture *el, size_t count,
+    const struct pair_picture *next_bl) {
   *out = (struct pair_receipt){.result = PAIR_INCOMPLETE};
-  if (!reference || reference->result != PAIR_OK || !count ||
+  if (!reference || !next_bl || reference->result != PAIR_OK || !count ||
       count > PAIR_LIMIT || count != reference->count)
     return out->result;
   for (size_t i = 0; i < count; i++) {
@@ -147,9 +148,12 @@ static inline enum pair_result pair_recover_late_el(
     if (!b.witness || !e.witness || bl[i].witness != b.witness ||
         el[i].witness != e.witness || bl[i].poc != b.poc || el[i].poc != e.poc)
       return out->result = PAIR_IDENTITY;
+    const struct pair_picture *carrier = i + 1 < count ? &bl[i + 1] : next_bl;
+    if (carrier->au != el[i].au)
+      return out->result = PAIR_DISCONTINUITY;
     if (!pair_valid_time(bl[i]) || !pair_valid_time(el[i]) ||
-        !pair_same_time(bl[i].time, b.time) ||
-        (i && !pair_same_time(bl[i].time, el[i - 1].time)))
+        !pair_valid_time(*carrier) || !pair_same_time(bl[i].time, b.time) ||
+        !pair_same_time(el[i].time, carrier->time))
       return out->result = PAIR_TIMING;
   }
   // Preserve the scan's POC mapping, but recheck the actual source AUs and

@@ -116,6 +116,9 @@ static void render(const struct fixture *f, uint16_t result[FIXTURE_COUNT][24]) 
 static void test_late_epoch(void) {
   struct fixture f = fixture_from_order(el_order);
   struct pair_receipt reference, proof;
+  const struct pair_picture next_bl = {
+      .au = f.bl[FIXTURE_COUNT - 1].au + 1, .closed_idr = true,
+      .timing_origin = PAIR_CONTAINER, .time = {window.end, 40}};
   assert(scan(&reference, &f) == PAIR_OK);
   uint16_t expected[FIXTURE_COUNT][24], actual[FIXTURE_COUNT][24];
   render_verified(&f, &reference, expected);
@@ -125,27 +128,39 @@ static void test_late_epoch(void) {
   for (size_t i = 0; i < FIXTURE_COUNT; i++) {
     f.el[i].au++;
     f.el[i].time = i + 1 < FIXTURE_COUNT ? f.bl[i + 1].time
-                                         : (struct pair_time){window.end, 40};
+                                         : next_bl.time;
   }
   assert(scan(&proof, &f) == PAIR_ANCHOR);
-  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT) == PAIR_OK);
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT,
+                              &next_bl) == PAIR_OK);
   render_verified(&f, &proof, actual);
   assert(!memcmp(expected, actual, sizeof(actual)));
 
   // Reset POC and inherited timestamps survive a substitution from a
   // different epoch. A changed enhancement or RPU must invalidate the proof.
   f.el[2].witness++;
-  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT) == PAIR_IDENTITY);
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT,
+                              &next_bl) == PAIR_IDENTITY);
   struct pair_runtime rt = {0};
   assert(pair_begin(&rt, &proof) == PAIR_IDENTITY);
   closed(&rt);
   f.el[2].witness--;
   f.el[2].au++;
-  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT) == PAIR_DISCONTINUITY);
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT,
+                              &next_bl) == PAIR_DISCONTINUITY);
   f.el[2].au--;
   f.el[1].time.duration++;
-  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT) == PAIR_TIMING);
-  assert(pair_recover_late_el(&proof, NULL, f.bl, f.el, FIXTURE_COUNT) == PAIR_INCOMPLETE);
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT,
+                              &next_bl) == PAIR_TIMING);
+  f.el[1].time.duration--;
+  f.el[FIXTURE_COUNT - 1].time.duration++;
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT,
+                              &next_bl) == PAIR_TIMING);
+  f.el[FIXTURE_COUNT - 1].time.duration--;
+  assert(pair_recover_late_el(&proof, &reference, f.bl, f.el, FIXTURE_COUNT,
+                              NULL) == PAIR_INCOMPLETE);
+  assert(pair_recover_late_el(&proof, NULL, f.bl, f.el, FIXTURE_COUNT,
+                              &next_bl) == PAIR_INCOMPLETE);
 }
 
 static void test_reorder_and_pixels(void) {
