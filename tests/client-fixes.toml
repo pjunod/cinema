@@ -10959,7 +10959,7 @@ id = "apple.settings-server-label-names-the-node"
 commits = []
 supplements = "android.settings-server-label-names-the-node"
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "serverName = node.displayName ?? info.name"
+source_anchor = "serverName = PlurxClientDefaults.chosenServerName(node.displayName) ?? serverName"
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testAChosenNameKeepsTheAnsweringNodeVisible"
 
@@ -10967,7 +10967,7 @@ test_anchor = "testAChosenNameKeepsTheAnsweringNodeVisible"
 id = "android.settings-server-label-names-the-node"
 commits = ["0d5af614d", "10cc3b92e"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
-source_anchor = "serverName = node?.display_name ?: info.name"
+source_anchor = "serverName = chosenServerName(node?.display_name) ?: serverName"
 test = "clients/android/app/src/test/java/tv/plurx/app/data/ServerLabelTest.kt"
 test_anchor = "aChosenNameKeepsTheAnsweringNodeVisible"
 
