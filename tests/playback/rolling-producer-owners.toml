@@ -5598,7 +5598,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/system/tests.rs" = 2
 "crates/plurxd-http/src/http/tests.rs" = 42
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 6
-"crates/plurxd-http/src/http/transcode_copies.rs" = 4
+# +1: the pause before a busy holder is asked again; the copy's cancel and
+# deadline bound it.
+"crates/plurxd-http/src/http/transcode_copies.rs" = 5
 "crates/plurxd-http/src/https/admin.rs" = 3
 "crates/plurxd-http/src/https/transport.rs" = 7
 "crates/plurxd-http/src/lib.rs" = 8
@@ -8565,7 +8567,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd-http/src/http/trakt.rs" = 1
-"crates/plurxd-http/src/http/transcode_copies.rs" = 1
+# The copy answer tests build and read HTTP statuses (+4); nothing is launched.
+"crates/plurxd-http/src/http/transcode_copies.rs" = 5
 "crates/plurxd-http/src/http/web.rs" = 3
 "crates/plurxd-http/src/https/redirect.rs" = 12
 "crates/plurxd-http/src/https/transport.rs" = 3
