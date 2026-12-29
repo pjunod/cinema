@@ -260,6 +260,25 @@ class EncoreLibraryChannelsTouchTest {
         movedOn()
     }
 
+    /** Full screen says it in the page's words, and brings back controls that were put away. */
+    @Test fun fullScreenSaysThatAPausedChannelMovedOn() {
+        open(playing)
+        rig.tap("Full screen")
+        rig.tap("Pause")
+        assertTrue(shows("Night Ferry")); assertFalse(shows("moved on"))
+        rig.pressBack()
+        assertFalse(shows("Resume live"))
+        state = state.copy(problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, harbor))
+        rig.settle()
+        assertTrue(shows("Harbor Nights has moved on. Resume joins what is on now."))
+        assertTrue(shows("Resume live"))
+        // What followed has started by now, so it is not still to come.
+        assertFalse(shows("Night Ferry"))
+        state = state.copy(paused = false, problem = null)
+        rig.settle()
+        assertFalse(shows("moved on"))
+    }
+
     @Test fun deletingAChannelAsksFirst() {
         val asked = mutableListOf<String>()
         val vm = rig.viewModel { name, _ -> asked += name; if (name == "deleteLibraryChannel") Unit else error(name) }

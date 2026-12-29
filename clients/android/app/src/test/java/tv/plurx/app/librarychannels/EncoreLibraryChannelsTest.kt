@@ -273,6 +273,16 @@ class EncoreLibraryChannelsTest {
         assertTrue(rig.shows("5 channels")); saysNothingOfThePlayers()
     }
 
+    @Test fun fullScreenSaysThatAPausedChannelMovedOn() {
+        open(playing)
+        rig.press(Key.DirectionCenter); assertFocus("Pause")
+        rig.press(Key.DirectionCenter); assertTrue(state.paused)
+        rig.pressBack(); assertTrue(nothingSays("Resume live"))
+        state = state.copy(problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, harbor)); rig.settle()
+        assertTrue(rig.shows("Harbor Nights has moved on. Resume joins what is on now."))
+        assertFocus("Resume live"); assertTrue(nothingSays("Night Ferry"))
+    }
+
     @Test fun aProgrammeThatEndsEarlySaysWhatIsNext() {
         open(playing.copy(message = "This programme ended early. Waiting for its scheduled boundary.", problem = ChannelProblem(ChannelProblem.Kind.EndedEarly, harbor)))
         assertTrue(rig.shows("Next: Night Ferry at "))

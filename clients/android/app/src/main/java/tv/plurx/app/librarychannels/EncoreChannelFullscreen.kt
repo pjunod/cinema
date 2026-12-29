@@ -95,6 +95,10 @@ internal fun EncoreChannelFullscreen(
         controls = false
     }
 
+    val moved = if (state.problem?.kind == ChannelProblem.Kind.MovedOnWhilePaused) channelNote(state, schedule) else null
+    // Said with the controls, so controls the viewer had put away come back.
+    LaunchedEffect(moved != null) { if (moved != null) controls = true }
+
     // A held key is one start: the channel it stops on.
     var going by remember { mutableStateOf<LibraryChannel?>(null) }
     // What a change went to is said until a little after it is on screen.
@@ -173,7 +177,7 @@ internal fun EncoreChannelFullscreen(
                 details[joined?.item_id ?: onNow?.item_id]?.files?.firstOrNull { it.id == file }?.let(::qualityFacts).orEmpty().take(3).forEach { QualityPill(it, Color.White) }
             },
             airing = LiveTvAiring(
-                airing, (joined?.let { schedule.from(channel.id, it.ends_at_ms) } ?: schedule.next(channel.id))?.asAiring(),
+                airing, if (moved != null) null else (joined?.let { schedule.from(channel.id, it.ends_at_ms) } ?: schedule.next(channel.id))?.asAiring(),
                 airing?.let { (now - it.start).toFloat() / it.seconds.coerceAtLeast(1) },
             ),
             actions = if (alone) emptyList() else if (touch) listOfNotNull(
@@ -203,6 +207,7 @@ internal fun EncoreChannelFullscreen(
             // A finger reads the bar; only a remote goes up to it.
             place = airing?.takeIf { !touch }?.let { "${liveTvTime(now)} · ${encoreDuration((it.end - now) * 1000)} left" },
             onBack = onLeave.takeIf { touch },
+            note = moved.takeIf { going == null },
         )
     }
 }

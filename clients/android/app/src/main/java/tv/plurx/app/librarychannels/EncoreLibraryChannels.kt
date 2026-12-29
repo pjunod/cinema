@@ -231,8 +231,8 @@ private fun channelStatus(state: LibraryChannelPlayerState, loading: Boolean, em
 
 private fun channelCount(count: Int) = "$count ${if (count == 1) "channel" else "channels"}"
 
-/** What a viewer is told under the picture's title, when there is something to tell. */
-private fun channelNote(state: LibraryChannelPlayerState, schedule: ChannelSchedule): String? {
+/** What a viewer is told under the picture's title, when there is something to tell. Full screen says some of it too. */
+internal fun channelNote(state: LibraryChannelPlayerState, schedule: ChannelSchedule): String? {
     val problem = state.problem ?: return null
     val name = problem.channel?.name ?: return null
     return when (problem.kind) {

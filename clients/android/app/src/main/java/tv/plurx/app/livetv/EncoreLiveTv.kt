@@ -621,6 +621,8 @@ internal fun EncorePictureOverlay(
     place: String? = null,
     /** Under a finger, what is on stands at the top beside this way back, with what follows across from it. */
     onBack: (() -> Unit)? = null,
+    /** Something to tell about what is on, said over the bar. */
+    note: String? = null,
 ) {
     val controls = remember { mutableMapOf<String, FocusRequester>() }
     fun focusOf(key: String) = controls.getOrPut(key) { FocusRequester() }
@@ -661,6 +663,7 @@ internal fun EncorePictureOverlay(
                 )
                 facts()
             }
+            note?.let { Text(it, color = Color.White, fontSize = 14.sp, lineHeight = 19.sp) }
             airing.now?.let { programme ->
                 Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(liveTvTime(programme.start), color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
