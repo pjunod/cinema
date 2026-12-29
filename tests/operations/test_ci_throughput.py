@@ -126,6 +126,8 @@ class RustGateTests(unittest.TestCase):
         self.assertNotIn("cargo-cache", job(measure, "measure"))
         self.assertIn("mode: [parallel, serial]", header(measure, "measure"))
         self.assertIn("runner.temp", measure_steps["Measure"])
+        self.assertIn('[ "${{ matrix.mode }}" = parallel ] && [ "$CARGO_BUILD_JOBS" -lt 2 ]',
+                      run_text(measure_steps["Measure"]))
         self.assertIn('budget="$(python3 scripts/ci-cargo-jobs)"', run_text(measure_steps["Measure"]))
         self.assertIn('scripts/k08-build-measure "${{ matrix.mode }}"', run_text(measure_steps["Measure"]))
 

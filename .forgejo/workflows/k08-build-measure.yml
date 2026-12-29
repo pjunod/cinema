@@ -82,6 +82,10 @@ jobs:
         run: |
           # The check profile covers cargo check only. Use the default budget
           # for the later debug link and test binary builds.
+          if [ "${{ matrix.mode }}" = parallel ] && [ "$CARGO_BUILD_JOBS" -lt 2 ]; then
+            echo "::error::The VM allows just one Cargo job. Both modes would measure serial checks."
+            exit 1
+          fi
           budget="$(python3 scripts/ci-cargo-jobs)"
           export K08_BUILD_JOBS="${budget#CARGO_BUILD_JOBS=}"
           scripts/k08-build-measure "${{ matrix.mode }}"
