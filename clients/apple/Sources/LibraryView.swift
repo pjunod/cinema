@@ -445,7 +445,7 @@ struct LibraryView: View {
                         ScrollView(.horizontal) {
                             LazyHStack(alignment: .top, spacing: cardSpacing) {
                                 ForEach(rowItems(group)) { item in
-                                    NavigationLink(value: Route.item(item.id)) {
+                                    NavigationLink(value: item.route) {
                                         if collection.supportsRecordedSort {
                                             LandscapeCard(item: item, width: landscapeWidth)
                                         } else {
@@ -459,7 +459,7 @@ struct LibraryView: View {
                                     #if os(tvOS)
                                     .focused($focusedItem, equals: item.id)
                                     #endif
-                                    .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
+                                    .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: item.route) }
                                 }
                                 #if os(tvOS)
                                 if group.items.count > Self.tvRowCap {
@@ -503,7 +503,7 @@ struct LibraryView: View {
         } else {
             LazyVGrid(columns: columns, alignment: .leading, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                 ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
-                    NavigationLink(value: Route.item(item.id)) {
+                    NavigationLink(value: item.route) {
                         PosterCard(item: item, width: posterWidth)
                     }
                     .posterButtonStyle()
@@ -513,7 +513,7 @@ struct LibraryView: View {
                     #if os(tvOS)
                     .focused($focusedItem, equals: item.id)
                     #endif
-                    .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: .item(item.id)) }
+                    .remoteControl("item:\(item.id)", label: item.title) { remoteNavigation.navigate(to: item.route) }
                     .onAppear {
                         visibleIndices.insert(index)
                         Task { await state.fetchUntil(LibraryGridPrefetch.exclusiveCount(lastVisibleIndex: index, columns: gridColumns)) }
@@ -1015,7 +1015,7 @@ private struct LibraryGroupView: View {
                     LazyVGrid(columns: columns,
                               alignment: encoreTV ? .leading : .center, spacing: encoreTV ? EncoreTVGrid.rowSpacing : 24) {
                         ForEach(items) { item in
-                            NavigationLink(value: Route.item(item.id)) {
+                            NavigationLink(value: item.route) {
                                 if landscape {
                                     LandscapeCard(item: item, width: cardWidth)
                                 } else {
@@ -1025,7 +1025,7 @@ private struct LibraryGroupView: View {
                                 .titleQuickActions(item)
                                 .id(item.id)
                                 .accessibilityIdentifier("item:\(item.id)")
-                                .remoteControl("item:\(item.id)", label: item.title) { navigation.navigate(to: .item(item.id)) }
+                                .remoteControl("item:\(item.id)", label: item.title) { navigation.navigate(to: item.route) }
                         }
                     }
                 }
