@@ -3384,9 +3384,8 @@ Upgrade one node at a time. Check readiness, protocol and eligibility.
 Keep one eligible owner per ingress cohort. Drain its old ingress and
 sessions before upgrading the last node.
 
-Deleted IDs stay retired. After deleting the newest account, create the next
-one on an upgraded node. Builds before 2026-12-26 refuse that creation, so
-after rollback, upgrade again first.
+After deleting the newest account, only an upgraded node can create the next
+one, even after rollback.
 
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
