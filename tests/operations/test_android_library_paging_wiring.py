@@ -21,7 +21,7 @@ class AndroidLibraryPagingWiringCase(unittest.TestCase):
         self.assertIn("pager.setDriveToCompletion(rows || filter != WatchFilter.Everything || query.isNotBlank())", body)
         # Arrival settles on the Back stop unless the screen was opened on a
         # title or focus has already come back to the poster that was opened.
-        self.assertIn("RequestInitialFocus(stopFocus, enabled = !direct && !itemFocus.settled, onFocusRequested = { stopSettled = true })", body)
+        self.assertIn("RequestInitialFocus(stopFocus, enabled = !direct && !itemFocus.settled, token = arrivals, onFocusRequested = { stopSettled = true })", body)
         self.assertIn("itemsIndexed(shown, key = { _, item -> item.id })", body)
         pager = (ROOT / "clients/android/app/src/main/java/tv/plurx/app/ui/LibraryPager.kt").read_text()
         self.assertIn("fun setWatchFilter(filter: WatchFilter) = setDriveToCompletion(filter != WatchFilter.Everything)", pager)
