@@ -27,6 +27,14 @@ fn a_start_on_an_entry_boundary_names_that_entry() {
         );
         if start_ms > 0 {
             assert_eq!(
+                vod_serve_delivery::preferred_playlist_start_ms(
+                    start_ms as f64 / 1_000.0,
+                    6_911_071
+                ),
+                Some(start_ms),
+                "the playlist hint names the same entry"
+            );
+            assert_eq!(
                 entry_containing(&plan, (start_ms - 1) as f64 / 1_000.0),
                 entry.index - 1,
                 "a start one millisecond earlier"
