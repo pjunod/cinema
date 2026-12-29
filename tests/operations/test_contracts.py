@@ -6111,7 +6111,8 @@ assert.equal(context.ACT_TIMER, null);
                         self.assertIn("nodejs", bootstrap)
                         self.assertIn("node --version", bootstrap)
                         self.assertIn("rustup", bootstrap)
-                        self.assertIn("rustup toolchain install --profile minimal --no-self-update", block)
+                        self.assertIn('tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"]', block)
+                        self.assertIn('rustup toolchain install --profile minimal --no-self-update "$channel"', block)
                         self.assertIn("ffmpeg::tests::nightly_runner_has_ffmpeg_readrate", block)
                         self.assertIn("-- --exact --ignored --nocapture", block)
                     if (relative, name) in outside:
