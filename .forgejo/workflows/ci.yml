@@ -1347,9 +1347,9 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     # Retained outcomes still require compiling the large current native targets.
     runs-on: [ci-nonvoter-heavy-amd64]
-    # Run 13264 passed 227 test result groups before the 60-minute limit
-    # interrupted compilation of the first Store promotion test.
-    timeout-minutes: 90
+    # On a cold target in 22661, compilation took over
+    # 85 minutes. Leave time for serial recovery and cache cleanup.
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
@@ -2380,8 +2380,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # In 22661 the native amd64 build alone took 88 minutes. The
+          # package still has to start and pass its smoke tests after that.
           - arch: amd64
-            timeout_minutes: 90
+            timeout_minutes: 120
             compile_build_arg: ""
             ready_timeout_seconds: 60
             target: x86_64-unknown-linux-gnu
