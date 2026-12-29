@@ -270,6 +270,11 @@ const _: () = assert!(migration_is(
     MAINTENANCE_INDEXES_VERSION,
     super::background_job_maintenance_indexes::SCHEMA
 ));
+const QUEUE_UPKEEP_VERSION: i64 = 180;
+const _: () = assert!(migration_is(
+    QUEUE_UPKEEP_VERSION,
+    super::background_queue_upkeep::SCHEMA
+));
 const _: () = assert!(migration_is(
     super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
     super::reader_turns::SCHEMA
@@ -1644,6 +1649,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_engine_receipts_schema::SCHEMA,
     // v179: kinds of background work take turns at a full disk's readers.
     super::reader_turns::SCHEMA,
+    // v180: the queue maintenance write visits only the rows a reader found.
+    super::background_queue_upkeep::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
