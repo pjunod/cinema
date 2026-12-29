@@ -99,8 +99,10 @@ for playback or a bound on a real decoder's memory.
    refusal accounting. Prove MEL skips EL decode through the production
    entry point and verify already-paired output bit for bit on actual media.
 
-Production enablement needs a measured, timing-only library candidate and
-the scan, receipt, refusal, composition and reporting proofs in
-E-6456E93403. The historical census sample had ten unmeasured FEL files and
-no assessed pairing rows. The prototype and software control leave
-production entry points and shipping FFmpeg patches untouched.
+The [December census](../fel_census/README.md#library-result-december-2026)
+found a missing base picture with surviving enhancement and late metadata.
+The prototype assumes a shared start and a complete permutation of timing
+slots. It cannot certify an orphaned picture or recover across displaced
+starts. Production recovery still needs independent evidence of both picture
+and metadata identity, verified scan receipts and pixel comparisons
+(E-6456E93403).
