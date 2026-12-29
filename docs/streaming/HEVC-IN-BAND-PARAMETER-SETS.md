@@ -208,9 +208,9 @@ copies that actually delete something:
 
 | Copy | Parameter sets | Admission |
 |---|---|---|
-| VOD, census says they vary | kept | no proof needed |
+| VOD, census says they vary | kept, and written into keyframes that lack them (below) | no proof needed |
 | VOD, census says they repeat the record | deleted (today's bytes) | #535's proof, or the Developer override |
-| Rolling (the fallback while a title is unproven) | always kept | no proof, no override |
+| Rolling (the fallback while a title is unproven) | always kept, and written into keyframes that lack them where they vary (below) | no proof, no override |
 | Progressive `stream.mp4` | always kept | no proof, no override |
 | Shared growing copy, census says they vary | kept | no proof; the copy refuses if a random access sample it serves carries no PPS ([packet proof](HEVC-PACKET-CONFIGURATION-PROOF.md) §3) |
 
@@ -218,6 +218,54 @@ So an unanalysed title plays with correct colour through the rolling
 fallback instead of being refused, UNABOMBER plays through VOD once its
 retaining index exists, and the Developer override now matters only for a
 VOD copy that would delete unproven parameter sets.
+
+**A kept set must also be there to find.** Keeping the sets is enough only
+while every keyframe carries its own. A film can redefine its PPS and then
+stop repeating it. Played through, that decodes; a seek to such a keyframe
+decoded with the sample entry's PPS, or whichever came last. Measured on a
+generated title (2026-12-22, FFmpeg 9.1, the retaining filter): every frame
+matched the source played through, 0 of 96 after a seek into the bare part.
+
+VOD and rolling copies therefore write the sets in force into those keyframes
+(`fmp4/entry_sets.rs`). "In force" is the last definition of each VPS, SPS and
+PPS id in decode order, starting from the sample entry's. A set is written only
+if some definition of it differs from the sample entry's, or if it is read
+against a set that does: a decoder that meets a new VPS drops the SPS and PPS
+it held. It is written only where the keyframe does not define it itself, and
+only into the first sample of a fragment, where a segment can start. A film
+whose sets never change, or whose keyframes all carry them, keeps its bytes.
+
+- **VOD.** The index pass reads the whole film, so it records which sets are
+  in force from which row (`PromotionInputs::entry_sets`), including the
+  sample entry's for bare keyframes before the first change: a decoder that
+  seeks back there still holds a later definition. Every generation writes
+  from that record by row, so it does not matter where one starts. The rows
+  keep the sizes the pipe emits, which is what a landing is matched against;
+  the sets go in after the match. The recipe marker `plurx-hevc-entry-sets`
+  re-keys retaining copies only, so those indexes are built once more and no
+  others are. Planned sizes (`est_bytes`) do not count the sets, some tens of
+  bytes for each keyframe; the margin the memory bounds add covers them.
+  During the scan, changes refer to shared definitions. The 32 MiB history
+  budget counts each distinct definition once and the references at each
+  change. If it runs out, the indexer returns Unsupported before recording
+  another change.
+- **Rolling.** The copy follows the sets as it reads (`HevcActiveSets`). With a
+  `varying` census it writes them from the first keyframe; without one, once
+  the stream has shown a change, because a title that never repeats its sets
+  usually never changes them. Without a census, bare keyframes before the first
+  change have already been served without sets, so a seek back to one after
+  playing past the change decodes with the later PPS until the index exists.
+- **Not covered: a rolling start past the last change.** Such a copy never
+  reads the definition in force, and the sample entry's may be stale. Only
+  reading the film from its start would tell, which is what the index pass
+  does. The copy writes nothing it has not read, so until it meets a set in
+  band it serves those keyframes as before, with the wrong PPS. The title
+  plays correctly from any point once its index exists.
+- **The shared growing copy** still refuses a keyframe without its PPS. Its
+  ranges start anywhere, before an index exists, and must be byte-identical
+  wherever they start; a range that had read the change and one that had not
+  would disagree about the same keyframe. An index sealed from its rows has no
+  bare keyframe to record.
 
 **VOD stays available.** The index compares each clean fragment's promotion
 inputs to decide whether one init can describe the film. A type the record

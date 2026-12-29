@@ -1621,6 +1621,8 @@ paths = [
   "crates/plurxd-media-core/src/hdr10plus_rolling_tests.rs",
   "crates/plurx-core/src/fmp4/dvh1.rs",
   "crates/plurx-core/src/fmp4/dvh1_tests.rs",
+  "crates/plurx-core/src/fmp4/entry_sets.rs",
+  "crates/plurx-core/src/fmp4/entry_sets_tests.rs",
   "crates/plurx-core/src/fmp4/track_projection.rs",
   "crates/plurx-core/src/fmp4/trim.rs",
   "crates/plurx-core/src/fmp4/trim_tests.rs",

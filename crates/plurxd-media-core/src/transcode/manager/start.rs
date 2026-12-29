@@ -3895,6 +3895,13 @@ impl TranscodeManager {
             {
                 logical["copyseg_dvh1_guard"] = serde_json::json!(1);
             }
+            // The same for the sets it writes into bare keyframes.
+            if segmenting && video_options.retains_hevc_parameter_sets() {
+                logical["copyseg_entry_sets"] = serde_json::json!([
+                    plurx_core::hevc_configuration::ENTRY_SETS_REVISION,
+                    u32::from(video_options.hevc_parameter_sets_vary()),
+                ]);
+            }
             let logical = serde_json::to_vec(&logical).ok();
             match logical {
                 Some(logical) => {
