@@ -1512,6 +1512,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Home's Resume or Start over on a title from another server: its page starts it on arrival. */
     internal fun startSharedOnArrival(itemId: Long, fromStart: Boolean) { sharedStart = itemId to fromStart }
 
+    /** A page left before it could start the title: opening it later is only looking. */
+    internal fun dropSharedStart(itemId: Long) { if (sharedStart?.first == itemId) sharedStart = null }
+
     /** The start waiting for [itemId], once: true is from the beginning, null is none. */
     internal fun takeSharedStart(itemId: Long): Boolean? =
         sharedStart?.takeIf { it.first == itemId }?.second?.also { sharedStart = null }

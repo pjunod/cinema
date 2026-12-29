@@ -214,6 +214,11 @@ internal fun SharedDetailScreen(vm: AppViewModel, itemId: Long, onOpenItem: (Lon
         // A page that could not be read says so instead.
         if (read.problem == null) playback.play(SharedStartRequest(title.reference, null, fromStart))
     }
+    val activity = androidx.activity.compose.LocalActivity.current
+    androidx.compose.runtime.DisposableEffect(itemId) {
+        // Turning the device rebuilds this page, which still has the title to start.
+        onDispose { if (activity?.isChangingConfigurations != true) vm.dropSharedStart(itemId) }
+    }
 
     if (playback.Screen()) return
     val now = load

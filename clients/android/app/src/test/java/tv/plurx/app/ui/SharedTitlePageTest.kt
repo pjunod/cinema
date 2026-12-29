@@ -124,6 +124,7 @@ class SharedTitlePageTest {
     @Volatile private var starts = false
     /** Held shut, a session is asked for and not answered. */
     @Volatile private var held = java.util.concurrent.CountDownLatch(0)
+    @Volatile private var holdDetail = false
     private var server: HttpServer? = null
 
     private val imports = "/api/v1/shared/imports/${SharedTitles.library.import_id}"
@@ -203,7 +204,7 @@ class SharedTitlePageTest {
         val called = if (rest.startsWith("files/")) rest.substringAfterLast('/') + exchange.requestURI.query?.let { "?$it" }.orEmpty() else rest
         if (called == "sessions") sessions += Json.parseToJsonElement(body).let { it as JsonObject }.getValue("start").toString().toDouble()
         asked += "${exchange.requestMethod} $called"
-        if (called == "sessions") held.await(20, java.util.concurrent.TimeUnit.SECONDS)
+        if (called == "sessions" || holdDetail && called == "items/1") held.await(20, java.util.concurrent.TimeUnit.SECONDS)
         refusal?.let { (status, code) -> return exchange.reply(status, """{"code":"$code","message":"No"}""".toByteArray()) }
         val parts = rest.split("/")
         val wanted = parts.getOrNull(1)?.let { id -> titles.firstOrNull { it.id == id } }
@@ -511,13 +512,13 @@ class SharedTitlePageTest {
         val before = vm.sharedWatchChanges.value
         rig.press(Key.Enter)
         awaits("Juniper did not start this title")
-        assertTrue(rig.shows("Try again carries on from 52:00."))
+        assertTrue(rig.shows("Your place is saved at 52:00. You can carry on when it is back."))
         assertEquals("Try again", rig.focused)
         sessions.clear()
         rig.press(Key.DirectionCenter)
         until("it asks again") { sessions.isNotEmpty() }
         assertEquals("from the same place", 3_120.0, sessions.first(), 0.0)
-        until("and says so again") { rig.shows("Juniper did not start this title") && rig.focused == "Try again" }
+        until("and says so again") { rig.shows("Juniper is still not answering") && rig.focused == "Try again" }
         rig.press(Key.DirectionRight); rig.press(Key.DirectionCenter)
         awaits("Start over")
         assertEquals("Resume", rig.focused)
@@ -541,6 +542,27 @@ class SharedTitlePageTest {
             rig.pressBack()
             until("Home") { rig.nav.currentDestination?.route == "home" && rig.shows(button) }
         }
+    }
+
+    /** Resume on Home, then Back before a slow server answered: the start does not wait for the next visit. */
+    @Test fun aStartLeftBeforeThePageLoadedDoesNotStartLater() {
+        starts = true
+        held = java.util.concurrent.CountDownLatch(1)
+        holdDetail = true
+        app()
+        val key = card("1").id
+        rig.home(vm, HomeState(loading = false, hubsLanded = true, libraries = libraries()))
+        rig.settle()
+        compose.runOnIdle { vm.startSharedOnArrival(key, fromStart = false); rig.nav.navigate("detail/$key") }
+        until("the page asks for the title") { asked.any { it.startsWith("GET items/1") } }
+        rig.pressBack()
+        until("Home") { rig.nav.currentDestination?.route == "home" }
+        holdDetail = false
+        held.countDown()
+        compose.runOnIdle { rig.nav.navigate("detail/$key") }
+        awaits("Start over")
+        repeat(5) { rig.settle() }
+        assertEquals(emptyList<Double>(), sessions.toList())
     }
 
     /** The companion's Select prepares; the viewer confirms on the screen that follows. */

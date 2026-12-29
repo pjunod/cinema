@@ -68,6 +68,17 @@ class EncoreSharedSearchTest {
         assertFalse(rig.shows("Try again"))
     }
 
+    /** Each library of a server that is away took the whole deadline to say so, one after another. */
+    @Test fun aServerThatIsAwayIsAskedOnce() {
+        servers["Juniper"].secondLibrary = "Documentaries"
+        servers["Juniper"].offline = true
+        own = emptyList()
+        search()
+        rig.type("tide")
+        rig.await("Juniper could not be searched")
+        assertEquals(1, servers.asked.count { "/items?" in it && servers["Juniper"].library.import_id in it })
+    }
+
     @Test fun nothingAnywhereSaysWhereItLooked() {
         own = emptyList()
         search()

@@ -147,16 +147,22 @@ internal suspend fun readSharedSearch(client: SharedLibraryClient, query: String
     val assigned = client.assignments()
     var found = SharedSearch(query, searched = assigned.map { sharedServerName(it.source_name) }.distinct().sorted())
     coroutineScope {
-        assigned.forEach { library ->
+        assigned.groupBy { it.identity.sourceId }.values.forEach { libraries ->
             launch {
-                val name = sharedServerName(library.source_name)
-                val items = catchingUnlessCancelled {
-                    client.page(library.identity, q = query).items.map { it.asItem(library.source_name) }
-                }.getOrNull()
-                client.requireCurrent()
-                found = if (items == null) found.copy(failed = (found.failed + name).distinct().sorted())
-                else found.copy(items = (found.items + items).distinctBy { it.id })
-                publish(found)
+                for (library in libraries) {
+                    val name = sharedServerName(library.source_name)
+                    val read = catchingUnlessCancelled {
+                        client.page(library.identity, q = query).items.map { it.asItem(library.source_name) }
+                    }
+                    client.requireCurrent()
+                    found = read.fold(
+                        { found.copy(items = (found.items + it).distinctBy { item -> item.id }) },
+                        { found.copy(failed = (found.failed + name).distinct().sorted()) },
+                    )
+                    publish(found)
+                    // A server that is away is away for its other libraries too; asking would only wait again.
+                    if ((read.exceptionOrNull() as? tv.plurx.app.data.RefusalException)?.status == 503) break
+                }
             }
         }
     }
