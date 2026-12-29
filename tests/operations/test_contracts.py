@@ -3857,7 +3857,7 @@ assert.equal(context.ACT_TIMER, null);
                            "labels": ["ci-nonvoter-compile-amd64"], "implicit_labels": False}
         store = {"name": "fixture-store", "host": "lab2", "os": "Linux", "arch": "X64",
                  "labels": ["ci-nonvoter-store"]}
-        protected = ["media1", "lab3", "lab4", "lab6"]
+        protected = ["media2", "lab3", "lab4", "lab6"]
         backup = {**lab1, "name": "fixture-release-backup", "host": "jump1",
                   "labels": [label for label in lab1["labels"] if label != "incus"]}
 
@@ -5870,7 +5870,7 @@ assert.equal(context.ACT_TIMER, null);
         fleet = runner_fleet()
         runners = fleet["runners"]
         voters = set(fleet["voter_hosts"])
-        self.assertTrue(voters)
+        self.assertEqual(voters, {"lab4", "lab6", "media2"})
 
         names = [runner["name"] for runner in runners]
         self.assertEqual(len(names), len(set(names)), "duplicate runner name")
@@ -5880,7 +5880,7 @@ assert.equal(context.ACT_TIMER, null);
                 # runner cannot be filed under the wrong machine and quietly
                 # buy a second slot for its host.
                 # One legacy registration kept its name after moving to a
-                # voter. Pin both its physical host and its limited labels.
+                # former voter. Pin both its physical host and its limited labels.
                 if runner["name"] == "gha-lab3-effort-compile-01":
                     self.assertEqual(runner["host"], "media1")
                     self.assertEqual(runner["labels"], ["lab", "baremetal", "ubuntu-26.04"])

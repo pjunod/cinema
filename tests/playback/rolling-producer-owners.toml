@@ -3307,6 +3307,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/desktop_control.rs" = 2
 # Fix Match owns the scan and artwork leases through publication and release.
 "crates/plurxd-http/src/discovery.rs" = 3
+"crates/plurxd-http/src/http/ai_subtitles/text_start.rs" = 1
 "crates/plurxd-http/src/http/analysis.rs" = 1
 "crates/plurxd-http/src/http/annotations.rs" = 1
 "crates/plurxd-http/src/http/audio_window.rs" = 1
@@ -5451,6 +5452,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/activity_starts.rs" = 1
 # Fix Match bounds its initial provider enrichment while holding the two leases.
 "crates/plurxd-http/src/http/activity_starts/tests.rs" = 3
+"crates/plurxd-http/src/http/ai_subtitles/text_start.rs" = 2
 "crates/plurxd-http/src/http/annotations.rs" = 1
 "crates/plurxd-http/src/http/audio_window.rs" = 1
 "crates/plurxd-http/src/http/audio_window_tests.rs" = 4
@@ -5593,12 +5595,14 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd-http/src/http/stream.rs" = 2
 "crates/plurxd-http/src/http/stream/tests.rs" = 23
-"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 5
+"crates/plurxd-http/src/http/subtitle_translation_tests.rs" = 10
 "crates/plurxd-http/src/http/system.rs" = 1
 "crates/plurxd-http/src/http/system/tests.rs" = 2
 "crates/plurxd-http/src/http/tests.rs" = 42
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 6
-"crates/plurxd-http/src/http/transcode_copies.rs" = 4
+# +1: the pause before a busy holder is asked again; the copy's cancel and
+# deadline bound it.
+"crates/plurxd-http/src/http/transcode_copies.rs" = 5
 "crates/plurxd-http/src/https/admin.rs" = 3
 "crates/plurxd-http/src/https/transport.rs" = 7
 "crates/plurxd-http/src/lib.rs" = 8
@@ -7630,6 +7634,10 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Selected soundtrack end (#3199): plan.rs +1 on a cold indexed plan.
+# The bounded FFmpeg probe owns the child through exit or timeout with its
+# source descriptor held. tests/copied_audio.rs +1 remux is joined by
+# testfixtures::run before the test serves any segment.
 # Probe exit classification (#3027): scan/probe.rs +1, a test runs a stub ffprobe script once per exit kind through the bounded capture and waits for it.
 # Client ingress origins (2026-12-24): http/cluster.rs +1, the test re-runs its own binary once under a fixture node name and waits for it.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
@@ -8284,8 +8292,9 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/subtitle_ride_along/testing.rs" = 1
 "crates/plurxd-media-core/src/subtitle_ride_along/tests.rs" = 6
 "crates/plurxd-media-core/src/subtitle_transcription.rs" = 5
-# The ninth is a test fixture: it runs FFmpeg once to write a primed Matroska file and awaits it.
-"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 9
+# One is a test fixture: it runs FFmpeg once to write a primed Matroska file and awaits it.
+# One is the provisional caption pass at the playhead: 30 s limit, awaited and reaped by the bounded runner.
+"crates/plurxd-media-core/src/subtitle_translation/runtime.rs" = 10
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 2
 "crates/plurxd-media-core/src/subtitles.rs" = 4
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 7
@@ -8318,8 +8327,10 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/vod/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/generation.rs" = 1
+"crates/plurxd-media-core/src/vod/plan.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 15
+"crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 2
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 2
@@ -8567,7 +8578,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd-http/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd-http/src/http/trakt.rs" = 1
-"crates/plurxd-http/src/http/transcode_copies.rs" = 1
+# The copy answer tests build and read HTTP statuses (+4); nothing is launched.
+"crates/plurxd-http/src/http/transcode_copies.rs" = 5
 "crates/plurxd-http/src/http/web.rs" = 3
 "crates/plurxd-http/src/https/redirect.rs" = 12
 "crates/plurxd-http/src/https/transport.rs" = 3
