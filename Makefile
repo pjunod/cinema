@@ -1835,6 +1835,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# An idle-expired sign-in lands on the login page saying why.
 	@node tests/web/session-expiry.test.js
 	@node tests/web/device-sign-in.test.js
+	@node --test tests/web/qr-code.test.js
 	# The Transcoding backend buttons send objects, not pre-serialized strings.
 	@node --test tests/web/transcoder-backend-requests.test.js tests/web/system-settings.test.js
 	@node tests/web/read-after.test.js
