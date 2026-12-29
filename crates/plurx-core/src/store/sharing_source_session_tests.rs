@@ -4342,3 +4342,157 @@ async fn the_start_refusal_stage_capability_is_current_only_at_the_nodes_last_he
         .await
         .expect("read"));
 }
+
+/// A real Store that commits `interleaved` once, right after a release has read
+/// the job lease it is about to compare.
+struct ReleaseInterleavedStore<'a> {
+    store: &'a SqliteStore,
+    interleaved: std::sync::Mutex<Option<Statement>>,
+}
+
+#[async_trait::async_trait]
+impl super::super::sharing::Backend for ReleaseInterleavedStore<'_> {
+    fn sharing_is_replicated(&self) -> bool {
+        self.store.sharing_is_replicated()
+    }
+    async fn sharing_read(
+        &self,
+        sql: &str,
+        values: Vec<super::super::sharing::Value>,
+    ) -> Result<Vec<String>, StoreError> {
+        let rows = self.store.sharing_read(sql, values).await?;
+        if sql.contains("FROM job_leases WHERE resource=$1") {
+            let interleaved = self.interleaved.lock().expect("one interleaving").take();
+            if let Some(statement) = interleaved {
+                self.store.sharing_txn(vec![statement]).await?;
+            }
+        }
+        Ok(rows)
+    }
+    async fn sharing_txn(&self, statements: Vec<Statement>) -> Result<Vec<usize>, StoreError> {
+        self.store.sharing_txn(statements).await
+    }
+    async fn sharing_revision_key_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_revision_key_rows().await
+    }
+    async fn sharing_file_locator_key_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_file_locator_key_rows().await
+    }
+    async fn sharing_purpose_archive_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_purpose_archive_rows().await
+    }
+}
+
+/// An owner ending its session while its share is revoked still releases its
+/// place. A lease another node took in the same window is not its to release.
+#[tokio::test]
+async fn sharing_source_terminal_release_survives_a_revocation_that_expires_its_lease() {
+    for foreign in [false, true] {
+        let store = SqliteStore::open_in_memory().expect("memory");
+        let (grant, key) = setup(&store).await;
+        let intent = intent(&store, grant, &key, "revoked-release").await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&intent, &proof())
+            .await
+            .expect("claim")
+        else {
+            panic!("acquired")
+        };
+        let assignment = store
+            .assign_source_dispatch(&binding, &key, &proof())
+            .await
+            .expect("assign")
+            .expect("owned");
+        let SourceWriteAuthorityRead::Ready(authority) = store
+            .prepare_source_activation_authority(&assignment, &key, &proof())
+            .await
+            .expect("authority")
+        else {
+            panic!("ready")
+        };
+        let now = now_ms().expect("clock");
+        let route = store
+            .activate_source_media_session(
+                &authority,
+                &crate::domain::MediaSessionActivation {
+                    incarnation_id: binding.incarnation_id().to_string(),
+                    session_id: Uuid::new_v4().to_string(),
+                    principal: binding.principal().clone(),
+                    playback_id: binding.playback_id().to_owned(),
+                    recovery_epoch: String::new(),
+                    expected_predecessor_incarnation_id: None,
+                    fence_predecessor: true,
+                    request_id: Some(binding.request_id().to_owned()),
+                    request_fingerprint: binding.request_fingerprint().to_owned(),
+                    owner_node_id: "voter".into(),
+                    recipe_json: "{}".into(),
+                    response_json: "{}".into(),
+                    publication_ready_at_ms: crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
+                    media_origin_ms: 0,
+                    now_ms: now,
+                    lease_expires_at_ms: now + 60000,
+                    expected_desired_revision: None,
+                },
+            )
+            .await
+            .expect("activate")
+            .expect("route")
+            .route;
+        let terminal = store
+            .end_media_session_if_owner(&crate::domain::MediaSessionEnd {
+                incarnation_id: route.incarnation_id.clone(),
+                session_id: route.session_id.clone(),
+                expected_owner_node_id: route.owner_node_id.clone(),
+                expected_owner_epoch: route.owner_epoch,
+                expected_lease_expires_at_ms: route.lease_expires_at_ms,
+                terminal_reason: "deleted".into(),
+                now_ms: now_ms().expect("clock"),
+            })
+            .await
+            .expect("end")
+            .expect("ended by its owner");
+        seal_fixture_owned_empty_ingress(&store, &assignment).await;
+        let interleaved: Statement = if foreign {
+            (
+                "UPDATE job_leases SET owner_node_id='foreign' WHERE resource='session:'||$1"
+                    .into(),
+                vec![binding.incarnation_id().into()],
+            )
+        } else {
+            (
+                "UPDATE sharing_exports SET state='revoked' WHERE id=$1".into(),
+                vec![grant.into()],
+            )
+        };
+        let racing = ReleaseInterleavedStore {
+            store: &store,
+            interleaved: std::sync::Mutex::new(Some(interleaved)),
+        };
+        assert_eq!(
+            settle_terminal_worker(&racing, &assignment, &terminal)
+                .await
+                .expect("release"),
+            if foreign {
+                SourceReleaseOutcome::Refused
+            } else {
+                SourceReleaseOutcome::Released
+            },
+            "foreign={foreign}"
+        );
+        assert!(
+            racing.interleaved.lock().expect("interleaving").is_none(),
+            "the write landed inside the release"
+        );
+        assert_eq!(
+            store
+                .sharing_read(
+                    "SELECT reservation_state AS payload FROM sharing_source_session_bindings",
+                    vec![],
+                )
+                .await
+                .expect("binding"),
+            [if foreign { "held" } else { "released" }]
+        );
+        assert_eq!(count(&store, "job_leases").await, i64::from(foreign));
+    }
+}

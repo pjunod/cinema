@@ -19,7 +19,7 @@ fn node_name(state: &AppState) -> &str {
     state.node_hostname.as_deref().unwrap_or(&state.node_id)
 }
 
-fn local_worker(state: &AppState) -> LocalWorker<'_> {
+pub(crate) fn local_worker(state: &AppState) -> LocalWorker<'_> {
     LocalWorker {
         store: &state.store,
         node_id: &state.node_id,

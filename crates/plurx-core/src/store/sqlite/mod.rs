@@ -270,6 +270,11 @@ const _: () = assert!(migration_is(
     MAINTENANCE_INDEXES_VERSION,
     super::background_job_maintenance_indexes::SCHEMA
 ));
+const QUEUE_UPKEEP_VERSION: i64 = 180;
+const _: () = assert!(migration_is(
+    QUEUE_UPKEEP_VERSION,
+    super::background_queue_upkeep::SCHEMA
+));
 const _: () = assert!(migration_is(
     super::reader_turns::SQLITE_INTRODUCED_SCHEMA,
     super::reader_turns::SCHEMA
@@ -1644,6 +1649,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::subtitle_engine_receipts_schema::SCHEMA,
     // v179: kinds of background work take turns at a full disk's readers.
     super::reader_turns::SCHEMA,
+    // v180: the queue maintenance write visits only the rows a reader found.
+    super::background_queue_upkeep::SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -2806,7 +2813,7 @@ impl SqliteStore {
         F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
-        let operation = self.lifecycle.admit()?;
+        let operation = self.lifecycle.admit_write()?;
         let conn = Arc::clone(&self.conn);
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
@@ -2825,8 +2832,33 @@ impl SqliteStore {
     /// Wait for already admitted blocking readers and writers without closing
     /// SQLite. Callers must first fence and drain any work that can issue the
     /// operations they need to account for.
-    pub async fn wait_for_pending_operations(&self) {
+    #[cfg(test)]
+    pub(crate) async fn wait_for_pending_operations(&self) {
         self.lifecycle.wait_idle().await;
+    }
+
+    /// Whether `node_id` has no unclosed adaptive attempt, counting every
+    /// write admitted before this call: a claim can time out at its caller
+    /// while the blocking worker still owns the write. Reads and the
+    /// background integrity check cannot change the answer and are not waited
+    /// for. The query itself still takes its turn on the writer connection,
+    /// so callers bound the whole call.
+    pub async fn settled_adaptive_inventory_is_empty(
+        &self,
+        node_id: &str,
+    ) -> Result<bool, StoreError> {
+        use super::adaptive_resource_attempts::{
+            AdaptiveResourceAttemptStore, AttemptInventoryQuery,
+        };
+        self.lifecycle.wait_admitted_writes().await;
+        let page = self
+            .unclosed_adaptive_attempts(&AttemptInventoryQuery {
+                worker_node_id: node_id.to_owned(),
+                after_attempt_id: None,
+                limit: 1,
+            })
+            .await?;
+        Ok(page.entries.is_empty() && page.next_cursor.is_none())
     }
 
     /// Stop new SQL, drain already admitted blocking readers/writers, and
