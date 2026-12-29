@@ -451,6 +451,18 @@ object LiveTvGuideReducer {
     )
 
     /**
+     * Where focus goes when new guide data removed the tile it was on: the
+     * programme standing at the same time, or for a row that had no programmes
+     * until now, the one on air. The same target when nothing was removed.
+     */
+    fun keptFocus(row: LiveTvGridRow, current: LiveTvGuideFocusTarget, anchorTime: Long?): LiveTvGuideFocusTarget {
+        if (current.channelHeader || row.cells.any { it.programme.start == current.programmeStart }) return current
+        val at = current.programmeStart?.let { anchorTime ?: it }
+            ?: (row.cells.firstOrNull { it.airing } ?: row.cells.firstOrNull())?.programme?.start ?: return current
+        return guideCellAt(row, at)
+    }
+
+    /**
      * Where a remote enters the guide: the cell it was [left] on, or what now
      * fills that hour; for a first visit, what is on the channel being watched,
      * or on the first channel.

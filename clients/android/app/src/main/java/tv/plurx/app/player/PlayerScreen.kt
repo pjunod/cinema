@@ -420,13 +420,26 @@ internal enum class PlayerControlId {
     PictureInPicture,
     Timeline,
     Marker,
+    /** The pending upgrade's chip, among the facts above the timeline. */
+    Enhancement,
     /** Encore's own Audio control; the other layouts reach audio through [Tracks]. */
     Audio,
     /** Encore's Quality control, for a title from another server. */
     Quality,
     ;
 
-    val isTransport: Boolean get() = this !in setOf(Timeline, Marker)
+    val isTransport: Boolean get() = this !in setOf(Timeline, Marker, Enhancement)
+}
+
+/** A marker the player offers to skip; one it skips by itself shows no chip. */
+internal fun List<Marker>.offeredAt(positionMs: Long, autoSkip: Boolean): Marker? =
+    firstOrNull { positionMs in it.start_ms until it.end_ms }?.takeUnless { autoSkip && it.isAutoSkipEligible }
+
+/** What Up from the timeline reaches, or null when nothing is shown above it. */
+internal fun aboveTimeline(markerOffered: Boolean, enhancementPending: Boolean): PlayerControlId? = when {
+    markerOffered -> PlayerControlId.Marker
+    enhancementPending -> PlayerControlId.Enhancement
+    else -> null
 }
 
 internal class PlayerControlFocus {
@@ -441,6 +454,7 @@ internal class PlayerControlFocus {
     val pictureInPicture = FocusRequester()
     val timeline = FocusRequester()
     val marker = FocusRequester()
+    val enhancement = FocusRequester()
     val audio = FocusRequester()
     val quality = FocusRequester()
 
@@ -456,6 +470,7 @@ internal class PlayerControlFocus {
         PlayerControlId.PictureInPicture -> pictureInPicture
         PlayerControlId.Timeline -> timeline
         PlayerControlId.Marker -> marker
+        PlayerControlId.Enhancement -> enhancement
         PlayerControlId.Audio -> audio
         PlayerControlId.Quality -> quality
     }
@@ -1002,6 +1017,8 @@ private fun PlayerContent(
     var lastFocusedControl by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var panelOpener by rememberSaveable { mutableStateOf(PlayerControlId.PlayPause) }
     var focusAfterComposition by remember { mutableStateOf<PlayerControlId?>(null) }
+    /** The enhancement chip's stages are open: a menu, so the controls stay. */
+    var enhancementOpen by remember { mutableStateOf(false) }
     // Bumped by every focus() call. Two requests for the SAME control are two
     // moves — `focus_transport` from the timeline asks for the control it is
     // already remembering — so the request has to carry something that changes.
@@ -1215,16 +1232,21 @@ private fun PlayerContent(
         else -> PlayerInputState.Transport
     }
 
+    // Encore writes the pending upgrade among its facts, where nothing opens.
+    val encoreTv = LocalEncoreTv.current
+    fun enhancementChipOffered() = !encoreTv && controller.enhancementStatus?.chipWord != null
+    fun markerOffered() = plan.markers.offeredAt(positionMs, preferences.autoSkip) != null
+
     fun focus(control: PlayerControlId) {
-        // The marker chip is composed only while a marker is offered; asking
-        // for it after the marker has passed is asking for a node that is not
-        // there.
-        val markerOnScreen = plan.markers.any { positionMs in it.start_ms until it.end_ms }
-        focusAfterComposition = if (control == PlayerControlId.Marker && !markerOnScreen) {
-            PlayerControlId.PlayPause
-        } else {
-            control
+        // The marker chip is composed only while a marker is offered, and the
+        // enhancement chip only while an upgrade is pending; asking for one
+        // after it has gone is asking for a node that is not there.
+        val onScreen = when (control) {
+            PlayerControlId.Marker -> markerOffered()
+            PlayerControlId.Enhancement -> enhancementChipOffered()
+            else -> true
         }
+        focusAfterComposition = if (onScreen) control else PlayerControlId.PlayPause
         focusRequestTicket += 1
     }
 
@@ -1245,9 +1267,7 @@ private fun PlayerContent(
         }
 
         fun focusMarkerOrIgnore() {
-            if (plan.markers.any { positionMs in it.start_ms until it.end_ms }) {
-                focus(PlayerControlId.Marker)
-            }
+            aboveTimeline(markerOffered(), enhancementChipOffered())?.let(::focus)
         }
 
         return when (outcome) {
@@ -1716,8 +1736,14 @@ private fun PlayerContent(
             }
         }
     }
-    LaunchedEffect(lastInteraction, isPlaying, panel, pendingMs, blockingFault, stage.docked) {
-        if (idleHideArmed(isPlaying, panel != null, pendingMs != null, blockingFault != null, stage.docked)) {
+    // The upgrade can start or be declined while its chip holds focus; the chip
+    // goes with it, and the remote must not be left on nothing.
+    val enhancementChip = enhancementChipOffered()
+    LaunchedEffect(enhancementChip) {
+        if (!enhancementChip && controlsVisible && lastFocusedControl == PlayerControlId.Enhancement) focus(PlayerControlId.PlayPause)
+    }
+    LaunchedEffect(lastInteraction, isPlaying, panel, enhancementOpen, pendingMs, blockingFault, stage.docked) {
+        if (idleHideArmed(isPlaying, panel != null || enhancementOpen, pendingMs != null, blockingFault != null, stage.docked)) {
             delay(PlayerInputPolicy.HIDE_AFTER_MS)
             applyOutcome(
                 PlayerInputPolicy.route(
@@ -1760,7 +1786,7 @@ private fun PlayerContent(
 
     // The chip outlives the controls by MARKER_LINGER_MS, and a new offer
     // made while they are hidden gets the same window.
-    val skipOffered = activeMarker != null && !(preferences.autoSkip && activeMarker.isAutoSkipEligible)
+    val skipOffered = markerOffered()
     val offerStart = activeMarker?.start_ms?.takeIf { skipOffered }
     var markerLingering by remember { mutableStateOf(false) }
     LaunchedEffect(controlsVisible, offerStart) {
@@ -2099,6 +2125,7 @@ private fun PlayerContent(
                     toneMapped = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_mapped,
                 ),
                 enhancementStatus = controller.enhancementStatus,
+                onEnhancementOpen = { enhancementOpen = it },
                 onViewJob = { enhancementJob = EnhancementJobRef(it) },
                 marquee = preferences.layout.marqueeFamily,
                 playbackMethod = tv.plurx.app.ui.playbackMethod(controller.deliveryMode),
@@ -2158,6 +2185,8 @@ private fun PlayerContent(
                     },
                     modifier = placement
                         .focusRequester(controlFocus.marker)
+                        // The enhancement chip sits above this one.
+                        .focusProperties { if (enhancementChip && controlsVisible && overlayChip) up = controlFocus.enhancement }
                         .onFocusChanged {
                             if (it.isFocused) lastFocusedControl = PlayerControlId.Marker
                         },
@@ -2505,6 +2534,7 @@ internal fun Controls(
     mediaFacts: List<MediaFact> = emptyList(),
     /** The pending upgrade's stage; its one chip sits with the facts until active or declined. */
     enhancementStatus: tv.plurx.app.data.EnhancementStatus? = null,
+    onEnhancementOpen: (Boolean) -> Unit = {},
     onViewJob: ((String) -> Unit)? = null,
     /** A manual skip is offered: the chip is above the timeline. */
     markerAvailable: Boolean = false,
@@ -2570,7 +2600,26 @@ internal fun Controls(
     // node that was never attached.
     val pad = touchpad?.takeIf { stage is PlayerStage.Tabletop }
     // The pad's thin timeline takes no focus.
-    val upFromTransport = if (durationMs > 0L && pad?.on != true) resolvedFocus.timeline else FocusRequester.Cancel
+    val timelineAbove = durationMs > 0L && pad?.on != true
+    // The pending upgrade's chip is a row of its own above the timeline (and
+    // above a skip marker's chip). The docked and short transports are a
+    // touch screen's and place the chip elsewhere.
+    val short = shortWindow(window.width, window.height, formFactor == FormFactor.Television) && window != DpSize.Zero
+    val aboveTimeline = if (enhancementStatus?.chipWord != null && !stage.docked && !short && !LocalEncoreTv.current) resolvedFocus.enhancement else FocusRequester.Cancel
+    val upFromTransport = if (timelineAbove) resolvedFocus.timeline else aboveTimeline
+    // Without a timeline the chip is one press above the buttons, and Down goes back to the one left.
+    var chipReturn by remember { mutableStateOf(PlayerControlId.PlayPause) }
+    SideEffect { if (lastFocusedControl.isTransport) chipReturn = lastFocusedControl }
+    val enhancementChipModifier = Modifier
+        .focusRequester(resolvedFocus.enhancement)
+        .focusProperties {
+            down = when {
+                markerAvailable && durationMs > 0L -> resolvedFocus.marker
+                timelineAbove -> resolvedFocus.timeline
+                else -> resolvedFocus.requester(chipReturn)
+            }
+        }
+        .onFocusChanged { if (it.hasFocus) onControlFocused(PlayerControlId.Enhancement) }
 
     @Composable
     fun transportModifier(control: PlayerControlId): Modifier = Modifier
@@ -2633,7 +2682,7 @@ internal fun Controls(
                 durationMs = durationMs,
                 pendingMs = pendingMs,
                 focusRequester = resolvedFocus.timeline,
-                upRequester = if (markerAvailable) resolvedFocus.marker else FocusRequester.Cancel,
+                upRequester = if (markerAvailable) resolvedFocus.marker else aboveTimeline,
                 downRequester = resolvedFocus.requester(
                     lastFocusedControl.takeIf { it.isTransport } ?: PlayerControlId.PlayPause,
                 ),
@@ -2660,7 +2709,7 @@ internal fun Controls(
             filled = filled,
             compact = compact,
             isPlaying = isPlaying,
-            timelineAbove = durationMs > 0L,
+            above = if (durationMs > 0L) resolvedFocus.timeline else aboveTimeline,
             focus = resolvedFocus,
             onFocused = onControlFocused,
             onPlayPause = onPlayPause,
@@ -2746,7 +2795,7 @@ internal fun Controls(
         )
         return
     }
-    if (shortWindow(window.width, window.height, formFactor == FormFactor.Television) && window != DpSize.Zero) {
+    if (short) {
         // Too short for the ordinary transport and no strip to dock in: the
         // short one over the picture, on solid ground.
         Box(Modifier.fillMaxSize()) {
@@ -2788,14 +2837,14 @@ internal fun Controls(
             // Under Marquee the facts move up beside the title; the pending
             // enhancement chip (an action) stays here with the controls.
             if (marquee && enhancementStatus != null) {
-                tv.plurx.app.ui.components.EnhancementPendingChip(enhancementStatus, onViewJob = onViewJob)
+                tv.plurx.app.ui.components.EnhancementPendingChip(enhancementStatus, enhancementChipModifier, onOpenChange = onEnhancementOpen, onViewJob = onViewJob)
             } else if (!marquee && (mediaFacts.isNotEmpty() || enhancementStatus != null)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     mediaFacts.forEach { fact -> MediaFactChip(fact, ground = VideoChrome.background) }
-                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
+                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, enhancementChipModifier, onOpenChange = onEnhancementOpen, onViewJob = onViewJob) }
                 }
             }
 
@@ -2941,7 +2990,8 @@ private fun TransportButtons(
      */
     compact: Boolean = false,
     isPlaying: Boolean,
-    timelineAbove: Boolean,
+    /** Where Up goes: the timeline, the chip above it, or nowhere. */
+    above: FocusRequester,
     focus: PlayerControlFocus,
     onFocused: (PlayerControlId) -> Unit,
     onPlayPause: () -> Unit,
@@ -2966,7 +3016,7 @@ private fun TransportButtons(
         .size(size)
         .focusRequester(focus.requester(control))
         .then(standsIn?.let { Modifier.focusRequester(focus.requester(it)) } ?: Modifier)
-        .focusProperties { up = if (timelineAbove) focus.timeline else FocusRequester.Cancel }
+        .focusProperties { up = above }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
 
     if (LocalEncoreTv.current) {

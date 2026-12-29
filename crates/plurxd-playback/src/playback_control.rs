@@ -997,12 +997,14 @@ pub enum AcknowledgementState {
     /// `switched` says only that the client sent a different word than last
     /// time.
     ///
-    /// The Android client sends it, once, as the last exchange on the
-    /// predecessor. `AcknowledgementState` has no unknown-value fallback, so
-    /// an owner older than this word fails to deserialize it, and a relay turns
-    /// that into a 503 with `retry_after_ms`. A client may therefore send it
-    /// only on a channel it is giving up and only for a bounded time, never on
-    /// one it still needs. See §4 step 2 in
+    /// The Android and web clients send it, once, as the last exchange on the
+    /// predecessor. The Apple client does not need it: it ends the predecessor
+    /// with `demand: end` at the same moment, which releases the same drain.
+    /// `AcknowledgementState` has no unknown-value fallback, so an owner older
+    /// than this word fails to deserialize it, and a relay turns that into a
+    /// 503 with `retry_after_ms`. A client may therefore send it only on a
+    /// channel it is giving up and only for a bounded time, never on one it
+    /// still needs. See §4 step 2 in
     /// `docs/streaming/STREAMING-RELIABILITY-HANDOFF.md`.
     Switched,
     Failed,
