@@ -89,8 +89,8 @@ runs:
         # this guards against is recoverable by re-running, while a false
         # refusal blocks the work outright and no rerun helps.
         #
-        # A lane that genuinely needs more says so; `vod-web` asks for 45G
-        # because it carries Playwright browsers and an ffmpeg build on top.
+        # A lane that genuinely needs more says so; the nightly lanes ask for
+        # 45G for their audited SDK export and runtime images.
         # The audit runs FIRST, and this ordering is the point of it. It
         # reports the one cache on this runner that no job can bound -- the
         # runner's own `actions/cache` server, which evicts nothing, ever --

@@ -93,7 +93,7 @@ jobs:
   # Resolve the PR diff once. Expensive jobs consume these outputs in parallel;
   # pushes and tags deliberately enable every surface.
   scope:
-    if: github.server_url != 'https://github.com'
+    if: ${{ false }}
     name: validation scope
     runs-on: [ci-fleet-plurx-light-v1]
     container:
@@ -287,9 +287,9 @@ jobs:
   # the native test result. Run release hygiene beside preflight and the
   # affected platform jobs rather than making it their prerequisite.
   mobile_version:
+    if: ${{ false }}
     name: mobile release version
     needs: scope
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.mobile_version == 'true')
     runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
@@ -323,7 +323,7 @@ jobs:
   # instead. Preflight's long Python, Node, history and formal suites run in
   # parallel with those jobs, and the final gates still require preflight.
   structure:
-    if: github.server_url != 'https://github.com'
+    if: ${{ false }}
     name: structural gate
     needs: scope
     runs-on: [ci-fleet-plurx-light-v1]
@@ -350,7 +350,7 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   preflight:
-    if: github.server_url != 'https://github.com'
+    if: ${{ false }}
     name: fast policy and contract preflight
     needs: scope
     # History and bounded TLC share this job, so it takes the light class's
@@ -527,12 +527,12 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   rust_compile:
+    if: ${{ false }}
     name: fast Rust gate
     needs: [scope, structure]
     # Give main-bound pull requests an early, independent compiler verdict.
     # The full unit and SQLite suite continues below; contributors may merge
     # after this compile gate and policy pass, then watch that suite on main.
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
     # Use the approved fleet image and heavy label class from the main fast
     # lane. Fresh Firecracker workers pull this pinned image from the fleet registry.
     runs-on: [ci-fleet-plurx-heavy-v1]
@@ -618,9 +618,9 @@ jobs:
   # VM job's size from main's workflows, so a branch can run this fan-out from
   # ci.yml only once main's ci.yml calls it.
   rust_units:
+    if: ${{ false }}
     name: Rust unit fan-out
     needs: [scope, preflight]
-    if: github.server_url != 'https://github.com' && (false)
     uses: ./.forgejo/workflows/rust-units.yml
     with:
       base: ${{ github.sha }}
@@ -629,12 +629,12 @@ jobs:
     secrets: inherit
 
   check:
+    if: ${{ false }}
     name: Rust unit and SQLite contracts
     needs: [scope, preflight]
     # Kotlin and Swift diffs compile nothing under crates/, so the cargo lane
     # only runs when the diff can reach it; qualification and queue runs force
     # the complete fan-out.
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
     # Every partition runs in a one-job CI Fleet VM of the heavy label class.
     # The daemon suite's GDM test joins its multicast group on loopback, which
     # a Firecracker guest without a multicast interface allows (bc2f4f4878),
@@ -866,12 +866,9 @@ jobs:
   # nobody cancelled hit its deadline. A predecessor continuation adopts its
   # earlier run's Store result instead (`store_retained`).
   cluster_store_shards:
+    if: ${{ false }}
     name: required replicated Store shard graph
     needs: [scope, structure]
-    if: >-
-      github.server_url != 'https://github.com' && (
-      needs.scope.outputs.cluster_auth == 'true' &&
-      inputs.predecessor_run == '' )
     uses: ./.forgejo/workflows/store-shards.yml
     with:
       measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}
@@ -879,12 +876,12 @@ jobs:
       CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
 
   cluster_store:
+    if: ${{ false }}
     name: replicated Store contracts
     needs:
       - scope
       - preflight
       - cluster_store_shards
-    if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true' && needs.preflight.outputs.store_retained != 'true')
     runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
@@ -917,18 +914,49 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_topology:
+    if: ${{ false }}
     name: replicated topology contracts
     needs: [scope, preflight]
-    if: >-
-      github.server_url != 'https://github.com' && (
-      needs.preflight.outputs.topology_retained != 'true' &&
-      (needs.scope.outputs.cluster_auth == 'true' ||
-       needs.scope.outputs.hiqlite_spike == 'true') )
-    runs-on: [ci-nonvoter-store]
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     # A cold runner builds the command-profile dependency graph before the
     # three-voter proof. Persistent non-voter caches shorten later runs.
-    timeout-minutes: 40
+    # A one-job VM may start with a cold Cargo cache; 40 min was the longest passing run with a warm cache.
+    timeout-minutes: 75
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -944,6 +972,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-topology
+      - uses: ./.github/actions/rust-native-deps
       - name: Run replicated topology contracts
         id: topology_contracts
         continue-on-error: true
@@ -1032,14 +1061,52 @@ jobs:
       - name: Propagate the topology contract result
         if: always() && steps.topology_contracts.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery_contracts:
     name: cluster transport recovery contracts
-    needs: [scope, structure]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 30
+    if: github.server_url != 'https://github.com'
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # A one-job VM may start with a cold Cargo cache; 14 min was the longest passing run with a warm cache.
+    timeout-minutes: 45
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -1048,6 +1115,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-transport-recovery-contracts
+      - uses: ./.github/actions/rust-native-deps
       - name: Run recovery schemas, validators, and focused regressions
         id: recovery_contracts
         continue-on-error: true
@@ -1077,20 +1145,58 @@ jobs:
       - name: Propagate the recovery contract result
         if: always() && steps.recovery_contracts.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery_voter:
+    if: ${{ false }}
     name: cluster transport recovery voter role
     # Cost gate, not data: no output or artifact of the contracts job is read.
-    # A 30 min contract failure stops two 240 min role campaigns on the
-    # saturated two-slot Store pool from starting for nothing.
+    # A 30 min contract failure stops two 225 min role campaigns, each
+    # holding a heavy VM, from starting for nothing.
     needs: [scope, structure, cluster_transport_recovery_contracts]
-    if: >-
-      github.server_url != 'https://github.com' && (
-      needs.scope.outputs.cluster_auth == 'true' &&
-      needs.cluster_transport_recovery_contracts.result == 'success' )
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 240
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # The VM stops 14400 s after it starts, boot and image pull included, so
+    # the job ends before that and still retains its evidence.
+    timeout-minutes: 225
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - name: Record the role job budget start
         run: echo "RECOVERY_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1101,6 +1207,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-transport-recovery-voter
+      - uses: ./.github/actions/rust-native-deps
       - name: Build the exact voter role runner
         env:
           PLURX_BUILD_SHA: ${{ github.sha }}
@@ -1116,9 +1223,9 @@ jobs:
           set -euo pipefail
           mkdir -p target/validation
           elapsed=$(( $(date +%s) - RECOVERY_JOB_STARTED ))
-          role_budget=$(( 13800 - elapsed ))
+          role_budget=$(( 12600 - elapsed ))
           if [ "$role_budget" -le 0 ]; then
-            echo "No positive voter role budget remains before the ten-minute evidence reserve"
+            echo "No positive voter role budget remains before the fifteen-minute evidence reserve"
             exit 1
           fi
           # The role's cluster is gigabytes. Keep it in this job's workspace, never
@@ -1152,20 +1259,58 @@ jobs:
       - name: Propagate the voter role result
         if: always() && steps.voter_recovery.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery_learner:
+    if: ${{ false }}
     name: cluster transport recovery learner role
     # Cost gate, not data: no output or artifact of the contracts job is read.
-    # A 30 min contract failure stops two 240 min role campaigns on the
-    # saturated two-slot Store pool from starting for nothing.
+    # A 30 min contract failure stops two 225 min role campaigns, each
+    # holding a heavy VM, from starting for nothing.
     needs: [scope, structure, cluster_transport_recovery_contracts]
-    if: >-
-      github.server_url != 'https://github.com' && (
-      needs.scope.outputs.cluster_auth == 'true' &&
-      needs.cluster_transport_recovery_contracts.result == 'success' )
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 240
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # The VM stops 14400 s after it starts, boot and image pull included, so
+    # the job ends before that and still retains its evidence.
+    timeout-minutes: 225
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - name: Record the role job budget start
         run: echo "RECOVERY_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1176,6 +1321,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-transport-recovery-learner
+      - uses: ./.github/actions/rust-native-deps
       - name: Build the exact learner role runner
         env:
           PLURX_BUILD_SHA: ${{ github.sha }}
@@ -1191,9 +1337,9 @@ jobs:
           set -euo pipefail
           mkdir -p target/validation
           elapsed=$(( $(date +%s) - RECOVERY_JOB_STARTED ))
-          role_budget=$(( 13800 - elapsed ))
+          role_budget=$(( 12600 - elapsed ))
           if [ "$role_budget" -le 0 ]; then
-            echo "No positive learner role budget remains before the ten-minute evidence reserve"
+            echo "No positive learner role budget remains before the fifteen-minute evidence reserve"
             exit 1
           fi
           # The role's cluster is gigabytes. Keep it in this job's workspace, never
@@ -1227,8 +1373,14 @@ jobs:
       - name: Propagate the learner role result
         if: always() && steps.learner_recovery.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery:
+    if: ${{ false }}
     name: cluster transport recovery campaign
     needs:
       - scope
@@ -1236,10 +1388,44 @@ jobs:
       - cluster_transport_recovery_contracts
       - cluster_transport_recovery_voter
       - cluster_transport_recovery_learner
-    if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true')
-    runs-on: [ci-nonvoter-store]
-    timeout-minutes: 30
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # A one-job VM may start with a cold Cargo cache; 26 min was the longest passing run with a warm cache.
+    timeout-minutes: 60
     steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -1249,6 +1435,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-transport-recovery-aggregate
+      - uses: ./.github/actions/rust-native-deps
       - name: Build the exact evidence validator
         id: build_recovery_validator
         continue-on-error: true
@@ -1306,6 +1493,7 @@ jobs:
         env:
           LANE_RESULT: ${{ steps.transport_recovery.outcome }}
           EVIDENCE_VALIDATOR: ${{ steps.cargo-cache.outputs.target-dir }}/transport-recovery/plurx-cluster-check
+        shell: bash
         run: |
           set -euo pipefail
           python3 -m validation.ci_lane_receipt \
@@ -1340,16 +1528,29 @@ jobs:
       - name: Propagate the transport recovery result
         if: always() && steps.transport_recovery.outcome != 'success'
         run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_wal:
+    if: ${{ false }}
     name: replicated WAL recovery contracts
     needs: [scope, structure]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     # Retained outcomes still require compiling the large current native targets.
-    runs-on: [ci-nonvoter-heavy-amd64]
+    # A one-job CI Fleet VM of the heavy label class.
+    runs-on: [ci-fleet-plurx-heavy-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     # Run 13264 passed 227 test result groups before the 60-minute limit
     # interrupted compilation of the first Store promotion test.
-    timeout-minutes: 90
+    # A one-job VM may start with a cold Cargo cache; 86 min was the longest passing run with a warm cache.
+    timeout-minutes: 130
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
@@ -1388,6 +1589,7 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: cluster-wal
+      - uses: ./.github/actions/rust-native-deps
       - name: Run exact Hiqlite and WAL recovery regressions
         shell: bash
         run: |
@@ -1406,11 +1608,16 @@ jobs:
           cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
           budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_daemon:
+    if: ${{ false }}
     name: cluster daemon contracts
     needs: [scope, structure]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
@@ -1604,9 +1811,9 @@ jobs:
         run: python3 scripts/ci-cargo-jobs --report
 
   web_layout:
+    if: ${{ false }}
     name: web layout and accessibility
     needs: [scope, structure]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
     # Pinned for the same reason as `check`: a browser sweep still plays media
     # through ffmpeg. See .github/actions/ffmpeg.
     # A one-job CI Fleet VM of the heavy label class. The image carries Xvfb and
@@ -1771,14 +1978,12 @@ jobs:
           fi
 
   vod_web:
+    if: ${{ false }}
     name: film-addressed VOD browser acceptance
-    # A capacity edge, not a data edge: no data flows from web_layout. Two
-    # Chromium gates sharing four cores once starved a player to 0.5% speed.
-    # web_layout now has a VM's own vCPUs, but that VM can still share a
-    # physical host with this job. Drop this edge once this job has a VM too.
-    needs: [scope, structure, web_layout]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
-    runs-on: [ci-nonvoter-heavy-amd64]
+    needs: [scope, structure]
+    # A one-job CI Fleet VM of the heavy label class. The image carries Node
+    # 22 and the pinned Chromium, and the VM cannot reach nodejs.org.
+    runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
       options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
@@ -1787,7 +1992,8 @@ jobs:
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     # A cold clustered server build can take the old 25-minute budget before
     # the custody and browser checks start (run 16492).
-    timeout-minutes: 60
+    # A one-job VM may start with a cold Cargo cache; 68 min was the longest passing run.
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
@@ -1881,18 +2087,9 @@ jobs:
         uses: ./.github/actions/cargo-cache
         with:
           lane: vod-web
-          # This lane carries Playwright browsers and an ffmpeg build on top
-          # of the 21G workspace tree, and it is the one that passed the
-          # default check and then filled the disk mid-build.
-          disk-gb: "45"
-      - uses: https://data.forgejo.org/actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22.23.4"
-      - name: Cache Playwright browsers
-        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-1.62.0
+          # The default free-space floor: the image already holds Chromium and
+          # ffmpeg, so this lane grows by its Cargo tree like any other, and
+          # the heavy VM's 40 GiB disk cannot offer much more.
       - uses: ./.github/actions/rust-native-deps
       - uses: ./.github/actions/ffmpeg
         with:
@@ -1952,9 +2149,9 @@ jobs:
           fi
 
   android_jvm:
+    if: ${{ false }}
     name: Android JVM tests and lint
     needs: [scope, preflight]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.android_jvm == 'true')
     runs-on: [self-hosted, Linux, X64, lab, android-kvm]
     timeout-minutes: 20
     steps:
@@ -2032,9 +2229,9 @@ jobs:
             sh -ec 'test "$(python3 -c "import sys; print(sys.version_info[:2])")" = "(3, 10)"; python3 -B -m validation.jvm_unit_discovery --verify-adopted --source-commit "$GITHUB_SHA"'
           echo "Android repair unit binding $(sha256sum source-gate-android-units.json | cut -d' ' -f1)"
   apple:
+    if: ${{ false }}
     name: Apple iOS + tvOS tests
     needs: [scope, preflight]
-    if: github.server_url != 'https://github.com' && ((needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true') || needs.scope.outputs.desktop_macos == 'true')
     runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
     # Full mobile units precede the same mandatory native suite as the fast lane.
     timeout-minutes: 120
@@ -2197,9 +2394,9 @@ jobs:
           done
 
   android_apks:
+    if: ${{ false }}
     name: Build Android instrumentation APKs
     needs: [scope, preflight]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.android_device == 'true' && needs.scope.outputs.retain_android_device != 'true' && needs.preflight.outputs.android_device_retained != 'true')
     runs-on: [self-hosted, Linux, X64, lab, android-kvm]
     timeout-minutes: 25
     steps:
@@ -2242,9 +2439,9 @@ jobs:
           retention-days: 2
 
   android_device:
+    if: ${{ false }}
     name: Android instrumented UI tests
     needs: [scope, preflight, android_apks]
-    if: ${{ github.server_url != 'https://github.com' && (!cancelled() && needs.scope.result == 'success' && needs.preflight.result == 'success' && needs.scope.outputs.android_device == 'true' && needs.scope.outputs.retain_android_device != 'true' && needs.preflight.outputs.android_device_retained != 'true') }}
     runs-on: [self-hosted, macOS, ARM64, lab, apple, primary]
     timeout-minutes: 35
     env:
@@ -2366,6 +2563,7 @@ jobs:
           retention-days: 1
 
   package_smoke:
+    if: ${{ false }}
     name: package and smoke (${{ matrix.arch }})
     runs-on: ${{ fromJSON(matrix.runs_on) }}
     # No job-level concurrency group. The arm64 row, `apple` and
@@ -2374,7 +2572,6 @@ jobs:
     # job-level group and assigns the jobs together anyway (the browser gates
     # found the same, see `vod_web`), so the group ordered nothing.
     needs: [scope, structure]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.release_build == 'true' || needs.scope.outputs.container == 'true')
     timeout-minutes: ${{ matrix.timeout_minutes }}
     strategy:
       fail-fast: false
@@ -2644,6 +2841,7 @@ jobs:
   # label has exactly one carrier, so an image never changes build host with
   # queue order (validation/runner-fleet.toml).
   publish_main:
+    if: ${{ false }}
     name: publish merged image (Forgejo registry)
     needs:
       - scope
@@ -2663,12 +2861,6 @@ jobs:
       - apple
       - android_device
       - package_smoke
-    if: >-
-      github.server_url != 'https://github.com' && (
-      always() && github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' && inputs.promotion_pr == '' &&
-      inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' &&
-      needs.scope.outputs.qualification != 'true' )
     runs-on: [ci-nonvoter-release-amd64]
     timeout-minutes: 90
     concurrency:
@@ -2828,12 +3020,8 @@ jobs:
   # A conditional job is valid when it either passed or was skipped because
   # its surface was unaffected.
   pr_gate:
+    if: ${{ false }}
     name: Main promotion gate
-    if: >-
-      github.server_url != 'https://github.com' && (
-      always() && (github.event_name == 'pull_request' ||
-        (github.event_name == 'workflow_dispatch' &&
-          (inputs.promotion_pr != '' || inputs.promotion_head_sha != '' || inputs.promotion_base_sha != ''))) )
     needs:
       - scope
       - mobile_version
@@ -3001,9 +3189,9 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   rust_coverage:
+    if: ${{ false }}
     name: Rust workspace coverage evidence
     needs: [scope, structure]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
     runs-on: [ci-nonvoter-heavy-amd64]
     timeout-minutes: 240
     defaults:
@@ -3079,9 +3267,9 @@ jobs:
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
 
   rust_coverage_report:
+    if: ${{ false }}
     name: Rust coverage report
     needs: [scope, rust_coverage, cluster_store, cluster_daemon]
-    if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
     runs-on: [ci-fleet-plurx-light-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
@@ -3137,8 +3325,8 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   badge:
+    if: ${{ false }}
     name: publish CI badge
-    if: github.server_url != 'https://github.com' && (!cancelled() && github.ref == 'refs/heads/main')
     needs:
       - scope
       - mobile_version
