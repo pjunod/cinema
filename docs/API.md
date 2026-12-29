@@ -449,7 +449,9 @@ candidate must not attach a saved token, and the answer must carry nothing a
 stranger should not read. The cluster's other ingress origins are therefore
 *not* here — they live behind `GET /api/v1/cluster/ingress` (§19).
 
-Fields: `name`, `version` (bare semver, which is what clients compare), `build`
+Fields: `name` (the configured name; the default `plurx` means nobody chose
+one, so a client must not list or title a server with it: use the announced
+hostname), `version` (bare semver, which is what clients compare), `build`
 (git description), `built_at`, `instance_id`, `node_id`,
 `cluster_advertisement`, `present_nodes` (the replicated
 `cluster.present_nodes` switch, default `false`: whether Plex clients are
@@ -516,6 +518,12 @@ admin can be neither deleted nor demoted**, and **you cannot delete
 yourself**. They surface as 409 `cannot remove admin from the last admin
 account`, 409 `cannot delete the last admin`, and 400 `you cannot delete the
 account you are signed in with`.
+
+Deleting an account also ends its playback. While a server still runs or
+releases one of its adaptive playbacks the account is kept and the answer is
+409 `this account still has playback in progress; stop it and try again in a
+few minutes; a server that played it must be running to finish`. What remains of a deleted account's playback history stays under
+its old ID, and no later account ever gets that ID.
 
 Passwords must be at least 8 characters. A duplicate username is 409. Setting
 a password deletes every token of that user in the same transaction;

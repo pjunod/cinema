@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 mod range_tap;
 mod scan;
 pub use range_tap::RangeTap;
+pub(crate) use scan::parameter_set_id;
 pub use scan::Scan;
 
 /// The proof's evidence regime, part of every HEVC index identity. Revision 3
@@ -36,6 +37,10 @@ const MISSING_EXTRADATA_CONFIGURATION: &str =
 const PARAMETER_SETS_CHANGE: &str = "HEVC parameter sets change; immutable copy is unsafe";
 const MULTILAYER_CONFIGURATION: &str = "multilayer HEVC configuration is not qualified for copy";
 const UNPROVED_SLICE_CONFIGURATION: &str = "slice references an unproved decoder configuration";
+/// The revision of the sets a copy that keeps them writes into bare random
+/// access samples ([`crate::fmp4::HevcEntrySets`]), part of the index identity
+/// of such a copy. An index built before it says nothing about them.
+pub const ENTRY_SETS_REVISION: u32 = 1;
 const CONFIGURATION_REFUSALS: [&str; 4] = [
     MISSING_EXTRADATA_CONFIGURATION,
     PARAMETER_SETS_CHANGE,

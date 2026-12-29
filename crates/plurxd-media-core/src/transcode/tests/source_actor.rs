@@ -417,8 +417,8 @@ async fn source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_rec
 
 /// A Source-first copy of a title that redefines its parameter sets measures
 /// the census under the Source's own owner and records it without moving the
-/// grant's witnessed revision. The copy retains the in-band parameter sets,
-/// so playback can start even when the picture parameter set changes.
+/// grant's witnessed revision. The copy keeps the changing parameter sets
+/// in band and serves its first segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_played() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(

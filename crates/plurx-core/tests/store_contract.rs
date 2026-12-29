@@ -192,6 +192,8 @@ mod subtitle_text;
 mod subtitle_translation_upgrade;
 #[path = "store_contract/token_proofs.rs"]
 mod token_proofs;
+#[path = "store_contract/user_identity.rs"]
+mod user_identity;
 
 #[cfg(feature = "hiqlite-contract-tests")]
 use std::borrow::Cow;
@@ -463,6 +465,7 @@ const USER_METHODS: &[&str] = &[
     "list_users_page",
     "delete_user",
     "delete_user_preserving_admin",
+    "user_has_open_adaptive_playback",
     "count_admins",
     "set_password",
     "reset_password_and_revoke_tokens",
@@ -24552,17 +24555,20 @@ fn contract_inventory_matches_every_store_method() {
     // 722 -> 723: `title_logos` reads the logos of a whole page of titles in
     // one statement, for Home. Named in MEDIA_METHODS, covered on both
     // backends by title_logos_follow_the_current_match_and_are_asked_once.
-    // No new trait or supertrait of `Store`.
     // 723 -> 724: `want_reader_for_analysis_coordination` asks for a reader
     // for the copy index a viewer's start wants. Named in
     // BACKGROUND_JOB_METHODS, covered on both backends by
     // reader_turns::a_plays_copy_index_gets_the_next_reader_on_every_backend.
-    // 726: renew_analysis_coordination and analysis_phase_turn_is_over, the
+    // 724 -> 725: `user_has_open_adaptive_playback` says why an account's
+    // deletion was refused. Named in USER_METHODS, covered on both backends by
+    // account_retirement_rejects_active_adaptive_work_and_keeps_closed_receipts
+    // and deleting_an_account_keeps_closed_adaptive_history_and_every_fence.
+    // 725 -> 727: renew_analysis_coordination and analysis_phase_turn_is_over, the
     // charge and the slice of a play's copy index. Exercised by
     // reader_turns::an_index_build_does_not_pay_for_a_plays_index_on_every_backend and
     // reader_turns::a_plays_index_stops_after_its_slice_when_others_wait_on_every_backend.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 726, "review the Store method count");
+    assert_eq!(declared.len(), 727, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

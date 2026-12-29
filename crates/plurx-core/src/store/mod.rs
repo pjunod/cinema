@@ -24,6 +24,7 @@ pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub mod title_logos;
+pub(crate) mod user_identity;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
 pub use copy_index_v3::{
@@ -3156,6 +3157,9 @@ pub trait UserStore: Send + Sync + 'static {
         id: i64,
         claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<bool, StoreError>;
+    /// Whether a server still runs or has yet to release an adaptive playback
+    /// of this account. Such an account is not deleted.
+    async fn user_has_open_adaptive_playback(&self, id: i64) -> Result<bool, StoreError>;
     async fn count_admins(&self) -> Result<i64, StoreError>;
     /// Replace a user's password hash. Callers should also revoke the user's
     /// tokens so old sessions die with the old password.

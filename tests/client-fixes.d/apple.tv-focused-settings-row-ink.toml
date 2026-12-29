@@ -1,8 +1,0 @@
-# The help and value on a focused Settings row were pale grey on white in Standard and Meridian.
-[[fixes]]
-id = "apple.tv-focused-settings-row-ink"
-commits = ["a6040681fd63d17aa998fd70a1048ae761617d74"]
-source = "clients/apple/Sources/SettingsView.swift"
-source_anchor = 'focused ? MarqueeTVFocus.ink : base'
-test = "clients/apple/Tests/MarqueeTests.swift"
-test_anchor = 'func testAFocusedSettingsRowUsesDarkInkInEveryLayout() {'

@@ -72,6 +72,9 @@ pub(super) struct Storage {
     pub ended_obligations: std::collections::BTreeSet<Uuid>,
     #[cfg(test)]
     pub fail_after_commit_once: bool,
+    /// COMMIT reports an error and stored nothing.
+    #[cfg(test)]
+    pub fail_commit_once: bool,
     #[cfg(unix)]
     guard: UnixGuard,
 }
@@ -677,6 +680,8 @@ impl Storage {
             ended_obligations: Default::default(),
             #[cfg(test)]
             fail_after_commit_once: false,
+            #[cfg(test)]
+            fail_commit_once: false,
             guard,
         };
         storage.verify()?;

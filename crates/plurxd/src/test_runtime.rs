@@ -67,6 +67,17 @@ impl RealRuntime {
         Arc::clone(&self.runtime)
     }
 
+    /// The live custody journal, for a test that makes its disk fail.
+    #[allow(
+        dead_code,
+        reason = "Only the direct-play tests of plurxd-http fault the journal of this shared fixture."
+    )]
+    pub(crate) fn custody_journal(&self) -> PathBuf {
+        self._root
+            .path()
+            .join("database/resource-custody/obligations.sqlite3")
+    }
+
     /// The global playback budget the daemon's `AppState` registers over its
     /// regenerable namespaces before it serves, for a test that builds a
     /// `VodServe` or manager without an `AppState`. Finite admission takes its

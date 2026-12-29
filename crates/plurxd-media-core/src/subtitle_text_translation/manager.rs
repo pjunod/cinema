@@ -1045,11 +1045,8 @@ mod tests {
             ("model_download_http_failure", "model_download_failed", true),
             ("model_download_interrupted", "model_download_failed", true),
             ("model_redirect_refused", "model_download_failed", true),
-            (
-                "model_install_store_busy_or_unavailable",
-                "model_store_unavailable",
-                true,
-            ),
+            ("model_install_store_busy", "model_store_unavailable", true),
+            ("model_store_unavailable", "model_store_unavailable", true),
             (
                 "model_temporary_unavailable",
                 "model_store_unavailable",

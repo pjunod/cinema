@@ -3384,6 +3384,9 @@ Upgrade one node at a time. Check readiness, protocol and eligibility.
 Keep one eligible owner per ingress cohort. Drain its old ingress and
 sessions before upgrading the last node.
 
+After deleting the newest account, only an upgraded node can create the next
+one, even after rollback.
+
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 
 - 2026-12-17 · protocol 28 keeps sub-threshold audio in the last muxed copy segment.

@@ -5113,6 +5113,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd-media-core/src/object_render_stage.rs" = 2
 "crates/plurxd-media-core/src/pgs_overlay.rs" = 1
 "crates/plurxd-media-core/src/prodrun.rs" = 3
+"crates/plurxd-media-core/src/source_input/tests.rs" = 1
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 1
 "crates/plurxd-media-core/src/source_probe/levels_work.rs" = 1
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 1
@@ -5675,7 +5676,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/live_tv/dvr.rs" = 15
 "crates/plurxd-media-core/src/live_tv/dvr/capture_owner.rs" = 7
 "crates/plurxd-media-core/src/live_tv/dvr/capture_owner/tests.rs" = 16
-"crates/plurxd-media-core/src/live_tv/dvr/tests.rs" = 13
+# The last-viewer recording test owns its progress deadline. Dropping the
+# wait after the first live packet drops the timer before sink cancellation.
+"crates/plurxd-media-core/src/live_tv/dvr/tests.rs" = 14
 "crates/plurxd-media-core/src/live_tv/resource.rs" = 8
 "crates/plurxd-media-core/src/live_tv/tests.rs" = 105
 "crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs" = 4
@@ -5706,7 +5709,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_custody.rs" = 6
 "crates/plurxd-media-core/src/source_fence.rs" = 1
 "crates/plurxd-media-core/src/source_input.rs" = 2
-"crates/plurxd-media-core/src/source_input/tests.rs" = 15
+"crates/plurxd-media-core/src/source_input/tests.rs" = 17
 "crates/plurxd-media-core/src/source_probe.rs" = 18
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 26
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
@@ -5715,6 +5718,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 26
 "crates/plurxd-media-core/src/state/system_info.rs" = 1
 "crates/plurxd-media-core/src/subtitle_models/admitted_work/tests.rs" = 4
+# The installer owns the cancellable lock retry sleep. The contention
+# regression bounds its wait for an inherited handle with a timeout.
+"crates/plurxd-media-core/src/subtitle_models/artifacts.rs" = 2
 "crates/plurxd-media-core/src/subtitle_models/mod.rs" = 3
 "crates/plurxd-media-core/src/subtitle_ranges.rs" = 4
 "crates/plurxd-media-core/src/subtitle_ride_along.rs" = 2
@@ -7633,6 +7639,10 @@ pattern = "use\\s+tokio::time"
 
 [[module_structures]]
 id = "process-command-construction"
+# Selected soundtrack end (#3199): plan.rs +1 on a cold indexed plan.
+# The bounded FFmpeg probe owns the child through exit or timeout with its
+# source descriptor held. tests/copied_audio.rs +1 remux is joined by
+# testfixtures::run before the test serves any segment.
 # Probe exit classification (#3027): scan/probe.rs +1, a test runs a stub ffprobe script once per exit kind through the bounded capture and waits for it.
 # Client ingress origins (2026-12-24): http/cluster.rs +1, the test re-runs its own binary once under a fixture node name and waits for it.
 # No-fork copy root (#2736): deny_process_creation only configures a caller-owned
@@ -8217,7 +8227,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/chapter_markers.rs" = 1
 "crates/plurxd-media-core/src/copy_analysis/gap_fill_tests.rs" = 2
 "crates/plurxd-media-core/src/copy_analysis/packet_work.rs" = 1
-"crates/plurxd-media-core/src/copyrange/start_window_tests.rs" = 4
+"crates/plurxd-media-core/src/copyrange/start_window_tests.rs" = 5
 "crates/plurxd-media-core/src/copyseg.rs" = 3
 "crates/plurxd-media-core/src/dv_disk.rs" = 6
 "crates/plurxd-media-core/src/dv_disk/tests.rs" = 1
@@ -8258,7 +8268,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/scratch_put.rs" = 2
 "crates/plurxd-media-core/src/scrub_previews/sweep.rs" = 2
 "crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs" = 3
-"crates/plurxd-media-core/src/source_input/tests.rs" = 1
+"crates/plurxd-media-core/src/source_input/tests.rs" = 2
 "crates/plurxd-media-core/src/source_probe.rs" = 1
 "crates/plurxd-media-core/src/source_probe/dv_refit.rs" = 3
 "crates/plurxd-media-core/src/source_probe/dv_title.rs" = 2
@@ -8322,8 +8332,10 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/vod/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/copied_audio_tests.rs" = 1
 "crates/plurxd-media-core/src/vod/generation.rs" = 1
+"crates/plurxd-media-core/src/vod/plan.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd-media-core/src/vod/tests/chunk_03.rs" = 15
+"crates/plurxd-media-core/src/vod/tests/copied_audio.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/copy_preparation.rs" = 2
 "crates/plurxd-media-core/src/vod/tests/encoded_preparation.rs" = 1
 "crates/plurxd-media-core/src/vod/tests/finite_software.rs" = 2
@@ -8624,7 +8636,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-media-core/src/renditiondir/finite_publication.rs" = 1
 "crates/plurxd-media-core/src/scratch_put.rs" = 2
 "crates/plurxd-media-core/src/scrub_previews/sweep_tests.rs" = 2
-"crates/plurxd-media-core/src/source_input/tests.rs" = 4
+"crates/plurxd-media-core/src/source_input/tests.rs" = 5
 "crates/plurxd-media-core/src/source_probe.rs" = 1
 "crates/plurxd-media-core/src/source_probe/dv_refit.rs" = 2
 "crates/plurxd-media-core/src/source_probe/dv_title.rs" = 1
@@ -9899,6 +9911,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd-media-core/src/prodrun/physical.rs" = 3
 "crates/plurxd-media-core/src/shared_cache.rs" = 10
 "crates/plurxd-media-core/src/sharing_connection_custody.rs" = 2
+"crates/plurxd-media-core/src/source_input/tests.rs" = 2
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 5
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
 "crates/plurxd-media-core/src/source_probe/levels_work.rs" = 1
@@ -10312,7 +10325,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd-media-core/src/pgs_overlay.rs" = 1
 "crates/plurxd-media-core/src/pipeprobe/census.rs" = 1
 "crates/plurxd-media-core/src/prodrun.rs" = 2
-"crates/plurxd-media-core/src/source_input/tests.rs" = 1
+"crates/plurxd-media-core/src/source_input/tests.rs" = 2
 "crates/plurxd-media-core/src/source_probe/dv_refit.rs" = 2
 "crates/plurxd-media-core/src/source_probe/dv_title.rs" = 1
 "crates/plurxd-media-core/src/source_probe/fel_qualification.rs" = 7
