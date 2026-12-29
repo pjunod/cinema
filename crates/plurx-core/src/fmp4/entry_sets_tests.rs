@@ -81,6 +81,28 @@ fn scan(init: &Init, fragments: &[&Fragment]) -> HevcEntrySets {
 }
 
 #[test]
+fn alternating_picture_sets_share_definitions_and_bound_the_scan() {
+    let (init, fragment, first) = stream();
+    let second = entry(&init, &fragment, Some(&redefined(&first)));
+    let mut scan = HevcEntrySetsScan::new(&init).unwrap();
+    let initial = scan.state.active.len();
+    for row in 0..100 {
+        scan.row(&init, if row % 2 == 0 { &second } else { &fragment })
+            .unwrap();
+    }
+    assert_eq!(scan.definitions.len(), initial + 1);
+    assert_eq!(scan.states.len(), 100);
+    // Repeated states still cost references, even for a fully self-contained film.
+    scan.remaining = 0;
+    assert!(matches!(
+        scan.row(&init, &second),
+        Err(Fmp4Error::Unsupported(_))
+    ));
+    assert_eq!(scan.states.len(), 100);
+    assert!(scan.finish().is_empty());
+}
+
+#[test]
 fn a_planned_generation_writes_the_pps_in_force_at_its_row() {
     let (init, fragment, first) = stream();
     let second = redefined(&first);

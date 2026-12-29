@@ -19,6 +19,7 @@ use super::hdr10_index::append_framed_nal;
 use super::*;
 use crate::hevc_configuration::parameter_set_id;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 const VPS: u8 = 32;
 const SPS: u8 = 33;
@@ -309,13 +310,20 @@ impl HevcEntrySets {
     }
 }
 
+// Bound retained scan data before the final index is sized. Charge each
+// distinct definition once and each change by its compact references.
+const SCAN_BUDGET: usize = 32 * 1024 * 1024;
+type Snapshot = Vec<(Key, Arc<[u8]>)>;
+
 /// Builds [`HevcEntrySets`] from a film read from its first picture.
 #[derive(Debug)]
 pub struct HevcEntrySetsScan {
     state: HevcActiveSets,
     rows: u32,
     /// The state at a row's start, recorded where it changed.
-    states: Vec<(u32, BTreeMap<Key, Vec<u8>>)>,
+    states: Vec<(u32, Snapshot)>,
+    definitions: BTreeSet<Arc<[u8]>>,
+    remaining: usize,
     /// Every set some random access sample lacked.
     lacked: BTreeSet<Key>,
 }
@@ -326,6 +334,8 @@ impl HevcEntrySetsScan {
             state: HevcActiveSets::new(init, true)?,
             rows: 0,
             states: Vec::new(),
+            definitions: BTreeSet::new(),
+            remaining: SCAN_BUDGET,
             lacked: BTreeSet::new(),
         })
     }
@@ -344,13 +354,7 @@ impl HevcEntrySetsScan {
                     .filter(|key| !defined.contains(key)),
             );
         }
-        if self
-            .states
-            .last()
-            .is_none_or(|(_, state)| *state != self.state.active)
-        {
-            self.states.push((self.rows, self.state.active.clone()));
-        }
+        self.record_state()?;
         self.state.observe(video, fragment)?;
         self.rows = self
             .rows
@@ -359,17 +363,53 @@ impl HevcEntrySetsScan {
         Ok(())
     }
 
+    fn record_state(&mut self) -> Result<(), Fmp4Error> {
+        let active = &self.state.active;
+        if self.states.last().is_some_and(|(_, previous)| {
+            previous
+                .iter()
+                .map(|(key, nal)| (key, nal.as_ref()))
+                .eq(active.iter().map(|(key, nal)| (key, nal.as_slice())))
+        }) {
+            return Ok(());
+        }
+
+        let exhausted = || Fmp4Error::Unsupported("HEVC parameter set history too large".into());
+        let bytes = size_of::<(u32, Snapshot)>() + active.len() * size_of::<(Key, Arc<[u8]>)>();
+        self.remaining = self.remaining.checked_sub(bytes).ok_or_else(exhausted)?;
+        let mut snapshot = Vec::with_capacity(active.len());
+        for (&key, nal) in active {
+            let shared = match self.definitions.get(nal.as_slice()) {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    // Include the allocation header and the dictionary entry.
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(64)
+                        .and_then(|left| left.checked_sub(nal.len()))
+                        .ok_or_else(exhausted)?;
+                    let shared: Arc<[u8]> = Arc::from(nal.as_slice());
+                    self.definitions.insert(Arc::clone(&shared));
+                    shared
+                }
+            };
+            snapshot.push((key, shared));
+        }
+        self.states.push((self.rows, snapshot));
+        Ok(())
+    }
+
     pub fn finish(self) -> HevcEntrySets {
         if !self.lacked.iter().any(|key| self.state.needed(*key)) {
             return HevcEntrySets::default();
         }
-        let mut known: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
+        let mut known: BTreeMap<&[u8], u32> = BTreeMap::new();
         let mut table = HevcEntrySets::default();
         for (row, state) in &self.states {
             let mut in_force = Vec::new();
-            for (_, nal) in state.iter().filter(|(key, _)| self.state.needed(**key)) {
-                let index = *known.entry(nal.clone()).or_insert_with(|| {
-                    table.sets.push(nal.clone());
+            for (_, nal) in state.iter().filter(|(key, _)| self.state.needed(*key)) {
+                let index = *known.entry(nal.as_ref()).or_insert_with(|| {
+                    table.sets.push(nal.to_vec());
                     table.sets.len() as u32 - 1
                 });
                 in_force.push(index);

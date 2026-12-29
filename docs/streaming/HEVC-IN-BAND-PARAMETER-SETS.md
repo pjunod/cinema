@@ -245,6 +245,10 @@ whose sets never change, or whose keyframes all carry them, keeps its bytes.
   re-keys retaining copies only, so those indexes are built once more and no
   others are. Planned sizes (`est_bytes`) do not count the sets, some tens of
   bytes for each keyframe; the margin the memory bounds add covers them.
+  During the scan, changes refer to shared definitions. The 32 MiB history
+  budget counts each distinct definition once and the references at each
+  change. If it runs out, the indexer returns Unsupported before recording
+  another change.
 - **Rolling.** The copy follows the sets as it reads (`HevcActiveSets`). With a
   `varying` census it writes them from the first keyframe; without one, once
   the stream has shown a change, because a title that never repeats its sets
