@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.larger-text-caption-share"
+commits = ["0a13ec935d77444b0fcdfa5d33bf82e3b10af01d"]
+source = "clients/apple/Sources/CaptionPlacement.swift"
+source_anchor = "let share = max(min(raster.height, safeArea.height) / 4, safeArea.maxY - raster.maxY)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testLargerTextNeverCoversMoreThanAQuarterOfThePicture() throws {"
