@@ -552,6 +552,10 @@ refused attempt (`yield_leadership_while_held` in
 `crates/plurx-core/src/cluster/membership.rs`). `cluster-check held-leader`
 measures the first accepted write. **PRM-backend** still fails while no
 healthy voter can win, on a one-node install, and for calls already accepted
-by the old leader, so the model claims no progress there either. No pinned
-item, model, configuration or property changes. This is source review, not TLC
-execution or qualification.
+by the old leader, so the model claims no progress there either.
+
+Row 27's pin is refreshed. The pinned writer loop gained one arm,
+`LimitDatabasePages`, which only the `validation-test-helpers` feature
+compiles. The transaction arm is unchanged, and so are the model,
+configuration and properties. This is source review, not TLC execution or
+qualification.
