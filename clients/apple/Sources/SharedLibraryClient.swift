@@ -14,6 +14,23 @@ private final class SharedLibraryRedirectFence: NSObject, URLSessionTaskDelegate
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
+/// B reads one sharing server for one request at a time and refuses the rest
+/// as busy, so requests that reach the same one take turns, whichever screen
+/// sends them. Different servers do not wait for each other.
+private actor SharedServerTurns {
+    static let shared = SharedServerTurns()
+    private var taken = Set<String>()
+    private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
+    func take(_ server: String) async {
+        if taken.insert(server).inserted { return }
+        await withCheckedContinuation { waiting[server, default: []].append($0) }
+    }
+    func give(_ server: String) {
+        if waiting[server]?.isEmpty == false { waiting[server]?.removeFirst().resume() }
+        else { taken.remove(server) }
+    }
+}
+
 /// All browsing stays on the captured authenticated B origin. References are metadata, not authority.
 struct SharedLibraryClient {
     private let origin: String
@@ -34,7 +51,33 @@ struct SharedLibraryClient {
         let auth = Session.shared.playbackAuthorization
         guard Session.shared.isSameServer(origin), auth.token == token, auth.generation == generation else { throw APIError.badURL }
     }
+    /// Another device can still be in the way of a server's turn: the refusal
+    /// comes before anything is read or written, so it is asked again.
     private func request(_ path: String, query: [URLQueryItem] = [], enabled: Bool? = nil, post: [String: Any]? = nil) async throws -> Data {
+        let parts = path.split(separator: "/")
+        guard parts.count > 2, path.hasPrefix("shared/imports/") else {
+            return try await send(path, query: query, enabled: enabled, post: post)
+        }
+        let server = origin + "|" + parts[2]
+        await SharedServerTurns.shared.take(server)
+        let result: Result<Data, Error>
+        do {
+            var busy = 0
+            while true {
+                try Task.checkCancellation()
+                do {
+                    result = .success(try await send(path, query: query, enabled: enabled, post: post))
+                    break
+                } catch let error as APIError where error.refusalCode == "sharing_metadata_capacity" && busy < 3 {
+                    busy += 1
+                    try await Task.sleep(for: .seconds(1))
+                }
+            }
+        } catch { result = .failure(error) }
+        await SharedServerTurns.shared.give(server)
+        return try result.get()
+    }
+    private func send(_ path: String, query: [URLQueryItem], enabled: Bool?, post: [String: Any]?) async throws -> Data {
         try requireCurrent()
         var components = URLComponents(string: origin + "/api/v1/" + path)!
         if !query.isEmpty {

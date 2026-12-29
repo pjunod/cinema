@@ -184,6 +184,12 @@ final class EncoreChannelsTests: XCTestCase {
         XCTAssertEqual(ids(EncoreChannelMenu(channel: mine, watching: true, shown: true, joinable: true, onNow: "Salt Road",
                                              fullscreen: true, pictureInPicture: true)),
                        ["mute", "pip", "favorite", "open", "stop", "report"], "Full screen edits nothing")
+        func guide(_ open: Bool?) -> String? {
+            EncoreChannelMenu(channel: channel(), shown: true, phone: true, guideOpen: open).choices(actions).first { $0.id == "guide" }?.label
+        }
+        XCTAssertEqual(guide(false), "Channel guide")
+        XCTAssertEqual(guide(true), "On now", "The way back is under More too")
+        XCTAssertNil(guide(nil), "A page with its own switch offers neither")
     }
 
     func testAPauseSaysNothingUntilTheChannelHasMovedOn() {

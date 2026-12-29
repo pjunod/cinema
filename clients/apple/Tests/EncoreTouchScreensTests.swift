@@ -221,31 +221,50 @@ final class EncoreTouchScreensTests: XCTestCase {
         try snapshot(screen, "channels")
         let page = controls(screen)
         XCTAssertNotNil(page["channels:new"], "New channel is there for everyone")
-        XCTAssertNotNil(page["channels:channels-view-on-now"])
+        // Live TV's own views already say On now and Guide on a phone.
+        XCTAssertEqual(page["channels:channels-view-on-now"] != nil, isPad)
+        XCTAssertEqual(page["channels:channels-view-guide"] != nil, isPad)
         XCTAssertEqual(page["channels:channel-watch"]?.label, "Watch")
         XCTAssertNotNil(page["channels:channel-from-start"])
         press("channels:channel-more", on: screen)
         wait("More opens") { screen.navigation.activeScope == EncoreChannelsState.panelScope && self.choices(screen).contains("Refresh channels") }
         XCTAssertTrue(choices(screen).isSuperset(of: ["Edit channel", "Open The Long Tide", "Remove from favorites", "Report a problem"]))
+        XCTAssertEqual(choices(screen).contains("Channel guide"), !isPad)
         screen.window.rootViewController?.dismiss(animated: false)
         wait("More closes") { screen.navigation.activeScope != EncoreChannelsState.panelScope }
-        press("channels:channels-view-guide", on: screen)
+        if isPad { press("channels:channels-view-guide", on: screen) } else { chooseFromMore("Channel guide", on: screen) }
         settle(3)
         try snapshot(screen, "channels-guide")
         XCTAssertEqual(UserDefaults.standard.string(forKey: "plurx.channelsView"), "guide")
         if !isPad {
+            chooseFromMore("On now", on: screen)
+            wait("The list is back") { self.controls(screen)["channels:row:harbor"] != nil }
+            XCTAssertEqual(UserDefaults.standard.string(forKey: "plurx.channelsView"), "on_now")
             // The phone's own Channels tab, and the page on its side.
             screen.window.isHidden = true
             UserDefaults.standard.removeObject(forKey: "plurx.channelsView")
             let tab = try show(.libraryChannels, model: fixtureModel())
             wait("The tab lists the channels") { self.controls(tab)["channels:row:harbor"] != nil }
             XCTAssertNotNil(controls(tab)["channels:new"])
+            XCTAssertNotNil(controls(tab)["channels:channels-view-guide"], "The tab's switch is its only one")
             settle(1.5)
             try snapshot(tab, "channels-tab")
             tab.window.frame = CGRect(x: 0, y: 0, width: 874, height: 402)
             settle(2)
             try snapshot(tab, "channels-sideways")
         }
+    }
+
+    private func chooseFromMore(_ label: String, on screen: Screen) {
+        press("channels:channel-more", on: screen)
+        var entry: RemoteNavigationCoordinator.Entry?
+        wait("More offers \(label)") {
+            guard screen.navigation.activeScope == EncoreChannelsState.panelScope else { return false }
+            entry = self.controls(screen).values.first { $0.label == label }
+            return entry != nil
+        }
+        entry?.activate()
+        wait("More closes") { screen.navigation.activeScope != EncoreChannelsState.panelScope }
     }
 
     func testAChannelNobodyMayEditIsNotOfferedEditing() throws {
@@ -368,7 +387,9 @@ final class EncoreTouchScreensTests: XCTestCase {
         press("channels:channel-watch", on: screen)
         wait("The failure is on the page") { self.controls(screen)["channels:channel-retry"] != nil }
         XCTAssertEqual(controls(screen)["channels:channel-open-title"]?.label, "Open The Long Tide")
+        XCTAssertEqual(controls(screen)["channels:channel-more"] != nil, !isPad, "The guide is still within reach")
         settle(1.5)
+        XCTAssertTrue(hasAmberButton(screen), "Try again is the main action")
         try snapshot(screen, "states-channels-cannot-play")
     }
 
@@ -385,6 +406,7 @@ final class EncoreTouchScreensTests: XCTestCase {
         wait("The list is read again") { refreshed }
         wait("The page offers another try") { self.controls(screen)["channels:retry"]?.label == "Try again" }
         settle(1)
+        XCTAssertTrue(hasAmberButton(screen), "Try again is the main action")
         try snapshot(screen, "states-channels-cannot-load")
     }
 
@@ -438,6 +460,35 @@ final class EncoreTouchScreensTests: XCTestCase {
         let deadline = Date().addingTimeInterval(timeout)
         while !ready(), Date() < deadline { settle(0.1) }
         XCTAssertTrue(ready(), what)
+    }
+
+    /// A filled amber button: 24 rows on end with 40 points of amber in each.
+    /// Progress lines and tinted words are far thinner.
+    private func hasAmberButton(_ screen: Screen) -> Bool {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.preferredRange = .standard
+        let window = screen.window
+        let image = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        guard let source = image.cgImage else { return false }
+        let width = source.width, height = source.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?
+            .draw(source, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var rows = 0
+        for y in 0..<height {
+            var amber = 0
+            for x in 0..<width {
+                let at = (y * width + x) * 4
+                if pixels[at] > 190, (140...200).contains(pixels[at + 1]), pixels[at + 2] < 125 { amber += 1 }
+            }
+            rows = amber >= 40 ? rows + 1 : 0
+            if rows >= 24 { return true }
+        }
+        return false
     }
 
     private func snapshot(_ screen: Screen, _ name: String) throws {

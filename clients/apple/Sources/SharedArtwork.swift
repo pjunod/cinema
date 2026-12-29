@@ -289,9 +289,15 @@ final class SharedArtworkImageState: ObservableObject {
         }
         let work = Task.detached(priority: .utility) {
             var bytes: SharedArtworkBytes?
+            var busy = 0
             while bytes == nil {
                 do { bytes = try await subject.read(descriptor) }
                 catch SharedArtworkError.capacity { try await Task.sleep(for: .milliseconds(150)) }
+                // The sharing server was in use; it says to ask again.
+                catch APIError.http(429) where busy < 3 {
+                    busy += 1
+                    try await Task.sleep(for: .seconds(1))
+                }
             }
             guard let bytes else { throw CancellationError() }
             try Task.checkCancellation(); try subject.requireCurrent()
