@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import plurx
 
@@ -352,5 +353,28 @@ final class EncoreChannelsTests: XCTestCase {
         await settle()
         XCTAssertEqual(Set(library.asked), [1, 2, 3], "The fourth left before its turn")
         rows.forEach { $0.cancel() }
+    }
+
+    // MARK: The editor
+
+    func testDeletingAChannelAsksFirst() throws {
+        var deleted = 0, asking = false
+        let button = EncoreDeleteChannelButton(channel: channel(), asking: Binding(get: { asking }, set: { asking = $0 })) { deleted += 1 }
+        button.press()
+        XCTAssertTrue(asking)
+        XCTAssertEqual(deleted, 0)
+
+        let host = UIHostingController(rootView: EncoreDeleteChannelButton(channel: channel(), asking: .constant(true)) { deleted += 1 })
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let deadline = Date().addingTimeInterval(20)
+        while !(host.presentedViewController is UIAlertController), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        let alert = try XCTUnwrap(host.presentedViewController as? UIAlertController)
+        XCTAssertEqual(alert.title, "Delete Harbor Nights?")
+        XCTAssertEqual(alert.message, "The channel and its schedule are removed for every viewer. Its titles stay in your library. This cannot be undone.")
+        XCTAssertEqual(Set(alert.actions.compactMap(\.title)), ["Delete channel", "Keep"])
+        XCTAssertEqual(deleted, 0)
     }
 }

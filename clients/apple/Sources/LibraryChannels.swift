@@ -1486,6 +1486,25 @@ struct LibraryChannelsView: View {
     }
 }
 
+/// Deleting a channel cannot be undone, so Encore's editor asks first.
+struct EncoreDeleteChannelButton: View {
+    let channel: LibraryChannel
+    @Binding var asking: Bool
+    let delete: () -> Void
+
+    func press() { asking = true }
+
+    var body: some View {
+        Button("Delete channel", role: .destructive, action: press)
+            .alert("Delete \(channel.name)?", isPresented: $asking) {
+                Button("Delete channel", role: .destructive, action: delete)
+                Button("Keep", role: .cancel) {}
+            } message: {
+                Text("The channel and its schedule are removed\(channel.visibility == .shared ? " for every viewer" : ""). Its titles stay in your library. This cannot be undone.")
+            }
+    }
+}
+
 private struct LibraryChannelEditor: View {
     @Environment(\.encoreLayout) private var encoreLayout
     @EnvironmentObject private var model: AppModel
@@ -1495,6 +1514,7 @@ private struct LibraryChannelEditor: View {
     let seed: LibraryChannelCreationSeed?
     let saved: () -> Void
 
+    @State private var confirmingDelete = false
     @State private var name = ""
     @State private var description = ""
     @State private var visibility: LibraryChannelVisibility = .personal
@@ -1625,7 +1645,11 @@ private struct LibraryChannelEditor: View {
                 Section {
                     Button("Apply after this programme") { Task { await rebuild(afterProgramme: true, reshuffle: false) } }
                     Button("Reshuffle next rotation") { Task { await rebuild(afterProgramme: false, reshuffle: true) } }
-                    Button("Delete channel", role: .destructive) { Task { await deleteChannel() } }
+                    if let channel, encoreLayout {
+                        EncoreDeleteChannelButton(channel: channel, asking: $confirmingDelete) { Task { await deleteChannel() } }
+                    } else {
+                        Button("Delete channel", role: .destructive) { Task { await deleteChannel() } }
+                    }
                 }
             }
         }
