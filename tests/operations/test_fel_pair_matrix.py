@@ -153,9 +153,9 @@ class FelPairMatrixTests(unittest.TestCase):
                 '"one enhancement-layer picture per coded AU", DV_EXIT_PAIRING);',
                 'need(last_pts == AV_NOPTS_VALUE || bl->pts > last_pts, '
                 '"duplicate/out-of-order paired frame");',
-                'need_decoder(out->pts != AV_NOPTS_VALUE && '
-                'avcodec_send_packet(layer->decoder, out) >= 0, '
-                '"actual split PTS and decoder send");',
+                'need_decoder(out->pts != AV_NOPTS_VALUE, "actual split PTS and decoder send");',
+                'int sent = avcodec_send_packet(layer->decoder, out);',
+                'need_decoder(sent >= 0, "actual split PTS and decoder send");',
                 'need(packet->pts != AV_NOPTS_VALUE && packet->duration > 0, '
                 '"coded AU needs original PTS/positive duration");',
         ):
