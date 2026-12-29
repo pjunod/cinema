@@ -6448,7 +6448,7 @@ assert.equal(context.ACT_TIMER, null);
         run = jobs["windows_tests"]
         self.assertIn("    needs: resolve\n", build)
         self.assertIn("    runs-on: ubuntu-24.04\n", build)
-        self.assertIn("      WINDOWS_TEST_PACKAGES: plurx-core plurxd-http\n", build)
+        self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-http\n", build)
         self.assertIn("      WINDOWS_TEST_FEATURES: plurxd-http/cluster\n", build)
         self.assertIn("COMMIT: ${{ needs.resolve.outputs.commit }}", build)
         self.assertIn("uses: ./.github/actions/windows-cross", build)

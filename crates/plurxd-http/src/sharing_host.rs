@@ -1869,6 +1869,29 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn private_startup_files_and_directories_can_be_hardened_and_reopened() {
+        use plurx_core::fs_secure::{harden_private_path_blocking, open_read_nofollow_blocking};
+        use std::io::Read;
+
+        let root = tempfile::tempdir().expect("fixture root");
+        let directory = root.path().join("service");
+        std::fs::create_dir(&directory).expect("create service directory");
+        harden_private_path_blocking(&directory, true).expect("protect directory");
+
+        let path = directory.join("startup.dat");
+        std::fs::write(&path, b"fixture").expect("create startup file");
+        // Startup repeats this on each reopen, including an already private file.
+        for _ in 0..2 {
+            harden_private_path_blocking(&path, false).expect("protect file");
+            let mut file = open_read_nofollow_blocking(&path).expect("reopen file");
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).expect("read fixture");
+            assert_eq!(content, b"fixture");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn legacy_launchd_identity_requires_exact_process_and_owned_registration() {
