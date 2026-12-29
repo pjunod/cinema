@@ -360,7 +360,12 @@ made-up URL and prevents the fork from being declared fully tracked.
   `src/store/state_machine/sqlite/state_machine.rs` give that staged start
   cancellation-safe ownership of the WAL, SQLite writer, Raft groups and
   listeners: a dropped startup future drains accepted snapshot work and the
-  actual writer instead of aborting or abandoning them. `src/app_state.rs`,
+  actual writer instead of aborting or abandoning them. The same owner
+  stops and joins both tasks from `src/split_brain_check.rs` at retirement.
+  An idle monitor kept the read pool and mapped log alive after shutdown,
+  blocking the SQLite import's directory rename on Windows. See
+  `staged_shutdown_releases_monitor_state_before_storage_publication`.
+  `src/app_state.rs`,
   `src/client/mod.rs` and `src/client/create.rs` carry the installed
   admission, the deferred backup configuration and the retained listener
   owner; `src/client/mgmt.rs` adds `local_membership_admission`,

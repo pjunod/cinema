@@ -322,12 +322,15 @@ where
 
     #[cfg(any(feature = "sqlite", feature = "cache"))]
     if phase == StartupPhase::Normal {
-        split_brain_check::spawn(
+        let monitors = split_brain_check::spawn(
             state.clone(),
             node_config.nodes.clone(),
             node_config.tls_api.is_some(),
             tls_api_no_verify,
         );
+        if startup_tasks.enabled {
+            startup_tasks.listeners.track_monitors(monitors);
+        }
     }
 
     #[cfg(all(feature = "backup", feature = "sqlite"))]
@@ -564,12 +567,15 @@ where
 
     #[cfg(any(feature = "sqlite", feature = "cache"))]
     if phase == StartupPhase::ClockObservation {
-        split_brain_check::spawn(
+        let monitors = split_brain_check::spawn(
             state,
             node_config.nodes.clone(),
             node_config.tls_api.is_some(),
             tls_api_no_verify,
         );
+        if startup_tasks.enabled {
+            startup_tasks.listeners.track_monitors(monitors);
+        }
     }
     startup_tasks.handoff(&client);
     startup_storage.handoff();
