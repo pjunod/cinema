@@ -2302,11 +2302,14 @@ mod local {
             tokio::pin!(waiting);
             assert!(futures_util::poll!(&mut waiting).is_pending());
             cancel.cancel();
-            assert_eq!(waiting.await.unwrap_err(), "model_install_cancelled");
+            assert_eq!(
+                waiting.await.expect_err("cancel interrupts a busy lock"),
+                "model_install_cancelled"
+            );
 
             let start = tokio::time::Instant::now();
             let result = lock_directory_waiting(&waiter, &CancellationToken::new()).await;
-            assert_eq!(result.unwrap_err(), STORE_BUSY);
+            assert_eq!(result.expect_err("lock is still held"), STORE_BUSY);
             assert!(start.elapsed() >= STORE_LOCK_WAIT);
             assert!(start.elapsed() < STORE_LOCK_WAIT + Duration::from_millis(50));
         }
