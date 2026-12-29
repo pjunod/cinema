@@ -482,22 +482,25 @@ private fun sharedPlayerItem(reference: SharedPlaybackReference?): Item? {
     return item.copy(show_title = show)
 }
 
-/** Why the picture is gone, and what is kept. */
-internal fun sharedStopWords(serverName: String, errorCode: Int?, started: Boolean, positionMs: Long): Pair<String, String> {
+/** Why the picture is gone, and what is kept. [stillFailing] once Try again has not brought it back. */
+internal fun sharedStopWords(serverName: String, errorCode: Int?, started: Boolean, positionMs: Long, stillFailing: Boolean = false): Pair<String, String> {
     val at = tv.plurx.app.ui.components.formatTime(positionMs)
     val carriesOn = if (positionMs > 0) "Try again carries on from $at." else "Try again in a moment."
+    val kept = if (positionMs >= 1000) "Your place is saved at $at. You can carry on when it is back." else "You can try again, or close and pick something else."
+    val unanswered = errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS || errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
     return when {
-        !started -> "$serverName couldn't start this" to carriesOn
-        errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS || errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
-            "$serverName stopped answering" to "Your place is saved at $at. You can carry on when it is back."
+        stillFailing && (!started || unanswered || errorCode == null) -> "$serverName is still not answering" to kept
+        !started -> "$serverName did not start this title" to kept
+        unanswered -> "$serverName stopped answering" to "Your place is saved at $at. You can carry on when it is back."
         // The picture always comes through the viewer's own server.
         errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Can't reach your server" to carriesOn
         else -> "This stopped playing" to carriesOn
     }
 }
 
-/** What a start is waiting for. [version] is left out when the server chooses it. */
-internal fun sharedStartWords(serverName: String, version: String?, attached: Boolean): String = when {
+/** What a start is waiting for. [version] is left out when the server chooses it; a [direct] file has none to get ready. */
+internal fun sharedStartWords(serverName: String, version: String?, attached: Boolean, direct: Boolean = false): String = when {
+    direct -> "Waiting for $serverName to send the picture"
     attached -> "Waiting for the first picture"
     version != null -> "$serverName is getting the $version version ready"
     else -> "$serverName is getting it ready"
@@ -589,10 +592,12 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     var shown by remember { mutableStateOf(false) }
     // Try again for a file played as it is carries on with the same address once, then starts afresh.
     var resumed by remember { mutableStateOf(false) }
+    // Try again was asked for and no picture has come of it yet.
+    var retried by remember { mutableStateOf(false) }
     DisposableEffect(surface) {
         fun read() {
             state = surface.playbackState; fault = surface.playerError
-            if (state == Player.STATE_READY) { shown = true; resumed = false }
+            if (state == Player.STATE_READY) { shown = true; resumed = false; retried = false }
         }
         val listener = object : Player.Listener { override fun onEvents(player: Player, events: Player.Events) = read() }
         surface.addListener(listener); read()
@@ -647,6 +652,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     fun retry() {
         remoteClient?.physicalInput()
         poke(); focusOn(PlayerControlId.PlayPause)
+        retried = true
         if (owner.currentSession != null && direct && !resumed) {
             // What went wrong is over; left standing it would read as a change refused.
             resumed = true; owner.failure.value = null; surface.prepare(); return
@@ -759,8 +765,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
                 PlaybackQuality.Q2160 -> "4K"
                 else -> version.label
             }
-            val words = if (dropped) sharedStopWords(serverName, fault?.errorCode, shown, clock.positionMs)
-                else "Starting on $serverName" to sharedStartWords(serverName, named, attached = !retrying && !starting && owner.currentSession != null)
+            val words = if (dropped) sharedStopWords(serverName, fault?.errorCode, shown, clock.positionMs, stillFailing = retried)
+                else "Starting on $serverName" to sharedStartWords(serverName, named, attached = !retrying && !starting && owner.currentSession != null, direct = plan.direct)
             SharedPlayerCover(
                 art = item?.wideArt, words = words.takeIf { dropped || slow || retrying }, stopped = dropped, onRetry = ::retry, onLeave = ::leave,
             ) { EncorePlayerTitle(title, subtitle, date, clock.durationMs, facts, null, emptyList(), null, serverName, it) }

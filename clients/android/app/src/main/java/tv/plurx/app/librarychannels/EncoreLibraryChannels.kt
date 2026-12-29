@@ -715,7 +715,7 @@ internal fun EncoreLibraryChannelsTouch(
             val channel = shown ?: return@controls
             val buttons = buildList {
                 if (failure != null) {
-                    add(EncoreControl(Icons.Filled.Refresh, "Try again") { tuning.tune(failure.channel, full = false) })
+                    add(EncoreControl(Icons.Filled.Refresh, "Try again", primary = true) { tuning.tune(failure.channel, full = false) })
                     val title = onNow(failure.channel.id)
                     if (title != null && onOpenTitle != null) add(EncoreControl(Icons.Filled.Info, "Open ${title.title}") { onOpenTitle(title.item_id) })
                     return@buildList
