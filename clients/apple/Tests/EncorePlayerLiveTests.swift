@@ -207,6 +207,13 @@ final class EncoreSharedPlayerTests: XCTestCase {
         .resolve(ended: ended, retrying: retrying, failed: failed, waitsForPlay: waits, planned: planned, started: started, attached: attached, lost: lost, dry: dry)
     }
 
+    func testTheKeptPlaceIsNotReadFromAPlayerThatHoldsNothing() {
+        XCTAssertTrue(EncoreSharedStall.clockIsThePlace(starved: false, retrying: false, attached: true))
+        XCTAssertFalse(EncoreSharedStall.clockIsThePlace(starved: true, retrying: false, attached: true))
+        XCTAssertFalse(EncoreSharedStall.clockIsThePlace(starved: false, retrying: true, attached: true), "Try again is stopping the last start")
+        XCTAssertFalse(EncoreSharedStall.clockIsThePlace(starved: false, retrying: false, attached: false), "and it failed")
+    }
+
     func testAServerThatGoesQuietIsToldFromOneThatIsSending() {
         XCTAssertFalse(EncoreSharedStall.starved(at: 100, loaded: [90...400]))
         XCTAssertFalse(EncoreSharedStall.starved(at: 400.5, loaded: [90...400]), "the edge is still on screen")

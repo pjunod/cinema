@@ -120,6 +120,10 @@ enum EncoreSharedStall {
         })
     }
 
+    /// With no film in the player its clock says where the last start began,
+    /// not where the viewer is; Try again must keep the place it has.
+    static func clockIsThePlace(starved: Bool, retrying: Bool, attached: Bool) -> Bool { !starved && !retrying && attached }
+
     /// A second either way: the last picture is still up at the very edge.
     static func starved(at seconds: Double, loaded: [ClosedRange<Double>]) -> Bool {
         guard seconds.isFinite, !loaded.isEmpty else { return false }
@@ -829,7 +833,9 @@ struct EncoreSharedPlayerScreen: View {
             if phase == .playing || stalledTicks > 0 {
                 let starved = EncoreSharedStall.starved(controller.player)
                 // With nothing to show the player's clock can run on alone.
-                if !starved { positionMs = controller.currentPositionMs() }
+                if EncoreSharedStall.clockIsThePlace(starved: starved, retrying: retrying, attached: controller.playback != nil) {
+                    positionMs = controller.currentPositionMs()
+                }
                 let item = controller.player.currentItem?.duration.seconds ?? .nan
                 if let length = controller.playback?.durationMs { durationMs = Int(clamping: length) }
                 else if item.isFinite, item > 0 { durationMs = Int(item * 1000) }
