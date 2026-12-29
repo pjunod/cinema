@@ -6448,15 +6448,14 @@ assert.equal(context.ACT_TIMER, null);
         run = jobs["windows_tests"]
         self.assertIn("    needs: resolve\n", build)
         self.assertIn("    runs-on: ubuntu-24.04\n", build)
-        self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core plurxd-http\n", build)
-        self.assertIn("      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster plurxd-http/cluster\n", build)
-        self.assertIn("          artifact-ids: '18160678125'\n", build)
-        self.assertIn("          run-id: '52555957593'\n", build)
-        self.assertIn("          test -f windows-tests/plurxd_http-3043daf6708f490d.exe", build)
+        self.assertIn("      WINDOWS_TEST_PACKAGES: plurx-core plurxd-http\n", build)
+        self.assertIn("      WINDOWS_TEST_FEATURES: plurxd-http/cluster\n", build)
+        self.assertIn("COMMIT: ${{ needs.resolve.outputs.commit }}", build)
+        self.assertIn("uses: ./.github/actions/windows-cross", build)
+        self.assertIn("cargo xwin test --no-run --lib --locked --target x86_64-pc-windows-msvc", build)
         self.assertIn("    needs: [resolve, windows_tests_build]\n", run)
         self.assertIn("    runs-on: windows-2022\n", run)
-        self.assertIn('          $env:TMP = $scratch.FullName', run)
-        self.assertIn('          $env:TEMP = $scratch.FullName', run)
+        self.assertIn("        private_startup_files_and_directories_can_be_hardened_and_reopened\n", run)
         for shared_copy_test in (
             "source_copy_actor_serves_a_cold_hdr10_hevc_title_as_hdr10_bytes",
             "source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_promotion_recipe",

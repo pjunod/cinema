@@ -846,7 +846,7 @@ jobs:
           Write-Output $reported
 
   windows_tests_build:
-    name: Check previously built Windows test executables
+    name: Windows library tests (cross-build)
     needs: resolve
     if: github.server_url == 'https://github.com' && needs.resolve.outputs.mode != 'qualification'
     runs-on: ubuntu-24.04
@@ -856,23 +856,49 @@ jobs:
       # ships. A reviewed, fixed list: no dispatch input selects tests. The
       # result is evidence, not a gate: publication needs no Windows test
       # result (docs/VALIDATION.md, Windows compile, package, and native smoke).
-      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core plurxd-http
-      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster plurxd-http/cluster
+      WINDOWS_TEST_PACKAGES: plurx-core plurxd-http
+      WINDOWS_TEST_FEATURES: plurxd-http/cluster
     steps:
-      # Evidence ref only. The exact reviewed test programs were already
-      # cross-built on this branch. This job has read-only repository access.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          artifact-ids: '18160678125'
-          run-id: '52555957593'
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: windows-tests
-      - name: Check the original executable set
+      - name: Fetch the packaging tree and the release source
+        env:
+          COMMIT: ${{ needs.resolve.outputs.commit }}
         run: |
           set -euo pipefail
-          test -f windows-tests/plurxd_http-3043daf6708f490d.exe
-          test "$(find windows-tests -name '*.exe' | wc -l)" -eq 3
+          git init -q .
+          git fetch -q --depth 1 "$REPO_URL" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git init -q release-source
+          git -C release-source fetch -q --depth 1 "$REPO_URL" "$COMMIT"
+          git -C release-source checkout -q --detach FETCH_HEAD
+      - name: Install the cross-build prerequisites
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=3 -qq update
+          sudo apt-get -o Acquire::Retries=3 -qq install -y --no-install-recommends clang lld llvm jq >/dev/null
+          toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' release-source/rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --target x86_64-pc-windows-msvc
+      - uses: ./.github/actions/windows-cross
+        with:
+          compile-workspace: "false"
+      - name: Build the test executables
+        working-directory: release-source
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          AWS_LC_SYS_NO_ASM: "1"
+        run: |
+          set -euo pipefail
+          packages=()
+          for package in $WINDOWS_TEST_PACKAGES; do packages+=(-p "$package"); done
+          cargo xwin test --no-run --lib --locked --target x86_64-pc-windows-msvc \
+            "${packages[@]}" --features "$WINDOWS_TEST_FEATURES" \
+            --message-format=json-render-diagnostics > build.json
+          mkdir -p ../windows-tests
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test == true)
+                 | .executable // empty' build.json \
+            | while read -r exe; do cp "$exe" ../windows-tests/; done
+          ls -l ../windows-tests
+          test -n "$(ls ../windows-tests)"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: windows-tests
@@ -894,6 +920,7 @@ jobs:
       # Tests that read build-time source paths cannot run from the artifact.
       # One filter per run, so each test executable runs once per filter.
       WINDOWS_TEST_FILTERS: >-
+        private_startup_files_and_directories_can_be_hardened_and_reopened
         source_copy_actor_serves_a_cold_hdr10_hevc_title_as_hdr10_bytes
         source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_promotion_recipe
         source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_recipe
@@ -926,75 +953,14 @@ jobs:
           "PLURX_FFMPEG=$($ffmpeg.FullName)" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "PLURX_FFPROBE=$ffprobe" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           & $ffmpeg.FullName -hide_banner -version | Select-Object -First 1
-      - name: Verify private file setup on fresh, empty fixture objects
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $dir = Join-Path $env:RUNNER_TEMP 'private-file-check'
-          New-Item -ItemType Directory -Path "$dir/src" -Force | Out-Null
-          Set-Location $dir
-          $src = "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/crates/plurx-core"
-          $toml = (Invoke-WebRequest "$src/Cargo.toml").Content
-          $code = (Invoke-WebRequest "$src/src/fs_secure_windows.rs").Content
-          if ($toml -is [byte[]]) { $toml = [Text.Encoding]::UTF8.GetString($toml) }
-          if ($code -is [byte[]]) { $code = [Text.Encoding]::UTF8.GetString($code) }
-          $deps = [regex]::Match($toml,'(?ms)^windows-sys = \{.*?^\] \}').Value
-          if (-not $deps) { throw 'missing Windows SDK binding' }
-          @"
-          [package]
-          name="file-owner-check"
-          version="0.1.0"
-          edition="2021"
-          [dependencies]
-          $deps
-          "@ | Set-Content Cargo.toml
-          $stop = $code.IndexOf('/// Stable Windows file identity')
-          if ($stop -le 0) { throw 'missing filesystem test boundary' }
-          $code = $code.Substring(0,$stop)
-          $check = @'
-          fn main() {
-              for directory in [false, true] {
-                  let path = std::env::temp_dir().join(if directory { "fixture-folder" } else { "fixture.dat" });
-                  if directory { std::fs::create_dir(&path).unwrap(); }
-                  else { std::fs::write(&path, b"playback fixture").unwrap(); }
-                  let path = path.canonicalize().unwrap();
-                  let file = match open_security_path(&path, directory) {
-                      Err(e) => { println!("directory={directory} open: {e}"); continue; }
-                      Ok(handle) => handle,
-                  };
-                  println!("directory={directory} owner check: {:?}", require_current_process_owner(&file));
-                  println!("directory={directory} apply private permissions: {:?}", harden_owned_handle(&file));
-                  drop(file);
-                  if !directory { println!("file readable: {:?}", open_path(&path, false).map(|_| ())); }
-              }
-          }
-          '@
-          $current = 'FILE_READ_ATTRIBUTES | WRITE_DAC_ACCESS | SYNCHRONIZE'
-          $readOwner = 'FILE_READ_ATTRIBUTES | windows_sys::Win32::Storage::FileSystem::READ_CONTROL | WRITE_DAC_ACCESS | SYNCHRONIZE'
-          if (-not $code.Contains($current)) { throw 'unknown handle policy' }
-          foreach ($variant in @('original','query owner')) {
-            Write-Output "Handle: $variant"
-            $source = if ($variant -eq 'original') { $code } else { $code.Replace($current, $readOwner) }
-            $env:TMP = (New-Item -ItemType Directory -Path (Join-Path $dir $variant)).FullName
-            $env:TEMP = $env:TMP
-            ($source + $check) | Set-Content src/main.rs
-            cargo run --quiet
-            if ($LASTEXITCODE -ne 0) { throw "fixture check failed: $variant" }
-          }
       - name: Run every test executable
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $scratch = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'shared-copy-tests') -ErrorAction Stop
-          $env:TMP = $scratch.FullName
-          $env:TEMP = $scratch.FullName
-          $env:TMPDIR = $scratch.FullName
-          $env:RUST_BACKTRACE = '1'
-          Write-Output "Using job scratch on $($scratch.PSDrive.Name) for real one-voter starts."
           $failed = @()
           $filters = $env:WINDOWS_TEST_FILTERS -split ' '
           $passed = @{}
-          foreach ($exe in Get-ChildItem windows-tests -Filter plurxd_http-*.exe) {
+          foreach ($exe in Get-ChildItem windows-tests -Filter *.exe) {
             foreach ($filter in $filters) {
               Write-Output "::group::$($exe.Name) $filter"
               $output = & $exe.FullName $filter --test-threads=1 --show-output

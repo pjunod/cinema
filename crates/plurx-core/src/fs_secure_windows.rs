@@ -42,7 +42,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO,
     FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
+    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -431,7 +431,9 @@ fn open_security_path(path: &Path, directory: bool) -> io::Result<File> {
     open_relative(
         &current,
         &final_name,
-        FILE_READ_ATTRIBUTES | WRITE_DAC_ACCESS | SYNCHRONIZE,
+        // The same handle queries the scratch owner and installs a protected
+        // DACL. Windows needs READ_CONTROL for the security descriptor query.
+        FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC_ACCESS | SYNCHRONIZE,
         FILE_OPEN,
         if directory {
             FILE_DIRECTORY_FILE
@@ -448,6 +450,26 @@ fn open_security_path(path: &Path, directory: bool) -> io::Result<File> {
 pub fn harden_private_path_blocking(path: &Path, directory: bool) -> io::Result<()> {
     let file = open_security_path(path, directory)?;
     harden_owned_handle(&file)
+}
+
+#[cfg(test)]
+#[test]
+fn private_startup_files_and_directories_can_be_hardened_and_reopened() {
+    let root = tempfile::tempdir().expect("fixture root");
+    let directory = root.path().join("service");
+    std::fs::create_dir(&directory).expect("create service directory");
+    harden_private_path_blocking(&directory, true).expect("protect directory");
+
+    let path = directory.join("startup.dat");
+    std::fs::write(&path, b"fixture").expect("create startup file");
+    // Startup repeats this on each reopen, including an already private file.
+    for _ in 0..2 {
+        harden_private_path_blocking(&path, false).expect("protect file");
+        let mut file = open_read_nofollow_blocking(&path).expect("reopen file");
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).expect("read fixture");
+        assert_eq!(content, b"fixture");
+    }
 }
 
 /// Stable Windows file identity. NTFS exposes a 64-bit file id; the second
