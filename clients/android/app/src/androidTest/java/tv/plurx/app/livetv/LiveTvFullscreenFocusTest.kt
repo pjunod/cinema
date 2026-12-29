@@ -4,6 +4,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
@@ -18,6 +19,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -141,6 +143,8 @@ class LiveTvFullscreenFocusTest {
         // hide the controls before sending the one that leaves full screen.
         remote.back()
         compose.waitUntil(5_000) { !shown("Previous channel") && !shown("Next channel") }
+        assertFalse("one Back should keep the picture fullscreen", shown("■ Stop"))
+        compose.onNode(isFocused()).assertExists("the fullscreen picture must hold focus with the controls hidden")
         remote.back()
         compose.waitUntil(5_000) { shown("Films 0") }
     }
