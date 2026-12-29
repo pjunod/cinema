@@ -183,7 +183,7 @@ class EncoreTouchPagesTest {
         }
         rig.tap("Night Ferry")
         rig.await("The title page")
-        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); saved.isCompleted }
+        compose.waitUntil(10_000) { org.robolectric.shadows.ShadowLooper.idleMainLooper(); saved.isCompleted && !saved.isCancelled }
         rig.back()
         assertTrue("the results stay", rig.shows("2 results"))
         rig.tap("Clear")
