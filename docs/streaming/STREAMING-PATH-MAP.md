@@ -299,8 +299,8 @@ Ordered by measured cost.
     find one track: 402 s for a 79.5 GB remux, against the 27 s the players keep asking.
     On 19 December a web viewer of a 4K remux was refused three times in 13 s and gave up on
     the subtitle. In a sample of 373 library files, 42 had picture subtitles and 31 had
-    nothing else. The track is now read through the cue index, as text tracks already were.
-    On 29 December a cold 720p SDR transcode with an embedded PGS track on v0.13.0
+    nothing else. The extractor now tries the cue index for picture tracks too.
+    On 29 December a cold request for 720p SDR with an embedded PGS track on v0.13.0
     exhausted the 27 s budget. Three requests for the same start returned HTTP 503
     (`startup_timeout`) at 10.0, 20.8 and 27.0 s. The server twice reported that
     the track was still being built. Extraction failed after 202.4 s waiting to
@@ -308,7 +308,8 @@ Ordered by measured cost.
     the wait for a track, not the speed of a completed cue read. Background reads
     took 12–70 s on 27 December. A track already extracted here skips that wait.
     A second start on another node with a different PGS track from the same film
-    also exhausted 27 s. Both tests stopped before a playlist was returned.
+    also exhausted 27 s. The two nodes logged the same queue failure after 162.3
+    and 165.7 s. Neither start returned a playlist.
 
 ## 5. What the reading can and cannot see
 
