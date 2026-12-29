@@ -5513,11 +5513,8 @@ assert.equal(context.ACT_TIMER, null);
                     path == ".forgejo/workflows/validation-nightly.yml"
                     and name == "ffmpeg8-pacing"
                 ):
-                    expected = general
-                elif (
-                    "uses: ./.github/actions/ffmpeg" in block
-                    and "container: ubuntu:26.04" not in block
-                ):
+                    expected = light
+                elif "uses: ./.github/actions/ffmpeg" in block:
                     expected = ffmpeg6
                 self.assertEqual(expected, runs_on.group(0), f"{path}:{name}")
 
@@ -6104,6 +6101,12 @@ assert.equal(context.ACT_TIMER, null);
                     # A matrix or reordered selector would hide the job from
                     # the rest of this test's reader.
                     self.assertIn("    runs-on: [" + ", ".join(expected_labels) + "]\n", header)
+                    if where == ".forgejo/workflows/validation-nightly.yml:ffmpeg8-pacing":
+                        self.assertEqual(selected, [light])
+                        self.assertRegex(header, r"/noirr/plurx-ubuntu@sha256:[0-9a-f]{64}\n")
+                        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096", header)
+                        self.assertIn("        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}", header)
+                        self.assertIn('          major: "8"', block)
                     if (relative, name) in outside:
                         seen.add((relative, name))
                         self.assertNotIn(image, header, "this job entered the image; drop its row")
