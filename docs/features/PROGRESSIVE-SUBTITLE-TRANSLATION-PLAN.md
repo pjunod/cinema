@@ -13,7 +13,8 @@ packaged acceptance in the [completion record](PROGRESSIVE-SUBTITLE-TRANSLATION-
 
 **Time to first cue (2026-12-19).** The producing node measures each
 viewer operation from the creation of the work the request queued (audio:
-the current preparation job; text: the translation job) to the first
+the current preparation job; text: the viewer's request, so extracting the
+source track counts) to the first
 accepted viewer-window publication. Read it in the INFO line "first AI
 subtitle cue readable" (target `plurxd::subtitle_ttfc`: `ttfc_ms`,
 `demand_to_prepare_claim_ms`, `prepare_run_ms`, `queue_wait_ms`,
@@ -26,7 +27,19 @@ progress wakes the worker loop at once, a viewer's heavy turn carries from
 preparation into its first range (not during a restart drain), viewer text
 translation preempts like speech for its first slice only, and cue polls
 reuse the held read lease until the manifest changes. The model identity was already cached per boot by
-file identity. A transient live session is a separate design change.
+file identity.
+
+**Provisional head (2026-12-21, A-B8F72EB2).** On the fleet a first audio cue
+took 13.2 s, about 12 s of it model work, and preparation already spent a
+recognizer pass only to detect the language. That pass now also
+captions about 17 s around the playhead, replacing the planned transient live
+session, whose savings were under 1.5 s. The head keeps §3.3: it is never a
+segment, coverage or part of a saved track. It is readable only after
+preparation's fenced binding is accepted, and only from the preparing node's
+memory. A published range replaces the head cues it overlaps, so their wording
+may change once. If the pass settles no language or captions,
+detection continues as before. Its first-cue line has `provisional=true`; the
+first published range logs its own.
 
 Companion to [offline generation](SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md):
 that effort installs a model and publishes complete same-language captions.
