@@ -914,7 +914,7 @@ async fn refresh_local(state: &ModelWorker<'_>) -> Result<(), StoreError> {
         .collect();
     let observation = WorkerObservation {
         node_id: state.local.node_id.to_owned(),
-        label: state.local.server_name.chars().take(64).collect(),
+        label: state.local.node_name.chars().take(64).collect(),
         eligible: state.cluster.ready() && !state.cluster.maintenance_active(),
         observed_at_ms: now,
         expires_at_ms: now.saturating_add(60_000),

@@ -356,7 +356,9 @@ tokio::task_local! {
 pub struct LocalWorker<'a> {
     pub store: &'a Arc<dyn plurx_core::store::Store>,
     pub node_id: &'a str,
-    pub server_name: &'a str,
+    /// What this node is called beside its peers: its hostname, else its node
+    /// id. Never the server name, which every node of a cluster shares.
+    pub node_name: &'a str,
     pub models: &'a Arc<crate::subtitle_models::Runtime>,
     pub transcode: &'a dyn crate::fragment_admission::SubtitleCapacity,
     /// Read-attestation admission, which background source promotion hashes
@@ -489,7 +491,7 @@ pub async fn observe_worker(worker: &LocalWorker<'_>) -> Result<Vec<Value>, ApiE
         .may_execute_job(JobKind::SubtitleTranslationRange)
         .await;
     Ok(vec![
-        json!({"node_id":worker.node_id,"label":worker.server_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
+        json!({"node_id":worker.node_id,"label":worker.node_name,"current":true,"eligible":eligible,"observed_at_ms":now,"expires_at_ms":now+30000,"engine":engine.ok().map(|e|json!({"adapter_contract":e.adapter_contract,"binary_sha256":e.binary_sha256,"platform":e.platform})),"capacity":{"cpu_threads_required":2,"cpu_threads_budget":cpu_budget,"cpu_threads_used":cpu_used,"available":capacity_available,"reason":if capacity_available{None}else{Some("waiting_for_playback_capacity")}},"capabilities":capabilities}),
     ])
 }
 

@@ -8,16 +8,18 @@ use crate::{
 };
 use axum::{extract::State, Json};
 
-/// The settings document plus each node's `readiness` for it.
+/// The settings document plus each node's `readiness` for it. Machine names are
+/// for admins; anyone else is told node ids.
 pub(crate) async fn get_settings(
-    _user: AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let snapshot = settings::read_store(state.store.as_ref()).await?;
     let mut body = serde_json::to_value(&snapshot)
         .map_err(|_| ApiError::Internal("Could not encode AI subtitles settings".into()))?;
-    body["readiness"] =
-        readiness::build(&crate::subtitle_translation_app::models::workers_public(&state).await?);
+    let workers = crate::subtitle_translation_app::models::workers_public(&state).await?;
+    let hostnames = super::system::node_hostnames(&state, user.is_admin).await;
+    body["readiness"] = readiness::build(&workers, user.is_admin.then_some(&hostnames));
     Ok(Json(body))
 }
 
