@@ -753,6 +753,7 @@ pub(super) fn expected_fingerprint(
 }
 
 /// Called only after the original bridge plan passed expected_fingerprint.
+#[cfg(feature = "hiqlite-store")]
 pub(super) fn installed_bridge_fingerprint(
     objects: &[SchemaObject],
     statements: &[String],

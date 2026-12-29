@@ -15,8 +15,9 @@ fn concurrent_bridge_accepts_only_exact_successors_with_unchanged_protocol() {
         name: "offline_packages".into(),
         sql: "CREATE TABLE offline_packages(id TEXT PRIMARY KEY)".into(),
     }];
-    let expected = schema_lineage::fingerprint(&objects).unwrap();
-    let installed = schema_lineage::installed_bridge_fingerprint(&objects, &[]).unwrap();
+    let expected = schema_lineage::fingerprint(&objects).expect("bridge fingerprint");
+    let installed = schema_lineage::installed_bridge_fingerprint(&objects, &[])
+        .expect("installed subtitle schema");
     let mut read = LineageSnapshot {
         compatibility: original.clone(),
         objects: Vec::new(),
