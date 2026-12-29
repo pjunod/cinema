@@ -230,7 +230,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # stays on the two-carrier compile pool.
     HEAVY_CLASS_ROUTE = "[ci-fleet-plurx-heavy-v1]"
     HEAVY_CLASS_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_baseline",
-                                  "worker_control_proof", "web_layout"})
+                                  "worker_control_proof", "web_layout", "measure"})
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
     COMPILE_JOBS = frozenset({"rust_units_archive"})
     # Jobs that size Cargo from their verified container instead of pinning
@@ -248,6 +248,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
     # The fast Rust gate, its image probe and the jobs below take a smaller container, so that
     # their VM fits more workers (docs/ci/RUST-GATE-IMAGE.md). Only the memory bound differs.
     GATE_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
+                           (".forgejo/workflows/k08-build-measure.yml", "measure"),
                            (".forgejo/workflows/rust-gate-image.yml", "probe"),
                            (".forgejo/workflows/main-fast-lane.yml", "worker_control_proof"),
                            (".forgejo/workflows/ci.yml", "check"),

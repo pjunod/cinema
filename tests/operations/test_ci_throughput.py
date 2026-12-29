@@ -113,6 +113,22 @@ class RustGateTests(unittest.TestCase):
                 self.assertIn("sha256sum docker/Dockerfile.rust-gate", check)
                 self.assertIn("/etc/plurx/rust-gate-input", check)
 
+    def test_k08_measures_the_fast_gate_without_reusing_its_build(self):
+        workflow = ".forgejo/workflows/k08-build-measure.yml"
+        measure = ROOT / workflow
+        self.assertIn(workflow, load_script("rust-gate-image").PINNED)
+        gate = header(LANE, "rust_compile").split("    container:\n", 1)[1]
+        self.assertIn(gate.split("      credentials:", 1)[0], header(measure, "measure"))
+        gate_steps = steps(LANE, "rust_compile")
+        measure_steps = steps(measure, "measure")
+        for name in ("Require the gate image built from this tree", "Size Cargo parallelism from the container's limits"):
+            self.assertEqual(run_text(measure_steps[name]), run_text(gate_steps[name]))
+        self.assertNotIn("cargo-cache", job(measure, "measure"))
+        self.assertIn("mode: [parallel, serial]", header(measure, "measure"))
+        self.assertIn("runner.temp", measure_steps["Measure"])
+        self.assertIn('budget="$(python3 scripts/ci-cargo-jobs)"', run_text(measure_steps["Measure"]))
+        self.assertIn('scripts/k08-build-measure "${{ matrix.mode }}"', run_text(measure_steps["Measure"]))
+
     def test_pin_rewrites_every_lane_and_check_refuses_a_split(self):
         image = load_script("rust-gate-image")
         with tempfile.TemporaryDirectory() as temporary:

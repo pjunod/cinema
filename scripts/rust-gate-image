@@ -40,6 +40,7 @@ PINNED = (
     ".forgejo/workflows/ci.yml",
     ".forgejo/workflows/main-fast-lane.yml",
     ".forgejo/workflows/effort-ci.yml",
+    ".forgejo/workflows/k08-build-measure.yml",
 )
 REFERENCE = re.compile(r"(noirr/plurx-rust-gate@)(sha256:[0-9a-f]{64})")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
