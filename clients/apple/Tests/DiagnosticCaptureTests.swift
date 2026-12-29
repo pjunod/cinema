@@ -2,6 +2,16 @@ import XCTest
 @testable import plurx
 
 final class DiagnosticCaptureTests: XCTestCase {
+    func testSnapshotIncludesDistinctRecentPlaybackSessions() {
+        let recorder = DiagnosticRecorder(persistenceEnabled: false)
+        let labels = Array("0123456789").map { "s-" + String(repeating: String($0), count: 64) }
+        for label in labels + [labels[7]] {
+            recorder.record("playback", "state", ["correlation": .text(label)])
+        }
+        let events = recorder.freeze().events
+        XCTAssertEqual(DiagnosticTransport.snapshotCorrelations(events), [7, 9, 8, 6, 5, 4, 3, 2].map { labels[$0] })
+        XCTAssertTrue(DiagnosticTransport.snapshotCorrelations([]).isEmpty)
+    }
     func testBoundedRecorderRetainsTerminalAndExactCountersWithoutSecrets() throws {
         let recorder = DiagnosticRecorder(persistenceEnabled: false)
         recorder.record("playback", "terminal", ["state": .text("failed"), "failure": .text("decode"), "url": .text("CANARY_TOKEN")])

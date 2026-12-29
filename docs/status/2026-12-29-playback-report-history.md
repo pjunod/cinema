@@ -1,0 +1,1 @@
+- **2026-12-29 · Playback evidence in issue reports:** Codex owns E-3BFA9A5F62. Apple, Android and web request evidence for recent retries. The server records typed refusals and session transitions for the viewer. Focused checks and adversarial review precede the requested lane. [Snapshot contract](../API.md#incident-diagnostics-and-independent-support-delivery).

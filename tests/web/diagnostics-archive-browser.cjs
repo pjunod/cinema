@@ -15,6 +15,19 @@ const server=createServer((req,res)=>{
   if(req.url==='/api/v1/diagnostics/capabilities'){
     res.setHeader('Content-Type','application/json');res.end(JSON.stringify({server_time_ms:Date.now(),support:{configured:true,origin:'https://support.example'}}));return;
   }
+  if(req.url==='/api/v1/diagnostics/snapshots'&&req.method==='POST'){
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({id:'00000000-0000-4000-8000-000000000002'}));return;
+  }
+  if(req.url.startsWith('/api/v1/diagnostics/snapshots/')&&req.method==='GET'){
+    const refusal={run_id:'00000000-0000-4000-8000-000000000001',sequence:'1',
+      utc:'2026-12-29T16:47:44Z',elapsed_ms:0,domain:'network',kind:'request',
+      facts:{method:'GET',route:'playback',status:503,code:'media_owner_transition',duration_ms:42,correlation:'s-'+'a'.repeat(64)}};
+    res.setHeader('Content-Type','application/json');
+    setTimeout(()=>res.end(JSON.stringify({version:'cinema.diagnostics.v1',state:'partial',
+      events:[refusal],components:[{name:'server',state:'complete'},{name:'workers',state:'partial',reason:'peer_unavailable'}]})),450);
+    return;
+  }
   if(req.url.startsWith('/api/')){res.writeHead(503,{'Content-Type':'application/json'});res.end('{"error":"offline"}');return;}
   res.setHeader('Content-Type','text/html');res.end('<!doctype html><body><button id="open" onclick="CinemaOpenDiagnostics()">Report a problem</button><script>let TOKEN=null,ME=null,AUTH_GENERATION=1,SERVER={version:"fixture",build:"fixture",instance_id:"archive-fixture"};function layoutId(){return "catalog"}function browserLabel(){return "browser"}async function api(p,o={}){const r=await fetch("/api/v1"+p,{...o,body:o.body?JSON.stringify(o.body):undefined});if(!r.ok)throw new Error("Offline");return r.json()}</script>'+scripts.map(file=>'<script src="/'+file+'"></script>').join(''));
 });
@@ -49,6 +62,16 @@ let browser;
     assert.equal(manifest.report_id,identity);assert.equal(manifest.scope,signedIn?'viewer':'anonymous');
     assert.equal(files.get('description.txt').toString(),'Cannot sign in; expected the library');
     assert(files.get('summary.txt').toString().includes(identity));assert(files.has('client-events.jsonl'));
+    if(signedIn){
+      const serverEvent=JSON.parse(files.get('server-events.jsonl').toString().trim());
+      assert.equal(serverEvent.facts.code,'media_owner_transition');
+      assert.equal(serverEvent.facts.status,503);
+      assert.equal(serverEvent.facts.correlation,'s-'+'a'.repeat(64));
+      assert.equal(manifest.components.find(c=>c.name==='workers').reason,'peer_unavailable');
+    }else{
+      assert(!files.has('server-events.jsonl'));
+      assert(!requests.some(url=>url.includes('/diagnostics/snapshots')));
+    }
     assert(!bytes.includes(Buffer.from('CANARY')));assert.equal(manifest.privacy.titles_included,false);
     for(const file of manifest.files){const content=files.get(file.name);assert(content);assert.equal(content.length,file.size_bytes);assert.equal(createHash('sha256').update(content).digest('hex'),file.sha256);}
     assert.deepEqual(errors,[]);results.push({scope:manifest.scope,report:identity,bytes:bytes.length,entries:files.size});await context.close();

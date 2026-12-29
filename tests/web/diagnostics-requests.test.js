@@ -178,3 +178,30 @@ test('once media attaches the attempt no longer owns events, so a fenced attachm
   f.run('PLAYER.mediaAttachment=null;clientLog({level:"error",event:"stream_refused",attempt:PLAYER.attemptId,session:null})');
   assert.equal(f.events().filter(e=>e.domain==='playback').length,0);
 });
+
+test('report requests both retry sessions and falls back once on a legacy server',async()=>{
+  const source=fs.readFileSync(WEB+'pages/diagnostics.js','utf8');
+  const requests=[],label=n=>'s-'+String(n).repeat(64);
+  const context=vm.createContext({AbortController,performance,setTimeout,clearTimeout,
+    diagnosticCurrent:()=>true,diagnosticCoverage:()=>{},CinemaDiagnosticWire:{version:'v1'},
+    api:async(path,options)=>{
+      if(options.method==='POST'){
+        requests.push(options.body);
+        if(requests.length===1)throw Object.assign(new Error('legacy'),{status:400});
+        return {id:'job'};
+      }
+      return {state:'complete',events:[],version:'v1'};
+    }});
+  vm.runInContext(slice(source,'function diagnosticSnapshot(', 'async function diagnosticBundle('),context);
+  const run={token:'member',controller:new AbortController(),capture:{
+    captured_at:'2026-12-29T16:54:00Z',window_ms:600000,
+    events:[0,1,2,3,4,5,6,7,8,9,7].map(n=>({facts:{correlation:label(n)}})).concat({facts:{correlation:'private'}})
+  }};
+  await context.diagnosticSnapshot(run);
+  assert.equal(requests.length,2);
+  assert.equal(requests[0].correlation,label(7));
+  assert.deepEqual(Array.from(requests[0].related),[9,8,6,5,4,3,2].map(label));
+  assert.equal(requests[1].correlation,label(7));
+  assert(!('related' in requests[1]));
+  assert.equal(run.server.state,'complete');
+});

@@ -25,7 +25,10 @@ use tokio_util::sync::CancellationToken;
 
 pub const PEER_PATH: &str = "/_internal/v1/diagnostic-snapshot";
 const HISTORY_BYTES: usize = 2 * 1024 * 1024;
+const PEER_BYTES: usize = 192 * 1024;
 const JOB_BYTES: usize = 2 * 1024 * 1024;
+type ReceiptNodes = BTreeMap<String, BTreeSet<String>>;
+const RECEIPT_TTL: Duration = Duration::from_secs(86_400);
 const JOB_TTL: Duration = Duration::from_secs(900);
 
 struct Record {
@@ -40,6 +43,7 @@ struct Receipt {
     user: i64,
     correlation: String,
     node: String,
+    ended: bool,
     at: Instant,
 }
 struct History {
@@ -96,6 +100,18 @@ impl Default for Recorder {
         }
     }
 }
+fn valid_labels(primary: Option<&String>, related: &[String]) -> bool {
+    related.len() <= 7
+        && (related.is_empty() || primary.is_some())
+        && primary.into_iter().chain(related).all(|s| {
+            s.len() == 66
+                && s.starts_with("s-")
+                && s[2..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+}
+
 fn generation(user: &User) -> String {
     hex::encode(Sha256::digest(user.password_hash.as_bytes()))
 }
@@ -165,12 +181,23 @@ impl Recorder {
         if let Some(state) = state {
             facts.insert("state".into(), state.into());
         }
+        self.record(user, raw.at_unix_ms, "producer", kind, facts);
+    }
+
+    fn record(
+        &self,
+        user: i64,
+        at: i64,
+        domain: &str,
+        kind: &str,
+        facts: BTreeMap<String, serde_json::Value>,
+    ) {
         let event = Event {
             run_id: self.run.clone(),
             sequence: self.sequence.fetch_add(1, Ordering::Relaxed).to_string(),
-            utc: date(raw.at_unix_ms),
+            utc: date(at),
             elapsed_ms: self.started.elapsed().as_millis().min(604_800_000) as u32,
-            domain: "producer".into(),
+            domain: domain.into(),
             kind: kind.into(),
             facts,
         };
@@ -215,12 +242,61 @@ impl Recorder {
         history.bytes += bytes;
         history.rows.push_back(Record {
             user,
-            at: raw.at_unix_ms,
+            at,
             event,
             bytes,
             important,
         });
     }
+    /// The session path is a capability, not a user identity. Only an
+    /// unambiguous, still-retained server receipt can attribute a refusal.
+    pub fn playback_refusal(
+        &self,
+        session: &str,
+        method: &str,
+        status: u16,
+        code: Option<&str>,
+        elapsed: Duration,
+    ) {
+        if !(400..=599).contains(&status) || session.is_empty() || session.len() > 256 {
+            return;
+        }
+        let correlation = crate::session_correlation::session_log_id(session);
+        let user = {
+            let Ok(h) = self.history.try_lock() else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            let mut owners = h
+                .receipts
+                .iter()
+                .filter(|r| r.correlation == correlation && r.at.elapsed() < RECEIPT_TTL)
+                .map(|r| r.user);
+            let Some(user) = owners.next() else { return };
+            if owners.any(|other| other != user) {
+                return;
+            }
+            user
+        };
+        let code = match code {
+            Some(value) if plurx_core::diagnostics::api_error_code(value) => value,
+            Some(_) => "unlisted",
+            None => "untyped",
+        };
+        let facts = BTreeMap::from([
+            ("correlation".into(), correlation.into()),
+            ("route".into(), "playback".into()),
+            ("method".into(), method.into()),
+            ("status".into(), status.into()),
+            (
+                "duration_ms".into(),
+                (elapsed.as_millis().min(604_800_000) as u64).into(),
+            ),
+            ("code".into(), code.into()),
+        ]);
+        self.record(user, unix_ms(), "network", "request", facts);
+    }
+
     pub fn route(&self, route: &MediaSessionRoute) {
         let Some(user) = route.principal.local_user_id() else {
             return;
@@ -233,52 +309,108 @@ impl Recorder {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let ended = route.state == "ended";
+        let mut previous = None;
         h.receipts.retain(|r| {
-            r.at.elapsed() < Duration::from_secs(86_400)
-                && !(r.user == user
-                    && r.correlation == correlation
-                    && r.node == route.owner_node_id)
+            if r.at.elapsed() >= RECEIPT_TTL {
+                return false;
+            }
+            if r.user == user && r.correlation == correlation && r.node == route.owner_node_id {
+                previous = Some(r.ended);
+                return false;
+            }
+            true
         });
         if h.receipts.len() >= 4096 {
             h.receipts.pop_front();
         }
         h.receipts.push_back(Receipt {
             user,
-            correlation,
+            correlation: correlation.clone(),
             node: route.owner_node_id.clone(),
+            ended,
             at: Instant::now(),
         });
+        drop(h);
+        // Cache refreshes are frequent. Record only first observation or a
+        // change, and never copy the durable reason, owner or recipe as text.
+        if previous != Some(ended) {
+            let facts = BTreeMap::from([
+                ("correlation".into(), correlation.into()),
+                (
+                    "state".into(),
+                    if ended { "stopped" } else { "starting" }.into(),
+                ),
+            ]);
+            self.record(
+                user,
+                unix_ms(),
+                "producer",
+                if ended { "terminal" } else { "state" },
+                facts,
+            );
+        }
     }
     fn receipt_nodes(
         &self,
         user: i64,
         correlation: Option<&str>,
-    ) -> Result<BTreeSet<String>, StatusCode> {
+        related: &[String],
+    ) -> Result<ReceiptNodes, StatusCode> {
         let h = self
             .history
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let selected = h.receipts.iter().filter(|r| {
-            r.user == user
-                && r.at.elapsed() < Duration::from_secs(86_400)
-                && correlation.is_none_or(|s| s == r.correlation)
-        });
-        let nodes = selected.map(|r| r.node.clone()).collect::<BTreeSet<_>>();
+        let mut nodes = ReceiptNodes::new();
+        for receipt in h
+            .receipts
+            .iter()
+            .filter(|r| r.user == user && r.at.elapsed() < RECEIPT_TTL)
+        {
+            if correlation
+                .is_none_or(|s| s == receipt.correlation || related.contains(&receipt.correlation))
+            {
+                let labels = nodes.entry(receipt.node.clone()).or_default();
+                if correlation.is_some() {
+                    labels.insert(receipt.correlation.clone());
+                }
+            }
+        }
         if correlation.is_some() && nodes.is_empty() {
             Err(StatusCode::NOT_FOUND)
         } else {
             Ok(nodes)
         }
     }
-    fn local(&self, scope: &PeerScope) -> Result<Projection, StatusCode> {
-        if scope.correlation.is_some() {
-            self.receipt_nodes(scope.user_id, scope.correlation.as_deref())?;
-        }
+    fn local(&self, scope: &PeerScope, budget: usize) -> Result<Projection, StatusCode> {
         let h = self
             .history
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut events: Vec<Event> = h
+        // Recheck each label independently under the same lock as the rows.
+        // A valid session must never authorize a second client-supplied label.
+        let mut allowed = BTreeSet::new();
+        let requested = scope
+            .correlation
+            .iter()
+            .chain(&scope.related)
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        if !requested.is_empty() {
+            for receipt in &h.receipts {
+                if receipt.user == scope.user_id
+                    && receipt.at.elapsed() < RECEIPT_TTL
+                    && requested.contains(receipt.correlation.as_str())
+                {
+                    allowed.insert(receipt.correlation.as_str());
+                }
+            }
+            if allowed.is_empty() {
+                return Err(StatusCode::NOT_FOUND);
+            }
+        }
+        let incomplete = requested.len() != allowed.len();
+        let matches = h
             .rows
             .iter()
             .rev()
@@ -286,29 +418,55 @@ impl Recorder {
                 r.user == scope.user_id
                     && r.at >= scope.since_ms
                     && r.at <= scope.until_ms
-                    && scope.correlation.as_ref().is_none_or(|s| {
-                        r.event.facts.get("correlation").and_then(|v| v.as_str()) == Some(s)
-                    })
+                    && (requested.is_empty()
+                        || r.event
+                            .facts
+                            .get("correlation")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| allowed.contains(s)))
             })
+            .collect::<Vec<_>>();
+        // Samples after a reconnect must not push the original refusal out
+        // of the result. Restore recorder order after reserving the evidence.
+        // Reserve space for the envelope and node aliases. Do not drop a
+        // worker's entire projection because its samples exceed the RPC cap.
+        let mut remaining = budget.saturating_sub(2048);
+        let mut events = Vec::new();
+        for row in matches
+            .iter()
+            .filter(|r| r.important)
+            .chain(matches.iter().filter(|r| !r.important))
             .take(2000)
-            .map(|r| r.event.clone())
-            .collect();
+        {
+            let Some(left) = remaining.checked_sub(row.bytes + 24) else {
+                break;
+            };
+            events.push(row.event.clone());
+            remaining = left;
+        }
+        let omitted = matches.len() - events.len();
+        let truncated = omitted > 0;
+        let incomplete = incomplete || truncated;
+        let losses = h.losses.get(&scope.user_id).copied().unwrap_or(0);
+        drop(h);
         events.sort_by_key(|e| e.sequence.parse::<u64>().unwrap_or(0));
         Ok(Projection {
             version: VERSION.into(),
-            state: "complete".into(),
+            state: if incomplete { "partial" } else { "complete" }.into(),
             events,
             components: vec![Component {
                 name: "server".into(),
-                state: "complete".into(),
-                reason: None,
+                state: if incomplete { "partial" } else { "complete" }.into(),
+                reason: incomplete.then(|| {
+                    if truncated {
+                        "overflow"
+                    } else {
+                        "context_unavailable"
+                    }
+                    .into()
+                }),
             }],
-            dropped_events: h
-                .losses
-                .get(&scope.user_id)
-                .copied()
-                .unwrap_or(0)
-                .to_string(),
+            dropped_events: losses.saturating_add(omitted as u64).to_string(),
         })
     }
     fn cleanup(jobs: &mut Jobs) {
@@ -327,6 +485,8 @@ struct PeerScope {
     until_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     correlation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    related: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -346,6 +506,8 @@ struct Request {
     include_system: bool,
     #[serde(default)]
     correlation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    related: Vec<String>,
 }
 
 pub fn private(value: impl IntoResponse) -> Response {
@@ -399,13 +561,7 @@ pub fn create_snapshot(
     if request.include_system && !user.is_admin {
         return Err(StatusCode::FORBIDDEN);
     }
-    if request.correlation.as_ref().is_some_and(|s| {
-        s.len() != 66
-            || !s.starts_with("s-")
-            || !s[2..]
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    }) {
+    if !valid_labels(request.correlation.as_ref(), &request.related) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let recorder = crate::telemetry::diagnostics(Arc::clone(&state.store));
@@ -417,8 +573,9 @@ pub fn create_snapshot(
             .saturating_sub(i64::from(request.window_ms)),
         until_ms: request.incident_at_ms,
         correlation: request.correlation,
+        related: request.related,
     };
-    let nodes = recorder.receipt_nodes(user.id, scope.correlation.as_deref());
+    let nodes = recorder.receipt_nodes(user.id, scope.correlation.as_deref(), &scope.related);
     let id = uuid::Uuid::new_v4().to_string();
     let job = Arc::new(Job {
         user: user.id,
@@ -500,22 +657,22 @@ async fn collect(
     state: &SnapshotDeps,
     recorder: &Recorder,
     scope: &PeerScope,
-    nodes: Result<BTreeSet<String>, StatusCode>,
+    nodes: Result<ReceiptNodes, StatusCode>,
     include_system: bool,
 ) -> Projection {
     let Ok(nodes) = nodes else {
         return unavailable("context_unavailable");
     };
     let mut result = recorder
-        .local(scope)
+        .local(scope, JOB_BYTES)
         .unwrap_or_else(|_| unavailable("context_unavailable"));
     let remote = nodes
-        .iter()
+        .keys()
         .filter(|n| *n != &state.node_id)
         .take(7)
         .cloned()
         .collect::<BTreeSet<_>>();
-    let omitted = nodes.len() > 8;
+    let omitted = nodes.len() - usize::from(nodes.contains_key(&state.node_id)) > remote.len();
     let peers = state.cluster.voter_targets().await.unwrap_or_default();
     let transport = state.cluster.calls();
     let requests: Vec<_> = remote
@@ -525,7 +682,22 @@ async fn collect(
         .map(|(index, node)| {
             let peer = peers.iter().find(|p| p.node_id == node).cloned();
             let transport = transport.clone();
-            let scope = scope.clone();
+            // A prior session can belong to a different worker. Forward only
+            // the labels attributed to this node, preserving the primary
+            // when possible and the legacy shape for single-session peers.
+            let mut scope = scope.clone();
+            if scope.correlation.is_some() {
+                let mut labels = scope
+                    .correlation
+                    .iter()
+                    .chain(&scope.related)
+                    .filter(|s| nodes[&node].contains(*s))
+                    .cloned();
+                let primary = labels.next();
+                let related = labels.collect();
+                scope.correlation = primary;
+                scope.related = related;
+            }
             async move {
                 let peer = peer?;
                 let base = peer.http_base?;
@@ -538,7 +710,7 @@ async fn collect(
                         PEER_PATH,
                         bytes,
                         deadline_after(Duration::from_secs(2)),
-                        192 * 1024,
+                        PEER_BYTES,
                         PeerAuthMode::ExactRequestAndMemberResponse,
                     )
                     .await
@@ -546,12 +718,18 @@ async fn collect(
                 if !answer.status.is_success() {
                     return None;
                 }
-                let value = strict_json(&answer.body, 192 * 1024).ok()?;
+                let value = strict_json(&answer.body, PEER_BYTES).ok()?;
                 let mut projection: Projection = serde_json::from_value(value).ok()?;
                 if projection.version != VERSION || projection.events.len() > 2000 {
                     return None;
                 }
                 for event in &mut projection.events {
+                    if let Some(primary) = &scope.correlation {
+                        let label = event.facts.get("correlation")?.as_str()?;
+                        if label != primary && !scope.related.iter().any(|s| s == label) {
+                            return None;
+                        }
+                    }
                     event.validate().ok()?;
                     event
                         .facts
@@ -566,6 +744,15 @@ async fn collect(
     let mut missing = 0;
     while let Some(peer) = futures.next().await {
         if let Some(peer) = peer {
+            if peer.state != "complete" {
+                missing += 1;
+            }
+            if let (Ok(local), Ok(dropped)) = (
+                result.dropped_events.parse::<u64>(),
+                peer.dropped_events.parse::<u64>(),
+            ) {
+                result.dropped_events = local.saturating_add(dropped).to_string();
+            }
             result.events.extend(peer.events);
         } else {
             missing += 1;
@@ -705,6 +892,7 @@ pub async fn peer_snapshot(
         serde_json::from_value(strict_json(&body, 16 * 1024).map_err(|_| StatusCode::BAD_REQUEST)?)
             .map_err(|_| StatusCode::BAD_REQUEST)?;
     if scope.user_id <= 0
+        || !valid_labels(scope.correlation.as_ref(), &scope.related)
         || scope.until_ms < scope.since_ms
         || scope.until_ms - scope.since_ms > 600_000
         || scope.until_ms > unix_ms() + 120_000
@@ -721,9 +909,9 @@ pub async fn peer_snapshot(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let recorder = crate::telemetry::diagnostics(store);
-    let projection = recorder.local(&scope)?;
+    let projection = recorder.local(&scope, PEER_BYTES)?;
     let bytes = serde_json::to_vec(&projection).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if bytes.len() > 192 * 1024 {
+    if bytes.len() > PEER_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     Ok(bytes)
@@ -771,8 +959,9 @@ mod tests {
             since_ms,
             until_ms: unix_ms(),
             correlation: None,
+            related: Vec::new(),
         };
-        let result = recorder.local(&scope).expect("own projection");
+        let result = recorder.local(&scope, JOB_BYTES).expect("own projection");
         assert_eq!(result.events.len(), 1);
         assert_eq!(result.events[0].facts["duration_ms"], 1);
         assert!(!serde_json::to_string(&result)
@@ -780,7 +969,7 @@ mod tests {
             .contains("CANARY"));
         let mut forged = scope;
         forged.correlation = Some(format!("s-{}", "0".repeat(64)));
-        assert!(recorder.local(&forged).is_err());
+        assert!(recorder.local(&forged, JOB_BYTES).is_err());
     }
 }
 
@@ -853,7 +1042,7 @@ pub mod snapshot_support {
             route: &MediaSessionRoute,
         ) {
             assert_eq!(
-                self.receipt_nodes(user.id, Some(correlation))
+                self.receipt_nodes(user.id, Some(correlation), &[])
                     .expect_err("beacon is not ownership"),
                 StatusCode::NOT_FOUND
             );
@@ -864,7 +1053,9 @@ pub mod snapshot_support {
                 1,
                 "repeated durable observation is deduplicated"
             );
-            assert!(self.receipt_nodes(other.id, Some(correlation)).is_err());
+            assert!(self
+                .receipt_nodes(other.id, Some(correlation), &[])
+                .is_err());
         }
         pub fn assert_pressure_projection(&self, user: &User) {
             let scope = PeerScope {
@@ -873,6 +1064,7 @@ pub mod snapshot_support {
                 since_ms: unix_ms() - 1000,
                 until_ms: unix_ms() + 1000,
                 correlation: None,
+                related: Vec::new(),
             };
             {
                 let h = self.history.lock().expect("history");
@@ -881,8 +1073,15 @@ pub mod snapshot_support {
                 assert!(h.rows.iter().any(|r| r.important));
                 assert!(h.losses[&user.id] > 0);
             }
-            let projection = self.local(&scope).expect("bounded local projection");
+            let projection = self
+                .local(&scope, JOB_BYTES)
+                .expect("bounded local projection");
+            let worker = self.local(&scope, PEER_BYTES).expect("bounded worker");
+            assert!(serde_json::to_vec(&worker).expect("projection").len() <= PEER_BYTES);
+            assert!(worker.events.iter().any(|e| e.kind == "terminal"));
             assert!(projection.events.len() <= 2000);
+            assert!(projection.events.iter().any(|e| e.kind == "terminal"));
+            assert_eq!(projection.components[0].reason.as_deref(), Some("overflow"));
             assert_ne!(projection.dropped_events, "0");
             let before = self.dropped.load(Ordering::Relaxed);
             self.observe(&PlaybackEvent {

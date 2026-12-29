@@ -68,7 +68,7 @@ async function showDiagnostics(newIncident=false) {
   // diagnostic-modal-keyboard-adapter:end
   if(CinemaDiagnostics.current().reproduction){run.reproduction=CinemaDiagnostics.current().reproduction.id;diagnosticElement(run,'reproduce').hidden=true;diagnosticElement(run,'stop').hidden=false;}
   diagnosticElement(run,'close').focus();diagnosticCapabilities(run);diagnosticSnapshot(run);
-  const previous=await CinemaDiagnosticStore.get('draft:'+capture.scope);if(diagnosticCurrent(run)&&previous&&previous.expires>Date.now()&&previous.capture&&previous.capture.scope===capture.scope){const button=document.createElement('button');button.type='button';button.textContent='Resume saved local draft';button.addEventListener('click',()=>{run.capture=previous.capture;run.playback.title=previous.consentedTitle||null;run.deliveryState=previous.delivery||null;if(run.deliveryState){for(const name of ['description','category','titles'])diagnosticElement(run,name).disabled=true;}diagnosticElement(run,'description').value=previous.description||'';diagnosticElement(run,'category').value=previous.category||'other';diagnosticElement(run,'titles').checked=!!previous.titles;diagnosticMessage(run,'Saved local draft restored. Save its ZIP to attach it to an issue.');});root.querySelector('.diagnostic-actions').append(button);}
+  const previous=await CinemaDiagnosticStore.get('draft:'+capture.scope);if(diagnosticCurrent(run)&&previous&&previous.expires>Date.now()&&previous.capture&&previous.capture.scope===capture.scope){const button=document.createElement('button');button.type='button';button.textContent='Resume saved local draft';button.addEventListener('click',()=>{run.capture=previous.capture;diagnosticSnapshot(run);run.playback.title=previous.consentedTitle||null;run.deliveryState=previous.delivery||null;if(run.deliveryState){for(const name of ['description','category','titles'])diagnosticElement(run,name).disabled=true;}diagnosticElement(run,'description').value=previous.description||'';diagnosticElement(run,'category').value=previous.category||'other';diagnosticElement(run,'titles').checked=!!previous.titles;diagnosticMessage(run,'Saved local draft restored. Save its ZIP to attach it to an issue.');});root.querySelector('.diagnostic-actions').append(button);}
 }
 async function diagnosticAction(run,fn) {
   if(!diagnosticCurrent(run)||run.busy)return;run.busy=true;run.root.setAttribute('aria-busy','true');
@@ -76,13 +76,39 @@ async function diagnosticAction(run,fn) {
 }
 async function diagnosticCapabilities(run) {try{const wall=Date.now(),began=performance.now();const value=await api('/diagnostics/capabilities',{signal:run.controller.signal});if(!diagnosticCurrent(run))return;const duration=Math.round(performance.now()-began),offset=Math.round(value.server_time_ms-(wall+duration/2));if(Number.isSafeInteger(offset)&&Math.abs(offset)<=604800000&&duration<=15000){run.clock={run_id:CinemaDiagnostics.uuid(),sequence:'0',utc:new Date().toISOString().slice(0,19)+'Z',elapsed_ms:0,domain:'coverage',kind:'availability',facts:{observed:true,clock_ahead_ms:Math.max(0,offset),clock_behind_ms:Math.max(0,-offset),clock_uncertainty_ms:duration+1}};}}catch(_){}diagnosticCoverage(run);}
 function diagnosticCoverage(run) {if(!diagnosticCurrent(run))return;diagnosticElement(run,'coverage').textContent='Client: '+run.capture.events.length+' events; dropped '+run.capture.dropped+'. Persistence: '+run.capture.persistence+'. Server: '+(run.server?.state||'not available')+'. Render range: unknown. Browser platform crash evidence: unsupported.';}
-async function diagnosticSnapshot(run,includeSystem=false) {
+function diagnosticSnapshot(run,includeSystem=false) {
+  run.server=null;
+  run.snapshot=diagnosticCollect(run,includeSystem);
+  return run.snapshot;
+}
+async function diagnosticCollect(run,includeSystem) {
   if(!run.token)return;const serial=run.snapshotSerial=(run.snapshotSerial||0)+1;let snapshotId=null;
-  try{const job=await api('/diagnostics/snapshots',{method:'POST',body:{incident_at_ms:Date.parse(run.capture.captured_at),window_ms:Math.min(600000,run.capture.window_ms),include_system:includeSystem,...(run.playback.facts?.correlation?{correlation:run.playback.facts.correlation}:{})},signal:run.controller.signal});if(!diagnosticCurrent(run))return;snapshotId=job.id;
+  try{
+    const labels=new Set();
+    for(let i=run.capture.events.length-1;i>=0&&labels.size<8;i--){
+      const label=run.capture.events[i].facts?.correlation;
+      if(typeof label==='string'&&/^s-[0-9a-f]{64}$/.test(label))labels.add(label);
+    }
+    const [correlation,...related]=labels;
+    const body={incident_at_ms:Date.parse(run.capture.captured_at),window_ms:Math.min(600000,run.capture.window_ms),include_system:includeSystem,...(correlation?{correlation}:{})};
+    const create=fields=>api('/diagnostics/snapshots',{method:'POST',body:fields,signal:run.controller.signal});
+    let job;
+    try{job=await create(related.length?{...body,related}:body);}
+    catch(error){
+      if(error.status!==400||!related.length||!diagnosticCurrent(run))throw error;
+      job=await create(body); // Older servers reject unknown request fields.
+    }
+    if(!diagnosticCurrent(run))return;snapshotId=job.id;
     const deadline=performance.now()+6000;while(diagnosticCurrent(run)&&performance.now()<deadline){const result=await api('/diagnostics/snapshots/'+job.id,{signal:run.controller.signal});if(!diagnosticCurrent(run))return;if(result.state!=='pending'){if(result.version!==CinemaDiagnosticWire.version||!Array.isArray(result.events)||result.events.length>10000)throw new Error('Invalid projection');result.events=result.events.map(e=>CinemaDiagnosticWire.event(JSON.stringify(e)));if(serial===run.snapshotSerial)run.server=result;break;}await new Promise(resolve=>setTimeout(resolve,250));}
   }catch(_){if(diagnosticCurrent(run)&&serial===run.snapshotSerial)run.server={state:'unavailable',components:[{name:'server',state:'unavailable',reason:'connection_failed'}],events:[]};}finally{const id=snapshotId;if(/^[a-f0-9-]{36}$/.test(id||'')&&run.generation===AUTH_GENERATION){const cleanup=new AbortController();const timer=setTimeout(()=>cleanup.abort(),1000);try{await api('/diagnostics/snapshots/'+id,{method:'DELETE',signal:cleanup.signal});}catch(_){}finally{clearTimeout(timer);}}}diagnosticCoverage(run);
 }
 async function diagnosticBundle(run) {
+  // An immediate save should include the in-flight snapshot. Keep local
+  // export bounded even if a request never returns.
+  let timer;
+  try{await Promise.race([run.snapshot,new Promise(resolve=>{timer=setTimeout(resolve,6500);})]);}
+  finally{clearTimeout(timer);}
+  if(!diagnosticCurrent(run))throw new Error('Report operation ended');
   const category=diagnosticElement(run,'category').value,description=diagnosticElement(run,'description').value;
   const title=diagnosticElement(run,'titles').checked&&run.playback.title;const components=[{name:'client',state:'complete'},{name:'platform',state:'unavailable',reason:'unsupported'},run.clock?{name:'clock',state:'complete'}:{name:'clock',state:'unavailable',reason:'clock_unknown'}];
   if(!run.capture.history_enabled&&run.capture.mode!=='reproduction')components[0]={name:'client',state:'partial',reason:'history_disabled'};else if(run.capture.dropped!=='0')components[0]={name:'client',state:'partial',reason:'overflow'};

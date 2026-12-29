@@ -202,12 +202,35 @@ final class DiagnosticTransport: NSObject, URLSessionTaskDelegate, @unchecked Se
         guard DiagnosticWire.matches(value.invitation, "^[a-f0-9]{64}$"), value.expires_in_ms <= 86_400_000 else { throw Failure.invalid }
         try current(); guard let saved = String(data: try JSONEncoder().encode(InvitationAuthority(origin: try Self.origin(origin), secret: value.invitation)), encoding: .utf8), Self.vault(reportID + ":invitation", scope: scope).write(saved) else { throw Failure.storage }
     }
+    static func snapshotCorrelations(_ events: [DiagnosticEvent]) -> [String] {
+        var labels: [String] = []
+        for event in events.reversed() {
+            guard let fact = event.facts["correlation"], fact.allowed("correlation"),
+                  case .text(let label) = fact,
+                  !labels.contains(label) else { continue }
+            labels.append(label)
+            if labels.count == 8 { break }
+        }
+        return labels
+    }
     func snapshot(_ capture: DiagnosticCapture, includeSystem: Bool = false) async throws -> Projection {
         guard authorization.token != nil, capture.namespace != "anonymous" else { throw Failure.unavailable }
         var fields: [String: Any] = ["incident_at_ms": capture.incidentMs, "window_ms": 600_000, "include_system": includeSystem]
-        if let event = capture.events.last(where: { $0.facts["correlation"] != nil }), case .text(let correlation) = event.facts["correlation"] { fields["correlation"] = correlation }
-        let body = try JSONSerialization.data(withJSONObject: fields)
-        let created = try await decoded(Created.self, authorization.origin, path: "/api/v1/diagnostics/snapshots", body: body, cinema: true)
+        let labels = Self.snapshotCorrelations(capture.events)
+        fields["correlation"] = labels.first
+        if labels.count > 1 { fields["related"] = Array(labels.dropFirst()) }
+        func create(_ body: [String: Any]) async throws -> Created {
+            let data = try JSONSerialization.data(withJSONObject: body)
+            return try await decoded(Created.self, authorization.origin, path: "/api/v1/diagnostics/snapshots", body: data, cinema: true)
+        }
+        let created: Created
+        do {
+            created = try await create(fields)
+        } catch Failure.http(400) where labels.count > 1 {
+            // Older daemons reject unknown JSON keys before creating a job.
+            fields.removeValue(forKey: "related")
+            created = try await create(fields)
+        }
         guard UUID(uuidString: created.id)?.uuidString.lowercased() == created.id else { throw Failure.invalid }
         let deadline = ContinuousClock.now.advanced(by: .seconds(6))
         do {

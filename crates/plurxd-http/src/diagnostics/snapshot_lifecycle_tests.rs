@@ -281,6 +281,9 @@ async fn snapshots_validate_bounds_strict_json_and_admin_system_authority() {
         json!({"incident_at_ms":unix_ms()+180000,"window_ms":1}),
         json!({"incident_at_ms":unix_ms()-1000000,"window_ms":1}),
         json!({"incident_at_ms":unix_ms(),"window_ms":1,"correlation":"arbitrary"}),
+        json!({"incident_at_ms":unix_ms(),"window_ms":1,"related":[format!("s-{}", "0".repeat(64))]}),
+        json!({"incident_at_ms":unix_ms(),"window_ms":1,"correlation":format!("s-{}", "0".repeat(64)), "related":["raw"]}),
+        json!({"incident_at_ms":unix_ms(),"window_ms":1,"correlation":format!("s-{}", "0".repeat(64)), "related":vec![format!("s-{}", "1".repeat(64));8]}),
         json!({"incident_at_ms":unix_ms(),"window_ms":1,"unknown":true}),
     ] {
         status(f.start(&f.user, body).await, StatusCode::BAD_REQUEST).await;
@@ -350,6 +353,143 @@ async fn correlation_requires_durable_route_receipt_and_missing_workers_are_expl
         complete(&f, &f.user, &id).await["components"][0]["reason"],
         "context_unavailable"
     );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn retry_report_keeps_owned_refusals_after_teardown_without_leaking_capabilities() {
+    let f = Fixture::new().await;
+    let recorder = f.recorder();
+    let mut first = f.route("private-worker").await;
+    let second = f.route("private-worker").await;
+    let unrelated = f.route("unrelated-worker").await;
+    let mut foreign = f.route("foreign-worker").await;
+    foreign.principal = PlaybackPrincipal::LocalUser {
+        user_id: f.other.id,
+    };
+    let label = |r: &MediaSessionRoute| crate::transcode::session_log_id(&r.session_id);
+    use axum::{
+        body::Body, http::Request, middleware, response::IntoResponse, routing::get, Router,
+    };
+    use tower::ServiceExt;
+    // Exercise the matched-route serving gate, including the response
+    // extension left by typed rejections. Never read the response body.
+    let app = Router::new()
+        .route(
+            "/api/v1/hls/{session}/{segment}",
+            get(|headers: HeaderMap| async move {
+                let (status, code) = match headers["x-test-case"].to_str().expect("case") {
+                    "move" => (StatusCode::SERVICE_UNAVAILABLE, "media_owner_transition"),
+                    "change" => (StatusCode::SERVICE_UNAVAILABLE, "response_state_changed"),
+                    _ => (StatusCode::GONE, "media_session_ended"),
+                };
+                let mut response = (status, "private-details").into_response();
+                response
+                    .extensions_mut()
+                    .insert(crate::http::error::ApiErrorCode::new(code));
+                response
+            }),
+        )
+        .layer(middleware::from_fn_with_state(
+            f.state.clone(),
+            crate::http::mutable_media_serving_gate,
+        ));
+    let refusal = |session: &str, case: &'static str| {
+        let uri = format!("/api/v1/hls/{session}/segment.m4s?token=private-path");
+        let service = app.clone();
+        async move {
+            let req = Request::builder()
+                .uri(uri)
+                .header("x-test-case", case)
+                .body(Body::empty())
+                .expect("request");
+            let answer = service.oneshot(req).await.expect("infallible");
+            assert_eq!(
+                answer.status().as_u16(),
+                if case == "gone" { 410 } else { 503 }
+            );
+        }
+    };
+    recorder.playback_refusal(
+        &first.session_id,
+        "GET",
+        500,
+        Some("private-details"),
+        Duration::ZERO,
+    );
+    for route in [&first, &second, &foreign, &unrelated] {
+        recorder.route(route);
+    }
+    refusal(&first.session_id, "move").await;
+    first.state = "ended".into();
+    first.terminal_reason = Some("private-path".into());
+    recorder.route(&first);
+    recorder.route(&first);
+    refusal(&first.session_id, "gone").await;
+    refusal(&second.session_id, "change").await;
+    refusal(&second.session_id, "gone").await;
+    recorder.playback_refusal(
+        &unrelated.session_id,
+        "GET",
+        401,
+        Some("private-details"),
+        Duration::ZERO,
+    );
+    recorder.playback_refusal(
+        &foreign.session_id,
+        "GET",
+        403,
+        Some("private-details"),
+        Duration::ZERO,
+    );
+    // Even a same-user beacon containing another session label is not proof.
+    recorder.observe(&PlaybackEvent {
+        user_id: Some(f.user.id),
+        at_unix_ms: unix_ms(),
+        session_id: Some(foreign.session_id.clone()),
+        event: "stall".into(),
+        ..Default::default()
+    });
+    let mut body = request();
+    body["window_ms"] = 600000.into();
+    body["correlation"] = label(&second).into();
+    body["related"] = json!([label(&first), label(&foreign)]);
+    let job = document(f.start(&f.user, body).await.expect("snapshot")).await;
+    let value = complete(&f, &f.user, job["id"].as_str().expect("id")).await;
+    assert_eq!(value["state"], "partial");
+    assert_eq!(value["components"][0]["reason"], "context_unavailable");
+    let events = value["events"].as_array().expect("events");
+    let failures: Vec<_> = events
+        .iter()
+        .filter(|e| e["domain"] == "network")
+        .map(|e| {
+            let facts = &e["facts"];
+            assert!(facts["duration_ms"].is_u64());
+            json!([facts["correlation"], facts["status"], facts["code"]])
+        })
+        .collect();
+    assert_eq!(
+        json!(failures),
+        json!([
+            [label(&first), 503, "media_owner_transition"],
+            [label(&first), 410, "media_session_ended"],
+            [label(&second), 503, "response_state_changed"],
+            [label(&second), 410, "media_session_ended"]
+        ])
+    );
+    assert_eq!(events.iter().filter(|e| e["kind"] == "terminal").count(), 1);
+    let encoded = value.to_string();
+    for secret in [
+        &first.session_id,
+        &second.session_id,
+        &label(&unrelated),
+        &label(&foreign),
+        &first.owner_node_id,
+        "private-path",
+        "private-details",
+    ] {
+        assert!(!encoded.contains(secret));
+    }
     f.finish().await;
 }
 

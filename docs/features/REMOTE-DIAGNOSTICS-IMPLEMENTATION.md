@@ -31,6 +31,15 @@ contact a support service. A ZIP contains `summary.txt`, `manifest.json`, the
 user's `description.txt`, bounded structured client events, and available
 user-scoped server evidence. Title and platform attachments stay opt-in.
 
+When a viewer opens a report, the Apple, Android and web clients request
+[server events](../API.md#incident-diagnostics-and-independent-support-delivery)
+for up to eight distinct recent playback sessions. This keeps the first
+failure visible after a retry. A signed-in viewer can match a network refusal
+to a retry by its hashed session label and compare the server status, typed
+code and duration with the client timeline. A terminal observation means
+the node saw an ended route. Repeated reads of that route add no duplicate
+transition. Offline clients can still save their local evidence.
+
 Credential sign-in forms omit the reporting action (issue #1321). Server
 selection, first-account setup, saved-session connection recovery, and
 signed-in Help/player reporting retain their existing entry points. Anonymous

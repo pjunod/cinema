@@ -5847,7 +5847,7 @@ private/no-store; snapshot and provisioning request JSON is limited to 16 KiB.
 | Method and suffix | Authority and body | Result |
 |---|---|---|
 | `GET /capabilities` | Public; no report data | Version, snapshot window ceiling and non-secret configured support origin/readiness |
-| `POST /snapshots` | Current `AuthUser`; `incident_at_ms`, `window_ms` ≤600000, optional established `correlation`, optional admin-only `include_system` | 202 with opaque owner-bound job ID and fifteen-minute expiry |
+| `POST /snapshots` | Current `AuthUser`; `incident_at_ms`, `window_ms` ≤600000, optional established `correlation` and up to seven `related` session labels, optional admin-only `include_system` | 202 with opaque owner-bound job ID and fifteen-minute expiry |
 | `GET /snapshots/{id}` | Same user and password generation | Pending or bounded typed complete/partial/unavailable projection |
 | `DELETE /snapshots/{id}` | Same user and generation | Cancel and erase; 204 |
 | `POST /upload-grants` | Current `AuthUser`; canonical `report_id`, lowercase SHA-256 `sha256`, positive `length` ≤16 MiB, exact `privacy` booleans | Configured HTTPS `origin` and nested `grant` containing upload-only capability/expiry |
@@ -5855,6 +5855,22 @@ private/no-store; snapshot and provisioning request JSON is limited to 16 KiB.
 | `DELETE /enrollments` | Current `AuthUser`; same installation UUID | Revoke its current enrollment and descendants when support is reachable |
 
 Ordinary snapshots select only positively attributed events for that user.
+A signed-in report can ask for the last eight distinct playback sessions in
+its capture, newest first. The primary `correlation` is required when sending
+`related`. Each label is `s-` followed by 64 lowercase hexadecimal digits.
+The server checks each session separately against the viewer's retained route
+receipts, including after teardown. Missing sessions yield partial coverage
+when other sessions are available. An entirely unknown set yields unavailable
+context. Older servers that reject the extra field receive a single-session
+retry. The report event format is unchanged.
+
+Server events include deduplicated route observations and failed HTTP requests
+on recognized HLS session routes. Refusals carry the session digest, playback
+route class, method, response status, typed error code and elapsed request
+time. Events are held in a bounded ten-minute memory buffer. A worker restart
+can remove evidence. Paths, query strings, raw session IDs, response bodies
+and free-form log lines are excluded.
+
 Only accepted server route receipts select workers; a client correlation label
 cannot establish ownership. The exact signed internal peer route is
 `POST /_internal/v1/diagnostic-snapshot`; it revalidates account generation
