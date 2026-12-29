@@ -8567,7 +8567,7 @@ id = "android.couch-shared-prepare"
 commits = []
 supplements = "android.couch-expanded-library"
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
-source_anchor = "prepareSharedPlayback(reference: SharedPlaybackReference, fileId: String?, permitted:"
+source_anchor = "permitted: () -> Boolean = { true }): SharedPlaybackPlan {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/SharedPlaybackOwnerTest.kt"
 test_anchor = "expiredRemoteStartCleansLateOfferWithoutRendererAndFreshRetryUsesNewRequest"
 
