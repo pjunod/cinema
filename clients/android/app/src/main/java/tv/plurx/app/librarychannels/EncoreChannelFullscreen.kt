@@ -46,6 +46,7 @@ import tv.plurx.app.livetv.LiveTvAiring
 import tv.plurx.app.livetv.LiveTvContractInput
 import tv.plurx.app.livetv.LiveTvGuideReducer
 import tv.plurx.app.livetv.LiveTvInputPolicy
+import tv.plurx.app.livetv.LiveTvInputSurface
 import tv.plurx.app.livetv.LiveTvProgramme
 import tv.plurx.app.livetv.liveTvInputAdapter
 import tv.plurx.app.livetv.liveTvTime
@@ -131,7 +132,7 @@ internal fun EncoreChannelFullscreen(
     RequestInitialFocus(pictureFocus, enabled = alone && !touch, reinforce = false)
     Box(
         Modifier.fillMaxSize().background(Color.Black)
-            .liveTvInputAdapter(enabled = true) { input ->
+            .liveTvInputAdapter(enabled = true, surface = if (touch) LiveTvInputSurface.Touch else LiveTvInputSurface.TenFoot) { input ->
                 presses++
                 when (input) {
                     LiveTvContractInput.PlayPause -> onTogglePause()
