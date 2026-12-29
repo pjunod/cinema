@@ -1869,6 +1869,7 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     #[test]
     fn legacy_launchd_identity_requires_exact_process_and_owned_registration() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

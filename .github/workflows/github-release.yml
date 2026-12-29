@@ -857,7 +857,7 @@ jobs:
       # result is evidence, not a gate: publication needs no Windows test
       # result (docs/VALIDATION.md, Windows compile, package, and native smoke).
       WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core plurxd-http
-      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster
+      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster plurxd-http/cluster
     steps:
       - name: Fetch the packaging tree and the release source
         env:

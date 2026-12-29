@@ -6449,7 +6449,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("    needs: resolve\n", build)
         self.assertIn("    runs-on: ubuntu-24.04\n", build)
         self.assertIn("      WINDOWS_TEST_PACKAGES: plurxd-media plurxd-media-core plurxd-http\n", build)
-        self.assertIn("      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster\n", build)
+        self.assertIn("      WINDOWS_TEST_FEATURES: plurxd-media-core/cluster plurxd-http/cluster\n", build)
         self.assertIn("COMMIT: ${{ needs.resolve.outputs.commit }}", build)
         self.assertIn("uses: ./.github/actions/windows-cross", build)
         self.assertIn("cargo xwin test --no-run --lib --locked --target x86_64-pc-windows-msvc", build)
