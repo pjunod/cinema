@@ -74,6 +74,8 @@ pub struct CustodyJournal {
     #[cfg(target_os = "linux")]
     ended_obligations: BTreeSet<Uuid>,
     #[cfg(target_os = "linux")]
+    rebooted_producers: BTreeSet<Uuid>,
+    #[cfg(target_os = "linux")]
     recovery_candidates_r: Mutex<
         Vec<(
             recovery::ActiveFiniteRImportClaim,
@@ -327,9 +329,19 @@ impl CustodyJournal {
         #[cfg(target_os = "linux")]
         let ended_obligations =
             ended_processes::select(&snapshot, &options.owner, &exited_instances);
-        // The ledger charges none of these, so a prepare must not count them.
         #[cfg(target_os = "linux")]
-        storage.ended_obligations.clone_from(&ended_obligations);
+        let rebooted_producers = ended_processes::rebooted_producers(
+            &snapshot,
+            &options.owner,
+            &exited_instances,
+            &ended_obligations,
+        );
+        // The ledger counts a producer for none of these, so a prepare must
+        // not either.
+        #[cfg(target_os = "linux")]
+        {
+            storage.ended_obligations = &ended_obligations | &rebooted_producers;
+        }
         #[cfg(not(target_os = "linux"))]
         transaction::register_owner(&mut storage.connection, &options.owner)?;
         storage.verify()?;
@@ -379,6 +391,8 @@ impl CustodyJournal {
                 #[cfg(target_os = "linux")]
                 ended_obligations,
                 #[cfg(target_os = "linux")]
+                rebooted_producers,
+                #[cfg(target_os = "linux")]
                 recovery_candidates_r: Mutex::new(recovery_candidates_r),
             },
             snapshot,
@@ -419,6 +433,12 @@ impl CustodyJournal {
     #[cfg(target_os = "linux")]
     pub(crate) fn ended_obligations(&self) -> &BTreeSet<Uuid> {
         &self.ended_obligations
+    }
+    /// Recovered producers without a process, because the host has rebooted.
+    /// Their files stay charged. See `ended_processes`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rebooted_producers(&self) -> &BTreeSet<Uuid> {
+        &self.rebooted_producers
     }
     /// Stand in for the reconstruction of one extinct rolling-copy graph.
     #[cfg(all(test, target_os = "linux"))]

@@ -772,10 +772,9 @@ replacement = "every new sleep requires classification; actor-managed producer v
 # attempt_settlement.rs 0 -> 1: process_terminal_is_early_but_task_settlement_joins_the_reader polls the
 # root's terminal latch (try_wait) at 10 ms inside its 5 s bound; the supervisor stays joined to the held
 # diagnostic reader, and the test-only terminal Notify on AttemptChild was removed.
-# local_direct.rs 1 -> 2: the bounded 1 ms retry in settle_returned_local_direct (see namespaced-time-constructor).
 [symbols.occurrences]
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 8
-"crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
+"crates/plurxd-media-core/src/transcode/local_direct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/create.rs" = 1
@@ -3320,7 +3319,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 10
 "crates/plurxd-http/src/http/comingsoon.rs" = 1
 "crates/plurxd-http/src/http/desktop_control.rs" = 3
-"crates/plurxd-http/src/http/desktop_control/tests.rs" = 3
+"crates/plurxd-http/src/http/desktop_control/tests.rs" = 4
 "crates/plurxd-http/src/http/developer.rs" = 6
 # The owner-slot regression test runs the real manager reap_loop as a test task and aborts and joins it.
 # The slow-trial regression test runs the trial's cleanup as a second test task and joins it.
@@ -3400,6 +3399,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # the admission capacity sample off request paths; it holds no lease.
 "crates/plurxd-http/src/http/shared_source_superseded.rs" = 1
 "crates/plurxd-http/src/http/shared_start_qualifier.rs" = 1
+# Changing or retiring the sharing route: each request awaits its one task,
+# so a caller that disconnects cannot leave a switch half applied.
+"crates/plurxd-http/src/http/sharing.rs" = 2
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 2
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd-http/src/http/stream.rs" = 6
@@ -3420,7 +3422,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # The node starts one split TrueHD worker at a time under its working guard.
 "crates/plurxd-http/src/sharing.rs" = 6
 "crates/plurxd-http/src/sharing_host.rs" = 1
-"crates/plurxd-http/src/sharing_network.rs" = 1
+"crates/plurxd-http/src/sharing_network.rs" = 2
 "crates/plurxd-http/src/sharing_network/record_tests.rs" = 1
 "crates/plurxd-http/src/startup_tests.rs" = 24
 "crates/plurxd-http/src/subtitle_downloads.rs" = 1
@@ -5464,14 +5466,15 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/cluster_operations/tests.rs" = 16
 # Native SQLite adds one bounded inventory wait.
 "crates/plurxd-http/src/http/desktop_control.rs" = 8
-# Native SQLite adds three fixture timers.
-"crates/plurxd-http/src/http/desktop_control/tests.rs" = 10
+# Native SQLite adds four fixture timers.
+"crates/plurxd-http/src/http/desktop_control/tests.rs" = 11
 # The existing preparation budget bounds the local accepted-platform read.
 "crates/plurxd-http/src/http/developer.rs" = 5
 # direct_start_failure_tests.rs 7 -> 10: the owner-slot regression test bounds each release wait by
 # a 5 s timeout and polls at 5 ms, and lets the spawned reaper start (test-only, no production timer).
 # 11 -> 14: the capacity-sample regression tests bound and poll one settle, and one trial cleanup takes 1.5 s.
-"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 14
+# 14 -> 15: the slow-return regression test holds each owner task's thread for 500 ms (test-only).
+"crates/plurxd-http/src/http/direct_start_failure_tests.rs" = 15
 # Bound the accepted-platform scheduling hint by the preparation store budget.
 "crates/plurxd-http/src/http/extract.rs" = 2
 "crates/plurxd-http/src/http/file_grants.rs" = 1
@@ -5605,7 +5608,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/sharing_host.rs" = 4
 "crates/plurxd-http/src/sharing_network.rs" = 5
 "crates/plurxd-http/src/sharing_network/record_tests.rs" = 2
-"crates/plurxd-http/src/sharing_node.rs" = 1
+"crates/plurxd-http/src/sharing_node.rs" = 2
 "crates/plurxd-http/src/startup_tests.rs" = 32
 "crates/plurxd-http/src/state.rs" = 1
 "crates/plurxd-http/src/subtitle_downloads.rs" = 5
@@ -5704,7 +5707,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/source_probe/fel_qualification/child_group.rs" = 4
 "crates/plurxd-media-core/src/source_probe/m7_candidate/journal.rs" = 1
 "crates/plurxd-media-core/src/source_probe/refit_work_tests.rs" = 6
-"crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 20
+"crates/plurxd-media-core/src/source_probe/title_work_tests.rs" = 26
 "crates/plurxd-media-core/src/state/system_info.rs" = 1
 "crates/plurxd-media-core/src/subtitle_models/admitted_work/tests.rs" = 4
 "crates/plurxd-media-core/src/subtitle_models/mod.rs" = 3
@@ -5731,9 +5734,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-media-core/src/transcode/adaptive_attempts/processed.rs" = 1
 "crates/plurxd-media-core/src/transcode/background_static.rs" = 1
 "crates/plurxd-media-core/src/transcode/content_encoding.rs" = 3
-# local_direct.rs 1 -> 2: settle_returned_local_direct sleeps 1 ms between bounded retries (64 at most)
-# while a returned owner task is not yet marked finished; it decides nothing and the tick still frees the slot.
-"crates/plurxd-media-core/src/transcode/local_direct.rs" = 2
+"crates/plurxd-media-core/src/transcode/local_direct.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/cache.rs" = 1
 "crates/plurxd-media-core/src/transcode/manager/candidates.rs" = 5
 "crates/plurxd-media-core/src/transcode/manager/construct.rs" = 5
@@ -8286,7 +8287,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd-media-core/src/subtitle_translation/runtime_tests.rs" = 2
 "crates/plurxd-media-core/src/subtitles.rs" = 4
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 7
-"crates/plurxd-media-core/src/subtitles/tests.rs" = 2
+"crates/plurxd-media-core/src/subtitles/tests.rs" = 3
 "crates/plurxd-media-core/src/test_files.rs" = 1
 "crates/plurxd-media-core/src/test_isolation.rs" = 1
 # One bounded FFmpeg preview uses the held source and picture-clock descriptor.
@@ -8544,7 +8545,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/shared_source_playback/tests/captions.rs" = 2
 "crates/plurxd-http/src/http/shared_source_playback/tests/census_order.rs" = 1
 "crates/plurxd-http/src/http/shared_source_playback/tests/resume.rs" = 1
-"crates/plurxd-http/src/http/sharing.rs" = 2
+"crates/plurxd-http/src/http/sharing.rs" = 3
 "crates/plurxd-http/src/http/sharing_ingress_close.rs" = 1
 "crates/plurxd-http/src/http/sharing_source_adapter_tests.rs" = 8
 "crates/plurxd-http/src/http/sharing_start_decode.rs" = 4
@@ -8573,7 +8574,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/sharing_client.rs" = 1
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
 "crates/plurxd-http/src/sharing_handoff.rs" = 1
-"crates/plurxd-http/src/sharing_host.rs" = 9
+"crates/plurxd-http/src/sharing_host.rs" = 11
 "crates/plurxd-http/src/sharing_network.rs" = 3
 "crates/plurxd-http/src/sharing_network/accept.rs" = 1
 "crates/plurxd-http/src/sharing_network/accept/tests.rs" = 1
@@ -8641,7 +8642,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # This runtime spawn settles the source. It launches no operating-system process.
 "crates/plurxd-media-core/src/subtitles.rs" = 3
 "crates/plurxd-media-core/src/subtitles/stored_source_tests.rs" = 1
-"crates/plurxd-media-core/src/subtitles/tests.rs" = 1
+"crates/plurxd-media-core/src/subtitles/tests.rs" = 2
 "crates/plurxd-media-core/src/test_files.rs" = 1
 "crates/plurxd-media-core/src/test_isolation.rs" = 1
 "crates/plurxd-media-core/src/transcode/adaptive_attempts.rs" = 2
@@ -10049,6 +10050,7 @@ pattern = "(?:(?:[A-Za-z_]\\w*::)+(?:kill|signal|raise|wait|waitpid|waitid|wait3
 "crates/plurxd-http/src/http/shared_source_playback.rs" = 2
 "crates/plurxd-http/src/lib.rs" = 1
 "crates/plurxd-http/src/sharing_host.rs" = 1
+"crates/plurxd-http/src/sharing_node.rs" = 1
 "crates/plurxd-media-core/src/dv_disk.rs" = 1
 "crates/plurxd-media-core/src/dv_disk/capacity_tests.rs" = 1
 "crates/plurxd-media-core/src/dv_segment.rs" = 1
@@ -10644,3 +10646,7 @@ replacement = "attempt and catalog-revision validation around a resource-scoped 
 # sets of joined task owners, bounded qualification timers, and reap/cancel
 # process shapes. The exact merged counts are 1103 / 2128 / 897; neither
 # parent inventory alone includes the other branch's already-reviewed sites.
+# Paused job turns (#3160): source_probe/title_work_tests.rs 20 -> 26. Test-only
+# Duration constructors in the refused-reader scan test: the child's 5 s budget, the
+# pause and the two waits for it, the outer 30 s bound, and the credit it asserts.
+# No production timer.

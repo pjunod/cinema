@@ -65,6 +65,13 @@ pub trait TranscodeManagerHooks: std::any::Any + Send + Sync {
         &self,
         file: &plurx_core::domain::MediaFile,
     ) -> Option<crate::ffmpeg::DoviPixelProof>;
+    /// Plumbing: what each task owning a local direct slot runs as its last
+    /// step, after its work is done and before Tokio can mark it finished.
+    /// The task takes it when it is spawned. Production: `None`, nothing runs.
+    #[cfg(target_os = "linux")]
+    fn local_direct_task_returning(&self) -> local_direct::LocalDirectTaskReturning {
+        None
+    }
 }
 
 /// What production installs: every point is ready, nothing is overridden or
@@ -154,6 +161,9 @@ pub struct TranscodeManagerTestHooks {
     pub dovi_pixel_proof_script:
         std::sync::Mutex<std::collections::VecDeque<crate::ffmpeg::DoviPixelProof>>,
     pub dovi_pixel_proofs_run: std::sync::atomic::AtomicUsize,
+    /// Set before a range opens, to hold its owner tasks as they return.
+    #[cfg(target_os = "linux")]
+    pub local_direct_task_returning: std::sync::Mutex<local_direct::LocalDirectTaskReturning>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -262,6 +272,14 @@ impl TranscodeManagerHooks for TranscodeManagerTestHooks {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn local_direct_task_returning(&self) -> local_direct::LocalDirectTaskReturning {
+        self.local_direct_task_returning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

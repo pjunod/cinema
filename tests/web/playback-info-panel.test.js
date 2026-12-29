@@ -109,7 +109,6 @@ test("a row is offered only for the kinds its field applies to", () => {
     }
     for (const field of allFields) {
       if (!field.applies_to.includes(kind) || field.folds_into || field.home === "overview") continue;
-      if (field.group === "Data availability") continue; // a reserved reading; listed, never drawn as a row
       if (["source_video", "source_resolution", "source_bitrate", "container", "stream_frame", "stream_format",
         "frame_comparison", "source_audio", "delivered_audio"].includes(field.id)) continue; // drawn by the comparison
       assert.ok(ids.includes(field.id), `${field.id} applies to ${kind} and has a value, so it is drawn`);
@@ -168,7 +167,7 @@ test("every field a kind offers is reachable on exactly one page", () => {
 
 test("Data availability lists what this session should have and does not, a whole group as one line", () => {
   const model = pi.playbackInfoModel({ kind: "L", methodKind: "T", state: "playing", values: { live_edge: "3.0 s" },
-    unsupported: { source_read: "No measurement exists", reception_strength: "This tuner reports no signal data",
+    unsupported: { reception_strength: "This tuner reports no signal data",
       reception_quality: "This tuner reports no signal data", reception_symbol_quality: "This tuner reports no signal data",
       device_audio: "Not reported by this browser" },
     failed: {}, notices: [{ label: "Audio route", reason: "Not reported by the browser" }], source: {}, sent: null });
@@ -176,7 +175,6 @@ test("Data availability lists what this session should have and does not, a whol
   deepEqual(group.rows.map((r) => [r.label, r.value]), [
     ["Reception", "This tuner reports no signal data"],
     ["Device audio output", "Not reported by this browser"],
-    ["Source read", "No measurement exists"],
     ["Audio route", "Not reported by the browser"],
   ].sort((a, b) => (a[0] === "Reception" ? -1 : b[0] === "Reception" ? 1 : 0)));
   // A reading that is present is never also listed as missing.
@@ -185,6 +183,12 @@ test("Data availability lists what this session should have and does not, a whol
       reception_symbol_quality: "Not reported by this tuner", reception_quality: "should not show" }, source: {}, sent: null });
   const rows = present.pages.find((p) => p.id === "diagnostics").groups.find((g) => g.title === "Data availability").rows;
   deepEqual(rows.map((r) => r.label), ["Signal strength", "Symbol quality"]);
+});
+
+test("no field, player or Live TV page lists a reading nothing can measure", () => {
+  const read = (file) => require("node:fs").readFileSync(require("node:path").join(__dirname, "../..", file), "utf8");
+  for (const file of ["tests/playback/playback-info-fields.json", "crates/plurxd/src/web/player/stats.js", "crates/plurxd/src/web/pages/live-tv.js"])
+    assert.doesNotMatch(read(file), /source_read|No measurement exists/, file);
 });
 
 test("the four stored values keep working, mapped as the design says", () => {

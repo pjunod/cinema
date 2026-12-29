@@ -284,6 +284,47 @@ pub(crate) fn blocked_key(key: &str, group: &str, node: &str, now: &str) -> Stri
     )
 }
 
+/// `key` has no reader for a paused job of `group` now: every reader is taken,
+/// or it is another group's turn ([`paused_job_turn`]).
+pub(crate) fn paused_job_blocked_key(key: &str, group: &str, node: &str, now: &str) -> String {
+    format!(
+        "({key} LIKE 'source_io:%' AND ({} OR {} OR {}))",
+        super::source_leases::source_holders_except(key, node, now, ""),
+        super::source_leases::maintenance_reader_except(key, node, now, ""),
+        paused_job_turn(key, group, now),
+    )
+}
+
+/// [`other_groups_turn`] for a paused job. It waits for a play's copy index,
+/// which needs only the reader, but not for a soundtrack check. A check asks
+/// even while another job holds the slot it needs. When that is the paused
+/// job, each would wait for the other until the want lapsed, again at every
+/// pause. The two share one group, so the index is known by its request.
+pub(crate) fn paused_job_turn(key: &str, group: &str, now: &str) -> String {
+    format!(
+        "({key} LIKE 'source_io:%' AND EXISTS(SELECT 1 FROM reader_turn_wants turn WHERE turn.resource_key={key}
+          AND turn.wanted_at_ms>{now}-{WANT_MS} AND turn.grp<>{group}
+          AND COALESCE((SELECT served_ms FROM reader_turn_service WHERE resource_key=turn.resource_key AND grp=turn.grp),0)
+            <COALESCE((SELECT served_ms FROM reader_turn_service WHERE resource_key=turn.resource_key AND grp={group}),0)
+          AND (turn.grp<>{SOUNDTRACK_GROUP} OR {})))",
+        plays_index_waits("turn.resource_key", now)
+    )
+}
+
+/// The worker of a play's copy index was at work on `key` within the life of
+/// a want. Between two attempts its request is queued again, and one whose
+/// node went away must not hold a paused job back for good. A paused job asks
+/// this about four times a second, so the join order keeps it to the requests
+/// of those two states.
+fn plays_index_waits(key: &str, now: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM analysis_requests play CROSS JOIN analysis_required_resources needed ON needed.request_id=play.request_id
+          WHERE needed.resource_key={key} AND play.pipeline_version LIKE 'coordination-contract:%' AND play.cancel_requested=0
+            AND play.fence>0 AND ((play.state='running' AND play.lease_expires_ms>{now})
+              OR (play.state='queued' AND play.updated_at_ms>{now}-{WANT_MS})))"
+    )
+}
+
 /// The want of `group` on `key` is missing or old enough to write again.
 pub(crate) fn want_is_stale(key: &str, group: &str, now: &str) -> String {
     format!(
@@ -352,12 +393,12 @@ fn join_level_sql() -> String {
 }
 
 #[derive(serde::Deserialize)]
-struct Blocked {
-    key: String,
-    grp: String,
+pub(super) struct Blocked {
+    pub(super) key: String,
+    pub(super) grp: String,
     /// [`starts_uncharged_wait`].
     #[serde(default)]
-    joins: bool,
+    pub(super) joins: bool,
 }
 
 /// Record the wants `sql` finds. It is a read of this node's own rows
@@ -374,6 +415,15 @@ pub(super) async fn record<T: QueueSql + ?Sized>(
         .iter()
         .map(|row| decode::<Blocked>(row))
         .collect::<Result<Vec<_>, _>>()?;
+    write_wants(store, &blocked, now_ms).await
+}
+
+/// Write a want for each of `blocked`; false when there is none.
+pub(super) async fn write_wants<T: QueueSql + ?Sized>(
+    store: &T,
+    blocked: &[Blocked],
+    now_ms: i64,
+) -> Result<bool, StoreError> {
     if blocked.is_empty() {
         return Ok(false);
     }
@@ -705,6 +755,44 @@ mod tests {
             dv - analysis - 30_000,
             "the others keep their turns"
         );
+    }
+
+    #[test]
+    fn a_paused_job_finds_a_plays_index_without_reading_every_request() {
+        let directory = tempfile::tempdir().expect("owned plan fixture");
+        let path = directory.path().join("store.db");
+        drop(crate::store::sqlite::SqliteStore::open(&path).expect("current schema"));
+        let conn = rusqlite::Connection::open(&path).expect("plan connection");
+        let sql = format!(
+            "EXPLAIN QUERY PLAN SELECT {}",
+            plays_index_waits(&format!("'{DISK}'"), "1")
+        );
+        let plan = || {
+            conn.prepare(&sql)
+                .expect("plan")
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("plan rows")
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .expect("plan details")
+        };
+        let by_state = |plan: &[String]| {
+            plan.iter()
+                .any(|line| line.starts_with("SEARCH play USING INDEX analysis_requests_status"))
+                && !plan.iter().any(|line| line.starts_with("SCAN play"))
+        };
+        let fresh = plan();
+        assert!(by_state(&fresh), "{fresh:#?}");
+        // About the size and spread of the production table.
+        conn.execute_batch(
+            "ANALYZE; DELETE FROM sqlite_stat1;
+             INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES
+               ('analysis_requests','analysis_requests_status','30000 6000 2 1'),
+               ('analysis_requests','analysis_requests_due','30000 7500 1500 2 1 1');
+             ANALYZE sqlite_master;",
+        )
+        .expect("statistics");
+        let measured = plan();
+        assert!(by_state(&measured), "{measured:#?}");
     }
 
     #[test]

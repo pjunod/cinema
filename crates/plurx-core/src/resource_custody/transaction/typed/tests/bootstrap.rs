@@ -191,14 +191,19 @@ fn observed_directory(
 }
 
 pub(in crate::resource_custody) fn frozen_source_fixture() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(false)
+    frozen_source_fixture_for_schema(false, false)
+}
+
+/// The same source with one published segment, so its output can be read.
+pub(in crate::resource_custody) fn frozen_source_fixture_with_segment() -> FrozenSourceFixture {
+    frozen_source_fixture_for_schema(false, true)
 }
 
 pub(in crate::resource_custody) fn frozen_source_fixture_v6() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(true)
+    frozen_source_fixture_for_schema(true, false)
 }
 
-fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
+fn frozen_source_fixture_for_schema(v6: bool, segment: bool) -> FrozenSourceFixture {
     let mut f = bootstrap();
     if v6 {
         super::install_empty_v6_fixture(&mut f.storage);
@@ -206,11 +211,14 @@ fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
     let Command::PrepareTyped { batch, .. } = &mut f.command.command else {
         unreachable!()
     };
-    let v2::MemberPlan::ScratchAssetsV3 { slot, plan } =
+    let v2::MemberPlan::ScratchAssetsV3 { slot, mut plan } =
         batch.obligations[0].manifest.members[2].clone()
     else {
         unreachable!()
     };
+    if segment {
+        plan.limits.reader_leases = 1;
+    }
     let member = slot.member_id;
     let slot = v2::MemberSlot {
         member_id: member,
@@ -384,6 +392,62 @@ fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
             },
         },
     );
+    if segment {
+        let publish = id();
+        let observe = id();
+        fold = apply_event(
+            &mut f,
+            fold,
+            &handle,
+            member,
+            &plan,
+            publish.uuid(),
+            AssetEventV3::OutputV2 {
+                event: AssetEventV1::ArmIo {
+                    io_id: publish,
+                    operation: AssetIoV1::PublishNew {
+                        slot_id: FileSlotId(publish),
+                        output: OutputKey::Segment { index: 1 },
+                        logical_end: 4096,
+                        payload_capacity: 4096,
+                        copy_id: id(),
+                    },
+                },
+            },
+        );
+        let mut native_object = fold.state().asset.directory.unwrap().native_object;
+        native_object.file_type = v2::FileType::Regular;
+        fold = apply_event(
+            &mut f,
+            fold,
+            &handle,
+            member,
+            &plan,
+            observe.uuid(),
+            AssetEventV3::OutputV2 {
+                event: AssetEventV1::ObserveIo {
+                    io_id: publish,
+                    native_join_operation_id: id(),
+                    outcome: NativeOutcomeV1::Completed,
+                    observation: AssetObservationV1::File {
+                        observed: FileObservedV1 {
+                            file_id: observe,
+                            slot_id: FileSlotId(publish),
+                            creation_io_id: publish,
+                            native_object,
+                            temporary: false,
+                            published: Some(OutputKey::Segment { index: 1 }),
+                            logical_len: 4096,
+                            reported_allocated_bytes: v2::NativeValue::Known { value: 4096 },
+                            charged_bytes: plan.limits.storage_for(4096).unwrap(),
+                            held_copy_ids: vec![],
+                        },
+                        content_binding: Some("segment".into()),
+                    },
+                },
+            },
+        );
+    }
     let fence = Uuid::new_v4();
     fold = apply_event(
         &mut f,

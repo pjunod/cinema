@@ -293,6 +293,202 @@ final class AutoDeclaredCostTests: XCTestCase {
             runwaySeconds: 60, playbackRate: 1, rejected: [], pressureOnly: true, nowMs: 30_000))
     }
 
+    // MARK: A step-down the prepared path could not deliver
+
+    private func refused(_ rung: QualityCandidate, cause: AutoRecoveryCause = .link, severe: Bool = true) -> AutoRefusedStepDown {
+        AutoRefusedStepDown(session: "s", attachment: ObjectIdentifier(self), incumbentCandidate: current.id,
+                            candidate: rung, cause: cause, severe: severe, askedAtMs: 1_000, viewerEpoch: 1)
+    }
+
+    private func action(_ refused: AutoRefusedStepDown, verdict: AutoLinkPressureVerdict?, runway: Double?,
+                        rate: Double = 1, producer: Bool = false, rejected: Set<String> = [],
+                        budget: Bool = true, needsFreshLink: Bool = false) -> AutoRefusedStepDownAction {
+        autoRefusedStepDownAction(refused, current: current, candidates: ladder, verdict: verdict,
+            producerPressure: producer, runwaySeconds: runway, playbackRate: rate, rejected: rejected,
+            switchBudgetOpen: budget, needsFreshLink: needsFreshLink)
+    }
+
+    /// A seek out of a full buffer empties it, and the full buffer hid any
+    /// recovery of the link: expired evidence alone must not interrupt.
+    func testAfterASeekOnlyAFreshDeficitReopens() throws {
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 2, needsFreshLink: true), .keepPlaying)
+        let deficit = try XCTUnwrap(pressureVerdict(transfer: body(bodySeconds: 37, candidate: current.id), runway: 2))
+        guard case .reopen = action(refused(ladder[2]), verdict: deficit, runway: 2, needsFreshLink: true) else {
+            return XCTFail("a fresh deficit still steps down")
+        }
+        // The producer's own evidence is always fresh.
+        XCTAssertEqual(action(refused(ladder[2], cause: .encode), verdict: nil, runway: 2, producer: true, needsFreshLink: true),
+                       .reopen(ladder[2]))
+    }
+
+    /// Gran Turismo, 2026-12-27: the server refused the prepared step-down,
+    /// the client kept a 71 Mb/s copy on a 21 Mb/s link, stalled 12.5 s and
+    /// reopened the same copy.
+    func testARefusedStepDownReopensTheLowerRungBeforeTheBufferRunsOut() {
+        let spent = pressureVerdict(transfer: body(bodySeconds: 37, candidate: current.id), runway: 8,
+                                    pressureOnly: false, nowMs: 40_000)
+        XCTAssertNil(spent?.link)
+        XCTAssertEqual(action(refused(ladder[2]), verdict: spent, runway: 8), .reopen(ladder[2]))
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 0), .reopen(ladder[2]))
+        // The buffer a prepared switch needs is still there.
+        XCTAssertEqual(action(refused(ladder[2]), verdict: spent, runway: 10), .keepPlaying)
+        XCTAssertEqual(action(refused(ladder[2]), verdict: spent, runway: nil), .keepPlaying)
+        // Ten seconds of film last five at double speed.
+        XCTAssertEqual(action(refused(ladder[2]), verdict: spent, runway: 15, rate: 2), .reopen(ladder[2]))
+    }
+
+    func testAFreshMeasurementPicksTheRungAgainAndAFittingOneEndsTheNeed() {
+        // 40 MB in 37 s is 8.6 Mb/s: the 7.5 Mb/s rung fits, whatever lower
+        // rung the last ask had come down to.
+        let slow = pressureVerdict(transfer: body(bodySeconds: 37, candidate: current.id), runway: 8, pressureOnly: false)
+        XCTAssertEqual(action(refused(ladder[4]), verdict: slow, runway: 8), .reopen(ladder[2]))
+        let fast = pressureVerdict(transfer: body(bodySeconds: 5, candidate: current.id), runway: 8,
+                                   pressureOnly: false, nowMs: 1_000)
+        XCTAssertEqual(action(refused(ladder[2]), verdict: fast, runway: 8), .recovered)
+    }
+
+    func testARefusedStepDownKeepsTheSwitchBudgetAndTheRejectedDecoders() {
+        XCTAssertEqual(action(refused(ladder[2], severe: false), verdict: nil, runway: 5, budget: false), .keepPlaying)
+        XCTAssertEqual(action(refused(ladder[2], severe: true), verdict: nil, runway: 5, budget: false), .reopen(ladder[2]))
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 5, rejected: [ladder[2].id]), .keepPlaying)
+        // A producer that caught up needs no lower rung.
+        XCTAssertEqual(action(refused(ladder[2], cause: .encode, severe: false), verdict: nil, runway: 5), .keepPlaying)
+        XCTAssertEqual(action(refused(ladder[2], cause: .encode, severe: false), verdict: nil, runway: 5, producer: true),
+                       .reopen(ladder[2]))
+    }
+
+    /// Not to the viewer's last press: a pause or a seek changes nothing the
+    /// link must carry, and the refused rung stays blocked through both.
+    func testARefusedStepDownBelongsToTheExactStreamThatAsked() {
+        let kept = refused(ladder[2])
+        let other = NSObject()
+        func isCurrent(session: String? = "s", attachment: ObjectIdentifier? = nil, candidate: String? = nil,
+                       now: Int = 2_000) -> Bool {
+            kept.isCurrent(session: session, attachment: attachment ?? ObjectIdentifier(self),
+                           candidate: candidate ?? current.id, nowMs: now)
+        }
+        XCTAssertTrue(isCurrent())
+        XCTAssertFalse(isCurrent(session: "other"))
+        XCTAssertFalse(isCurrent(attachment: ObjectIdentifier(other)))
+        XCTAssertFalse(isCurrent(candidate: ladder[1].id))
+        XCTAssertFalse(isCurrent(now: 301_001))
+        XCTAssertFalse(kept.viewerActed(since: 1))
+        XCTAssertTrue(kept.viewerActed(since: 2))
+    }
+
+    /// A stall with film still loaded is not the step-down's: an unattributed
+    /// presentation wait must not lower Auto.
+    func testAStallWithFilmStillLoadedDoesNotSpendTheRefusedStepDown() {
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 40), .keepPlaying)
+        XCTAssertEqual(action(refused(ladder[2]), verdict: nil, runway: 4.85), .reopen(ladder[2]))
+    }
+
+    func testOnlyARealDeficitIsWorthAnInterruption() throws {
+        let severe = try XCTUnwrap(pressureVerdict(transfer: body(bodySeconds: 37, candidate: current.id), runway: 8))
+        XCTAssertEqual(autoStepDownFallbackCause(severe, producerPressure: false), .link)
+        let producer = try XCTUnwrap(pressureVerdict(transfer: nil, runway: 8, producer: true))
+        XCTAssertEqual(autoStepDownFallbackCause(producer, producerPressure: true), .encode)
+        // A 12 Mb/s rung on a 14 Mb/s link: inside the margin that asks for a
+        // prepared switch, but the buffer still fills.
+        let rung = ladder[1]
+        let margin = try XCTUnwrap(autoLinkPressureVerdict(current: rung, eligible: ladder,
+            transfer: body(bodySeconds: 10, bytes: 17_500_000, candidate: rung.id), transferCurrent: true,
+            sessionId: "s", candidateId: rung.id, mildSamples: 2, producerPressure: false, runwaySeconds: 8,
+            playbackRate: 1, rejected: [], pressureOnly: false, nowMs: 1_000))
+        XCTAssertTrue(margin.pressure)
+        XCTAssertNil(autoStepDownFallbackCause(margin, producerPressure: false))
+    }
+
+    func testAFailedVoluntaryUpgradeNeverReopensOnAnOlderAttemptsNeed() {
+        let ask = refused(ladder[2])
+        var ledger = AutoStepDownLedger()
+        // The old ask left its attempt early; an upgrade begins and fails.
+        ledger.began(ask)
+        ledger.began(nil)
+        XCTAssertNil(ledger.failed(voluntary: true, exposed: false) { _ in true })
+        XCTAssertNil(ledger.refused)
+        ledger.began(ask)
+        XCTAssertNil(ledger.failed(voluntary: true, exposed: false) { _ in true })
+        XCTAssertNil(ledger.refused)
+        // An attempt that lost its owner withdraws only its own ask.
+        ledger.began(ask)
+        ledger.withdrew(refused(ladder[3]))
+        XCTAssertEqual(ledger.ask, ask)
+        ledger.withdrew(ask)
+        XCTAssertNil(ledger.ask)
+    }
+
+    func testTheLedgerKeepsTheFirstCurrentRefusalUntilItIsActedOn() {
+        let first = refused(ladder[2]), lower = refused(ladder[3])
+        var ledger = AutoStepDownLedger()
+        ledger.began(first)
+        XCTAssertEqual(ledger.failed(voluntary: false, exposed: false) { _ in true }, first)
+        XCTAssertNil(ledger.ask)
+        ledger.began(lower)
+        XCTAssertEqual(ledger.failed(voluntary: false, exposed: false) { _ in true }, lower)
+        XCTAssertEqual(ledger.refused, first)
+        // A presentation that is gone owes nothing, and its place is free.
+        ledger.began(lower)
+        XCTAssertEqual(ledger.failed(voluntary: false, exposed: false) { $0 == lower }, lower)
+        XCTAssertEqual(ledger.refused, lower)
+        ledger.settled()
+        XCTAssertNil(ledger.refused)
+        // A successor that reached the screen has its own fallback reopen.
+        ledger.began(first)
+        XCTAssertNil(ledger.failed(voluntary: false, exposed: true) { _ in true })
+        XCTAssertNil(ledger.refused)
+    }
+
+    /// The decisions above only help if every way a forced step-down can end
+    /// without a successor reaches them.
+    func testEveryFailedStepDownIsKeptForTheTickAndForStallRecovery() throws {
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/PlayerController.swift"), encoding: .utf8)
+        func section(_ from: String, _ to: String) throws -> Substring {
+            let start = try XCTUnwrap(source.range(of: from))
+            let end = try XCTUnwrap(source.range(of: to, range: start.upperBound..<source.endIndex))
+            return source[start.lowerBound..<end.lowerBound]
+        }
+        let tick = try section("private func tickDisplayAwareAuto(", "private func stepDownAsk(")
+        // Urgent evidence runs the pressure-only tick, so the check may not
+        // be fenced to the periodic one.
+        let check = try XCTUnwrap(tick.range(of: "\n        if reopenForRefusedStepDown(current: current"))
+        let asks = try XCTUnwrap(tick.range(of: "self.offerPreparedQualityChange()"))
+        XCTAssertLessThan(check.lowerBound, asks.lowerBound)
+        XCTAssertTrue(tick.contains("autoStepDown.began(ask)"))
+        XCTAssertTrue(tick.contains("self.autoStepDown.withdrew(ask)"))
+        XCTAssertTrue(try XCTUnwrap(tick.range(of: "if !offered {")
+            .map { tick[$0.upperBound...] }).contains("self.keepRefusedStepDown()"))
+        let boundary = try section("private func beginAutoBoundaryPreparation(", "private func withdrawAutoBoundary(")
+        XCTAssertTrue(boundary.contains("autoStepDown.began(nil)"))
+        let abandoned = try section("func notePreparedSuccessorAbandoned(", "if reason == .failed {\n            let itemError")
+        XCTAssertTrue(abandoned.contains("if reason == .failed { keepRefusedStepDown() } else { autoStepDown.began(nil) }"))
+        let stall = try section("private func selectRefusedStepDownForStall()", "private func stepDownAsk(")
+        XCTAssertFalse(stall.contains("await "), "it runs behind the caller's fence, in the caller's turn")
+        // Spent only where the reopen is certain: a recovery that stops, or an
+        // offline reload, leaves it owed and the switch budget alone.
+        XCTAssertEqual(source.components(separatedBy: "selectRefusedStepDownForStall()").count, 3)
+        XCTAssertTrue(source.contains("            selectRefusedStepDownForStall()\n            await reopen("))
+        XCTAssertTrue(stall.contains("stalled: true"), "a stall needs no fresh link")
+        let choice = try section("private func resetAutoQualityBudgetForViewer(", "private func cancelAutoCostCatalogRefresh(")
+        XCTAssertTrue(choice.contains("autoStepDown.reset()"), "a viewer's quality choice voids the need")
+        let identity = try section("private func isCurrentStepDown(", "private func keepRefusedStepDown(")
+        XCTAssertFalse(identity.contains("viewerActionEpoch"), "a pause or a seek must not discard the need")
+        XCTAssertTrue(stall.contains("adoptRefusedStepDown(next)"))
+        XCTAssertFalse(stall.contains("runwaySeconds:"), "the stall is decided on the real buffer")
+        let adopt = try section("private func adoptRefusedStepDown(", "func playbackControlPlayerChanged()")
+        XCTAssertTrue(adopt.contains("autoSwitchTimes.append(now)"))
+        // The reopen changes nothing until its own guard has passed: an
+        // interrupted hop must leave the step-down owed.
+        let reopen = try section("private func reopenForRefusedStepDown(", "private func adoptRefusedStepDown(")
+        let guarded = try XCTUnwrap(reopen.range(of: "self.preparedPlayer == nil else { return }"))
+        XCTAssertFalse(reopen[..<guarded.lowerBound].contains("adoptRefusedStepDown("))
+        for change in ["recipeRevision.change()", "autoDesiredCandidate =", "autoLastSwitchMs =", "autoSwitchTimes.append"] {
+            XCTAssertFalse(reopen[..<guarded.lowerBound].contains(change), change)
+        }
+        XCTAssertTrue(reopen[guarded.upperBound...].contains("self.adoptRefusedStepDown(next)"))
+    }
+
     func testTwoMildBodiesStayUrgentForAsLongAsTheLastOneTookToArrive() {
         let item = NSObject()
         let owner = AutoTransferPressureOwner(item: ObjectIdentifier(item), attempt: "attempt", viewerEpoch: 1,

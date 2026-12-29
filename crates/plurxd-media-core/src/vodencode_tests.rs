@@ -1310,6 +1310,16 @@ async fn fresh_shared_audio_publication_reports_service_for_its_original_generat
     assert!(serve.end(&parent, Terminal::Deleted).await);
 }
 
+/// Bounds a wait whose length this test does not check. Only a hang guard.
+///
+/// Every read of a finite rendition journals its open, read and close, so a step
+/// that verifies a family or a quality schedule is dozens of durable writes and
+/// takes as long as the host's disk makes them take. This test therefore says
+/// nothing about production's 12 s schedule budget, which the HTTP layer sets.
+/// The cost that once broke it, replaying the journal for each read, is pinned by
+/// `transferred_output_replays_its_history_once_and_again_when_the_transfer_row_differs`.
+const FINITE_IO_HANG_GUARD: Duration = Duration::from_secs(60);
+
 #[tokio::test]
 async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     let _campaign = encoded_integration_campaign().await;
@@ -1453,7 +1463,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         .expect("cached real soundtrack");
     wait_until(
         "cached soundtrack releases the fixture reader's encoder credit",
-        Duration::from_secs(5),
+        FINITE_IO_HANG_GUARD,
         async || encoding.admissions.software_in_use() == 0,
     )
     .await;
@@ -1529,7 +1539,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         // remains live, and wait for their original close owners to refund.
         wait_until(
             "refused family returns its finite compatibility credits",
-            Duration::from_secs(5),
+            FINITE_IO_HANG_GUARD,
             async || {
                 for key in &new_keys {
                     serve.shared.purge_if_dormant(key, Duration::ZERO).await;
@@ -1587,7 +1597,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     }
     assert_eq!(encoding.admissions.software_in_use(), budget);
     insert_control_session(&serve, &other, Arc::clone(&soundtrack), Instant::now()).await;
-    let deadline = || Instant::now() + Duration::from_secs(5);
+    let deadline = || Instant::now() + FINITE_IO_HANG_GUARD;
     let playlist = serve
         .child_playlist_before(&parent, "audio", &soundtrack.key, deadline())
         .await
@@ -1628,10 +1638,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     assert_eq!(ready.etag, init_sha);
     let child_init = ready
         .file
-        .read_all_bounded(
-            ready.len,
-            Instant::now() + std::time::Duration::from_secs(30),
-        )
+        .read_all_bounded(ready.len, Instant::now() + FINITE_IO_HANG_GUARD)
         .await
         .expect("verified open descriptor");
     assert_eq!(child_init, cached_init);
@@ -1681,7 +1688,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     // for that pass to observe the removed demand and release its permit too.
     wait_until(
         "shared audio family physically releases its credits",
-        Duration::from_secs(5),
+        FINITE_IO_HANG_GUARD,
         async || encoding.admissions.software_in_use() == 0,
     )
     .await;
@@ -1769,7 +1776,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         }
         wait_until(
             "the companion finishes and returns its own producer credit",
-            Duration::from_secs(30),
+            FINITE_IO_HANG_GUARD,
             async || {
                 producer.retained_without_producer() && encoding.admissions.software_in_use() == 0
             },
@@ -1909,7 +1916,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     )
     .await;
     let master = serve
-        .continuous_master_before(&parent, Instant::now() + Duration::from_secs(30))
+        .continuous_master_before(&parent, Instant::now() + FINITE_IO_HANG_GUARD)
         .await
         .expect("continuous parent");
     let master_text = master
@@ -1941,7 +1948,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
                 &parent,
                 role,
                 &rendition.key,
-                Instant::now() + Duration::from_secs(5)
+                Instant::now() + FINITE_IO_HANG_GUARD
             )
             .await
             .expect("parent child")
@@ -1951,7 +1958,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     }
     assert_eq!(
         serve
-            .continuous_master_before(&parent, Instant::now() + Duration::from_secs(5))
+            .continuous_master_before(&parent, Instant::now() + FINITE_IO_HANG_GUARD)
             .await
             .expect("same parent")
             .result
@@ -1962,7 +1969,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         master_text
     );
     let description = serve
-        .continuous_family_description_before(&parent, Instant::now() + Duration::from_secs(5))
+        .continuous_family_description_before(&parent, Instant::now() + FINITE_IO_HANG_GUARD)
         .await
         .expect("family parent")
         .result
@@ -1994,7 +2001,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         assert!(sustained > 0 && sustained < row["peak_bps"].as_u64().expect("ceiling"));
     }
     let verified = serve
-        .verified_continuous_family_before(&parent, Instant::now() + Duration::from_secs(5))
+        .verified_continuous_family_before(&parent, Instant::now() + FINITE_IO_HANG_GUARD)
         .await
         .expect("private family")
         .result
@@ -2025,7 +2032,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             rung.rendition_id(),
             rung.grid().numerator,
             0,
-            Instant::now() + Duration::from_secs(30),
+            Instant::now() + FINITE_IO_HANG_GUARD,
         )
         .await
         .expect("actual video and AAC readiness");
@@ -2068,13 +2075,14 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             through_tick: 0,
         }),
     };
-    // Prepare and append-window requests can generate real video and AAC
-    // fragments on capped test runners. Use the same bounded media wait as
-    // the direct readiness check above.
-    let media_wait = Duration::from_secs(30);
     let preparation_started = Instant::now();
     let prepared = serve
-        .quality_schedule_before(&parent, &owner_node, &schedule, preparation_started + media_wait)
+        .quality_schedule_before(
+            &parent,
+            &owner_node,
+            &schedule,
+            preparation_started + FINITE_IO_HANG_GUARD,
+        )
         .await
         .expect("owner prepares actual family");
     assert_eq!(
@@ -2088,7 +2096,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             &parent,
             &owner_node,
             &schedule,
-            Instant::now() + Duration::from_secs(12),
+            Instant::now() + FINITE_IO_HANG_GUARD,
         )
         .await
         .expect("prepare replay");
@@ -2109,7 +2117,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             &parent,
             &owner_node,
             &schedule,
-            Instant::now() + Duration::from_secs(12),
+            Instant::now() + FINITE_IO_HANG_GUARD,
         )
         .await
         .expect("physical reservation CAS");
@@ -2146,7 +2154,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             &parent,
             &owner_node,
             &window,
-            Instant::now() + media_wait,
+            Instant::now() + FINITE_IO_HANG_GUARD,
         )
         .await
         .expect("next append window");
@@ -2180,7 +2188,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             &parent,
             &owner_node,
             &schedule,
-            Instant::now() + Duration::from_secs(12),
+            Instant::now() + FINITE_IO_HANG_GUARD,
         )
         .await
         .expect("lost append cancellation");
@@ -2188,16 +2196,19 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         cancelled.ledger.transactions[0].state,
         QualityState::Appended
     );
-    assert!(
+    // Name the refusal: a missed deadline is an error too, and proves nothing.
+    assert_eq!(
         serve
             .quality_schedule_before(
                 &parent,
                 &owner_node,
                 &window,
-                Instant::now() + Duration::from_secs(12)
+                Instant::now() + FINITE_IO_HANG_GUARD
             )
             .await
-            .is_err(),
+            .err()
+            .as_deref(),
+        Some("quality window target is no longer wanted"),
         "cancelled intent cannot renew readiness"
     );
     assert_eq!(
@@ -2223,7 +2234,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             &parent,
             &owner_node,
             &schedule,
-            Instant::now() + Duration::from_secs(12),
+            Instant::now() + FINITE_IO_HANG_GUARD,
         )
         .await
         .expect("named completed disposal");
@@ -2246,7 +2257,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
             .await,
         "ended master cannot commit"
     );
-    assert!(
+    assert_eq!(
         serve
             .quality_ready_before(
                 &parent,
@@ -2254,10 +2265,12 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
                 rung.rendition_id(),
                 rung.grid().numerator,
                 0,
-                Instant::now() + Duration::from_secs(1)
+                Instant::now() + FINITE_IO_HANG_GUARD
             )
             .await
-            .is_err(),
+            .err()
+            .as_deref(),
+        Some("controlled parent ended"),
         "End refuses preparation"
     );
     // This fixture ends the local session directly. Public Stop also
@@ -2287,7 +2300,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
     }
     wait_until(
         "autonomous family physically releases its credits",
-        Duration::from_secs(30),
+        FINITE_IO_HANG_GUARD,
         async || {
             // The collector needs all rich aliases to drain before it can
             // return the finite producer's original compatibility credit.

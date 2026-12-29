@@ -56,6 +56,9 @@ pub trait SubtitleCapacity: FragmentWorker {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<FragmentAdmission>;
     async fn speech_capacity_observation(&self) -> (usize, usize, bool);
+    /// Whether this node's one heavy lane, and the idle node it needs, are
+    /// free right now. Takes nothing.
+    fn heavy_turn_is_free(&self) -> bool;
     /// Take one of the node's hardware sessions for `admission`, so its
     /// speech attempt can run on the GPU. It never waits: a refusal carries
     /// why and the attempt runs on the CPU engine. The session gives way to
