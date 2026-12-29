@@ -937,6 +937,52 @@ async fn bounded_read_ahead_charges_little_that_a_stalled_child_never_reads() {
     census.close_and_wait().await.expect("join census input");
 }
 
+/// The other half, which no server setting reaches: a real child that stops
+/// reading, as one on a busy host does before it seeks. Without its own
+/// bound, Linux let its receive buffer take 2.4 to 6.4 MB per connection.
+#[tokio::test]
+async fn bounded_read_ahead_bounds_what_a_stalled_ffmpeg_has_received() {
+    plurx_core::testfixtures::require_ffmpeg();
+    let bytes = vec![7u8; 24 * 1024 * 1024];
+    let (census, _file, _budget) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    census.bound_read_ahead();
+    let mut args: Vec<String> = ["-v", "error", "-nostdin", "-f", "s16le", "-i"]
+        .map(str::to_owned)
+        .to_vec();
+    args.push(census.url().to_owned());
+    args.extend(["-c", "copy", "-f", "s16le", "pipe:1"].map(str::to_owned));
+    bound_child_read_ahead(&mut args);
+    // Nothing drains the child's output, so it stops reading at once and
+    // stays stopped, whatever else the host is doing.
+    let mut child = tokio::process::Command::new(plurx_core::testfixtures::ffmpeg())
+        .args(&args)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("stalled child");
+
+    let mut charged = 0;
+    let settled = async {
+        let mut quiet = 0;
+        while charged == 0 || quiet < 10 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(child.try_wait().expect("child status").is_none());
+            let now = census.observation().source_bytes;
+            quiet = if now == charged { quiet + 1 } else { 0 };
+            charged = now;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), settled)
+        .await
+        .expect("the child connects and stops reading");
+    assert!(
+        charged <= 2 * 1024 * 1024,
+        "{charged} bytes charged for a child that stopped reading"
+    );
+    child.kill().await.expect("stop child");
+    census.close_and_wait().await.expect("join census input");
+}
+
 #[tokio::test]
 async fn verified_seek_bootstrap_unlocks_only_its_fresh_primary_input() {
     let bytes = vec![9u8; 1024 * 1024];
