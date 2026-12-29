@@ -40,6 +40,8 @@ use tokio_util::sync::CancellationToken;
 const HEAD_BYTES: usize = 64 * 1024;
 const MAX_METADATA: u64 = 32 * 1024 * 1024;
 const MAX_BLOCK: u64 = 8 * 1024 * 1024;
+/// Embedded fonts. Past this the burn sidecar they feed is refused anyway.
+const MAX_ATTACHMENTS: u64 = 64 * 1024 * 1024;
 /// Text tracks are kilobytes and a film's PGS track tens of megabytes; past
 /// this the subset is not the cheap answer it exists to be.
 const MAX_SUBSET_BYTES: usize = 128 * 1024 * 1024;
@@ -76,6 +78,7 @@ const SIMPLE_TAG: u32 = 0x67C8;
 const TAG_NAME: u32 = 0x45A3;
 const TAG_STRING: u32 = 0x4487;
 const CUES: u32 = 0x1C53_BB6B;
+const ATTACHMENTS: u32 = 0x1941_A469;
 const CUE_POINT: u32 = 0xBB;
 const CUE_TIME: u32 = 0xB3;
 const CUE_TRACK_POSITIONS: u32 = 0xB7;
@@ -357,6 +360,8 @@ pub struct CueIndex {
     info: Vec<u8>,
     segment_data: u64,
     scale: u64,
+    /// Where the attachments (embedded fonts) are, if the file has any.
+    attachments: Option<u64>,
     /// Subtitle tracks in track-entry order: position is the subtitle ordinal.
     pub tracks: Vec<SubtitleTrack>,
     /// What reading the metadata cost.
@@ -535,6 +540,7 @@ pub fn read_index_cancellable<R: ReadAt + ?Sized>(
         info,
         segment_data,
         scale,
+        attachments: positions.get(&ATTACHMENTS).copied(),
         tracks: subtitles,
         reads: source.reads.load(Ordering::Relaxed),
         bytes_read: source.bytes.load(Ordering::Relaxed),
@@ -661,6 +667,9 @@ pub struct Subset {
 /// earlier candidate without a duration per track reach the final cue filter.
 /// Past `deadline` the reads stop and the caller keeps
 /// its demux: a fast path that has stopped being fast is not one.
+///
+/// `attachments` copies the file's attachments too, for a styled track that
+/// is drawn with the fonts embedded beside it.
 #[cfg(test)]
 fn subset<R: ReadAt + ?Sized>(
     reader: &R,
@@ -674,6 +683,7 @@ fn subset<R: ReadAt + ?Sized>(
         index,
         ordinals,
         span,
+        false,
         deadline,
         &CancellationToken::new(),
     )
@@ -684,6 +694,7 @@ pub fn subset_cancellable<R: ReadAt + ?Sized>(
     index: &CueIndex,
     ordinals: &[usize],
     span: Option<(i128, i128)>,
+    attachments: bool,
     deadline: std::time::Instant,
     cancellation: &CancellationToken,
 ) -> Result<Subset> {
@@ -770,7 +781,12 @@ pub fn subset_cancellable<R: ReadAt + ?Sized>(
     let headers: HashMap<u64, (u64, u64, Option<u64>)> =
         clusters.into_iter().zip(headers).collect();
 
-    let copied = AtomicUsize::new(0);
+    let fonts = match index.attachments.filter(|_| attachments) {
+        Some(at) => source.element(index.segment_data + at, ATTACHMENTS, MAX_ATTACHMENTS)?,
+        None => Vec::new(),
+    };
+    // Fonts and blocks share the one bound the staged subset is reserved for.
+    let copied = AtomicUsize::new(fonts.len());
     let blocks = parallel(&wanted, |(reference, number)| {
         if std::time::Instant::now() > deadline {
             return Err(SparseError::NotIndexed("cue walk outran its deadline"));
@@ -840,6 +856,8 @@ pub fn subset_cancellable<R: ReadAt + ?Sized>(
     }
     let mut body = index.info.clone();
     body.extend(element(TRACKS, &entries));
+    // Before the first cluster, where a demuxer reading the header finds it.
+    body.extend(fonts);
     let mut at = 0;
     while at < wanted.len() {
         let cluster = wanted[at].0.cluster;
@@ -944,6 +962,8 @@ pub mod fixture {
         /// Write the first statistic in a `Tags` before the clusters and
         /// the rest in a second one after the cues.
         pub split_tags: bool,
+        /// Name and bytes of one attached font, written after the cues.
+        pub font: Option<(&'static str, Vec<u8>)>,
     }
 
     impl Default for Fixture {
@@ -982,6 +1002,7 @@ pub mod fixture {
                 misdirect: None,
                 cue_time_skew: 0,
                 split_tags: false,
+                font: None,
             }
         }
     }
@@ -1070,7 +1091,13 @@ pub mod fixture {
             // Fixed-size seek head first so positions are known up front.
             let seek_len = element(
                 SEEK_HEAD,
-                &seek_entries(&[(INFO, 0), (TRACKS, 0), (TAGS, 0), (CUES, 0)]),
+                &seek_entries(&[
+                    (INFO, 0),
+                    (TRACKS, 0),
+                    (TAGS, 0),
+                    (CUES, 0),
+                    (ATTACHMENTS, 0),
+                ]),
             )
             .len() as u64;
             let info_at = seek_len;
@@ -1137,6 +1164,15 @@ pub mod fixture {
             } else {
                 tags_at
             };
+            let attachments = self.font.as_ref().map(|(name, data)| {
+                let mut attached = element(0x466E, name.as_bytes());
+                attached.extend(element(0x4660, b"font/ttf"));
+                attached.extend(element(0x465C, data));
+                attached.extend(uint_element(0x46AE, 77));
+                element(ATTACHMENTS, &element(0x61A7, &attached))
+            });
+            let late_tags = late_tags.unwrap_or_default();
+            let attachments_at = cues_at + (cues.len() + late_tags.len()) as u64;
             let seek = element(
                 SEEK_HEAD,
                 &seek_entries(&[
@@ -1144,6 +1180,12 @@ pub mod fixture {
                     (TRACKS, tracks_at),
                     (TAGS, named_tags),
                     (CUES, cues_at),
+                    // Without a font this repeats the cues' entry, so the
+                    // seek head keeps its length.
+                    match attachments {
+                        Some(_) => (ATTACHMENTS, attachments_at),
+                        None => (CUES, cues_at),
+                    },
                 ]),
             );
             assert_eq!(seek.len() as u64, seek_len);
@@ -1153,7 +1195,8 @@ pub mod fixture {
             segment.extend(tags);
             segment.extend(clusters);
             segment.extend(cues);
-            segment.extend(late_tags.unwrap_or_default());
+            segment.extend(late_tags);
+            segment.extend(attachments.unwrap_or_default());
             let mut file = ebml;
             file.extend(element(SEGMENT, &segment));
             file
@@ -1216,7 +1259,7 @@ mod tests {
                 )
             } else {
                 matches!(
-                    subset_cancellable(&reader, &index, &[0], None, later(), &cancellation),
+                    subset_cancellable(&reader, &index, &[0], None, false, later(), &cancellation),
                     Err(SparseError::Cancelled)
                 )
             };

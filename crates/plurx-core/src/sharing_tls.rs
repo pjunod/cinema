@@ -143,18 +143,20 @@ pub fn pinned_client(pin: &str) -> Result<ClientConfig, StoreError> {
         .with_no_client_auth())
 }
 
+pub use crate::sharing_dial::{NodeSocket, PeerStream};
+
 /// Operator-provisioned egress for one qualified network namespace. Interface
 /// binding is used on Linux hosts; native non-Linux hosts bind their discovered
 /// Tailnet address. A container dials through its own Tailscale node.
 pub enum PinnedEgress {
     Interface(String),
     LocalAddress(std::net::IpAddr),
-    /// The loopback SOCKS5 listener of the Tailscale node this process runs
-    /// itself. Only numeric Tailnet targets are ever sent through it; the
-    /// listener would also dial other destinations, so that check, made before
-    /// every connect, is what keeps sharing traffic on the tailnet. When the
-    /// node is down the connect to this address fails: there is no other route.
-    OwnNode(std::net::SocketAddr),
+    /// The control socket of the Tailscale node this process runs itself. Only
+    /// numeric Tailnet targets are ever sent through it; the node would dial
+    /// any other address over the host's network, so before every connect it
+    /// is asked whether the address is a device of its tailnet. When the node is down, or
+    /// another process answers, the connect fails: there is no other route.
+    OwnNode(NodeSocket),
 }
 
 /// Dial one already validated numeric Tailscale address. This does no DNS,
@@ -165,7 +167,7 @@ pub async fn dial_numeric_peer(
     ts_fqdn: &str,
     pin: &str,
     egress: &PinnedEgress,
-) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, StoreError> {
+) -> Result<PinnedPeerStream, StoreError> {
     dial_numeric_peer_classified(address, ts_fqdn, pin, egress)
         .await
         .map_err(|_| unavailable())
@@ -222,7 +224,7 @@ pub async fn dial_numeric_peer_classified(
     ts_fqdn: &str,
     pin: &str,
     egress: &PinnedEgress,
-) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, DialFailure> {
+) -> Result<PinnedPeerStream, DialFailure> {
     crate::sharing::validate_tailnet_name(ts_fqdn).map_err(|_| DialFailure::InvalidTarget)?;
     if !crate::sharing::is_tailnet_address(address.ip()) || address.port() == 0 {
         return Err(DialFailure::InvalidTarget);
@@ -234,7 +236,7 @@ pub async fn dial_numeric_peer_classified(
             .await
             .map_err(|error| DialFailure::from_connect(&error))?;
         stream
-            .set_nodelay(true)
+            .set_nodelay()
             .map_err(|_| DialFailure::ConnectFailed)?;
         tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(name, stream)
@@ -246,84 +248,20 @@ pub async fn dial_numeric_peer_classified(
 }
 
 /// Connect to one numeric Tailnet address through the qualified egress: a
-/// bound socket, or the own node's SOCKS5 listener. The caller has already
+/// bound socket, or the own node. The caller has already
 /// validated `address` as a Tailnet address.
 pub(crate) async fn connect_tcp(
     address: std::net::SocketAddr,
     egress: &PinnedEgress,
-) -> std::io::Result<tokio::net::TcpStream> {
+) -> std::io::Result<PeerStream> {
     match egress {
-        PinnedEgress::OwnNode(proxy) => socks5_connect(*proxy, address).await,
-        _ => {
-            bound_tcp_socket(address, egress)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))?
-                .connect(address)
-                .await
-        }
+        PinnedEgress::OwnNode(node) => crate::sharing_dial::through_node(node, address).await,
+        _ => bound_tcp_socket(address, egress)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::AddrNotAvailable))?
+            .connect(address)
+            .await
+            .map(PeerStream::Tcp),
     }
-}
-
-/// RFC 1928 CONNECT, no authentication, numeric target only. A proxy that is
-/// absent or not on loopback is reported as no private source, so a stopped
-/// node can never be mistaken for an unreachable peer.
-async fn socks5_connect(
-    proxy: std::net::SocketAddr,
-    target: std::net::SocketAddr,
-) -> std::io::Result<tokio::net::TcpStream> {
-    use std::io::{Error, ErrorKind};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    if !proxy.ip().is_loopback() {
-        return Err(Error::from(ErrorKind::AddrNotAvailable));
-    }
-    let mut stream = tokio::net::TcpStream::connect(proxy)
-        .await
-        .map_err(|_| Error::from(ErrorKind::AddrNotAvailable))?;
-    stream.write_all(&[5, 1, 0]).await?;
-    let mut choice = [0u8; 2];
-    stream.read_exact(&mut choice).await?;
-    if choice != [5, 0] {
-        return Err(Error::from(ErrorKind::AddrNotAvailable));
-    }
-    let mut request = vec![5, 1, 0];
-    match target.ip() {
-        std::net::IpAddr::V4(ip) => {
-            request.push(1);
-            request.extend_from_slice(&ip.octets());
-        }
-        std::net::IpAddr::V6(ip) => {
-            request.push(4);
-            request.extend_from_slice(&ip.octets());
-        }
-    }
-    request.extend_from_slice(&target.port().to_be_bytes());
-    stream.write_all(&request).await?;
-    let mut head = [0u8; 4];
-    stream.read_exact(&mut head).await?;
-    if head[0] != 5 {
-        return Err(Error::from(ErrorKind::InvalidData));
-    }
-    if head[1] != 0 {
-        return Err(Error::from(match head[1] {
-            3 => ErrorKind::NetworkUnreachable,
-            4 => ErrorKind::HostUnreachable,
-            5 => ErrorKind::ConnectionRefused,
-            6 => ErrorKind::TimedOut,
-            _ => ErrorKind::Other,
-        }));
-    }
-    let bound = match head[3] {
-        1 => 4,
-        4 => 16,
-        3 => {
-            let mut length = [0u8; 1];
-            stream.read_exact(&mut length).await?;
-            usize::from(length[0])
-        }
-        _ => return Err(Error::from(ErrorKind::InvalidData)),
-    };
-    let mut rest = vec![0u8; bound + 2];
-    stream.read_exact(&mut rest).await?;
-    Ok(stream)
 }
 
 /// Bind before connecting. The own node has no socket to bind: use
@@ -667,7 +605,7 @@ impl LiveNodeTls {
 }
 
 pub type SharingTlsStream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
-pub type PinnedPeerStream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
+pub type PinnedPeerStream = tokio_rustls::client::TlsStream<PeerStream>;
 type AcceptedTls = (SharingTlsStream, std::net::SocketAddr);
 type PendingTls = std::pin::Pin<Box<dyn std::future::Future<Output = Option<AcceptedTls>> + Send>>;
 
@@ -744,82 +682,177 @@ mod tests {
             DialFailure::TlsFailed
         );
     }
-    /// One SOCKS5 exchange: accept, check the greeting and the numeric
-    /// CONNECT for `expected`, answer with `reply`, then echo one byte.
-    async fn socks_fixture(expected: std::net::SocketAddr, reply: u8) -> std::net::SocketAddr {
+    /// One dial on a node's control socket: accept, check the request for
+    /// `target`, send `reply`, then echo one byte.
+    #[cfg(unix)]
+    fn node_fixture(
+        directory: &std::path::Path,
+        name: &str,
+        target: std::net::SocketAddr,
+        reply: &'static str,
+    ) -> NodeSocket {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("fixture listener");
-        let address = listener.local_addr().expect("fixture address");
+        let path = directory.join(name);
+        let listener = tokio::net::UnixListener::bind(&path).expect("fixture listener");
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("fixture accept");
-            let mut greeting = [0u8; 3];
-            stream.read_exact(&mut greeting).await.expect("greeting");
-            assert_eq!(greeting, [5, 1, 0]);
-            stream.write_all(&[5, 0]).await.expect("method");
-            let mut request = [0u8; 10];
-            stream.read_exact(&mut request).await.expect("request");
-            let std::net::IpAddr::V4(ip) = expected.ip() else {
-                panic!("v4 fixture")
+            let (mut asked, _) = listener.accept().await.expect("fixture accept");
+            let mut question = Vec::new();
+            while !question.ends_with(b"\r\n\r\n") {
+                match asked.read_u8().await {
+                    Ok(byte) => question.push(byte),
+                    // The caller refused this process before asking anything.
+                    Err(_) => return,
+                }
+            }
+            let question = String::from_utf8(question).expect("text");
+            assert!(question.starts_with(&format!(
+                "GET /localapi/v0/whois?addr={} HTTP/1.0\r\n",
+                target.ip()
+            )));
+            let known = !reply.is_empty();
+            let answer: &[u8] = if known {
+                b"HTTP/1.0 200 OK\r\n\r\n{}"
+            } else {
+                b"HTTP/1.0 404 Not Found\r\n\r\nno match"
             };
-            let mut want = vec![5, 1, 0, 1];
-            want.extend_from_slice(&ip.octets());
-            want.extend_from_slice(&expected.port().to_be_bytes());
-            assert_eq!(request.to_vec(), want);
-            stream
-                .write_all(&[5, reply, 0, 1, 127, 0, 0, 1, 0, 0])
-                .await
-                .expect("reply");
-            if reply == 0 {
-                let mut byte = [0u8; 1];
-                stream.read_exact(&mut byte).await.expect("payload");
-                stream.write_all(&byte).await.expect("echo");
+            asked.write_all(answer).await.expect("answer");
+            drop(asked);
+            if !known {
+                // Nothing may be dialled: the node would use the host's network.
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                        .await
+                        .is_err()
+                );
+                return;
+            }
+            let (mut stream, _) = listener.accept().await.expect("fixture accept");
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read_u8().await {
+                    Ok(byte) => request.push(byte),
+                    Err(_) => return,
+                }
+            }
+            let request = String::from_utf8(request).expect("text");
+            assert!(request.starts_with("POST /localapi/v0/dial HTTP/1.1\r\n"));
+            assert!(request.contains(&format!(
+                "\r\nDial-Host: {}\r\nDial-Port: {}\r\n",
+                target.ip(),
+                target.port()
+            )));
+            stream.write_all(reply.as_bytes()).await.expect("reply");
+            if !reply.contains("\r\n\r\n") {
+                return;
+            }
+            if let Ok(byte) = stream.read_u8().await {
+                stream.write_u8(byte).await.expect("echo");
             }
         });
-        address
+        NodeSocket {
+            path,
+            pid: std::process::id(),
+        }
     }
+    #[cfg(unix)]
     #[tokio::test]
-    async fn own_node_egress_connects_only_through_its_loopback_socks_listener() {
-        use std::io::ErrorKind;
+    async fn own_node_names_come_from_its_device_list() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let target: std::net::SocketAddr = "100.101.102.103:32443".parse().expect("target");
-        let proxy = socks_fixture(target, 0).await;
-        let mut stream = connect_tcp(target, &PinnedEgress::OwnNode(proxy))
+        let root = tempfile::tempdir().expect("root");
+        let path = root.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&path).expect("listener");
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.expect("request"));
+                }
+                assert!(request.starts_with(b"GET /localapi/v0/status HTTP/1.0\r\n"));
+                stream
+                    .write_all(b"HTTP/1.0 200 OK\r\n\r\n")
+                    .await
+                    .expect("head");
+                stream
+                    .write_all(br#"{"Self":{"DNSName":"me.tail1.ts.net."},"Peer":{"k":{"DNSName":"Source.tail1.ts.net.","TailscaleIPs":["100.80.1.2","fd7a:115c:a1e0::2"]}}}"#)
+                    .await
+                    .expect("body");
+            }
+        });
+        let egress = PinnedEgress::OwnNode(NodeSocket {
+            path,
+            pid: std::process::id(),
+        });
+        let found = crate::sharing_dns::resolve_tailnet("source.tail1.ts.net", &egress)
             .await
-            .expect("connected");
-        stream.write_all(b"x").await.expect("write");
-        let mut echoed = [0u8; 1];
-        stream.read_exact(&mut echoed).await.expect("echo");
-        assert_eq!(&echoed, b"x");
-        let refused = socks_fixture(target, 5).await;
+            .expect("known device");
         assert_eq!(
-            connect_tcp(target, &PinnedEgress::OwnNode(refused))
-                .await
-                .expect_err("refused")
-                .kind(),
-            ErrorKind::ConnectionRefused
+            found,
+            ["100.80.1.2", "fd7a:115c:a1e0::2"]
+                .map(|ip| ip.parse::<std::net::IpAddr>().expect("ip"))
         );
-        // A stopped node and a non-loopback proxy both read as no private
-        // source: never as a peer that is down, and never a direct socket.
-        let stopped = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("port");
-        let stopped_address = stopped.local_addr().expect("address");
-        drop(stopped);
-        for proxy in [
-            stopped_address,
-            "192.0.2.1:1080".parse().expect("public proxy"),
-        ] {
-            let error = connect_tcp(target, &PinnedEgress::OwnNode(proxy))
+        assert!(
+            crate::sharing_dns::resolve_tailnet("other.tail1.ts.net", &egress)
                 .await
-                .expect_err("closed");
+                .is_err()
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn own_node_egress_connects_only_through_its_own_control_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const JOINED: &str =
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: ts-dial\r\nConnection: upgrade\r\n\r\nearly";
+        let root = tempfile::tempdir().expect("root");
+        for target in ["100.101.102.103:32443", "[fd7a:115c:a1e0::1]:32443"] {
+            let target: std::net::SocketAddr = target.parse().expect("target");
+            let name = if target.is_ipv4() { "v4" } else { "v6" };
+            let node = node_fixture(root.path(), name, target, JOINED);
+            let mut stream = connect_tcp(target, &PinnedEgress::OwnNode(node))
+                .await
+                .expect("connected");
+            // What the peer sent with the switch is not lost.
+            let mut early = [0u8; 5];
+            stream.read_exact(&mut early).await.expect("early bytes");
+            assert_eq!(&early, b"early");
+            stream.write_all(b"x").await.expect("write");
+            assert_eq!(stream.read_u8().await.expect("echo"), b'x');
+        }
+        let target: std::net::SocketAddr = "100.101.102.103:32443".parse().expect("target");
+        for (name, reply, failure) in [
+            ("a", "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 49\r\n\r\ndial failure: connect tcp: connection was refused", DialFailure::Refused),
+            ("b", "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 25\r\n\r\ndial failure: i/o timeout\n", DialFailure::TimedOut),
+            ("c", "HTTP/1.1 502 Bad Gateway\r\n\r\n", DialFailure::ConnectFailed),
+            // An address that is no device of the node's tailnet.
+            ("e", "", DialFailure::Unreachable),
+            // The node stopped while it was asked: not the peer's refusal.
+            ("f", "HTTP/1.1 ", DialFailure::NoPrivateSource),
+            // A daemon that will not dial for this process is no route.
+            ("d", "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n", DialFailure::NoPrivateSource),
+        ] {
+            let node = node_fixture(root.path(), name, target, reply);
+            let error = connect_tcp(target, &PinnedEgress::OwnNode(node))
+                .await
+                .expect_err("refused");
+            assert_eq!(DialFailure::from_connect(&error), failure, "{reply}");
+        }
+        // A stopped node and another process on the socket both read as no
+        // private source: never as a peer that is down.
+        let stopped = NodeSocket {
+            path: root.path().join("absent"),
+            pid: std::process::id(),
+        };
+        let mut other = node_fixture(root.path(), "other", target, JOINED);
+        other.pid += 1;
+        for node in [stopped, other] {
+            let egress = PinnedEgress::OwnNode(node);
+            let error = connect_tcp(target, &egress).await.expect_err("closed");
             assert_eq!(
                 DialFailure::from_connect(&error),
                 DialFailure::NoPrivateSource
             );
+            assert!(bound_tcp_socket(target, &egress).is_err());
         }
-        assert!(bound_tcp_socket(target, &PinnedEgress::OwnNode(proxy)).is_err());
     }
     #[tokio::test]
     async fn classified_dial_refuses_targets_outside_the_tailnet_before_any_socket() {

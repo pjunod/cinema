@@ -2017,7 +2017,10 @@ mod tests {
             // v179 adds the reader turn tables and their charge triggers. The
             // shared history sweep v3 rewind drops them before those three.
             "CREATE TABLE reader_turn_wants",
-            // v180 adds the empty table of lost conversions and its triggers.
+            // v180 adds the queue upkeep command. The shared history sweep v3
+            // rewind drops it after the lost conversions.
+            "CREATE TABLE queue_upkeep_commands",
+            // v181 adds the empty table of lost conversions and its triggers.
             // The shared history sweep v3 rewind drops them first of all.
             "CREATE TABLE dv_lost_conversions",
         ];

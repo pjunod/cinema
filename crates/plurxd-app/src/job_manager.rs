@@ -10737,6 +10737,7 @@ impl JobManager {
             plan.tracks(),
             None,
             crate::subtitles::SparseTimeline::Raw,
+            crate::subtitles::SparseAttachments::Leave,
             Some(attested.observation.object_version.as_str()),
             crate::process_control::ChildWork::background("subtitle source extraction"),
             &stage,

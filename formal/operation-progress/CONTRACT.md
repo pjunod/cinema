@@ -510,3 +510,36 @@ file is followed except the trait above, and nothing more than one call away.
 
 No source, anchor, model, configuration or property changes. This is a change
 to the drift check, not review or execution evidence.
+
+## Held replicated entries — source review on 2026-12-27
+
+Row 27's transaction arm changes what a node does when its own storage
+refuses a committed entry: a full disk, an I/O error, no memory or a damaged
+file. It used to record the entry as applied and return the error to the
+leader's caller. It now restores the previous applied index, and the state
+machine runs the entry again until it is stored. A failure every node shares,
+such as a constraint, still advances the index and returns as before.
+
+**What stays the same.** The writer is still one serial loop. A held
+transaction has rolled back before it runs again, so one entry has one
+effect, and later entries wait behind it in log order. `publish_then_send`
+still publishes before it replies. The arm takes no application lock. The
+caller still leaves after the 3-second `STORE_TIMEOUT` with an ambiguous
+result; the write may land later than before, which `StoreApply` after a
+caller timeout already allows.
+
+**What the model does not cover.** **PRM-backend** assumes that store
+scheduling lets normal calls apply and return. A leader whose disk stays full
+does not meet that premise: it holds the entry, stays leader, and every
+replicated write times out until it has space or leadership moves. The model
+claims no progress there. Before this change such calls returned an error at
+once, and a follower or learner skipped the entry silently. The state
+machine's retry loop, the shutdown release and the rebuild of a damaged
+database are outside this package; the vendored `held_entry_contracts` tests
+exercise them.
+
+Row 27's pin is refreshed, and five dependency rows pin the helpers that
+decide whether an entry is held: `local_failure_kind`, `apply_error`,
+`note_local_failure`, `hold_entry_on_local_failure` and
+`RebuildFlag::condemn`. Model, configuration, property and fairness bytes are
+unchanged. This is source review, not TLC execution or qualification.
