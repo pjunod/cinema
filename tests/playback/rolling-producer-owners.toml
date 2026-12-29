@@ -3233,6 +3233,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # PR3095: +1 test-only RollingControlHandle::spawn_for_test, aborted by its test.
 # Viewer captions before unwatched work (#3164): http/subtitle_translation_tests.rs +1, test-only: the worker
 # runs beside the test, which cancels and joins it. The production lanes are joined futures, not tasks.
+# Series names of shared episodes: http/shared_library/tests.rs +1, test-only: the Source fixture's
+# task in the two-server series-name test.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 9
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
@@ -3370,7 +3372,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd-http/src/http/shared_artwork.rs" = 4
 # Fixture-only server for authorized finite and growing split child
 # requests.
-"crates/plurxd-http/src/http/shared_library/tests.rs" = 9
+"crates/plurxd-http/src/http/shared_library/tests.rs" = 10
 "crates/plurxd-http/src/http/shared_receiver_assets.rs" = 2
 "crates/plurxd-http/src/http/shared_receiver_control.rs" = 2
 "crates/plurxd-http/src/http/shared_receiver_direct.rs" = 1
@@ -5364,6 +5366,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # background lane, a sleep in the joined worker future that a wake or shutdown ends early; no timer task.
 # Test-only: http/subtitle_translation_tests.rs 2 -> 5 (one settle wait, one deadline and its 20 ms poll),
 # subtitle_translation/manager.rs 8 -> 9 (one deadline).
+# Series names of shared episodes: sharing/series_titles.rs +1, a bound on how long a reply waits
+# for the names; past it the reply goes without them. It owns no task, timer task or process.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5600,6 +5604,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/https/transport.rs" = 7
 "crates/plurxd-http/src/lib.rs" = 8
 "crates/plurxd-http/src/sharing.rs" = 26
+"crates/plurxd-http/src/sharing/series_titles.rs" = 1
 "crates/plurxd-http/src/sharing_connection_custody/daemon_tests.rs" = 1
 "crates/plurxd-http/src/sharing_diagnosis.rs" = 1
 "crates/plurxd-http/src/sharing_host.rs" = 4
@@ -8390,6 +8395,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 # runs its fixture on a std thread with an explicit 2 MiB stack, so that
 # RUST_MIN_STACK cannot hide a fixture that outgrew the default. The test joins
 # the thread; it starts no process and owns no producer.
+# Series names of shared episodes: http/shared_library/tests.rs +3, `.status()` reads in tests: two of
+# HTTP responses and one of the fixture's TLS state. No process launch, kill or wait.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 2
 "crates/plurx-core/src/process/bounded/pause.rs" = 1
@@ -8512,7 +8519,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd-http/src/http/scrub_previews/tests.rs" = 1
 "crates/plurxd-http/src/http/shared_artwork.rs" = 4
 "crates/plurxd-http/src/http/shared_library.rs" = 4
-"crates/plurxd-http/src/http/shared_library/tests.rs" = 33
+"crates/plurxd-http/src/http/shared_library/tests.rs" = 36
 "crates/plurxd-http/src/http/shared_playback.rs" = 2
 # S2 adds HTTP status reads; they do not launch processes.
 "crates/plurxd-http/src/http/shared_receiver_assets.rs" = 4
