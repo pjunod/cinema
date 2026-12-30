@@ -930,13 +930,15 @@ pub fn summarize_activity(observation: &JobOverviewObservation) -> ActivitySumma
 /// `title_qualification_continuation` is here because a title turn hands
 /// back under it only after storing its verdict or finding nothing due
 /// (`hand_back_code` in the title worker): the job waits for its own work.
+/// `artifact_delivery_failed` is a copy only that node can take and tries
+/// again by itself, so "waits for another node" would be untrue.
 macro_rules! transient_yield_sql {
     ($code:literal) => {
         concat!(
             "(", $code, " LIKE '%interrupted' OR ", $code, " LIKE '%preempted' OR ",
             $code, " LIKE '%busy' OR ", $code,
             " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
-            "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
+            "'awaiting_artifact_repair','artifact_delivery_failed','cache_maintenance','source_changed','source_attestation_timeout',",
             "'library_turn_limit','title_qualification_continuation'))"
         )
     };

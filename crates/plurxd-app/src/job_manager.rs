@@ -11184,8 +11184,9 @@ impl JobManager {
                             if !job.target_node_id.is_empty() {
                                 let now = clock_ms();
                                 self.settle_fragment_delivery(&fence, &job, "artifact_delivery_failed",
-                                    fragment_delivery::after_own_failure(job.created_at_ms, now),
-                                    now.saturating_add(retry_ms)).await;
+                                    fragment_delivery::after_own_failure(job.fence, job.created_at_ms, now),
+                                    // A node back after days away still gets over an hour.
+                                    now.saturating_add(fragment_delivery::OWN_FAILURE_POLL_MS)).await;
                                 return false;
                             }
                             false

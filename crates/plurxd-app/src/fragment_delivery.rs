@@ -8,9 +8,11 @@ const REPAIR_POLL_MS: i64 = 30_000;
 /// While no repair can be asked for: a holder may still come back.
 const HOLDER_POLL_MS: i64 = 5 * 60_000;
 
-/// While this node itself cannot take a copy, such as on a full disk. Long
-/// enough that repeated downloads of the same copy stay small.
-const OWN_FAILURE_POLL_MS: i64 = 15 * 60_000;
+/// While this node itself cannot take a copy. A busy moment clears within the
+/// first short waits; a full disk soon reaches the longest one, which keeps
+/// repeated downloads of the same copy few.
+const OWN_FAILURE_FIRST_POLL_MS: i64 = 5_000;
+pub(super) const OWN_FAILURE_POLL_MS: i64 = 15 * 60_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AfterRepair {
@@ -71,15 +73,18 @@ pub(super) fn after_repair(
 }
 
 /// This node could not take a copy that may well exist. Five charged attempts
-/// pass in under two minutes, less than a full disk takes to clear.
-pub(super) fn after_own_failure(queued_ms: i64, now_ms: i64) -> AfterRepair {
+/// pass in under two minutes, less than a full disk takes to clear. `claims`
+/// counts every run of this delivery, so each wait is twice the last.
+pub(super) fn after_own_failure(claims: i64, queued_ms: i64, now_ms: i64) -> AfterRepair {
     if now_ms.saturating_sub(queued_ms) >= FRAGMENT_DELIVERY_HOLD_MS {
         return AfterRepair::Charge {
             code: "artifact_delivery_failed",
         };
     }
+    let doublings = claims.saturating_sub(1).clamp(0, 8);
+    let wait_ms = (OWN_FAILURE_FIRST_POLL_MS << doublings).min(OWN_FAILURE_POLL_MS);
     AfterRepair::Wait {
-        until_ms: now_ms.saturating_add(OWN_FAILURE_POLL_MS),
+        until_ms: now_ms.saturating_add(wait_ms),
     }
 }
 
@@ -172,14 +177,24 @@ mod tests {
 
     #[test]
     fn a_receiver_that_cannot_store_a_copy_waits_but_not_for_ever() {
+        for (claims, wait_ms) in [
+            (0, 5_000),
+            (1, 5_000),
+            (2, 10_000),
+            (8, 640_000),
+            (9, OWN_FAILURE_POLL_MS),
+            (i64::MAX, OWN_FAILURE_POLL_MS),
+        ] {
+            assert_eq!(
+                after_own_failure(claims, 1_000, 2_000),
+                AfterRepair::Wait {
+                    until_ms: 2_000 + wait_ms
+                },
+                "claim {claims}"
+            );
+        }
         assert_eq!(
-            after_own_failure(1_000, 2_000),
-            AfterRepair::Wait {
-                until_ms: 2_000 + OWN_FAILURE_POLL_MS
-            }
-        );
-        assert_eq!(
-            after_own_failure(1_000, 1_000 + FRAGMENT_DELIVERY_HOLD_MS),
+            after_own_failure(1, 1_000, 1_000 + FRAGMENT_DELIVERY_HOLD_MS),
             AfterRepair::Charge {
                 code: "artifact_delivery_failed"
             }

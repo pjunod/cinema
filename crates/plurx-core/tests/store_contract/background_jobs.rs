@@ -3238,7 +3238,8 @@ async fn a_hand_back_waiting_for_a_holder_names_the_holder_it_waits_for() {
 
 /// A title turn's settled hand-back is no refusal: the node stored its
 /// verdict (or had none due) and the job waits for its own work, however
-/// often one node repeats it. A deferral under another code twice in a row
+/// often one node repeats it. Nor is a delivery that its own node could not
+/// store yet. A deferral under another code twice in a row
 /// on one node is still shown as turned down.
 #[tokio::test]
 async fn a_settled_title_hand_back_is_not_shown_as_turned_down() {
@@ -3257,6 +3258,7 @@ async fn a_settled_title_hand_back_is_not_shown_as_turned_down() {
         let mut now_ms = 2_000_i64;
         for (code, blocked) in [
             ("title_qualification_continuation", None),
+            ("artifact_delivery_failed", None),
             ("m7_retry_pending", Some("m7_retry_pending")),
             ("fel_qualification_failed", Some("fel_qualification_failed")),
             (
