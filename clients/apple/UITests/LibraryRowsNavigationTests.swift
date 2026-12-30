@@ -238,8 +238,9 @@ final class LibraryRowsNavigationTests: XCTestCase {
 
         // In landscape an iPad shows the whole alphabet at once.
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "A phone scrolls its letters")
+        // A failure stops the test without running its defers.
+        addTeardownBlock { @MainActor in XCUIDevice.shared.orientation = .portrait }
         XCUIDevice.shared.orientation = .landscapeLeft
-        defer { XCUIDevice.shared.orientation = .portrait }
         let whole = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in last.exists && last.isHittable }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [whole], timeout: 10), .completed, app.debugDescription)
         for letter in ["T", "C", "W"] {
