@@ -2,6 +2,27 @@ import SwiftUI
 import XCTest
 @testable import plurx
 
+/// The server as the channel editor sees it: one that only counts deletions.
+private final class ChannelHTTP: URLProtocol {
+    static let lock = NSLock()
+    static var deletions: [String] = []
+    static var session: URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ChannelHTTP.self]
+        return URLSession(configuration: configuration)
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let deletes = request.httpMethod == "DELETE"
+        if deletes { Self.lock.withLock { Self.deletions.append(request.url!.lastPathComponent) } }
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: deletes ? 204 : 404, httpVersion: nil, headerFields: [:])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data())
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 /// What Encore's Channels says and asks for, apart from any screen.
 @MainActor
 final class EncoreChannelsTests: XCTestCase {
@@ -143,6 +164,99 @@ final class EncoreChannelsTests: XCTestCase {
         await schedule.returnToNow(now, ids: ["harbor"])
         XCTAssertEqual(schedule.start, first)
         XCTAssertTrue(schedule.followsNow)
+    }
+
+    /// Two reads of the same hours, with the schedule rebuilt between them,
+    /// answered the wrong way round.
+    func testAnAnswerOvertakenByALaterReadChangesNothing() async {
+        let now = Int(start / 1_000), schedule = EncoreChannelsSchedule(now: now), first = LiveTvGridMetrics.window(now: now).start
+        var open: [CheckedContinuation<[LibraryChannelProgramme], Never>] = []
+        schedule.connect { _, _, _ in await withCheckedContinuation { open.append($0) } }
+        let older = Task { await schedule.page(by: 1, now: now, ids: ["harbor"]) }
+        for _ in 0..<100 where open.count < 1 { await Task.yield() }
+        let newer = Task { await schedule.page(by: 1, now: now, ids: ["harbor"]) }
+        for _ in 0..<100 where open.count < 2 { await Task.yield() }
+        XCTAssertEqual(open.count, 2)
+        open[1].resume(returning: [programme("Rebuilt", item: 2, minutes: 60, from: 200)])
+        await newer.value
+        open[0].resume(returning: [programme("Old", item: 1, minutes: 60, from: 200)])
+        await older.value
+        XCTAssertEqual(schedule.programmes.map(\.title), ["Rebuilt"])
+        XCTAssertEqual(schedule.start, first + EncoreChannelsSchedule.spanSeconds)
+    }
+
+    // MARK: Changing channel in full screen
+
+    /// The waits of a channel change, ended by the test.
+    @MainActor private final class Waits {
+        private var parked: [(UInt64, CheckedContinuation<Void, Error>)] = []
+        var lengths: [UInt64] { parked.map(\.0) }
+        func wait(_ length: UInt64) async throws {
+            try await withCheckedThrowingContinuation { parked.append((length, $0)) }
+            try Task.checkCancellation()
+        }
+        func end() { let all = parked; parked = []; all.forEach { $0.1.resume() } }
+    }
+
+    func testAChannelChosenByNameReplacesAStepThatIsWaiting() async {
+        let waits = Waits(), change = EncoreChannelChange(pause: waits.wait)
+        var joined: [String] = []
+        let join: (LibraryChannel) async -> Void = { joined.append($0.id) }
+        change.step(to: channel(id: "b"), playing: "a", join: join)
+        change.step(to: channel(id: "c"), playing: "a", join: join)
+        await settle()
+        XCTAssertEqual(change.target?.id, "c")
+        change.select(channel(id: "d"), playing: "a", join: join)
+        await settle()
+        waits.end()
+        await settle()
+        XCTAssertEqual(joined, ["d"], "neither step starts")
+        XCTAssertEqual(change.target?.id, nil, "its name goes a while after it is asked for")
+    }
+
+    func testAHeldStepStartsOnlyTheChannelItStopsOn() async {
+        let waits = Waits(), change = EncoreChannelChange(pause: waits.wait)
+        var joined: [String] = []
+        for id in ["b", "c", "d"] { change.step(to: channel(id: id), playing: "a") { joined.append($0.id) } }
+        await settle()
+        waits.end()
+        await settle()
+        XCTAssertEqual(joined, ["d"])
+        XCTAssertEqual(change.target?.id, "d", "named until its picture is up")
+        waits.end()
+        await settle()
+        XCTAssertNil(change.target)
+    }
+
+    func testBackOnWhatIsPlayingAWaitingStepIsDroppedAndNothingStarts() async {
+        let waits = Waits(), change = EncoreChannelChange(pause: waits.wait)
+        var joined: [String] = []
+        let join: (LibraryChannel) async -> Void = { joined.append($0.id) }
+        for back in [{ change.step(to: self.channel(id: "a"), playing: "a", join: join) }, { change.select(self.channel(id: "a"), playing: "a", join: join) }] {
+            change.step(to: channel(id: "b"), playing: "a", join: join)
+            await settle()
+            XCTAssertTrue(change.waits(playing: "a"))
+            back()
+            XCTAssertNil(change.target)
+            XCTAssertFalse(change.waits(playing: "a"))
+            waits.end()
+            await settle()
+        }
+        XCTAssertEqual(joined, [])
+    }
+
+    func testTheControlsAreThePicturesAgainAsSoonAsTheChannelChosenPlays() async {
+        let change = EncoreChannelChange(pause: Waits().wait)
+        var joined: [String] = []
+        // Another is being joined, so the first is a change back.
+        change.select(channel(id: "a"), playing: nil) { joined.append($0.id) }
+        await settle()
+        XCTAssertEqual(joined, ["a"])
+        XCTAssertTrue(change.waits(playing: nil))
+        XCTAssertNotNil(change.target, "still named for a moment")
+        XCTAssertFalse(change.waits(playing: "a"))
+        XCTAssertFalse(EncoreChannelControl.row(nil, changing: true).contains(.fromStart))
+        XCTAssertTrue(EncoreChannelControl.row(nil, changing: true).contains(.playPause), "it keeps its place, and focus")
     }
 
     func testARebuiltScheduleReplacesTheOldOneOnlyWhereTheyOverlap() {
@@ -377,4 +491,57 @@ final class EncoreChannelsTests: XCTestCase {
         XCTAssertEqual(Set(alert.actions.compactMap(\.title)), ["Delete channel", "Keep"])
         XCTAssertEqual(deleted, 0)
     }
+
+    #if os(iOS)
+    /// The editor itself on its last step, where its delete button has just asked.
+    private func editorAsking(_ channel: LibraryChannel) throws -> UIWindow {
+        let model = AppModel(startServices: false, makeAPI: { _ in PlurxAPI(origin: "https://b.test", testTransport: ChannelHTTP.session) })
+        let view = NavigationStack { LibraryChannelEditor(channel: channel, seed: nil, step: 2, confirmingDelete: true) {} }
+            .environment(\.encoreLayout, true).environmentObject(model)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.windowLevel = .alert + 1
+        window.rootViewController = UIHostingController(rootView: view)
+        window.makeKeyAndVisible()
+        return window
+    }
+
+    private func answer(_ title: String, in window: UIWindow) async throws {
+        func alert() -> UIAlertController? {
+            var top = window.rootViewController
+            while let next = top?.presentedViewController { top = next }
+            return top as? UIAlertController
+        }
+        for _ in 0..<200 where alert() == nil { try await Task.sleep(for: .milliseconds(50)) }
+        let asked = try XCTUnwrap(alert(), "the editor asks")
+        let action = try XCTUnwrap(asked.actions.first { $0.title == title })
+        // What a tap on the action does: the alert goes, and then the action runs.
+        let choose = NSSelectorFromString("_dismissWithAction:")
+        XCTAssertTrue(asked.responds(to: choose))
+        asked.perform(choose, with: action)
+        for _ in 0..<200 where alert() != nil { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertNil(alert(), title)
+        try await Task.sleep(for: .milliseconds(300))
+    }
+
+    func testTheEditorDeletesOnceAndOnlyWhenAnswered() async throws {
+        Session.shared.setCredentials(origin: "https://b.test", token: "viewer")
+        defer { Session.shared.setCredentials(origin: "", token: nil) }
+        ChannelHTTP.lock.withLock { ChannelHTTP.deletions = [] }
+        func deleted() -> [String] { ChannelHTTP.lock.withLock { ChannelHTTP.deletions } }
+
+        let kept = try editorAsking(channel(id: "kept"))
+        defer { kept.isHidden = true }
+        try await answer("Keep", in: kept)
+        XCTAssertEqual(deleted(), [])
+
+        let gone = try editorAsking(channel(id: "gone"))
+        defer { gone.isHidden = true }
+        XCTAssertEqual(deleted(), [], "asked, not yet answered")
+        try await answer("Delete channel", in: gone)
+        for _ in 0..<100 where deleted().isEmpty { try await Task.sleep(for: .milliseconds(50)) }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(deleted(), ["gone"])
+    }
+    #endif
 }

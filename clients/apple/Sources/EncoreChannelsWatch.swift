@@ -63,11 +63,76 @@ final class EncoreChannelsSchedule: ObservableObject {
     private func show(_ target: Int, follows: Bool, ids: [String]) async {
         turn &+= 1
         let mine = turn
-        if let read, !ids.isEmpty,
-           let fresh = try? await read(ids, Int64(target) * 1_000, Int64(target + Self.spanSeconds) * 1_000) { merge(fresh) }
+        var fresh: [LibraryChannelProgramme] = []
+        if let read, !ids.isEmpty {
+            fresh = (try? await read(ids, Int64(target) * 1_000, Int64(target + Self.spanSeconds) * 1_000)) ?? []
+        }
+        // An answer that a later read has overtaken may be from an older schedule.
         guard mine == turn else { return }
+        merge(fresh)
         followsNow = follows
         if start != target { start = target }
+    }
+}
+
+/// The channel full screen is changing to, named until its picture is up. Every
+/// way of changing channel there goes through it, so the last one chosen is the
+/// one that starts.
+@MainActor
+final class EncoreChannelChange: ObservableObject {
+    @Published private(set) var target: LibraryChannel?
+    private var waiting: Task<Void, Never>?
+    private var turn = 0
+    private let pause: (UInt64) async throws -> Void
+
+    init(pause: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }) { self.pause = pause }
+
+    /// Whether the picture is still another channel's. [playing] is the channel
+    /// on screen, or nothing while one is being joined.
+    func waits(playing: String?) -> Bool { target.map { $0.id != playing } ?? false }
+
+    /// Names each channel as it is passed and joins the one the viewer stops on.
+    /// Back on the one that is playing, nothing starts.
+    func step(to channel: LibraryChannel, playing: String?, join: @escaping (LibraryChannel) async -> Void) {
+        if channel.id == playing { return stay() }
+        let mine = begin(channel)
+        waiting = Task {
+            do { try await pause(UInt64(LiveTvInputRouting.channelCoalesceMilliseconds) * 1_000_000) } catch { return }
+            guard mine == turn else { return }
+            start(channel, turn: mine, join: join)
+        }
+    }
+
+    /// A channel chosen by name starts now, in place of a step still waiting.
+    func select(_ channel: LibraryChannel, playing: String?, join: @escaping (LibraryChannel) async -> Void) {
+        if channel.id == playing { return stay() }
+        start(channel, turn: begin(channel), join: join)
+    }
+
+    private func stay() {
+        turn &+= 1
+        waiting?.cancel()
+        target = nil
+    }
+
+    /// Full screen has closed. A join already asked for goes on.
+    func leave() { waiting?.cancel() }
+
+    private func begin(_ channel: LibraryChannel) -> Int {
+        turn &+= 1
+        waiting?.cancel()
+        target = channel
+        return turn
+    }
+
+    private func start(_ channel: LibraryChannel, turn mine: Int, join: @escaping (LibraryChannel) async -> Void) {
+        Task {
+            guard mine == turn else { return }
+            await join(channel)
+            guard mine == turn else { return }
+            try? await pause(2_500_000_000)
+            if mine == turn { target = nil }
+        }
     }
 }
 
@@ -76,8 +141,9 @@ final class EncoreChannelsSchedule: ObservableObject {
 enum EncoreChannelControl: String, CaseIterable, Hashable {
     case playPause, fromStart, guide, channels, more
 
-    static func row(_ capabilities: LibraryChannelCapabilities?) -> [EncoreChannelControl] {
-        allCases.filter { $0 != .fromStart || capabilities?.watchFromStart != false }
+    /// Nothing can be watched from the start while the channel is changing.
+    static func row(_ capabilities: LibraryChannelCapabilities?, changing: Bool = false) -> [EncoreChannelControl] {
+        allCases.filter { $0 != .fromStart || (!changing && capabilities?.watchFromStart != false) }
     }
 }
 
@@ -388,13 +454,12 @@ struct EncoreChannelFullScreen: View {
     /// once the row has had focus.
     @State private var rowEntered = false
     @State private var generation = 0
-    /// The channel the viewer is changing to, named until its picture is up.
-    @State private var changingTo: LibraryChannel?
-    @State private var change: Task<Void, Never>?
+    @StateObject private var change = EncoreChannelChange()
     @State private var afterPanel: (() -> Void)?
     private let tick = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
     private var failure: EncoreChannelsState.Failure? { state.failure(controller: controller) }
+    private var changingTo: LibraryChannel? { change.target }
     private var channel: LibraryChannel? {
         let id = changingTo?.id ?? controller.watching?.id ?? state.heldChannelId
         return controller.channels.first { $0.id == id } ?? controller.watching
@@ -445,7 +510,7 @@ struct EncoreChannelFullScreen: View {
             }) { controlsVisible = false }
         }
         .task(id: programme?.itemId) { await state.titles.hold(programme) }
-        .onDisappear { change?.cancel() }
+        .onDisappear { change.leave() }
     }
 
     // MARK: The controls
@@ -512,10 +577,10 @@ struct EncoreChannelFullScreen: View {
     }
 
     private func buttons(_ focus: FocusState<Focus?>.Binding) -> some View {
-        let row = EncoreChannelControl.row(controller.resolved?.capabilities)
+        let row = EncoreChannelControl.row(controller.resolved?.capabilities, changing: changing)
         return HStack(spacing: 20) {
             ForEach(row, id: \.self) { control in
-                Button { press(control) } label: { label(control) }
+                Button { press(control) } label: { label(control).opacity(control == .playPause && changing ? 0.4 : 1) }
                     .focused(focus, equals: .control(control))
                     .modifier(controlInput(control, row: row, focus: focus))
                     .accessibilityIdentifier("channel-player-" + Self.identifier(control))
@@ -547,7 +612,7 @@ struct EncoreChannelFullScreen: View {
     private func press(_ control: EncoreChannelControl) {
         generation &+= 1
         switch control {
-        case .playPause: Task { await controller.togglePause() }
+        case .playPause: togglePause()
         case .fromStart: if let programme, let channel { play(programme, channel) }
         case .guide: openGuide()
         case .channels: state.showing = .onNow; close()
@@ -592,7 +657,7 @@ struct EncoreChannelFullScreen: View {
         case .toggleChrome: controlsVisible.toggle()
         case .closePanel: closeGuide()
         case .returnBrowser: close()
-        case .togglePlay: Task { await controller.togglePause() }
+        case .togglePlay: togglePause()
         default: return false
         }
         return true
@@ -600,29 +665,25 @@ struct EncoreChannelFullScreen: View {
 
     // MARK: Changing channel
 
-    /// Names each channel as it is passed and joins the one the viewer stops on.
     private func step(_ delta: Int) {
         guard let target = EncoreChannelInput.channel(from: channel?.id, by: delta, among: state.shown(controller.channels),
                                                       programmes: controller.programmes, nowMs: now) else { return }
-        changingTo = target
         state.heldChannelId = target.id
-        change?.cancel()
-        change = Task {
-            do { try await Task.sleep(nanoseconds: UInt64(LiveTvInputRouting.channelCoalesceMilliseconds) * 1_000_000) } catch { return }
-            join(target)
-        }
+        change.step(to: target, playing: playing, join: watch)
     }
 
     private func join(_ target: LibraryChannel) {
-        changingTo = target
         state.heldChannelId = target.id
-        Task {
-            await state.watch(target, controller: controller)
-            guard changingTo?.id == target.id else { return }
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            if changingTo?.id == target.id { changingTo = nil }
-        }
+        change.select(target, playing: playing, join: watch)
     }
+
+    private var playing: String? { controller.busy ? nil : controller.watching?.id }
+    private var changing: Bool { change.waits(playing: playing) }
+
+    /// Pause is about the picture, which while the channel changes is another's.
+    private func togglePause() { if !changing { Task { await controller.togglePause() } } }
+
+    private func watch(_ target: LibraryChannel) async { await state.watch(target, controller: controller) }
 
     private var banner: some View {
         ZStack(alignment: .bottomLeading) {
@@ -667,7 +728,7 @@ struct EncoreChannelFullScreen: View {
                                         join: { channel in
                                             closeGuide()
                                             requested = .control(.playPause)
-                                            if controller.watching?.id != channel.id { join(channel) }
+                                            join(channel)
                                         },
                                         openLater: { state.open(.later($0), navigation: navigation) }, onTop: { guideRequest &+= 1 })
                 }
@@ -697,7 +758,7 @@ struct EncoreChannelFullScreen: View {
     // MARK: Panels
 
     @ViewBuilder private var panel: some View {
-        EncoreChannelsPanel(state: state, controller: controller, nowMs: now, fullscreen: true, after: { afterPanel = $0 },
+        EncoreChannelsPanel(state: state, controller: controller, nowMs: now, fullscreen: true, changingTo: changingTo, after: { afterPanel = $0 },
                             play: play, watch: { channel in closeGuide(); requested = .control(.playPause); join(channel) },
                             openTitle: openTitle, stop: close, report: report)
     }
@@ -729,6 +790,8 @@ struct EncoreChannelsPanel: View {
     @ObservedObject var controller: LibraryChannelPlayerController
     let nowMs: Int64
     let fullscreen: Bool
+    /// The channel full screen names while it changes, which is then what Favorite is about.
+    var changingTo: LibraryChannel?
     /// Runs once the panel has gone: a player or a page cannot open under it.
     let after: (@escaping () -> Void) -> Void
     let play: (LibraryChannelProgramme, LibraryChannel) -> Void
@@ -754,12 +817,12 @@ struct EncoreChannelsPanel: View {
         var choices: [RemoteChoice] = []
         if let watching = controller.watching {
             let section = "This channel"
-            if fullscreen, let channel = controller.channels.first(where: { $0.id == watching.id }) {
+            if fullscreen, let channel = controller.channels.first(where: { $0.id == (changingTo ?? watching).id }) {
                 choices.append(RemoteChoice(id: "favorite", label: "Favorite", selected: false, section: section, value: channel.favourite ? "On" : "Off") {
                     Task { await controller.setFavourite(channel) }
                 })
             }
-            if let itemId = controller.resolved?.itemId {
+            if (changingTo ?? watching).id == watching.id, let itemId = controller.resolved?.itemId {
                 let name = state.titles[itemId]?.name ?? controller.title ?? "this title"
                 choices.append(RemoteChoice(id: "open", label: "Open \(name)", selected: false, section: section) { after { openTitle(itemId) } })
             }
