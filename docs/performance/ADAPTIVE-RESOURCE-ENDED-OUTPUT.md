@@ -123,6 +123,14 @@ What these checks do not prove:
   kernel started keeps its whole charge. Finished output of such a daemon is
   removed. Its encode had ended, and the installation lock shows that the daemon
   had too.
+- An output directory that this daemon does not find says nothing about its job,
+  so the boot ID alone then frees the producer slot. A rendition root on a tmpfs
+  needs this after a real reboot. If the old ID was made up and this daemon does
+  not have the rendition path mounted, a job that still runs loses its charge.
+  The same holds for a job without a recorded output plan.
+- A start that removes every file after a reboot and ends before it removes the
+  directory leaves one that looks new. The job then keeps its whole charge until
+  the next reboot.
 - They compare with this kernel only. A data directory shared with a daemon on
   another kernel is not supported. That is a virtual machine, or a sandbox with
   its own kernel such as gVisor or Kata. Its daemon has another boot ID, and an
