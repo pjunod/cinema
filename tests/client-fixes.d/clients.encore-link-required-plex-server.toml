@@ -1,0 +1,8 @@
+# Encore drew a Plex server that waits for an account link as offline.
+[[fixes]]
+id = "clients.encore-link-required-plex-server"
+commits = ["8df075bd8e290d45e5535c153e6d95f6004325ef"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SharedFeeds.kt"
+source_anchor = "known[source] = if (linkRequired) shelves + linkShelf(source, assigned) else shelves"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/EncoreSharedLibrariesTest.kt"
+test_anchor = "fun aServerThatWaitsForAPlexAccountSaysToLinkOne()"
