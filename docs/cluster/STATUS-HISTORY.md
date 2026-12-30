@@ -11,6 +11,14 @@ describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
 
+## 2026-12-28 · A leader with a full disk hands over
+
+- **2026-12-28 · A leader with a full disk hands over:** Claude (E-A7EC4CC907). A leader that cannot store a committed entry passes leadership to a healthy voter after 5 s, and entries behind it wait on disk instead of in memory. Landed 2026-12-29 in noirr/plurx#3174; nothing left to do. See [UNSTORABLE-ENTRIES.md](../cluster/UNSTORABLE-ENTRIES.md).
+
+## 2026-11-18 · Settings → Cluster rebuilt
+
+- **2026-11-18 · Settings → Cluster rebuilt:** owner Claude, branch `claude/cluster-settings-layout`. Status strip, alert slot, nodes table with per-node drawers, one settings list with advisory readiness chips, ledger, Maintenance, Backup, log; no folds or tabs. PR #1798. ([operator docs](../OPERATIONS.md))
+
 ## 2026-11-02 · Library worker driver; async Store refinement proof parked
 
 - **2026-11-02 · Library worker driver; async Store refinement proof parked:** [parked proof ledger](ASYNC-STORE-REFINEMENT-STATUS.md). Owner Claude (claude-opus-5-5, session 01BCWL9x). Library workers now run through one shared driver, so ready work beats pressure ticks while queue and domain loss keep priority; carved from PR #1263 without its proof machinery. The exhaustive refinement proof is parked: its state space did not close in an offline census (about 5M products per context and still growing), far beyond what paged sessions can qualify. The proof work is preserved under tag `archive/async-store-refinement-2026-11-02` and a bundle on #1263; restarting needs a reduced model first.
