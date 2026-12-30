@@ -147,10 +147,21 @@ fn subtitle_indicator(states: &[(i64, &str)], preferred: Option<i64>) -> &'stati
     }
 }
 
+// The history is newest first across owners and delivery recipes. Retiring a
+// node can update its cancellation after another worker has taken the file.
+// Keep history order within each class, including when only past work remains.
+// A request waiting on a silent member still counts as waiting, so it shows
+// ahead of a newer failure until that node returns or is removed.
 fn analysis_fact(history: &Value, component: &str, fallback: Value) -> Value {
-    let row = history["analysis"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|r| r["component"] == component));
+    let row = history["analysis"].as_array().and_then(|rows| {
+        rows.iter()
+            .filter(|row| row["component"] == component)
+            .min_by_key(|row| match row["state"].as_str() {
+                Some("running") => 0,
+                Some("queued" | "submitted") => 1,
+                _ => 2,
+            })
+    });
     let Some(row) = row else {
         return fallback;
     };
@@ -602,6 +613,42 @@ mod tests {
         rows[0].source_mtime += 1;
         assert_eq!(track_state(&file, &track, &rows, Some(&digest)), "pending");
     }
+    #[test]
+    fn preparation_follows_live_index_work_across_owner_changes() {
+        let fallback = fact("pending", "No index");
+        let retired = json!({"component":"fragment_index", "state":"cancelled",
+            "error":"node_removed", "updated_at_ms":30});
+        let submitted = json!({"component":"fragment_index", "state":"submitted",
+            "error":null, "updated_at_ms":10});
+        let running = json!({"component":"fragment_index", "state":"running",
+            "error":null, "updated_at_ms":5});
+        let other = json!({"component":"subtitle_source", "state":"running"});
+        let playback = |rows: Value| {
+            analysis_fact(
+                &json!({"analysis":rows}),
+                "fragment_index",
+                fallback.clone(),
+            )
+        };
+        let waiting = playback(json!([other, retired, submitted]));
+        assert_eq!(waiting["state"], "queued");
+        assert!(waiting["error"].is_null());
+        assert_eq!(waiting["updated_at_ms"], 10);
+        assert_eq!(
+            playback(json!([retired, submitted, running]))["state"],
+            "running"
+        );
+        assert_eq!(playback(json!([retired]))["state"], "cancelled");
+
+        // Equal ranks keep the newest row, for live and for past work.
+        let queued = json!({"component":"fragment_index", "state":"queued",
+            "error":null, "updated_at_ms":20});
+        assert_eq!(playback(json!([queued, submitted]))["updated_at_ms"], 20);
+        let failed = json!({"component":"fragment_index", "state":"failed",
+            "error":"copy_target_exceeded", "updated_at_ms":40});
+        assert_eq!(playback(json!([failed, retired]))["state"], "failed");
+    }
+
     #[test]
     fn completed_or_absent_analysis_is_not_active_work() {
         for history in [

@@ -41,11 +41,27 @@ fn seconds(ms: i64) -> String {
     format!("{}.{:03}", ms / 1_000, ms % 1_000)
 }
 
+/// Resample to 16 kHz from film sample `begin` on: silence before the first
+/// sample and in gaps, drops for overlaps, never retimed speech. The input must
+/// be in a 1/16000 time base (`asettb`); the output keeps film time.
+///
+/// The resampler runs with `begin` as zero. FFmpeg reads a non-zero `first_pts`
+/// at the wrong rate when the input is not at 16 kHz: from 48 kHz it starts at a
+/// third of the asked position and fills the rest with silence. That was
+/// gigabytes per window, and with eight channels no TrueHD window past 17.5
+/// minutes ever came out. Zero is zero at any rate.
+pub(crate) fn resample_from(begin: i64) -> String {
+    format!(
+        "asetpts=PTS-({begin}),aresample=16000:async=1:first_pts=0:min_comp=0:min_hard_comp=0:max_soft_comp=0,asetpts=PTS+({begin})"
+    )
+}
+
 fn filter(window: AudioWindow) -> String {
     let begin = window.from_ms * (SAMPLE_RATE / 1_000);
     let end = begin + window.duration_ms * (SAMPLE_RATE / 1_000);
     format!(
-        "aresample=16000:async=1:first_pts={begin}:min_comp=0:min_hard_comp=0:max_soft_comp=0,atrim=start_pts={begin}:end_pts={end},asetpts=PTS-STARTPTS"
+        "asettb=1/16000,{},atrim=start_pts={begin}:end_pts={end},asetpts=PTS-STARTPTS",
+        resample_from(begin)
     )
 }
 
@@ -174,9 +190,62 @@ pub async fn decode(
     Ok(wav(&pcm))
 }
 
+/// Eight channels in 40-sample frames, as Dolby TrueHD decodes, from 1,073 s of
+/// a film on: a tone in the second half of each second, silence in the first.
+/// An input for the window tests, so that they need no long file.
+#[cfg(test)]
+pub(crate) const LATE_SURROUND: &str = "aevalsrc=gte(mod(t\\,1)\\,0.5)*0.5*sin(880*PI*t):s=48000:d=44,aformat=sample_fmts=s32:channel_layouts=7.1,asetnsamples=40,asetpts=PTS+1073*48000";
+
+/// A window of [`LATE_SURROUND`] from a whole second on is in place.
+#[cfg(test)]
+pub(crate) fn assert_late_surround(pcm: &[u8], seconds: usize) {
+    assert_eq!(pcm.len(), seconds * 32_000);
+    for (second, half) in pcm.chunks(16_000).enumerate() {
+        let peak = |bytes: &[u8]| {
+            bytes
+                .chunks_exact(2)
+                .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
+                .max()
+                .expect("samples")
+        };
+        // Clear of the resampler's ringing at each edge.
+        let middle = peak(&half[200..half.len() - 200]);
+        if second % 2 == 0 {
+            assert!(middle < 20, "half second {second} is silent: {middle}");
+        } else {
+            assert!(middle > 200, "half second {second} is heard: {middle}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_late_eight_channel_window_is_heard_where_it_was_asked_for() {
+        let window = AudioWindow {
+            audio_index: 0,
+            from_ms: 1_075_000,
+            duration_ms: 30_000,
+        };
+        let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
+        command
+            .args(["-nostdin", "-v", "error", "-copyts", "-threads", "1"])
+            .args(["-filter_threads", "1", "-f", "lavfi", "-i", LATE_SURROUND])
+            .args(["-af", &filter(window), "-ac", "1", "-ar", "16000"])
+            .args(["-c:a", "pcm_s16le", "-t", "30", "-f", "s16le", "pipe:1"]);
+        let output = plurx_core::process::bounded::output_command(
+            &mut command,
+            Duration::from_secs(60),
+            1_000_000,
+            plurx_core::process::ChildWork::background("late window fixture"),
+        )
+        .await
+        .expect("the window ends");
+        assert!(output.status.success());
+        assert_late_surround(&output.stdout, 30);
+    }
 
     const WINDOW: AudioWindow = AudioWindow {
         audio_index: 1,
@@ -195,9 +264,7 @@ mod tests {
         assert_eq!(after("-ss"), "88.500");
         assert_eq!(after("-map"), "0:a:1");
         assert_eq!(after("-t"), "30.000");
-        assert!(
-            after("-af").contains("first_pts=1448000:min_comp=0:min_hard_comp=0:max_soft_comp=0,")
-        );
+        assert!(after("-af").contains("asetpts=PTS-(1448000),aresample=16000:async=1:first_pts=0:"));
         assert!(after("-af").contains("atrim=start_pts=1448000:end_pts=1928000,"));
         let start = arguments(
             AudioWindow {

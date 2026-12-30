@@ -817,6 +817,74 @@ async fn rolling_split_reproduces_issued_children_in_a_new_sequence_epoch() {
     assert!(!refused.path().join("index.m3u8").exists());
 }
 
+/// A server upgraded to the shared picture constraints must still take over a
+/// Dolby Vision session whose viewer opened the earlier initialization.
+#[cfg(test)]
+#[tokio::test]
+async fn native_split_takeover_keeps_the_init_issued_before_shared_constraints() {
+    use sha2::Digest;
+
+    let (mut init, opening) = rolling_profile81_opening();
+    let config = init
+        .bytes
+        .windows(4)
+        .position(|kind| kind == b"hvcC")
+        .expect("fixture hvcC")
+        + 4;
+    // A UHD copy also declares non-packed pictures.
+    init.bytes[config + 6] = 0xb0;
+    let current = NativeSplitAuthor::new(init.clone()).expect("current author");
+    let audio = hex::encode(sha2::Sha256::digest(&current.audio_init().bytes));
+    let earlier = fmp4::video_splice::SpliceVideoFormat::with_ordinary_constraints(
+        current.ordinary_video_init(),
+        48_000,
+    )
+    .expect("earlier format");
+    assert_ne!(
+        earlier.init().bytes,
+        current.video_format().init().bytes,
+        "the fixture must declare the constraint the shared init drops"
+    );
+    let layout_of = |bytes: &[u8]| RollingHlsLayout::SplitV1 {
+        video: hex::encode(sha2::Sha256::digest(bytes)),
+        audio: audio.clone(),
+        audio_index: 2,
+    };
+
+    for issued in [&earlier.init().bytes, &current.video_format().init().bytes] {
+        let layout = layout_of(issued);
+        let root = crate::test_tempdir().expect("next owner directory");
+        let inventory = std::sync::Arc::new(
+            NativeSplitInventory::with_budget(0, u64::MAX)
+                .with_audio_index(Some(2))
+                .with_expected_layout(Some(layout.clone())),
+        );
+        let mut writer = SessionDir::new(root.path().to_owned(), 0, 16, None);
+        writer.split_inventory = Some(std::sync::Arc::clone(&inventory));
+        writer.write_init(&init).await.expect("issued init");
+        writer.write_segment(&opening).await.expect("issued media");
+        assert_eq!(
+            &tokio::fs::read(root.path().join("init.mp4"))
+                .await
+                .expect("published init"),
+            issued,
+        );
+        assert_eq!(
+            inventory.seal_for_activation().expect("same layout"),
+            Some(layout)
+        );
+    }
+
+    let refused = crate::test_tempdir().expect("mismatched owner directory");
+    let mut writer = SessionDir::new(refused.path().to_owned(), 0, 16, None);
+    writer.split_inventory = Some(std::sync::Arc::new(
+        NativeSplitInventory::with_budget(0, u64::MAX)
+            .with_audio_index(Some(2))
+            .with_expected_layout(Some(layout_of(b"another init"))),
+    ));
+    assert!(writer.write_init(&init).await.is_err());
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
 async fn native_fel_exact_successor_wakes_flow_before_render_finishes() {
@@ -2605,12 +2673,15 @@ impl SessionDir {
                 .flatten();
             let author = in_band_author.map_or_else(
                 || {
-                    RollingSplitAuthor::new(
+                    RollingSplitAuthor::new_for_issued(
                         init.clone(),
                         inventory.project_unprocessed,
                         inventory.eac3_channels,
+                        match &inventory.expected_layout {
+                            Some(RollingHlsLayout::SplitV1 { video, .. }) => Some(video.as_str()),
+                            _ => None,
+                        },
                     )
-                    .and_then(|author| Ok((author.init_ids()?, author)))
                 },
                 Ok,
             );

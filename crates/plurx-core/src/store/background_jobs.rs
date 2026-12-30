@@ -1184,15 +1184,16 @@ macro_rules! claim_foreground_admission {
 /// slots. A claimant excludes its own job's prior fences; other jobs
 /// still count those leases through expiry plus grace, so a reader that may
 /// still be running stays charged while its successor starts (a05011f26).
-/// A job a viewer waits for also excludes seek-bar picture reads: nobody waits
-/// for those, they leave at their next look once such a job waits, and counted
-/// here they would hold the one slot kept for it. Other claims count them.
+/// A job a viewer waits for also excludes seek-bar picture reads and the
+/// subtitle promotion hash (`SUBTITLE_PROMOTION_SLOT`): they leave at their next
+/// look once such a job waits, and counted here they would hold the one slot
+/// kept for it. Other claims count them.
 macro_rules! claim_holder_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key LIKE 'source_io%' AND ",
         claim_source_holders!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')",
-            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND held.work_id LIKE 'scrub-read:%' AND ",
+            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND (held.work_id LIKE 'scrub-read:%' OR held.work_id LIKE 'subtitle-read-attest:%:63') AND ",
                 live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")")),
         ") AND NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key NOT LIKE 'source_io%' AND (SELECT COUNT(*) FROM background_job_reservations held WHERE held.resource_key=required.resource_key AND held.expires_at_ms>json_extract($1,'$.now_ms') AND held.job_id!=background_jobs.id)>=2)") };
@@ -4925,6 +4926,13 @@ pub trait BackgroundJobStore: Send + Sync {
         token: super::background_jobs_resources::ForegroundSourceToken,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// The files among these whose disk a viewer's job or analysis wants, for
+    /// work that would outrank it there.
+    async fn files_viewers_wait_for(
+        &self,
+        file_ids: Vec<i64>,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError>;
     async fn foreground_source_pressure(
         &self,
         file_id: i64,
@@ -8351,6 +8359,13 @@ LIMIT 1
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::background_jobs_resources::release_foreground(self, token, now_ms).await
+    }
+    async fn files_viewers_wait_for(
+        &self,
+        file_ids: Vec<i64>,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        super::background_jobs_resources::files_viewers_wait_for(self, file_ids, now_ms).await
     }
     async fn foreground_source_pressure(
         &self,

@@ -136,6 +136,19 @@ function qualityCatalogSelectionKey(p){
 function qualityCatalogSelectionCurrent(p){
   return !!p?.abr&&p.abr.catalogSelectionKey===qualityCatalogSelectionKey(p);
 }
+// Record what a just-installed catalogue was planned for. The audio claim is
+// kept as it was then: a later route check may change p.capsSnapshot.
+function installQualityCatalogContext(p){
+  p.abr.catalogSelectionKey=qualityCatalogSelectionKey(p);
+  p.abr.catalogAudioClaimKey=PlaybackPolicy.audioSinkClaimKey(p.capsSnapshot?.audio_sinks);
+}
+// A copy row's id covers the audio beside its picture, so a create may name it
+// only under the claim that planned it: /decision does not know the HLS engine
+// and omits what only that engine plays. Those additions change no encode row.
+function qualityCandidateNameable(p,candidate,audioSinks){
+  return candidate.route==='encode'
+    ||p.abr.catalogAudioClaimKey===PlaybackPolicy.audioSinkClaimKey(audioSinks);
+}
 function playbackControlSelection(p,ownerBound=false){
   const retained=p&&p.qualityRetainedSelection;
   if(retained&&(p.controlIntentGeneration||0)===retained.intentGeneration

@@ -77,9 +77,9 @@ class ReplayTests(unittest.TestCase):
             return {'root::ignored'} if binary.name == 'default-core' else {'root::ignored', 'other::new_ignored'}
         return self.default if binary.name == 'default-core' else self.augmented
 
-    def prepare(self):
+    def prepare(self, **options):
         with patch.object(replay, 'list_core', side_effect=self.listed):
-            return replay.prepare_selection(self.campaign, self.expanded, self.metadata, {})
+            return replay.prepare_selection(self.campaign, self.expanded, self.metadata, {}, **options)
 
     def test_forwarded_cluster_features_are_required_and_exact(self):
         for name in CLUSTER_LIBRARIES:
@@ -478,6 +478,15 @@ class ReplayTests(unittest.TestCase):
         (self.campaign / 'test-exit-status.txt').write_text('1\n')
         with self.assertRaisesRegex(ValueError, 'full default suite'):
             self.prepare()
+
+    def test_a_part_without_the_default_pass_always_runs_the_full_core_suite(self):
+        (self.campaign / 'test-exit-status.txt').unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.prepare()
+        result = self.prepare(default_elsewhere=True)
+        self.assertEqual(result['execution'], 'full')
+        self.assertEqual(result['selected_names'], result['augmented_names'])
+        self.assertEqual(result['omitted_unaffected_names'], [])
 
     def test_source_mismatch_refuses(self):
         path = self.expanded / 'objects/objects.json'
