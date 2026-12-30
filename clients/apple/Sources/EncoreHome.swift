@@ -30,20 +30,25 @@ struct EncoreHomeFeature: View {
     @ObservedObject var presentation: HomeFeaturePresentation
     /// The room above the page that artwork may fill.
     let safeTop: CGFloat
+    let pageHeight: CGFloat
 
     var body: some View {
-        if style.wide { EncorePadFeature(feature: feature, presentation: presentation, safeTop: safeTop) }
+        if style.wide { EncorePadFeature(feature: feature, presentation: presentation, safeTop: safeTop, pageHeight: pageHeight) }
         else { EncorePhoneFeature(feature: feature, presentation: presentation) }
     }
 }
 
 private struct EncoreFeaturePlay: View {
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     let item: Item
     @ObservedObject var presentation: HomeFeaturePresentation
     var fills = true
 
     private var title: String { item.resumeMs > 0 ? "Resume" : "Play" }
-    private func play() { presentation.requestPlay(item.id, capabilities: nil) }
+    private func play() {
+        if item.isShared { navigation.requestPlayback(item) }
+        else { presentation.requestPlay(item.id, capabilities: nil) }
+    }
 
     var body: some View {
         Button(action: play) { EncorePlayLabel(text: title, loading: presentation.requestedItemID == item.id).frame(minWidth: fills ? 0 : 156) }
@@ -88,6 +93,7 @@ private struct EncorePhoneFeature: View {
             if !line.isEmpty {
                 Text(line).font(.subheadline).foregroundStyle(Palette.onBg).lineLimit(2).padding(.top, 1)
             }
+            if let shared = item.shared { EncoreFrom(serverName: shared.serverName).padding(.top, 4) }
             if EncoreTitleFacts.timeLeft(item) != nil {
                 EncoreProgressBar(fraction: progressFraction(item.watch, runtimeMs: item.runtimeMs)).padding(.top, 10)
             }
@@ -101,12 +107,12 @@ private struct EncorePhoneFeature: View {
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         // The card opens the title; Resume, on top of it, plays.
-        .onTapGesture { navigation.navigate(to: .item(item.id)) }
+        .onTapGesture { navigation.navigate(to: item.route) }
         .titleQuickActions(item)
         .accessibilityElement(children: .contain)
-        .accessibilityAction(named: "Details") { navigation.navigate(to: .item(item.id)) }
+        .accessibilityAction(named: "Details") { navigation.navigate(to: item.route) }
         .accessibilityIdentifier("home-feature")
-        .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: .item(item.id)) }
+        .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: item.route) }
         .pageMargin()
         .padding(.bottom, 4)
     }
@@ -129,12 +135,24 @@ private struct EncorePhoneFeature: View {
 
 // MARK: - iPad
 
+enum EncorePadHome {
+    static func topInset(height: CGFloat) -> CGFloat {
+        16 + min(96, max(0, (height - 480) * 0.32))
+    }
+
+    static func withoutFeature(_ items: [Item], feature: TvTheaterFeature?) -> [Item] {
+        guard let feature else { return items }
+        return items.filter { $0.id != feature.item.id }
+    }
+}
+
 private struct EncorePadFeature: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     let feature: TvTheaterFeature
     @ObservedObject var presentation: HomeFeaturePresentation
     let safeTop: CGFloat
+    let pageHeight: CGFloat
     /// Its file's facts, which Home's own list does not carry.
     @State private var loaded: ItemDetail?
     @State private var width: CGFloat = 0
@@ -167,7 +185,8 @@ private struct EncorePadFeature: View {
             HStack(spacing: 12) {
                 let line = EncoreTitleFacts.metadata(facts, durationMs: file?.durationMs ?? facts.runtimeMs)
                 if !line.isEmpty { Text(line).font(.callout).foregroundStyle(Palette.muted).lineLimit(1) }
-                MarqueePillRow(pills: EncoreTitleFacts.pills(facts, file: file), touch: true)
+                MarqueePillRow(pills: EncoreTitleFacts.pills(facts, file: file), sourceFormat: file?.hdrFormat, touch: true)
+                if let shared = item.shared { EncoreFrom(serverName: shared.serverName) }
             }
             .frame(minHeight: 24)
             .padding(.top, 10)
@@ -177,32 +196,33 @@ private struct EncorePadFeature: View {
                     .frame(maxWidth: 540, alignment: .leading)
                     .padding(.top, 12)
             }
-            if let left = EncoreTitleFacts.timeLeft(item) {
+            let progress = EncoreViewing(item)
+            if let left = progress.remaining {
                 HStack(spacing: 12) {
-                    EncoreProgressBar(fraction: progressFraction(item.watch, runtimeMs: item.runtimeMs)).frame(width: 360)
+                    EncoreProgressBar(fraction: progress.fraction).frame(maxWidth: 320)
                     Text(left).font(.subheadline.weight(.medium)).foregroundStyle(Palette.onBg)
                 }
                 .padding(.top, 12)
             }
             HStack(spacing: 12) {
                 EncoreFeaturePlay(item: item, presentation: presentation, fills: false)
-                NavigationLink(value: Route.item(item.id)) { Text("Details") }
+                NavigationLink(value: item.route) { Text("Details") }
                     .buttonStyle(EncoreButtonStyle(fills: false))
                     .accessibilityIdentifier("theater-details")
-                    .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: .item(item.id)) }
+                    .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: item.route) }
             }
             .padding(.top, 14)
         }
         .frame(maxWidth: 640, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.top, 16).padding(.bottom, 40)
+        .padding(.top, EncorePadHome.topInset(height: pageHeight)).padding(.bottom, 36)
         .pageMargin()
         .background(alignment: .top) {
             EncoreTouchBackdrop(path: item.backdrop ?? detail?.item.backdrop ?? item.poster).padding(.top, -safeTop)
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .task(id: item.id) {
-            guard detail == nil, let read = try? await model.itemDetail(item.id), !Task.isCancelled else { return }
+            guard !item.isShared, detail == nil, let read = try? await model.itemDetail(item.id), !Task.isCancelled else { return }
             loaded = read
         }
         .accessibilityElement(children: .contain)
@@ -223,7 +243,7 @@ struct EncoreTouchBackdrop: View {
                                        .init(color: Palette.bg.opacity(0), location: 0.8)], startPoint: .leading, endPoint: .trailing)
             }
             .overlay {
-                LinearGradient(stops: [.init(color: Palette.bg.opacity(0.4), location: 0), .init(color: Palette.bg.opacity(0), location: 0.3),
+                LinearGradient(stops: [.init(color: Palette.bg, location: 0), .init(color: Palette.bg.opacity(0), location: 0.38),
                                        .init(color: Palette.bg.opacity(0), location: 0.5), .init(color: Palette.bg, location: 1)],
                                startPoint: .top, endPoint: .bottom)
             }

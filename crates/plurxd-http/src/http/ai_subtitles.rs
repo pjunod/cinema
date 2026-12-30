@@ -1,5 +1,6 @@
 //! Authenticated AI subtitle endpoints.
 pub(crate) mod routes;
+pub(crate) mod text_start;
 use crate::{
     ai_subtitles::{readiness, settings},
     api_error::ApiError,
@@ -7,18 +8,45 @@ use crate::{
     state::AppState,
 };
 use axum::{extract::State, Json};
+use std::collections::BTreeSet;
 
-/// The settings document plus each node's `readiness` for it.
+/// The settings document plus each node's `readiness` for it. Machine names are
+/// for admins; anyone else is told node ids.
 pub(crate) async fn get_settings(
-    _user: AuthUser,
+    AuthUser(user): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let snapshot = settings::read_store(state.store.as_ref()).await?;
     let mut body = serde_json::to_value(&snapshot)
         .map_err(|_| ApiError::Internal("Could not encode AI subtitles settings".into()))?;
-    body["readiness"] =
-        readiness::build(&crate::subtitle_translation_app::models::workers_public(&state).await?);
+    let workers = crate::subtitle_translation_app::models::workers_public(&state).await?;
+    let hostnames = super::system::node_hostnames(&state, user.is_admin).await;
+    let learners = learners(&state, &workers).await;
+    body["readiness"] = readiness::build(&workers, &learners, user.is_admin.then_some(&hostnames));
     Ok(Json(body))
+}
+
+/// The workers whose node is a learner. A node whose role cannot be read is
+/// not called one, so it stays in the list.
+async fn learners(state: &AppState, workers: &[serde_json::Value]) -> BTreeSet<String> {
+    let directory = state.cluster.directory();
+    let mut learners = BTreeSet::new();
+    for node_id in workers.iter().filter_map(|row| row["node_id"].as_str()) {
+        match directory.is_learner(node_id).await {
+            Ok(true) => {
+                learners.insert(node_id.to_owned());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "cluster roles unavailable for AI subtitle readiness"
+                );
+                break;
+            }
+        }
+    }
+    learners
 }
 
 pub(crate) async fn put_settings(

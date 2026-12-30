@@ -1,6 +1,506 @@
 version = 1
 enforce_after = "e8a910f"
 
+# A viewer waiting for AI captions asks every second until they cover the
+# playhead, which a finished run beginning ahead of it does not.
+[[fixes]]
+id = "web.ai-subtitles-first-caption-poll"
+commits = ["4d3477c7042355d90aaea97adf094173fb60f17d"]
+source = "crates/plurxd/src/web/player/ai-subtitles.js"
+source_anchor = "function aiCaptionPollDelay(result,position){"
+test = "tests/web/ai-subtitles.test.js"
+test_anchor = "a viewer waiting for the first caption polls every second"
+
+[[fixes]]
+id = "android.ai-subtitles-caption-coverage"
+commits = ["44c82c9116bc83bfdb7d43bd2e0961d93b364175"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/ProgressiveCaptions.kt"
+source_anchor = "internal fun aiCuesCover("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AISubtitlePlaybackTest.kt"
+test_anchor = "fun aViewerWaitingForTheFirstCaptionPollsEverySecond()"
+
+# Auto kept a stream the link could not carry after its prepared step-down failed, stalled, and reopened the same delivery.
+[[fixes]]
+id = "android.auto-step-down-after-refusal"
+commits = ["d00c3209f9b05b62e3aafd56b3b57bbb479b4eb2", "8f755fff93e8809a383b11956f37f3a520e44a20", "1302de1fcf28d796bc22861983fbc6bd3587a94d"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/AutoRefusedStepDown.kt"
+source_anchor = "internal fun autoRefusedStepDownAction("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AutoRefusedStepDownTest.kt"
+test_anchor = "fun aRefusedStepDownReopensTheLowerRungBeforeTheBufferRunsOut()"
+
+# The replaced session was ended while its successor's commit was still on the
+# way, so the server retired the stream that had just come on screen.
+[[fixes]]
+id = "android.predecessor-end-waits-for-commit"
+commits = ["dc96da5519fe3df932c289684453962c8258647f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PredecessorEnd.kt"
+source_anchor = "fun retire(commitOutstanding: Boolean, end: () -> Unit) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PredecessorEndTest.kt"
+test_anchor = "fun anEndWaitsForTheCommitAndIsSentOnce()"
+
+# Quick seeks on a box still holding the last sound output turned a 4K Dolby Vision film into a 1080p conversion.
+[[fixes]]
+id = "android.quick-seek-sound-output"
+commits = ["40746d92216015fe046824d331db637e7d267bba", "14a356667a8b42d3b1b56189f89cc51351f50d00"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/AudioOutputReleases.kt"
+source_anchor = "if (closed && releases.held(looper) == 0) thread.quitSafely()"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AudioOutputReleasesTest.kt"
+test_anchor = "fun aSoundTrackRefusedOnceIsOpenedAgainAfterAnEarlierPlayerClosed()"
+
+# The arrows could not reach the full-screen guide's paging or Close.
+[[fixes]]
+id = "android.tv-full-screen-guide-paging-reachable"
+commits = ["86f77aaa6060fbc0f629cb8afbf4be437986d808"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = 'if ((encore || abovePaging != null) && paging != null) pagingFocus.requestFocus() else onToolbarBoundary()'
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/livetv/LiveTvFullscreenFocusTest.kt"
+test_anchor = '@Test fun theFullScreenGuidesCloseAndPagingAreReachableWithTheArrows() {'
+
+# Closing More in full screen landed on Guide, and a guide tile that was
+# replaced when its programmes loaded left focus on nothing.
+[[fixes]]
+id = "android.tv-guide-takes-focus-on-arrival"
+commits = ["a7eb5d0f607ae08c17cc6a12011ffe7f1ea9f909"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuide.kt"
+source_anchor = 'fun keptFocus('
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvGuideTest.kt"
+test_anchor = 'fun programmesThatLoadLaterReplaceTheEmptyTileFocusWasOn() {'
+
+# Coming back from a title on a television landed on the library's Back button.
+# main's own fix (android.tv-returns-to-opened-poster) is the one that is kept;
+# this is the same return with real remote keys on a device.
+[[fixes]]
+id = "android.tv-library-returns-to-the-title"
+commits = ["f29f5a1553290a4df789cb133bc9f6cc552dc5f1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/ItemFocus.kt"
+source_anchor = 'internal fun ItemFocus.Arrive('
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/ui/LibraryReturnFocusTest.kt"
+test_anchor = '@Test fun backFromATitleReturnsToThatTitleInTheGrid() {'
+
+# The arrows could not reach the player's pending-enhancement chip.
+[[fixes]]
+id = "android.tv-player-reaches-the-enhancement-chip"
+commits = ["a82d76882c8dbfab4d88b291dedb13162c40b8d2"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = 'aboveTimeline(markerOffered(), enhancementChipOffered())?.let(::focus)'
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlayerAboveTimelineTest.kt"
+test_anchor = 'fun upGoesToTheMarkerThenToThePendingEnhancement() {'
+
+[[fixes]]
+id = "apple.larger-text-caption-share"
+commits = ["0a13ec935d77444b0fcdfa5d33bf82e3b10af01d"]
+source = "clients/apple/Sources/CaptionPlacement.swift"
+source_anchor = "let share = max(min(raster.height, safeArea.height) / 4, safeArea.maxY - raster.maxY)"
+test = "clients/apple/Tests/CaptionPlacementTests.swift"
+test_anchor = "func testLargerTextNeverCoversMoreThanAQuarterOfThePicture() throws {"
+
+# Auto kept a stream the link could not carry after its prepared step-down was refused, stalled, and reopened the same delivery.
+[[fixes]]
+id = "apple.auto-step-down-after-refusal"
+commits = ["4cd85927722ed03efdc9aa9c4fb90b56aaf2fd14", "b9381ffbd790f84846ee59b38aee88c6180bb1f4", "ed6c8c41945f611eafefde9562d01537096381d1", "71d2011de373579b2c75e9116e84c1e2ccb55d1c", "6ac465842ee1e324bdfdd19355b60822d5bc07d1"]
+source = "clients/apple/Sources/PlayerControllerSupport.swift"
+source_anchor = "func autoRefusedStepDownAction("
+test = "clients/apple/Tests/AutoDeclaredCostTests.swift"
+test_anchor = "func testARefusedStepDownReopensTheLowerRungBeforeTheBufferRunsOut() {"
+
+# CFNetwork printed the viewer's bearer token, because a request property carried it as a value it could not store.
+[[fixes]]
+id = "apple.read-after-token-log"
+commits = ["4ec4c6d289d038c3ef9bd9b7839ecf06db798482"]
+source = "clients/apple/Sources/ReadAfterHTTP.swift"
+source_anchor = "final class AuthorizationTable: @unchecked Sendable {"
+test = "clients/apple/Tests/ReadAfterHTTPTests.swift"
+test_anchor = "func testABoundRequestCarriesAPropertyListValueWithoutTheToken("
+
+# Polling the same challenge used to redraw the full bitmap each time.
+[[fixes]]
+id = "apple.reuse-pairing-qr"
+commits = ["27458079b1659f914dd52c40d60881e3f4a7f65f"]
+source = "clients/apple/Sources/QRCodeImage.swift"
+source_anchor = 'if let image = images.object(forKey: payload as NSString) { return image }'
+test = "clients/apple/Tests/RemoteReceiverTests.swift"
+test_anchor = 'XCTAssertTrue(image === RemotePairingQR.image(instance: "server-a", challenge: challenge))'
+
+# The help and value on a focused Settings row were pale grey on white in Standard and Meridian.
+[[fixes]]
+id = "apple.tv-focused-settings-row-ink"
+commits = ["a6040681fd63d17aa998fd70a1048ae761617d74"]
+source = "clients/apple/Sources/SettingsView.swift"
+source_anchor = 'focused ? MarqueeTVFocus.ink : base'
+test = "clients/apple/Tests/MarqueeTests.swift"
+test_anchor = 'func testAFocusedSettingsRowUsesDarkInkInEveryLayout() {'
+
+# Back on Clear filters or Retry left the library in one press.
+[[fixes]]
+id = "apple.tv-library-back-from-clear-filters"
+commits = ["5c4066cf952ae6c1cd6719a12558a0f8ae9efa3c"]
+source = "clients/apple/Sources/LibraryView.swift"
+source_anchor = '// Around the preamble too: Back on Clear filters or Retry'
+test = "clients/apple/UITests/TVFocusNavigationTests.swift"
+test_anchor = 'func testBackFromClearFiltersReachesTheToolbar() throws {'
+
+# Libraries, Live TV and a library in Rows started on a toolbar control.
+[[fixes]]
+id = "apple.tv-pages-start-on-their-content"
+commits = ["7b95af3f4f9f56280295e16bd28aaf9c09443110", "f995ab83124f99aef8e3ec8fb2a14d0e599968c2"]
+source = "clients/apple/Sources/RemoteNavigationViews.swift"
+source_anchor = 'struct ArrivalFocus<Control: Hashable>: ViewModifier {'
+test = "clients/apple/Tests/ArrivalFocusTests.swift"
+test_anchor = 'func testAnArrivalAboveTheContentIsMovedOnce() {'
+
+# Diagnostics listed "Source read: No measurement exists" on every session, in every app.
+[[fixes]]
+id = "clients.no-unmeasurable-reading"
+commits = ["a01cf5a16a1dbe373c5effb92dbaa62d3364027d"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlaybackInfoModel.kt"
+source_anchor = "internal fun dataAvailability(details: PlaybackInfoDetails)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackInfoModelTest.kt"
+test_anchor = "listed.none { it.first == \"Source read\" || it.second == \"No measurement exists\" }"
+
+# Atmos and DTS:X marks came from the track title, not the probed stream.
+[[fixes]]
+id = "clients.object-audio-from-the-probe"
+commits = ["e9da1b705f4b4782a6573dda31dfc9aaee30d7ec"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/MediaFacts.kt"
+source_anchor = "internal fun objectAudioMark(objectAudio: String?)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/MediaFactsTest.kt"
+test_anchor = "fun objectAudioIsTheServersProbeFactAndNeverTheTitle()"
+
+# Servers nobody named all report "plurx", and the sign-in picker showed that
+# in place of the hostname each one announces.
+[[fixes]]
+id = "apple.picker-lists-hostnames"
+commits = ["c64ef53e2fc73a68b43a2ca1aaffe4fa69d475f4"]
+source = "clients/apple/Sources/ServerDiscovery.swift"
+source_anchor = "PlurxClientDefaults.chosenServerName(cluster.clusterId.flatMap { facts[$0]?.name }) ?? cluster.fallbackTitle"
+test = "clients/apple/Tests/ClusterIdentityTests.swift"
+test_anchor = "func testServersOnTheDefaultNameAreListedByHostname() async throws {"
+
+[[fixes]]
+id = "android.picker-lists-hostnames"
+commits = ["5bef310f517b6ce22c7f1f8e4694065693dcab14"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/ServerDiscovery.kt"
+source_anchor = "fun title(reported: String?): String = chosenServerName(reported) ?: fallbackTitle"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ClusterIdentityTest.kt"
+test_anchor = "@Test fun serversOnTheDefaultNameAreListedByHostname() {"
+
+# hls.js adopted the saved caption's <track> and emptied or doubled its cues.
+[[fixes]]
+id = "web.saved-caption-is-not-adopted-by-hls"
+commits = ["91c4e1a0c575ad81434ecb3379bac0e605529c03"]
+source = "crates/plurxd/src/web/player/audio-sync.js"
+source_anchor = "if(!me.hls) tr.label=subLabelFor(s,index);"
+test = "tests/web/caption-controls.test.js"
+test_anchor = "a remembered saved caption is not handed to hls.js under its rendition's name"
+
+# The last exchange a player sends on a session that is already draining looked
+# like fresh playback evidence and could start an upgrade trial on it.
+[[fixes]]
+id = "web.draining-session-starts-no-upgrade"
+commits = ["2e0777131868e12f603c363ce9714e1255b0de8f"]
+source = "crates/plurxd-http/src/http/hls/processed_upgrade.rs"
+source_anchor = "// A draining predecessor still answers, and its last exchange reports a"
+test = "crates/plurxd-http/src/http/hls/tests/processed_upgrade_runs.rs"
+test_anchor = "fn a_draining_predecessors_last_exchange_starts_no_upgrade"
+
+# Nothing told the server a prepared switch had reached the screen, so the new
+# session's control was refused until the old one's ten-second drain ran out.
+[[fixes]]
+id = "web.prepared-switch-reports-switched"
+commits = ["99403b1d8d8b5ec66cdbe193d617b62bef35f594"]
+source = "crates/plurxd/src/web/player/prepared-replacement.js"
+source_anchor = "else finishPreparedPredecessor(predecessor,sent);"
+test = "tests/playback/prepared-control-ownership.test.js"
+test_anchor = "an accepted commit tells the predecessor once that the viewer switched"
+
+# A tab replaces the pages of the tab before it, so its first page had nothing
+# under it: Back closed the app from every tab, and the arrow each page drew
+# did nothing.
+[[fixes]]
+id = "android.tab-root-back-goes-home"
+commits = ["f7ced4fc20125fadf829632142ab57b88d27b46f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = "internal fun NavController.backToHome(primaries: Collection<String>): Boolean {"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "fun aPhoneTabGoesHomeInEncore()"
+
+# Auto-play pushed each episode's page over the last, so Back walked through
+# every episode watched.
+[[fixes]]
+id = "android.next-episode-replaces-finished"
+commits = ["933073168a091d6b2ffb3291ad9cee87488e4d15"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/PrimaryNavigation.kt"
+source_anchor = 'navigate("detail/$nextItemId") { popUpTo((page ?: player).destination.id) { inclusive = true } }'
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/PrimaryNavigationTest.kt"
+test_anchor = "fun theNextEpisodeReplacesTheOneThatFinished()"
+
+# On Small and Medium posters the caption's resolution chip wrapped and hid
+# the year, and one film was 4K in one row and 2160P in another.
+[[fixes]]
+id = "android.poster-caption-whole-beside-resolution"
+commits = ["52ebfacecf27a47b2b908173ed6d8babfa74e20e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "captions == null && captionHoldsResolution(width)"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/PosterResolutionBadgeTest.kt"
+test_anchor = "fun theCaptionIsWholeAndTheResolutionIsDrawnOnceAtEverySize()"
+
+# Only the scroll position was saved with a page, so a television came back
+# from a title to Back or the search field, and Search ran its query again.
+[[fixes]]
+id = "android.tv-returns-to-opened-poster"
+commits = ["1ce790af8debb97401947557deec4f3021038bbe"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/ItemFocus.kt"
+source_anchor = "val kept = id?.let(ids::indexOf) ?: 0"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/ItemFocusReturnTest.kt"
+test_anchor = "fun aGridReturnsToTheOpenedPoster()"
+
+# Only full screen handled Back in Live TV, so Back from its Recordings view
+# stopped the channel and left Live TV, or the app.
+[[fixes]]
+id = "android.live-tv-recordings-back"
+commits = ["fd8aad753d50303ac8dde5d42b60bde191b8fb47"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "BackHandler(recordingsOpen && (!fullscreen || tabletop) && (television || encoreTouch || !wideBrowser)) { recordingsOpen = false }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "fun aTelevisionsRecordingsGoBackToTheChannelList()"
+
+# Marquee's and Encore's television rows remembered the lazy list, not a card,
+# so moving back to a row landed on the nearest poster.
+[[fixes]]
+id = "android.shelf-returns-to-last-card"
+commits = ["99141a653ebdaa0f90b33534f373e15989af7474"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "onEnter = { if (requestedFocusDirection != FocusDirection.Enter) lastCard.value?.requestFocus() }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfFocusMemoryTest.kt"
+test_anchor = "fun aShelfReturnsToTheCardItWasLeftOn()"
+
+# Clear goes away with the query it clears, and on a television focus went to
+# the layout's first tab.
+[[fixes]]
+id = "android.search-clear-keeps-focus"
+commits = ["a8cce8a91395e707177088d0d3bb79ae55c1b4f1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/SearchScreen.kt"
+source_anchor = "if (television) runCatching { searchFieldFocus.requestFocus() }"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/SearchFocusTest.kt"
+test_anchor = "fun clearingASearchGivesFocusToTheField()"
+
+# Live TV's guide opened with focus on nothing a remote could use, and
+# Favorites lost focus to the channel list it had just filtered (one commit;
+# LiveTvRemoteFocusTest covers both).
+[[fixes]]
+id = "android.live-tv-guide-opens-with-focus"
+commits = ["950744417c2d0db976e89ee4034e731bc848b57d"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvGuideUi.kt"
+source_anchor = "val target = LiveTvGuideReducer.guideArrival(layout, navigationTarget, navigationAnchorTime, playingChannelId)"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvRemoteFocusTest.kt"
+test_anchor = "fun theGuideOpensOnTheProgrammeBeingWatched()"
+
+# Down from Encore's tab pill did nothing.
+[[fixes]]
+id = "android.encore-pill-down-reaches-the-page"
+commits = ["d2240e4a90faff6de6b12799f320043f5861bbf9"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/EncoreTv.kt"
+source_anchor = "shell?.page = page"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "fun aRemoteGoesDownFromThePillIntoThePage()"
+
+# Right at the end of a shelf jumped to another section, in every layout.
+[[fixes]]
+id = "android.shelf-ends-hold-focus"
+commits = ["752b040a630e99e01966cb677412e0547541005c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "if (requestedFocusDirection == pastLast || requestedFocusDirection == pastFirst && !railBeside) cancelFocusChange()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfEndFocusTest.kt"
+test_anchor = "fun aRemoteStaysOnTheLastAndTheFirstCardInEveryLayout()"
+
+# Home loaded once at sign-in, so coming back from the player or another app
+# still offered the old place and the old rows.
+[[fixes]]
+id = "android.home-refreshes-on-return"
+commits = ["d79430667997813451cc128023b08700c949ae4c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt"
+source_anchor = "if (looked) vm.refreshHome()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "fun standardHomeShowsWhatWasWatchedSince()"
+
+# The phone guide's channel picker and Grid button were 25 dp high and their
+# touch area reached into the first programme.
+[[fixes]]
+id = "android.phone-guide-buttons-have-room"
+commits = ["7245541d2381ad0e15e9db2ce9bfe81fee0da532"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp),"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTouchGuideTest.kt"
+test_anchor = "@Test fun thePhoneGuidesButtonsHaveRoomForAFingerAboveTheFirstProgramme() {"
+
+# One scheduled channel was counted as "1 scheduled channels".
+[[fixes]]
+id = "android.one-scheduled-channel-is-singular"
+commits = ["2e3f1a3e8734f3f262751abb42902b3004882b71"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/LibraryChannelPlayer.kt"
+source_anchor = '"$count scheduled ${if (count == 1) "channel" else "channels"} · guide times come from the server"'
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/LibraryChannelMessageTest.kt"
+test_anchor = "@Test fun oneScheduledChannelIsNotCountedAsSeveral() {"
+
+# A tablet's guide preview said "FOCUSED" above the programme that was touched.
+[[fixes]]
+id = "android.touch-guide-does-not-speak-of-focus"
+commits = ["ddc44783c649336beeb117bc7f06af46a1bb6330"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = '(if (currentFormFactor() == FormFactor.Television) "FOCUSED · " else "") + "${channel.guide_number} ${channel.guide_name}" +'
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvTouchGuideTest.kt"
+test_anchor = '@Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletsGuideDoesNotSpeakOfFocus() {'
+
+# With Recordings open on a phone folded on a table, Back left Live TV instead
+# of closing Recordings.
+[[fixes]]
+id = "android.tabletop-recordings-close-with-back"
+commits = ["8d4e1584b56a97552c393a5d53de16df5e1b5878"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvScreen.kt"
+source_anchor = "BackHandler(recordingsOpen && (!fullscreen || tabletop) && (television || encoreTouch || !wideBrowser)) { recordingsOpen = false }"
+test = "clients/android/app/src/test/java/tv/plurx/app/livetv/LiveTvFoldTest.kt"
+test_anchor = "@Test fun backFromRecordingsOnTheTableReturnsToTheChannels() {"
+
+# A page opened as a tab kept no Back control after the layout was changed to
+# Standard, which has no tabs to return by.
+[[fixes]]
+id = "android.standard-keeps-back-on-a-left-over-tab-page"
+commits = ["056d3c5f83b7ce40b75aeabfd5efa6e2ce0859aa"]
+source = "clients/android/app/src/main/java/tv/plurx/app/MainActivity.kt"
+source_anchor = "val root = remember(entry.id) { nav.isTabRoot(entry) } && tv.plurx.app.ui.LocalShellTabs.current"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/TabRootBackTest.kt"
+test_anchor = "@Test fun aRootLeftBehindOnAPhoneHasItsBackControlInStandard() = aRootLeftBehindByALayoutChangeHasItsBackControl()"
+
+# A Home refresh whose Watchlist or Favorites request failed emptied that row.
+[[fixes]]
+id = "android.home-refresh-keeps-lists-that-do-not-answer"
+commits = ["46f02f8a15df13f8cd74092a20bcccd04b2529f4"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
+source_anchor = "watchlist = watching ?: _home.value.watchlist,"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "@Test fun aListThatDoesNotAnswerKeepsItsRow() {"
+
+# Stepping in and out of titles reloaded Home on every return.
+[[fixes]]
+id = "android.home-refresh-is-spaced"
+commits = ["48a2e0a180d34eec6b2c92b6b6d1b173fe1d91d8"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/HomeScreen.kt"
+source_anchor = "if (looked) vm.refreshHome()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/HomeRefreshTest.kt"
+test_anchor = "@Test fun steppingInAndOutOfTitlesAsksOnceAndStillShowsTheLastChange() {"
+
+# In a right-to-left language the shelf-end rule stopped focus at the wrong end.
+[[fixes]]
+id = "android.shelf-end-follows-reading-direction"
+commits = ["2ef4984459d26acfaaa90ec772508045f2a59ddb"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/Common.kt"
+source_anchor = "if (requestedFocusDirection == pastLast || requestedFocusDirection == pastFirst && !railBeside) cancelFocusChange()"
+test = "clients/android/app/src/test/java/tv/plurx/app/ui/components/ShelfEndFocusTest.kt"
+test_anchor = "@Test fun aRightToLeftRowIsLeftForTheRailAndEndsAtItsLastCard() {"
+
+# A choice panel asked for 460 pt whatever screen it was on, so it ran off
+# both edges of a phone.
+[[fixes]]
+id = "apple.choice-panel-fits-the-screen"
+commits = ["6994f7500038e496f6200904c9e3b092fe839a31"]
+source = "clients/apple/Sources/RemoteNavigationViews.swift"
+source_anchor = "return min(preferred, max(0, available - 2 * screenMargin))"
+test = "clients/apple/Tests/RemoteChoicePanelLayoutTests.swift"
+test_anchor = "func testAPanelIsNeverWiderThanTheScreen() {"
+
+# A Marquee Home row on Apple TV was re-entered on its first card.
+[[fixes]]
+id = "apple.marquee-tv-row-reentry"
+commits = ["2e025519b705abda59964e9532d69ef16b1acbaf"]
+source = "clients/apple/Sources/Marquee.swift"
+source_anchor = ".defaultFocus(focus, MarqueeCardFocus(shelf: shelf, item: remembered ?? items[0].id), priority: .userInitiated)"
+test = "clients/apple/UITests/TVMarqueeNavigationTests.swift"
+test_anchor = "func testAHomeRowIsReenteredOnTheCardItWasLeftOn() throws {"
+
+# A focused Marquee pill's label cast its own shadow on the white fill.
+[[fixes]]
+id = "apple.marquee-tv-pill-shadow"
+commits = ["4e402df80f5edf543011c5f451709abb0359acb0"]
+source = "clients/apple/Sources/Marquee.swift"
+source_anchor = "// One picture, or the label casts its own shadow on the fill.\n                .compositingGroup()"
+test = "clients/apple/UITests/TVMarqueeNavigationTests.swift"
+test_anchor = "func testAFocusedTabIsEvenlyWhite() throws {"
+
+# Menu on a tab's first page focused the hidden native tab bar.
+[[fixes]]
+id = "apple.tv-root-back-reaches-visible-top-bar"
+commits = ["25a75efbd654dad781a9983c5beb3695a9d9958c"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = ".environment(\\.leaveRootPage, marqueeBar ? focusTopBar : nil)"
+test = "clients/apple/UITests/TVLiveNavigationTests.swift"
+test_anchor = "func testMarqueeBackReachesItsTopBarThenHome() throws {"
+
+# Only Recordings was remembered as the Live TV view on Apple TV.
+[[fixes]]
+id = "apple.tv-live-view-remembers-on-now-and-guide"
+commits = ["46dbd7a1df8ba1f6bfe49cfb08b52be9b72a6b3d"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "private func showView(_ view: LiveTvBrowseView) { browse = view; view.persist() }"
+test = "clients/apple/UITests/TVLiveNavigationTests.swift"
+test_anchor = "func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {"
+
+# A full-height Playback info panel pushed the player's controls off screen.
+[[fixes]]
+id = "apple.tv-playback-info-keeps-controls-on-screen"
+commits = ["7737904cabeb9f7debf0b28686a69ca8f7ac7799"]
+source = "clients/apple/Sources/PlaybackInfoHost.swift"
+source_anchor = ".overlay(alignment: .topLeading) {"
+test = "clients/apple/UITests/TVPlaybackNavigationTests.swift"
+test_anchor = "func testPlaybackInfoLeavesTheControlsWhereTheyWere() throws {"
+
+# A launch into an empty Home left nothing focused where the system's tab bar is hidden.
+[[fixes]]
+id = "apple.tv-empty-home-focuses-top-bar"
+commits = ["1ca05c71ca99e85d62e6a3b78946a810c8de571d"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = ".task(id: leavesEmptyHome) { if leavesEmptyHome { leaveRootPage?() } }"
+test = "clients/apple/UITests/TVEmptyHomeNavigationTests.swift"
+test_anchor = "func testMarqueeLaunchOnAnEmptyHomeFocusesTheTopBar() throws { try launchOnEmptyHome(.marquee) }"
+
+# On tvOS 17 a tab's page has its own hosting controller and never learned how
+# to hand focus to the top bar, so Back on a first page focused nothing.
+[[fixes]]
+id = "apple.tvos17-back-reaches-top-bar"
+commits = ["ca90069daf0bf5c0f59c2faa45c36415fcb09026"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = '.environment(\.leaveRootPage, layout.isMarqueeFamily && !standardNavigationIsPushed ? focusTopBar : nil))'
+test = "clients/apple/Tests/OlderDestinationHostTests.swift"
+test_anchor = "func testAPageCanHandFocusToTheTopBar() throws {"
+
+# On tvOS 17 Marquee's pages did not know they were on a Marquee screen and
+# drew at Standard's sizes with its focus.
+[[fixes]]
+id = "apple.tvos17-marquee-pages-are-marquee"
+commits = ["52efbfa3033bdf04a446ebd24a4c63c0c58ca915"]
+source = "clients/apple/Sources/ViewerDestinationHost.swift"
+source_anchor = '.environment(\.marqueeTV, layout.isMarqueeFamily)'
+test = "clients/apple/Tests/OlderDestinationHostTests.swift"
+test_anchor = "func testAPageKnowsItIsOnAMarqueeScreen() throws {"
+
+# A view opened from a paired remote, or Channels in full screen, was shown
+# without being saved, so Live TV opened next time on an older view.
+[[fixes]]
+id = "apple.tv-live-view-from-a-paired-remote-is-remembered"
+commits = ["80e6ab1ed94c51cbfe3271ba19b28649481c6148"]
+source = "clients/apple/Sources/LiveTvView.swift"
+source_anchor = "private func showView(_ view: LiveTvBrowseView) { browse = view; view.persist() }"
+test = "clients/apple/Tests/LiveTvRemoteViewTests.swift"
+test_anchor = "func testAViewChosenFromAPairedRemoteIsRemembered() throws {"
+
+# A title opened just after an Apple TV woke stayed SDR for its whole run, because the display's late HDR answer was never read again.
+[[fixes]]
+id = "apple.hdr-after-display-wake"
+commits = ["6e49b2a493adb59f5e8913c805e3841801efe672"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func considerDisplayHDRUpgrade() {"
+test = "clients/apple/Tests/DisplayHDRUpgradeTests.swift"
+test_anchor = "func testAnSDRPictureMovesToHDROnceWhenTheDisplayGainsHDR("
+
 # A recognizer that ignored the supplied audio listened to the room, and its
 # silence or speech was taken as the film's captions.
 [[fixes]]
@@ -124,7 +624,7 @@ test_anchor = "fun aPhoneWithTwoButtonRows() = check()"
 id = "apple.flac-lossless-receipt-declaration"
 commits = ["fd7cbe0b685c8cb41f9422089d006fe17efe6d98", "1d8567e4dd3cf96799cf4c128b10ff57eed0062e"]
 source = "clients/apple/Sources/Caps.swift"
-source_anchor = "sink(\"flac\", decoded, decodeLimit: 8, tested: tvOS ? [\"5.1(side)\", \"7.1\"] : nil)"
+source_anchor = "sink(\"flac\", decoded, decodeLimit: 8, tested: [\"5.1(side)\", \"7.1\"])"
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testAudioSinkClaimIsSpelledAsTheVersionedEvidenceClaim"
 
@@ -1012,7 +1512,7 @@ test_anchor = "func testEncodedBarsRequireStableFramesAndWithdrawOnFirstExpansio
 id = "apple.accessibility-caption-fit"
 commits = ["816875415107bbc320b6a2fa2e231ab49f294219"]
 source = "clients/apple/Sources/CaptionPlacement.swift"
-source_anchor = "if fit.height > safeArea.height {"
+source_anchor = "if fit.height > limit() {"
 test = "clients/apple/Tests/CaptionPlacementTests.swift"
 test_anchor = "func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {"
 
@@ -1051,7 +1551,7 @@ test_anchor = "func testOpeningPlaybackInfoKeepsThePlayerResponsive() throws {"
 id = "apple.caption-panel"
 commits = ["73ee0aeb6c57f8b940b1ceae333ab2f159124056"]
 source = "clients/apple/Sources/PlayerSurface.swift"
-source_anchor = 'return CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),'
+source_anchor = 'let safe = CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),'
 test = "clients/apple/Tests/CaptionPlacementTests.swift"
 test_anchor = "func testOversizedCaptionRespectsPlaybackInfoUntilClosed() throws {"
 
@@ -1538,7 +2038,7 @@ test_anchor = "func testATranscodeThatFinishesWhileItPlaysIsNotRelabelledAsACach
 id = "apple.playback-info-caption-rules-not-nil"
 commits = ["6fcb2a7d389ca6b9d35dc60048618b5c7e2090ad"]
 source = "clients/apple/Sources/PlayerSurface.swift"
-source_anchor = "static func textStyleRules(visibleFraction: CGFloat) -> [AVTextStyleRule] {"
+source_anchor = "static func textStyleRules(visibleFraction: CGFloat, visibleHeight: CGFloat = 1) -> [AVTextStyleRule] {"
 test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
 test_anchor = "func testClosingThePanelClearsCaptionRulesWithAnEmptyList()"
 
@@ -7061,7 +7561,7 @@ test_anchor = "refuses"
 id = "sharing.isolate-presenter-fixtures-from-account-bootstrap"
 commits = ["741f8764"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "init(startServices: Bool = true, settings: SettingsStore = SettingsStore(),"
+source_anchor = "init(startServices: Bool, settings: SettingsStore = SettingsStore(),"
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testTheRowEighteenSitesLogOnceAndDrawNothing"
 
@@ -8567,7 +9067,7 @@ id = "android.couch-shared-prepare"
 commits = []
 supplements = "android.couch-expanded-library"
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
-source_anchor = "prepareSharedPlayback(reference: SharedPlaybackReference, fileId: String?, permitted:"
+source_anchor = "permitted: () -> Boolean = { true }): SharedPlaybackPlan {"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/SharedPlaybackOwnerTest.kt"
 test_anchor = "expiredRemoteStartCleansLateOfferWithoutRendererAndFreshRetryUsesNewRequest"
 
@@ -10671,7 +11171,7 @@ id = "apple.settings-server-label-names-the-node"
 commits = []
 supplements = "android.settings-server-label-names-the-node"
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "serverName = node.displayName ?? info.name"
+source_anchor = "serverName = PlurxClientDefaults.chosenServerName(node.displayName) ?? serverName"
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testAChosenNameKeepsTheAnsweringNodeVisible"
 
@@ -10679,7 +11179,7 @@ test_anchor = "testAChosenNameKeepsTheAnsweringNodeVisible"
 id = "android.settings-server-label-names-the-node"
 commits = ["0d5af614d", "10cc3b92e"]
 source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
-source_anchor = "serverName = node?.display_name ?: info.name"
+source_anchor = "serverName = chosenServerName(node?.display_name) ?: serverName"
 test = "clients/android/app/src/test/java/tv/plurx/app/data/ServerLabelTest.kt"
 test_anchor = "aChosenNameKeepsTheAnsweringNodeVisible"
 

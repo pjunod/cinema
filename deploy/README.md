@@ -434,8 +434,12 @@ Then run `make docker-up` on every host at the same commit, together or one by
 one. Hosts take turns, so started together they still compile once:
 
 1. **The first host** takes the turn and finds nothing for this commit. It
-   builds as before, then pushes
-   `registry.example:5000/you/plurxd:build-<commit>-<arch>-<variant>`.
+   builds as before, pushes
+   `registry.example:5000/you/plurxd:build-<commit>-<arch>-<variant>`, then
+   replaces its container. The build is shared even if the cluster refuses the
+   replacement, so a shared image has not been proven to start. If one build
+   came out bad, delete its tag, or build locally once with
+   `PLURX_IMAGE_REPOSITORY= make docker-up`.
 2. **Every other host** waits, naming the host it is waiting for, while its old
    container keeps running. On its turn it checks for that tag after it resolves its hardware
    overlay. It pulls the image and confirms the commit label matches its own
@@ -453,6 +457,9 @@ cannot carry the turn, the host says so and deploys on its own.
 
 Any host may win the first turn. If one compiles much slower, make it wait
 longer to claim one, in seconds, in its `deploy/.env`: `PLURX_DEPLOY_TURN_DELAY=30`.
+On the host that should build, set it to `0`. Claiming a turn takes about 30
+seconds, and that host compiles meanwhile. It stops if another host wins the
+turn. Leaving the setting out adds no wait, but does not compile early.
 
 Hosts that share a repository share the turn, whatever their architecture or
 cluster. Give separate clusters separate repositories if they should not wait

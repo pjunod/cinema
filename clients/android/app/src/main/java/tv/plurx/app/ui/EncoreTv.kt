@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -68,8 +69,8 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.ui.components.MarqueeFocusEdge
 import tv.plurx.app.ui.components.MarqueeFocusWhite
 import tv.plurx.app.ui.components.MediaFact
-import tv.plurx.app.ui.components.NetworkImage
-import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.ItemArt
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.inFlight
 import tv.plurx.app.ui.components.marqueeFocusEdge
 import tv.plurx.app.ui.components.tvFocusVisible
@@ -81,6 +82,7 @@ import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
 import tv.plurx.app.ui.theme.SurfaceHi
+import tv.plurx.app.ui.theme.VideoChrome
 
 /*
  * What Encore's television pages share (ENCORE-DESIGN-CONTRACT.md §3, §5.1):
@@ -130,17 +132,20 @@ internal val EncoreTvBottom: Dp = 27.dp
 
 /**
  * For a list that runs off the bottom of the screen: focus scrolls a row
- * clear of what the television may cut off, and no further.
+ * clear of what the television may cut off, and no further. [top] is what the
+ * list keeps above a row for it to grow into.
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-internal fun ClearOfEdge(content: @Composable () -> Unit) {
-    val clear = with(androidx.compose.ui.platform.LocalDensity.current) { EncoreTvBottom.toPx() }
-    val scroll = remember(clear) {
+internal fun ClearOfEdge(top: Dp = 0.dp, content: @Composable () -> Unit) {
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val clear = with(density) { EncoreTvBottom.toPx() }
+    val above = with(density) { top.toPx() }
+    val scroll = remember(clear, above) {
         object : androidx.compose.foundation.gestures.BringIntoViewSpec {
             override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
                 val past = offset + size - (containerSize - clear)
-                return if (offset < 0f) offset else if (past > 0f) minOf(past, offset) else 0f
+                return if (offset < above) offset - above else if (past > 0f) minOf(past, offset - above) else 0f
             }
         }
     }
@@ -163,16 +168,16 @@ internal fun encoreType(theme: Typography): Typography = theme.copy(labelSmall =
 
 /** A title's artwork across the top of the screen, behind the pill, faded into the page wherever text sits. */
 @Composable
-internal fun EncoreBackdrop(art: String?, modifier: Modifier = Modifier) {
+internal fun EncoreBackdrop(art: ItemArt?, modifier: Modifier = Modifier, fadeTop: Boolean = false) {
     Box(modifier.fillMaxWidth().height(EncoreArtworkHeight)) {
-        Crossfade(art, animationSpec = tween(300), label = "encore-artwork") { path ->
-            if (path == null) Box(Modifier.fillMaxSize()) else NetworkImage(imageUrl(path), Modifier.fillMaxSize())
+        Crossfade(art, animationSpec = tween(300), label = "encore-artwork") { picture ->
+            if (picture == null) Box(Modifier.fillMaxSize()) else ItemArtwork(picture, Modifier.fillMaxSize())
         }
         Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(
             0f to Bg, 0.3f to Bg.copy(alpha = 0.9f), 0.58f to Bg.copy(alpha = 0.35f), 0.76f to Bg.copy(alpha = 0f),
         )))
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-            0f to Bg.copy(alpha = 0.55f), 0.22f to Bg.copy(alpha = 0f), 0.6f to Bg.copy(alpha = 0f), 0.97f to Bg,
+            0f to Bg.copy(alpha = if (fadeTop) 1f else 0.55f), 0.22f to Bg.copy(alpha = 0f), 0.6f to Bg.copy(alpha = 0f), 0.97f to Bg,
         )))
     }
 }
@@ -193,6 +198,8 @@ internal fun Modifier.encoreFocusFill(focused: Boolean, shape: Shape, rest: Colo
         .background(if (focused) MarqueeFocusWhite else rest, shape)
         .then(if (!focused && border != null) Modifier.border(BorderStroke(1.dp, border), shape) else Modifier)
         .semantics { tvFocusVisible = focused }
+        // The press and focus tint of what is clickable inside would otherwise fill the corners.
+        .clip(shape)
 }
 
 @Composable
@@ -227,7 +234,6 @@ internal fun EncoreButton(
             .inFlight(busy)
             .onFocusChanged { focused = it.isFocused }
             .encoreFocusFill(focused, shape, rest = if (primary) Palette.accentFill else if (touch) SurfaceHi else SurfaceColor.copy(alpha = 0.92f), border = if (primary) null else Outline)
-            .then(if (touch) Modifier.clip(shape) else Modifier)
             .clickable(role = Role.Button, onClick = onClick)
             .height(if (touch) 48.dp else if (compact) 36.dp else 42.dp)
             .padding(horizontal = if (touch) (if (compact) 8.dp else 16.dp) else if (compact) 15.dp else 20.dp),
@@ -259,10 +265,27 @@ internal fun EncoreHeadline(title: String, size: Int, modifier: Modifier = Modif
     )
 }
 
-/** Year, kind and length, with the quality pills after them on the same line. */
+/** Which server a shared title comes from: "From Juniper". It has no colour of its own and takes no focus. */
+@Composable
+internal fun EncoreFrom(serverName: String, modifier: Modifier = Modifier, ink: Color = OnBg) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Icon(Icons.Outlined.Group, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+        Text("From $serverName", color = ink, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** The same mark on a card's artwork, which has no room for the name; a screen reader hears it. */
+@Composable
+internal fun EncoreSharedMark(serverName: String, modifier: Modifier = Modifier, size: Dp = 20.dp) {
+    Box(modifier.size(size).background(VideoChrome.background.copy(alpha = 0.72f), CircleShape), contentAlignment = Alignment.Center) {
+        Icon(Icons.Outlined.Group, contentDescription = "From $serverName", tint = VideoChrome.text, modifier = Modifier.size(size * 0.6f))
+    }
+}
+
+/** Year, kind and length, with the quality pills after them on the same line, then [from], the server of a shared title. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun EncoreFactsLine(text: String, facts: List<MediaFact>, modifier: Modifier = Modifier) {
+internal fun EncoreFactsLine(text: String, facts: List<MediaFact>, modifier: Modifier = Modifier, from: String? = null) {
     FlowRow(
         modifier.heightIn(min = 22.dp),
         horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -271,6 +294,7 @@ internal fun EncoreFactsLine(text: String, facts: List<MediaFact>, modifier: Mod
     ) {
         if (text.isNotEmpty()) Text(text, color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
         facts.forEach { QualityPill(it, OnBg) }
+        from?.let { EncoreFrom(it, Modifier.padding(start = if (text.isEmpty() && facts.isEmpty()) 0.dp else 5.dp)) }
     }
 }
 
@@ -298,10 +322,17 @@ internal fun encoreDuration(ms: Long): String {
 }
 
 /** "24 min left" for a title in progress, or null. */
+internal fun encoreProgressFraction(item: Item): Float? {
+    val watch = item.watch ?: return null
+    val duration = watch.duration_ms ?: item.runtime_ms ?: return null
+    if (duration <= 0 || resumableStartMs(watch.position_ms, duration) == 0L) return null
+    return watch.position_ms.toFloat() / duration
+}
+
 internal fun encoreRemaining(item: Item): String? {
     val watch = item.watch ?: return null
     val duration = watch.duration_ms ?: item.runtime_ms ?: return null
-    return if (episodeProgress(item) == null) null else "${encoreDuration(duration - watch.position_ms)} left"
+    return if (encoreProgressFraction(item) == null) null else "${encoreDuration(duration - watch.position_ms)} left"
 }
 
 /** "S2 · E4", or null for anything that is not a numbered episode. */

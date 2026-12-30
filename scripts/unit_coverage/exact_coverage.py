@@ -161,6 +161,15 @@ def select(args):
     print(json.dumps({'objects': len(objects), 'targets': len(targets), 'receipt': str(output / 'objects.json')}))
 
 
+def lcov_command(command):
+    """The same export as line records, which `-summary-only` would leave out."""
+    lcov = [item for item in command if item != '-summary-only']
+    lcov[2] = '-format=lcov'
+    # Line records only: per-instantiation function records add no line identity.
+    lcov.insert(3, '-skip-functions')
+    return lcov
+
+
 def export(args):
     receipts = [json.loads(Path(path).read_text()) for path in args.objects]
     receipt = receipts[0]
@@ -224,12 +233,11 @@ def export(args):
     if getattr(args, 'lcov', False):
         # Export lines for union with other jobs' profiles without transferring
         # their large instrumented executables or counting shared lines twice.
-        lcov_command = [item for item in command if item != '--summary-only']
-        lcov_command[2] = '-format=lcov'
-        # Line records only: per-instantiation function records add no line identity.
-        lcov_command.insert(3, '-skip-functions')
         with (output / 'coverage.lcov').open('x') as handle, (output / 'lcov.log').open('x') as log:
-            subprocess.run(lcov_command, stdout=handle, stderr=log, check=True)
+            subprocess.run(lcov_command(command), stdout=handle, stderr=log, check=True)
+        with (output / 'coverage.lcov').open(errors='replace') as handle:
+            if not any(line.startswith('DA:') for line in handle):
+                raise ValueError('lcov export has no line records')
     result = json.loads(report.read_text())
     lines = result['data'][0]['totals']['lines']
     print(json.dumps({'report': str(report), 'lines': lines}))

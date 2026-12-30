@@ -467,7 +467,7 @@ final class ProgressiveCaptionTests: XCTestCase {
         fixture.offeredRoute = "text"
         fixture.completeOperation = true
         await configure()
-        owner.waitForAIPoll = { try await Task.sleep(for: .milliseconds(10)) }
+        owner.waitForAIPoll = { _ in try await Task.sleep(for: .milliseconds(10)) }
         var attempts = 0
         XCTAssertTrue(owner.requestAI { id, index in
             XCTAssertEqual(id, self.fixture.asset)
@@ -512,6 +512,14 @@ final class ProgressiveCaptionTests: XCTestCase {
         XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [stored, original]), 0)
         XCTAssertNil(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered], exact: true))
         XCTAssertEqual(PlayerController.nativeSubtitleOptionIndex(ordinal: 2, tracks: tracks, options: [original, numbered, stored], exact: true), 2)
+    }
+
+    func testAViewerWaitingForTheFirstCaptionPollsEverySecond() {
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 0, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 600_000, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: nil, readyToMs: 640_000, position: 600_000), .seconds(2))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: true, readyFromMs: 620_000, readyToMs: 640_000, position: 600_000), .seconds(1))
+        XCTAssertEqual(ProgressiveCaptionSession.aiPollDelay(active: false, readyFromMs: nil, readyToMs: 0, position: 600_000), .seconds(2))
     }
 
     func testDownloadRouteHandsOffWithoutStartingAViewerLoop() async throws {
@@ -673,6 +681,104 @@ final class ProgressiveCaptionTests: XCTestCase {
     }
     func testQueuedRemovalAndNewerOffCannotAdoptOldCaptionIntent() async throws {
         for outcome in ["queued","queued-failure","newer-off"] { try await burnHandoff(outcome) }
+    }
+
+    /// A saved text track chosen while a direct-play title's first open is still
+    /// waiting on its item. The direct file carries no subtitle renditions, so
+    /// only the stream that replaces it can show the track.
+    private func chooseSavedSubtitleDuringDirectFirstOpen(replacementRefused: Bool) async throws {
+        let decoder = JSONDecoder()
+        let decision = try decoder.decode(Decision.self, from: Data("""
+        {"fileId":7,"method":"direct_play","playUrl":"/api/v1/files/7/stream","source":{"height":1080,"durationMs":120000},
+         "audio":[{"index":0,"codec":"aac","default":true}],
+         "subtitles":[{"index":0,"codec":"webvtt","language":"en","default":false,"forced":false,"text":true,"native":true}],"ladder":[]}
+        """.utf8))
+        let caps = Caps.snapshot(displayPeak: .auto).document
+        let player = CaptionHandoffPlayer()
+        var created: [Int?] = []
+        var held: CheckedContinuation<Void, Error>?
+        var readyCalls = 0
+        let moveClock: @MainActor (AVPlayer, Int) async -> Bool = { player, ms in
+            (player.currentItem as? CaptionHandoffItem)?.time = CMTime(value: Int64(ms), timescale: 1000)
+            return true
+        }
+        let controller = PlayerController(
+            player: player, makePlayerItem: { _ in CaptionHandoffItem(asset: AVMutableComposition()) },
+            requestPlaybackDecision: { _, _, _, _ in (decision, caps) },
+            mediaSelectionPreparation: .init(native: { index, _, _ in
+                let carriesTracks = created.count > (replacementRefused ? 1 : 0)
+                return .init(hasSubtitleOptions: carriesTracks, apply: { index == nil || carriesTracks })
+            }, audio: { _, _ in nil }),
+            itemPreparation: .init(ready: { _, _ in
+                readyCalls += 1
+                if readyCalls == 1 { try await withCheckedThrowingContinuation { held = $0 } }
+            }, seek: moveClock), nativeSeek: moveClock,
+            releaseHlsSession: { _, _ in }, prepareGrowingPlaylist: { _ in },
+            requestHlsSession: { _, _, body in
+                created.append(body.subtitle)
+                if replacementRefused, created.count == 1 { throw URLError(.badServerResponse) }
+                let id = "s\(created.count)"
+                return try decoder.decode(HlsStart.self, from: Data("""
+                {"sessionId":"\(id)","playlistUrl":"/hls/\(id)/index.m3u8","mediaOriginMs":0,"durationMs":120000,"vod":true}
+                """.utf8))
+            },
+            requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) }
+        )
+        captionOwners.append(controller.progressiveCaptions)
+        let playbackTransport = try XCTUnwrap(transport)
+        let model = AppModel(startServices: false, makeAPI: { _ in
+            PlurxAPI(origin: "https://captions.test", testTransport: playbackTransport)
+        })
+        // Other tests may leave the server-first setting stored on this simulator.
+        model.subtitleReadiness = .onDemand
+        addTeardownBlock { @MainActor in
+            held?.resume(throwing: CancellationError())
+            held = nil
+            (player.currentItem as? CaptionHandoffItem)?.time = .zero
+            withExtendedLifetime(model) { controller.stop() }
+        }
+        controller.start(
+            model: model, itemId: 7, fileId: 7, startMs: 0, durationMs: 120000, title: "Early saved choice",
+            selection: PrePlaySelection(audioIndex: nil, subtitleIndex: PrePlaySelection.subtitleOff)
+        )
+        try await eventually { held != nil }
+        XCTAssertNotNil(player.currentItem)
+        XCTAssertTrue(created.isEmpty, "The title must open by direct play for this case")
+
+        controller.selectSubtitle(0)
+        // Long enough for the choice's own reopen to queue behind the open.
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(controller.selectedSubtitle, 0)
+        let release = try XCTUnwrap(held)
+        held = nil
+        release.resume()
+
+        await controller.loadingTask?.value
+        if replacementRefused {
+            XCTAssertEqual(created, [0])
+            XCTAssertTrue(controller.isPlaybackBlocked, "Nothing has played yet, so the refusal takes the screen")
+            XCTAssertEqual(controller.selectedSubtitle, 0, "Try again still owes the viewer this track")
+            controller.retryAfterPlaybackFailure()
+            try await eventually { created.count == 2 && !controller.isChangingStream }
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(controller.isPlaybackBlocked)
+            XCTAssertEqual(controller.selectedSubtitle, 0)
+            XCTAssertEqual(created, [0, 0], "Trying again opens once, with the chosen track")
+            return
+        }
+        try await eventually { !created.isEmpty && !controller.isChangingStream }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(controller.selectedSubtitle, 0, "Opening must not turn the viewer's choice off")
+        XCTAssertEqual(created, [0], "One replacement stream carries the chosen track")
+        XCTAssertNotEqual(controller.surface.surface.detail, "That subtitle track could not be turned on.")
+    }
+
+    func testSavedSubtitleChosenDuringDirectFirstOpenSurvivesIt() async throws {
+        try await chooseSavedSubtitleDuringDirectFirstOpen(replacementRefused: false)
+    }
+
+    func testSavedSubtitleChosenDuringDirectFirstOpenSurvivesARefusedReplacement() async throws {
+        try await chooseSavedSubtitleDuringDirectFirstOpen(replacementRefused: true)
     }
 
     private enum EarlyChoiceOutcome {
@@ -1035,7 +1141,7 @@ final class ProgressiveCaptionTests: XCTestCase {
                 """.utf8))
             }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) })
         let captions = controller.progressiveCaptions
-        captions.waitForAIPoll = { try await Task.sleep(for: .milliseconds(10)) }
+        captions.waitForAIPoll = { _ in try await Task.sleep(for: .milliseconds(10)) }
         captionOwners.append(captions)
         let injected = try XCTUnwrap(transport)
         let model = AppModel(startServices: false, makeAPI: { _ in

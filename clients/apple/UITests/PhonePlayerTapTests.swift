@@ -205,6 +205,15 @@ final class PhonePlayerTapTests: XCTestCase {
             XCTAssertTrue(control.isHittable, app.debugDescription)
             XCTAssertGreaterThanOrEqual(control.frame.height, 44, control.debugDescription)
         }
+        let transport = ["player-skip-back-30", "player-skip-back", "player-play-pause", "player-skip-forward", "player-skip-forward-30"]
+            .map { app.buttons[$0] }
+        for button in transport {
+            XCTAssertTrue(button.isHittable, button.debugDescription)
+            XCTAssertGreaterThan(button.frame.midY, app.frame.midY)
+        }
+        for (left, right) in zip(transport, transport.dropFirst()) {
+            XCTAssertLessThan(left.frame.midX, right.frame.midX)
+        }
         keepScreenshot(app, "encore-player-portrait")
         more.tap()
         let copy = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Keep a reusable copy")).firstMatch
@@ -221,10 +230,15 @@ final class PhonePlayerTapTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [turned], timeout: 10), .completed, app.debugDescription)
         Thread.sleep(forTimeInterval: 1)
         keepScreenshot(app, "encore-player-landscape")
-        app.buttons["player-subtitles"].tap()
-        XCTAssertTrue(app.staticTexts["Subtitles"].waitForExistence(timeout: 5), app.debugDescription)
-        Thread.sleep(forTimeInterval: 1)
+        let subtitles = app.buttons["player-subtitles"], opener = subtitles.frame
+        subtitles.tap()
+        let off = app.buttons["choice:off"], closePicker = app.buttons["Close subtitles"]
+        XCTAssertTrue(off.waitForExistence(timeout: 5) && closePicker.isHittable, app.debugDescription)
+        XCTAssertLessThan(off.frame.maxY, opener.minY)
         keepScreenshot(app, "encore-player-subtitles-landscape")
+        closePicker.tap()
+        XCTAssertTrue(off.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(subtitles.isHittable)
     }
 
     /// Encore's Live TV on touch: every view from one switcher, one tuner
@@ -252,11 +266,19 @@ final class PhonePlayerTapTests: XCTestCase {
         let channel = app.buttons["live-tv-channel-4"]
         XCTAssertTrue(channel.waitForExistence(timeout: 10) && channel.isHittable, app.debugDescription)
         channel.tap()
-        let full = app.buttons["Full screen"].firstMatch, more = app.buttons["live-more"].firstMatch
-        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in full.exists && full.isEnabled && full.isHittable }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 25), .completed, app.debugDescription)
-        Thread.sleep(forTimeInterval: 1)
+        let watch = app.buttons["live-watch-programme"].firstMatch
+        XCTAssertTrue(watch.waitForExistence(timeout: 10) && watch.isHittable, app.debugDescription)
+        XCTAssertFalse(server.requests.contains { $0.contains("POST") && $0.hasSuffix("/sessions") && $0.contains("/live-tv/channels/") },
+                       "Reading the listing must not request a tuner")
+        if !phone { XCTAssertTrue(channel.isHittable, "The selected station stays beside its preview") }
         keepScreenshot(app, "encore-live-on-now")
+        watch.tap()
+        let firstExit = app.buttons["Exit full screen"]
+        XCTAssertTrue(firstExit.waitForExistence(timeout: 25), app.debugDescription)
+        firstExit.tap()
+        XCTAssertTrue(onNow.waitForExistence(timeout: 10) && onNow.isHittable, app.debugDescription)
+        if !phone { XCTAssertTrue(channel.isSelected, "Returning from live playback keeps the selected station") }
+        let more = app.buttons["live-more"].firstMatch
         more.tap()
         let hide = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Hide protected channels")).firstMatch
         XCTAssertTrue(hide.waitForExistence(timeout: 5), app.debugDescription)
@@ -268,14 +290,15 @@ final class PhonePlayerTapTests: XCTestCase {
 
         app.buttons["live-view-guide"].tap()
         XCTAssertTrue(app.scrollViews["live-guide-grid"].waitForExistence(timeout: 10), app.debugDescription)
-        XCTAssertTrue(full.exists, "The picture stays with the guide")
+        XCTAssertTrue(app.buttons["Full screen"].firstMatch.exists || app.buttons["live-watch-programme"].firstMatch.exists,
+                      "The tuned programme remains available from the guide")
         Thread.sleep(forTimeInterval: 1)
         keepScreenshot(app, "encore-live-guide")
         app.buttons["live-view-recordings"].tap()
         XCTAssertTrue(app.buttons["live-view-recordings"].isSelected, app.debugDescription)
         Thread.sleep(forTimeInterval: 1)
         keepScreenshot(app, "encore-live-recordings")
-        full.tap()
+        app.buttons["Full screen"].firstMatch.tap()
         let exit = app.buttons["Exit full screen"]
         XCTAssertTrue(exit.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertFalse(app.buttons["live-view-on-now"].isHittable, "Full screen covers the page and its bar")
@@ -372,6 +395,74 @@ final class PhonePlayerTapTests: XCTestCase {
         XCTAssertTrue(original.waitForExistence(timeout: 5), app.debugDescription)
         original.tap()
         expect("The row shows \(before) again", app) { quality.value as? String == before }
+    }
+
+    /// A title from another server has the same player by touch.
+    func testASharedTitlePlaysInEncoresPlayer() throws {
+        continueAfterFailure = false
+        let server = try TVNavigationServer(playableShared: true)
+        let origin = try server.start()
+        defer { server.stop(); XCUIDevice.shared.orientation = .portrait }
+        XCUIDevice.shared.orientation = .portrait
+        let app = launchEncore()
+        defer { app.terminate() }
+        signIn(app, origin: origin)
+        let notNow = app.buttons["Not Now"]
+        if notNow.waitForExistence(timeout: 8) {
+            for _ in 0..<4 where notNow.exists {
+                notNow.tap()
+                _ = notNow.waitForNonExistence(timeout: 3)
+            }
+        }
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.waitForExistence(timeout: 20), app.debugDescription)
+        expect("The password sheet leaves", app) { !notNow.exists && libraries.isHittable }
+        Thread.sleep(forTimeInterval: 1.5)
+        libraries.tap()
+        let title = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture title")).firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 15), app.debugDescription)
+        title.tap()
+        let play = app.buttons["detail:play"]
+        XCTAssertTrue(play.waitForExistence(timeout: 20), app.debugDescription)
+
+        server.setSharedStartFailure(true)
+        play.tap()
+        let again = app.buttons["shared-state-first"]
+        let failed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in again.exists && again.label == "Try again" }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [failed], timeout: 60), .completed, app.debugDescription)
+        XCTAssertTrue(app.buttons["shared-state-close"].isHittable, app.debugDescription)
+        keepScreenshot(app, "encore-shared-failed")
+        server.setSharedStartFailure(false)
+        again.tap()
+
+        let pause = app.buttons["player-play-pause"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 30), app.debugDescription)
+        if !pause.isHittable { app.tap() }
+        pause.tap()
+        expect("Playback paused", app) { pause.label == "Play" }
+        keepScreenshot(app, "encore-shared-player")
+        for (key, name) in [("player-subtitles", "Subtitles"), ("player-quality", "Quality"), ("player-more", "More")] {
+            if !app.buttons[key].exists { app.tap() }
+            app.buttons[key].tap()
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'choice:'")).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+            Thread.sleep(forTimeInterval: 1)
+            keepScreenshot(app, "encore-shared-" + name.lowercased())
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.08)).tap()
+            expect("\(name) closes", app) { !row.exists }
+        }
+        // Turning the phone keeps the player and its place.
+        XCUIDevice.shared.orientation = .landscapeLeft
+        Thread.sleep(forTimeInterval: 2)
+        if !pause.exists { app.tap() }
+        XCTAssertTrue(pause.waitForExistence(timeout: 5) && pause.isHittable, app.debugDescription)
+        XCTAssertEqual(pause.label, "Play")
+        keepScreenshot(app, "encore-shared-player-landscape")
+        XCUIDevice.shared.orientation = .portrait
+        Thread.sleep(forTimeInterval: 2)
+        if !pause.exists { app.tap() }
+        app.buttons["Close"].firstMatch.tap()
+        expect("Close returns to the title", app) { play.exists && play.isHittable }
     }
 
     private func expect(_ what: String, _ app: XCUIApplication, _ holds: @escaping () -> Bool) {

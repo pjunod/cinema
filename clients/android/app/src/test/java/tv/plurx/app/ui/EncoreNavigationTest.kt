@@ -203,9 +203,10 @@ class EncoreNavigationTest {
         compose.onNodeWithTag("marquee-rail").assertExists()
         press("Channels", Role.Tab)
         assertTrue(route.startsWith("library-channels"))
-        // The rail's own, and the page's switcher under it.
+        // The rail names the page; its own switcher is between its two views.
         compose.onNode(control("Channels", Role.Tab) and hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
-        compose.onNode(control("Channels", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
+        compose.onNode(control("On now", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
+        compose.onNode(control("Guide", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertExists()
     }
 
     @Test @Config(qualifiers = "sw360dp-w408dp-h900dp-port-xhdpi")
@@ -233,11 +234,17 @@ class EncoreNavigationTest {
     fun onAPhoneChannelsOpenedFromLiveTvStaysUnderLiveTv() = channelsFromLiveTv()
 
     @Test @Config(qualifiers = "sw800dp-w1280dp-h800dp-land-xhdpi")
-    fun onATabletChannelsOpenedFromLiveTvStaysUnderLiveTv() {
-        channelsFromLiveTv()
-        back()
-        assertTrue(route, route.startsWith("live-tv"))
-        compose.onNode(control("Live TV", Role.Tab) and inShell).assertIsSelected()
+    fun onATabletLiveTvAndChannelsHaveOneRouteEach() {
+        press("Live TV", Role.Tab)
+        for (name in listOf("Channels", "Recordings")) {
+            compose.onNode(control(name, Role.Tab) and !inShell).assertDoesNotExist()
+            compose.onNode(control(name, Role.Tab) and inShell).performSemanticsAction(SemanticsActions.OnClick)
+            compose.waitForIdle()
+            compose.onNode(control(name, Role.Tab) and inShell).assertIsSelected()
+            press("Live TV", Role.Tab)
+            assertTrue(route, route.startsWith("live-tv"))
+            compose.onNode(control("Live TV", Role.Tab) and inShell).assertIsSelected()
+        }
     }
 
     /** The rail's own Channels is a tab like the others: selected, and Back from it goes Home. */
@@ -245,8 +252,10 @@ class EncoreNavigationTest {
     fun onATabletTheRailsChannelsIsItsOwnTabEvenFromLiveTvs() {
         fun rail(name: String) = compose.onNode(control(name, Role.Tab) and inShell)
         fun pressRail(name: String) { rail(name).performSemanticsAction(SemanticsActions.OnClick); compose.waitForIdle() }
-        channelsFromLiveTv()
+        pressRail("Live TV")
         pressRail("Channels")
+        restored.emulateSavedInstanceStateRestore()
+        compose.waitForIdle()
         assertTrue(route.startsWith("library-channels"))
         rail("Channels").assertIsSelected()
         back()

@@ -925,6 +925,8 @@ impl StateMachineSqlite {
             source: StorageIOError::apply(*log_id, &std::io::Error::other(reason)),
         };
         let started = std::time::Instant::now();
+        let since = time::Instant::now();
+        let mut holding = None;
         let mut reported: Option<std::time::Instant> = None;
         let mut delay = APPLY_RETRY_FIRST;
         loop {
@@ -961,6 +963,12 @@ impl StateMachineSqlite {
                     return Ok(result);
                 }
             };
+            holding.get_or_insert_with(|| {
+                self.storage_owner.hold(crate::HeldEntry {
+                    index: log_id.index,
+                    since,
+                })
+            });
             if reported.is_none_or(|at| at.elapsed() >= APPLY_RETRY_REPORT) {
                 error!(
                     index = log_id.index,

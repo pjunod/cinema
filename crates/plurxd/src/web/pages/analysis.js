@@ -17,6 +17,7 @@ function analysisErrorInfo(code){
     source_changed:["Source file changed","The file was replaced or modified while this work was running, so its result was discarded instead of being saved against a file it no longer matches.","Wait for the file copy or replacement to finish, then retry.","warn"],
     source_deleted:["Source was removed","The catalog file was deleted while analysis was pending.","No action is needed unless the deletion was unexpected.","warn"],
     pipeline_superseded:["Analysis pipeline changed","The server’s index pipeline changed while this job was running.","No action is needed: the current pipeline queues its own analysis of the file, and running this one again would end the same way.","warn"],
+    publication_superseded:["Replaced by a newer index","A rebuild of this file's index was requested or finished after this request, and that index is the one in use.","No action is needed: the newer index serves this file.","warn"],
     invalid_cache_identity:["Invalid cache identity","The server could not derive a safe content-addressed key for this source.","Inspect server logs; retry after correcting the source metadata.","bad"],
     queue_write_failed:["Queue update failed","The analysis request could not be handed to the shared index queue.","Check database or cluster health; the request will retry automatically.","bad"],
     queue_full_or_busy:["Analysis queue is busy","The shared index queue could not accept another handoff yet.","No action is needed; this request retries automatically.","warn"],
@@ -40,6 +41,7 @@ function analysisErrorInfo(code){
     encode_failed:["Index encoding failed","The index was built but could not be serialized into the cache artifact.","Inspect server logs and retry; repeated failures need a server fix.","bad"],
     pipeline_version_unavailable:["Indexing engine retired","The request named an index engine digest that no running node provides any more.","The queue reconciles these onto the live engine automatically; if they persist, check that the target node is up and indexing.","warn"],
     local_publish_failed:["Index could not be published","The completed artifact could not be written to this node’s index cache.","Check free space and permissions on the cache directory, then retry.","bad"],
+    publication_refused:["Index was not accepted","The index was ready, but the shared catalog refused to record it for this job.","Retries automatically a limited number of times; repeated refusals need server-log inspection.","bad"],
     hevc_census_pending:["Waiting on the HEVC census","Another owner is measuring this file's parameter sets; the index waits for that answer.","No action: this wait does not spend a retry.","warn"],
     hevc_census_source_unreadable:["HEVC census could not open the source","The census read of the file could not start.","Check that the library mount is online and the file is readable; repeated failures exhaust the retry budget.","bad"],
     hevc_census_interrupted:["HEVC census was interrupted","A sample overran its bound or the read was stopped, so the run said nothing about the file.","Retries automatically; repeated interruptions point at a slow or contended mount.","warn"],
@@ -49,6 +51,7 @@ function analysisErrorInfo(code){
     copy_gap_fill_retry:["Copy index gap fill failed","Reading the source to fill gaps in the copy observations did not complete.","Retries automatically; repeated failures point at the source read.","bad"],
     copy_publication_retry:["Copy index publication failed","Sealing or publishing the copy index from its observations did not complete.","Retries automatically; repeated failures need server-log inspection.","bad"],
     copy_observation_refused:["Copy observations refused","The observed copy fragments can never seal this source as they are.","No retry will help with these observations; a fresh copy of the title records new ones.","bad"],
+    copy_target_exceeded:["Keyframes too far apart to stream as is","One segment of this file would run longer than 16 seconds, so no index for playing it unconverted can be built.","No retry will help with this file; it plays converted. A replaced file is analysed again.","warn"],
   };
   // Ends of jobs that are not analysis failures; kept out of `known`, which mirrors the server's analysis failure codes.
   // One line: the lines of `known` are read as the analysis failure codes.

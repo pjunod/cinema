@@ -128,16 +128,8 @@ internal class SharedArtworkPayload private constructor(private var data: ByteAr
                             require(body.contentLength() < 0 || body.contentLength() <= SharedArtworkBudget.ASSET_LIMIT)
                             val mime = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
                             require(mime in setOf("image/png", "image/jpeg", "image/webp"))
-                            val bytes = ByteArray(SharedArtworkBudget.ASSET_LIMIT)
-                            val source = body.source()
-                            var length = 0
-                            while (length < bytes.size) {
-                                currentCoroutineContext().ensureActive(); plan.requireCurrent()
-                                val count = source.read(bytes, length, minOf(65536, bytes.size - length))
-                                if (count < 0) break
-                                length += count
-                            }
-                            require(length > 0 && source.exhausted()) { "Shared artwork exceeds its bound" }
+                            val context = currentCoroutineContext()
+                            val (bytes, length) = readSharedArtwork(body.source(), body.contentLength()) { context.ensureActive(); plan.requireCurrent() }
                             currentCoroutineContext().ensureActive(); plan.requireCurrent()
                             transferred = true
                             SharedArtworkPayload(bytes, length, requireNotNull(mime), response.header("X-Plurx-Art-Cache-Key"), admission)
@@ -154,6 +146,29 @@ internal class SharedArtworkPayload private constructor(private var data: ByteAr
             } finally { pending.getAndSet(null)?.close() }
         }
     }
+}
+
+/**
+ * Reads one picture into a buffer near its own size, and refuses one over [limit]. A poster is tens of
+ * kilobytes: a buffer of the whole limit for each would fill a television's heap from a single page.
+ */
+internal fun readSharedArtwork(source: okio.BufferedSource, declared: Long, limit: Int = SharedArtworkBudget.ASSET_LIMIT,
+    beforeRead: () -> Unit = {}): Pair<ByteArray, Int> {
+    var bytes = ByteArray(if (declared in 1..limit.toLong()) declared.toInt() else minOf(65536, limit))
+    var length = 0
+    while (true) {
+        beforeRead()
+        if (length == bytes.size) {
+            if (source.exhausted()) break
+            require(length < limit) { "Shared artwork exceeds its bound" }
+            bytes = bytes.copyOf(minOf(limit.toLong(), length * 2L).toInt())
+        }
+        val count = source.read(bytes, length, minOf(65536, bytes.size - length))
+        if (count < 0) break
+        length += count
+    }
+    require(length > 0) { "Shared artwork is empty" }
+    return bytes to length
 }
 
 /** Raw Bitmap never escapes. UI consumers retain this owner until actual

@@ -2167,7 +2167,7 @@ async fn a_start_curator_took_is_answered_for_its_sender_alone() {
         assert!(store.delete_user(ada).await.expect("delete"), "{backend}");
         let next = store.create_user("cy", "hash", false).await.expect("cy").id;
         wire(store, next).await;
-        assert_eq!(next, ada, "{backend}: the id is reused");
+        assert!(next > ada, "{backend}: the id is not reused");
         assert!(
             !answered(next, Some(95_396), None).await,
             "{backend}: not their request"
@@ -2480,14 +2480,14 @@ async fn deleting_a_starter_keeps_only_the_leave_curator_needs() {
             0,
             "{backend}: bo's unsent start went with bo"
         );
-        let reused = store
+        let later = store
             .create_user("dee", "hash", false)
             .await
             .expect("dee")
             .id;
-        wire(store.as_ref(), reused).await;
+        wire(store.as_ref(), later).await;
         assert!(store
-            .binge_start_intents(reused)
+            .binge_start_intents(later)
             .await
             .expect("dee")
             .is_empty());

@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.tv-live-back-single-owner"
+commits = ["a623fe89a47f60c0f640c2d0b2e5fa8ff891e8fe"]
+source = "clients/android/app/src/main/java/tv/plurx/app/livetv/LiveTvKeyAdapter.kt"
+source_anchor = "if (surface == LiveTvInputSurface.TenFoot && event.key == Key.Back) return@onPreviewKeyEvent false"
+test = "clients/android/app/src/androidTest/java/tv/plurx/app/livetv/LiveTvFullscreenFocusTest.kt"
+test_anchor = 'assertFalse("one Back should keep the picture fullscreen", shown("■ Stop"))'

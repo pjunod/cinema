@@ -854,12 +854,54 @@ pub async fn plan_tracks(
     source: &std::fs::File,
     probed: &[ProbedTrack],
 ) -> Option<RideAlongPlan> {
+    prepare_tracks(gate, file_id, source, probed, PlanPurpose::Index).await
+}
+
+/// A simultaneous local pass owns the source. Waiting for it does not
+/// consume a retry, unlike a failed attempt to stage the extraction.
+#[derive(Debug)]
+pub struct ExtractionBusy;
+
+/// A standalone subtitle pass has no index to jeopardize. It still respects
+/// the file claim, source identity, publication coverage and staging limits.
+pub async fn plan_extraction(
+    gate: &RideAlongGate,
+    file_id: i64,
+    source: &std::fs::File,
+    probed: &[ProbedTrack],
+) -> Result<Option<RideAlongPlan>, ExtractionBusy> {
+    if probed.is_empty() {
+        return Ok(None);
+    }
+    let claim = FileClaim::take(&gate.root, file_id).ok_or(ExtractionBusy)?;
+    Ok(prepare_tracks(
+        gate,
+        file_id,
+        source,
+        probed,
+        PlanPurpose::Extraction(claim),
+    )
+    .await)
+}
+
+enum PlanPurpose {
+    Index,
+    Extraction(FileClaim),
+}
+
+async fn prepare_tracks(
+    gate: &RideAlongGate,
+    file_id: i64,
+    source: &std::fs::File,
+    probed: &[ProbedTrack],
+    purpose: PlanPurpose,
+) -> Option<RideAlongPlan> {
     if probed.is_empty() {
         return None;
     }
     let live =
         crate::fragment_index_cluster::source_stamp(&plurx_core::media_io::fstat(source).ok()?);
-    {
+    if matches!(purpose, PlanPurpose::Index) {
         let key = (gate.root.clone(), file_id);
         let mut failed = failed_rides();
         match failed.get(&key) {
@@ -920,7 +962,10 @@ pub async fn plan_tracks(
     if tracks.is_empty() {
         return None;
     }
-    let claim = FileClaim::take(&gate.root, file_id)?;
+    let claim = match purpose {
+        PlanPurpose::Index => FileClaim::take(&gate.root, file_id)?,
+        PlanPurpose::Extraction(claim) => claim,
+    };
     let source_pin = crate::playback_cache::pin(&dir).ok()?;
     let reserved_bytes = (tracks.len() as u64)
         .saturating_mul(MAX_TRACK_BYTES)

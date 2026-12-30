@@ -1302,6 +1302,7 @@ mod tests {
             repair_dvh1_depth: false,
             parameter_sets: vec![vec![0x40, 0x01, 0x0c]],
             hdr10_sei: Vec::new(),
+            entry_sets: Default::default(),
         };
         // This init has no hvcC, so promotion no-ops and the two agree...
         let identity = InitIdentity::establish(&first, promoting).expect("establish");

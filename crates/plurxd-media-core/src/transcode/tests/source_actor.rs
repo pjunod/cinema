@@ -417,11 +417,10 @@ async fn source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_rec
 
 /// A Source-first copy of a title that redefines its parameter sets measures
 /// the census under the Source's own owner and records it without moving the
-/// grant's witnessed revision. The change falls inside the window playback
-/// needs, so the copy then ends as `hevc_configuration_unsupported`, which the
-/// receiver answers with "Convert it to play".
+/// grant's witnessed revision. The copy keeps the changing parameter sets
+/// in band and serves its first segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_refused() {
+async fn source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_played() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
         SOURCE_FIXTURE_COPY,
         SourceFixtureVideo::Hdr10UncensusedVarying,
@@ -682,7 +681,10 @@ async fn source_copy_preadmission_fixture_with_video(
         std::fs::write(&list, "file 'first.mp4'\nfile 'second.mp4'\n").expect("concat list");
         let joined = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
             .args(["-v", "error", "-f", "concat", "-safe", "0", "-i"])
-            .arg(&list)
+            // The concat demuxer resolves relative names as URLs. Feed it
+            // the basename so a Windows verbatim path cannot eat the parent.
+            .current_dir(directory.path())
+            .arg("concat.txt")
             .args(["-c", "copy", "-y"])
             .arg(&file)
             .output()
@@ -2390,16 +2392,32 @@ async fn source_actual_actor(
         Err(SourceWorkerError::Deadline)
     ));
     if matches!(video, SourceFixtureVideo::Hdr10UncensusedVarying) {
-        assert!(matches!(
-            actor
-                .wait_ready(Instant::now() + Duration::from_secs(15))
-                .await,
-            Err(SourceWorkerError::HevcConfigurationUnsupported)
-        ));
-        assert_eq!(
-            actor.startup_failure_stage(),
-            Some("growing.eligible_window")
-        );
+        // The start's own census makes the copy keep every in-band set, and
+        // such a copy may redefine its PPS.
+        actor
+            .wait_ready(Instant::now() + Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "a copy that keeps its changing PPS: {error:?} at {:?}: {:?}",
+                    actor.startup_failure_stage(),
+                    actor.startup_failure_reason()
+                )
+            });
+        let segment = actor
+            .open_resource(
+                &SharingHlsResource::parse("seg00000.m4s").expect("typed copied segment"),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect("actual copied segment");
+        let (payload, guard) = segment.into_parts();
+        let SourceResourcePayload::File(served) = payload else {
+            panic!("copied media file")
+        };
+        assert!(served.len > 0);
+        drop(served);
+        drop(guard);
         let file = state
             .store
             .get_file(1)
@@ -2420,7 +2438,7 @@ async fn source_actual_actor(
         actor
             .retire_for_test()
             .await
-            .expect("actual refused copy settlement");
+            .expect("actual kept copy settlement");
         ingress_monitor.join().await;
         return;
     }
@@ -3907,11 +3925,12 @@ async fn source_encoded_probe_retains_actual_permit_after_injected_wait_failure(
     Box::pin(source_copy_preadmission_fixture(15)).await;
 }
 
-/// The legacy probe checks the proof it carries to the child, so holding it
-/// past that proof's age refuses.
+/// The legacy probe's first child, the reporter query, has five seconds of its
+/// own, so holding it that long refuses the start. An expired observation
+/// alone does not: a later child is authorized on a new one.
 #[cfg(not(target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_encoded_probe_refuses_expired_original_observation() {
+async fn source_encoded_probe_refuses_a_reporter_past_its_own_deadline() {
     Box::pin(source_copy_preadmission_fixture(16)).await;
 }
 

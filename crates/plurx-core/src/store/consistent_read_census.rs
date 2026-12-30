@@ -95,7 +95,11 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // The nearby table of device sign-ins checks its committed shape: one more.
     // `settings_with_prefix` lists the sharing key holder's share records,
     // which its caller changes and removes: one more.
-    ("hiqlite.rs", 134),
+    // Deleting an account reads the adaptive ledger's shape and whether the
+    // account has history in it; a refusal reads whether playback is open. The
+    // deleted account ID mark checks its shape and marker: five more.
+    // The queue upkeep command checks its committed statements: one more.
+    ("hiqlite.rs", 140),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -136,7 +140,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Title logos: the item page's and Home's authority fallbacks and the
     // backfill page: three more.
     // The audio sample-entry backfill's candidate page: one more.
-    ("hiqlite_media.rs", 86),
+    // Series identity: the scanner's candidate shows by provider ID or title,
+    // read before it creates one: one more.
+    ("hiqlite_media.rs", 87),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -622,6 +628,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("hdr10plus_generated_shape", STARTUP),
     ("hdr10plus_authored_shape", STARTUP),
     ("title_logos_shape", STARTUP),
+    ("user_identity_shape", STARTUP),
     ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
@@ -637,6 +644,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("subtitle_translation_index_count", STARTUP),
     ("has_waiter_consumer_index", STARTUP),
     ("has_maintenance_indexes", STARTUP),
+    ("has_queue_upkeep", STARTUP),
     ("reader_turn_schema", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),

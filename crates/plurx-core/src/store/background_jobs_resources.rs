@@ -334,20 +334,34 @@ fn scrub_read_blocks(resource: &str, now: &str) -> String {
         hungry_playback(resource, now),
     )
 }
-/// The preview sweep, in either class, gives way to [`viewer_demand`].
-fn is_sweep(owner: &BackgroundSourceOwner) -> bool {
-    matches!(owner, BackgroundSourceOwner::IdleReader { .. }) || is_scrub_read(owner)
+/// The read-preparation slot of the whole-file hash that makes a generated
+/// subtitle track durable. The other slots prove a source for a reader who is
+/// waiting; this one runs after the captions are already on screen.
+pub const SUBTITLE_PROMOTION_SLOT: u8 = 63;
+fn is_subtitle_promotion(owner: &BackgroundSourceOwner) -> bool {
+    matches!(owner, BackgroundSourceOwner::ReadAttestation { lease, .. }
+        if lease.resource.strip_prefix("subtitle-read-attest:")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .and_then(|(_, slot)| slot.parse::<u8>().ok()) == Some(SUBTITLE_PROMOTION_SLOT))
 }
-/// Whether [`viewer_demand`] stops this owner now. A sweep asks before each
-/// write that would let it read. A viewer who starts to wait after the answer
-/// is seen by the sweep's next look (`background_may_continue`), like one who
+/// Reads nobody waits for: the preview sweep, in either class, and the
+/// subtitle promotion hash. They give way to [`viewer_demand`]. The hash still
+/// displaces analysis and jobs that no viewer waits for.
+fn gives_way(owner: &BackgroundSourceOwner) -> bool {
+    matches!(owner, BackgroundSourceOwner::IdleReader { .. })
+        || is_scrub_read(owner)
+        || is_subtitle_promotion(owner)
+}
+/// Whether [`viewer_demand`] stops this owner now. Such a read asks before
+/// each write that would let it read. A viewer who starts to wait after the
+/// answer is seen by its next look (`background_may_continue`), like one who
 /// starts to wait after the write.
 async fn viewer_waits<T: QueueSql>(
     store: &T,
     owner: &BackgroundSourceOwner,
     body: &serde_json::Value,
 ) -> Result<bool, StoreError> {
-    if !is_sweep(owner) {
+    if !gives_way(owner) {
         return Ok(false);
     }
     let resources = background_owner_resources(owner);
@@ -816,7 +830,7 @@ pub(super) async fn background_may_continue<T: QueueSql>(
         "resource.resource_key",
         "json_extract($1,'$.now_ms')",
     );
-    let blocked = if is_sweep(&owner) {
+    let blocked = if gives_way(&owner) {
         format!("({blocked} OR {})", viewer_demand("resource.resource_key"))
     } else {
         blocked
@@ -917,6 +931,29 @@ pub(super) async fn foreground_pressure<T: QueueSql>(
         .map(|row| decode(row))
         .transpose()
         .map(|value| value.unwrap_or(false))
+}
+
+/// The files among `file_ids` whose disk a viewer's job or analysis wants:
+/// [`viewer_demand`] for reads that have not taken their lease yet. Files share
+/// a few disks, so the live waiters are looked through once per disk.
+pub(super) async fn files_viewers_wait_for<T: QueueSql>(
+    store: &T,
+    file_ids: Vec<i64>,
+    now_ms: i64,
+) -> Result<Vec<i64>, StoreError> {
+    if now_ms < 0 || file_ids.iter().any(|id| *id <= 0) {
+        return Err(StoreError::Task("invalid source demand query".into()));
+    }
+    if file_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let waits = viewer_demand("disk.resource_key");
+    let rows = store.queue_sql(format!("WITH asked AS MATERIALIZED (SELECT file_id,resource_key FROM source_lease_file_resources WHERE file_id IN (SELECT value FROM json_each($1,'$.file_ids')) AND resource_key LIKE 'source_io%'),
+          disk AS MATERIALIZED (SELECT DISTINCT resource_key FROM asked),
+          wanted AS MATERIALIZED (SELECT resource_key FROM disk WHERE {waits})
+        SELECT DISTINCT CAST(file_id AS TEXT) AS result_json FROM asked WHERE resource_key IN (SELECT resource_key FROM wanted)"),
+        encode(&serde_json::json!({"file_ids":file_ids,"now_ms":now_ms}))?,false,true).await?;
+    rows.iter().map(|row| decode(row)).collect()
 }
 
 /// Canonical SQLite definitions, used by the replicated extension installer.
@@ -1603,12 +1640,23 @@ mod source_tests {
         };
 
         let (store, source) = coordinator_fixture();
-        coordinator::establish(&store, "coordinator", source.clone(), 1000)
+        // A local play's request id grows when encoded into the physical lease.
+        let request_id = "a".repeat(64);
+        store
+            .0
+            .lock()
+            .expect("connection")
+            .execute(
+                "UPDATE analysis_requests SET request_id=?1 WHERE request_id='coordinator'",
+                [&request_id],
+            )
+            .expect("local play request");
+        coordinator::establish(&store, &request_id, source.clone(), 1000)
             .await
             .expect("establish");
         let claim = coordinator::claim(
             &store,
-            "coordinator",
+            &request_id,
             source.clone(),
             "worker",
             0,
@@ -2049,6 +2097,35 @@ mod source_tests {
         assert!(release_background_custody(&store, recovered, 1002)
             .await
             .expect("no-reader delete"));
+    }
+
+    #[test]
+    fn analysis_phase_leases_keep_owner_and_sequence_across_the_receipt_limit() {
+        let key = |n, fence| {
+            background_owner_key(&BackgroundSourceOwner::Analysis {
+                request_id: "a".repeat(n),
+                node_id: "worker".into(),
+                fence,
+            })
+            .expect("valid Analysis claim")
+        };
+        // analysis: + 2*55 hex bytes + :1:1 is 123 bytes. A longer fence
+        // or sequence can cross the limit for the very same request.
+        let owner = key(55, 1);
+        let old = format!("{owner}:1");
+        assert_eq!(analysis_phase_lease_id(&owner, 1), old);
+        assert!(lease_of_owner(&old, &owner));
+        for n in [55, 60, 64, 128] {
+            let owner = key(n, i64::MAX);
+            let legacy = format!("{owner}:{}", i64::MAX);
+            let id = analysis_phase_lease_id(&owner, i64::MAX);
+            assert!(legacy.len() > 128);
+            assert!(id.len() <= 128);
+            assert!(lease_of_owner(&id, &owner));
+            assert!(lease_of_owner(&legacy, &owner));
+            assert!(!lease_of_owner(&id, &key(n, i64::MAX - 1)));
+            assert_ne!(id, analysis_phase_lease_id(&owner, i64::MAX - 1));
+        }
     }
 
     #[test]
@@ -3087,6 +3164,62 @@ mod source_tests {
         assert!(!background_may_continue(&store, pictures, 1002)
             .await
             .expect("pictures authority"));
+    }
+    /// The hash that makes a finished track durable outranks background work,
+    /// so it must leave for a viewer: beside it, a caption job was claimed and
+    /// refused its bytes once a second for the whole film. A hash a reader
+    /// waits for keeps its rank.
+    #[tokio::test]
+    async fn the_subtitle_promotion_hash_leaves_for_a_waiting_viewer() {
+        let store = fixture();
+        set_readers(&store, 2);
+        let promotion = preparation(
+            &store,
+            &format!("subtitle-read-attest:worker:{SUBTITLE_PROMOTION_SLOT}"),
+        );
+        let reader = preparation(&store, "subtitle-read-attest:worker:0");
+        for owner in [&promotion, &reader] {
+            assert!(register_background_custody(&store, owner.clone(), 1000)
+                .await
+                .expect("admission")
+                .is_some());
+            assert!(background_may_continue(&store, owner.clone(), 1001)
+                .await
+                .expect("authority"));
+        }
+        assert_eq!(
+            files_viewers_wait_for(&store, vec![1], 1001)
+                .await
+                .expect("demand"),
+            [0_i64; 0]
+        );
+        store.0.lock().expect("connection").execute_batch("INSERT INTO analysis_requests(request_id,state,updated_at_ms,file_id,component) VALUES('awaited','queued',1000,1,'fragment_index');
+            INSERT INTO background_job_waiters(request_scope,request_id,state,job_id,deadline_ms) VALUES('playback-analysis','viewer','pending','awaited',5000);").expect("awaited analysis");
+        assert_eq!(
+            files_viewers_wait_for(&store, vec![1], 1002)
+                .await
+                .expect("demand"),
+            [1]
+        );
+        assert!(!background_may_continue(&store, promotion.clone(), 1002)
+            .await
+            .expect("promotion authority"));
+        assert!(claim_background_service(&store, promotion.clone(), 1002)
+            .await
+            .expect("promotion service")
+            .is_none());
+        assert!(background_may_continue(&store, reader, 1002)
+            .await
+            .expect("reader authority"));
+        assert_eq!(
+            files_viewers_wait_for(&store, vec![1], 5001)
+                .await
+                .expect("demand"),
+            [0_i64; 0]
+        );
+        assert!(background_may_continue(&store, promotion, 5001)
+            .await
+            .expect("promotion authority"));
     }
     /// A viewer waits for an analysis that still has to start. Neither sweep
     /// class may keep it from the source, even below the reader limit.
@@ -4187,16 +4320,36 @@ pub(super) async fn register_background_custody<T: QueueSql>(
 }
 const OFFLINE_LEASE_EXPIRY: &str = "json_extract($1,'$.now_ms')+30000";
 const _: () = assert!(super::background_jobs::JOB_LEASE_MS == 30_000);
-/// A lease id is the owner's key, or (for a coordinated analysis phase) the
-/// owner's key and its phase sequence.
+/// A physical read must fit the 128-byte full-source receipt. Analysis owner
+/// keys hex-encode up to 128 request bytes before adding the fence. Keep the
+/// old spelling where it fits. A separate prefix prevents a digest from
+/// aliasing a short request whose hex spelling happens to be that digest.
+pub fn analysis_phase_lease_id(owner_key: &str, sequence: i64) -> String {
+    use sha2::{Digest, Sha256};
+
+    let id = format!("{owner_key}:{sequence}");
+    if id.len() <= 128 {
+        return id;
+    }
+    let digest = Sha256::digest(owner_key.as_bytes());
+    format!("analysis-phase:{digest:x}:{sequence}")
+}
+
 fn lease_of_owner(lease_id: &str, key: &str) -> bool {
-    super::source_leases::lease_id_valid(lease_id)
-        && (lease_id == key
-            || (key.starts_with("analysis:")
-                && lease_id
-                    .strip_prefix(key)
-                    .and_then(|rest| rest.strip_prefix(':'))
-                    .is_some_and(|sequence| sequence.parse::<i64>().is_ok_and(|n| n > 0))))
+    if !super::source_leases::lease_id_valid(lease_id) {
+        return false;
+    }
+    if lease_id == key {
+        return true;
+    }
+    let Some((prefix, phase)) = lease_id.rsplit_once(':') else {
+        return false;
+    };
+    // A rolling upgrade must still release phases begun with the full key.
+    key.starts_with("analysis:")
+        && phase
+            .parse::<i64>()
+            .is_ok_and(|n| n > 0 && (prefix == key || lease_id == analysis_phase_lease_id(key, n)))
 }
 pub(super) async fn release_background_custody<T: QueueSql>(
     store: &T,

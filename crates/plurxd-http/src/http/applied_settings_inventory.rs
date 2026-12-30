@@ -58,6 +58,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
         true,
     ),
     ("http/preparation.rs", "status", 2, false),
+    // Whether a peer may own the play the Picture row describes: display
+    // only; the start's own placement reads `remote_placement_ready`.
+    ("http/picture.rs", "upgrade_outlook", 1, true),
     ("http/stream.rs", "decision_for_file", 1, true),
     ("http/stream.rs", "readrate_setting", 1, true),
     // D3b: the create's one planning read, for the ingress and a remote
@@ -209,6 +212,12 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "decision_for_source_file",
     ),
     (
+        "http/picture.rs",
+        "upgrade_outlook",
+        "http/picture.rs",
+        "picture_for_decision",
+    ),
+    (
         "http/stream.rs",
         "readrate_setting",
         "http/stream.rs",
@@ -325,6 +334,15 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "read_preparation_lanes",
         "plurxd-app/job_manager.rs",
         "background_work_loop_with_ready",
+    ),
+    // A pass waiting for the output lane looks again: the answer can only
+    // end the wait, and an unreadable view keeps it waiting. After the wait
+    // the claim re-reads its row from the Store.
+    (
+        "plurxd-app/job_manager.rs",
+        "read_preparation_lanes",
+        "plurxd-app/job_manager.rs",
+        "output_withdrawn",
     ),
     // The scheduler's produce-cache wake opens the same lanes.
     (

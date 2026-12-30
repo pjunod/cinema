@@ -166,6 +166,7 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         ("continuous_family_start_incompatible", Refuse),
         ("vod_family_invalid", Refuse),
         ("vod_family_capacity", Refuse),
+        (super::NO_FEL_CODE, Refuse),
         // A processed (FEL) preparation found no admitted worker here: the
         // slot is held or adaptive admission refused. The processed upgrade
         // retries it on an eligible peer; a rolling fallback would serve a

@@ -51,6 +51,12 @@ class IgnoreRegexCase(unittest.TestCase):
 class StoreShardExportHomesCase(unittest.TestCase):
     """The shard export names the homes of the image that compiled its binary."""
 
+    def test_store_child_processes_share_a_profile_per_binary(self):
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".forgejo/workflows/store-shards.yml").read_text(encoding="utf-8")
+        setup = workflow.split("- name: Prepare a fresh Store profile directory", 1)[1].split("- name:", 1)[0]
+        self.assertIn("LLVM_PROFILE_FILE=%s/%%m.profraw", setup)
+
     def test_pinned_homes_follow_the_store_shard_build_image(self):
         root = Path(__file__).resolve().parents[2]
         dockerfile = (root / "docker" / "Dockerfile.store-shard").read_text(encoding="utf-8")

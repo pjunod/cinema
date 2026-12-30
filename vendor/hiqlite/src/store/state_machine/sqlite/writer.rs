@@ -48,6 +48,11 @@ pub enum WriterRequest {
         hold: ValidationPrecommitHold,
         registered: oneshot::Sender<()>,
     },
+    #[cfg(feature = "validation-test-helpers")]
+    LimitDatabasePages {
+        pages: u32,
+        ack: oneshot::Sender<()>,
+    },
     #[cfg(test)]
     HoldForStartupDrain {
         entered: oneshot::Sender<()>,
@@ -293,6 +298,9 @@ CREATE TABLE IF NOT EXISTS _metadata
         let hook_mark = Arc::clone(&mark);
         conn.update_hook(Some(
             move |action, database: &str, table: &str, _rowid: i64| {
+                if action == rusqlite::hooks::Action::SQLITE_INSERT && database == "main" {
+                    hook_mark.cuts.note_insert(table);
+                }
                 hook_mark.note_row_change(
                     action == rusqlite::hooks::Action::SQLITE_DELETE,
                     database,
@@ -960,6 +968,7 @@ CREATE TABLE IF NOT EXISTS _metadata
                         }
                         copy_in_flight = false;
                     }
+                    mark.cuts.stop();
                     let start = Instant::now();
                     info!("Starting snapshot restore from {}", path);
                     let result = conn.restore(
@@ -1192,6 +1201,13 @@ CREATE TABLE IF NOT EXISTS _metadata
                     let _ = release.blocking_recv();
                 }
                 #[cfg(feature = "validation-test-helpers")]
+                WriterRequest::LimitDatabasePages { pages, ack } => {
+                    conn.pragma_update(None, "max_page_count", pages)
+                        .expect("the page limit to be set");
+                    let _ = ack.send(());
+                }
+
+                #[cfg(feature = "validation-test-helpers")]
                 WriterRequest::RegisterPrecommitHold { hold, registered } => {
                     precommit_hold = Some(hold);
                     let _ = registered.send(());
@@ -1200,6 +1216,7 @@ CREATE TABLE IF NOT EXISTS _metadata
         }
 
         warn!("SQL writer is shutting down");
+        mark.cuts.stop();
         if copy_in_flight && let Ok(completion) = copy_rx.recv() {
             complete_snapshot_copy(completion, &mut sm_data, &conn);
         }
@@ -1452,11 +1469,18 @@ fn publish_then_send<T: ReplyOutcome>(
     value: T,
     kind: WriterReply,
 ) {
+    let committed = value.failure().is_none();
     if let Some(conn) = conn {
         mark.note_schema_version(schema_version(conn));
     }
     mark.publish(applied.map(|log_id| log_id.index));
     send_reply(kind, applied, tx, value);
+    // Plurx patch 45: after the reply, which it must not delay, and before
+    // this thread takes the next entry, which the cut must not see.
+    if let Some(conn) = conn {
+        mark.cuts
+            .pin(conn, applied.map(|log_id| log_id.index), committed);
+    }
 }
 
 /// Which request an abandoned reply answered (Plurx patch 32). A fixed set,
@@ -1661,25 +1685,8 @@ fn pin_snapshot_cut(
     live: &StateMachineData,
 ) -> Result<rusqlite::Connection, std::io::Error> {
     let result = (|| -> Result<_, rusqlite::Error> {
-        let journal: String = writer.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-        if !journal.eq_ignore_ascii_case("wal") {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
         persist_metadata(writer, cut)?;
-        let reader = rusqlite::Connection::open_with_flags(
-            writer
-                .path()
-                .ok_or(rusqlite::Error::InvalidPath(std::path::PathBuf::new()))?,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        reader.execute_batch("BEGIN")?;
-        // BEGIN alone is deferred. Reading this row establishes the exact WAL
-        // read mark while the single writer still owns the cut.
-        let _: Vec<u8> =
-            reader.query_row("SELECT data FROM _metadata WHERE key = 'meta'", [], |row| {
-                row.get(0)
-            })?;
-        Ok(reader)
+        crate::applied_cut::open_pinned_reader(writer)
     })();
     // The live database must not claim an unsuccessful copy's new id.
     let restore = persist_metadata(writer, live);
@@ -2957,6 +2964,7 @@ mod applied_mark_tests {
         root: std::path::PathBuf,
         writer: flume::Sender<WriterRequest>,
         mark: AppliedMarkHandle,
+        cuts: Arc<AppliedMark>,
         /// Revisions once the fixture's own `CREATE TABLE`s have applied
         /// (each moved every slot: a schema change).
         base: (u64, u64),
@@ -2990,7 +2998,12 @@ mod applied_mark_tests {
             connection
                 .execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
                 .unwrap();
-            let mark = AppliedMark::new(&["settings", "media_sessions"]);
+            let mark = AppliedMark::with_deletes_only(
+                &["settings", "media_sessions"],
+                &[] as &[&str],
+                Some("media_sessions"),
+            );
+            let cuts = Arc::clone(&mark);
             let handle = mark.handle();
             let writer = spawn_writer(
                 connection,
@@ -3006,6 +3019,7 @@ mod applied_mark_tests {
                 root,
                 writer,
                 mark: handle,
+                cuts,
                 base: (0, 0),
             }
         }
@@ -3200,6 +3214,75 @@ mod applied_mark_tests {
         assert_eq!(fixture.revisions(), (2, 0));
         assert_eq!(fixture.mark.applied_index(), 8);
         fixture.shutdown().await;
+    }
+
+    /// Plurx patch 45: a cut shows what its own entry left and nothing later,
+    /// and only a committed insert into the registered table pins one.
+    #[tokio::test]
+    async fn a_cut_is_the_database_at_its_own_entry() {
+        fn sessions(cut: &crate::AppliedCut) -> i64 {
+            cut.reader()
+                .query_row("SELECT COUNT(*) FROM media_sessions", [], |row| row.get(0))
+                .unwrap()
+        }
+        let fixture = Fixture::start().await;
+        // Nobody listens yet: an insert pins nothing.
+        fixture
+            .execute("INSERT INTO media_sessions VALUES ('a', 'on')", 4)
+            .await
+            .unwrap();
+        let cuts = fixture.cuts.cuts.subscribe();
+        for (sql, index) in [
+            ("INSERT INTO settings VALUES ('k', '1')", 5),
+            ("UPDATE media_sessions SET state = 'off'", 6),
+        ] {
+            fixture.execute(sql, index).await.unwrap();
+        }
+        // Rolled back whole: the hook saw the first insert, the commit did not.
+        fixture
+            .transaction(
+                &[
+                    "INSERT INTO media_sessions VALUES ('b', 'on')",
+                    "INSERT INTO missing VALUES (1)",
+                ],
+                7,
+            )
+            .await
+            .unwrap_err();
+        fixture
+            .transaction(
+                &[
+                    "INSERT INTO media_sessions VALUES ('c', 'on')",
+                    "DELETE FROM settings",
+                ],
+                8,
+            )
+            .await
+            .unwrap();
+        // Pins nothing while the first cut is held.
+        fixture
+            .execute("INSERT INTO media_sessions VALUES ('d', 'on')", 9)
+            .await
+            .unwrap();
+        let cut = cuts.recv().await.unwrap();
+        assert_eq!((cut.applied_index, sessions(&cut)), (8, 2));
+        let settings: i64 = cut
+            .reader()
+            .query_row("SELECT COUNT(*) FROM settings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(settings, 0, "the whole entry is in its cut");
+        assert!(!cut.stopped());
+        drop(cut);
+        fixture
+            .execute("INSERT INTO media_sessions VALUES ('e', 'on')", 10)
+            .await
+            .unwrap();
+        let cut = cuts.recv().await.unwrap();
+        assert_eq!((cut.applied_index, sessions(&cut)), (10, 4));
+        let root = fixture.stop().await;
+        assert!(cut.stopped(), "a closing writer tells the reader to stop");
+        drop(cut);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

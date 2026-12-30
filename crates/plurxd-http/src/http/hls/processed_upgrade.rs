@@ -293,11 +293,13 @@ fn recorded_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
     }
 }
 
-/// A skip reason that is a refusal naming a Dolby Vision fallback, as its
+/// A scan exclusion or a refusal naming a Dolby Vision fallback, as its
 /// code and the sentence a viewer reads.
 fn declined_refusal(reason: &str) -> Option<(&str, &str)> {
     crate::transcode::vod_refusal(reason).filter(|(code, _)| {
-        plurx_core::transcode::dv_processing::DvFallbackReason::from_refusal_code(code).is_some()
+        *code == crate::transcode::NO_FEL_CODE
+            || plurx_core::transcode::dv_processing::DvFallbackReason::from_refusal_code(code)
+                .is_some()
     })
 }
 

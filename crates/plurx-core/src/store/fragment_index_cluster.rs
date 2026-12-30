@@ -180,14 +180,13 @@ pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
 }
 
 /// [`analysis_source_capacity_clause`] for the physical phase of a copy
-/// coordinator. Its lease is charged to the analysis group, but a viewer's
-/// start asked for it and it waits in that group (`reader_turns`), so that
-/// group's turn admits it whatever the index backlog was served. One that did
-/// not wait, such as the next start's index after this one, takes the
-/// analysis group's turn like any request.
+/// coordinator. A viewer's start asked for it, and it waits in that group and
+/// is charged to it (`reader_turns::play_charge`), so only that group's turn
+/// admits it while other work waits, ordinary index builds included.
 pub(crate) fn coordination_source_capacity_clause(now: &str, node: &str) -> String {
-    let [foreground, readers, background, turn] =
+    let [foreground, readers, background, _] =
         analysis_source_capacity_terms(now, node, false).map(|(_, term)| term);
+    let others = super::reader_turns::others_want("required.resource_key", now);
     let start = super::reader_turns::start_reads_turn("required.resource_key", now);
     format!(
         "NOT EXISTS (SELECT 1 FROM analysis_required_resources required
@@ -195,7 +194,7 @@ pub(crate) fn coordination_source_capacity_clause(now: &str, node: &str) -> Stri
         {foreground}
         OR {readers}
         OR {background}
-        OR ({turn} AND NOT {start})))"
+        OR ({others} AND NOT {start})))"
     )
 }
 
@@ -1401,6 +1400,9 @@ pub(super) fn analysis_canonical_cte(live: &str) -> String {
     LEFT JOIN cluster_fragment_index_jobs job
       ON request.cache_rank = 1 AND job.cache_key = request.result_cache_key
      AND job.target_node_id = request.target_node_id
+     -- Retirement ends this target's demand. The shared build can keep
+     -- serving another reader, but cannot revive the removed target.
+     AND NOT (request.state = 'cancelled' AND request.last_error_code IS 'node_removed')
     LEFT JOIN files ON files.id = request.file_id
     LEFT JOIN items ON items.id = files.item_id
   UNION ALL
@@ -1580,6 +1582,9 @@ pub(super) fn analysis_summary_cte(live: &str) -> String {
     LEFT JOIN cluster_fragment_index_jobs job
       ON job.cache_key = request.result_cache_key
      AND job.target_node_id = request.target_node_id
+     -- Retirement ends this target's demand. The shared build can keep
+     -- serving another reader, but cannot revive the removed target.
+     AND NOT (request.state = 'cancelled' AND request.last_error_code IS 'node_removed')
      -- A nonempty reference can attach a job in any state or age. An empty
      -- key can only attach if the job qualifies for the standalone window.
      AND (request.result_cache_key <> '' OR EXISTS (
@@ -2423,7 +2428,8 @@ pub(crate) fn settle_retired_engine_request_sql() -> String {
 /// Terminal codes that say newer demand replaced the request, so running it
 /// again can only end the same way.
 const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
-    "'pipeline_superseded', 'source_superseded', 'source_changed', 'source_deleted'";
+    "'pipeline_superseded', 'publication_superseded', 'source_superseded', 'source_changed', \
+     'source_deleted'";
 
 /// Terminal codes that are a verdict about the file itself: the work ran and
 /// this revision of the source cannot be done (the indexer's
@@ -4276,12 +4282,16 @@ fn class_from_code(code: u8) -> Option<CutClass> {
 pub(crate) const ANALYSIS_RESULT_TARGET_FORCE_SCHEMA: &str = "CREATE INDEX IF NOT EXISTS analysis_requests_result_target_force ON analysis_requests(result_cache_key, target_node_id, force_rebuild);";
 
 /// Production retention statement, shared by both backends and plan tests.
+/// A failed job is kept while its file is unchanged, as the verdict on that
+/// file. One that ended `publication_superseded` says nothing about the file:
+/// kept, it would refuse the key again once the newer index is itself pruned.
 #[doc(hidden)]
 pub const FRAGMENT_PRUNE_CANDIDATES: &str = "SELECT j.cache_key AS cache_key
                    FROM cluster_fragment_index_jobs j
                   WHERE (j.state IN ('ready', 'cancelled') OR (
                     j.state = 'failed' AND (
-                      NOT EXISTS (SELECT 1 FROM files current_file
+                      j.last_error_code = 'publication_superseded'
+                      OR NOT EXISTS (SELECT 1 FROM files current_file
                         WHERE current_file.id = j.file_id
                           AND current_file.size = j.source_size
                           AND current_file.mtime = j.source_mtime)
@@ -4313,7 +4323,8 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
                   FROM cluster_fragment_index_jobs terminal_job
                  WHERE (terminal_job.state IN ('ready', 'cancelled') OR (
                    terminal_job.state = 'failed' AND (
-                     NOT EXISTS (SELECT 1 FROM files current_file
+                     terminal_job.last_error_code = 'publication_superseded'
+                     OR NOT EXISTS (SELECT 1 FROM files current_file
                        WHERE current_file.id = terminal_job.file_id
                          AND current_file.size = terminal_job.source_size
                          AND current_file.mtime = terminal_job.source_mtime)

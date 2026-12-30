@@ -281,6 +281,20 @@ impl Manifest {
         })
     }
 
+    /// How many bytes an eviction sweep could take, by the same rules as
+    /// [`Self::eviction_candidates`].
+    pub fn evictable_bytes(&self, readers: &[ReaderWindow]) -> u64 {
+        if self.admitted {
+            return 0;
+        }
+        self.states
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !readers.iter().any(|reader| reader.covers(*index as u32)))
+            .map(|(_, state)| state.bytes())
+            .sum()
+    }
+
     /// May this rendition ever be published as a cache hit?
     pub fn admissible(&self, budgets: &Budgets) -> Result<(), Inadmissible> {
         if self.states.is_empty() {
@@ -503,6 +517,7 @@ mod tests {
         let mut manifest = manifest(6, 100_000);
         fill(&mut manifest);
         assert!(manifest.has_evictable(&[], &[]), "before admission");
+        assert!(manifest.evictable_bytes(&[]) > 0, "before admission");
         let budgets = Budgets {
             admission_sizing_bytes: 1 << 40,
             admission_share: 1.0,
@@ -515,6 +530,22 @@ mod tests {
             "an admitted rendition never gives a member up, so a sweep that \
              kept asking would spin"
         );
+        assert_eq!(manifest.evictable_bytes(&[]), 0);
+    }
+
+    #[test]
+    fn evictable_bytes_leave_out_what_a_reader_protects() {
+        let mut manifest = manifest(400, 100_000);
+        assert!(manifest.materialize(3, 1_000, 0));
+        assert!(manifest.materialize(20, 500, 0));
+        let reader = ReaderWindow {
+            back: 2,
+            playhead: 20,
+            frontier: 20,
+            ahead: 2,
+        };
+        assert_eq!(manifest.evictable_bytes(&[]), 1_500);
+        assert_eq!(manifest.evictable_bytes(&[reader]), 1_000);
     }
 
     #[test]

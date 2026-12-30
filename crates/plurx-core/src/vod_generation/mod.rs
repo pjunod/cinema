@@ -525,6 +525,7 @@ where
     let mut state = GenerationRun {
         hdr10plus,
         generated_copy: None,
+        entry_init: None,
         generation,
         landing_clock,
         fitted_landing_time: None,
@@ -674,6 +675,9 @@ struct GenerationRun<'a, S> {
     hdr10plus: Option<Hdr10PlusState>,
     /// The stripped copy's generated-HDR10+ rewrite, placed at the landing.
     generated_copy: Option<GeneratedCopyRewrite>,
+    /// The served init, held when the index names parameter sets to write into
+    /// random access samples that lack them.
+    entry_init: Option<Init>,
 }
 
 /// Select a fully proven suffix; the only omitted rows are identified preroll
@@ -789,6 +793,15 @@ impl<S: Sink> GenerationRun<'_, S> {
         match self.generation.identity.served_init_for(&muxer) {
             Ok(served) => {
                 self.video_id = served.video().map(|video| video.id);
+                if self.generation.retain_hevc_parameter_sets
+                    && self
+                        .generation
+                        .index
+                        .as_ref()
+                        .is_some_and(|index| !index.promotion.entry_sets.is_empty())
+                {
+                    self.entry_init = Some(served.clone());
+                }
                 if self.fitted() {
                     self.fitted_init = Some(served.clone());
                 }
@@ -1554,7 +1567,7 @@ impl<S: Sink> GenerationRun<'_, S> {
                 )))
             })?
             .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets)
-            .leading_with_soundtrack(self.generation.is_copy());
+            .sound_at_keyframes(self.generation.is_copy());
         self.segmenter = Some(segmenter);
 
         // Drop the first `discards` video-carrying fragments — the index
@@ -1610,7 +1623,7 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// One fragment after the landing: keep verifying the candidate index,
     /// including after earlier segments were published, drop it while the
     /// discard to the target entry is unfinished, and otherwise cut it.
-    async fn feed_landed(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+    async fn feed_landed(&mut self, mut fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
         let mut indexed = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
@@ -1634,6 +1647,23 @@ impl<S: Sink> GenerationRun<'_, S> {
                 .and_then(|index| index.rows.get(row))
                 .map(crate::fmp4::IndexedFragment::from);
             self.verify_row = Some(row + 1);
+            // After the row was verified, because the index weighs what the
+            // pipe emits, and before the segmenter places the fragment: writing
+            // reads the fragment's times back from its bytes, which that
+            // placement does not touch.
+            if self.discard_remaining == 0 {
+                if let (Some(init), Some(index)) = (&self.entry_init, &self.generation.index) {
+                    index
+                        .promotion
+                        .entry_sets
+                        .fill(init, &mut fragment, row)
+                        .map_err(|error| {
+                            Outcome::Failed(Failure::Stream(format!(
+                                "writing the parameter sets in force at index row {row}: {error}"
+                            )))
+                        })?;
+                }
+            }
         }
         if self.discard_remaining > 0 {
             if video_bytes.is_some() {

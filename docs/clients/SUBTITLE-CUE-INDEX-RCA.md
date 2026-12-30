@@ -61,7 +61,9 @@ finished.
 does the reading and writing;
 [`subtitles.rs`](../../crates/plurxd/src/subtitles.rs) `sparse_subtitle_input`
 wires it in. Used by: the whole-track flight (before the cluster wait), the
-playback window, and the cluster `subtitle_source` pass.
+playback window, the cluster `subtitle_source` pass, and since 2026-12-27 the
+burn sidecar, which also copies the file's attachments for a styled track so its
+embedded fonts survive.
 
 ## Key decisions
 

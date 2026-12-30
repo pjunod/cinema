@@ -280,9 +280,10 @@ function piValueText(value){
   return value!=null&&typeof value==="object"?value.text:value;
 }
 // "label: text" sub-rows (Dolby Vision metadata, Mapped for) as their own rows.
+// A subtitle's name may hold a line break too, and is still one reading.
 function piSubRows(id,value,note){
   const text=piValueText(value);
-  if(typeof text!=="string"||!text.includes("\n")) return null;
+  if(id==="subtitles"||typeof text!=="string"||!text.includes("\n")) return null;
   return text.split("\n").map((line,index)=>{
     const at=line.indexOf(": ");
     const label=at>0?line.slice(0,at):STATS_ROWS[id].label;
@@ -407,10 +408,16 @@ function playbackInfoModel(r){
     pages:[{id:"overview",label:"Overview",groups:[]}].concat(pages),topics,availability,strip,
     tabs:["overview"].concat(pageIds)};
 }
+// The server titles a downloaded subtitle "OpenSubtitles · <release name>", and
+// a release name says which film it is. The panel shows it; a report must not.
+function playbackInfoReportSubtitle(value){
+  return String(value).replace(/OpenSubtitles · [\s\S]*$/,"OpenSubtitles");
+}
 // Every reading as text, for Copy report: each page in order, the ones whose
-// home is another page included.
+// home is another page included. It never names what is playing: a report is
+// pasted where the viewer's titles are nobody's business.
 function playbackInfoReport(model){
-  const lines=[`Playback info — ${model.title}`,`State: ${model.state.word}`];
+  const lines=["Playback info",`State: ${model.state.word}`];
   if(model.method) lines.push(`Method: ${model.method.word}${model.reason?` — ${model.reason}`:""}`);
   for(const page of model.pages){
     if(page.id==="overview") continue;
@@ -423,7 +430,7 @@ function playbackInfoReport(model){
           ?`${item.source??"—"} → ${item.sent??"—"}${item.changed?" (changed)":""}`:item.source}`);
         if(c.provenance) lines.push(`  ${c.provenance}`);
       }
-      for(const item of group.rows) lines.push(`  ${item.label}: ${item.value}${item.age?` · ${item.age}`:""}${item.note?` (${item.note})`:""}`);
+      for(const item of group.rows) lines.push(`  ${item.label}: ${item.id==="subtitles"?playbackInfoReportSubtitle(item.value):item.value}${item.age?` · ${item.age}`:""}${item.note?` (${item.note})`:""}`);
       if(group.note) lines.push(`  ${group.note}`);
     }
   }
@@ -1245,6 +1252,13 @@ function piRenditionCodec(codecs){
   return !code?null:code==="mp4a.40.34"?"MP3":code.startsWith("mp4a")?"AAC":code==="ac-3"?"AC-3":code==="ec-3"?"E-AC-3"
     :piName(PI_AUDIO_CODEC,code);
 }
+// Whether the server said it renders this session's soundtrack to 7.1.4.
+function playbackHeightRender(p){
+  const action=p.deliveredAudio&&p.deliveredAudio.action,bound=p.deliveredAudioFor;
+  const track=p.audio&&p.audio[p.curAudio];
+  return !!(action&&action.kind==="encode"&&action.codec==="pcm_s24le"&&action.layout==="7.1.4"
+    &&bound&&p.sessionId&&bound.session===p.sessionId&&track&&bound.track===track.index);
+}
 // The audio this session delivers, best evidence first:
 // 1. the server's description of what it sends (the source track only where
 //    the source is what is sent: direct play, or a copy);
@@ -1253,6 +1267,8 @@ function piRenditionCodec(codecs){
 // 3. the rendition the player loaded, as its playlist declares it.
 // Without any of them there is no reading: the source track never stands in.
 function playbackInfoDeliveredAudio(p,sentAudio){
+  // Channels rendered from the objects, so never named after the object format.
+  if(playbackHeightRender(p)) return "7.1.4 PCM (object render)";
   if(sentAudio) return sentAudio;
   const action=p.deliveredAudio&&p.deliveredAudio.action,bound=p.deliveredAudioFor;
   const track=p.audio&&p.audio[p.curAudio];
@@ -1415,6 +1431,7 @@ async function pollSessionHealth(force){
         &&typeof renderPlayerInfo==="function")renderPlayerInfo();
       delete p.healthPollFailed;
       p.healthObservedAt=performance.now();
+      if(p.health?.producer_state==="failed"&&p.deliveredAudio) replaceFailedHeightRender(p).catch(()=>{});
       // A cached transcode is one whose first sample is already complete.
       if(p.sessionId){
         const decided=p.cachedTranscodeSessions||(p.cachedTranscodeSessions=new Map());

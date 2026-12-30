@@ -107,7 +107,7 @@ object Caps {
 
         val encodings = sinkEncodings(context)
         val sinkFacts = liveSinkFacts(context)
-        val audioSinks = audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context))
+        val audioSinks = audioSinkClaims(decoderMimes, encodings, sinkFacts.aacChannels, dtsPaths(context), flacDecoderChannels(codecs))
         val audio = audioCodecClaims(audioSinks)
 
         val hdrTypes = displayHdrTypes(context)
@@ -194,7 +194,8 @@ object Caps {
             } catch (_: Exception) {
                 emptyArray()
             }
-            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels, dtsPaths(context))
+            audioSinkClaims(decoderMimes(codecs), sinkEncodings(context), liveSinkFacts(context).aacChannels, dtsPaths(context),
+                flacDecoderChannels(codecs))
         }
 
     // Require the active HDMI device and the actual player to agree on this
@@ -240,6 +241,20 @@ object Caps {
             if (!info.isEncoder) info.supportedTypes.forEach { add(it.lowercase()) }
         }
     }
+
+    /**
+     * The most channels a FLAC decoder here takes, or null when none can be
+     * read. Media3 opens a decoder that takes the sound's own count first.
+     */
+    internal fun flacDecoderChannels(codecs: Array<MediaCodecInfo>): Int? = codecs.filter { !it.isEncoder }
+        .mapNotNull { info ->
+            try {
+                info.supportedTypes.firstOrNull { it.equals("audio/flac", ignoreCase = true) }
+                    ?.let { info.getCapabilitiesForType(it).audioCapabilities?.maxInputChannelCount }
+            } catch (_: Exception) {
+                null
+            }
+        }.maxOrNull()
 
     /** The active media route on API 33+, with the available outputs as the older fallback. */
     internal fun audioOutputRoute(context: Context): AudioOutputRoute? = try {

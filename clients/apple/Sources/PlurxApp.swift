@@ -66,7 +66,7 @@ struct PlurxApp: App {
     #if os(iOS)
     @UIApplicationDelegateAdaptor(OfflineAppDelegate.self) private var appDelegate
     #endif
-    @StateObject private var model = AppModel()
+    @StateObject private var model = AppModel(startServices: true)
     @StateObject private var remoteNavigation = RemoteNavigationCoordinator()
     @StateObject private var remotePlayback = RemotePlaybackAdapter()
     @StateObject private var remoteClient = RemoteClientModel()

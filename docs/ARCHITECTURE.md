@@ -255,6 +255,13 @@ Library intent and results use the same queue, with the existing catalogue
 lease bound to the exact attempt. Ready learners may execute immutable
 preparation, indexing and hydration through the artifact-only claim interface;
 scans, provider coordination, discovery and outbox admission remain voter work.
+AI subtitle work (speech recognition, translation and their model operations)
+is voter work as well: the owner ruled on 2026-12-19 that the learner, the
+slowest and most loaded node, runs none of it (`JobKind::permits_learner_execution`).
+A voter's producer reconciliation treats an operation targeted at a learner as
+unowned and retargets it to itself, so work an older learner binary took over
+moves back. Plain embedded-track extraction (`subtitle_extract`) is not AI work
+and stays learner-eligible.
 Renewal and publication recheck live execution authority. Each configured
 library root admits two maintenance readers cluster-wide by default (plus one
 live-demand slot); a storage domain caps the roots mapped to it only when its
@@ -595,7 +602,7 @@ playback claim per stream. Design record:
 | Discovery | mDNS `_plurx._tcp` + Plex GDM responder | LAN only |
 | Passwords / tokens | Argon2id (at rest) · SHA-256 (token lookup) | §5 |
 | Observability | `tracing` + Prometheus exporter | REQ-OPS-1 |
-| Web app | embedded static app, `` `WEB_ASSETS` = 113 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd-http/src/http/web.rs) |
+| Web app | embedded static app, `` `WEB_ASSETS` = 114 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd-http/src/http/web.rs) |
 | Avoided | sled (stalled), rocksdb (C++ dep), external DBs, ffmpeg linking | — |
 
 The web app is a deliberate non-choice: a hand-written shell loads the checked

@@ -107,6 +107,8 @@ mod operations {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use plurx_core::cluster::replica_check::StoredCheck;
+
     use super::Purpose;
     use crate::serving_fence::{OwnedWorkInventory, PlannedOutageFenceToken, RestartDrainStatus};
     use plurx_core::cluster::clock::ClusterClockGuard;
@@ -158,6 +160,14 @@ mod operations {
             by_backend!(&self.cluster.backend,
                 raft(raft) => raft.membership.issue_learner_token(ttl).await,
                 unavailable)
+        }
+        /// The replica content checks this node last read; no read happens
+        /// here. A standalone node has no other replica to compare with.
+        #[must_use]
+        pub fn replica_checks(&self) -> Arc<Vec<StoredCheck>> {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.last_read_replica_checks(),
+                local(_) => Arc::default())
         }
         /// Issued, unused join tokens for the Settings access-token list.
         pub async fn list_issued_join_tokens(
@@ -858,24 +868,10 @@ impl NativeDesktopOutage {
         &self,
         node_id: &str,
     ) -> Result<bool, plurx_core::error::StoreError> {
-        use plurx_core::store::adaptive_resource_attempts::{
-            AdaptiveResourceAttemptStore, AttemptInventoryQuery,
-        };
-
         let sqlite = self.sqlite.upgrade().ok_or_else(|| {
             plurx_core::error::StoreError::Task("native SQLite owner has retired".into())
         })?;
-        // An admitted claim can time out at its caller while the blocking
-        // SQLite worker still owns the write.
-        sqlite.wait_for_pending_operations().await;
-        let page = sqlite
-            .unclosed_adaptive_attempts(&AttemptInventoryQuery {
-                worker_node_id: node_id.to_owned(),
-                after_attempt_id: None,
-                limit: 1,
-            })
-            .await?;
-        Ok(page.entries.is_empty() && page.next_cursor.is_none())
+        sqlite.settled_adaptive_inventory_is_empty(node_id).await
     }
 }
 
@@ -1231,6 +1227,15 @@ impl Cluster {
         if let Backend::Raft(raft) = &self.backend {
             raft.membership.register_media_relay_acquisition();
             tokio::spawn(raft.membership.clone().heartbeat_loop());
+        }
+    }
+
+    /// Compare this node's database with the other nodes' once a day. A
+    /// standalone node has no other replica.
+    pub fn spawn_replica_checks(&self) {
+        #[cfg(feature = "cluster")]
+        if let Backend::Raft(raft) = &self.backend {
+            tokio::spawn(raft.membership.clone().replica_check_loop());
         }
     }
 
@@ -2320,6 +2325,17 @@ impl Directory {
         Ok(Vec::new())
     }
 
+    /// Whether another node is a learner in the applied Raft membership
+    /// ([`RosterSnapshot::is_learner`]). A standalone node has none.
+    pub async fn is_learner(&self, node_id: &str) -> Result<bool, ClusterError> {
+        #[cfg(feature = "cluster")]
+        if let Some(inner) = &self.inner {
+            let snapshot = inner.snapshot().await.map_err(ClusterError)?;
+            return Ok(snapshot.is_learner(node_id));
+        }
+        Ok(false)
+    }
+
     /// The other committed voters with the voter facts of the same snapshot.
     /// A standalone node counts itself as the one voter it would be, as an
     /// unreplicated roster snapshot did, and is no committed voter.
@@ -2621,6 +2637,20 @@ mod tests {
             "an unreadable roster never hides the answering voter"
         );
         assert!(listed(None, Err(MembershipError::Unavailable)).is_empty());
+    }
+
+    /// A learner is a Raft member that is not a voter; the stored role of a
+    /// row Raft does not list does not make it one.
+    #[test]
+    fn a_learner_is_a_member_raft_lists_without_a_vote() {
+        let snapshot = roster(1);
+        assert!(snapshot.is_learner("node-5"));
+        assert!(!snapshot.is_learner("node-2"), "voter");
+        assert!(!snapshot.is_learner("node-4"), "a stale voter is a voter");
+        assert!(!snapshot.is_learner("node-6"), "not in the membership");
+        assert!(!snapshot.is_learner("node-1"), "no row for this node");
+        assert!(!snapshot.is_learner("unknown"));
+        assert!(!RosterSnapshot::standalone().is_learner("node-5"));
     }
 
     /// `Voters` carries the voter facts of the same snapshot.

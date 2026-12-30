@@ -187,6 +187,7 @@ import tv.plurx.app.ui.components.dynamicRangeLabel
 import tv.plurx.app.ui.components.enhancementLines
 import tv.plurx.app.ui.components.enhancementSummary
 import tv.plurx.app.ui.components.formatTime
+import tv.plurx.app.ui.components.encoreCompact
 import tv.plurx.app.ui.components.playerMediaFacts
 import tv.plurx.app.ui.components.sourceDynamicRange
 import tv.plurx.app.ui.components.tvFocusRing
@@ -253,6 +254,8 @@ private class Plan(
     val decisionSentStream: kotlinx.serialization.json.JsonElement? = null,
     /** The poster the listening view shows. */
     val artwork: String? = null,
+    /** Series metadata already returned with the playing episode. */
+    val series: tv.plurx.app.data.Item? = null,
 ) : PlanLike {
     fun globalPosition(localPositionMs: Long): Long =
         audiobookGlobalPosition(localPositionMs, progressOffsetMs)
@@ -352,6 +355,7 @@ private suspend fun loadPlan(
             requestedQuality = requestedQuality,
             decisionSentStream = decision.sent_stream,
             artwork = tv.plurx.app.ui.components.imageUrl(detail.item.poster ?: detail.item.backdrop),
+            series = detail.ancestors.firstOrNull { it.kind == "show" },
         )
     }
 }
@@ -424,6 +428,8 @@ internal enum class PlayerControlId {
     Enhancement,
     /** Encore's own Audio control; the other layouts reach audio through [Tracks]. */
     Audio,
+    /** Encore's Quality control, for a title from another server. */
+    Quality,
     ;
 
     val isTransport: Boolean get() = this !in setOf(Timeline, Marker, Enhancement)
@@ -454,6 +460,7 @@ internal class PlayerControlFocus {
     val marker = FocusRequester()
     val enhancement = FocusRequester()
     val audio = FocusRequester()
+    val quality = FocusRequester()
 
     fun requester(control: PlayerControlId): FocusRequester = when (control) {
         PlayerControlId.SkipBack30 -> skipBack30
@@ -469,6 +476,7 @@ internal class PlayerControlFocus {
         PlayerControlId.Marker -> marker
         PlayerControlId.Enhancement -> enhancement
         PlayerControlId.Audio -> audio
+        PlayerControlId.Quality -> quality
     }
 }
 
@@ -563,6 +571,7 @@ fun PlayerScreen(
     returnChannelId: String? = null,
     onReturnToChannel: () -> Unit = {},
     onPlayNext: (PlaybackTarget) -> Unit,
+    onUpNextSeries: ((Long) -> Unit)? = null,
     onExit: () -> Unit,
 ) {
     fun exitBeforePlayer(origin: PlaybackExitOrigin) {
@@ -619,6 +628,9 @@ fun PlayerScreen(
     val playbackIntent = remember(itemId, fileId) {
         PlaybackIntent(initialQuality = vm.preferences.value.playbackQuality)
     }
+    // The player a quality change builds must not try again the sound output
+    // that just failed to start for this presentation.
+    val tunnelingRefusals = remember(itemId, fileId) { TunnelingRefusals() }
 
     tv.plurx.app.ui.ImmersiveSystemBars()
 
@@ -704,6 +716,7 @@ fun PlayerScreen(
                 startReason = startReason,
                 attemptOpenedAtMs = attemptOpenedAtMs,
                 playbackIntent = playbackIntent,
+                tunnelingRefusals = tunnelingRefusals,
                 presentationTarget = presentationTarget,
                 audioOffsetMs = playbackAudioOffset,
                 onAudioOffsetChanged = { playbackAudioOffset = it },
@@ -742,6 +755,7 @@ fun PlayerScreen(
                     PlaybackCarry.handOn()
                     onPlayNext(target)
                 },
+                onUpNextSeries = onUpNextSeries,
                 onExit = onExit,
             )
         }
@@ -877,6 +891,7 @@ private fun PlayerContent(
     startReason: String,
     attemptOpenedAtMs: Long,
     playbackIntent: PlaybackIntent,
+    tunnelingRefusals: TunnelingRefusals,
     presentationTarget: PresentationTarget?,
     audioOffsetMs: Long,
     onAudioOffsetChanged: (Long) -> Unit,
@@ -890,6 +905,7 @@ private fun PlayerContent(
     onStoredPlan: suspend (Controller, AISubtitlePlayback, String?, Long?) -> Unit,
     onReload: (Long, String, PlaybackQuality) -> Unit,
     onPlayNext: (PlaybackTarget) -> Unit,
+    onUpNextSeries: ((Long) -> Unit)? = null,
     onExit: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -917,7 +933,7 @@ private fun PlayerContent(
         playbackIntent.adoptQuality(plan.requestedQuality)
         Controller(
             context,
-            buildPlayer(context, vm, plan.isAudioOnly),
+            buildPlayer(context, vm, plan.isAudioOnly, tunnelingRefusals),
             plan,
             plan.legacyCaps,
             plan.decisionCaps,
@@ -1024,6 +1040,7 @@ private fun PlayerContent(
     var repeatCount by remember { mutableIntStateOf(0) }
     val controlFocus = remember { PlayerControlFocus() }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
+    val encoreBounds = remember { EncoreTransportBounds() }
     val screenOn = remember(controller) {
         PlayerScreenOn(view = { playerView }, player = { controller.player }, isVideo = !plan.isAudioOnly, listening = { PlaybackCarry.listen != null })
     }
@@ -1230,7 +1247,9 @@ private fun PlayerContent(
 
     // Encore writes the pending upgrade among its facts, where nothing opens.
     val encoreTv = LocalEncoreTv.current
-    fun enhancementChipOffered() = !encoreTv && controller.enhancementStatus?.chipWord != null
+    // Encore's touch header presents a status pill, not a focus target.
+    val statusOnly = encoreTv || (LocalEncoreTouch.current && !stage.docked)
+    fun enhancementChipOffered() = !statusOnly && controller.enhancementStatus?.chipWord != null
     fun markerOffered() = plan.markers.offeredAt(positionMs, preferences.autoSkip) != null
 
     fun focus(control: PlayerControlId) {
@@ -1823,6 +1842,7 @@ private fun PlayerContent(
     val stageInsets = if (bedsideUp) androidx.compose.foundation.layout.PaddingValues() else stage.pictureInsets(stageNode?.height ?: 0.dp)
     val pictureInsets = combinedInsets(stageInsets, playbackInfoPictureInsets(infoOpen, infoSurface))
     val captionInsets = playbackInfoCaptionInsets(infoOpen, infoSurface)
+    NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), encoreBounds.stripTop)
     // A progressive remux describes what it sends at /stream/{id}/status, keyed
     // to the id this player opened it with. Read while the panel or strip
     // shows, and only until the first description arrives: that assumes every
@@ -1916,10 +1936,6 @@ private fun PlayerContent(
                 playerView = view
                 // The bedside view's picture fills the window under its scrim.
                 view.resizeMode = if (bedsideUp) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
-                // On a television the panel covers the trailing 40%: the
-                // player's own captions move into what stays visible.
-                val captionEnd = (captionInsets.calculateEndPadding(LayoutDirection.Ltr).value * view.resources.displayMetrics.density).roundToInt()
-                view.subtitleView?.let { if (it.paddingEnd != captionEnd) it.setPaddingRelative(0, 0, captionEnd, 0) }
             },
             // The refit changes this view's size only; the player, its track
             // selection and its position are untouched (design §1, rule 6).
@@ -1929,7 +1945,7 @@ private fun PlayerContent(
         SideEffect { deviceCaptions.setPictureInPicture(isInPip) }
         val drawnCaption = deviceCaptions.text.ifEmpty { controller.progressiveCaptions.text }
         if (!isInPip && drawnCaption.isNotEmpty()) {
-            Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets).padding(horizontal = 24.dp, vertical = 48.dp)) {
+            Box(Modifier.fillMaxSize().padding(pictureInsets).padding(captionInsets).padding(horizontal = 24.dp).padding(bottom = maxOf(48.dp, encoreBounds.stripHeight + 8.dp))) {
                 Text(drawnCaption, modifier = Modifier.align(Alignment.BottomCenter)
                     .background(Color.Black.copy(alpha = 0.75f)).padding(8.dp), color = Color.White,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -1941,6 +1957,7 @@ private fun PlayerContent(
                 PGSBitmapOverlay(
                     frame = controller.pgsOverlayFrame,
                     videoAspectRatio = videoAspectRatio,
+                    transportHeight = encoreBounds.stripHeight,
                 )
             }
         }
@@ -2022,6 +2039,12 @@ private fun PlayerContent(
             UpNextCard(
                 vm = vm,
                 initial = target,
+                series = plan.series,
+                onCancel = { show ->
+                    upNext = null
+                    controller.reportExit(PlaybackExitOrigin.CloseControl)
+                    if (show != null && onUpNextSeries != null) onUpNextSeries(show) else onExit()
+                },
                 autoplay = autoplayNext,
                 visible = !isInPip,
                 onPlay = { next -> upNext = null; playNext(next) },
@@ -2093,6 +2116,7 @@ private fun PlayerContent(
                 focus = controlFocus,
                 markerAvailable = skipOffered,
                 onMarkerSlot = { markerSlot = it },
+                encoreBounds = encoreBounds,
                 lastFocusedControl = lastFocusedControl,
                 onControlFocused = { control ->
                     lastFocusedControl = control
@@ -2119,7 +2143,7 @@ private fun PlayerContent(
                     toneMapPeakNits = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_nits,
                     toneMapPeakSource = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_source,
                     toneMapped = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_mapped,
-                ),
+                ).let { facts -> if (LocalEncoreTv.current || LocalEncoreTouch.current) facts.map { it.encoreCompact(plan.source) } else facts },
                 enhancementStatus = controller.enhancementStatus,
                 onEnhancementOpen = { enhancementOpen = it },
                 onViewJob = { enhancementJob = EnhancementJobRef(it) },
@@ -2283,7 +2307,7 @@ private fun PlayerContent(
             )
         }
         if (encorePanel) EncorePlayerPanel(
-            opener = panelOpener,
+            opener = panelOpener, bounds = encoreBounds,
             audio = encorePlayerAudio(controller.player, plan.audio, controller.selectedAudio, { controller.progressiveCaptions.off(); deviceCaptions.deselect() }) { onAudioChanged(it); controller.switchAudio(it) },
             subtitles = encorePlayerSubtitles(
                 controller.player, plan.subtitles, controller.selectedSubtitle, controller.progressiveCaptions, deviceCaptions, controller.offersDeviceCaptions, pickDeviceCaptions,
@@ -2459,6 +2483,7 @@ internal fun PGSBitmapOverlay(
     frame: PGSOverlayFrame?,
     videoAspectRatio: Float,
     modifier: Modifier = Modifier,
+    transportHeight: Dp = 0.dp,
 ) {
     val composition = frame ?: return
     Canvas(
@@ -2478,16 +2503,18 @@ internal fun PGSBitmapOverlay(
             right = video.x + video.width,
             bottom = video.y + video.height,
         ) {
-            composition.objects.forEach { rendered ->
-                val destination = PGSOverlayPolicy.objectRect(
-                    object_ = rendered.object_,
-                    canvasWidth = composition.cue.canvasWidth,
-                    canvasHeight = composition.cue.canvasHeight,
-                    destination = video,
-                )
+            val destinations = composition.objects.map { rendered ->
+                PGSOverlayPolicy.objectRect(rendered.object_, composition.cue.canvasWidth, composition.cue.canvasHeight, video)
+            }
+            // Keep authored placement unless the actual control strip intersects the caption.
+            val bottom = destinations.maxOfOrNull { it.y + it.height } ?: return@clipRect
+            val top = destinations.minOf { it.y }
+            val lift = if (transportHeight > 0.dp) (bottom - (size.height - transportHeight.toPx())).coerceIn(0f, (top - video.y).coerceAtLeast(0f)) else 0f
+            composition.objects.forEachIndexed { index, rendered ->
+                val destination = destinations[index]
                 drawImage(
                     image = rendered.bitmap.asImageBitmap(),
-                    dstOffset = IntOffset(destination.x.roundToInt(), destination.y.roundToInt()),
+                    dstOffset = IntOffset(destination.x.roundToInt(), (destination.y - lift).roundToInt()),
                     dstSize = IntSize(
                         destination.width.roundToInt().coerceAtLeast(1),
                         destination.height.roundToInt().coerceAtLeast(1),
@@ -2506,6 +2533,7 @@ internal fun Controls(
     window: DpSize = DpSize.Zero,
     /** Shown when the companion panel would fit but the viewer hid it. */
     onShowCompanion: (() -> Unit)? = null,
+    encoreBounds: EncoreTransportBounds? = null,
     /** Tabletop, for an episode with a next one. */
     onNextEpisode: (() -> Unit)? = null,
     /** Tabletop: the switch to the touchpad and the pad's state (PlayerTouchpad.kt). */
@@ -2550,7 +2578,8 @@ internal fun Controls(
     onScrubEnd: () -> Unit,
     onTracks: ((TrackMenuOrigin) -> Unit)?,
     onSettings: (() -> Unit)?,
-    onInfo: () -> Unit,
+    /** Null where there is no playback info to open. */
+    onInfo: (() -> Unit)?,
     onPip: (() -> Unit)?,
     /**
      * Marquee layout: title, quality pills and the playback-method badge sit
@@ -2562,6 +2591,10 @@ internal fun Controls(
     playbackReasons: List<String> = emptyList(),
     /** Encore's Audio control, which opens the track panel on audio. */
     onAudio: (() -> Unit)? = null,
+    /** Encore's Quality control; without it, quality is a list of the panel only. */
+    onQuality: (() -> Unit)? = null,
+    /** The server a shared title comes from, named with the pills. */
+    from: String? = null,
 ) {
     // Set by the buttons row (see Buttons): a row too narrow for the ±30 s
     // skips leaves them out, and the remote's order must not keep keys that
@@ -2596,7 +2629,7 @@ internal fun Controls(
     // above a skip marker's chip). The docked and short transports are a
     // touch screen's and place the chip elsewhere.
     val short = shortWindow(window.width, window.height, formFactor == FormFactor.Television) && window != DpSize.Zero
-    val aboveTimeline = if (enhancementStatus?.chipWord != null && !stage.docked && !short && !LocalEncoreTv.current) resolvedFocus.enhancement else FocusRequester.Cancel
+    val aboveTimeline = if (enhancementStatus?.chipWord != null && !stage.docked && !short && !LocalEncoreTv.current && !LocalEncoreTouch.current) resolvedFocus.enhancement else FocusRequester.Cancel
     val upFromTransport = if (timelineAbove) resolvedFocus.timeline else aboveTimeline
     // Without a timeline the chip is one press above the buttons, and Down goes back to the one left.
     var chipReturn by remember { mutableStateOf(PlayerControlId.PlayPause) }
@@ -2625,7 +2658,11 @@ internal fun Controls(
     val tracksOption = onTracks?.let { tracks ->
         PlayerOption(
             Icons.Filled.ClosedCaption, "Audio and subtitles", "Subtitles",
-            transportModifier(PlayerControlId.Tracks).remoteAction("player:Tracks", "Audio and subtitles") {
+            transportModifier(PlayerControlId.Tracks)
+                .then(if (LocalEncoreTouch.current && encoreBounds != null) Modifier.onGloballyPositioned {
+                    encoreBounds.subtitleButton = it.boundsInWindow()
+                } else Modifier)
+                .remoteAction("player:Tracks", "Audio and subtitles") {
                 tracks(TrackMenuOrigin.Companion)
                 RemoteOutcome.Applied
             },
@@ -2635,8 +2672,13 @@ internal fun Controls(
     val nextOption = onNextEpisode?.let { PlayerOption(Icons.Filled.SkipNext, "Next episode", "Next", onClick = it) }
     val options = buildList {
         tracksOption?.let(::add)
-        onSettings?.let { add(PlayerOption(Icons.Filled.Tune, "Playback settings", "Settings", transportModifier(PlayerControlId.Settings), it)) }
-        add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), onInfo))
+        onQuality?.let { add(PlayerOption(Icons.Filled.Tune, "Quality", "Quality", transportModifier(PlayerControlId.Quality), it)) }
+        onSettings?.let {
+            // Beside Quality the sliders are taken, and this opens the rest.
+            add(if (onQuality != null) PlayerOption(Icons.Filled.MoreHoriz, "More", "More", transportModifier(PlayerControlId.Settings), it)
+            else PlayerOption(Icons.Filled.Tune, "Playback settings", "Settings", transportModifier(PlayerControlId.Settings), it))
+        }
+        onInfo?.let { add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), it)) }
         onPip?.let { add(PlayerOption(Icons.Filled.PictureInPictureAlt, "Picture in picture", "Mini", transportModifier(PlayerControlId.PictureInPicture), it)) }
     }
     val dockExtras = buildList {
@@ -2681,7 +2723,7 @@ internal fun Controls(
                 touchHeight = touchHeight,
                 previews = previews,
                 tip = stage !is PlayerStage.Tabletop,
-                countsDown = LocalEncoreTv.current,
+                countsDown = LocalEncoreTv.current || LocalEncoreTouch.current,
                 modifier = modifier.remoteAction("player:Timeline", "Playback timeline") { RemoteOutcome.Unsupported },
             )
         }
@@ -2713,18 +2755,45 @@ internal fun Controls(
     if (LocalEncoreTv.current) {
         EncorePlayerChrome(
             title = title, subtitle = subtitle, releaseDate = releaseDate, durationMs = durationMs,
-            facts = mediaFacts, method = playbackMethod, reasons = playbackReasons, enhancement = enhancementStatus?.chipWord,
+            facts = mediaFacts, method = playbackMethod, reasons = playbackReasons, enhancement = enhancementStatus?.chipWord, from = from,
             markerAvailable = markerAvailable, onMarkerSlot = onMarkerSlot,
             timeline = { Timeline(24.dp) }, buttons = { Buttons() },
         ) {
             tracksOption?.let { EncorePlayerButton("Subtitles", it.onClick, it.modifier, icon = it.icon) }
             onAudio?.let { EncorePlayerButton("Audio", it, transportModifier(PlayerControlId.Audio), icon = Icons.AutoMirrored.Filled.VolumeUp) }
-            EncorePlayerButton("Info", onInfo, transportModifier(PlayerControlId.Info), icon = Icons.Filled.Info)
+            onInfo?.let { EncorePlayerButton("Info", it, transportModifier(PlayerControlId.Info), icon = Icons.Filled.Info) }
+            onQuality?.let { EncorePlayerButton("Quality", it, transportModifier(PlayerControlId.Quality), icon = Icons.Filled.Tune) }
             val more = onSettings
             // A download has nothing else to open, so its report stands alone.
             if (more != null) EncorePlayerButton("More", more, transportModifier(PlayerControlId.Settings), icon = Icons.Filled.MoreHoriz)
             else EncorePlayerButton("Report a problem", { tv.plurx.app.diagnostics.openDiagnosticReport("playback", title, diagnosticGeneration) }, transportModifier(PlayerControlId.Settings), icon = Icons.Filled.Flag)
         }
+        return
+    }
+    if (LocalEncoreTouch.current && !stage.docked) {
+        val sideActions = buildList {
+            onQuality?.let { add(PlayerOption(Icons.Filled.Tune, "Quality", "Quality", transportModifier(PlayerControlId.Quality), it)) }
+            onInfo?.let { add(PlayerOption(Icons.Filled.Info, "Playback info", "Info", transportModifier(PlayerControlId.Info), it)) }
+            onSettings?.let { add(PlayerOption(Icons.Filled.MoreHoriz, "More", "More", transportModifier(PlayerControlId.Settings), it)) }
+            // Downloads have their own settings sheet without the report action.
+            if (onSettings == null || onTracks == null) add(PlayerOption(Icons.Filled.Flag, "Report a problem", "Report") {
+                tv.plurx.app.diagnostics.openDiagnosticReport("playback", title, diagnosticGeneration)
+            })
+            addAll(dockExtras)
+            addAll(foldOptions)
+        }
+        EncoreTouchTransport(
+            encoreBounds, onClose, tracksOption, sideActions,
+            heading = { EncorePlayerTitle(title, subtitle, releaseDate, durationMs, mediaFacts, playbackMethod, playbackReasons, enhancementStatus?.chipWord, from, it) },
+            timeline = {
+                val density = LocalDensity.current
+                if (durationMs > 0L || markerAvailable) Spacer(Modifier.fillMaxWidth().height(if (markerAvailable) MarkerChipHeight else 0.dp)
+                    .onGloballyPositioned { if (durationMs > 0L) onMarkerSlot(markerSlotAbove(it.positionInRoot(), it.size, with(density) { MarkerChipHeight.toPx() })) }
+                    .testTag("marker-slot"))
+                Timeline(32.dp)
+            },
+            buttons = { Buttons() },
+        )
         return
     }
     if (stage.docked) {
@@ -2907,6 +2976,7 @@ internal fun Controls(
                 television = formFactor == FormFactor.Television,
                 compact = formFactor == FormFactor.Compact,
                 onClose = onClose,
+                from = from,
             )
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.BottomCenter) {
                 OverlayTransport(Modifier)
@@ -3003,15 +3073,16 @@ private fun TransportButtons(
         .focusProperties { up = above }
         .onFocusChanged { if (it.isFocused) onFocused(control) }
 
-    if (LocalEncoreTv.current) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+    val touch = LocalEncoreTouch.current
+    if (LocalEncoreTv.current || touch) {
+        Row(horizontalArrangement = Arrangement.spacedBy(if (touch) 4.dp else 10.dp), verticalAlignment = Alignment.CenterVertically) {
             @Composable
             fun skip(control: PlayerControlId, text: String, spoken: String, act: () -> Unit) =
-                EncorePlayerButton(text, act, modifier(control, EncorePlayerButtonSize).semantics { contentDescription = spoken }, round = true)
+                EncorePlayerButton(text, act, modifier(control, if (touch) 48.dp else EncorePlayerButtonSize).semantics { contentDescription = spoken }, round = true)
             skip(PlayerControlId.SkipBack30, "-30", "Back 30 seconds", onSeekBack30)
             skip(PlayerControlId.SkipBack, "-10", "Back 10 seconds", onSeekBack)
             EncorePlayerButton(
-                null, onPlayPause, modifier(PlayerControlId.PlayPause, 48.dp), round = true,
+                null, onPlayPause, modifier(PlayerControlId.PlayPause, 48.dp), round = true, primary = touch,
                 icon = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow, description = if (isPlaying) "Pause" else "Play",
             )
             skip(PlayerControlId.SkipForward, "+10", "Forward 10 seconds", onSeekForward)
@@ -3601,6 +3672,10 @@ internal fun PlayerScreen(vm: AppViewModel, plan: tv.plurx.app.data.SharedPlayba
     val finished by rememberUpdatedState(onEnded)
     LaunchedEffect(ended) { if (ended) finished() }
     DisposableEffect(controller) { onDispose { controller.close() } }
+    if (LocalEncoreTv.current || LocalEncoreTouch.current) {
+        androidx.compose.runtime.key(controller) { EncoreSharedPlayer(controller, plan) { controller.beginStop(); onExit() } }
+        return
+    }
     Column(Modifier.fillMaxSize()) {
         Text(plan.subject.title, style = MaterialTheme.typography.headlineSmall)
         // A prepared handoff moves the surface to the successor (and a rollback

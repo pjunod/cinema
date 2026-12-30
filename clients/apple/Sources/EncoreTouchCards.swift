@@ -5,6 +5,14 @@ import SwiftUI
 // for their sizes, so there is one row style: the same heading, gap and card
 // under every title, and the other layouts keep the numbers they had.
 
+struct EncoreShelfSnap: ViewModifier {
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        if enabled { content.scrollTargetBehavior(.viewAligned) }
+        else { content }
+    }
+}
+
 /// Sizes of a row of cards. `wide` is an iPad window with a regular width; a
 /// narrow one is drawn as a phone.
 struct ShelfStyle: Equatable {
@@ -67,10 +75,12 @@ struct EncoreTouchCard: View {
                 .opacity(item?.isOffloaded == true ? 0.5 : 1)
                 .background(Palette.surfaceHi)
                 .modifier(EncoreCardMarks(item: item, badged: badged))
+                .encoreSharedMark(item)
                 .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font((style.wide ? Font.callout : .subheadline).weight(.semibold))
+                    .lineLimit(style.wide && badged ? 2 : 1, reservesSpace: true)
                     .foregroundStyle(Palette.onBg)
                 // Always there, so a row keeps one height.
                 Text(line.isEmpty ? " " : line)
@@ -206,7 +216,8 @@ enum EncoreShelf: String {
 
     @MainActor func items(_ model: AppModel) -> [Item] {
         switch self {
-        case .continueWatching: return model.hubs.continueWatching ?? []
+        // Other servers' are held under Encore only, the one layout with this page.
+        case .continueWatching: return SharedHomeMerge.merge(model.hubs.continueWatching ?? [], model.sharedContinue)
         case .nextUp: return model.hubs.nextUp ?? []
         case .recentlyAdded: return model.hubs.recentlyAdded ?? []
         case .watchlist: return model.watchlist
@@ -226,7 +237,7 @@ struct EncoreShelfPage: View {
     var body: some View {
         EncoreColumns(wide: style.wide, size: model.posterSize, landscape: shelf.landscape) { width in
             ForEach(shelf.items(model)) { item in
-                NavigationLink(value: Route.item(item.id)) {
+                NavigationLink(value: item.route) {
                     if shelf.landscape { EncoreTouchLandscape(item: item, width: width) }
                     else { EncoreTouchPoster(item: item, width: width) }
                 }
@@ -234,6 +245,7 @@ struct EncoreShelfPage: View {
                 .titleQuickActions(item)
             }
         } footer: { EmptyView() }
+        .environment(\.encoreSharedMarks, true)
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)

@@ -135,7 +135,8 @@ data class LiveTvChannel(
     val audio_codec: String? = null,
     val source_format: LiveTvSourceFormat? = null,
 ) {
-    val title: String get() = "$guide_number · $guide_name"
+    /** One of the server's own channels has no number. */
+    val title: String get() = if (guide_number.isEmpty()) guide_name else "$guide_number · $guide_name"
     val watchable: Boolean get() = !drm && support == "ready"
     val formatBadges: List<String> get() = buildList {
         pictureClass?.let(::add)

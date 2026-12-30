@@ -192,6 +192,10 @@ export_for_test_support! {
     }
 }
 
+/// A complete scan ruled out full-layer reconstruction. This also covers
+/// inconsistent layers, so clients cannot infer MEL from this code.
+pub const NO_FEL_CODE: &str = "dv_no_full_layer";
+
 pub fn vod_refusal(error: &str) -> Option<(&str, &str)> {
     let classified = error.strip_prefix(VOD_REFUSAL_PREFIX)?;
     let (code, message) = classified.split_once(": ")?;

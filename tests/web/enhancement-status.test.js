@@ -52,6 +52,34 @@ test("a trial names the processing slot and a decline offers its reason",()=>{
   assert.equal(c.playerEnhancementChip({}),"");
 });
 
+test("a scan without full-layer detail settles the wait in Playback info",()=>{
+  const c=ctx();
+  const reason="The scan found no consistent full enhancement layer to add picture detail.";
+  const wire={generation:GEN,stage:"declined",reason_code:"dv_no_full_layer",reason};
+  const preparing={stage:"preparing"};
+  const result=c.enhancementStatusFromWire(wire,GEN);
+  const status=c.nextEnhancementStatus(preparing,result,null,true,true);
+  assert.equal(c.playerEnhancementChip({enhancementStatus:status}),"");
+  assert.equal(c.nextEnhancementStatus(preparing,c.enhancementStatusFromWire(wire,"other"),null,true,true),preparing);
+  const mel={active:["DYN"],details:[
+    {badge:"FEL",active:false,text:"MEL: minimal enhancement layer dropped for Profile 8.1"},
+    {badge:"RPU",active:false,text:"RPU: converted to Profile 8.1"},
+    {badge:"DYN",active:true,text:"DYN: delivered to the display"}]};
+  const skip={generation:GEN,reason};
+  const playback=c.enhancementWithProcessingSkip(mel,skip,GEN);
+  assert.deepEqual(playback.details,mel.details);
+  assert.deepEqual(playback.active,["DYN"]);
+  // An inconsistent scan has no MEL classification. Keep its explanation.
+  const enhancement={active:["DYN"],details:[
+    {badge:"FEL",active:false,text:"FEL: not used for this play"},
+    {badge:"DYN",active:true,text:"Dynamic metadata"}]};
+  const info=c.enhancementWithProcessingSkip(enhancement,skip,GEN);
+  assert.ok(info.details[0].text.endsWith(reason));
+  assert.deepEqual(info.active,["DYN"]);
+  assert.match(c.playerEnhancementChip({enhancementStatus:{...status,reason_code:"dv_el_pairing_refused"}}),
+    /Enhancement · declined/);
+});
+
 test("a FEL stage survives omitted receipts until current FEL is applied or declined",()=>{
   const c=ctx();
   const pending=c.enhancementStatusFromWire({generation:GEN,stage:"preparing"},GEN);

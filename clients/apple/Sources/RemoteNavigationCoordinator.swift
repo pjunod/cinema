@@ -160,8 +160,27 @@ final class RemoteNavigationCoordinator: ObservableObject {
     /// screen, and may still be closing when its action runs.
     func requestPlayback(itemID: Int) {
         guard itemID > 0 else { return }
+        requestedSharedPlayback = nil
         requestedPlaybackItem = itemID
         navigate(to: .item(itemID))
+    }
+    struct SharedPlayRequest: Equatable {
+        let reference: SharedPlaybackReference
+        let fromStart: Bool
+    }
+    @Published private(set) var requestedSharedPlayback: SharedPlayRequest?
+    /// Open a card's title and play it, wherever it lives.
+    func requestPlayback(_ item: Item, fromStart: Bool = false) {
+        guard let shared = item.shared else { return requestPlayback(itemID: item.id) }
+        requestedPlaybackItem = nil
+        requestedSharedPlayback = SharedPlayRequest(reference: shared.reference, fromStart: fromStart)
+        navigate(to: item.route)
+    }
+    /// The request to play this title on arrival, once.
+    func consumePlaybackRequest(_ reference: SharedPlaybackReference) -> SharedPlayRequest? {
+        guard let request = requestedSharedPlayback, request.reference == reference else { return nil }
+        requestedSharedPlayback = nil
+        return request
     }
     /// Show a title chosen outside the app, straight from Home, so Back
     /// leads there whatever was open before.
@@ -311,6 +330,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         restoredFocus.removeAll()
         liveScopes.removeAll()
         requestedPlaybackItem = nil
+        requestedSharedPlayback = nil
         requestedLiveView = nil
         destinations.removeAll()
         paths.removeAll()
@@ -517,6 +537,22 @@ final class RemoteNavigationCoordinator: ObservableObject {
         requestFocus(key, force: true)
         return true
     }
+    /// A completed playback cover hands its presenter the series to display. Reuse a
+    /// series already in this tab's stack, or replace the episode that opened the cover.
+    func returnToSeries(_ id: Int, replacing opener: Int? = nil) {
+        var path = paths[selectedTab] ?? []
+        if let existing = path.lastIndex(of: .item(id)) {
+            path.removeSubrange(path.index(after: existing)..<path.endIndex)
+        } else {
+            if let opener, path.last == .item(opener) { path.removeLast() }
+            path.append(.item(id))
+        }
+        if path != paths[selectedTab] {
+            paths[selectedTab] = path
+            synchronizeRoute()
+        }
+    }
+
     func navigate(to route: Route) {
         paths[selectedTab, default: []].append(route)
         synchronizeRoute()

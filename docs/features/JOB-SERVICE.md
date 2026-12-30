@@ -65,7 +65,7 @@ Needs attention, *Failed, by cause*, **Retry all** and
 a failed analysis request when its target node currently reports a different
 index engine than the one it names and no reporting node runs that one, its
 target node was removed from the cluster, its source revision is no longer in
-the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
+the catalog, or it ended as `pipeline_superseded`, `publication_superseded`, `source_superseded`,
 `source_changed`, `source_deleted`, `unsupported`, `source_video_short` or
 `source_video_damaged`.
 Running such a request again would only end the same way. A failed copy-index coordinator (`coordination-contract`
@@ -149,6 +149,12 @@ attempt spent, with jitter, up to the cap (5 seconds and 5 minutes by default).
 A source that was only busy (`copy_index_busy`) is not charged and waits the
 base interval. While other background work holds its reader, it asks for the
 reader's next turn ([READER-TURNS-BUILD.md](../server/READER-TURNS-BUILD.md) §2.2).
+
+A read that met a segment longer than 16 seconds ends the request at once as `copy_target_exceeded`: the file's
+keyframes are too far apart, and every read stops at the same place. A later
+play does not queue it again. It is no verdict in the sense below, because a
+retry still releases it. In the first segment after a seek the same answer is
+only a failed attempt, since the landing may have caused it.
 
 The `analysis/reopen` response says what stopped it.
 `skipped_unavailable` counts rows whose

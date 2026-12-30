@@ -2105,7 +2105,8 @@ impl Shared {
         } else {
             let index = index.as_ref().expect("copy recipe has a fragment index");
             let policy = shipped_policy(index.timescale);
-            let tracks = track_durations(index, recipe, duration_ms);
+            let audio_end_ms = self.copy_audio_end_ms(recipe, index).await?;
+            let tracks = track_durations(index, recipe, audio_end_ms);
             plurx_core::segplan::plan_copy(index, &policy, &tracks)
         };
         if plan.is_empty() {
@@ -2548,6 +2549,7 @@ impl Shared {
             .map_or(0, |producer| producer.generation_epoch());
         #[cfg(not(target_os = "linux"))]
         let generation_epoch = 0;
+        let playlist = super::plan::recipe_playlist(&recipe, &plan).into_bytes();
         Arc::new(Rendition {
             ephemeral_processing,
             _processed_instance_allowance: processed_instance_allowance,
@@ -2555,7 +2557,7 @@ impl Shared {
             dir,
             recipe,
             source,
-            playlist: plan.playlist().into_bytes(),
+            playlist,
             plan,
             timescale,
             seconds_per_segment,
@@ -3162,6 +3164,30 @@ impl Shared {
     /// A blocked reader can free ordinary working-set space owned by other
     /// renditions. The caller never waits for donor locks with its own held.
     pub(super) fn reclaim_working_set(self: &Arc<Self>, requester: &str, release_limit: u64) {
+        self.request_working_set(requester, release_limit, None);
+    }
+
+    /// A viewer whose ahead-fill met the budget can free what nobody is
+    /// watching. Media another viewer holds is given up only for a blocked
+    /// reader, through [`Self::reclaim_working_set`].
+    pub(super) fn reclaim_dormant_space(
+        self: &Arc<Self>,
+        requester: &Arc<Rendition>,
+        release_limit: u64,
+    ) {
+        self.request_working_set(
+            &requester.key,
+            release_limit,
+            Some(Arc::downgrade(requester)),
+        );
+    }
+
+    fn request_working_set(
+        self: &Arc<Self>,
+        requester: &str,
+        release_limit: u64,
+        ahead: Option<Weak<Rendition>>,
+    ) {
         if self.working_set.load(Relaxed) <= release_limit {
             return;
         }
@@ -3169,7 +3195,19 @@ impl Shared {
             .working_set_requests
             .lock()
             .expect("working-set requests");
-        requests.insert(requester.to_owned(), release_limit);
+        let request = requests
+            .entry(requester.to_owned())
+            .or_insert_with(|| WorkingSetRequest {
+                release_limit,
+                ahead: ahead.clone(),
+            });
+        request.release_limit = release_limit;
+        // Whether a reader is blocked is read when the sweep runs. A blocked
+        // request therefore leaves an ahead-fill one standing, in case its GET
+        // has gone by then; the newest rendition under this key counts.
+        if ahead.is_some() {
+            request.ahead = ahead;
+        }
         let Ok(reclaim) = Arc::clone(&self.working_set_reclaim).try_lock_owned() else {
             return;
         };
@@ -3190,20 +3228,31 @@ impl Shared {
                     }
                     std::mem::take(&mut *pending)
                 };
-                shared.reclaim_for_blocked_readers(requests).await;
+                shared.sweep_working_set(requests).await;
             }
         });
     }
 
-    async fn reclaim_for_blocked_readers(self: &Arc<Self>, requests: HashMap<String, u64>) {
+    async fn sweep_working_set(self: &Arc<Self>, requests: HashMap<String, WorkingSetRequest>) {
         let release_limit = || {
             requests
                 .iter()
                 .filter(|(key, _)| self.pool.blocked_on(key).is_some())
-                .map(|(_, limit)| *limit)
+                .map(|(_, request)| request.release_limit)
                 .min()
         };
-        if release_limit().is_none() {
+        // Any viewer still waiting for room, blocked or filling ahead, comes
+        // before media kept only in case somebody returns to it.
+        let dormant_limit = || {
+            requests
+                .iter()
+                .filter(|(key, request)| {
+                    self.pool.blocked_on(key).is_some() || request.fills_ahead()
+                })
+                .map(|(_, request)| request.release_limit)
+                .min()
+        };
+        if dormant_limit().is_none() {
             return;
         }
         let mut donors = {
@@ -3225,7 +3274,7 @@ impl Shared {
             requests.contains_key(&donor.key) && self.pool.blocked_on(&donor.key).is_some()
         };
         for (_, donor) in donors.iter().take_while(|(since, _)| since.is_some()) {
-            if !release_limit().is_some_and(|limit| self.working_set.load(Relaxed) > limit) {
+            if !dormant_limit().is_some_and(|limit| self.working_set.load(Relaxed) > limit) {
                 break;
             }
             if !waiting_requester(donor) {

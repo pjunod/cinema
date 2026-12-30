@@ -6,6 +6,7 @@ urllib's default handler would carry the header to wherever a redirect
 points.
 """
 
+import http.client
 import json
 import ssl
 import urllib.error
@@ -18,6 +19,14 @@ class ApiError(Exception):
         super().__init__(message)
         self.status = status
         self.body = body
+
+
+class NotReady(ApiError):
+    """The server has not got it yet; ask again after ``retry_after`` seconds."""
+
+    def __init__(self, message, retry_after):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -91,6 +100,23 @@ class Http:
             return None
         except (urllib.error.URLError, OSError, ValueError) as error:
             raise ApiError(f"GET {self.path_of(path)}: {getattr(error, 'reason', error)}") from None
+
+    def poll_file(self, path, limit, timeout):
+        """A file the server may still be making: its bytes, None when refused, or NotReady."""
+        request = urllib.request.Request(
+            self.url(path), headers={"User-Agent": self.user_agent, "Authorization": f"Bearer {self.token}"})
+        try:
+            with self._opener.open(request, timeout=timeout) as response:
+                raw = response.read(limit + 1)
+                return raw if response.status == 200 and len(raw) <= limit else None
+        except urllib.error.HTTPError as error:
+            error.close()
+            if error.code not in (429, 502, 503, 504):
+                return None
+            after = error.headers.get("Retry-After") or ""
+            raise NotReady("not ready", min(60, int(after)) if after.isdecimal() else 5) from None
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+            raise NotReady(str(getattr(error, "reason", error)), 5) from None
 
     def request(self, method, path, body=None, auth=True, timeout=None, headers=None):
         """Return ``(status, json_or_none)``; raise ApiError only when nothing answered."""

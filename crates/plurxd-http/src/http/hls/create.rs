@@ -3737,6 +3737,86 @@ pub(super) fn preparation_catalog_workers(
     eligible_quality_workers(&fitting_workers, initial_auto, local_node)
 }
 
+/// The soundtrack a selection's catalogue is planned for.
+async fn selection_audio(
+    state: &AppState,
+    source: &MediaFile,
+    snapshot: Option<&plurx_core::store::PlaybackPlanningSnapshot>,
+    audio: Option<i64>,
+) -> Option<i64> {
+    if let Some(snapshot) = snapshot {
+        crate::transcode::TranscodeManager::candidate_audio_from_snapshot(snapshot, audio)
+    } else {
+        state.transcode.candidate_audio_index(source, audio).await
+    }
+}
+
+/// The rows this create may select from, and the query that listed them.
+async fn selection_catalogue(
+    state: &AppState,
+    source: &MediaFile,
+    caps: &plurx_core::playback::DeviceCaps,
+    body: &CreateSession,
+    copy_scope: Option<(bool, bool)>,
+    dv_hdr_processing: bool,
+    stored_only: bool,
+) -> (
+    crate::media_pool::QualityCatalogRequest,
+    crate::media_pool::QualityCatalogResult,
+) {
+    let request = body.selection_catalog_request(source, caps, copy_scope, dv_hdr_processing);
+    let result = if stored_only {
+        state
+            .media_pool
+            .stored_quality_catalog(&crate::media_pool::MediaPoolDeps::from(state), &request)
+            .await
+    } else {
+        state
+            .media_pool
+            .quality_catalog(state, request.clone())
+            .await
+    };
+    (request, result)
+}
+
+/// The row an Auto copy runs when the client could not name one. A web player
+/// learns its HLS engine, and so its full audio claim, only at the create: the
+/// decision's copy row is then a different recipe. The rows here are the ones a
+/// start that names its copy may run, so a missing one is not refused here.
+async fn unnamed_copy_row(
+    state: &AppState,
+    network_identity: Option<&crate::telemetry::NetworkIdentity>,
+    source: &MediaFile,
+    playback_id: &str,
+    catalogue: &crate::media_pool::QualityCatalogResult,
+) -> Option<plurx_core::playback::candidate::CandidateId> {
+    let copies: Vec<_> = catalogue
+        .candidates
+        .iter()
+        .filter(|entry| {
+            entry.candidate.route == plurx_core::playback::candidate::CandidateRoute::Remux
+                && !entry.candidate.processed_dv
+                && entry.candidate.decoder_compatible
+        })
+        .cloned()
+        .collect();
+    let rows = preparation_catalog_workers(&copies, &state.node_id, false, None)
+        .into_iter()
+        .map(|entry| entry.candidate)
+        .collect();
+    super::candidate_recovery::auto_catalog(
+        state,
+        network_identity,
+        source,
+        playback_id,
+        rows,
+        link_receipts::advisory_deadline(),
+    )
+    .await
+    .first()
+    .map(|candidate| candidate.id)
+}
+
 #[derive(Default)]
 pub(super) struct PlanScope<'a> {
     continuous: Option<&'a ContinuousFamilyStart>,
@@ -3926,6 +4006,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
     let mut selected_candidate = None;
     let mut retained_catalog = None;
     let mut candidate_copy = false;
+    let mut server_bound = false;
     // Freeze provenance before even the geometry fallback can change body.copy.
     let original_copy_scope = body.reviewed_copy_scope(review.as_ref());
     // Without a snapshot the saved choice is unknown and the picture upgrade is
@@ -3992,9 +4073,47 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 "continuous_primary_differs_from_viewer_intent".into(),
             ));
         }
-        let requested = continuous
+        let mut requested = continuous
             .map(|family| family.primary_candidate_id)
             .or(intent_candidate);
+        // An Auto copy that names no row runs this request's own copy row, so
+        // the session has the identity Auto steps from. With no such row it
+        // starts unbound, as it always did; it never becomes an encode here. A
+        // stall reopen stays unbound too: the manager steps that one down.
+        let mut listed = None;
+        if !passive_compatibility
+            && body.reopen_reason != Some(crate::transcode::ReopenReason::Stall)
+            && requested.is_none()
+            && body.copy == Some(true)
+            && body.height.is_none()
+            && body.candidate_auto_policy()
+        {
+            body.audio = selection_audio(state, source, snapshot, body.audio).await;
+            let catalogue = selection_catalogue(
+                state,
+                source,
+                caps,
+                &body,
+                original_copy_scope,
+                dv_hdr_processing,
+                stored_catalogue_only,
+            )
+            .await;
+            requested = unnamed_copy_row(
+                state,
+                network_identity,
+                source,
+                &body.playback_id,
+                &catalogue.1,
+            )
+            .await;
+            if requested.is_some() {
+                server_bound = true;
+                listed = Some(catalogue);
+            } else {
+                body.audio = requested_audio;
+            }
+        }
         let constrained_manual_height = body.height.filter(|_| {
             continuous.is_none()
                 && body.copy != Some(true)
@@ -4021,35 +4140,21 @@ async fn resolve_plan_for_principal_with_local_evidence(
                 )
                 .await;
             }
-            body.audio = if let Some(snapshot) = snapshot {
-                crate::transcode::TranscodeManager::candidate_audio_from_snapshot(
-                    snapshot, body.audio,
-                )
-            } else {
-                state
-                    .transcode
-                    .candidate_audio_index(source, body.audio)
-                    .await
-            };
-            let catalog_request = body.selection_catalog_request(
-                source,
-                caps,
-                original_copy_scope,
-                dv_hdr_processing,
-            );
-            let catalogue_result = if stored_catalogue_only {
-                state
-                    .media_pool
-                    .stored_quality_catalog(
-                        &crate::media_pool::MediaPoolDeps::from(state),
-                        &catalog_request,
+            let (catalog_request, catalogue_result) = match listed {
+                Some(listed) => listed,
+                None => {
+                    body.audio = selection_audio(state, source, snapshot, body.audio).await;
+                    selection_catalogue(
+                        state,
+                        source,
+                        caps,
+                        &body,
+                        original_copy_scope,
+                        dv_hdr_processing,
+                        stored_catalogue_only,
                     )
                     .await
-            } else {
-                state
-                    .media_pool
-                    .quality_catalog(state, catalog_request.clone())
-                    .await
+                }
             };
             tracing::info!(target: "plurxd::http::hls", file_id, purpose = "selection", complete = catalogue_result.complete,
                 causes = ?catalogue_result.causes, "create catalog accounting");
@@ -4503,6 +4608,14 @@ async fn resolve_plan_for_principal_with_local_evidence(
     // The public claim follows the reported peak, independent of rescans and
     // the worker recipe's eventual grade. A changed peak needs a fresh ID.
     request.hdr10plus_known_peak = reported_known_peak;
+    // A copy row the server chose is not the client's intent. The catalogue can
+    // answer differently on a retry, which must still recover the same session.
+    let bound = server_bound.then(|| {
+        (
+            request.candidate_context.take(),
+            std::mem::replace(&mut request.audio_index, requested_audio),
+        )
+    });
     let fingerprint = match muxed_audio_intent.as_ref() {
         Some(authority) => request.durable_intent_fingerprint_with_muxed_audio(
             principal,
@@ -4511,6 +4624,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
         ),
         None => request.durable_intent_fingerprint(principal),
     };
+    if let Some((context, audio)) = bound {
+        request.candidate_context = context;
+        request.audio_index = audio;
+    }
     if let Some(start_seconds) = authoritative_start_seconds {
         request.start_seconds = start_seconds.max(0.0);
     }
@@ -9501,12 +9618,17 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
             };
         }
         // What the local indexer found can carry source paths and ffmpeg's
-        // stderr. The WARN above keeps it; the client is told what the code
-        // means and nothing of the indexer's log.
+        // stderr, and an engine attestation names the server's own files and
+        // tools. The WARN above keeps it; the client is told what the code
+        // means and nothing of the server's log.
         let reason = match code {
             "vod_index_unavailable" => {
                 "this title has no fragment index on this node and will not get one \
                  until its source changes; play it through another engine"
+            }
+            "vod_engine_unattested" => {
+                "this server could not verify the media tools and fonts this start \
+                 needs; try again"
             }
             _ => reason,
         };

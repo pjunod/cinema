@@ -1,8 +1,0 @@
-# Auto kept a stream the link could not carry after its prepared step-down failed, stalled, and reopened the same delivery.
-[[fixes]]
-id = "android.auto-step-down-after-refusal"
-commits = ["d00c3209f9b05b62e3aafd56b3b57bbb479b4eb2", "8f755fff93e8809a383b11956f37f3a520e44a20", "1302de1fcf28d796bc22861983fbc6bd3587a94d"]
-source = "clients/android/app/src/main/java/tv/plurx/app/player/AutoRefusedStepDown.kt"
-source_anchor = "internal fun autoRefusedStepDownAction("
-test = "clients/android/app/src/test/java/tv/plurx/app/player/AutoRefusedStepDownTest.kt"
-test_anchor = "fun aRefusedStepDownReopensTheLowerRungBeforeTheBufferRunsOut()"

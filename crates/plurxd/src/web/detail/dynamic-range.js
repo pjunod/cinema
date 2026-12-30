@@ -278,6 +278,9 @@ function enhancementStagesHtml(status){
 let ENHANCEMENT_STAGES_OPEN=false;
 function playerEnhancementChip(p){
   const status=p&&p.enhancementStatus;
+  // The scan settled an optional layer check. Playback info carries the
+  // explanation. Keep the terminal status so a previous wait stays cleared.
+  if(status?.stage==="declined"&&status.reason_code==="dv_no_full_layer") return "";
   if(status?.stage==="declined"){
     const reason=status.reason||"The current picture will continue without this enhancement.";
     return `<details class="enh-stages"${ENHANCEMENT_STAGES_OPEN?" open":""} ontoggle="ENHANCEMENT_STAGES_OPEN=this.open"><summary class="vbadge enh" aria-label="Enhancement declined; show reason">Enhancement · declined</summary><div class="enh-pop"><p class="enh-reason">${esc(reason)}</p></div></details>`;

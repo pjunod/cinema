@@ -108,15 +108,13 @@ struct DeviceSignInPanel: View {
 
     @ViewBuilder
     private func code(_ link: DeviceSignInLink) -> some View {
-        if let image = QRCodeImage.make(link.payload) {
+        if let image = QRCodeImage.displayImage(link.payload) {
             Image(uiImage: image)
-                .interpolation(.none)
+                .interpolation(.high)
                 .resizable()
                 .scaledToFit()
-                .frame(width: qrSide, height: qrSide)
-                // A scanner needs a light quiet zone on a dark theme.
-                .padding(16)
-                .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+                .frame(width: qrSide + 32, height: qrSide + 32)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
                 .accessibilityLabel("Sign-in QR code")
         }
         Text(verbatim: DeviceSignInLink.displayCode(link.code))

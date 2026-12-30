@@ -93,7 +93,8 @@ final class EncoreTVDetails: ObservableObject {
     subscript(id: Int?) -> ItemDetail? { id.flatMap { loaded[$0] } }
 
     func load(_ id: Int, model: AppModel) async {
-        guard loaded[id] == nil, let detail = try? await model.itemDetail(id), !Task.isCancelled else { return }
+        // A shared title's page belongs to its own server, not to this number.
+        guard id > 0, loaded[id] == nil, let detail = try? await model.itemDetail(id), !Task.isCancelled else { return }
         loaded[id] = detail
     }
 }
@@ -228,7 +229,8 @@ struct EncoreTVHome<Recovery: View>: View {
                             .lineLimit(1)
                     }
                     if let item = subject.item {
-                        MarqueePillRow(pills: EncoreTitleFacts.pills(detail?.item ?? item, file: file))
+                        MarqueePillRow(pills: EncoreTitleFacts.pills(detail?.item ?? item, file: file), sourceFormat: file?.hdrFormat)
+                        if let shared = item.shared { EncoreFrom(serverName: shared.serverName) }
                     }
                 }
                 .frame(height: 42)
@@ -310,11 +312,11 @@ struct EncoreTVHome<Recovery: View>: View {
             .accessibilityIdentifier("theater-play")
             .remoteControl("home-feature:play", label: resumes ? "Resume" : "Play") { play(item) }
 
-            NavigationLink(value: Route.item(item.id)) { Text("Details") }
+            NavigationLink(value: item.route) { Text("Details") }
                 .buttonStyle(buttonStyle)
                 .focused($action, equals: .details)
                 .accessibilityIdentifier("theater-details")
-                .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: .item(item.id)) }
+                .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: item.route) }
 
             if resumes {
                 Button("Start over") { play(item, fromStart: true) }
@@ -334,6 +336,7 @@ struct EncoreTVHome<Recovery: View>: View {
     }
 
     private func play(_ item: Item, fromStart: Bool = false) {
+        if item.isShared { return navigation.requestPlayback(item, fromStart: fromStart) }
         // Sample the visible output before the player cover changes the route.
         presentation.requestPlay(item.id, capabilities: Caps.snapshot(displayPeak: model.hdrDisplayPeak), fromStart: fromStart)
     }
@@ -367,7 +370,7 @@ struct EncoreTVHome<Recovery: View>: View {
         case .custom(let rowId, let body):
             EncoreTVRail(row: row, focus: $card, remembered: last) {
                 ForEach(body.items) { item in
-                    NavigationLink(value: Route.item(item.id)) { MarqueeTVPosterCard(item: item) }
+                    NavigationLink(value: item.route) { MarqueeTVPosterCard(item: item) }
                         .encoreTVCard($card, .init(shelf: row.id, item: item.id))
                         .titleQuickActions(item)
                 }
@@ -538,11 +541,12 @@ struct EncoreTVMessage: View {
     let symbol: String
     let title: String
     var detail: String?
-    let button: String
-    let key: String
+    /// Nil for a page that offers nothing to do.
+    var button: String? = nil
+    var key = ""
     /// False where the viewer may be typing: the button is one Down away.
     var takesFocus = true
-    let action: () -> Void
+    var action: () -> Void = {}
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -558,12 +562,14 @@ struct EncoreTVMessage: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 1000)
             }
-            Button(button) { navigation.performPhysicalAction(action) }
-                .buttonStyle(MarqueeTVPillButtonStyle(height: 72, cornerRadius: 12, restingFill: true))
-                .focused($focused)
-                .accessibilityIdentifier(key)
-                .remoteControl(key, label: button, observesPhysicalActivation: false, activate: action)
-                .padding(.top, 12)
+            if let button {
+                Button(button) { navigation.performPhysicalAction(action) }
+                    .buttonStyle(MarqueeTVPillButtonStyle(height: 72, cornerRadius: 12, restingFill: true))
+                    .focused($focused)
+                    .accessibilityIdentifier(key)
+                    .remoteControl(key, label: button, observesPhysicalActivation: false, activate: action)
+                    .padding(.top, 12)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {

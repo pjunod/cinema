@@ -249,8 +249,40 @@ ended. A data directory on a filesystem without working locks is unsafe. Two
 live daemons could open it, and the second would write off work that the first
 still does.
 What has scratch or output, a contained root, hardware, a tuner or a remote
-attempt stays fully charged by this rule, because files outlive the proof. A
+attempt stays charged by this rule, because files outlive the proof. A
 daemon that was not PID 1 proves nothing on the same boot.
+
+**Amendment, 2026-12-28 — an encode or a copy that a reboot ended holds its
+files and no producer slot.** Its row has scratch, so the rule above keeps it.
+Until this change it was kept whole, with the unknown peak of a process that the
+reboot had ended. One such peak excludes every other producer, in the ledger and
+in the journal. So a host that went down during an encode, a rolling copy or an
+indexed copy refused every new one, at every later start, and nothing settled
+the row.
+
+A reboot ends every process of the earlier boot, whether or not the daemon was
+PID 1 and whether or not the job had a cgroup of its own. If the owner of such a
+producer, and every instance that adopted it, ran on an earlier boot, the ledger
+now charges only the job's `scratch_bytes`. Its processes, CPU, memory,
+descriptors and hardware sessions ended with the boot. The journal's producer
+check skips the same rows, from the same set
+(`ended_processes::rebooted_producers`). A tuner, a remote attempt or a row of
+the older untyped format stays charged in full. A rolling copy that is also
+proven extinct (amendment of 2026-12-20) keeps that rule's charge, with its
+memory and descriptors.
+
+A trial encode is treated the same, but keeps its trial group, because an older
+release refuses a journal with two. No new trial starts while the row is
+unsettled: a request gets no trial permit and uses ordinary admission. The group no longer refuses the ledger's support reservations,
+without which no contained producer starts.
+
+The proof is process-local, as above: nothing is written, and an older release
+opens the journal. The row still counts as unreconciled custody. Its output
+stays on disk, protected and never served, because this start does not remove
+it (see the table below). Each such reboot therefore adds a row and its scratch
+charge, towards the limit of 1,024 rows and the scratch limit. Startup warns with
+the count, and `resource_ownership.ended_custody.rebooted_producers` in the
+system report shows it.
 
 **Amendment, 2026-12-23 — the output of an encode or a rolling copy whose
 container ended is removed at the next start.** An indexed copy counts as an
@@ -325,7 +357,7 @@ These stay held at every later start:
 | A write had already failed, a removal had an unknown result, or the output was being handed over for reuse | The record does not say what is on disk | None |
 | The process of the job was not recorded yet, or the daemon was not PID 1 | Nothing proves that every process has ended | Run the daemon as PID 1, before the crash |
 | A contained job whose daemon ended in a PID namespace that still exists | The process may be alive, and no row names its cgroup | Run the daemon as PID 1, before the crash |
-| Anything after a reboot, and finished output after a container restart | Not part of this change | None |
+| Anything after a reboot, and finished output after a container restart | Not part of this change. An unfinished job is then charged for its files only (amendment of 2026-12-28) | None |
 
 No supported action releases the charge of a job that is held for good. Do not
 edit or delete the journal to get it back.
@@ -375,6 +407,44 @@ retained inputs and its own sealed graph's native-absence witness, then M's on
 its application alias fence. An uncertain commit keeps both charged. The claim
 conflict has its own `ErrorKind::ProducerBusy`, which a rolling start answers
 as waitable capacity (503 `transcode_capacity_pending`).
+
+**Amendment, 2026-12-26 — one failed journal write no longer refuses every
+later stream.** The journal refuses every new prepare and arm behind an
+operation whose COMMIT outcome is unknown. Two faults made that permanent until
+restart: every storage error counted as unknown, even one that never reached
+COMMIT, and nothing ever submitted an uncertain prepare again. Now:
+
+| Where the prepare failed | Certainty | What follows |
+|---|---|---|
+| Before COMMIT, storage errors included | `RolledBack` | Nothing was stored. Later prepares continue and the producer's own cleanup returns the charge. |
+| At COMMIT or after it | `Unknown` | The whole charge stays, and later prepares and arms wait. |
+
+The existing maintenance pass (`maintain_planning_cleanup`) resolves an unknown
+prepare of any kind of producer. Once per pass it submits the same retained
+command with the same operation ID. The journal then finds the stored result, or
+reads that there is none and commits it, so nothing is charged twice. If that
+second attempt is refused after the journal read that the operation is absent,
+the refusal is definite. If the journal still cannot be read, the prepare stays
+unknown and held until the next pass. Resolving refunds nothing: the result goes
+back to its original bundle, and that producer's cleanup settles it.
+
+**Amendment, 2026-12-27 — a direct play the journal refused gives its slot
+back.** The retirement of a direct source that never opened its file asked for
+its prepare to succeed first. After a definite refusal it never could, so the
+daemon asked again every second, and the play kept one of the 64 owner slots
+and its memory charge until restart. Retirement now takes the refusal as its
+proof, as planning, copy and finite producers do: the open request is still
+unused, so nothing native exists to close, and no durable row exists to settle.
+Each role is refunded once, after its application owner has closed. If the
+refused prepare also carried the shared read domain, that domain takes no new
+source and leaves with its last member. An uncertain commit is not a refusal
+and stays held for the pass above.
+
+A prepare that was stored but may no longer open (its deadline passed during a
+slow commit, the capacity epoch moved, or the daemon is draining) kept its slot
+the same way. It is no longer cancelled under its living application owner. The
+source is refused, and its retirement records that it never opened and settles
+it. Retiring asks for no new admission.
 
 An existing namespace, including an empty directory, malformed file or dangling
 symlink, is Existing authority, not a reason to retry FirstInstallation. Missing,

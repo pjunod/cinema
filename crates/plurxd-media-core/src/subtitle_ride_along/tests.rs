@@ -849,6 +849,38 @@ async fn the_latch_rides_until_every_probed_track_is_settled() {
     }
 }
 
+#[tokio::test]
+async fn a_failed_index_ride_does_not_block_standalone_subtitle_extraction() {
+    let case = latch_case();
+    let gate = RideAlongGate::for_test(case.root.clone());
+    let id = 70_025;
+    let tracks = [ProbedTrack {
+        ordinal: 0,
+        kind: ProbedKind::Pgs,
+        stream_index: 1,
+    }];
+    let ride = plan_tracks(&gate, id, &case.source, &tracks)
+        .await
+        .expect("ride");
+    record_failed_ride(&ride);
+    assert!(plan_extraction(&gate, id, &case.source, &tracks)
+        .await
+        .is_err());
+    drop(ride);
+    assert!(plan_tracks(&gate, id, &case.source, &tracks)
+        .await
+        .is_none());
+    let pass = plan_extraction(&gate, id, &case.source, &tracks)
+        .await
+        .expect("free claim")
+        .expect("extract separately");
+    assert_eq!(pass.tracks(), &[0]);
+    drop(pass);
+    assert!(plan_tracks(&gate, id, &case.source, &tracks)
+        .await
+        .is_none());
+}
+
 /// PR 3: a ride in flight is listed with its tracks and what its stage
 /// holds, and is gone once its plan is.
 #[tokio::test]
