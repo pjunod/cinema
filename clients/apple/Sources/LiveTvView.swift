@@ -1787,7 +1787,7 @@ struct LiveTvGuideGrid: View {
             .background(cell.airing ? Palette.surfaceHi : Palette.surface)
             .overlay(
                 RoundedRectangle(cornerRadius: 6).stroke(
-                    cell.airing && channelId == playingChannelId
+                    (openCell?.channelId == channelId && openCell?.start == cell.programme.start) || (cell.airing && channelId == playingChannelId)
                         ? Palette.accent : Palette.outline,
                     lineWidth: 1)
             )
@@ -2185,6 +2185,9 @@ struct LiveTvView: View {
     @State private var showingSearch = false
     #if os(iOS)
     @FocusState private var findFocused: Bool
+    @State private var encoreInlineDetails = false
+    @State private var encoreSelection: EncoreLiveSelection?
+    @State private var watchAfterProgrammeSheet: String?
     #endif
     @State private var detail: LiveTvProgramme?
     @State private var detailChannel: LiveTvChannel?
@@ -2642,6 +2645,10 @@ struct LiveTvView: View {
             #else
             if encoreLayout {
                 encoreTouchPage(in: geometry)
+                    .onChange(of: horizontalSizeClass == .regular &&
+                        EncoreLiveTouchMetrics.split(width: geometry.size.width - 2 * EncoreMetrics.pageMargin), initial: true) { _, split in
+                        encoreInlineDetails = split
+                    }
             } else if horizontalSizeClass == .regular {
                 liveToolbar
                 tabletBrowseRegion(in: geometry)
@@ -2784,7 +2791,14 @@ struct LiveTvView: View {
                        onDismiss: { returnFocusToCoverSheetOpener() }) { morePanel }
         }
         .sheet(item: rootProgrammeDetail, onDismiss: { returnGuideFocusAfterProgrammeSheet() }) { programme in
+            #if os(iOS)
+            if encoreLayout {
+                ScrollView { programmeDetail(programme) }
+                    .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+            } else { programmeDetail(programme) }
+            #else
             programmeDetail(programme)
+            #endif
         }
         .sheet(isPresented: rootDvrActivity) {
             NavigationStack { DvrCaptureActivityView() }
@@ -4191,7 +4205,22 @@ struct LiveTvView: View {
         }
     }
 
-    @ViewBuilder private func encoreChannelList(tile: Bool) -> some View {
+    private func inspectAiring(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) {
+        if encoreLayout, !fullscreen, encoreInlineDetails {
+            encoreSelection = EncoreLiveSelection(channelId: channel.id, start: programme?.start)
+        } else if let programme {
+            detailChannel = channel
+            detail = programme
+        }
+    }
+
+    private func watchEncoreStation(_ channel: LiveTvChannel) {
+        guard channel.watchable, !live.busy else { return }
+        encoreSelection = EncoreLiveSelection(channelId: channel.id, start: live.airing(channel, now: now).now?.start)
+        watchFullScreen(channel)
+    }
+
+    @ViewBuilder private func encoreChannelList(tile: Bool, selected: String? = nil) -> some View {
         if visibleChannels.isEmpty {
             ContentUnavailableView {
                 Label(live.channels.isEmpty ? "No channels yet" : "No channels match", systemImage: "tv")
@@ -4210,15 +4239,31 @@ struct LiveTvView: View {
             ScrollView {
                 LazyVStack(spacing: tile ? 0 : 4) {
                     ForEach(visibleChannels) { channel in
-                        Button { selectAiring(channel) } label: {
-                            EncoreLiveTouchRow(model: EncoreChannelRowModel(
-                                live: channel, airing: live.airing(channel, now: now), now: now,
-                                watching: live.watching?.id == channel.id, logo: live.stationLogo(channel),
-                                noProgramme: "No guide data"), tile: tile)
+                        let airing = live.airing(channel, now: now)
+                        HStack(spacing: 0) {
+                            Button { inspectAiring(channel, airing.now) } label: {
+                                EncoreLiveTouchRow(model: EncoreChannelRowModel(
+                                    live: channel, airing: airing, now: now,
+                                    watching: live.watching?.id == channel.id, logo: live.stationLogo(channel),
+                                    noProgramme: "No guide data"), tile: tile)
+                            }
+                            .disabled(!encoreInlineDetails && airing.now == nil)
+                            .accessibilityAddTraits(channel.id == selected ? .isSelected : [])
+                            .accessibilityIdentifier("live-tv-channel-\(channel.guideNumber)")
+                            Button { watchEncoreStation(channel) } label: {
+                                Image(systemName: "play.fill").frame(width: 44, height: 44)
+                            }
+                            .foregroundStyle(channel.id == selected ? Palette.accent : Palette.onBg)
+                            .accessibilityLabel("Watch \(channel.title) live")
+                            .disabled(!channel.watchable || live.busy)
                         }
                         .buttonStyle(.plain)
-                        .disabled(!channel.watchable || live.busy)
-                        .accessibilityIdentifier("live-tv-channel-\(channel.guideNumber)")
+                        .background(channel.id == selected ? Palette.accent.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay {
+                            if channel.id == selected {
+                                RoundedRectangle(cornerRadius: 10).stroke(Palette.accent.opacity(0.7)).allowsHitTesting(false)
+                            }
+                        }
                     }
                 }
                 // The raised row reaches past the margin; its text keeps it.
@@ -4256,6 +4301,9 @@ struct LiveTvView: View {
                     .accessibilityLabel("Favorites only")
                     .accessibilityAddTraits(favoritesOnly ? .isSelected : [])
                     encoreFindField(width: 196)
+                    if encoreInlineDetails && (browse == .guide || browse == .list) {
+                        encoreMoreButton { Image(systemName: "ellipsis") }.buttonStyle(EncoreLiveTouchActionStyle())
+                    }
                     }
                 }
                 if wide { encoreTouchSwitcher.fixedSize() }
@@ -4314,16 +4362,25 @@ struct LiveTvView: View {
         case .list, .guide:
             let guide = browse == .guide
             if EncoreLiveTouchMetrics.split(width: width) {
-                if guide, !holdsPicture {
-                    encoreTabletGuide
-                } else {
-                    HStack(alignment: .top, spacing: EncoreLiveTouchMetrics.gap) {
-                        ScrollView { encoreTabletNow(upNext: true) }
-                            .scrollBounceBehavior(.basedOnSize)
-                            .frame(width: EncoreLiveTouchMetrics.pictureWidth(pictureSize, contentWidth: width, guide: guide))
-                        Group { if guide { encoreTabletGuide } else { encoreChannelList(tile: true) } }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                let selected = EncoreLiveSelection.resolve(encoreSelection, channels: visibleChannels, guide: live.guide, watching: live.watching, now: now)
+                HStack(alignment: .top, spacing: EncoreLiveTouchMetrics.gap) {
+                    ScrollView {
+                        if let (channel, programme) = selected { encoreProgrammePreview(channel, programme) }
                     }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(width: EncoreLiveTouchMetrics.pictureWidth(pictureSize, contentWidth: width, guide: guide))
+                    VStack(spacing: 6) {
+                        if guide { encoreTabletGuide }
+                        else {
+                            HStack {
+                                Text("Stations").font(.headline)
+                                Spacer()
+                                Text(liveTvTime(now)).font(.subheadline).foregroundStyle(Palette.muted)
+                            }
+                            encoreChannelList(tile: true, selected: selected?.0.id)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
             } else {
                 VStack(spacing: 16) {
@@ -4347,20 +4404,64 @@ struct LiveTvView: View {
         }
     }
 
-    private func encoreTabletNow(upNext: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
-            encoreTabletPicture
-            if let channel = live.watching, holdsPicture {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 24) { encoreTabletProgramme.frame(minWidth: 240); encoreTabletActions }
-                    VStack(alignment: .leading, spacing: 14) { encoreTabletProgramme; encoreTabletActions }
+    private func encoreProgrammePreview(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) -> some View {
+        let onAir = programme.map { $0.start <= now && now < $0.end } ?? false
+        let currentPicture = holdsPicture && live.watching?.id == channel.id && (onAir || programme == nil)
+        let logo = live.stationLogo(channel)
+        return VStack(alignment: .leading, spacing: 14) {
+            if currentPicture { encoreTabletPicture }
+            else {
+                EncoreLiveProgrammeArt(address: LiveTvGuideReducer.programmeArtworkURL(programme?.imageUrl, stationLogo: logo),
+                                       channel: channel, logo: logo)
+            }
+            Text([programme.map { $0.start > now ? "Upcoming" : onAir ? "On now" : "Previously" }, channel.title]
+                .compactMap { $0 }.joined(separator: "  ·  "))
+                .font(.caption.weight(.semibold)).foregroundStyle(Palette.accent)
+            Text(programme?.title ?? channel.guideName).font(.title.bold()).accessibilityAddTraits(.isHeader)
+            if let programme {
+                Text([EncoreLiveText.times(programme.start, programme.end),
+                      onAir ? EncoreLiveText.minutesLeft(programme, now: now) : nil, programme.episode]
+                    .compactMap { $0 }.joined(separator: "  ·  "))
+                    .font(.subheadline).foregroundStyle(Palette.muted)
+                if let episode = programme.episodeTitle { Text(episode).font(.headline) }
+                if let synopsis = programme.synopsis { Text(synopsis).font(.body).fixedSize(horizontal: false, vertical: true) }
+                if let filters = programme.filters, !filters.isEmpty {
+                    Text(filters.joined(separator: " · ")).font(.caption).foregroundStyle(Palette.muted)
                 }
-                let next = Array((LiveTvGuideReducer.channel(live.guide, channel.id)?.programmes ?? []).filter { $0.start > now }
-                    .sorted { $0.start < $1.start }.prefix(3))
-                if !next.isEmpty { EncoreLiveUpNext(programmes: next) { detailChannel = channel; detail = $0 } }
+            }
+            if onAir || programme == nil {
+                Button { watchEncoreStation(channel) } label: { Label("Watch live", systemImage: "play.fill") }
+                    .buttonStyle(EncoreLiveTouchActionStyle(primary: true))
+                    .accessibilityIdentifier("live-watch-programme")
+                    .disabled(!channel.watchable || live.busy)
+            }
+            if let programme, model.features.recordings {
+                if let context = recordingContext(channel: channel, programme: programme) {
+                    Button { showingDvrActivity = true } label: { Label(context, systemImage: "record.circle.fill") }
+                }
+                if programme.end > now {
+                    ViewThatFits(in: .horizontal) {
+                        HStack { recordAction(channel, programme); recordSeriesAction(channel, programme) }
+                        VStack(alignment: .leading) { recordAction(channel, programme); recordSeriesAction(channel, programme) }
+                    }
+                    if programme.start > now { remindAction(channel, programme) }
+                }
+            }
+            if let message = dvr.message { Text(message).font(.caption).foregroundStyle(Palette.muted) }
+            if currentPicture {
+                let next = Array((LiveTvGuideReducer.channel(live.guide, channel.id)?.programmes ?? [])
+                    .filter { $0.start > now }.sorted { $0.start < $1.start }.prefix(3))
+                if !next.isEmpty { EncoreLiveUpNext(programmes: next) { inspectAiring(channel, $0) } }
+            } else if holdsPicture, !fullscreen {
+                // Browsing another listing keeps the tuned programme and its controls available.
+                if let watching = live.watching { Text("Watching \(watching.title)").font(.headline) }
+                encoreTabletPicture
+                encoreTabletActions
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.bottom, 24)
+        .accessibilityIdentifier("live-programme-preview")
     }
 
     private var encoreTabletPicture: some View {
@@ -4445,7 +4546,9 @@ struct LiveTvView: View {
                 Button { toggleRecording(channel, programme) } label: { Label(planned ? "Don't record" : "Record", systemImage: planned ? "stop.circle" : "record.circle") }
                     .buttonStyle(EncoreLiveTouchActionStyle())
             }
-            encoreMoreButton { Image(systemName: "ellipsis") }.buttonStyle(EncoreLiveTouchActionStyle())
+            if !encoreInlineDetails || (browse != .list && browse != .guide) {
+                encoreMoreButton { Image(systemName: "ellipsis") }.buttonStyle(EncoreLiveTouchActionStyle())
+            }
         }
         .fixedSize()
     }
@@ -4691,8 +4794,10 @@ struct LiveTvView: View {
                 playingChannelId: live.watching?.id,
                 marks: dvr.marks,
                 now: now,
-                onAiring: selectAiring,
-                onFuture: { channel, programme in detailChannel = channel; detail = programme },
+                onAiring: { channel in
+                    if encoreLayout && !fullscreen { watchEncoreStation(channel) } else { selectAiring(channel) }
+                },
+                onFuture: { channel, programme in inspectAiring(channel, programme) },
                 restoreChannelId: focusedGuideChannelId,
                 restoreProgrammeStart: focusedGuideProgrammeStart,
                 restoreChannelHeader: focusedGuideChannelHeader,
@@ -4702,7 +4807,9 @@ struct LiveTvView: View {
                 restoreRequest: 0,
                 restoreAllowed: false,
                 onFocusOwnershipChanged: { _ in },
-                encoreTouch: encoreLayout)
+                encoreTouch: encoreLayout,
+                openCell: encoreLayout && encoreInlineDetails && !fullscreen
+                    ? encoreSelection.flatMap { selection in selection.start.map { (selection.channelId, $0) } } : nil)
         }
     }
 
@@ -5534,10 +5641,19 @@ struct LiveTvView: View {
             if future {
                 Task { await dvr.remind(channelId: channel.id, airingStart: programme.start) }
             } else {
+                #if os(iOS)
+                if encoreLayout && !fullscreen && detail != nil {
+                    // Wait for the actual sheet dismissal before presenting the player cover.
+                    watchAfterProgrammeSheet = channel.id
+                    detail = nil
+                    return
+                }
+                #endif
                 detail = nil
                 selectAiring(channel)
             }
         }
+        .accessibilityIdentifier("live-watch-programme")
         .disabled(!channel.watchable)
     }
 
@@ -5582,7 +5698,6 @@ struct LiveTvView: View {
         .disabled(programme.start <= now)
     }
 
-    #if os(tvOS)
     /// Select on an On now row: watch that channel full screen in the same
     /// press. One tune path (`selectAiring` → `live.watch`) and one
     /// presentation flag (`fullscreen`); the cover's `onDismiss` puts focus
@@ -5605,10 +5720,11 @@ struct LiveTvView: View {
                 closeSurfaceIfSessionFinished()
             }
         }
+        #if os(tvOS)
         tvFocusedChannelId = channel.id
+        #endif
         fullscreen = true
     }
-    #endif
 
     private func selectAiring(_ channel: LiveTvChannel) {
         if live.playing && live.watching?.id == channel.id {
@@ -6274,7 +6390,12 @@ struct LiveTvView: View {
     /// page remembered as it was focused. Left to the engine, the dismissal
     /// put focus at the top of the page.
     private func returnGuideFocusAfterProgrammeSheet() {
-        #if os(tvOS)
+        #if os(iOS)
+        if let wanted = watchAfterProgrammeSheet {
+            watchAfterProgrammeSheet = nil
+            if let channel = live.channels.first(where: { $0.id == wanted }) { watchEncoreStation(channel) }
+        }
+        #else
         guard browse == .guide, focusedGuideChannelId != nil else { return }
         guideFocusRequest &+= 1
         guideFocusRequested = true

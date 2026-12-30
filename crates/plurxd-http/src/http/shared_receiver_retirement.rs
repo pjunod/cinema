@@ -55,6 +55,7 @@ impl RetirementStep {
             // A Start refusal is never evidence about this End operation.
             | PeerError::DolbyVisionUnsupported
             | PeerError::SourceRefused { .. }
+            | PeerError::SourceFailed { .. }
             | PeerError::Busy { .. }
             | PeerError::StartNotPrepared { .. }
         | PeerError::StartNotYet { .. }

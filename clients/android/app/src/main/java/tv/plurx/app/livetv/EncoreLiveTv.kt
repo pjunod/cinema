@@ -69,6 +69,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -273,11 +274,12 @@ internal fun EncoreChannelRow(
     onSelect: () -> Unit,
     modifier: Modifier = Modifier,
     couch: Boolean = true,
+    canInspect: Boolean = false,
 ) = EncoreChannelRow(
     name = channel.guide_name, number = channel.guide_number, logo = logo,
     programme = airing.now?.title ?: if (channel.watchable) "No programme information" else "Protected · not playable",
     progress = airing.progress, left = airing.now?.takeIf { it.end > now }?.let { "${encoreDuration((it.end - now) * 1000)} left" },
-    watching = watching, favorite = channel.favorite, enabled = channel.watchable, onSelect = onSelect, modifier = modifier, couch = couch,
+    watching = watching, favorite = channel.favorite, enabled = canInspect || channel.watchable, onSelect = onSelect, modifier = modifier, couch = couch,
 )
 
 /**
@@ -383,14 +385,17 @@ internal fun EncoreProgrammePanel(
     onRemind: () -> Unit,
     onStop: (String) -> Unit,
     onForgetReminder: (String) -> Unit,
+    inline: Boolean = false,
     onClose: () -> Unit,
 ) {
+    val recordingEnabled = tv.plurx.app.ui.LocalLiveTvSwitcher.current?.recordingsEnabled != false
     val airing = programme.start <= now && now < programme.end
     val row = dvr.marks.recording(channel.id, programme.start)
     val reminder = dvr.reminders.firstOrNull { it.channel_id == channel.id && it.airing_start == programme.start && it.state == "armed" }
     val choices = buildList {
         fun add(key: String, label: String, act: () -> Unit) = add(RemoteChoice(key, label) { act(); RemoteOutcome.Applied })
-        if (airing && channel.watchable) add("watch", "Watch", onWatch)
+        if (airing && channel.watchable) add("watch", if (inline) "Watch live" else "Watch", onWatch)
+        if (!recordingEnabled) return@buildList
         when {
             row != null && row.recording -> add("stop", "Stop recording") { onStop(row.id) }
             row != null && row.pending -> add("stop", "Don't record") { onStop(row.id) }
@@ -400,17 +405,51 @@ internal fun EncoreProgrammePanel(
         if (reminder != null) add("forget", "Forget reminder") { onForgetReminder(reminder.id) }
         else if (programme.start > now) add("remind", "Remind me at ${liveTvTime(programme.start)}", onRemind)
     }
-    EncorePanel(programme.title, listOf(EncorePanelTab(programme.title, choices) { arrival ->
-        EncoreReadable(arrival.padding(top = 8.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                programme.episode_title?.let { Text(it, color = OnBg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
-                Text(encoreAiringLine("${channel.guide_number} ${channel.guide_name}", programme, now), color = Muted, fontSize = 13.sp)
-                programme.synopsis?.let { Text(it, color = OnBg, fontSize = 14.sp, lineHeight = 20.sp) }
-                Text(dvrTunerLine(dvr, programme), color = Muted, fontSize = 12.sp)
-                row?.state_reason?.takeIf { row.state != "scheduled" && row.state != "recording" }?.let { Text(it, color = Muted, fontSize = 12.sp) }
+    @Composable
+    fun details() {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            programme.episode_title?.let { Text(it, color = OnBg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) }
+            Text(encoreAiringLine("${channel.guide_number} ${channel.guide_name}", programme, now), color = Muted, fontSize = 13.sp)
+            programme.synopsis?.let { Text(it, color = OnBg, fontSize = 14.sp, lineHeight = 20.sp) }
+            if (recordingEnabled) Text(dvrTunerLine(dvr, programme), color = Muted, fontSize = 12.sp)
+            row?.state_reason?.takeIf { row.state != "scheduled" && row.state != "recording" }?.let { Text(it, color = Muted, fontSize = 12.sp) }
+        }
+    }
+    if (inline) {
+        val menu = androidx.compose.runtime.key(channel.id, programme.start) {
+            tv.plurx.app.remote.rememberRemoteMenu(choices.map { it.key } + "close", onClose = onClose)
+        }
+        menu.Window()
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(programme.title, Modifier.weight(1f), color = OnBg, fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold)
+            tv.plurx.app.ui.EncoreIconButton(Icons.AutoMirrored.Filled.ArrowBack, "Back to listings", menu::close,
+                menu.action("close", "Back to listings") { menu.close(); RemoteOutcome.Applied })
+        }
+        details()
+        FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            choices.forEachIndexed { index, choice ->
+                EncoreButton(choice.label, { menu.physicalInput(); choice.activate() },
+                    modifier = menu.action(choice.key, choice.label, choice.activate), primary = index == 0, compact = true)
             }
         }
+    } else EncorePanel(programme.title, listOf(EncorePanelTab(programme.title, choices) { arrival ->
+        EncoreReadable(arrival.padding(top = 8.dp)) { details() }
     }), onClose)
+}
+
+/** Programme art takes the place of the tuner preview while reading about another airing. */
+@Composable
+internal fun EncoreProgrammeArtwork(channel: LiveTvChannel, programme: LiveTvProgramme, logo: String?, modifier: Modifier) {
+    val address = LiveTvGuideReducer.programmeArtworkUrl(programme.image_url, logo)
+    Box(modifier.clip(MaterialTheme.shapes.large).background(SurfaceColor), contentAlignment = Alignment.Center) {
+        LiveTvStationChip(channel.guide_name, logo, 128.dp, 64.dp, MaterialTheme.typography.titleMedium, MaterialTheme.shapes.medium)
+        address?.let {
+            coil.compose.AsyncImage(
+                model = it, contentDescription = null, imageLoader = LiveTvStationLogos.loader(androidx.compose.ui.platform.LocalContext.current),
+                modifier = Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+            )
+        }
+    }
 }
 
 /** Encore's guide on a television: 52 dp tiles with a 4 dp gap, two hours across. */
@@ -515,6 +554,7 @@ internal fun EncoreGuideTile(
     mark: DvrCellMark,
     onSelect: () -> Unit,
     modifier: Modifier,
+    inspected: Boolean? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = MaterialTheme.shapes.extraSmall
@@ -525,7 +565,8 @@ internal fun EncoreGuideTile(
         Modifier.offset(x = left + EncoreGuideGap, y = EncoreGuideGap).then(modifier)
             .width((width - EncoreGuideGap * 2).coerceAtLeast(28.dp)).height(dimensions.rowHeight - EncoreGuideGap * 2)
             .onFocusChanged { focused = it.isFocused }
-            .encoreFocusFill(focused, shape, rest = if (airing) OnBg.copy(alpha = 0.07f).compositeOver(SurfaceHi) else SurfaceColor, border = Outline, scale = 1f)
+            .encoreFocusFill(focused, shape, rest = if (airing) OnBg.copy(alpha = 0.07f).compositeOver(SurfaceHi) else SurfaceColor, border = if (inspected == true) Accent else Outline, scale = 1f)
+            .then(if (inspected != null) Modifier.semantics { selected = inspected } else Modifier)
             .clip(shape)
             .drawWithContent {
                 drawContent()

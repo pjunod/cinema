@@ -5,6 +5,14 @@ import SwiftUI
 // for their sizes, so there is one row style: the same heading, gap and card
 // under every title, and the other layouts keep the numbers they had.
 
+struct EncoreShelfSnap: ViewModifier {
+    let enabled: Bool
+    func body(content: Content) -> some View {
+        if enabled { content.scrollTargetBehavior(.viewAligned) }
+        else { content }
+    }
+}
+
 /// Sizes of a row of cards. `wide` is an iPad window with a regular width; a
 /// narrow one is drawn as a phone.
 struct ShelfStyle: Equatable {
@@ -72,6 +80,7 @@ struct EncoreTouchCard: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font((style.wide ? Font.callout : .subheadline).weight(.semibold))
+                    .lineLimit(style.wide && badged ? 2 : 1, reservesSpace: true)
                     .foregroundStyle(Palette.onBg)
                 // Always there, so a row keeps one height.
                 Text(line.isEmpty ? " " : line)

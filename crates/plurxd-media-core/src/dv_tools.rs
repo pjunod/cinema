@@ -131,6 +131,10 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// `pq-ccm001` bytes and refuses the same metadata is re-pinned without a
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
+/// Re-pinned again without a bump when a window whose enhancement layer does
+/// not restart with its base layer took that status: the enhancement decoder,
+/// or the key-frame check behind it, already refused every such window. The
+/// title pass pairs as before, so [`REFIT_MODE_VERSION`] stays too.
 /// Decoder evidence moved format selection into `dv_trace.h`. It still
 /// prefers VA-API, then planar ten-bit software, then refusal. The counters
 /// leave reconstruction and metadata acceptance unchanged.
@@ -155,7 +159,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// on an Apple and an Intel GPU: 188 pictures equal, 12 refused by both).
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "0ac16141cfafc0338589e975a2bd537c0387dab51cb2ed6825afb2e545c17a8f";
+    "7c6cbe1d6e1ca0eff03610f6b3979d621062a7f9fc7b08682f770c96b2142c05";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the

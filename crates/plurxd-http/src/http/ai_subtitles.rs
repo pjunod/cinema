@@ -8,6 +8,7 @@ use crate::{
     state::AppState,
 };
 use axum::{extract::State, Json};
+use std::collections::BTreeSet;
 
 /// The settings document plus each node's `readiness` for it. Machine names are
 /// for admins; anyone else is told node ids.
@@ -20,8 +21,32 @@ pub(crate) async fn get_settings(
         .map_err(|_| ApiError::Internal("Could not encode AI subtitles settings".into()))?;
     let workers = crate::subtitle_translation_app::models::workers_public(&state).await?;
     let hostnames = super::system::node_hostnames(&state, user.is_admin).await;
-    body["readiness"] = readiness::build(&workers, user.is_admin.then_some(&hostnames));
+    let learners = learners(&state, &workers).await;
+    body["readiness"] = readiness::build(&workers, &learners, user.is_admin.then_some(&hostnames));
     Ok(Json(body))
+}
+
+/// The workers whose node is a learner. A node whose role cannot be read is
+/// not called one, so it stays in the list.
+async fn learners(state: &AppState, workers: &[serde_json::Value]) -> BTreeSet<String> {
+    let directory = state.cluster.directory();
+    let mut learners = BTreeSet::new();
+    for node_id in workers.iter().filter_map(|row| row["node_id"].as_str()) {
+        match directory.is_learner(node_id).await {
+            Ok(true) => {
+                learners.insert(node_id.to_owned());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    "cluster roles unavailable for AI subtitle readiness"
+                );
+                break;
+            }
+        }
+    }
+    learners
 }
 
 pub(crate) async fn put_settings(

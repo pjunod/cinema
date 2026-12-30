@@ -7,7 +7,7 @@ enhancement track needs stream association before route selection and a
 two-track reader before composition. This plan covers backlog P57 and
 E-F50C4EBE88 AC-3.
 
-**Status:** open (2026-12-29). The library's one two-track film starts as
+**Status:** open (2026-12-30). The library's one two-track film starts as
 Dolby Vision 8.1 through the API from both a rolling copy and a copy index,
 at the beginning and an hour in ([results](#the-film-in-production)).
 The display mode on a physical device still needs verification. A film
@@ -186,7 +186,8 @@ the single-track Matroska control, the iPhone capture or the AV1 encode.
 FFprobe also decoded the first 18 pictures of the AV1 and iPhone samples.
 All 18 in each carried Dolby Vision metadata. The parser reported Profile
 10 with compatibility ID 6 on AV1 and Profile 8 with compatibility ID 4
-on HLG. Client playback of both remains open.
+on HLG. [Mac AVPlayer results](#mac-avplayer-check) are below. Playback in the
+apps on a physical device remains open.
 
 ### AV1 Profile 10 fallback
 
@@ -206,6 +207,27 @@ cannot use the source profile. The output grade follows the existing client
 and server limits. A client that accepts the original can still copy it.
 This check covers the decision and the copy bytes. Native Profile 10 playback
 and selective removal of AV1 metadata remain open.
+
+### Mac AVPlayer check
+
+On 2026-12-30 AVPlayer on a Mac read local files and playlists made from the
+two samples, with sound and display output off. The count is the pictures
+that reached its video output.
+
+| Source | Pictures |
+|---|---|
+| iPhone Profile 8.4 copy for Apple TV, Dolby Vision kept | 1,299 of 1,299, HLG |
+| The same capture, HLG base only | 1,299 of 1,299, HLG |
+| Profile 10.6 re-encoded for Apple TV, through the segmenter as HLS | 264 of 264, PQ. A seek to 6 s played to the end in order. |
+| Profile 10.6 AV1 in MP4 with its Dolby Vision record | None, error -11821 |
+| Profile 10.6 AV1 in MP4 without that record | 264 of 264, PQ |
+
+An earlier MPEG-TS HLS recipe, and the Apple TV pipe output opened directly as
+a file, reached the end without a picture.
+
+A remux that loses the Dolby Vision record therefore plays and hides the
+failure. The check did not cover the server's session code, an app or a
+display's reported mode.
 
 ### Initial source probes
 

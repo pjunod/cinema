@@ -848,11 +848,13 @@ mod tests {
                 let video = merged
                     .track(init.video().expect("video").id)
                     .expect("the first cut has pictures");
-                assert_eq!(
-                    audio.runs[0].data_offset, merged.mdat_payload.start,
-                    "a shared copy's sound leads its pictures"
-                );
-                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
+                let [picture, rest, ..] = &video.runs[..] else {
+                    panic!("a shared copy's sound splits its pictures");
+                };
+                assert_eq!(picture.data_offset, merged.mdat_payload.start);
+                assert_eq!(picture.samples.len(), 1);
+                assert!(picture.data_offset < audio.runs[0].data_offset);
+                assert!(audio.runs[0].data_offset < rest.data_offset);
             }
             if let Some(audio) = merged.track(audio_id) {
                 audio_ticks += audio.duration();

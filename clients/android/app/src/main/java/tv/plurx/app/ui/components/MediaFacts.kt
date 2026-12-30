@@ -181,12 +181,36 @@ internal fun detailMediaFacts(file: MediaFileDto): List<MediaFact> = buildList {
  * The codec, the container and an SDR picture are technical detail and stay
  * with it.
  */
-internal fun qualityFacts(file: MediaFileDto): List<MediaFact> = buildList {
+internal fun qualityFacts(file: MediaFileDto): List<MediaFact> = qualityFacts(file, comparing = false)
+
+internal fun qualityFacts(file: MediaFileDto, comparing: Boolean): List<MediaFact> = buildList {
     resolutionFact(file)?.let(::add)
-    dynamicRangeFact(file)?.takeIf { it.label != "SDR" }?.let(::add)
+    val sdr = (file.hdr ?: file.hdr_format).equals("sdr", ignoreCase = true) && file.hdr_format?.contains("Dolby", true) != true
+    if (sdr && comparing) add(MediaFact(MediaFactKind.DynamicRange, "SDR"))
+    else if (!sdr) dynamicRangeFact(file)?.let { add(it.encoreCompact(file)) }
     val stream = preferredAudioStream(file.audio_streams) ?: return@buildList
     audioMark(stream.codec, stream.object_audio)?.let { (mark, spoken) -> add(MediaFact(MediaFactKind.Audio, audioPill(mark), spoken)) }
     channelLabel(stream.channels)?.let { add(MediaFact(MediaFactKind.Audio, it, "$it channels")) }
+}
+
+/** Compact the visible halves independently. The accessibility copy still describes delivery. */
+internal fun MediaFact.encoreCompact(file: MediaFileDto? = null): MediaFact {
+    if (kind != MediaFactKind.DynamicRange || !label.startsWith("Dolby Vision")) return this
+    fun mark(text: String): String = text.replace("Dolby Vision P", "DVP").replace("Dolby Vision", "DV")
+    val source = mark(label)
+    val subtype = if (source == "DVP8") {
+        if (file?.dv_bl_compat_id == 1) ".1"
+        else Regex("""(?i)profile\s*8(\.\d+)""").find(file?.hdr_format ?: accessibilityLabel)?.groupValues?.get(1).orEmpty()
+    } else ""
+    val compact = source + subtype
+    val spoken = when (compact) {
+        "DVP7", "DVP8.1" -> "Dolby Vision Profile " + compact.removePrefix("DVP") + " (HDR10-compatible)"
+        else -> null
+    }
+    return copy(
+        label = compact, activeLabel = activeLabel?.let(::mark),
+        accessibilityLabel = if (spoken != null) accessibilityLabel.replaceFirst(Regex("""^Dolby Vision Profile \d+(?:\.\d+)?"""), spoken) else accessibilityLabel,
+    )
 }
 
 /** An [audioMark] as a pill names it. */

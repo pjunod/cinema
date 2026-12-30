@@ -32,6 +32,7 @@ struct EncoreTVDetailLayout<Actions: View, Selection: View, Notice: View, Rows: 
     /// Episode, year and running time; the quality pills follow on the line.
     let metadata: String
     let pills: [String]
+    var sourceFormat: String? = nil
     /// The other server a shared title comes from, after the pills.
     var from: String?
     let synopsis: String?
@@ -97,7 +98,7 @@ struct EncoreTVDetailLayout<Actions: View, Selection: View, Notice: View, Rows: 
                         .foregroundStyle(Palette.muted)
                         .lineLimit(1)
                 }
-                if !pills.isEmpty { MarqueePillRow(pills: pills) }
+                if !pills.isEmpty { MarqueePillRow(pills: pills, sourceFormat: sourceFormat) }
                 if let from { EncoreFrom(serverName: from) }
             }
             .padding(.top, 14)
