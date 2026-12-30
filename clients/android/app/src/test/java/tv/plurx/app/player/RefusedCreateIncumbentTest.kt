@@ -16,6 +16,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import org.junit.After
@@ -35,6 +36,7 @@ import tv.plurx.app.data.DeviceCaps
 import tv.plurx.app.data.DisplayCaps
 import tv.plurx.app.data.HlsStart
 import tv.plurx.app.data.PlaybackQuality
+import tv.plurx.app.data.PlaybackSessionStatus
 import tv.plurx.app.data.PlurxApi
 import tv.plurx.app.data.QualityCandidate
 import tv.plurx.app.data.RefusalException
@@ -59,6 +61,7 @@ class RefusedCreateIncumbentTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val creates = ArrayDeque<Continuation<HlsStart>>()
     private val statusAsks = mutableListOf<String>()
+    private val statusAnswers = ArrayDeque<Continuation<PlaybackSessionStatus>>()
     private val listeners = mutableListOf<Player.Listener>()
     private lateinit var real: ExoPlayer
     private lateinit var controller: Controller
@@ -85,7 +88,10 @@ class RefusedCreateIncumbentTest {
     @Suppress("UNCHECKED_CAST")
     private val api = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, method, args ->
         if (method.name.startsWith("createHlsSession")) creates += args.last() as Continuation<HlsStart>
-        if (method.name == "hlsSessionStatus") statusAsks += args.first { it is String } as String
+        if (method.name == "hlsSessionStatus") {
+            statusAsks += args.first { it is String } as String
+            statusAnswers += args.last() as Continuation<PlaybackSessionStatus>
+        }
         COROUTINE_SUSPENDED
     } as PlurxApi
 
@@ -446,6 +452,41 @@ class RefusedCreateIncumbentTest {
         refuse()
         assertNull(field("sessionId").get(controller))
         assertIncumbentNotRevived()
+    }
+
+    /** With playback info open the next request is two seconds away, before a still playhead counts as a stall. */
+    private fun refuseStatus(status: Int) {
+        controller.statusPollingVisible = { true }
+        // The fixture claims no audio, so the simulated route would count as changed and reopen the stream.
+        (field("routeQuietJob").get(controller) as Job?)?.cancel()
+        statusAnswers.removeFirst().resumeWithException(RefusalException(status, "refused", "Refused.", null))
+        settle()
+        assertTrue("playback info says the numbers stopped", controller.serverStatus.failed)
+        settle(2_500)
+        assertTrue("nothing reopened the stream", creates.isEmpty())
+    }
+
+    /** 410 is the server's last word on a session; asking again every two seconds learns nothing. */
+    @Test fun anEndedSessionIsNotAskedForItsStatusAgain() {
+        play(vod = true)
+        assertEquals(listOf("incumbent"), statusAsks)
+        refuseStatus(410)
+        assertEquals(listOf("incumbent"), statusAsks)
+    }
+
+    @Test fun aStatusRequestThatFailedForNowIsSentAgain() {
+        play(vod = true)
+        refuseStatus(503)
+        assertEquals(listOf("incumbent", "incumbent"), statusAsks)
+    }
+
+    /** The end of one session says nothing about the one that replaces it. */
+    @Test fun theSessionAfterAnEndedOneIsPolled() {
+        play(vod = true)
+        refuseStatus(410)
+        restart()
+        accept("successor", vod = true)
+        assertEquals(listOf("incumbent", "successor"), statusAsks)
     }
 
     private fun tearDownFirst() {
