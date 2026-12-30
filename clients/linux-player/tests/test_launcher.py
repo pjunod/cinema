@@ -6,6 +6,7 @@ exact: the fake server stamps every request with the virtual time.
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -16,8 +17,13 @@ from unittest import mock
 import support
 from support import CODE, FILE_ID, ITEM_ID, TOKEN, LauncherCase, transcode_decision
 from plurx_player import launcher as launcher_module
+from plurx_player import mpv as mpv_module
+from plurx_player.audio_route import Route
 from plurx_player import playback as playback_module
 from plurx_player.trust import TrustStore, zenity_confirm
+
+REPO = os.path.join(os.path.dirname(__file__), "..", "..", "..")
+SURFACE_CONTRACT = os.path.join(REPO, "tests", "playback", "playback-surface-contract.json")
 
 
 def bearer(request):
@@ -54,7 +60,8 @@ class CallSequence(LauncherCase):
         first = s.requests[redeem]
         self.assertIsNone(bearer(first), "the code is redeemed without a bearer")
         self.assertEqual(first["body"], {"code": CODE, "device": "plurx Player (Linux)"})
-        self.assertEqual(s.requests[decision]["query"], {"force": ["auto"], "audio": ["1"]})
+        self.assertEqual(s.requests[decision]["query"],
+                         {"force": ["auto"], "transport": ["mpv"], "audio": ["1"]})
         for r in s.requests[1:]:
             capability = r["path"].startswith("/api/v1/hls/")
             self.assertEqual(bearer(r), None if capability else f"Bearer {TOKEN}", r["path"])
@@ -83,6 +90,20 @@ class CallSequence(LauncherCase):
         sock = next(a for a in args if a.startswith("--input-ipc-server="))
         self.assertTrue(sock.split("=", 1)[1].startswith(self.runtime))
         self.assertEqual(os.listdir(self.runtime), [], "the private socket directory is removed")
+
+    def audio_driver_args(self, routes):
+        self.close_at(12)
+        self.assertEqual(self.run_launcher(routes=routes), 0, self.errors)
+        return [a for a in self.mpv.argv() if a.startswith("--ao")]
+
+    def test_mpv_plays_on_pipewire_when_pipewire_reports_the_route(self):
+        self.assertEqual(self.audio_driver_args(support.FakeRoutes(Route("speakers", 2, ()))),
+                         ["--ao=pipewire"],
+                         "a route PipeWire reports plays on PipeWire, never a probed fallback driver")
+
+    def test_mpv_keeps_its_driver_list_when_no_route_is_read(self):
+        self.assertEqual(self.audio_driver_args(support.FakeRoutes()), [],
+                         "PipeWire down: pinning it would leave mpv silent")
 
     def test_remux_asks_for_a_copy_session(self):
         self.server.decision = transcode_decision(method="remux", delivery={
@@ -162,7 +183,7 @@ class Position(LauncherCase):
 class ControlContract(LauncherCase):
     def test_the_first_control_exchange_is_the_one_the_server_validates(self):
         # tests/fixtures/control-request-v1.json is also parsed and validated by
-        # the server's own ControlRequestV1 (crates/plurxd/src/playback_control/
+        # the server's own ControlRequestV1 (crates/plurxd-playback/src/playback_control/
         # tests.rs), so a body the server would refuse cannot pass here. The
         # first exchange must carry capabilities: without them the server
         # answers 400 and every later exchange 409 (the launcher shipped so).
@@ -234,6 +255,54 @@ class Seeking(LauncherCase):
         seek_beat = [r for r in self.server.calls("POST", f"/api/v1/items/{ITEM_ID}/progress") if 6 <= r["at"] < 8]
         self.assertEqual(len(seek_beat), 1, "one immediate progress report on seek")
         self.assertEqual(seek_beat[0]["body"]["position_ms"], 80_000, "progress on seek")
+
+    def seek_near_the_end_of_a_short_session(self, producer_state, local_seconds, produced_end_ms=None):
+        # An 8 s source is shorter than the native startup window, so its
+        # first snapshot is the whole title (producer complete, ENDLIST), and
+        # mpv reads that playlist's duration as 8 s.
+        self.server.published_end_ms = 8_000
+        self.server.produced_end_ms = produced_end_ms
+        self.server.producer_state = producer_state
+        real_loop = playback_module.Playback.loop
+
+        def loop(playback):
+            def seek():
+                self.mpv.props(time_pos=local_seconds, duration=8.0)
+                self.assertTrue(playback.on_event({"event": "seek"}))
+                self.assertTrue(playback.on_event({"event": "playback-restart"}))
+
+            self.clock.at(6, seek)
+            return real_loop(playback)
+
+        self.close_at(14)
+        with mock.patch.object(playback_module.Playback, "loop", loop):
+            self.run_launcher()
+        return self.server.calls("POST", f"/api/v1/files/{FILE_ID}/hls/sessions")
+
+    def test_a_complete_short_session_keeps_a_seek_to_its_last_frame(self):
+        # mpv's own end-of-file lands at the last frame: a finished producer
+        # leaves no encoder to wait on, so the session is kept, not re-created.
+        creates = self.seek_near_the_end_of_a_short_session("complete", 8.0)
+        self.assertEqual(len(creates), 1, "no second session for a seek within the title")
+        self.assertEqual(len(self.server.sessions), 1)
+
+    def test_a_complete_short_session_keeps_a_seek_inside_the_old_margin(self):
+        creates = self.seek_near_the_end_of_a_short_session("complete", 7.0)
+        self.assertEqual(len(creates), 1, "the margin only guards a growing session")
+
+    def test_a_growing_session_still_recreates_near_its_published_edge(self):
+        creates = self.seek_near_the_end_of_a_short_session("running", 7.0)
+        self.assertEqual(len(creates), 2, "mpv would wait on the encoder inside the margin")
+
+    def test_a_growing_session_keeps_a_seek_at_the_margin(self):
+        creates = self.seek_near_the_end_of_a_short_session("running", 6.0)
+        self.assertEqual(len(creates), 1, "the margin's own edge is still inside")
+
+    def test_a_finished_producer_still_publishing_its_tail_keeps_the_margin(self):
+        # A native-split session can report its producer complete while the
+        # tail it produced is not yet published: mpv would wait at that edge.
+        creates = self.seek_near_the_end_of_a_short_session("complete", 7.0, produced_end_ms=12_000)
+        self.assertEqual(len(creates), 2, "unpublished production is still a growing edge")
 
 
 class ServerStop(LauncherCase):
@@ -382,6 +451,7 @@ class Redeem(LauncherCase):
 
 class Delivery(LauncherCase):
     def test_direct_play_loads_the_file_with_the_bearer_over_ipc_only(self):
+        self.mpv.props(track_list=[{"type": "audio", "id": 1}, {"type": "audio", "id": 2}])
         self.server.decision = transcode_decision(method="direct_play", delivery={
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
         self.mpv.props(time_pos=70.0)
@@ -418,6 +488,115 @@ class Delivery(LauncherCase):
                       self.mpv.commands())
 
 
+class CreateNotYet(LauncherCase):
+    """A 503 "not yet" opening create takes the ladder every plurx client shares."""
+
+    PENDING = (503, "transcode_capacity_pending")
+
+    def creates(self):
+        return self.server.calls("POST", f"/api/v1/files/{FILE_ID}/hls/sessions")
+
+    @staticmethod
+    def remaining(request):
+        return next((int(v) for k, v in request["headers"].items()
+                     if k.lower() == playback_module.STARTUP_REMAINING_HEADER.lower()), None)
+
+    def test_a_busy_node_is_retried_with_the_same_request_until_it_admits(self):
+        # The previous rolling copy's producer is still releasing its claim:
+        # the server answers 503 transcode_capacity_pending.
+        self.server.create_status = [self.PENDING, self.PENDING, 200]
+        self.close_at(12)
+        self.assertEqual(self.run_launcher(), 0)
+        creates = self.creates()
+        self.assertEqual(len(creates), 3)
+        self.assertEqual(len({r["body"]["request_id"] for r in creates}), 1, "one request identity")
+        self.assertEqual([round(b["at"] - a["at"]) for a, b in zip(creates, creates[1:])], [1, 2])
+        # Each attempt tells the server what is left of the one start.
+        self.assertEqual([self.remaining(r) for r in creates], [60_000, 59_000, 57_000])
+        self.assertEqual(self.errors, [])
+        self.assertEqual(len(self.server.sessions), 1)
+
+    def test_the_ladder_is_spent_after_its_third_retry(self):
+        self.server.create_status = [self.PENDING] * 5
+        self.close_at(30)
+        self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.creates()), 4)
+        shown = [c[1] for c in self.mpv.commands() if c[:1] == ["show-text"]]
+        self.assertTrue(any("the server was not ready within 60 s" in text for text in shown), shown)
+
+    def test_a_503_that_is_not_a_not_yet_code_is_not_retried(self):
+        self.server.create_status = [(503, "media_tools_unavailable")]
+        self.close_at(10)
+        self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.creates()), 1)
+
+    def test_a_seek_create_keeps_its_own_handling(self):
+        # Like the other clients, only the start takes the ladder.
+        self.server.origins = [60_000, 559_000]
+        self.clock.at(6, lambda: (self.server.create_status.append(self.PENDING), self.mpv.seek(500.0)))
+        self.close_at(30)
+        self.run_launcher()
+        creates = self.creates()
+        self.assertEqual(len(creates), 2, "the seek's create is not re-posted")
+        self.assertIsNone(self.remaining(creates[1]))
+
+    def test_the_ladder_stops_when_the_viewer_closes_mpv(self):
+        self.server.create_status = [self.PENDING] * 5
+
+        def close():
+            # The ladder sleeps in real time; the fake clock does not, so let
+            # the fake mpv's socket actually close before the ladder looks.
+            self.mpv.close()
+            time.sleep(0.5)
+
+        self.clock.at(0.5, close)
+        self.run_launcher()
+        self.assertEqual(len(self.creates()), 1, "nothing is admitted for a closed player")
+
+    def test_one_start_shares_one_deadline(self):
+        ladder = playback_module.CreateLadder(100.0)
+        self.assertEqual(ladder.remaining_ms(100.0), 60_000)
+        self.assertEqual(ladder.next_delay_ms(100.0), 1_000)
+        self.assertEqual(ladder.next_delay_ms(158.5), None, "a retry that would start past the deadline")
+        self.assertEqual(ladder.reason, "deadline")
+        spent = playback_module.CreateLadder(0.0)
+        self.assertEqual([spent.next_delay_ms(0.0) for _ in range(4)], [1_000, 2_000, 4_000, None])
+        self.assertEqual(spent.reason, "ladder_spent")
+        self.assertEqual(playback_module.CreateLadder(0.0).remaining_ms(75.0), 0)
+
+    @unittest.skipUnless(os.path.exists(SURFACE_CONTRACT), "needs the plurx source tree")
+    def test_the_ladder_matches_the_contract_and_the_other_clients(self):
+        with open(SURFACE_CONTRACT, encoding="utf-8") as f:
+            contract = json.load(f)
+        rows = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                if node.get("id") == "create_503_not_yet" and "codes" in node:
+                    rows.append(node)
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        walk(contract)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(playback_module.CREATE_NOT_YET_CODES, frozenset(rows[0]["codes"]))
+        with open(os.path.join(REPO, "crates", "plurxd", "src", "web", "playback-policy.js"), encoding="utf-8") as f:
+            web = f.read()
+        # Only inside the frozen CREATE_RETRY object.
+        block = re.search(r"CREATE_RETRY = Object\.freeze\(\{(.*?)\n  \}\);", web, re.S)
+        self.assertIsNotNone(block)
+        backoff = re.search(r"backoff_ms: Object\.freeze\(\[([^\]]*)\]\)", block.group(1))
+        deadline = re.search(r"deadline_ms: ([\d_]+)", block.group(1))
+        self.assertIsNotNone(backoff)
+        self.assertIsNotNone(deadline)
+        self.assertEqual(tuple(int(v.replace("_", "")) for v in re.findall(r"\d[\d_]*", backoff.group(1))),
+                         playback_module.CREATE_RETRY_BACKOFF_MS)
+        self.assertEqual(int(deadline.group(1).replace("_", "")), playback_module.CREATE_RETRY_DEADLINE_MS)
+
+
 class PolicyDefaults(LauncherCase):
     """A picker left on Default (null in the handoff) takes the decision's own choice."""
 
@@ -426,6 +605,7 @@ class PolicyDefaults(LauncherCase):
             "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"}, **extra)
 
     def test_default_audio_is_selected_for_direct_play(self):
+        self.mpv.props(track_list=[{"type": "audio", "id": 1}, {"type": "audio", "id": 2}])
         self.server.redeem_body.update(audio=None, subtitle=None)
         self.direct(audio=[{"index": 0, "default": False}, {"index": 1, "default": True}])
         self.close_at(4)
@@ -689,6 +869,34 @@ class SessionDisplay(LauncherCase):
         environ = {}
         launcher_module.adopt_session_display(environ, lambda: "DISPLAY=$'\\033:0'\nWAYLAND_DISPLAY=wayland-0\n")
         self.assertEqual(environ, {"WAYLAND_DISPLAY": "wayland-0"})
+
+
+class MpvRelease(LauncherCase):
+    def test_an_mpv_older_than_036_is_refused_by_name_before_playback(self):
+        # Debian 12 ships 0.35.1: without user-data/ properties every play
+        # used to end in "set_property: property not found".
+        self.mpv.props(mpv_version="mpv 0.35.1")
+        self.assertEqual(self.run_launcher(), launcher_module.EXIT_PLAYBACK)
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("is mpv 0.35.1", self.errors[0])
+        self.assertIn("needs mpv 0.36 or newer", self.errors[0])
+        self.assertNotIn("jellyfin-runtime", self.errors[0], "the companion runs the system mpv")
+        self.assertFalse([c for c in self.mpv.commands()
+                          if c[:2] == ["set_property", "user-data/cinema"]])
+
+    def test_mpv_036_plays(self):
+        self.mpv.props(mpv_version="mpv 0.36.0")
+        self.close_at(4)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.errors, [])
+
+    def test_release_parsing(self):
+        release = mpv_module.mpv_release
+        self.assertEqual(release("mpv 0.35.1 Copyright"), (0, 35))
+        self.assertEqual(release("mpv v0.40.0-12-gabcdef"), (0, 40))
+        self.assertEqual(release("mpv 1.0.0"), (1, 0))
+        self.assertIsNone(release("mpv UNKNOWN"))
+        self.assertIsNone(release(None))
 
 
 class VideoWindow(LauncherCase):

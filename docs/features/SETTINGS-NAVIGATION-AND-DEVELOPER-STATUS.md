@@ -169,16 +169,29 @@ below are history. Per-item rulings and the Fable review are in
 | Playback → Advanced server delivery | Reordered VOD frames |
 | Sharing | Cinema shared libraries switch |
 | Remotes & devices (new tab, also the non-admin device page) | Companion remotes · Background invitations · this device's CEC, receiver and companion preferences |
+| Cluster | Show individual nodes, in Cluster settings · Public address, its own card (both 2026-12-24) |
 | Integrations | Jellyfin client compatibility |
 | System | HTTPS · Playback restart recovery (read-only, collapsed) |
 | Always on, switch removed | Adaptive Auto quality · Fit Auto to display · Network priors · Rolling output retention · Content-aware encoding |
 | Removed | CODECS on SDR master playlists (feature and code deleted) · advisory-only cards: Indexing while serving, Applied view, Create plan, Processed DV upgrade, Diagnostic ZIP reports |
+
+**Decision, 2026-12-24 (autonomous, pending the owner's check).** Both Cluster
+items moved as the last slice of the
+[agreed design](../cluster/CLUSTER-IDENTITY-PRESENTATION.md#4-slices). Their two
+acceptance checks are **open, not run**: a real Plex-family client choosing the
+server with Show individual nodes off and on; one sign-in at a real public
+address surviving the stop of the node that served it.
 
 Old `#/settings/developer/<anchor>` links redirect to the new section
 (`DEVELOPER_MOVED` in `web/pages/settings-panels.js`). The Apple and Android
 Developer screens are gone; their items moved the same way.
 
 ## Developer lifecycle — every card graduates
+
+2026-12-22: the Apple and Android apps have a Developer heading again, holding
+one advisory
+entry with no switch, [On-device captions](DEVICE-CAPTIONS.md). It leaves once
+the feature is measured on devices.
 
 Paul's rule, 2026-09-28: *"If it's a fully active option, then there's no
 reason to have it in the dev tab. If it's still not fully active or tested or
@@ -221,7 +234,7 @@ graduates in this change; **(c)** unclear, stays and is listed for Paul.
 |---|---|---|---|---|---|
 | HTTPS | Node-local `server.https.enabled` | [HTTPS build](../server/HTTPS-BUILD.md) | cohesive PR #1118 implementation locally verified; integration and fresh final-head gate pending | Browser/native trust installation, real media/cluster and physical-device qualification; Windows qualification remains unclaimed | (a) stays → Settings → System after acceptance; HTTP retained and restart required, readiness does not veto the saved choice |
 | Enable Live TV (web, and native Developer on Android, iOS and tvOS) | `live_tv_enabled` | L-02, L-03 ([HDHOMERUN-LIVE-TV-PLAN](HDHOMERUN-LIVE-TV-PLAN.md)) | merged: code; acceptance open | L-02's leader-restart, cold/warm-start (L6) and scratch-fault (L9) fleet prompts; L-03 M2 capacity offer and caption-positive M4 | (a) stays → Settings → Live TV; the native cards print the web's line word for word and, like the web card, draw every `/live-tv/readiness` row as Met / Not met beside the switch, advisory only → **graduated 2026-10-10** to Settings → Live TV (web, Android, iOS and tvOS; first card) |
-| Durable cluster work | `vod_index_cluster_cache`, `cache_produce_mins` | [DURABLE-WORK-QUEUE-STATUS](../cluster/DURABLE-WORK-QUEUE-STATUS.md) | merged M1–M3, E0–E3 (`82df7f59e`); deployed in `55aa430fd` to all four nodes on 2026-09-27 | none: the plan calls the queue infrastructure and OPERATIONS says there is no fleet receipt to obtain | **(b) graduated: card removed.** Its two switches were copies of the permanent ones in Analysis (`an-enabled`) and Maintenance (pre-transcoding cadence) |
+| Durable cluster work | `vod_index_cluster_cache`, `cache_produce_mins` | [DURABLE-WORK-QUEUE-STATUS](../cluster/DURABLE-WORK-QUEUE-STATUS.md) | merged M1–M3, E0–E3 (`82df7f59e`); deployed in `55aa430fd` to all four nodes on 2026-09-27 | none: the plan calls the queue infrastructure and OPERATIONS says there is no fleet receipt to obtain | **(b) graduated: card removed.** Its two switches were copies of the permanent ones in Analysis (`an-enabled`) and Maintenance (pre-transcoding cadence). `an-enabled` itself was retired on 2026-12-06: the shared index cache is always on and Activity's Run/Drain/Pause is the one analysis control |
 | Cinema shared libraries | `sharing_enabled` | [SHARED-LIBRARIES-IMPLEMENTATION](SHARED-LIBRARIES-IMPLEMENTATION.md), S2–S8 | S2–S7 implementation integrated in effort; [completion batch](SHARED-LIBRARIES-STATUS.md) open | two-NAT/Serve/Docker and cluster lifecycle qualification; physical native playback and burn/HDR qualification; S8 qualification receipt | (a) stays → Settings → Sharing after S3–S8 acceptance; readiness never vetoes Save |
 | Cluster media placement | `cluster_media_pool_enabled`, `cluster_session_takeover_enabled` | [CLUSTER-MEDIA-POOL-PLAN](../cluster/CLUSTER-MEDIA-POOL-PLAN.md) | built P0–P8 | physical-device corpus; ten-second takeover budget (§8.8–§8.9) | (a) stays → Settings → Cluster → **graduated 2026-10-10** to Settings → Cluster → Cluster settings |
 | Local catalogue reads | `bounded_replica_reads` | K-04 | merged: M0–M3 server; web read-after echo and on-by-default preference shipped in `5ba02212f`, deployed | §5.1 lab readout, rolling-upgrade check | (a) stays → Cluster, or removed (Paul's choice) → **graduated 2026-10-10** to Settings → Cluster → Cluster settings |
@@ -317,7 +330,8 @@ needed and no stored choice moved.
 
 *Cluster settings* is a new section below the Cluster health board. It is
 drawn only on a clustered server, as the switches it holds mean nothing on a
-single node. The PGS overlay and quality switching sit in Playback's main
+single node. Public address works without a cluster, so its card and Show
+individual nodes, which stops its redirect, are drawn there too. The PGS overlay and quality switching sit in Playback's main
 section, not inside Advanced server delivery: they are viewer-visible
 choices, not delivery tuning.
 

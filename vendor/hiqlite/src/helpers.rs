@@ -190,7 +190,19 @@ fn redeem_membership_acquisition(
 pub async fn trigger_election(state: &Arc<AppState>, raft_type: &RaftType) -> Result<(), Error> {
     match raft_type {
         #[cfg(feature = "sqlite")]
-        RaftType::Sqlite => state.raft_db.raft.trigger().elect().await?,
+        RaftType::Sqlite => {
+            // Plurx patch 44: refusing sends the caller to its next candidate.
+            if let Some(held) = *state.raft_db.storage_drain.held().borrow() {
+                return Err(Error::Error(
+                    format!(
+                        "this node cannot lead: its storage refuses entry {}",
+                        held.index
+                    )
+                    .into(),
+                ));
+            }
+            state.raft_db.raft.trigger().elect().await?
+        }
         #[cfg(feature = "cache")]
         RaftType::Cache => state.raft_cache.raft.trigger().elect().await?,
         RaftType::Unknown => panic!("neither `sqlite` nor `cache` feature enabled"),

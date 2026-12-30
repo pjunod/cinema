@@ -13,11 +13,14 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::domain::{
-    normalize_source_channel_layout, AudioStream, DolbyVisionFacts, ProbeResult, SubtitleStream,
+    normalize_source_spelling, AudioStream, DolbyVisionFacts, ProbeResult, SubtitleStream,
 };
 use crate::error::ProbeError;
 
+mod dv_sample;
 mod input;
+pub(crate) use dv_sample::file_in_band_projection;
+pub use dv_sample::PACKET_SAMPLE_FIELD;
 pub use input::{probe_input_provider, with_probe_inputs, ProbeInput, ProbeInputProvider};
 
 fn ffprobe_bin() -> String {
@@ -53,13 +56,16 @@ pub async fn self_check() -> bool {
 /// The version names what a probe *concludes*, not only which FFprobe ran:
 /// v2 classifies a stream whose transfer the container left unsignalled from
 /// its first decoded frame, so a v1 worker would publish an SDR verdict a v2
-/// scanner no longer reaches for the same bytes. Complete-title acquisition
+/// scanner no longer reaches for the same bytes. v3 promotes a stream with no
+/// Dolby Vision record but a verified RPU packet sample (`dv_sample`), so a
+/// v2 worker would publish HDR10 where v3 concludes Dolby Vision. v4 reads the
+/// Dolby Vision of a separate enhancement track. Complete-title acquisition
 /// versions its own job/scanner contract and does not change these conclusions.
 pub async fn pipeline_digest() -> Option<String> {
     use sha2::{Digest, Sha256};
     let reporter = reporter_identity_of(&ffprobe_bin()).await?;
     Some(hex::encode(Sha256::digest(format!(
-        "leaf-probe-v2:{reporter}"
+        "leaf-probe-v4:{reporter}"
     ))))
 }
 
@@ -262,12 +268,12 @@ async fn probe_reporter_identity(bin: &str) -> Option<String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let (mut child, _job) = crate::process::spawn_job_owned(
+    let mut child = crate::process::spawn_job_reaped(
         &mut command,
         crate::process::ChildWork::realtime("ffprobe version check"),
     )
     .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let mut stdout = child.take_stdout()?;
     let mut text = String::new();
     let read = tokio::time::timeout(
         REPORTER_PROBE_TIMEOUT,
@@ -278,8 +284,7 @@ async fn probe_reporter_identity(bin: &str) -> Option<String> {
     .await;
     // Whatever it had to say has been said or has run out of time. Nothing
     // here waits on a pipe this function stopped reading.
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(REPORTER_PROBE_TIMEOUT, child.wait()).await;
+    let _ = tokio::time::timeout(REPORTER_PROBE_TIMEOUT, child.kill()).await;
     read.ok()?.ok()?;
     reporter_name(&text)
 }
@@ -392,12 +397,14 @@ async fn probe_with_input(
             },
         })?;
 
+        // The stream read and the frame read classify an exit the same way:
+        // only ffprobe's own refusal is a verdict on the file.
         if !output.status.success() {
-            return Err(ProbeError::Failed {
-                path: path_display,
-                code: output.status.code(),
-                reason: probe_failure_reason(&output.stderr),
-            });
+            return Err(probe_exit_failure(
+                path,
+                output.status.code(),
+                &output.stderr,
+            ));
         }
         output.stdout
     };
@@ -431,11 +438,13 @@ async fn probe_with_input(
     // than its display label. A Dolby Vision stream can still carry a PQ or
     // HLG base layer; `detect_hdr` intentionally labels that stream DOVI first,
     // but that label must not suppress the bounded frame observation.
-    if transfer_unsignalled || result.luminance_source.as_deref() == Some("none") {
+    // A plain-HDR10 HEVC or AV1 stream may be HDR10+, which only its frames
+    // show (`hdr10plus_left_to_frames`).
+    if first_frame_wanted(transfer_unsignalled, &result) {
         // A failed frame read leaves the stream observation in place (`none`,
-        // or SDR for an unsignalled transfer): the scan's job is the stream
-        // document, and a later probe document is what earns the file another
-        // look.
+        // or SDR for an unsignalled transfer, or HDR10): the scan's job is the
+        // stream document, and a later probe document is what earns the file
+        // another look.
         if let Ok(frame) =
             probe_first_frame(input_path, threads, "library scan first-frame probe").await
         {
@@ -445,6 +454,8 @@ async fn probe_with_input(
             if result.luminance_source.as_deref() == Some("none") {
                 apply_frame_luminance(&mut result, &frame);
             }
+            apply_frame_hdr10plus(&mut result, &frame);
+            sample_dolby_vision(&mut json, &mut result, input_path, threads, &frame).await;
         }
     }
     // Container comes from the extension — the decision engine keys on it
@@ -455,6 +466,221 @@ async fn probe_with_input(
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase());
     Ok(result)
+}
+
+/// A first frame that carried an RPU on a stream with no Dolby Vision record
+/// earns a bounded packet sample ([`dv_sample`]). A verified sample is
+/// grafted onto the document and classified through the same
+/// [`apply_sampled_dolby_vision`] a reparse of the stored document uses. A
+/// failed or unverified read leaves the stream's own verdict in place.
+async fn sample_dolby_vision(
+    json: &mut Value,
+    result: &mut ProbeResult,
+    input_path: &Path,
+    threads: Option<usize>,
+    frame: &Value,
+) {
+    let Some(stream) = first_playable_video(json) else {
+        return;
+    };
+    if !dv_sample::sample_wanted(stream, frame) {
+        return;
+    }
+    let Ok(sample) = dv_sample::read_sample(
+        ffprobe_bin(),
+        input_path,
+        threads,
+        "library scan Dolby Vision packet sample",
+    )
+    .await
+    else {
+        return;
+    };
+    let Some(graft) = dv_sample::verify(stream, &sample) else {
+        return;
+    };
+    let Some(fields) = json.as_object_mut() else {
+        return;
+    };
+    fields.insert(PACKET_SAMPLE_FIELD.to_owned(), graft);
+    result.raw_json = serde_json::to_string(json).ok();
+    apply_sampled_dolby_vision(result, json);
+}
+
+/// Whether the scanner reads a stream's first frame, given the stream read's
+/// classification: an unsignalled transfer, no stream luminance record, or a
+/// plain-HDR10 stream that may be HDR10+. One predicate, so the catalogue
+/// backfills that stand in for a rescan ask exactly the rows a scan would.
+fn first_frame_wanted(transfer_unsignalled: bool, result: &ProbeResult) -> bool {
+    transfer_unsignalled
+        || result.luminance_source.as_deref() == Some("none")
+        || hdr10plus_left_to_frames(result)
+}
+
+/// Whether a retained stream document is one a fresh scan would now give a
+/// Dolby Vision packet sample to, if its first frame carried an RPU: the
+/// selected video is HEVC with no Dolby Vision record, the document holds no
+/// packet-sample graft, nothing already classifies it Dolby Vision, and the
+/// scanner reads its first frame ([`first_frame_wanted`]). The eligibility of
+/// the catalogue packet-sample backfill (E-5738724726), so it samples exactly
+/// the rows a v3 scan of the same bytes would.
+pub fn stored_document_may_carry_in_band_dolby_vision(probe_json: &str) -> bool {
+    serde_json::from_str::<Value>(probe_json)
+        .is_ok_and(|document| document_may_carry_in_band_dolby_vision(&document))
+}
+
+fn document_may_carry_in_band_dolby_vision(document: &Value) -> bool {
+    let Some(stream) = first_playable_video(document) else {
+        return false;
+    };
+    if document.get(PACKET_SAMPLE_FIELD).is_some() || !dv_sample::may_sample(stream) {
+        return false;
+    }
+    // Catalogued before the scanner read separate layers (leaf probe v4).
+    if document.get(super::dv_layers::LAYERS_FIELD).is_none()
+        && super::dv_layers::playable_layers(document).is_some()
+    {
+        return true;
+    }
+    let result = parse_probe_json(document);
+    result.dolby_vision.is_empty()
+        && result.hdr.as_deref() != Some("dolby_vision")
+        && first_frame_wanted(transfer_left_to_bitstream(document, &result), &result)
+}
+
+/// What the backfill's reads saw for one file: the scanner's first frame and,
+/// when that frame carried an RPU on a stream with no record, the verified
+/// packet-sample graft (`None` when the frame carried none or the sample
+/// proved nothing).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PacketSampleRead {
+    pub frame: Value,
+    pub graft: Option<Value>,
+}
+
+/// The scanner's first-frame read and, when that frame carries an RPU on a
+/// stream with no record, its bounded packet sample, for a file already in
+/// the catalogue. Both reads share one prepared input. `Ok(None)` means the
+/// document is not eligible and nothing was read. `Err` means a read did not
+/// happen or ffprobe refused the file ([`ProbeError::is_file_verdict`]).
+pub async fn read_packet_sample(
+    path: &Path,
+    probe_json: &str,
+    purpose: &'static str,
+) -> Result<Option<PacketSampleRead>, ProbeError> {
+    let Ok(document) = serde_json::from_str::<Value>(probe_json) else {
+        return Ok(None);
+    };
+    if !document_may_carry_in_band_dolby_vision(&document) {
+        return Ok(None);
+    }
+    let Some(stream) = first_playable_video(&document) else {
+        return Ok(None);
+    };
+    let input = input::prepare(path).await?;
+    let location = input.location().to_path_buf();
+    let result = async {
+        let frame = probe_first_frame(&location, Some(1), purpose).await?;
+        if !dv_sample::sample_wanted(stream, &frame) {
+            return Ok(Some(PacketSampleRead { frame, graft: None }));
+        }
+        let sample = dv_sample::read_sample(ffprobe_bin(), &location, Some(1), purpose).await?;
+        let graft = dv_sample::verify(stream, &sample);
+        Ok(Some(PacketSampleRead { frame, graft }))
+    }
+    .await;
+    input.finish(result).await
+}
+
+/// What a verified packet sample makes of a retained stream document: the
+/// graft to store beside the document's other grafts, and the columns a v3
+/// scan of the same bytes writes. The scan applies its first frame (an
+/// unsignalled transfer, missing stream luminance, HDR10+) before the
+/// sample, so the promotion carries the frame's luminance too: a row the
+/// frame walks have not reached yet leaves their candidate sets once it is
+/// Dolby Vision, and must not lose what they would have written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PacketSamplePromotion {
+    /// Where the graft goes: [`PACKET_SAMPLE_FIELD`], or
+    /// [`super::dv_layers::LAYERS_FIELD`] for a source with separate layers.
+    pub field: &'static str,
+    /// The graft's JSON text.
+    pub graft: String,
+    pub hdr_format: String,
+    pub dolby_vision: crate::domain::DolbyVisionFacts,
+    pub max_cll: Option<i64>,
+    pub max_fall: Option<i64>,
+    pub mastering_max_luminance: Option<i64>,
+    pub luminance_source: Option<String>,
+}
+
+/// Classify a retained document with its first frame and a verified sample,
+/// in the scanner's order. `None` when the document is no longer eligible,
+/// there is no graft, or the sample earns no promotion (a Profile 8 SDR
+/// base, a graft for another stream). Then the row keeps the stream's own
+/// verdict and nothing is stored, so `dv_in_band_only` is never set on a row
+/// that is not Dolby Vision. This departs from a scan, which stores such a
+/// graft without promoting; the walk re-reads those rows only on a new
+/// pipeline digest.
+pub fn promote_from_packet_sample(
+    probe_json: &str,
+    read: &PacketSampleRead,
+) -> Option<PacketSamplePromotion> {
+    let mut document = serde_json::from_str::<Value>(probe_json).ok()?;
+    if !document_may_carry_in_band_dolby_vision(&document) {
+        return None;
+    }
+    let (field, graft) = match super::dv_layers::playable_layers(&document) {
+        // Its record is in the stream document already; the read supplies
+        // only the first frame.
+        Some(layers) => (super::dv_layers::LAYERS_FIELD, layers_graft(layers)),
+        None => (PACKET_SAMPLE_FIELD, read.graft.clone()?),
+    };
+    let mut result = parse_probe_json(&document);
+    if transfer_left_to_bitstream(&document, &result) {
+        apply_frame_dynamic_range(&mut result, &document, &read.frame);
+    }
+    if result.luminance_source.as_deref() == Some("none") {
+        apply_frame_luminance(&mut result, &read.frame);
+    }
+    apply_frame_hdr10plus(&mut result, &read.frame);
+    let text = serde_json::to_string(&graft).ok()?;
+    document.as_object_mut()?.insert(field.to_owned(), graft);
+    apply_sampled_dolby_vision(&mut result, &document);
+    if result.dolby_vision.is_empty() {
+        return None;
+    }
+    Some(PacketSamplePromotion {
+        field,
+        graft: text,
+        hdr_format: result.hdr_format?,
+        dolby_vision: result.dolby_vision,
+        max_cll: result.max_cll,
+        max_fall: result.max_fall,
+        mastering_max_luminance: result.mastering_max_luminance,
+        luminance_source: result.luminance_source,
+    })
+}
+
+/// Classify the selected video Dolby Vision from its verified packet sample,
+/// when the stream itself declared none. The label carries the profile and,
+/// from the measured base-layer transfer, what a client without Dolby Vision
+/// sees; the facts carry only what the sample proved.
+fn apply_sampled_dolby_vision(result: &mut ProbeResult, document: &Value) {
+    if !result.dolby_vision.is_empty() {
+        return;
+    }
+    let Some(stream) = first_playable_video(document) else {
+        return;
+    };
+    let Some((facts, compatibility)) = dv_sample::sampled_facts(document, stream) else {
+        return;
+    };
+    let mut label = dolby_vision_label(&facts);
+    label.push_str(compatibility.unwrap_or(""));
+    result.dolby_vision = facts;
+    result.hdr = Some("dolby_vision".to_owned());
+    result.hdr_format = Some(label);
 }
 
 /// Peak luminance read from the first decoded frame's side data — the only
@@ -512,6 +738,7 @@ pub fn classify_frame_dynamic_range(probe_json: &str, frame: &Value) -> Option<F
         return None;
     }
     apply_frame_dynamic_range(&mut result, &document, frame);
+    apply_frame_hdr10plus(&mut result, frame);
     let hdr = result.hdr.take()?;
     if result.luminance_source.as_deref() == Some("none") {
         apply_frame_luminance(&mut result, frame);
@@ -524,6 +751,48 @@ pub fn classify_frame_dynamic_range(probe_json: &str, frame: &Value) -> Option<F
         mastering_max_luminance: result.mastering_max_luminance,
         luminance_source: result.luminance_source.unwrap_or_else(|| "none".to_owned()),
     })
+}
+
+/// Whether a retained stream document is one the scanner would now ask its
+/// first frame about HDR10+ (see `hdr10plus_left_to_frames`). The HDR10+
+/// backfill's eligibility, so it reads exactly the rows a fresh scan would.
+pub fn stored_document_may_carry_hdr10plus(probe_json: &str) -> bool {
+    serde_json::from_str::<Value>(probe_json)
+        .is_ok_and(|document| hdr10plus_left_to_frames(&parse_probe_json(&document)))
+}
+
+/// Whether a retained plain-HDR10 document's first frame shows HDR10+, by the
+/// scanner's own rule. False when the document is not eligible.
+pub fn frame_shows_hdr10plus(probe_json: &str, frame: &Value) -> bool {
+    let Ok(document) = serde_json::from_str::<Value>(probe_json) else {
+        return false;
+    };
+    let mut result = parse_probe_json(&document);
+    if !hdr10plus_left_to_frames(&result) {
+        return false;
+    }
+    apply_frame_hdr10plus(&mut result, frame);
+    result.hdr_format.as_deref() == Some("HDR10+")
+}
+
+/// Whether a file's first frame carries an ST 2094-40 record: for a Dolby
+/// Vision title with an HDR10 base, whether that base carries authored
+/// HDR10+ (`store::hdr10plus_authored`). The same record test as the plain
+/// HDR10 relabel ([`frame_shows_hdr10plus`]); the Dolby Vision label is left
+/// as it is, because the record decides the label and this is a second fact.
+/// `None` when the document holds no frame: ffprobe can exit cleanly
+/// without decoding one, and that is no answer, never "no HDR10+".
+pub fn first_frame_carries_hdr10plus(frame: &Value) -> Option<bool> {
+    let first = frame
+        .get("frames")
+        .and_then(Value::as_array)
+        .and_then(|frames| frames.first())?;
+    Some(
+        first
+            .get("side_data_list")
+            .and_then(Value::as_array)
+            .is_some_and(|entries| carries_hdr10plus(entries)),
+    )
 }
 
 /// The scanner's bounded first-frame read (one frame, one thread, 30 s /
@@ -584,7 +853,7 @@ async fn probe_first_frame(
     .await
     .map_err(|error| frame_read_io_failure(path, &error))?;
     if !output.status.success() {
-        return Err(frame_read_exit_failure(
+        return Err(probe_exit_failure(
             path,
             output.status.code(),
             &output.stderr,
@@ -608,13 +877,14 @@ fn frame_read_io_failure(path: &Path, error: &std::io::Error) -> ProbeError {
     }
 }
 
-/// A non-zero exit. 126 and 127 are the exec convention for "found but not
+/// A non-zero exit of ffprobe, for the stream read and the frame read alike.
+/// 126 and 127 are the exec convention for "found but not
 /// executable" and "not found" — what a wrapper or launcher in front of
 /// ffprobe reports when ffprobe itself never ran — so they are `Spawn`, the
 /// missing-binary root cause. No exit code means a signal ended the child
 /// (the OOM killer, an operator), which is `Transient`. Any other code is
 /// ffprobe's refusal of this input: `Failed`.
-fn frame_read_exit_failure(path: &Path, code: Option<i32>, stderr: &[u8]) -> ProbeError {
+fn probe_exit_failure(path: &Path, code: Option<i32>, stderr: &[u8]) -> ProbeError {
     let reason = probe_failure_reason(stderr);
     match code {
         Some(code @ (126 | 127)) => ProbeError::Spawn(format!(
@@ -630,6 +900,20 @@ fn frame_read_exit_failure(path: &Path, code: Option<i32>, stderr: &[u8]) -> Pro
             reason,
         },
     }
+}
+
+fn layers_graft(layers: super::dv_layers::SplitLayers) -> Value {
+    serde_json::json!({"base": layers.base, "enhancement": layers.enhancement})
+}
+
+/// The document with its separate layers named, as both stores project them.
+fn with_layers(json: &Value, layers: super::dv_layers::SplitLayers) -> Option<String> {
+    let mut document = json.clone();
+    document.as_object_mut()?.insert(
+        super::dv_layers::LAYERS_FIELD.to_owned(),
+        layers_graft(layers),
+    );
+    serde_json::to_string(&document).ok()
 }
 
 /// Pure parser over ffprobe JSON — unit-testable without spawning anything.
@@ -659,16 +943,18 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
         .unwrap_or(&empty);
 
     let (mut audio_i, mut sub_i) = (0i64, 0i64);
-    let mut video_seen = false;
+    let iso_bmff = is_iso_bmff_document(json);
+    let picture = first_playable_video(json);
+    let layers = super::dv_layers::playable_layers(json);
+    if let Some(layers) = layers {
+        result.raw_json = with_layers(json, layers);
+    }
 
     for stream in streams {
         match stream.get("codec_type").and_then(|v| v.as_str()) {
-            Some("video") if !video_seen => {
-                // Skip attached cover art / thumbnails.
-                if is_attached_pic(stream) {
-                    continue;
-                }
-                video_seen = true;
+            // Not attached cover art, a thumbnail or a separate Dolby Vision
+            // enhancement layer.
+            Some("video") if picture.is_some_and(|picture| std::ptr::eq(picture, stream)) => {
                 result.video_codec = str_field(stream, "codec_name");
                 result.video_codec_tag = video_codec_tag(stream);
                 result.field_order = str_field(stream, "field_order");
@@ -679,6 +965,16 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
                 result.hdr = detect_hdr(stream);
                 result.hdr_format = detect_hdr_format(stream);
                 result.dolby_vision = detect_dolby_vision(stream);
+                if let Some(enhancement) = layers.and_then(|_| super::dv_layers::rpu_stream(json)) {
+                    // The record sits on the other track; the picture's own
+                    // colour and luminance still describe the base.
+                    result.hdr = Some("dolby_vision".to_owned());
+                    result.hdr_format = detect_hdr_format(enhancement);
+                    result.dolby_vision = DolbyVisionFacts {
+                        in_band_only: true,
+                        ..detect_dolby_vision(enhancement)
+                    };
+                }
                 apply_stream_luminance(&mut result, stream);
             }
             Some("audio") => {
@@ -689,13 +985,25 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
                     channel_layout: stream
                         .get("channel_layout")
                         .and_then(Value::as_str)
-                        .and_then(normalize_source_channel_layout),
+                        .and_then(normalize_source_spelling),
+                    profile: stream
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_source_spelling),
                     sample_rate: str_field(stream, "sample_rate")
                         .and_then(|rate| rate.parse::<i64>().ok())
                         .filter(|rate| *rate > 0),
                     language: tag(stream, "language"),
                     title: tag(stream, "title"),
                     default: disposition(stream, "default"),
+                    stream_id: stream
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_source_spelling),
+                    sample_entry: audio_sample_entry(stream, iso_bmff),
+                    commentary: disposition(stream, "comment"),
+                    descriptions: disposition(stream, "visual_impaired")
+                        || disposition(stream, "descriptions"),
                 });
                 audio_i += 1;
             }
@@ -725,6 +1033,7 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
     if result.field_order.is_none() {
         result.field_order = Some(crate::domain::FIELD_ORDER_UNKNOWN.to_owned());
     }
+    apply_sampled_dolby_vision(&mut result, json);
     result
 }
 
@@ -757,12 +1066,9 @@ fn apply_stream_luminance(result: &mut ProbeResult, stream: &Value) {
 }
 
 /// The video stream [`parse_probe_json`] classifies: the first one that is
-/// not an attached picture.
+/// neither an attached picture nor a separate enhancement layer.
 fn first_playable_video(document: &Value) -> Option<&Value> {
-    document.get("streams")?.as_array()?.iter().find(|stream| {
-        stream.get("codec_type").and_then(Value::as_str) == Some("video")
-            && !is_attached_pic(stream)
-    })
+    super::dv_layers::picture_stream(document)
 }
 
 /// Whether the stream read left the selected video's dynamic range to its
@@ -821,6 +1127,56 @@ fn apply_frame_dynamic_range(result: &mut ProbeResult, document: &Value, frame: 
     result.hdr = hdr;
     result.hdr_format = detect_hdr_format(&observed);
     apply_stream_luminance(result, &observed);
+}
+
+/// Whether a side-data list holds an SMPTE ST 2094-40 (HDR10+) record.
+///
+/// FFmpeg names it "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)" on a frame
+/// and "HDR10+ Dynamic Metadata (SMPTE 2094-40)" on a packet or stream. Other
+/// dynamic-metadata systems (CUVA HDR Vivid, "HDR Dynamic Metadata CUVA …")
+/// share the "Dynamic Metadata" words and are not HDR10+.
+fn carries_hdr10plus(entries: &[Value]) -> bool {
+    entries.iter().any(|side_data| {
+        side_data
+            .get("side_data_type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                kind.contains("SMPTE2094-40")
+                    || kind.contains("SMPTE 2094-40")
+                    || kind.contains("HDR10+")
+            })
+    })
+}
+
+/// Whether a PQ stream's HDR10+ can only be seen in its frames: the stream
+/// read classified it plain HDR10 (not Dolby Vision, whose own record decides
+/// it) and it is HEVC or AV1, the codecs that carry ST 2094-40 per frame.
+///
+/// HDR10+ is per-frame SEI (HEVC) or metadata OBUs (AV1), so FFprobe's
+/// stream read lists no record for it. Without this the catalogue labels
+/// every HDR10+ title "HDR10" (E-3EDECE2CA6, AC-2).
+fn hdr10plus_left_to_frames(result: &ProbeResult) -> bool {
+    result.hdr.as_deref() == Some("hdr10")
+        && result.hdr_format.as_deref() == Some("HDR10")
+        && matches!(result.video_codec.as_deref(), Some("hevc" | "av1"))
+}
+
+/// Label the stream HDR10+ when its first frame carries an ST 2094-40
+/// record. Only ever refines a plain-HDR10 label; any other verdict stands.
+fn apply_frame_hdr10plus(result: &mut ProbeResult, document: &Value) {
+    if !hdr10plus_left_to_frames(result) {
+        return;
+    }
+    let carried = document
+        .get("frames")
+        .and_then(Value::as_array)
+        .and_then(|frames| frames.first())
+        .and_then(|frame| frame.get("side_data_list"))
+        .and_then(Value::as_array)
+        .is_some_and(|entries| carries_hdr10plus(entries));
+    if carried {
+        result.hdr_format = Some("HDR10+".to_owned());
+    }
 }
 
 fn apply_frame_luminance(result: &mut ProbeResult, document: &Value) {
@@ -931,6 +1287,67 @@ fn video_codec_tag(stream: &Value) -> Option<String> {
     (normalized != "0000").then_some(normalized)
 }
 
+/// Whether the probe document is of an ISO base media file. FFprobe names its
+/// one demuxer for the family `mov,mp4,m4a,3gp,3g2,mj2`, whatever the file is
+/// called, so the document answers without the path. A document that does not
+/// say (a stored probe without its `format` object) is not one.
+fn is_iso_bmff_document(json: &Value) -> bool {
+    json.get("format")
+        .and_then(|format| format.get("format_name"))
+        .and_then(Value::as_str)
+        .is_some_and(|names| names.split(',').any(|name| matches!(name, "mp4" | "mov")))
+}
+
+/// The sample-entry label an ISO-BMFF audio track is stored under.
+///
+/// `codec_tag_string` means a sample entry only in that family: MPEG-TS puts
+/// a registration descriptor there and Matroska nothing, so every other
+/// container answers `None`. [`video_codec_tag`] cannot be reused because the
+/// Dolby labels (`ac-3`, `ec-3`) carry a hyphen it rejects, and because an
+/// audio label's case is part of it.
+fn audio_sample_entry(stream: &Value, iso_bmff: bool) -> Option<String> {
+    if !iso_bmff {
+        return None;
+    }
+    stream
+        .get("codec_tag_string")
+        .and_then(Value::as_str)
+        .and_then(crate::domain::normalize_audio_sample_entry)
+}
+
+/// The stored audio streams of one row with the sample-entry labels its
+/// stored probe document carries, serialized for the catalogue, or `None`
+/// when the document adds nothing (another container, no usable label, the
+/// label already recorded, or either document unreadable).
+///
+/// Only the label moves. A stored stream takes it from the document's stream
+/// with the same audio ordinal and the same codec name, so a document that
+/// no longer describes the stored row labels nothing.
+pub fn audio_streams_with_stored_sample_entries(
+    probe_json: &str,
+    audio_streams: &str,
+) -> Option<String> {
+    let document = serde_json::from_str::<Value>(probe_json).ok()?;
+    let probed = parse_probe_json(&document).audio_streams;
+    let mut stored = serde_json::from_str::<Vec<AudioStream>>(audio_streams).ok()?;
+    let mut changed = false;
+    for stream in &mut stored {
+        let label = probed
+            .iter()
+            .find(|probed| probed.index == stream.index && probed.codec == stream.codec)
+            .and_then(|probed| probed.sample_entry.as_deref());
+        if let Some(label) = label {
+            if stream.sample_entry.as_deref() != Some(label) {
+                stream.sample_entry = Some(label.to_owned());
+                changed = true;
+            }
+        }
+    }
+    changed
+        .then(|| serde_json::to_string(&stored).ok())
+        .flatten()
+}
+
 fn int_field(stream: &Value, key: &str) -> Option<i64> {
     stream.get(key).and_then(|v| v.as_i64())
 }
@@ -953,7 +1370,7 @@ fn disposition(stream: &Value, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn is_attached_pic(stream: &Value) -> bool {
+pub(super) fn is_attached_pic(stream: &Value) -> bool {
     disposition(stream, "attached_pic")
 }
 
@@ -1037,6 +1454,7 @@ pub(crate) fn detect_dolby_vision(stream: &Value) -> DolbyVisionFacts {
                 .and_then(|v| v.as_i64()),
             el_present: flag("el_present_flag"),
             rpu_present: flag("rpu_present_flag"),
+            in_band_only: false,
         };
     }
     DolbyVisionFacts::default()
@@ -1100,16 +1518,11 @@ fn detect_hdr_format(stream: &Value) -> Option<String> {
         return Some("Dolby Vision".to_owned());
     }
 
-    // HDR10+ carries dynamic metadata (SMPTE 2094-40) as side data.
-    if let Some(list) = side {
-        if list.iter().any(|sd| {
-            sd.get("side_data_type")
-                .and_then(|v| v.as_str())
-                .map(|t| t.contains("Dynamic Metadata") || t.contains("SMPTE2094"))
-                .unwrap_or(false)
-        }) {
-            return Some("HDR10+".to_owned());
-        }
+    // HDR10+ carries dynamic metadata (SMPTE 2094-40) as side data. A stream
+    // read rarely shows it (it is per-frame SEI); `apply_frame_hdr10plus` asks
+    // the first frame for the same record.
+    if side.is_some_and(|list| carries_hdr10plus(list)) {
+        return Some("HDR10+".to_owned());
     }
 
     match stream.get("color_transfer").and_then(|v| v.as_str()) {
@@ -1335,8 +1748,13 @@ pub(crate) mod tests {
     async fn wait_for_pid(mode: &str) -> u32 {
         let path = child_pid_file(mode);
         for _ in 0..200 {
-            if let Ok(pid) = std::fs::read_to_string(&path) {
-                return pid.parse().expect("numeric child pid");
+            // The fixture may be caught between creating the file and
+            // writing its pid: only a whole number counts.
+            if let Some(pid) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                return pid;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1421,6 +1839,129 @@ pub(crate) mod tests {
         match error {
             ProbeError::Failed { reason, .. } => assert_eq!(reason, "Permission denied"),
             other => panic!("expected permanent probe failure, got {other}"),
+        }
+    }
+
+    #[test]
+    fn audio_profile_is_a_stream_fact_and_object_audio_never_comes_from_titles() {
+        use crate::domain::ObjectAudio;
+        let cases = [
+            (
+                "truehd",
+                Some("Dolby TrueHD + Dolby Atmos"),
+                Some(ObjectAudio::TruehdAtmos),
+            ),
+            ("truehd", Some("Dolby TrueHD"), Some(ObjectAudio::None)),
+            ("truehd", None, None),
+            (
+                "eac3",
+                Some("Dolby Digital Plus + Dolby Atmos"),
+                Some(ObjectAudio::Eac3Joc),
+            ),
+            ("eac3", Some("Dolby Digital Plus"), Some(ObjectAudio::None)),
+            ("dts", Some("DTS-HD MA + DTS:X"), Some(ObjectAudio::DtsX)),
+            (
+                "dts",
+                Some("DTS-HD MA + DTS:X IMAX"),
+                Some(ObjectAudio::DtsX),
+            ),
+            ("dts", Some("DTS-HD MA"), Some(ObjectAudio::None)),
+            ("dts", None, None),
+            ("aac", Some("LC"), Some(ObjectAudio::None)),
+            ("flac", None, Some(ObjectAudio::None)),
+        ];
+        for (codec, profile, expected) in cases {
+            let mut stream = json!({
+                "codec_type": "audio", "codec_name": codec, "channels": 8,
+                // A title never decides object audio.
+                "tags": {"title": "English Dolby Atmos DTS:X"},
+            });
+            if let Some(profile) = profile {
+                stream["profile"] = json!(profile);
+            }
+            let result = parse_probe_json(&json!({"streams": [stream]}));
+            let audio = &result.audio_streams[0];
+            assert_eq!(audio.profile.as_deref(), profile, "{codec} {profile:?}");
+            assert_eq!(audio.object_audio(), expected, "{codec} {profile:?}");
+        }
+
+        // The spelling is bounded and opaque like the channel layout.
+        for (raw, expected) in [
+            (
+                json!(" Dolby TrueHD + Dolby Atmos "),
+                Some("Dolby TrueHD + Dolby Atmos"),
+            ),
+            (json!("unknown"), None),
+            (json!("x".repeat(257)), None),
+            (json!(30), None),
+        ] {
+            let result = parse_probe_json(&json!({"streams": [{
+                "codec_type": "audio", "codec_name": "truehd", "profile": raw,
+            }]}));
+            assert_eq!(result.audio_streams[0].profile.as_deref(), expected);
+        }
+
+        // Rows stored before the fact existed keep no profile and do not
+        // grow a key when written back.
+        let legacy = json!({"index": 0, "codec": "truehd", "channels": 8,
+            "language": null, "title": "Atmos", "default": true});
+        let restored: AudioStream = serde_json::from_value(legacy).expect("legacy audio fact");
+        assert_eq!(restored.profile, None);
+        assert_eq!(restored.object_audio(), None);
+        assert!(serde_json::to_value(restored)
+            .expect("serialize legacy audio fact")
+            .get("profile")
+            .is_none());
+    }
+
+    /// The container stream id and the role dispositions are kept as facts:
+    /// the id is what proves an HDMV TrueHD stream and its embedded AC-3 are
+    /// one program, and the roles only ever exclude a track. Titles are never
+    /// read for either.
+    #[test]
+    fn audio_stream_id_and_roles_are_container_facts() {
+        let result = parse_probe_json(&json!({"streams": [
+            {"codec_type": "audio", "codec_name": "truehd", "id": "0x1100", "channels": 8},
+            {"codec_type": "audio", "codec_name": "ac3", "id": "0x1100", "channels": 6},
+            {"codec_type": "audio", "codec_name": "ac3", "id": " 0x1101 ", "channels": 2,
+                "disposition": {"comment": 1}},
+            {"codec_type": "audio", "codec_name": "aac", "channels": 2,
+                "disposition": {"visual_impaired": 1}},
+            {"codec_type": "audio", "codec_name": "eac3", "channels": 6,
+                "disposition": {"descriptions": 1},
+                "tags": {"title": "Director's Commentary"}},
+        ]}));
+        let audio = &result.audio_streams;
+        assert_eq!(audio[0].stream_id.as_deref(), Some("0x1100"));
+        assert_eq!(audio[0].stream_id, audio[1].stream_id);
+        assert_eq!(audio[2].stream_id.as_deref(), Some("0x1101"));
+        assert_eq!(audio[3].stream_id, None);
+        let roles: Vec<_> = audio
+            .iter()
+            .map(|a| (a.commentary, a.descriptions))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                (false, false),
+                (false, false),
+                (true, false),
+                (false, true),
+                // A commentary title without the disposition is not a fact.
+                (false, true),
+            ]
+        );
+
+        // Rows stored before the facts existed restore as unknown and do not
+        // grow keys when written back.
+        let legacy = json!({"index": 0, "codec": "truehd", "channels": 8,
+            "language": null, "title": null, "default": true});
+        let restored: AudioStream = serde_json::from_value(legacy.clone()).expect("legacy row");
+        assert_eq!(restored.stream_id, None);
+        assert!(!restored.commentary && !restored.descriptions);
+        let written = serde_json::to_value(restored).expect("serialize legacy row");
+        for key in ["stream_id", "commentary", "descriptions"] {
+            assert!(written.get(key).is_none(), "{key}");
         }
     }
 
@@ -1720,18 +2261,202 @@ pub(crate) mod tests {
         ));
     }
 
+    /// The first frame of an HDR10+ HEVC Main10 stream exactly as FFprobe 9.1
+    /// prints it under `probe_first_frame`'s arguments (x265 4.3 encode with
+    /// `--dhdr10-info`; E-3EDECE2CA6). The stream read of the same file lists
+    /// no side data at all.
+    fn hdr10plus_first_frame() -> Value {
+        json!({"frames": [{
+            "color_space": "bt2020nc", "color_primaries": "bt2020",
+            "color_transfer": "smpte2084",
+            "side_data_list": [
+                {"side_data_type": "Content light level metadata",
+                 "max_content": 0, "max_average": 0},
+                {"side_data_type": "HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}
+            ]
+        }]})
+    }
+
+    fn pq_stream(codec: &str) -> Value {
+        let mut document = vui_only_stream(Some("smpte2084"), Some("bt2020"));
+        document["streams"][0]["codec_name"] = json!(codec);
+        document
+    }
+
+    #[test]
+    fn an_hdr10plus_stream_is_labelled_from_its_first_frame() {
+        for codec in ["hevc", "av1"] {
+            let document = pq_stream(codec);
+            let mut result = parse_probe_json(&document);
+            assert_eq!(
+                result.hdr_format.as_deref(),
+                Some("HDR10"),
+                "{codec}: stream read"
+            );
+            assert!(hdr10plus_left_to_frames(&result), "{codec}");
+            apply_frame_hdr10plus(&mut result, &hdr10plus_first_frame());
+            assert_eq!(
+                result.hdr.as_deref(),
+                Some("hdr10"),
+                "{codec}: coarse type unchanged"
+            );
+            assert_eq!(result.hdr_format.as_deref(), Some("HDR10+"), "{codec}");
+        }
+    }
+
+    #[test]
+    fn only_st_2094_40_makes_a_stream_hdr10plus() {
+        // A frame without the record, and CUVA HDR Vivid (which shares the
+        // "Dynamic Metadata" words), leave plain HDR10.
+        for side_data in [
+            json!([{"side_data_type": "Mastering display metadata"}]),
+            json!([{"side_data_type": "HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)"}]),
+            json!([]),
+        ] {
+            let mut result = parse_probe_json(&pq_stream("hevc"));
+            apply_frame_hdr10plus(&mut result, &first_frame("smpte2084", side_data.clone()));
+            assert_eq!(result.hdr_format.as_deref(), Some("HDR10"), "{side_data}");
+        }
+        // The same rule at stream level: FFmpeg's packet name is HDR10+, the
+        // Vivid one is not.
+        let mut stream = pq_stream("hevc");
+        stream["streams"][0]["side_data_list"] =
+            json!([{"side_data_type": "HDR10+ Dynamic Metadata (SMPTE 2094-40)"}]);
+        assert_eq!(
+            parse_probe_json(&stream).hdr_format.as_deref(),
+            Some("HDR10+")
+        );
+        stream["streams"][0]["side_data_list"] =
+            json!([{"side_data_type": "HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)"}]);
+        assert_eq!(
+            parse_probe_json(&stream).hdr_format.as_deref(),
+            Some("HDR10")
+        );
+    }
+
+    #[test]
+    fn only_a_plain_hdr10_hevc_or_av1_stream_asks_its_frame_for_hdr10plus() {
+        // HLG, SDR and an H.264 PQ stream are not HDR10+ candidates.
+        let hlg = vui_only_stream(Some("arib-std-b67"), Some("bt2020"));
+        let sdr = vui_only_stream(Some("bt709"), None);
+        let mut h264 = pq_stream("hevc");
+        h264["streams"][0]["codec_name"] = json!("h264");
+        for document in [hlg, sdr, h264] {
+            let mut result = parse_probe_json(&document);
+            assert!(!hdr10plus_left_to_frames(&result), "{document}");
+            let before = result.hdr_format.clone();
+            apply_frame_hdr10plus(&mut result, &hdr10plus_first_frame());
+            assert_eq!(result.hdr_format, before, "{document}");
+        }
+        // Dolby Vision is named from its configuration record.
+        let mut dovi = pq_stream("hevc");
+        dovi["streams"][0]["side_data_list"] = json!([{"side_data_type": "DOVI configuration record", "dv_profile": 8,
+                    "dv_bl_signal_compatibility_id": 1}]);
+        let result = parse_probe_json(&dovi);
+        assert!(!hdr10plus_left_to_frames(&result));
+    }
+
+    #[test]
+    fn a_first_frame_carries_hdr10plus_only_with_an_st_2094_40_record() {
+        assert_eq!(
+            first_frame_carries_hdr10plus(&hdr10plus_first_frame()),
+            Some(true)
+        );
+        for side_data in [
+            json!([{"side_data_type": "Mastering display metadata"}]),
+            json!([{"side_data_type": "HDR Dynamic Metadata CUVA 005.1 2021 (Vivid)"}]),
+            json!([{"side_data_type": "Dolby Vision RPU Data"}]),
+            json!([]),
+        ] {
+            assert_eq!(
+                first_frame_carries_hdr10plus(&first_frame("smpte2084", side_data.clone())),
+                Some(false),
+                "{side_data}"
+            );
+        }
+        assert_eq!(
+            first_frame_carries_hdr10plus(&json!({"frames": [{}]})),
+            Some(false)
+        );
+        // No decoded frame is no answer.
+        assert_eq!(first_frame_carries_hdr10plus(&json!({})), None);
+        assert_eq!(first_frame_carries_hdr10plus(&json!({"frames": []})), None);
+    }
+
+    #[test]
+    fn a_catalogued_plain_hdr10_document_is_asked_about_hdr10plus() {
+        let hevc = serde_json::to_string(&pq_stream("hevc")).expect("json");
+        assert!(stored_document_may_carry_hdr10plus(&hevc));
+        assert!(frame_shows_hdr10plus(&hevc, &hdr10plus_first_frame()));
+        assert!(!frame_shows_hdr10plus(
+            &hevc,
+            &first_frame(
+                "smpte2084",
+                json!([{"side_data_type": "Mastering display metadata"}])
+            )
+        ));
+        let hlg =
+            serde_json::to_string(&vui_only_stream(Some("arib-std-b67"), None)).expect("json");
+        assert!(!stored_document_may_carry_hdr10plus(&hlg));
+        assert!(!frame_shows_hdr10plus(&hlg, &hdr10plus_first_frame()));
+        assert!(!stored_document_may_carry_hdr10plus("not json"));
+    }
+
+    #[test]
+    fn a_catalogued_unsignalled_hdr10plus_document_is_reclassified_hdr10plus() {
+        let pq = serde_json::to_string(&vui_only_stream(Some("unknown"), None)).expect("json");
+        let observed = classify_frame_dynamic_range(&pq, &hdr10plus_first_frame())
+            .expect("the first frame is PQ");
+        assert_eq!(observed.hdr, "hdr10");
+        assert_eq!(observed.hdr_format.as_deref(), Some("HDR10+"));
+    }
+
+    /// The stream read goes through the same classification, so a probe job
+    /// ends `probe_refused` only on ffprobe's own answer about the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stream_probe_that_never_ran_or_was_killed_is_no_file_verdict() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let media = directory.path().join("title.mkv");
+        std::fs::write(&media, b"bytes").expect("media");
+        for (script, verdict) in [
+            ("exit 127", false),
+            ("exit 126", false),
+            ("kill -KILL $$", false),
+            ("echo 'Invalid data found' >&2; exit 1", true),
+        ] {
+            let program = directory.path().join("ffprobe");
+            std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).expect("script");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+            let mut command = tokio::process::Command::new(&program);
+            let output = crate::process::bounded::output_command_captured(
+                &mut command,
+                std::time::Duration::from_secs(20),
+                SCAN_PROBE_MAX_BYTES,
+                crate::process::ChildWork::background("probe exit test"),
+            )
+            .await
+            .expect("ran");
+            assert!(!output.status.success(), "{script}");
+            let error = probe_exit_failure(&media, output.status.code(), &output.stderr);
+            assert_eq!(error.is_file_verdict(), verdict, "{script}: {error}");
+        }
+    }
+
     #[test]
     fn a_frame_read_failure_is_a_file_verdict_only_when_ffprobe_ran() {
         let path = Path::new("/media/title.mkv");
-        let refused = frame_read_exit_failure(path, Some(1), b"Invalid data found");
+        let refused = probe_exit_failure(path, Some(1), b"Invalid data found");
         assert!(matches!(refused, ProbeError::Failed { code: Some(1), .. }));
         assert!(refused.is_file_verdict());
         for code in [126, 127] {
-            let unrunnable = frame_read_exit_failure(path, Some(code), b"");
+            let unrunnable = probe_exit_failure(path, Some(code), b"");
             assert!(matches!(unrunnable, ProbeError::Spawn(_)), "exit {code}");
             assert!(!unrunnable.is_file_verdict());
         }
-        let killed = frame_read_exit_failure(path, None, b"");
+        let killed = probe_exit_failure(path, None, b"");
         assert!(matches!(killed, ProbeError::Transient { .. }));
         assert!(!killed.is_file_verdict());
 
@@ -2120,6 +2845,184 @@ pub(crate) mod tests {
         );
     }
 
+    /// The reference fault: an MP4 whose audio entry says `ac-3` while each
+    /// sample carries an AC-3 core frame and an E-AC-3 dependent frame.
+    /// ffprobe names the essence and still prints the container's label.
+    #[test]
+    fn audio_sample_entry_is_the_iso_bmff_label_beside_the_probed_codec() {
+        let stream = json!({
+            "codec_type": "audio", "codec_name": "eac3", "channels": 8,
+            "codec_tag_string": "ac-3", "codec_tag": "0x332d6361"
+        });
+        let mp4 = json!({
+            "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2" },
+            "streams": [stream.clone()]
+        });
+        let audio = &parse_probe_json(&mp4).audio_streams[0];
+        assert_eq!(audio.codec, "eac3");
+        assert_eq!(audio.sample_entry.as_deref(), Some("ac-3"));
+        assert!(audio.sample_entry_contradiction().is_some());
+
+        // The same key is not a sample entry anywhere else: Matroska has no
+        // tag, MPEG-TS prints a registration descriptor, and a document with
+        // no format object does not say what it is.
+        for format in [
+            Some("matroska,webm"),
+            Some("mpegts"),
+            Some("mp3"),
+            Some("mpeg"),
+            None,
+        ] {
+            let mut document = json!({ "streams": [stream.clone()] });
+            if let Some(format) = format {
+                document["format"] = json!({ "format_name": format });
+            }
+            assert_eq!(
+                parse_probe_json(&document).audio_streams[0].sample_entry,
+                None,
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_sample_entry_keeps_only_a_four_byte_label_in_its_own_case() {
+        let entry = |value: Value| {
+            let document = json!({
+                "format": { "format_name": "mov,mp4,m4a,3gp,3g2,mj2" },
+                "streams": [{
+                    "codec_type": "audio", "codec_name": "aac",
+                    "codec_tag_string": value
+                }]
+            });
+            parse_probe_json(&document).audio_streams[0]
+                .sample_entry
+                .clone()
+        };
+        for label in ["mp4a", "ec-3", "ac-3", "fLaC", "Opus", ".mp3", "raw "] {
+            assert_eq!(entry(json!(label)).as_deref(), Some(label));
+        }
+        for value in [
+            Value::Null,
+            json!(7),
+            json!(""),
+            json!("0000"),
+            json!("[0][0][0][0]"),
+            json!("ms[0]U"),
+            json!("ac3"),
+            json!("ec-3x"),
+            json!("éc-3"),
+            json!("ac\n3"),
+        ] {
+            assert_eq!(entry(value.clone()), None, "{value}");
+        }
+        // A stored row is read through the same rule.
+        let stored: AudioStream = serde_json::from_value(json!({
+            "index": 0, "codec": "eac3", "channels": 8, "language": null,
+            "title": null, "default": true, "sample_entry": "not a label"
+        }))
+        .expect("stored audio stream");
+        assert_eq!(stored.sample_entry, None);
+        let legacy: AudioStream = serde_json::from_value(json!({
+            "index": 0, "codec": "eac3", "channels": 8, "language": null,
+            "title": null, "default": true
+        }))
+        .expect("legacy audio stream");
+        assert_eq!(legacy.sample_entry, None);
+        assert!(legacy.sample_entry_contradiction().is_none());
+        assert!(!serde_json::to_string(&legacy)
+            .expect("serialized")
+            .contains("sample_entry"));
+    }
+
+    /// Only the measured pair is a contradiction.
+    #[test]
+    fn only_an_ac3_entry_over_eac3_essence_is_a_contradiction() {
+        let stream = |codec: &str, entry: Option<&str>| AudioStream {
+            codec: codec.to_owned(),
+            sample_entry: entry.map(str::to_owned),
+            ..AudioStream::default()
+        };
+        let fault = stream("eac3", Some("ac-3"))
+            .sample_entry_contradiction()
+            .expect("the measured fault");
+        assert_eq!((fault.labelled, fault.carried), ("AC-3", "E-AC-3"));
+        for (codec, entry) in [
+            ("eac3", Some("ec-3")),
+            ("eac3", None),
+            ("ac3", Some("ac-3")),
+            ("ac3", Some("ec-3")),
+            ("aac", Some("mp4a")),
+            ("dts", Some("mp4a")),
+            ("truehd", Some("mlpa")),
+        ] {
+            assert_eq!(
+                stream(codec, entry).sample_entry_contradiction(),
+                None,
+                "{codec} in {entry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_separate_enhancement_track_is_never_the_catalogued_picture() {
+        let base = serde_json::json!({"codec_type": "video", "codec_name": "hevc",
+            "width": 3840, "height": 2160, "color_transfer": "smpte2084"});
+        let enhancement = serde_json::json!({"codec_type": "video", "codec_name": "hevc",
+            "width": 1920, "height": 1080, "color_transfer": "smpte2084",
+            "side_data_list": [{"side_data_type": "DOVI configuration record",
+                "dv_profile": 7, "rpu_present_flag": 1, "el_present_flag": 1,
+                "bl_present_flag": 0, "dv_bl_signal_compatibility_id": 6}]});
+        for (order, playable) in [
+            ([&base, &enhancement], true),
+            ([&enhancement, &base], false),
+        ] {
+            let mut streams = order.map(Clone::clone);
+            for (index, stream) in streams.iter_mut().enumerate() {
+                stream["index"] = index.into();
+            }
+            let document = serde_json::json!({ "streams": streams });
+            let result = parse_probe_json(&document);
+            assert_eq!((result.width, result.height), (Some(3840), Some(2160)));
+            let stored: Value =
+                serde_json::from_str(result.raw_json.as_deref().expect("document")).expect("JSON");
+            if playable {
+                assert_eq!(result.hdr.as_deref(), Some("dolby_vision"));
+                assert_eq!(
+                    result.hdr_format.as_deref(),
+                    Some("Dolby Vision · Profile 7 (HDR10-compatible)")
+                );
+                assert_eq!(result.dolby_vision.profile, Some(7));
+                assert_eq!(result.dolby_vision.el_present, Some(true));
+                assert!(result.dolby_vision.in_band_only);
+                assert_eq!(
+                    stored[super::super::dv_layers::LAYERS_FIELD],
+                    serde_json::json!({"base": 0, "enhancement": 1})
+                );
+                // A row catalogued before this was read gets the same facts
+                // from its stored document and first frame, once.
+                let read = PacketSampleRead {
+                    frame: serde_json::json!({"frames": [{}]}),
+                    graft: None,
+                };
+                let promotion =
+                    promote_from_packet_sample(&document.to_string(), &read).expect("promotion");
+                assert_eq!(promotion.field, super::super::dv_layers::LAYERS_FIELD);
+                assert_eq!(promotion.dolby_vision, result.dolby_vision);
+                assert_eq!(Some(promotion.hdr_format), result.hdr_format);
+                assert!(!stored_document_may_carry_in_band_dolby_vision(
+                    &stored.to_string()
+                ));
+            } else {
+                // Every copy maps the first video stream, so an enhancement
+                // layer in that place cannot be played with its base yet.
+                assert_eq!(result.hdr.as_deref(), Some("hdr10"));
+                assert!(result.dolby_vision.is_empty());
+                assert_eq!(stored, document);
+            }
+        }
+    }
+
     #[test]
     fn field_order_uses_the_first_playable_video_and_keeps_the_probe_token() {
         let j = json!({
@@ -2279,7 +3182,8 @@ mod namespace_tests {
                         continue;
                     }
                     assert!(
-                    key == "chapters" || key == "streams" || key.starts_with(super::APPLICATION_FIELD_PREFIX),
+                    matches!(key.as_str(), "chapters" | "format" | "streams")
+                        || key.starts_with(super::APPLICATION_FIELD_PREFIX),
                     "{}: probe_json path '$.{key}' is neither an FFprobe section nor an application graft",
                     path.display()
                 );

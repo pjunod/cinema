@@ -213,9 +213,11 @@ async function loadOlderDvrEvents(){
   }catch(e){toast(e.message);}
 }
 
-async function reviewDvrRecording(through){
-  if(!DVR_PAGE.selectedId)return;
-  try{await api(`/dvr/recordings/${encodeURIComponent(DVR_PAGE.selectedId)}/attention/ack`,{method:"POST",body:{through_sequence:Number(through)||0}});toast("Marked reviewed");ACTIVITY_DVR.recentAt=0;await liveTvDvrReload();}catch(e){toast(e.message);}
+// Activity marks a finished recording reviewed from its own row, so the id is
+// passed; the Recordings page uses the selected recording.
+async function reviewDvrRecording(through,id=DVR_PAGE.selectedId){
+  if(!id)return;
+  try{await api(`/dvr/recordings/${encodeURIComponent(id)}/attention/ack`,{method:"POST",body:{through_sequence:Number(through)||0}});toast("Marked reviewed");ACTIVITY_DVR.recentAt=0;await liveTvDvrReload();}catch(e){toast(e.message);}
 }
 
 async function loadMoreDvrPage(){

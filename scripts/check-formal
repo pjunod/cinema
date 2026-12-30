@@ -55,11 +55,14 @@ SMOKE_CONFIGS = (
     "witness-precommit-rollback.cfg",
     "witness-displacement.cfg",
 )
-SMOKE_WALL_BUDGET_SECONDS = 180
+# smoke.cfg takes 33 s at the median on a 3-vCPU CI VM, but one worker host is
+# far slower: docs/ci/CI-THROUGHPUT.md §2b has the measurements. The other
+# configurations share what the first one leaves.
+SMOKE_WALL_BUDGET_SECONDS = 420
 SMOKE_CONFIG_TIMEOUTS = {
-    "smoke.cfg": 60,
-    "recovery.cfg": 30,
-    **{name: 30 for name in SMOKE_CONFIGS if name.startswith("witness-")},
+    "smoke.cfg": 300,
+    "recovery.cfg": 60,
+    **{name: 60 for name in SMOKE_CONFIGS if name.startswith("witness-")},
 }
 PURPOSE_VERDICTS = {
     "safety": "pass",
@@ -69,16 +72,20 @@ PURPOSE_VERDICTS = {
 }
 MAX_LOG_BYTES = 64 * 1024 * 1024
 MAX_HEAP_BYTES = 4 * 1024 * 1024 * 1024
+# CI runs the smoke profile in a 4 GiB container without swap. A model that
+# outgrows this heap ends with Java's OutOfMemoryError in the log; one that
+# outgrows the container is killed without a word.
+SMOKE_HEAP_BYTES = 2560 * 1024 * 1024
 POLL_SECONDS = 0.2
 
 
 # CLI package selection is deliberately closed over reviewed source paths.
 PACKAGES: dict[str, dict[str, Any]] = {
     "durable-jobs": {
-        "mapping": "verification/durable-jobs/mapping.json",
-        "model_dir": "verification/durable-jobs",
-        "model_file": "verification/durable-jobs/DurableJobs.tla",
-        "toolchain_manifest": "verification/durable-jobs/toolchain.json",
+        "mapping": "formal/durable-jobs/mapping.json",
+        "model_dir": "formal/durable-jobs",
+        "model_file": "formal/durable-jobs/DurableJobs.tla",
+        "toolchain_manifest": "formal/durable-jobs/toolchain.json",
         "output_dir": "target/verification/durable-jobs",
         "config_order": CONFIG_ORDER,
         "smoke_configs": SMOKE_CONFIGS,
@@ -87,10 +94,10 @@ PACKAGES: dict[str, dict[str, Any]] = {
         "disable_deadlock_check": True,
     },
     "operation-progress": {
-        "mapping": "verification/operation-progress/mapping.json",
-        "model_dir": "verification/operation-progress",
-        "model_file": "verification/operation-progress/OperationProgress.tla",
-        "toolchain_manifest": "verification/durable-jobs/toolchain.json",
+        "mapping": "formal/operation-progress/mapping.json",
+        "model_dir": "formal/operation-progress",
+        "model_file": "formal/operation-progress/OperationProgress.tla",
+        "toolchain_manifest": "formal/durable-jobs/toolchain.json",
         "output_dir": "target/verification/operation-progress",
         "config_order": (
             "progress.cfg", "contention.cfg", "control-lock-cycle.cfg",
@@ -105,10 +112,10 @@ PACKAGES: dict[str, dict[str, Any]] = {
         "disable_deadlock_check": False,
     },
     "worker-refinement": {
-        "mapping": "verification/worker-refinement/mapping.json",
-        "model_dir": "verification/worker-refinement",
-        "model_file": "verification/worker-refinement/WorkerRefinement.tla",
-        "toolchain_manifest": "verification/durable-jobs/toolchain.json",
+        "mapping": "formal/worker-refinement/mapping.json",
+        "model_dir": "formal/worker-refinement",
+        "model_file": "formal/worker-refinement/WorkerRefinement.tla",
+        "toolchain_manifest": "formal/durable-jobs/toolchain.json",
         "output_dir": "target/verification/worker-refinement",
         "config_order": (
             "progress.cfg", "contention.cfg", "control-lock-cycle.cfg",
@@ -973,7 +980,7 @@ def worker_correspondence_inputs(
         return ["worker-refinement mapping needs a path and SHA for correspondence.json"]
     relative = reference.get("path")
     expected_file_hash = reference.get("sha256")
-    required_path = "verification/worker-refinement/correspondence.json"
+    required_path = "formal/worker-refinement/correspondence.json"
     if relative != required_path:
         drift.append(f"correspondence path must be the reviewed package file: {required_path}")
         relative = required_path
@@ -1455,7 +1462,7 @@ def source_git_identity(mapping: dict[str, Any], package: str = "durable-jobs") 
     dirty_paths = sorted(tracked_changes | untracked)
     mapping_path = spec["mapping"]
     model_dir = spec["model_dir"]
-    governed = {mapping_path, "verification/durable-jobs/toolchain.json", "scripts/bootstrap-formal-toolchain", "scripts/check-formal"}
+    governed = {mapping_path, "formal/durable-jobs/toolchain.json", "scripts/bootstrap-formal-toolchain", "scripts/check-formal"}
     if package == "durable-jobs":
         governed.update({
             "tests/operations/test_formal_runner.py",
@@ -1497,6 +1504,14 @@ def source_git_identity(mapping: dict[str, Any], package: str = "durable-jobs") 
         "governed_dirty_paths": governed_dirty,
         "governed_dirty_sha256": dirty_hashes,
     }
+
+
+def summary(problems: list[str], shown: int = 5) -> str:
+    """The first problems on one bounded line, and how many it leaves out."""
+    parts = [" ".join(problem.split())[:300] for problem in problems[:shown]]
+    if len(problems) > shown:
+        parts.append(f"and {len(problems) - shown} more")
+    return "; ".join(parts)
 
 
 def mapping_check(base: str | None, package: str = "durable-jobs") -> int:
@@ -1557,8 +1572,12 @@ def mapping_check(base: str | None, package: str = "durable-jobs") -> int:
         "input_sha256": hashes,
         "mapping_sha256": sha256(mapping_path),
     }
-    print(json.dumps(result, sort_keys=True))
-    return 0 if not drift else 1
+    print(json.dumps(result, sort_keys=True), flush=True)
+    if drift:
+        # The lanes send the JSON to a file, so the refusal is said here too.
+        print(f"check-formal: {package} mapping refused: {len(drift)} problem(s): {summary(drift)}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _write_json(path: Path, value: dict[str, Any]) -> None:
@@ -1922,6 +1941,15 @@ def config_timeout(mode: str, name: str, configured: int, remaining: float | Non
     return float(profile_limit if remaining is None else min(profile_limit, max(0.01, remaining)))
 
 
+def heap_policy(mode: str) -> dict[str, Any]:
+    limit = SMOKE_HEAP_BYTES if mode == "smoke" else MAX_HEAP_BYTES
+    return {
+        "heap_bytes": limit,
+        "heap_arg": f"-Xmx{limit // (1024 * 1024)}m",
+        "heap_scope": "Java heap; process RSS may exceed this bound",
+    }
+
+
 def run(args: argparse.Namespace) -> int:
     package = args.package
     spec = package_spec(package)
@@ -1952,9 +1980,7 @@ def run(args: argparse.Namespace) -> int:
         "source_git": source_git,
         "input_sha256": input_hashes,
         "resource_policy": {
-            "heap_bytes": MAX_HEAP_BYTES,
-            "heap_arg": "-Xmx4g",
-            "heap_scope": "Java heap; process RSS may exceed this bound",
+            **heap_policy(args.mode),
             "wall_timeout_seconds": {
                 name: mapping["configs"][name]["timeout_seconds"] for name in selected
             },

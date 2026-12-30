@@ -410,12 +410,41 @@ def mapped_rows() -> list[tuple[str, str, dict[str, str]]]:
     """Every pinned source row of the three packages: (package, file, row)."""
     rows = []
     for package in ("durable-jobs", "operation-progress"):
-        mapping = json.loads((ROOT / f"verification/{package}/mapping.json").read_text(encoding="utf-8"))
+        mapping = json.loads((ROOT / f"formal/{package}/mapping.json").read_text(encoding="utf-8"))
         rows += [(package, entry["source"], entry) for entry in mapping["source_mapping"]["tables"]]
-    correspondence = json.loads((ROOT / "verification/worker-refinement/correspondence.json").read_text(encoding="utf-8"))
+    correspondence = json.loads((ROOT / "formal/worker-refinement/correspondence.json").read_text(encoding="utf-8"))
     rows += [("worker-refinement", entry["source"]["file"], entry["source"]) for entry in correspondence["actions"]]
     rows += [("worker-refinement", entry["file"], entry) for entry in correspondence["dependencies"]]
     return rows
+
+
+class MappingRefusalTests(unittest.TestCase):
+    """The lanes send `check-mapping`'s JSON to a file, so a refusal is also said on stderr."""
+
+    def check(self, drift: list[str]) -> tuple[int, dict, str]:
+        output, errors = io.StringIO(), io.StringIO()
+        with (mock.patch.object(formal, "mapping_inputs", return_value=(drift, {})),
+              mock.patch.object(formal, "changed_paths", return_value=[]),
+              contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
+            status = formal.mapping_check(None, "operation-progress")
+        return status, json.loads(output.getvalue()), errors.getvalue()
+
+    def test_a_refusal_names_its_reason_on_stderr(self):
+        reason = "authority source drift requires review: a.rs :: fn b (table 1)"
+        status, result, errors = self.check([reason])
+        self.assertEqual((status, result["source_drift"]), (1, [reason]))
+        self.assertEqual(errors, f"check-formal: operation-progress mapping refused: 1 problem(s): {reason}\n")
+
+    def test_a_long_refusal_stays_on_one_bounded_line(self):
+        status, result, errors = self.check([f"row {n}\n" + "x" * 900 for n in range(8)])
+        self.assertEqual((status, len(result["source_drift"])), (1, 8))
+        self.assertEqual(errors.count("\n"), 1)
+        self.assertLess(len(errors), 1700)
+        self.assertTrue(errors.endswith("; and 3 more\n"), errors[-40:])
+
+    def test_a_reviewed_mapping_says_nothing_on_stderr(self):
+        status, _result, errors = self.check([])
+        self.assertEqual((status, errors), (0, ""))
 
 
 class ReviewedEscapeTests(unittest.TestCase):
@@ -429,16 +458,16 @@ class ReviewedEscapeTests(unittest.TestCase):
 
     ESCAPES = (
         # A `let lease = match …` block pin left the publisher after it unpinned.
-        ("durable-jobs", "crates/plurxd/src/state.rs", "fn genre_backfill_pass"),
-        ("durable-jobs", "crates/plurxd/src/state.rs", "fn artwork_retry_pass"),
-        ("worker-refinement", "crates/plurxd/src/background_jobs.rs", "fn start"),
+        ("durable-jobs", "crates/plurxd-app/src/job_manager.rs", "fn genre_backfill_pass"),
+        ("durable-jobs", "crates/plurxd-app/src/job_manager.rs", "fn artwork_retry_pass"),
+        ("worker-refinement", "crates/plurxd-admission/src/background_jobs.rs", "fn start"),
         # The claim lives in a same-file function or constant the pinned item reads.
         ("operation-progress", "crates/plurx-core/src/cluster/membership.rs", "fn decide_cluster_job_authority"),
         ("operation-progress", "crates/plurx-core/src/cluster/membership.rs", "fn local_node_is_committed_voter"),
-        ("operation-progress", "crates/plurxd/src/job_lease.rs", "const RELEASE_ATTEMPTS"),
-        ("operation-progress", "crates/plurxd/src/job_lease.rs", "const RELEASE_RETRY_DELAY"),
-        ("worker-refinement", "crates/plurxd/src/job_lease.rs", "const RELEASE_ATTEMPTS"),
-        ("operation-progress", "crates/plurxd/src/job_lease.rs", "fn lease_time_remaining"),
+        ("operation-progress", "crates/plurxd-base/src/job_lease.rs", "const RELEASE_ATTEMPTS"),
+        ("operation-progress", "crates/plurxd-base/src/job_lease.rs", "const RELEASE_RETRY_DELAY"),
+        ("worker-refinement", "crates/plurxd-base/src/job_lease.rs", "const RELEASE_ATTEMPTS"),
+        ("operation-progress", "crates/plurxd-base/src/job_lease.rs", "fn lease_time_remaining"),
         ("operation-progress", "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs", "fn publish_then_send"),
         ("operation-progress", "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs", "fn is_exact_source_layout_guard"),
         ("operation-progress", "vendor/hiqlite/src/store/state_machine/sqlite/writer.rs", "fn source_layout_rollback_result"),
@@ -448,11 +477,11 @@ class ReviewedEscapeTests(unittest.TestCase):
         ("durable-jobs", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn publication_row_id"),
         ("durable-jobs", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn lease_i64"),
         ("operation-progress", "crates/plurx-core/src/store/hiqlite_publication.rs", "fn fence_rejected"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn claim_with_resolution"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn library_candidates"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn settle"),
-        ("operation-progress", "crates/plurxd/src/background_jobs.rs", "fn unix_ms"),
-        ("worker-refinement", "crates/plurxd/src/background_jobs.rs", "fn claim_with_resolution"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn claim_with_resolution"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn library_candidates"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn settle"),
+        ("operation-progress", "crates/plurxd-admission/src/background_jobs.rs", "fn unix_ms"),
+        ("worker-refinement", "crates/plurxd-admission/src/background_jobs.rs", "fn claim_with_resolution"),
         # `may_execute_job` is a provided method of the authority trait.
         ("operation-progress", "crates/plurx-core/src/cluster/coordination.rs", "trait ClusterJobAuthority"),
         ("worker-refinement", "crates/plurx-core/src/cluster/coordination.rs", "trait ClusterJobAuthority"),
@@ -470,7 +499,7 @@ class ReviewedEscapeTests(unittest.TestCase):
         ("durable-jobs", "crates/plurx-core/src/store/background_jobs.rs", "macro_rules! claim_source_holders"),
         ("durable-jobs", "crates/plurx-core/src/store/background_jobs.rs", "macro_rules! claim_maintenance_reader"),
         # Fixtures the conformance tests stand on.
-        ("worker-refinement", "crates/plurxd/src/library_work.rs", "fn spawn_worker"),
+        ("worker-refinement", "crates/plurxd-app/src/library_work.rs", "fn spawn_worker"),
         ("worker-refinement", "crates/plurx-core/tests/store_contract/formal_publication.rs", "fn enqueue_and_claim_library_work"),
     )
 
@@ -545,7 +574,7 @@ class ItemPinMappingTests(unittest.TestCase):
     def test_item_pins_reports_stale_pins_and_writes_only_on_request(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            mapping_path = root / "verification/operation-progress/mapping.json"
+            mapping_path = root / "formal/operation-progress/mapping.json"
             mapping_path.parent.mkdir(parents=True)
             (root / SOURCE).parent.mkdir(parents=True)
             (root / SOURCE).write_text(WRITER, encoding="utf-8")

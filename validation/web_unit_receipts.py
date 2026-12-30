@@ -14,16 +14,18 @@ import re
 import subprocess
 import zipfile
 
-from validation import mirror_guard
+from validation import mirror_guard, recipe_pins
 from validation.main_preflight_adoption import (
-    UNADOPTABLE, api_context, bind_event, commit_available, git, journal_key,
+    UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, journal_key,
     reason, terminal_status,
 )
 from validation.python_unit_receipts import IntegrityError, atomic_json, bounded_json, positive, require
 
 WORKFLOW = '.github/workflows/main-fast-lane.yml'
 JOB = 'fast web syntax gate'
-RUNS_ON = ['self-hosted', 'Linux', 'X64', 'lab', 'general']
+# The origin job's runs_on as Forgejo's jobs API reports it: web_compile runs on the
+# light label class, in a one-job VM, and takes its tsc from the CI image's npm cache.
+RUNS_ON = ['ci-fleet-plurx-light-v1']
 COMMANDS = {
     'jsconfig-generated': ['node', 'tests/web/jsconfig-generated.test.js'],
     'player-typedef': ['node', 'tests/web/player-typedef.test.js'],
@@ -31,16 +33,21 @@ COMMANDS = {
 }
 LEGACY_JOB_SHA256 = '438b7d51e99d364e7f7ba1c2ea287d1872b9f18d2b0732d1e9eba04a7071f793'
 WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa8722194f3'
-# Reviewed Main ff74993e3 requested-lane producer. The full shared-workflow
+# Reviewed Main ff74993e3 requested-lane producer, waiting on the structural
+# gate instead of preflight; its steps are unchanged. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
-CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
-# The merged inventory includes the unified AI subtitles tests.
-# This inventory also runs the pending-enhancement chip test in web-unit-check.
-# PR #2145 adds three Rust tests to the separate cluster-wal-check recipe.
-MAKEFILE_SHA256 = 'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a'
+# #2779 moved it to the ci-fleet-plurx-light-v1 class, where it could not install tsc.
+# It is back on `general` with its earlier runs-on and options; the only other
+# difference from 38a5236165d8 is a comment. Steps unchanged. Then the CI image pin
+# moved (2026-12-23); passes from the earlier image are not reused. That image carries
+# tsc, so the job is back on the light class: only runs-on, the swap option and a
+# comment changed. Passes from `general` runners are not reused. Then its container went
+# from 7 to 4 GiB; steps unchanged, and passes from the 7 GiB container are not reused.
+CURRENT_JOB_SHA256 = '6ddc159a3bac3a706a0006a90d7719fb6cccd3a2183ffc28fe78f51e67054913'
+# `make web-unit-check` is pinned by recipe, not by file: validation/recipe_pins.py.
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
-# arbitrary older wrapper or a pass under the former Makefile inventory.
+# arbitrary older wrapper. The Makefile is a compared input, so its bytes match.
 PREDECESSOR_WRAPPER_BLOB = '639abdf4787d1a505743862752d9e1a1f744a466'
 PREDECESSOR_WRAPPER_SHA256 = 'cd9107838332418a6e2e8530a253bda30a2e9f81e4584e537c6c7a30faf5bb76'
 MAX_CANDIDATES = 16
@@ -75,12 +82,16 @@ def job_block(workflow, name):
 
 
 def producer(commit, current):
-    old = mirror_guard.strip(git('show', commit + ':' + WORKFLOW))
-    now = mirror_guard.strip(git('show', current + ':' + WORKFLOW))
+    old = mirror_guard.strip(read_workflow(commit, WORKFLOW, git))
+    now = mirror_guard.strip(read_workflow(current, WORKFLOW, git))
     block = job_block(old, 'web_compile')
     digest = hashlib.sha256(block.encode()).hexdigest()
+    own = hashlib.sha256(recipe_pins.without_next_comment(block).encode()).hexdigest()
+    if own == CURRENT_JOB_SHA256:
+        digest = own
     require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, CURRENT_JOB_SHA256), 'Unknown web command producer')
-    require(hashlib.sha256(job_block(now, 'web_compile').encode()).hexdigest() == CURRENT_JOB_SHA256,
+    current_block = recipe_pins.without_next_comment(job_block(now, 'web_compile'))
+    require(hashlib.sha256(current_block.encode()).hexdigest() == CURRENT_JOB_SHA256,
             'Current web command environment/control flow changed')
     # Global env, defaults, permissions and the other producer jobs cannot
     # drift unnoticed while the workflow file is outside the unit closure.
@@ -110,7 +121,8 @@ def source_inputs(commit):
         mode, kind, oid = header.split()
         require(mode in ('100644', '100755') and kind == 'blob',
                 'Web source tree contains a symlink/submodule: ' + path)
-        if path in EXEMPT or path.startswith(('clients/apple/UITests/', 'tests/client-fixes.d/')):
+        if path in EXEMPT or path.startswith(
+                ('clients/apple/UITests/', 'tests/client-fixes.d/', recipe_pins.DIRECTORY + '/')):
             continue
         files[path] = (mode, kind, oid)
     return files
@@ -131,9 +143,9 @@ def unchanged_inputs(commit, current):
         require(pair == TRANSITIONS[path], 'Unreviewed web input transition: ' + path)
         transitions.append(path)
     for source in (commit, current):
-        require(hashlib.sha256(subprocess.check_output(
-            ['git', 'show', source + ':Makefile'], timeout=10)).hexdigest() == MAKEFILE_SHA256,
-            'Unknown web command inventory')
+        recipe_pins.require_reviewed_makefile(
+            subprocess.check_output(['git', 'show', source + ':Makefile'], timeout=10),
+            recipe_pins.WEB_RULES, 'Unknown web command inventory')
     def digest(files):
         return hashlib.sha256(json.dumps(sorted(files.items())).encode()).hexdigest()
     return {'original_input_digest': digest(old), 'current_input_digest': digest(now),

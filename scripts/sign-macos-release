@@ -11,6 +11,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -19,6 +20,7 @@ def package_tool():
     loader = importlib.machinery.SourceFileLoader("macos_release_package", str(Path(__file__).with_name("package-macos")))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 
@@ -66,7 +68,8 @@ def sign_package(package, identity, team_id, key, key_id, issuer):
     references = list(originals[manifest_paths[0]]["binaries"])
     references += list(originals[manifest_paths[0]].get("font_tools", {}).get("binaries", {}))
     references += list(originals[manifest_paths[2]]["artifacts"])
-    references += ["subtitle-engine/" + facts["filename"] for facts in originals[manifest_paths[1]].get("cpu_variants", {}).values()]
+    references += ["subtitle-engine/" + facts["filename"] for table in ["cpu_variants", "gpu_variants"]
+                   for facts in originals[manifest_paths[1]].get(table, {}).values()]
     for name in references:
         if (not isinstance(name, str) or Path(name).is_absolute()
                 or any(part in ["", ".", ".."] for part in name.split("/"))
@@ -116,7 +119,9 @@ def sign_package(package, identity, team_id, key, key_id, issuer):
     write_json(package / manifest_paths[0], native)
     engine_path = package / manifest_paths[1]
     engine = json.loads(engine_path.read_bytes())
-    for filename, facts in [("whisper-cli", engine)] + [(facts["filename"], facts) for facts in engine.get("cpu_variants", {}).values()]:
+    executables = [("whisper-cli", engine)] + [(facts["filename"], facts) for table in ["cpu_variants", "gpu_variants"]
+                                               for facts in engine.get(table, {}).values()]
+    for filename, facts in executables:
         image = engine_path.parent / filename
         facts.update(binary_sha256=digest(image), binary_bytes=image.stat().st_size)
     write_json(engine_path, engine)

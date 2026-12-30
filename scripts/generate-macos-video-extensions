@@ -6,10 +6,12 @@ Requires explicit Jellyfin programs and initial corpus. Never called by daemon.
 import argparse
 import hashlib
 import importlib.machinery
+import importlib.util
 import json
 from pathlib import Path
 import struct
 import subprocess
+import sys
 
 
 def run(argv):
@@ -70,8 +72,10 @@ def main():
         parser.error("explicit absolute programs required")
     args.output.mkdir(parents=True, exist_ok=False)
     initial = json.loads((args.initial / "manifest.json").read_text())
-    hlg_helper = importlib.machinery.SourceFileLoader(
-        "mac_smoke_hlg", str(args.hlg_helper)).load_module()
+    loader = importlib.machinery.SourceFileLoader("mac_smoke_hlg", str(args.hlg_helper))
+    hlg_helper = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[hlg_helper.__name__] = hlg_helper
+    loader.exec_module(hlg_helper)
     records = []
     prefix = [args.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     for name, data in [("burn.ass", ASS.encode()), ("cue.sup", pgs_cue())]:

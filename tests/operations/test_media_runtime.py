@@ -18,9 +18,11 @@ loader.exec_module(media_runtime)
 
 OLD = "sha256:" + "1" * 64
 NEW = "sha256:" + "2" * 64
+ENGINE_RECIPE = "5" * 64
 SOURCE = (
     "# syntax=docker/dockerfile:1\n"
     "ARG PLURX_MEDIA_RUNTIME_REPOSITORY=ghcr.io/pjunod/cinema-media-runtime\n"
+    f"# subtitle-engine-recipe-sha256: {ENGINE_RECIPE}\n"
     f"FROM ${{PLURX_MEDIA_RUNTIME_REPOSITORY}}@{OLD} AS runtime-assets\n"
     "FROM runtime-assets AS runtime\n"
     f'ARG PLURX_MEDIA_RUNTIME_DIGEST="{OLD}"\n'
@@ -64,6 +66,29 @@ def index(*architectures):
 
 
 class MediaRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        # Fixture Dockerfiles sit alone in a scratch directory, with no recipe.
+        recipe = patch.object(media_runtime, "subtitle_engine_recipe", return_value=ENGINE_RECIPE)
+        self.engine_recipe = recipe.start()
+        self.addCleanup(recipe.stop)
+
+    def test_runtime_pin_records_the_speech_engine_recipe_of_its_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dockerfile = Path(directory) / "Dockerfile"
+            dockerfile.write_text(SOURCE)
+            self.engine_recipe.return_value = "6" * 64
+            image = "registry.example/noirr/plurx-media-runtime@" + NEW
+            with patch.object(media_runtime, "run", return_value=index("amd64", "arm64")), patch.object(media_runtime, "verify_public_image"):
+                media_runtime.pin_image(image, dockerfile)
+            self.engine_recipe.assert_called_once_with(dockerfile.resolve().parent)
+            self.assertEqual(dockerfile.read_text(), SOURCE.replace(OLD, NEW).replace(ENGINE_RECIPE, "6" * 64))
+            # The image already pinned was not built from a recipe changed since.
+            dockerfile.write_text(SOURCE)
+            with patch.object(media_runtime, "run", return_value=index("amd64", "arm64")), patch.object(media_runtime, "verify_public_image"):
+                with self.assertRaisesRegex(ValueError, "recipe changed"):
+                    media_runtime.pin_image("registry.example/noirr/plurx-media-runtime@" + OLD, dockerfile)
+            self.assertEqual(dockerfile.read_text(), SOURCE)
+
     def test_pin_verifies_index_and_updates_only_digest_and_identity(self):
         with tempfile.TemporaryDirectory() as directory:
             dockerfile = Path(directory) / "Dockerfile"
@@ -182,12 +207,12 @@ class MediaRuntimeTests(unittest.TestCase):
                 self.assertEqual(dockerfile.read_text(), source)
 
     def test_publication_workflow_is_manual_and_pins_published_native_platforms(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("\n  push:", workflow)
         self.assertNotIn("\n  pull_request:", workflow)
         self.assertIn('"release-arm64"', workflow)
-        self.assertIn("file: Dockerfile.media-runtime", workflow)
+        self.assertIn("file: docker/Dockerfile.media-runtime", workflow)
         self.assertIn("scripts/media-runtime pin", workflow)
         self.assertIn("needs: platform", workflow)
         self.assertIn("media-runtime-candidate", workflow)
@@ -201,7 +226,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertNotIn("imagetools", workflow)
 
     def test_maintenance_workflow_builds_audited_amd64_by_default(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("audited_amd64:", workflow)
         self.assertIn("default: true", workflow)
         self.assertEqual(workflow.count("if: matrix.arch == 'amd64' && inputs.audited_amd64"), 2)
@@ -215,10 +240,10 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertIn("Audited-amd64: %s", workflow)
         # The standalone exporter, the final builder and the DV build
         # dependencies all use the maintenance recipe.
-        self.assertEqual(workflow.count("file: Dockerfile.media-runtime"), 3)
+        self.assertEqual(workflow.count("file: docker/Dockerfile.media-runtime"), 3)
 
     def test_maintenance_workflow_publishes_dependencies_and_qualifies_the_application_bundle(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("target: dv-processing-dependencies", workflow)
         # The helper bundle is never built by the maintenance recipe: the
         # application Dockerfile builds it against both candidates.
@@ -372,7 +397,7 @@ class MediaRuntimeTests(unittest.TestCase):
 
     def test_bundle_builder_and_plurxd_digest_the_same_renderer_inputs(self):
         inputs = bundle_manifest().INPUTS
-        runtime = (ROOT / "crates/plurxd/src/dv_tools.rs").read_text()
+        runtime = (ROOT / "crates/plurxd-media-core/src/dv_tools.rs").read_text()
         body = runtime.split("fn renderer_source_identity()", 1)[1].split("\n}\n", 1)[0]
         names = re.findall(r'\(\s*"([^"]+)",\s*include_bytes!\("\.\./\.\./\.\./tools/dv_processing/([^"]+)"\),?\s*\)', body)
         self.assertEqual([name for name, _ in names], sorted(inputs))
@@ -422,8 +447,18 @@ class MediaRuntimeTests(unittest.TestCase):
             (root / "tools/dv_processing/second.patch").write_text("another patch")
             added = media_runtime.dv_dependency_inputs(root)
             self.assertNotEqual(before, added)
-            (root / "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock").write_text("moved pin")
-            self.assertNotEqual(added, media_runtime.dv_dependency_inputs(root))
+            (root / "tools/dv_processing/dovi_tool.Cargo.lock").write_text("moved pin")
+            moved = media_runtime.dv_dependency_inputs(root)
+            self.assertNotEqual(added, moved)
+            # Every file of a vendored parser crate counts, nested ones included,
+            # but Markdown, which is documentation.
+            nested = root / "vendor/dolby_vision/src/rpu/extension_metadata/mod.rs"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("patched")
+            patched = media_runtime.dv_dependency_inputs(root)
+            self.assertNotEqual(moved, patched)
+            (root / "vendor/dolby_vision/PLURX-PATCH.md").write_text("notes")
+            self.assertEqual(patched, media_runtime.dv_dependency_inputs(root))
             (root / "tools/dv_processing/build-requirements.txt").unlink()
             with self.assertRaisesRegex(ValueError, "is missing"):
                 media_runtime.dv_dependency_inputs(root)

@@ -2,6 +2,8 @@
 //! timer/recovery daemon. The existing supervisor decides when to retry holds.
 use super::*;
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::sync::{mpsc, Mutex};
 use tokio::sync::oneshot;
 
@@ -9,7 +11,7 @@ use tokio::sync::oneshot;
 mod tests;
 
 #[cfg(all(target_os = "linux", test))]
-mod fixtures;
+pub(crate) mod fixtures;
 
 const MAX_OWNED_OPERATIONS: usize = 2048;
 
@@ -48,6 +50,9 @@ pub struct CustodyJournal {
     sender: mpsc::SyncSender<Work>,
     book: Arc<Mutex<Book>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    // Shared with the worker's storage, which reads it inside each prepare.
+    #[cfg(target_os = "linux")]
+    live_extinct_copies: LiveExtinctCopies,
     #[cfg(target_os = "linux")]
     recovery_candidates: Mutex<
         Vec<(
@@ -55,6 +60,21 @@ pub struct CustodyJournal {
             recovery::PositivePreviousOwnerExit,
         )>,
     >,
+    // Read-only evidence. This index cannot authorize scratch deletion or
+    // refund and is rebuilt from the original identities on each open.
+    #[cfg(target_os = "linux")]
+    extinct_copy_output_paths: BTreeMap<Uuid, PathBuf>,
+    #[cfg(target_os = "linux")]
+    extinct_copy_admission_paths: BTreeMap<Uuid, PathBuf>,
+    /// Earlier daemon instances whose every process is proven to have ended.
+    #[cfg(target_os = "linux")]
+    exited_instances: BTreeSet<Uuid>,
+    /// Unsettled obligations of those instances that were only processes,
+    /// descriptors and memory, and therefore hold nothing any more.
+    #[cfg(target_os = "linux")]
+    ended_obligations: BTreeSet<Uuid>,
+    #[cfg(target_os = "linux")]
+    rebooted_producers: BTreeSet<Uuid>,
     #[cfg(target_os = "linux")]
     recovery_candidates_r: Mutex<
         Vec<(
@@ -95,6 +115,12 @@ fn obligations(command: &Command) -> Vec<Uuid> {
     match command {
         #[cfg(target_os = "linux")]
         Command::ClosePreviousDirect { claim, .. } => vec![claim.obligation],
+        #[cfg(target_os = "linux")]
+        Command::ClosePreviousPlanning { claim, .. } => vec![claim.obligation],
+        #[cfg(target_os = "linux")]
+        Command::ClosePreviousBootEndedS { claim, .. } => vec![claim.obligation],
+        #[cfg(target_os = "linux")]
+        Command::ClosePreviousRollingCopyReaders { claim, .. } => vec![claim.obligation],
         #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, .. } => vec![proof.obligation_id()],
         #[cfg(target_os = "linux")]
@@ -137,6 +163,12 @@ impl CustodyJournal {
         })
     }
 
+    /// The next operation this worker runs gets one uncertain COMMIT.
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) fn fail_next_commit_for_test(&self, fault: fixtures::CommitFault) {
+        fixtures::fail_next_commit(self.journal_id, fault);
+    }
+
     /// Blocking startup only. Keep the returned reconstruction authoritative and
     /// cleanup-only until main installs every charge/latch/protected path.
     pub fn open(options: OpenOptions) -> Result<(Self, RecoverySnapshot), CustodyError> {
@@ -157,6 +189,21 @@ impl CustodyJournal {
         // original rows before restoring any current runtime accounting.
         #[cfg(target_os = "linux")]
         let snapshot = direct_exit::close_previous(&mut storage, &options, snapshot)?;
+        // A fixed planning graph lived entirely in its daemon's process graph.
+        // Close it only when that daemon was a PID namespace init and a later
+        // same-boot init proved the namespace destroyed (planning_exit.rs).
+        #[cfg(target_os = "linux")]
+        let snapshot = planning_exit::close_previous(&mut storage, &options, snapshot)?;
+        // Retained S output from an earlier kernel boot: the reboot ended its
+        // producers; identify it by inode and dispose (reboot_exit.rs).
+        #[cfg(target_os = "linux")]
+        let snapshot = reboot_exit::close_previous(&mut storage, &options, snapshot)?;
+        #[cfg(target_os = "linux")]
+        let snapshot = rolling_copy_reader_exit::close_previous(&mut storage, &options, snapshot)?;
+        // An encode or rolling copy whose container ended: remove its output
+        // and settle it (container_exit.rs).
+        #[cfg(target_os = "linux")]
+        let snapshot = container_exit::close_previous(&mut storage, &options, snapshot)?;
         #[cfg(target_os = "linux")]
         let recovery_candidates = snapshot
             .retained_assets
@@ -187,11 +234,45 @@ impl CustodyJournal {
         #[cfg(target_os = "linux")]
         let mut recovery_candidates_r = Vec::new();
         #[cfg(target_os = "linux")]
+        let (mut extinct_copy_output_paths, mut extinct_namespaces) =
+            (BTreeMap::new(), BTreeMap::new());
+        #[cfg(target_os = "linux")]
+        let mut extinct_copy_admission_paths = BTreeMap::new();
+        #[cfg(target_os = "linux")]
         for record in &snapshot.obligations {
             if !matches!(
                 record.phase,
                 Phase::AcquisitionPossible | Phase::Sealed | Phase::UnknownHeld
             ) {
+                continue;
+            }
+            // The historical PID1 witness can remain useful when the
+            // current container gets a different PID namespace token.
+            if let Some(path) = recovery::rolling_copy_quarantine_path(record, &snapshot) {
+                let extinct = *extinct_namespaces
+                    .entry(record.owner_id)
+                    .or_insert_with(|| {
+                        recovery::prove_previous_namespace_extinction(
+                            &options,
+                            &storage.connection,
+                            &snapshot,
+                            record.owner_id,
+                        )
+                        .is_ok()
+                    });
+                if extinct {
+                    extinct_copy_output_paths.insert(record.obligation_id, path.to_owned());
+                }
+            }
+            if let Some(path) =
+                transaction::scratch::bootstrap::extinct_rolling_copy_admission_path(
+                    &storage.connection,
+                    record.obligation_id,
+                )?
+            {
+                extinct_copy_admission_paths.insert(record.obligation_id, path);
+                // A projected ledger entry cannot also become a native
+                // adopted producer whose exact original vector will refund.
                 continue;
             }
             let previous_holder = snapshot
@@ -219,7 +300,7 @@ impl CustodyJournal {
             let Ok(root_exit) = recovery::prove_previous_fixed_root_exit(
                 &options,
                 &snapshot,
-                &daemon_exit,
+                recovery::PreviousInstanceEnd::SameNamespaceExit(Box::new(daemon_exit)),
                 previous_holder_exit,
                 record.obligation_id,
             ) else {
@@ -241,6 +322,26 @@ impl CustodyJournal {
             })?;
             recovery_candidates_r.push((claim, root_exit));
         }
+        // An unreadable history proves nothing: what it names stays held.
+        #[cfg(target_os = "linux")]
+        let exited_instances =
+            recovery::exited_previous_instances(&options, &storage.connection).unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let ended_obligations =
+            ended_processes::select(&snapshot, &options.owner, &exited_instances);
+        #[cfg(target_os = "linux")]
+        let rebooted_producers = ended_processes::rebooted_producers(
+            &snapshot,
+            &options.owner,
+            &exited_instances,
+            &ended_obligations,
+        );
+        // The ledger counts a producer for none of these, so a prepare must
+        // not either.
+        #[cfg(target_os = "linux")]
+        {
+            storage.ended_obligations = &ended_obligations | &rebooted_producers;
+        }
         #[cfg(not(target_os = "linux"))]
         transaction::register_owner(&mut storage.connection, &options.owner)?;
         storage.verify()?;
@@ -251,6 +352,8 @@ impl CustodyJournal {
             operations: BTreeMap::new(),
         }));
         let worker_book = book.clone();
+        #[cfg(target_os = "linux")]
+        let live_extinct_copies = storage.live_extinct_copies.clone();
         let daemon_lock = options.daemon_lock.0;
         let worker = std::thread::Builder::new()
             .name("resource-custody".into())
@@ -258,6 +361,8 @@ impl CustodyJournal {
                 // Lock lifetime includes every admitted queue operation and proof.
                 let _daemon_lock = daemon_lock;
                 while let Ok(work) = receiver.recv() {
+                    #[cfg(all(target_os = "linux", test))]
+                    fixtures::before_run(&mut storage);
                     let result = run(&mut storage, owner_id, &worker_book, &work.operation);
                     // Exact fixture-only delayed acknowledgment, after actual
                     // COMMIT/result storage and after every run() guard drops.
@@ -274,7 +379,19 @@ impl CustodyJournal {
                 book,
                 worker: Some(worker),
                 #[cfg(target_os = "linux")]
+                live_extinct_copies,
+                #[cfg(target_os = "linux")]
                 recovery_candidates: Mutex::new(recovery_candidates),
+                #[cfg(target_os = "linux")]
+                extinct_copy_output_paths,
+                #[cfg(target_os = "linux")]
+                extinct_copy_admission_paths,
+                #[cfg(target_os = "linux")]
+                exited_instances,
+                #[cfg(target_os = "linux")]
+                ended_obligations,
+                #[cfg(target_os = "linux")]
+                rebooted_producers,
                 #[cfg(target_os = "linux")]
                 recovery_candidates_r: Mutex::new(recovery_candidates_r),
             },
@@ -293,6 +410,55 @@ impl CustodyJournal {
             .map(|mut candidates| std::mem::take(&mut *candidates))
             .unwrap_or_default()
     }
+    /// Record that this obligation's rolling-copy process tree is extinct, for
+    /// admission only: the row keeps full R, and nothing settles or refunds.
+    /// The caller must hold the proof `joined_copy_extinct` establishes, and
+    /// must record it BEFORE the ledger stops counting the copy, so a producer
+    /// the ledger admits always finds the same fact here. `false` means it was
+    /// not recorded, and the ledger must keep counting the copy.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_live_extinct_copy(&self, handle: &ObligationHandle) -> bool {
+        handle.journal_id == self.journal_id
+            && handle.owner_id == self.owner_id
+            && self.live_extinct_copies.record(handle.obligation_id)
+    }
+
+    /// Whether every process of this earlier daemon instance has ended.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn previous_instance_exited(&self, instance: Uuid) -> bool {
+        self.exited_instances.contains(&instance)
+    }
+    /// Recovered obligations that hold nothing any more, although the journal
+    /// keeps them unsettled. See `ended_processes`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ended_obligations(&self) -> &BTreeSet<Uuid> {
+        &self.ended_obligations
+    }
+    /// Recovered producers without a process, because the host has rebooted.
+    /// Their files stay charged. See `ended_processes`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rebooted_producers(&self) -> &BTreeSet<Uuid> {
+        &self.rebooted_producers
+    }
+    /// Stand in for the reconstruction of one extinct rolling-copy graph.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn quarantine_extinct_copy_for_test(&mut self, obligation: Uuid, path: PathBuf) {
+        self.extinct_copy_output_paths.insert(obligation, path);
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn extinct_copy_output_path(&self, obligation: Uuid) -> Option<&std::path::Path> {
+        self.extinct_copy_output_paths
+            .get(&obligation)
+            .map(PathBuf::as_path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn extinct_copy_admission_path(&self, obligation: Uuid) -> Option<&std::path::Path> {
+        self.extinct_copy_admission_paths
+            .get(&obligation)
+            .map(PathBuf::as_path)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn take_recovery_candidates_r(
         &self,
@@ -570,7 +736,11 @@ impl CustodyJournal {
                     unreachable!("change constructs only a transition")
                 }
                 #[cfg(target_os = "linux")]
-                Command::RecoverActiveR { .. } | Command::ClosePreviousDirect { .. } => {
+                Command::RecoverActiveR { .. }
+                | Command::ClosePreviousDirect { .. }
+                | Command::ClosePreviousPlanning { .. }
+                | Command::ClosePreviousBootEndedS { .. }
+                | Command::ClosePreviousRollingCopyReaders { .. } => {
                     unreachable!("change constructs only a transition")
                 }
             },
@@ -773,6 +943,30 @@ impl CustodyJournal {
             });
         }
         Ok(PendingOperation { id, receiver })
+    }
+    /// Prepares whose COMMIT outcome is unknown. Each refuses every later
+    /// prepare and arm until `retry` resolves the same command, so finding one
+    /// must not depend on its caller. An operation still running is not one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn uncertain_prepares(&self) -> Vec<Uuid> {
+        let Ok(book) = self.book.lock() else {
+            return Vec::new();
+        };
+        book.operations
+            .iter()
+            .filter(|(_, owned)| {
+                owned.try_lock().is_ok_and(|operation| {
+                    !operation.queued
+                        && matches!(&operation.result, Some(Err(error))
+                            if error.certainty == CommitCertainty::Unknown)
+                        && matches!(
+                            operation.operation.command,
+                            Command::Prepare { .. } | Command::PrepareTyped { .. }
+                        )
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect()
     }
     /// Main may forget a completed non-settlement command, including a definitive
     /// failure with no possible commit. Unknown results must retain exact retry.
@@ -1052,13 +1246,23 @@ fn run(
         }
     }
     let result = transaction::execute(storage, &operation.operation, owner).map_err(|mut e| {
-        if prior_unknown || e.kind == ErrorKind::Storage {
-            e.certainty = CommitCertainty::Unknown;
-        } else if e.certainty == CommitCertainty::NotStarted {
-            e.certainty = CommitCertainty::RolledBack;
+        // A failure before COMMIT stored nothing, storage errors included. It
+        // leaves an EARLIER uncertain COMMIT of this same operation uncertain
+        // unless the transaction itself read that the operation is absent.
+        if e.certainty == CommitCertainty::NotStarted {
+            e.certainty = if prior_unknown {
+                CommitCertainty::Unknown
+            } else {
+                CommitCertainty::RolledBack
+            };
         }
         e.bind(operation.operation.id, affected)
     });
+    if let Ok(OperationResult::Changed(ack)) = &result {
+        if ack.phase == Phase::Settled {
+            storage.live_extinct_copies.settled(ack.obligation_id);
+        }
+    }
     operation.result = Some(result.clone());
     operation.queued = false;
     result

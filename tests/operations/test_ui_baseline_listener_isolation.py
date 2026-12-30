@@ -11,6 +11,17 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class FixtureListenerIsolationTests(unittest.TestCase):
+    def test_fixture_builds_a_daemon_with_cluster_activation(self):
+        harness = runpy.run_path(str(ROOT / "scripts/ui-baseline"), run_name="listener_fixture_test")
+        with tempfile.TemporaryDirectory() as output:
+            args = harness["parse_args"](["--self-host", "--out", output])
+            fixture = harness["SelfHost"](args)
+            with patch.object(harness["subprocess"], "run") as build:
+                self.assertEqual(fixture.server_bin(), harness["default_server_bin"]())
+            build.assert_called_once_with(
+                ["cargo", "build", "-p", "plurxd", "--features", "cluster"], cwd=ROOT, check=True,
+            )
+
     def test_fixture_writes_four_distinct_private_listener_ports(self):
         harness = runpy.run_path(str(ROOT / "scripts/ui-baseline"), run_name="listener_fixture_test")
         with tempfile.TemporaryDirectory() as output, socket.socket() as occupied:

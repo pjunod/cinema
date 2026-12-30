@@ -32,7 +32,7 @@ pub enum ProviderBudgetOutcome {
 }
 
 const UPDATE_SQL: &str = r#"
-INSERT INTO background_job_commands(id, operation, request_json, result_json)
+INSERT INTO background_job_resources_commands(id, operation, request_json, result_json)
 SELECT json_extract($1, '$.id'), 'provider_budget', $1,
     CASE WHEN NOT EXISTS (
         SELECT 1 FROM job_leases lease
@@ -73,7 +73,7 @@ pub(super) async fn update<T: QueueSql>(
         || !(request.lease.resource.starts_with("scan:library:")
             || matches!(
                 request.lease.resource.as_str(),
-                "provider:artwork" | "provider:genres"
+                "provider:artwork" | "provider:genres" | "provider:title-logos"
             ))
         || matches!(request.action, ProviderBudgetAction::Observe { cooldown_ms, interval_ms }
             if !(0..=86_400_000).contains(&cooldown_ms) || interval_ms.is_some_and(|ms| !(100..=60_000).contains(&ms)))

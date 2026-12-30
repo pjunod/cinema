@@ -40,6 +40,12 @@ def main():
         features = " native-dovi-api-1" if state().get("native_dovi", True) else ""
         print("mpv interface control\nList of enabled features: lua" + features)
         return
+    if sys.argv[1:] == ["--no-config", "--ao=help"]:
+        drivers = ["pulse", "alsa", "null"]
+        if state().get("pipewire_output", True):
+            drivers.insert(0, "pipewire")
+        print("Available audio outputs:\n" + "".join(f"  {d:<15} {d} audio output\n" for d in drivers))
+        return
     sock_path = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--input-ipc-server="))
     with open(path("argv.json"), "w", encoding="utf-8") as handle:
         json.dump(sys.argv[1:], handle)
@@ -128,6 +134,8 @@ def main():
             elif name == "loadfile":
                 loaded["count"] += 1
                 current = state().get("props", {})
+                props["playlist/0/id"] = loaded["count"]
+                send({"event": "start-file", "playlist_entry_id": loaded["count"]})
                 if current.get("load-error-on") == loaded["count"]:
                     send(reply)
                     send({"event": "end-file", "reason": "error", "file_error": "fixture decode failure"})
@@ -136,8 +144,7 @@ def main():
                 props["path"] = command[1]
                 props["time-pos"] = float(props.get("start", 0) or 0)
                 send(reply)
-                for event in ("start-file", "file-loaded"):
-                    send({"event": event})
+                send({"event": "file-loaded"})
                 if current.get("skip-restart-on") != loaded["count"]:
                     send({"event": "playback-restart"})
                 continue

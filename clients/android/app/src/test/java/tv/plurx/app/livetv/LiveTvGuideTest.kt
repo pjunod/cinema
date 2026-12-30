@@ -347,6 +347,22 @@ class LiveTvGuideTest {
     }
 
     @Test
+    fun programmesThatLoadLaterReplaceTheEmptyTileFocusWasOn() {
+        fun cell(start: Long, end: Long, airing: Boolean = false) =
+            LiveTvGridCell(LiveTvProgramme(start, end, "P$start"), 0f, 100f, airing, false)
+        val id = lineup[1].id
+        val row = LiveTvGridRow(lineup[1], listOf(cell(0, 1_200), cell(1_200, 2_400, airing = true), cell(2_400, 4_800)))
+        assertEquals(LiveTvGuideFocusTarget(id, 1_200), LiveTvGuideReducer.keptFocus(row, LiveTvGuideFocusTarget(id), null))
+        // The window moved on: the programme standing at the same time.
+        assertEquals(LiveTvGuideFocusTarget(id, 2_400), LiveTvGuideReducer.keptFocus(row, LiveTvGuideFocusTarget(id, 9_000), 3_000))
+        assertEquals(LiveTvGuideFocusTarget(id, 0), LiveTvGuideReducer.keptFocus(row, LiveTvGuideFocusTarget(id, 0), 3_000))
+        val header = LiveTvGuideFocusTarget(id, channelHeader = true)
+        assertEquals(header, LiveTvGuideReducer.keptFocus(row, header, null))
+        val empty = LiveTvGuideFocusTarget(id)
+        assertEquals(empty, LiveTvGuideReducer.keptFocus(row.copy(cells = emptyList()), empty, null))
+    }
+
+    @Test
     fun theGuideWireShapeIgnoresFieldsThisClientShouldNotSee() {
         // `Net.json` ignores unknown keys, which is what lets a server grow a
         // field without breaking an older build — and what keeps a credential

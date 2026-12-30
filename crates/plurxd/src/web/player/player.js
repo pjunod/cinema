@@ -24,7 +24,12 @@
  * @property {any} [meta]                  the item card's metadata (book parts, poster, episode facts)
  * @property {string} [method]             direct_play | remux | transcode — mutates as the session moves
  * @property {string} [decidedMethod]      the DECISION's method; never mutated (sessionHeight)
+ * @property {WeakMap<object, any>} [sessionAudioClaims] audio negotiated per pending create response
+ * @property {WeakMap<object, any>} [sessionAudioTransports] the HLS engine each pending create's audio claim names
+ * @property {string|null} [audioClaimTransport] the HLS engine the installed audio claim names
+ * @property {any} [heightRenderFailedFile] the file whose 7.1.4 render failed, so its creates claim no heights
  * @property {any} [capsSnapshot]          the capability document the decision was asked with
+ * @property {{inFlight:boolean,refused:string|null}} [audioRoute] output-route reopen state: one in flight, the last refused (session|claim)
  * @property {boolean} [requiresHls]       the delivery can only be served as HLS
  * @property {{index:number,track:number,hls:any}|null} [requestedAudio] a pending in-place soundtrack switch, until hls.js confirms it
  * @property {any} [decodeRetest]          a learned decode limit this open is re-testing
@@ -37,11 +42,15 @@
  * @property {boolean} [requestHdr10]      what `/decision` asked the session to preserve; survives reopens
  * @property {string|null} deliveredRange  the grade on the wire (decision, then each session's report)
  * @property {string|null} [sourceVideoRange] the server's range for the unchanged source video; null after a transcode decision
+ * @property {string|null} [sourceVideoHdr10Plus] that same answer's `delivered_hdr10plus`, the HDR10+ attribute of `sourceVideoRange`
  * @property {number|null} deliveredDvProfile
+ * @property {string|null} deliveredHdr10Plus `delivered_hdr10plus` as the server sent it (copied · carried · generated · not_carried); the badge validates it
  * @property {any} [effectiveProcessing] the accepted current-generation DV processing report behind HDR10-E, or null
  * @property {any} [processingSkip] the current-generation optional-upgrade refusal shown as the FEL/RPU skip reason, or null
  * @property {any} [enhancementStatus] the current-generation pending-upgrade stage behind the one enhancement chip, or null
+ * @property {number|null} [enhancementStatusIntent] intent that owns the enhancement chip
  * @property {{active:string[],details:{badge:string,active:boolean,text:string}[],requires_effective_processing:boolean,dv_metadata:object|null}|null} [enhancement] this session's server-computed DV enhancement (FEL / RPU / DYN), or null
+ * @property {{delivered:{carried:boolean,text:string},for_display:{carried:boolean,text:string}}|null} [hdr10plus] this session's server-written HDR10+ metadata row, or null for any other title
  * @property {boolean} [copyHls]           the HLS session copies the video stream
  * @property {boolean} [vod]               the session answered with a VOD (fixed) playlist
  * @property {boolean} [rangePresentation] the session presents a bounded range of a growing title, so its playlist end is not the title end
@@ -95,13 +104,20 @@
  *
  * The session
  * @property {string|null} [sessionId]
+ * @property {Object|null} [deliveredAudio] the server's delivered_audio for the current session
+ * @property {{session:string,track:number}|null} [deliveredAudioFor] the session and audio track deliveredAudio was started for
  * @property {{sessionId:string}|null} [pausedRetirement] the rolling session the pause grace retired; Play reopens
  * @property {string|null} [streamId]
  * @property {any} [health]                the session's last health report
  * @property {number} [healthObservedAt]   performance.now() the health report arrived
+ * @property {() => boolean} [healthPollFailed]   whether the failed poll still belongs to this attachment
+ * @property {Map<string,boolean>} [cachedTranscodeSessions] per session: its first status sample was already complete
+ * @property {any} [decisionSentStream]     the play decision's sent_stream (direct play)
+ * @property { {value:string,session?:string|null,stream?:string|null,attachment:any} } [_lastEncodeSpeed]    the last encode speed sample, kept as the final one
  * @property {string|null} [attemptId]     `a<n>`, one per open attempt (stats and telemetry)
  * @property {string|null} [attemptReason] cold-start | resume | seek | quality | …
  * @property {number} [attemptAt]          performance.now() at the attempt
+ * @property {{id:string}|null} [diagnosticAttempt] the attempt's diagnostic owner until media attaches
  * @property {any} [openToken]             the open attempt's token (PLAY_OPEN_GATE)
  * @property {{began:number,current:function():boolean,owner:any,promise:Promise<any>,page:any}|null} [nextEpisodePreparation] bounded read-only successor metadata
  * @property {any} [pendingOpenAttempt]    the open attempt this player was minted for, until it settles
@@ -232,6 +248,7 @@
  * @property {any} [controlOwner]          the owner the reporter was started for (flushPreparedSettlement)
  * @property {any} [controlLastRequest]    the reporter's last request, for the Developer card
  * @property {any} [controlLastResponse]   the server's last answer
+ * @property {{sessionId:string|null,selection:any}|null} [deliveredSelection] the effective selection the server last said a session delivers: its control answer, or the prepared offer it committed
  * @property {number|null} [controlLastExchangeAt] Date.now() of that answer
  * @property {{at:number,message:string}|null} [controlLastError] the last refused exchange, until one succeeds
  * @property {number|null} [controlLastFailureLogAt] Date.now() the last refusal was logged (one per minute)
@@ -276,7 +293,7 @@
  * @property {any} [_statsOpener]
  */
 /** @type {Player} */
-let PLAYER={fileId:null,timer:null,offset:0,hls:null,knownDur:0,durMs:0,markers:[],source:null,started:false,idleTimer:null,autoskip:false,deliveredRange:null,deliveredDvProfile:null,waitTimer:null,bookOffset:0,bookDuration:0,bookParts:null,_seekPreview:null,_seekPending:null,_lastFocusedControl:"pbplay",_opener:null,_openerClick:null};
+let PLAYER={fileId:null,timer:null,offset:0,hls:null,knownDur:0,durMs:0,markers:[],source:null,started:false,idleTimer:null,autoskip:false,deliveredRange:null,deliveredDvProfile:null,deliveredHdr10Plus:null,waitTimer:null,bookOffset:0,bookDuration:0,bookParts:null,_seekPreview:null,_seekPending:null,_lastFocusedControl:"pbplay",_opener:null,_openerClick:null};
 let PENDING_LIBRARY_CHANNEL_PLAYBACK=null;
 let LIBRARY_CHANNEL_RETURN=null;
 let PLAYER_WIRED=false;
@@ -302,9 +319,13 @@ function useNativeHls(video){
 // AirPlay of a *stream* needs native HLS (MSE can't be flung to an Apple TV), so
 // AirPlaying a transcode/remux from Safari is sacrificed — direct-play files
 // (played from a plain video.src) still AirPlay.
-function streamIsHevc(){
-  if(!PLAYER || PLAYER.method==='transcode') return false;   // transcode output is always H.264
-  if(PLAYER.copyHls){
+function streamIsHevc(selection=null){
+  if(selection?.codec==='server_selected'){
+    // The encoder contract delivers HDR10 as HEVC Main10 and processed
+    // Dolby Vision as HEVC Profile 8.1. Use the built successor's grade.
+    return selection.dynamic_range==='hdr10'||selection.dynamic_range==='dolby_vision';
+  }
+  if(selection?.codec==='source'||(PLAYER?.method!=='transcode'&&PLAYER?.copyHls)){
     const c=((PLAYER.source&&PLAYER.source.video_codec)||"").toLowerCase();
     return c==='hevc'||c==='h265'||c==='hevc10';
   }
@@ -313,9 +334,9 @@ function streamIsHevc(){
 function hlsJsSupported(){
   return !!(window.Hls && Hls.isSupported());
 }
-function preferNativeHls(video){
+function preferNativeHls(video,selection=null){
   return PlaybackPolicy.hlsTransport({
-    nativeHls:useNativeHls(video), hevcCopy:streamIsHevc(),
+    nativeHls:useNativeHls(video), hevcCopy:streamIsHevc(selection),
     hlsJsSupported:hlsJsSupported()
   })==='native';
 }
@@ -1279,6 +1300,14 @@ function attachHls(video, playlistUrl, startAt){
       &&playbackOwnsAttachedMedia(attachedPlayer)
       &&!playbackAttemptTerminallyStopped(attachedPlayer,startup.mediaAttachment);
     const hls=constructHls(startup,tgt,video,startAt,observesCurrent);
+    // Not one of the observers: a prepared successor adopts those after it has
+    // already applied its own lead.
+    onHlsPictureLead(hls,observesCurrent,ms=>{
+      PLAYER.offset=(PLAYER.offset||0)-ms/1000;
+      // `startAt` was aimed before the lead was known. Aim again before the
+      // first fragment, or the viewer lands that much early.
+      if(ms>0&&startAt>0&&startup.state==='active') hls.startLoad(startAt+ms/1000);
+    });
     wireHlsObservers(hls,startup,video,observesCurrent);
     hls.on(Hls.Events.ERROR,onHlsError(hls,startup,video,observesCurrent));
   }else{
@@ -1955,6 +1984,7 @@ function observeNativeAudio(video,player,episode){
         if(typeof translationRetire==='function') translationRetire('audio changed');
         player.curAudio=ordinal;
         player.mediaAttachment.audioOrdinal=player.audio[ordinal].index;
+        if(typeof externalTimingAudioChanged==='function') externalTimingAudioChanged(player);
         if(!first&&typeof rememberPlaybackSelection==='function') rememberPlaybackSelection('audio',player.audio[ordinal].index);
         if(typeof renderPlayerInfo==='function') renderPlayerInfo();
       }

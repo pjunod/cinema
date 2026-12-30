@@ -592,8 +592,9 @@ user-visible notifications; the overlay is the whole story there.
 
 `Activity` (`http/system.rs:3440`) gains rows of `kind: "record"` from a
 new `LiveTvManager::recording_activities()` — label *Recording Kitchen
-Table*, detail *7.1 WABC · rule "Kitchen Table (new)" · tuner held on media1 ·
-24 min left · 1.9 GB → /20t/dvr/…*, `percent` from elapsed/capture span —
+Table*, detail *7.1 WABC · 24 min left* (the channel and the time left only:
+every signed-in household member reads this list, so the capture's path and
+the tuner's node stay out of it), `percent` from elapsed/capture span —
 inserted after `live_tv` in `local_activity` (`:3905`, the push at `:3908–3910`) and merged in the
 clustered path beside `clustered_live_tv` (`:3629`). The web row
 (`renderActivityBody`, `index.html:13970`) gets a Stop that calls

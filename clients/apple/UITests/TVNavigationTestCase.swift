@@ -7,8 +7,8 @@ import UIKit
 class TVNavigationTestCase: XCTestCase {
     let remote = XCUIRemote.shared
 
-    func openLibrary(origin: String, presentation: String = "grid", collectionID: String = "movie", layout: ViewerLayoutChoice = .standard, posterSize: String? = nil) -> XCUIApplication {
-        let app = openSignIn(origin: origin, layout: layout, posterSize: posterSize)
+    func openLibrary(origin: String, presentation: String = "grid", collectionID: String = "movie", layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, liveTvView: String? = nil) -> XCUIApplication {
+        let app = openSignIn(origin: origin, layout: layout, posterSize: posterSize, liveTvView: liveTvView)
         signInToFixture(in: app)
         let libraries = app.viewerTab("Libraries")
         XCTAssertTrue(libraries.waitForExistence(timeout: 15), app.debugDescription)
@@ -26,12 +26,25 @@ class TVNavigationTestCase: XCTestCase {
         return app
     }
 
-    func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil) -> XCUIApplication {
+    /// Live TV remembers the view last opened, on the simulator too, so one
+    /// journey's Guide would be the next one's arrival. A journey that starts
+    /// from On now says so with `liveTvView`; without it the saved view opens.
+    func openSignIn(origin: String, layout: ViewerLayoutChoice = .standard, posterSize: String? = nil, theme: String? = nil,
+                    liveTvView: String? = nil, defaults: [String: String] = [:]) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments += ["-plurx.layout", layout.rawValue]
         if let posterSize { app.launchArguments += ["-plurx.posterSize", posterSize] }
+        if let theme { app.launchArguments += ["-plurx.theme", theme] }
+        if let liveTvView { app.launchArguments += ["-plurx.liveTvView", liveTvView] }
+        for (key, value) in defaults { app.launchArguments += ["-" + key, value] }
+        // The previous journey's server no longer answers, and the app would wait
+        // 30 s for it. Only this launch forgets it: a journey that launches the
+        // app again finds what it saved.
+        let forget = ["-plurx.uiForgetServer", "YES"]
+        app.launchArguments += forget
         app.launch()
+        app.launchArguments.removeLast(forget.count)
         let manual = app.buttons["Add server manually"]
         let change = app.buttons["Use a different server"]
         let libraries = app.viewerTab("Libraries")
@@ -65,7 +78,10 @@ class TVNavigationTestCase: XCTestCase {
 
     func connectManually(origin: String, in app: XCUIApplication) {
         let manual = app.buttons["Add server manually"]
-        reachForSetup(manual, in: app, limit: 8)
+        // Every server advertised on the runner's network has a row above
+        // this button, so the walk is as long as that list, not a fixed one.
+        let discovered = app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", ", Cinema server")).count
+        reachForSetup(manual, in: app, limit: discovered + 8)
         assertFocus(manual, in: app, context: "Manual fixture server setup")
         remote.press(.select)
         let address = app.textFields.firstMatch
@@ -160,6 +176,13 @@ class TVNavigationTestCase: XCTestCase {
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 5), .completed,
                        "Back must close the system keyboard: \(app.debugDescription)")
+    }
+
+    func waitUntil(_ context: String, app: XCUIApplication, timeout: TimeInterval,
+                           condition: @escaping () -> Bool) {
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: timeout), .completed,
+                       "\(context): \(app.debugDescription)")
     }
 
     /// Bounded setup steering only; never used to prove the measured journey.

@@ -1,0 +1,1 @@
+- **2026-12-26 · Import authorizes Tailscale itself:** Claude (E-B8CBA4F158), using the saved API key. Next: land, then test on real accounts. [Design](../features/SHARING-OWN-NODE.md).

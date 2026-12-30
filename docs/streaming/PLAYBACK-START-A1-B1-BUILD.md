@@ -1,7 +1,7 @@
 # Playback start — A1/B1 implementation and publication contract
 
 **Status:** accepted implementation contract — owner accepted the mechanism
-2026-11-09; implementation and hardware qualification remain unbuilt. **Executes:** A1 and B1 from
+2026-11-09; partly implemented ([ledger](PLAYBACK-START-STATUS.md)). **Executes:** A1 and B1 from
 [plan revision 3](PLAYBACK-START-PLAN.md), preserving A1-N and the A2 handoff.
 **Written:** 2026-11-09 · **Source baseline:** `30f4343baded7c12a34bd71ba215d1802a0b15f8`.
 **Owner:** Codex/root, chat `01a1c166-b5b2-7033-bd74-77816ba09733`.
@@ -46,7 +46,7 @@ These duplicate ownership or alter unrelated contracts. A2 shares admission.
 | Strong dedupe | [background_jobs_fragment_admission.rs](../../crates/plurx-core/src/store/background_jobs_fragment_admission.rs), `prepare` and `fragment:{cache_key}` | Post-hash jobs already coalesce across targets. Keep that computation and its fenced publication. |
 | Ownership handoff | [state.rs](../../crates/plurxd/src/state.rs), `submit_fragment_index_analysis` around 10831; [SQLite twin](../../crates/plurx-core/src/store/sqlite/fragment_index_cluster.rs), submit around 1149; [Hiqlite twin](../../crates/plurx-core/src/store/hiqlite_fragment_index_cluster.rs), around 2539 | Submission retires Analysis authority and makes JobToken responsible for future work. Existing submission does not adopt a live producer's checkpoint. |
 | Source catalog authority | [create.rs](../../crates/plurxd/src/http/hls/create.rs), `prepare_source_playback` around 6493 | The prepared file is the origin Source installation's actual catalog file, after exact grant/witness checks. Receiver owns relay, not remux or a same-numbered receiver file. |
-| Source execution | [source_actor.rs](../../crates/plurxd/src/transcode/source_actor.rs), `prepare_source_cold_index` around 1088 and call around 1438 | Source actor currently blocks on a separate complete index scan. Its authority is needed, its duplicate scanner is removed. |
+| Source execution | [source_actor.rs](../../crates/plurxd/src/transcode/source_actor.rs), `prepare_source_cold_index` around 1088 and call around 1438 (deleted) | Source actor currently blocks on a separate complete index scan. Its authority is needed, its duplicate scanner is removed. |
 | Serving isolation | [plan.rs](../../crates/plurxd/src/vod/plan.rs), `source_rendition_key`; [shared.rs](../../crates/plurxd/src/vod/shared.rs), `attach_rendition_owned`; [serve/create.rs](../../crates/plurxd/src/vod/serve/create.rs), around 2315 and 2668 | Source rendition keys include grant-side source tuple/revision; Source sets local viewer to None and bypasses cluster index lookup. Share computation while preserving these distinct serving identities. |
 | Local viewer authority | [state.rs](../../crates/plurxd/src/state.rs), `PlaybackViewerDemand::require_local_authority` around 3290 | Sharing principals cannot be converted into local viewer demand. Introduce a typed Source interest. |
 | Row extraction | [segplan.rs](../../crates/plurx-core/src/segplan.rs), `IndexRow`/`from_fragment` around 567/602 | Wire bytes mean the entire video-only fragment; video payload bytes are a different field. Multiplexed AV wire length cannot substitute. |
@@ -161,7 +161,7 @@ release a receipt while its child is still reading.
 
 Full-source attestation is a second physical reader, admitted under background
 budget after first frame and allowed to pause while playback owns capacity.
-[SourceFence](../../crates/plurxd/src/fragment_index_cluster.rs) `clone_held`
+[SourceFence](../../crates/plurxd/src/source_fence.rs) `clone_held`
 around 200 uses `try_clone` only for positioned AVIO reads; `reopen` around 232
 requires an independent description and exact held-object identity. The
 current `attest_source_mode` around 1160 opens a separate path and seeks it,

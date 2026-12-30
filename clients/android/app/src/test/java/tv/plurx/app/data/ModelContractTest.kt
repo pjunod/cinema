@@ -566,6 +566,19 @@ class ModelContractTest {
     }
 
     @Test
+    fun playbackSessionStatusDecodesTheVodArmsAdmission() {
+        // The playback-info panel decides a cached transcode from these two
+        // keys on a session's first answer (docs/API.md §9.3, §9.5).
+        val vod = json.decodeFromString<PlaybackSessionStatus>(
+            """{"id": "s-1", "producer_state": "complete", "admitted": true}""",
+        )
+        assertEquals("complete", vod.producer_state)
+        assertEquals(true, vod.admitted)
+        // The rolling arm carries no admission: unknown, not false.
+        assertNull(json.decodeFromString<PlaybackSessionStatus>("""{"id": "s-1", "producer_state": "running"}""").admitted)
+    }
+
+    @Test
     fun playbackSessionStatusDecodesTheSharedDiagnosticsContract() {
         val status = json.decodeFromString<PlaybackSessionStatus>(
             """{
@@ -650,7 +663,7 @@ class ModelContractTest {
         val wire = json.encodeToString(CreateSessionReq(playback_id = "player", caps = caps))
 
         assertTrue(wire.contains("\"caps\":{\"v\":2"))
-        assertTrue(wire.contains("\"transports\":[\"progressive\",\"hls\",\"hls-bounded-range-v1\"]"))
+        assertTrue(wire.contains("\"transports\":[\"progressive\",\"hls\",\"hls-bounded-range-v1\",\"hls-split-av-v1\"]"))
         assertTrue(wire.contains("\"present\":[\"sdr\"]"))
     }
 

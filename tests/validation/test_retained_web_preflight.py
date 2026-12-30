@@ -125,7 +125,7 @@ class RetainedWebPreflightCase(unittest.TestCase):
                 self.assertEqual(adopted['web_preflight']['passed'], 2)
 
     def test_workflow_guards_only_two_scripts_and_requires_successful_preflight_and_browser_jobs(self):
-        workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+        workflow = (ROOT / '.forgejo/workflows/ci.yml').read_text()
         step = workflow.split('      - name: Check the shared player input contract\n')[1].split('\n      - name:')[0]
         self.assertIn('RETAIN_WEB_PREFLIGHT: ${{ needs.scope.outputs.retain_web_preflight }}', step)
         self.assertIn('if [ "$RETAIN_WEB_PREFLIGHT" = true ]; then', step)

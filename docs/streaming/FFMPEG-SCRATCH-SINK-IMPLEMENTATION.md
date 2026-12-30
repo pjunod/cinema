@@ -107,7 +107,7 @@ similarly named test-only compatibility builder.
 | File | Existing symbols / behavior | Required use |
 |---|---|---|
 | [transcode.rs](../../crates/plurxd/src/transcode.rs) | `reserve_rolling_scratch`, `RollingScratchSizing`, `regrant_rolling_scratch`, `Session::measure_scratch_bytes`, `refresh_scratch_bytes`, `publication_cycle_at`, `apply_ahead_window`, retirement/conversion owners | Route selection, allocation lifetime, owned accounting integration, publication, flow and cleanup. |
-| [scratch_ledger.rs](../../crates/plurxd/src/scratch_ledger.rs) | `authorize_write`, `ScratchWrite`, `observe_used`, `regrant`, writer barrier, pins | Extend the existing budget authority. Do not create a second scratch budget. |
+| [scratch_ledger.rs](../../crates/plurxd-base/src/scratch_ledger.rs) | `authorize_write`, `ScratchWrite`, `observe_used`, `regrant`, writer barrier, pins | Extend the existing budget authority. Do not create a second scratch budget. |
 | [copyseg.rs](../../crates/plurxd/src/copyseg.rs) | `SessionDir::publish_file`, `authorize_write` | Preserve exact grants; test compatibility with shared ledger changes. |
 | [core transcode/mod.rs](../../crates/plurx-core/src/transcode/mod.rs) | `TranscodeExecution`, `hls_args_for_plan`, direct HLS builders, `Pacing` | Add an attempt-local output target without changing resolved semantic recipes. |
 | [core encoder.rs](../../crates/plurx-core/src/transcode/encoder.rs) | `encode_args_for`, `hdr10_encode_args` | Read sizing inputs; do not alter rate-control policy. |

@@ -441,7 +441,8 @@ function beginPlaybackMediaAttachment(p,{sourceVideo=false}={}){
   if(p.sharedDirect)releaseSharedDirect(p);
   const token={id:(p._mediaAttachmentOrdinal||0)+1,audioOrdinal:typeof selectedAudioIndex==="function"?selectedAudioIndex(p):p.audio?.[p.curAudio]?.index,captionPositionReady:false,captionPositionApplied:false,
     nativeSubtitles:(p.subs||[]).filter(track=>track.native===true),
-    qualityRange:sourceVideo?p.sourceVideoRange||null:null};
+    qualityRange:sourceVideo?p.sourceVideoRange||null:null,
+    qualityHdr10Plus:sourceVideo?p.sourceVideoHdr10Plus??null:null};
   p._mediaAttachmentOrdinal=token.id;
   (p.mediaAttachment||p.retainedCaptionAttachment)?.captionReadyCleanup?.();
   p.retainedCaptionAttachment=null;
@@ -456,6 +457,9 @@ function beginPlaybackMediaAttachment(p,{sourceVideo=false}={}){
   if(typeof translationAttachmentDidBegin==="function")translationAttachmentDidBegin(p,token);
   if(typeof sharedCaptionAttachmentDidBegin==="function")sharedCaptionAttachmentDidBegin(p,token);
   try{window.CinemaDiagnostics?.attach(token,AUTH_GENERATION);}catch(_){}
+  // The attempt owned its events only until media attached. Retire it, so a
+  // later fence that nulls mediaAttachment fences diagnostics too.
+  p.diagnosticAttempt=null;
   // A deliberate reopen mints a new attachment. Clear the retired attempt
   // only after the old attachment can no longer pass its identity closure.
   p.terminalStop=null;
@@ -626,6 +630,7 @@ function handlePlaybackTransportEvent(v,p,event){
   }else if(event==="play"){
     const record=playbackTransportEvents(v).play.shift();
     if(record){logPlaybackTransportRecord(record,true,v);return;}
+    if(p.mediaAttachment?.naturalEndMs!=null) return;
     const observed=playbackTransportRecord(v,p,"play","native_unknown","unmatched_media_event");
     const presented=p.transportPresentation;
     const presenting=!!p.mediaAttachment&&presented?.attachment===p.mediaAttachment&&presented.element===v

@@ -110,7 +110,7 @@ report exactly `N` tests. M2 uses it.
 
 ### 2.2 The fast lane, exactly
 
-`.github/workflows/main-fast-lane.yml` (Forgejo runs it) on every
+`.forgejo/workflows/main-fast-lane.yml` (Forgejo runs it) on every
 `pull_request` against `main` whose `draft` is false — `opened`,
 `synchronize`, `reopened`, `ready_for_review`; `converted_to_draft` enters
 the same concurrency group and cancels. It was `labeled` with a `fast-lane`
@@ -425,7 +425,7 @@ change".
 `AGENTS.md` "Paperwork is part of the change" (one bullet: a corrective
 change's PR carries a `prove-fix` line), `.github/pull_request_template.md`
 (M8 adds the field; M3 adds one line under the checklist),
-`.github/workflows/validation-nightly.yml` (the mutants step).
+`.forgejo/workflows/validation-nightly.yml` (the mutants step).
 
 **Exactly:**
 
@@ -722,7 +722,7 @@ re-measured two weeks after merge.
 **What:** the drift summary Codex and Gemini both want, at the size that
 gets filled in.
 
-**Files:** `.github/pull_request_template.md`, `.github/workflows/main-fast-lane.yml`
+**Files:** `.github/pull_request_template.md`, `.forgejo/workflows/main-fast-lane.yml`
 (one advisory step in `preflight`), `swarm/builder.txt` (M6 owns the edit).
 
 **Exactly — added to the template above the promotion checklist:**

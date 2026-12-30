@@ -1,8 +1,10 @@
 # Tests that are meant to skip when the preflight suites run inside the CI
-# image. `scripts/ci-image-probe` (run by .github/workflows/ci-image.yml in a
+# image. `scripts/ci-image-probe` (run by .forgejo/workflows/ci-image.yml in a
 # freshly published image) fails on any skip that is not listed here, and on
 # any entry whose test did not skip. A skip for a missing tool is never
 # listed: the tool goes into the `ci` stage of Dockerfile instead.
+# The effort lane's Python job (validation/python_unit_receipts.py) fails on any
+# other skip too, and on the NumPy control's, which it stages NumPy to run.
 #
 # [[skip]]
 # suite = "tests/operations"            # or "tests/validation"
@@ -12,4 +14,9 @@
 [[skip]]
 suite = "tests/operations"
 test = "test_codec_hdr_cvvdp.CodecHdrCvvdpTests.test_rgb16_worker_known_channel_and_normalization_control"
-reason = "NumPy is not in the image by design: the selected lane stages its pinned NumPy 2.2.6 wheel for the operations process only (docs/ci/RUST-UNIT-FANOUT.md), where this control runs without a skip"
+reason = "NumPy is not importable in the image by design: the image carries only the pinned 2.2.6 wheel file, which the selected lane stages for the operations process only (docs/ci/RUST-UNIT-FANOUT.md), where this control runs without a skip"
+
+[[skip]]
+suite = "tests/operations"
+test = "test_dv_two_track_reader.TwoTrackReader.test_transport_stream"
+reason = "the image's FFmpeg 9 development files are the DV helper's own build, which has no transport stream muxer or demuxer; the suite's other tests run against it (see the module's docstring)"

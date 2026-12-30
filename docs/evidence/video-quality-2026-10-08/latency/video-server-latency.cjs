@@ -463,11 +463,15 @@ async function main() {
       throw Error(
         "Source-probe identity unavailable: no probe A/B claim is possible from this binary/tool package",
       );
+    await api(s.baseUrl, "/cluster/jobs/pause", {
+      token: s.token,
+      method: "POST",
+      body: { group: "analysis", paused: true },
+    });
     await api(s.baseUrl, "/settings", {
       token: s.token,
       method: "PUT",
       body: {
-        vod_index_mins: 0,
         chapter_thumbnails: false,
         subtitle_backfill: false,
         probe_retry_mins: 0,
@@ -518,6 +522,11 @@ async function main() {
         vod_materialize_budget_secs: "30",
       },
     });
+    await api(s.baseUrl, "/cluster/jobs/pause", {
+      token: s.token,
+      method: "POST",
+      body: { group: "analysis", paused: false },
+    });
     console.log("provisioning parser/index " + name);
     const provisionAt = performance.now();
     while (true) {
@@ -539,11 +548,15 @@ async function main() {
       parser_and_index_ms: performance.now() - provisionAt,
       excluded_from_startup_trials: true,
     };
+    await api(servers[name].baseUrl, "/cluster/jobs/pause", {
+      token: servers[name].token,
+      method: "POST",
+      body: { group: "analysis", paused: true },
+    });
     await api(servers[name].baseUrl, "/settings", {
       token: servers[name].token,
       method: "PUT",
       body: {
-        vod_index_mins: 0,
         transcode_software_pool_threads: 2,
         vod_reorder_frames: 0,
         chapter_thumbnails: false,

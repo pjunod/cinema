@@ -11,7 +11,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -74,9 +73,11 @@ import tv.plurx.app.data.LibraryChannelUpdate
 import tv.plurx.app.data.LibraryChannelVisibility
 import tv.plurx.app.ui.AppViewModel
 import tv.plurx.app.ui.FormFactor
+import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.player.HdrPicture
 import java.text.DateFormat
 import java.util.Date
 
@@ -89,6 +90,7 @@ fun LibraryChannelsScreen(
     seedTitle: String? = null,
     onWatchFromStart: (Long, Long, String) -> Unit,
     onBack: () -> Unit,
+    onOpenItem: ((Long) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val controller = remember(context) { LibraryChannelPlayer.get(context) }
@@ -98,9 +100,9 @@ fun LibraryChannelsScreen(
     var creating by remember(seedItemId) { mutableStateOf(seedItemId != null) }
     var tvLayout by rememberSaveable { mutableStateOf("guide_preview") }
     var focusedProgrammeId by rememberSaveable { mutableStateOf<String?>(null) }
-    BackHandler(onBack = onBack)
 
-    LaunchedEffect(vm.origin) {
+    // A change of node is followed by the client, not by loading again.
+    LaunchedEffect(vm.identityOrigin) {
         controller.load(vm.origin)
         while (true) {
             delay(30_000)
@@ -109,12 +111,30 @@ fun LibraryChannelsScreen(
     }
     DisposableEffect(controller) { onDispose { controller.stop() } }
 
-    Column(
+    val encoreTelevision = tv.plurx.app.ui.LocalEncoreTv.current
+    if (encoreTelevision || LocalEncoreTouch.current) {
+        val home by vm.home.collectAsStateWithLifecycle()
+        val libraryName: (Long) -> String? = { id -> home.libraries.firstOrNull { it.id == id }?.name }
+        if (encoreTelevision) EncoreLibraryChannels(
+            controller, state, onWatchFromStart, detail = vm::itemDetail, guide = vm::libraryChannelGuide,
+            libraryName = libraryName, onOpenTitle = onOpenItem,
+        ) else EncoreLibraryChannelsTouch(
+            controller, state, onWatchFromStart, detail = vm::itemDetail, guide = vm::libraryChannelGuide,
+            onNew = { creating = true }, onEdit = { editor = it }, libraryName = libraryName, onOpenTitle = onOpenItem,
+        )
+    } else Column(
         Modifier.fillMaxSize().windowInsetsPadding(safeDisplayInsets()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        val switcher = tv.plurx.app.ui.LocalLiveTvSwitcher.current
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            TextButton(onClick = onBack) { Text("Back") }
+            if (switcher != null) {
+                // Its own view is where focus arrives, so the page never opens with none.
+                val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+                tv.plurx.app.ui.components.RequestInitialFocus(focus)
+                tv.plurx.app.livetv.LiveTvViewSwitcher(switcher, tv.plurx.app.ui.LiveTvView.Channels, focus)
+            // An empty slot keeps the other control at the trailing edge.
+            } else if (!tv.plurx.app.ui.LocalTabRoot.current) TextButton(onClick = onBack) { Text("Back") } else Box(Modifier)
             if (!television) {
                 Button(onClick = { creating = true }) { Text("Make a channel") }
             } else {
@@ -188,31 +208,38 @@ private fun LibraryChannelPlayerPane(
     modifier: Modifier,
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black)) {
-            AndroidView(
-                factory = { context ->
-                    PlayerView(context).apply {
-                        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-                        useController = false
-                        player = controller.player
-                    }
-                },
-                update = { it.player = controller.player },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
+        Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black)) { LibraryChannelPicture(controller) }
         state.watching?.let { channel ->
             Text(channel.name, style = MaterialTheme.typography.titleLarge)
             Text(state.title ?: "On now", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = controller::togglePause) { Text(if (state.paused) "Resume live" else "Pause") }
+                ChannelButton(if (state.paused) "Resume live" else "Pause", controller::togglePause)
                 state.resolved?.let { resolved ->
-                    Button(onClick = { controller.stop(); onWatchFromStart(resolved.item_id, resolved.file_id, channel.id) }) { Text("Watch from start") }
+                    ChannelButton("Watch from start", { controller.stop(); onWatchFromStart(resolved.item_id, resolved.file_id, channel.id) })
                 }
                 TextButton(onClick = { controller.stop() }) { Text("Stop") }
             }
         }
     }
+}
+
+/** The channel's picture, wherever a layout puts it; it claims the window for HDR itself. */
+@Composable
+internal fun LibraryChannelPicture(controller: LibraryChannelPlayer) {
+    HdrPicture(controller.player)
+    AndroidView(
+        factory = { context ->
+            PlayerView(context).apply {
+                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                useController = false
+                player = controller.player
+            }
+        },
+        update = { it.player = controller.player },
+        // The player outlives the page, and must not go on drawing to a view that has left it.
+        onRelease = { it.player = null },
+        modifier = Modifier.fillMaxSize(),
+    )
 }
 
 @Composable
@@ -242,24 +269,33 @@ private fun LibraryChannelList(
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     programmes.asSequence().filter { it.channel_id == channel.id }.forEach { programme ->
                         val watching = stateIdentity(controller, channel, programme)
-                        Button(onClick = {
-                            onFocusProgramme(programme.identity)
-                            val now = System.currentTimeMillis()
-                            if (programme.starts_at_ms <= now && programme.ends_at_ms > now) controller.tune(channel)
-                        }, modifier = Modifier.width(((programme.ends_at_ms - programme.starts_at_ms) / 300_000f * 80f).coerceIn(120f, 360f).dp)) {
-                            Text((if (watching) "▶ " else if (focusedProgrammeId == programme.identity) "• " else "") + programme.title, maxLines = 1)
-                        }
+                        ChannelButton(
+                            (if (watching) "▶ " else if (focusedProgrammeId == programme.identity) "• " else "") + programme.title,
+                            {
+                                onFocusProgramme(programme.identity)
+                                val now = System.currentTimeMillis()
+                                if (programme.starts_at_ms <= now && programme.ends_at_ms > now) controller.tune(channel)
+                            },
+                            Modifier.width(((programme.ends_at_ms - programme.starts_at_ms) / 300_000f * 80f).coerceIn(120f, 360f).dp),
+                            maxLines = 1,
+                        )
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(enabled = channel.enabled, onClick = { controller.tune(channel) }) {
-                        Text(if (channel.enabled) "Watch live" else "Disabled")
+                    ChannelButton(if (channel.enabled) "Watch live" else "Disabled", { controller.tune(channel) }, enabled = channel.enabled)
+                    if (authoring && channel.can_edit) {
+                        TextButton(onClick = { onEdit(channel) }) { Text("Edit") }
                     }
-                    if (authoring && channel.can_edit) TextButton(onClick = { onEdit(channel) }) { Text("Edit") }
                 }
             }
         }
     }
+}
+
+/** An action of this page. */
+@Composable
+private fun ChannelButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, maxLines: Int = Int.MAX_VALUE) {
+    Button(onClick = onClick, modifier = modifier, enabled = enabled) { Text(label, maxLines = maxLines) }
 }
 
 private fun stateIdentity(
@@ -286,6 +322,9 @@ private fun LibraryChannelEditor(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val home by vm.home.collectAsStateWithLifecycle()
+    val encore = LocalEncoreTouch.current
+    /** The other layouts print what was thrown; Encore says it in plain words. */
+    fun said(error: Throwable, plain: String): String? = if (encore) editorFailure(error, plain) else error.message
     val draftKey = "library-channel-draft-v2:${vm.serverInstanceId}:${vm.currentUserId}:${channel?.id ?: "new"}"
     val preferences = remember(draftKey) { context.getSharedPreferences("library-channel-drafts", android.content.Context.MODE_PRIVATE) }
     val restored = remember(draftKey) { preferences.getString(draftKey, null)?.let { runCatching { Json.decodeFromString<LibraryChannelDefinition>(it) }.getOrNull() } }
@@ -396,7 +435,7 @@ private fun LibraryChannelEditor(
                 if (result.complete || result.state in listOf("failed", "cancelled", "superseded")) break
                 delay(if (result.state == "waiting_for_provider") 10000L else 2000L)
             } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { if (subjectCursor != null) subjectCursor = null; message = error.message; delay(10000) }
+            catch (error: Exception) { if (subjectCursor != null) subjectCursor = null; message = said(error, "Couldn't check for matches. Trying again."); delay(10000) }
         }
     }
     SideEffect {
@@ -448,7 +487,7 @@ private fun LibraryChannelEditor(
                 scope.launch {
                     runCatching { vm.api().search(searchText.trim(), 30).results }
                         .onSuccess { searchResults = it.filter { item -> item.kind in setOf("movie", "show", "episode") } }
-                        .onFailure { message = it.message }
+                        .onFailure { message = said(it, "Couldn't search your library. Try again.") }
                 }
             }) { Text("Search") }
         }
@@ -487,14 +526,14 @@ private fun LibraryChannelEditor(
                     }
                     message = null
                 }
-                catch (error: Exception) { message = error.message }
+                catch (error: Exception) { message = said(error, "Couldn't preview the matches. Try again.") }
                 finally { busy = false }
             }
         }) { Text("Preview matches") }
         subjectPreview?.let { result ->
             Text("${result.matched} matches; checked ${result.processed} of ${result.total}")
-            Text(if (result.complete) "Scan complete" else "Partial selection · ${result.state}")
-            result.error?.let { Text(it) }
+            Text(if (result.complete) "Scan complete" else if (encore) "Still looking for matches" else "Partial selection · ${result.state}")
+            result.error?.let { Text(if (encore) "Matching stopped. Preview the matches again." else it) }
             Row { listOf("match" to "Matched", "uncertain" to "Uncertain", "no_match" to "Excluded").forEach { (value, label) -> TextButton(onClick = { subjectFilter = value; subjectCursor = null }) { Text(label) } } }
             result.rows.forEach { row ->
                 Text(row.title); Text(row.reason, style = MaterialTheme.typography.bodySmall)
@@ -534,25 +573,37 @@ private fun LibraryChannelEditor(
                 scope.launch {
                     runCatching { vm.api().rebuildLibraryChannel(existing.id, LibraryChannelRebuild(existing.revision, activation = "next_programme")) }
                         .onSuccess { message = "The new schedule will begin after this programme." }
-                        .onFailure { message = it.message }
+                        .onFailure { message = said(it, "Couldn't change the schedule. Try again.") }
                 }
             }) { Text("Apply after this programme") }
             Button(enabled = !busy, onClick = {
                 scope.launch {
                     runCatching { vm.api().rebuildLibraryChannel(existing.id, LibraryChannelRebuild(existing.revision, activation = "next_rotation", reshuffle = true)) }
                         .onSuccess { message = "The next rotation was reshuffled." }
-                        .onFailure { message = it.message }
+                        .onFailure { message = said(it, "Couldn't reshuffle. Try again.") }
                 }
             }) { Text("Reshuffle next rotation") }
-            TextButton(enabled = !busy, onClick = {
+            var confirmDelete by remember { mutableStateOf(false) }
+            fun delete() {
                 scope.launch {
                     runCatching { vm.api().deleteLibraryChannel(existing.id, existing.revision) }
                         .onSuccess {
                             preferences.edit().remove(draftKey).remove("$draftKey:step").remove("$draftKey:subjectJob").remove("$draftKey:subjectRecipe").remove("$draftKey:saveAttempt").apply()
                             onSaved()
-                        }.onFailure { message = it.message }
+                        }.onFailure { message = said(it, "Couldn't delete this channel. Try again.") }
                 }
-            }) { Text("Delete channel") }
+            }
+            TextButton(enabled = !busy, onClick = { if (encore) confirmDelete = true else delete() }) { Text("Delete channel") }
+            if (confirmDelete) androidx.compose.material3.AlertDialog(
+                onDismissRequest = { confirmDelete = false },
+                title = { Text("Delete ${existing.name}?") },
+                text = {
+                    val whose = if (existing.visibility == LibraryChannelVisibility.shared) " for every viewer" else ""
+                    Text("The channel and its schedule are removed$whose. Its titles stay in your library. This cannot be undone.")
+                },
+                confirmButton = { TextButton(onClick = { confirmDelete = false; delete() }) { Text("Delete channel") } },
+                dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Keep") } },
+            )
         }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -576,7 +627,7 @@ private fun LibraryChannelEditor(
                         ))
                         preferences.edit().remove(draftKey).remove("$draftKey:step").remove("$draftKey:subjectJob").remove("$draftKey:subjectRecipe").remove("$draftKey:saveAttempt").apply()
                         onSaved()
-                    } catch (error: Exception) { message = error.message; busy = false }
+                    } catch (error: Exception) { message = said(error, "Couldn't save this channel. Check that your server is on, then try again."); busy = false }
                 }
             }) { Text("Save") }
         }
@@ -586,5 +637,17 @@ private fun LibraryChannelEditor(
             TextButton(onClick = onCancel) { Text("Cancel") }
         }
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    }
+}
+
+/** A refused change to a channel, by the server's code where it gives one a viewer can act on; else [plain]. */
+internal fun editorFailure(error: Throwable, plain: String): String {
+    val refused = error as? retrofit2.HttpException ?: return plain
+    val body = runCatching { refused.response()?.errorBody()?.string() }.getOrNull()
+    return when (libraryChannelStartFailure(refused.code(), body).code) {
+        "channel_limit_exceeded" -> "You have as many channels as your server allows. Delete one first."
+        "channel_revision_changed" -> "This channel was changed somewhere else. Close this and open it again."
+        "channel_empty" -> "Nothing in your libraries matches. Change what belongs and try again."
+        else -> plain
     }
 }

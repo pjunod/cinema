@@ -894,7 +894,7 @@ WITH input AS (SELECT json($1) AS body), snapshot AS (
   WHEN payload_matches=0 OR head_matches=0 OR attested=0 OR variant_matches=0 THEN 'artifact_conflict'
   ELSE 'published' END AS outcome FROM snapshot
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_copy_commands(id,operation,request_json,result_json)
  SELECT json_extract(body,'$.token.claim_id'),'publish_copy_index_v3',body,
   CASE WHEN outcome IN ('published','already_published') THEN json_object('outcome',outcome,'job_id',id,
     'result_ref',(CASE WHEN outcome='already_published' THEN result_ref ELSE output END)||'')

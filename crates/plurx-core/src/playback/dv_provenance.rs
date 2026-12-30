@@ -39,7 +39,27 @@ pub struct InFileRow {
     /// `"2.9"` or `"4.0"` when the levels are known.
     #[serde(default)]
     pub cm_version: Option<String>,
+    /// The subset of `levels` Cinema keeps verbatim because it has no
+    /// reading for it (an unknown level number such as 15 or 18, or an
+    /// extended L11). Numbers only: never named, never interpreted. Omitted
+    /// when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<Vec<u8>>,
     pub text: String,
+}
+
+/// What became of the source RPU in the delivered stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveredRpu {
+    /// The source's own RPUs, byte for byte.
+    Source,
+    /// Every RPU rewritten (Profile 7 → 8.1, with or without F+ curves): the
+    /// mapping changes; every extension block, known or not, is kept.
+    Rewritten,
+    /// The picture re-encoded and its RPUs rewritten to 8.1: the extension
+    /// blocks are kept, the mapping is removed.
+    Reencoded,
 }
 
 /// One level the served picture consumed.
@@ -72,6 +92,11 @@ pub struct LeftRow {
     /// metadata at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered: Option<String>,
+    /// When the delivery carries Dolby Vision metadata, whether its RPUs are
+    /// the source's own, rewritten, or re-authored over a re-encode. The text
+    /// says the same in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpu: Option<DeliveredRpu>,
     pub text: String,
 }
 
@@ -178,39 +203,61 @@ pub fn dv_metadata_rows(
                 .copied()
                 .filter(|level| *level != 254)
                 .collect();
+            let unknown: Vec<u8> = levels.untyped.iter().copied().collect();
+            let mut text = format!("{} (CM v{version})", level_list(shown));
+            if !unknown.is_empty() {
+                text.push_str("; not read by Cinema: ");
+                text.push_str(&level_list(unknown.iter().copied()));
+            }
             InFileRow {
                 levels: Some(levels.levels.iter().copied().collect()),
                 cm_version: Some(version.to_owned()),
-                text: format!("{} (CM v{version})", level_list(shown)),
+                unknown: (!unknown.is_empty()).then_some(unknown),
+                text,
             }
         }
         None => InFileRow {
             levels: None,
             cm_version: None,
+            unknown: None,
             text: "Unavailable".into(),
         },
     };
-    let carried = || LeftRow {
+    let carried = |rpu: DeliveredRpu| LeftRow {
         levels: levels.map(|levels| levels.levels.iter().copied().collect()),
         delivered: None,
-        text: levels.map_or_else(
-            || "Unavailable".to_owned(),
-            |levels| level_list(levels.levels.iter().copied().filter(|level| *level != 254)),
-        ),
+        rpu: Some(rpu),
+        text: {
+            let list = levels.map_or_else(
+                || "Unavailable".to_owned(),
+                |levels| level_list(levels.levels.iter().copied().filter(|level| *level != 254)),
+            );
+            match rpu {
+                DeliveredRpu::Source => list,
+                DeliveredRpu::Rewritten => format!("{list} (RPU rewritten to 8.1)"),
+                DeliveredRpu::Reencoded => format!("{list} (re-encoded; RPU rewritten to 8.1)"),
+            }
+        },
     };
     let none_delivered = |range: &str, name: &str| LeftRow {
         levels: None,
         delivered: Some(range.to_owned()),
+        rpu: None,
         text: format!("None; delivered as {name}"),
     };
     // Every Dolby Vision delivery keeps the source RPU's display metadata:
     // the 8.1 conversion and the reconstructed 8.1 both rewrite the mapping
-    // and leave the extension blocks (`author_p81.c`: mode-2 conversion, then
-    // mapping removal), so the display applies all of it.
+    // and leave every extension block, known level or not (mode-2
+    // conversion, then mapping removal; unknown blocks are kept verbatim by
+    // `vendor/dolby_vision` patch 6 and pinned per route by
+    // `transcode::dv_ext_blocks`), so the display applies all of it. The
+    // row still says when the RPU it reaches is not the file's own.
     let (applied, left) = match route {
-        EnhancementRoute::NativeDolbyVision
-        | EnhancementRoute::ConvertedProfile81
-        | EnhancementRoute::ReconstructedProfile81 { .. } => (Vec::new(), carried()),
+        EnhancementRoute::NativeDolbyVision => (Vec::new(), carried(DeliveredRpu::Source)),
+        EnhancementRoute::ConvertedProfile81 => (Vec::new(), carried(DeliveredRpu::Rewritten)),
+        EnhancementRoute::ReconstructedProfile81 { .. } => {
+            (Vec::new(), carried(DeliveredRpu::Reencoded))
+        }
         EnhancementRoute::ProcessedHdr10 {
             display_target,
             creative_trims,
@@ -390,7 +437,17 @@ impl DvMetadataRows {
                 && !text.chars().any(char::is_control)
         };
         let list = |levels: &Option<Vec<u8>>| levels.as_ref().is_none_or(|l| l.len() <= MAX_LEVELS);
+        let unknown_within_levels = self.in_file.unknown.as_ref().is_none_or(|unknown| {
+            unknown.len() <= MAX_LEVELS
+                && self
+                    .in_file
+                    .levels
+                    .as_ref()
+                    .is_some_and(|levels| unknown.iter().all(|level| levels.contains(level)))
+        });
         text(&self.in_file.text)
+            && unknown_within_levels
+            && (self.left_for_display.rpu.is_none() || self.left_for_display.delivered.is_none())
             && text(&self.applied.text)
             && text(&self.left_for_display.text)
             && list(&self.in_file.levels)
@@ -445,6 +502,7 @@ mod tests {
     fn cm40() -> DvTitleLevels {
         DvTitleLevels {
             levels: BTreeSet::from([1, 2, 5, 6, 8, 9, 11, 254]),
+            untyped: Default::default(),
             cm_v40: true,
         }
     }
@@ -452,6 +510,7 @@ mod tests {
     fn cm29() -> DvTitleLevels {
         DvTitleLevels {
             levels: BTreeSet::from([1, 2, 5, 6]),
+            untyped: Default::default(),
             cm_v40: false,
         }
     }
@@ -498,8 +557,76 @@ mod tests {
             let rows = dv_metadata_rows(&route, Some(&cm29())).expect("DV source");
             assert_eq!(rows.in_file.text, "L1 · L2 · L5 · L6 (CM v2.9)");
             assert!(rows.applied.levels.is_empty(), "{route:?}");
-            assert_eq!(rows.left_for_display.text, "L1 · L2 · L5 · L6");
+            let (rpu, text) = match route {
+                EnhancementRoute::ConvertedProfile81 => (
+                    DeliveredRpu::Rewritten,
+                    "L1 · L2 · L5 · L6 (RPU rewritten to 8.1)",
+                ),
+                _ => (
+                    DeliveredRpu::Reencoded,
+                    "L1 · L2 · L5 · L6 (re-encoded; RPU rewritten to 8.1)",
+                ),
+            };
+            assert_eq!(rows.left_for_display.text, text);
+            assert_eq!(rows.left_for_display.rpu, Some(rpu));
+            assert_eq!(rows.left_for_display.delivered, None);
+            assert!(rows.is_well_formed());
         }
+    }
+
+    /// Levels Cinema has no reading for (a CM4+ number such as 15 or 18, or
+    /// an extended L11) are shown by number, said to be unread, and listed
+    /// among what every Dolby Vision delivery leaves for the display. Never
+    /// named: a number is a number until a real source says what it means.
+    #[test]
+    fn unknown_levels_are_listed_by_number_on_every_route() {
+        let levels = DvTitleLevels {
+            levels: BTreeSet::from([1, 2, 11, 15, 18, 200, 254]),
+            untyped: BTreeSet::from([11, 15, 18, 200]),
+            cm_v40: true,
+        };
+        let native = dv_metadata_rows(&EnhancementRoute::NativeDolbyVision, Some(&levels))
+            .expect("DV source");
+        assert_eq!(
+            native.in_file.text,
+            "L1 · L2 · L11 · L15 · L18 · L200 (CM v4.0); not read by Cinema: L11 · L15 · L18 · L200"
+        );
+        assert_eq!(native.in_file.unknown, Some(vec![11, 15, 18, 200]));
+        assert_eq!(
+            native.left_for_display.text,
+            "L1 · L2 · L11 · L15 · L18 · L200"
+        );
+        assert_eq!(native.left_for_display.rpu, Some(DeliveredRpu::Source));
+        assert!(native.is_well_formed());
+        for text in [&native.in_file.text, &native.left_for_display.text] {
+            assert!(
+                !text.contains("DV2") && !text.contains("Vision 2"),
+                "{text}"
+            );
+        }
+
+        let converted = dv_metadata_rows(&EnhancementRoute::ConvertedProfile81, Some(&levels))
+            .expect("DV source");
+        assert_eq!(
+            converted.left_for_display.text,
+            "L1 · L2 · L11 · L15 · L18 · L200 (RPU rewritten to 8.1)"
+        );
+
+        // A transcode carries none of it, and says what it was downgraded to.
+        let processed = dv_metadata_rows(&processed(Some(1000), CreativeTrims::All), Some(&levels))
+            .expect("DV source");
+        assert_eq!(processed.left_for_display.text, "None; delivered as HDR10");
+        assert_eq!(processed.left_for_display.rpu, None);
+        assert!(!processed.applied.levels.iter().any(|applied| applied
+            .level
+            .is_some_and(|level| [15, 18, 200].contains(&level))));
+        assert!(processed.is_well_formed());
+
+        // A wire copy whose unknown list names a level not in the file is
+        // out of shape.
+        let mut forged = native.clone();
+        forged.in_file.unknown = Some(vec![99]);
+        assert!(!forged.is_well_formed());
     }
 
     #[test]
@@ -512,6 +639,7 @@ mod tests {
             LeftRow {
                 levels: None,
                 delivered: Some("hdr10".into()),
+                rpu: None,
                 text: "None; delivered as HDR10".into()
             }
         );
@@ -523,6 +651,7 @@ mod tests {
         assert_eq!(rows.applied.text, "L1 · L2 (some shots)");
         let with_l10 = DvTitleLevels {
             levels: BTreeSet::from([1, 8, 10, 254]),
+            untyped: Default::default(),
             cm_v40: true,
         };
         let rows = dv_metadata_rows(
@@ -638,6 +767,7 @@ mod tests {
     fn a_grade_whose_only_block_is_l254_never_writes_an_empty_text() {
         let levels = DvTitleLevels {
             levels: BTreeSet::from([254]),
+            untyped: Default::default(),
             cm_v40: true,
         };
         let rows = dv_metadata_rows(&EnhancementRoute::NativeDolbyVision, Some(&levels))

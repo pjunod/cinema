@@ -340,7 +340,7 @@ alive afterwards.
 simulators do not exist elsewhere, and a session without one can write code but
 cannot discharge a single acceptance in §8.
 
-CI lane `apple` — `.github/workflows/ci.yml:603-663` — runs on
+CI lane `apple` — `.forgejo/workflows/ci.yml:603-663` — runs on
 `[self-hosted, macOS, ARM64, lab, apple, xcode-26]`, asserts the appletvos SDK
 is exactly `26.5` (`:626`), caches `clients/apple/build/DerivedData` keyed on
 `project.yml` plus `Sources/**` and `Tests/**` (`:639-643`), creates three

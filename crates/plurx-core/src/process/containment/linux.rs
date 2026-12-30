@@ -1,4 +1,4 @@
-use super::NativeDomainLimits;
+use super::{names_leaf, orphans, NativeDomainLimits};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -15,6 +15,7 @@ const MEMBERSHIP_READ_LIMIT: usize = 4096;
 const MOUNTINFO_READ_LIMIT: usize = 131072;
 const PROCS_READ_LIMIT: usize = 65536;
 const CONTROL_FILES: usize = 11;
+const LEAF_PREFIX: &str = "plurx-";
 
 fn refuse(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -302,6 +303,9 @@ pub struct NativeDomainRoot {
     root: PinnedDirectory,
     namespace: File,
     namespace_identity: ObjectIdentity,
+    parent_limits: Option<NativeDomainLimits>,
+    /// Length of the cgroup2 mount point, which begins every path below it.
+    mount_point: usize,
 }
 
 impl NativeDomainRoot {
@@ -317,6 +321,8 @@ impl NativeDomainRoot {
             + MOUNTINFO_READ_LIMIT
             + 1
             + PROCS_READ_LIMIT
+            + 1
+            + CONTROL_READ_LIMIT
             + 1;
         (requested, 3 + 2 + 1, MAX_NATIVE_DOMAINS as u16)
     }
@@ -351,12 +357,69 @@ impl NativeDomainRoot {
         closed.and(observed)
     }
 
+    /// Startup only, under the installation lock and before this daemon's
+    /// first launch: remove the empty leaves of earlier daemons, which a crash
+    /// leaves behind. The kernel refuses to remove a cgroup with a process or a
+    /// child in it, and nothing here ends one.
+    ///
+    /// The lock covers one installation. A second one with the same delegated
+    /// root could lose the leaf that it is about to launch into.
+    pub(crate) fn remove_ended_leaves(path: &Path) -> io::Result<usize> {
+        let root = PinnedDirectory::open(path)?;
+        let removed = (|| {
+            root.verify()?;
+            // Hold the slots, so that this process creates no leaf meanwhile.
+            let slots = factory_slots();
+            if slots
+                .iter()
+                .flatten()
+                .any(|slot| slot.root == root.identity)
+            {
+                return Ok(0);
+            }
+            let mut removed = 0;
+            let listing = format!("/proc/self/fd/{}", root.directory.as_raw_fd());
+            for entry in std::fs::read_dir(listing)? {
+                let name = entry?.file_name();
+                let ours = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(LEAF_PREFIX))
+                    .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok());
+                if !ours {
+                    continue;
+                }
+                let name = CString::new(name.as_bytes()).map_err(|_| refuse("NUL in leaf name"))?;
+                if unsafe {
+                    libc::unlinkat(
+                        root.directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::AT_REMOVEDIR,
+                    )
+                } == 0
+                {
+                    removed += 1;
+                } else {
+                    let error = io::Error::last_os_error();
+                    tracing::warn!(leaf = ?name, %error, "a native cgroup of an earlier daemon stays");
+                }
+            }
+            Ok(removed)
+        })();
+        let closed = root.close();
+        closed.and(removed)
+    }
+
     pub(crate) fn open_finite(
         explicit_root: &Path,
         expected_identity: NativeDomainIdentity,
         expected_limits: NativeDomainLimits,
+        require_clean_parent: bool,
     ) -> io::Result<Self> {
-        Self::open_inner(explicit_root, Some((expected_identity, expected_limits)))
+        let root = Self::open_inner(explicit_root, Some((expected_identity, expected_limits)))?;
+        if require_clean_parent {
+            require_clean_finite_parent(&root.root.directory)?;
+        }
+        Ok(root)
     }
 
     fn open_inner(
@@ -367,24 +430,27 @@ impl NativeDomainRoot {
         root.verify()?;
         let namespace = File::open("/proc/self/ns/cgroup")?;
         let namespace_identity = object(&namespace)?;
-        if let Some((expected_identity, expected_limits)) = finite {
+        let mount_point = if let Some((expected_identity, expected_limits)) = finite {
             if NativeDomainIdentity::observed(root.identity, namespace_identity)
                 != expected_identity
             {
                 return Err(refuse("startup delegated native root identity changed"));
             }
-            validate_finite_delegation(explicit_root, &root.directory)?;
+            let mount_point = validate_finite_delegation(explicit_root, &root.directory)?;
             if read_finite_limits(&root.directory)? != expected_limits {
                 return Err(refuse("startup delegated native limits changed"));
             }
+            mount_point
         } else {
-            validate_namespace_hierarchy(explicit_root, &root.directory, false)?;
-        }
+            validate_namespace_hierarchy(explicit_root, &root.directory, false)?
+        };
         validate_controllers(&root.directory)?;
         Ok(Self {
             root,
             namespace,
             namespace_identity,
+            parent_limits: finite.map(|(_, limits)| limits),
+            mount_point,
         })
     }
 
@@ -401,11 +467,10 @@ impl NativeDomainRoot {
     /// Revalidate the existing delegated ceiling on the original held
     /// directory. A changed/unlimited value never permits an unrestricted
     /// replacement after native selection.
-    pub(crate) fn verify_finite_limits(
-        &self,
-        original_path: &Path,
-        expected: NativeDomainLimits,
-    ) -> io::Result<()> {
+    pub(crate) fn verify_finite_limits(&self, original_path: &Path) -> io::Result<()> {
+        let expected = self
+            .parent_limits
+            .ok_or_else(|| refuse("no original delegated native limits"))?;
         self.verify()?;
         // The full startup path must still name the pinned object before it
         // can identify the ancestor of this specific destination.
@@ -424,6 +489,17 @@ impl NativeDomainRoot {
         Ok(())
     }
 
+    pub(crate) fn verify_finite_leaf_limits(
+        parent: NativeDomainLimits,
+        leaf: NativeDomainLimits,
+    ) -> io::Result<()> {
+        require_exact_memory_pages(leaf.memory_bytes())?;
+        if leaf.memory_bytes() > parent.memory_bytes() || leaf.tasks() > parent.tasks() {
+            return Err(refuse("native leaf limits exceed the delegated parent"));
+        }
+        Ok(())
+    }
+
     /// The delegated parent and each generated child name require exclusive
     /// controller mutation by this owner. External rename/replacement or task
     /// migration by another equally privileged principal is outside this
@@ -437,29 +513,34 @@ impl NativeDomainRoot {
         limits: NativeDomainLimits,
     ) -> Result<OwnedNativeDomain, NativeDomainCreateFailure> {
         self.verify()?;
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if page_size <= 0 || !limits.memory_bytes().is_multiple_of(page_size as u64) {
-            return Err(
-                refuse("native memory limit must be an exact positive page multiple").into(),
-            );
+        if let Some(expected) = self.parent_limits {
+            if read_finite_limits(&self.root.directory)? != expected {
+                return Err(refuse("original delegated native limits changed").into());
+            }
         }
-        let name =
-            CString::new(format!("plurx-{}", uuid::Uuid::new_v4())).expect("UUID has no NUL");
+        require_exact_memory_pages(limits.memory_bytes())?;
+        let name = CString::new(format!("{LEAF_PREFIX}{}", uuid::Uuid::new_v4()))
+            .expect("UUID has no NUL");
         // Reserve all duplications before creating a kernel object.
         let root = self.root.duplicate()?;
         let namespace = self.namespace.try_clone()?;
         let parent = self.root.directory.try_clone()?;
-        let mut lease = FactoryLease::reserve(CreatedDirectory {
-            root,
-            namespace,
-            namespace_identity: self.namespace_identity,
-            parent,
-            name,
-            directory: None,
-            identity: None,
-            controls: std::array::from_fn(|_| None),
-            created: false,
-        })?;
+        let mut lease = FactoryLease::reserve(
+            CreatedDirectory {
+                root,
+                namespace,
+                namespace_identity: self.namespace_identity,
+                mount_point: self.mount_point,
+                parent,
+                name,
+                directory: None,
+                identity: None,
+                controls: std::array::from_fn(|_| None),
+                created: false,
+            },
+            limits,
+            self.parent_limits,
+        )?;
         let SetupCustody::Created(created) =
             lease.custody.as_mut().expect("reserved factory owner")
         else {
@@ -520,36 +601,40 @@ impl NativeDomainRoot {
         self.verify()?;
         let mut summary = NativeFactoryCleanupSummary::default();
         for index in 0..MAX_NATIVE_DOMAINS {
-            let retained = {
+            let mut retained = {
                 let mut slots = factory_slots();
-                if matches!(&slots[index], FactorySlot::CloseUncertain(identity) if *identity == self.root.identity)
-                {
-                    summary.retained += 1;
+                let Some(slot) = slots[index]
+                    .as_mut()
+                    .filter(|slot| slot.root == self.root.identity)
+                else {
                     continue;
+                };
+                match &slot.state {
+                    FactoryState::Owned => continue,
+                    FactoryState::CloseUncertain => {
+                        summary.retained += 1;
+                        continue;
+                    }
+                    FactoryState::Held(_) => {}
                 }
-                let matches = matches!(&slots[index], FactorySlot::Held(held)
-                    if held.custody.root_identity() == self.root.identity);
-                if !matches {
-                    continue;
-                }
-                match std::mem::replace(&mut slots[index], FactorySlot::Reserved) {
-                    FactorySlot::Held(held) => held,
-                    _ => unreachable!("same locked retained slot"),
-                }
+                let FactoryState::Held(retained) =
+                    std::mem::replace(&mut slot.state, FactoryState::Owned)
+                else {
+                    unreachable!("same locked retained slot");
+                };
+                retained
             };
-            let mut retained = retained;
             if let Err(error) = retained.custody.cleanup() {
                 retained.close_uncertain |= lost_close(&error);
-                factory_slots()[index] = FactorySlot::Held(retained);
+                set_factory_state(index, FactoryState::Held(retained));
                 summary.retained += 1;
                 continue;
             }
-            let identity = retained.custody.root_identity();
             if retained.custody.close_files().is_ok() && !retained.close_uncertain {
-                factory_slots()[index] = FactorySlot::Vacant;
+                factory_slots()[index] = None;
                 summary.closed += 1;
             } else {
-                factory_slots()[index] = FactorySlot::CloseUncertain(identity);
+                set_factory_state(index, FactoryState::CloseUncertain);
                 summary.retained += 1;
             }
         }
@@ -561,11 +646,46 @@ impl NativeDomainRoot {
     }
 }
 
-fn validate_finite_delegation(path: &Path, directory: &File) -> io::Result<()> {
+fn validate_finite_delegation(path: &Path, directory: &File) -> io::Result<usize> {
     // An effective write check also refuses a read-only mount. Directory
     // creation and cgroup migration remain separate kernel operations.
     require_effective_access(directory, libc::W_OK | libc::X_OK)?;
     validate_namespace_hierarchy(path, directory, true)
+}
+
+fn require_clean_finite_parent(directory: &File) -> io::Result<()> {
+    let read = |name| {
+        read_original(
+            control(directory, name, libc::O_RDONLY)?,
+            CONTROL_READ_LIMIT,
+        )
+    };
+    let events = read(c"cgroup.events")?;
+    if populated(&events)? {
+        return Err(refuse("delegated native parent is already populated"));
+    }
+    drop(events);
+    let census = read(c"cgroup.stat")?;
+    if event_counter(&census, "nr_descendants")? != 0
+        || event_counter(&census, "nr_dying_descendants")? != 0
+    {
+        return Err(refuse("delegated native parent has prior descendants"));
+    }
+    drop(census);
+    if scalar(&read(c"memory.current")?)? != 0 {
+        return Err(refuse("delegated native parent has prior memory charges"));
+    }
+    Ok(())
+}
+
+fn require_exact_memory_pages(memory: u64) -> io::Result<()> {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 || !memory.is_multiple_of(page_size as u64) {
+        return Err(refuse(
+            "native memory limit must be an exact positive page multiple",
+        ));
+    }
+    Ok(())
 }
 
 fn read_finite_limits(directory: &File) -> io::Result<NativeDomainLimits> {
@@ -578,12 +698,7 @@ fn read_finite_limits(directory: &File) -> io::Result<NativeDomainLimits> {
     let memory = read_limit(c"memory.max")?;
     let tasks = u32::try_from(read_limit(c"pids.max")?)
         .map_err(|_| refuse("native delegated task limit exceeds the supported range"))?;
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if page_size <= 0 || !memory.is_multiple_of(page_size as u64) {
-        return Err(refuse(
-            "native memory limit must be an exact positive page multiple",
-        ));
-    }
+    require_exact_memory_pages(memory)?;
     NativeDomainLimits::new(memory, tasks)
 }
 
@@ -613,21 +728,69 @@ fn validate_domain_type(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
-// Capacity is reserved before mkdir. Active domains, errors and retained owners
-// share these slots; full capacity is an ordinary pre-creation refusal.
+// Reserve each leaf's ceilings under the same lock that assigns its custody
+// slot. A failed setup or uncertain close keeps the original ceilings charged.
 const MAX_NATIVE_DOMAINS: usize = 16;
+type FactorySlot = Option<FactoryReservation>;
 static FACTORY_FAILURES: std::sync::Mutex<[FactorySlot; MAX_NATIVE_DOMAINS]> =
-    std::sync::Mutex::new([const { FactorySlot::Vacant }; MAX_NATIVE_DOMAINS]);
+    std::sync::Mutex::new([const { None }; MAX_NATIVE_DOMAINS]);
+
+struct FactoryReservation {
+    root: ObjectIdentity,
+    limits: NativeDomainLimits,
+    state: FactoryState,
+}
 
 #[allow(
     clippy::large_enum_variant,
     reason = "The fixed inline retention table reserves its complete owner storage before kernel creation."
 )]
-enum FactorySlot {
-    Vacant,
-    Reserved,
+enum FactoryState {
+    Owned,
     Held(RetainedFactoryFailure),
-    CloseUncertain(ObjectIdentity),
+    CloseUncertain,
+}
+
+fn reserve_factory_slot(
+    slots: &mut [FactorySlot],
+    root: ObjectIdentity,
+    limits: NativeDomainLimits,
+    parent_limits: Option<NativeDomainLimits>,
+) -> io::Result<usize> {
+    if let Some(parent) = parent_limits {
+        let mut memory = limits.memory_bytes();
+        let mut tasks = limits.tasks();
+        for sibling in slots.iter().flatten().filter(|slot| slot.root == root) {
+            memory = memory
+                .checked_add(sibling.limits.memory_bytes())
+                .ok_or_else(|| refuse("native sibling memory ceilings overflow"))?;
+            tasks = tasks
+                .checked_add(sibling.limits.tasks())
+                .ok_or_else(|| refuse("native sibling task ceilings overflow"))?;
+        }
+        if memory > parent.memory_bytes() || tasks > parent.tasks() {
+            return Err(refuse(
+                "native sibling ceilings exceed their delegated parent",
+            ));
+        }
+    }
+    let index = slots
+        .iter()
+        .position(Option::is_none)
+        .ok_or_else(|| io::Error::other("native domain custody slots are full"))?;
+    slots[index] = Some(FactoryReservation {
+        root,
+        limits,
+        state: FactoryState::Owned,
+    });
+    Ok(index)
+}
+
+fn set_factory_state(index: usize, state: FactoryState) {
+    factory_slots()[index]
+        .as_mut()
+        .expect("original factory reservation retained")
+        .state = state;
 }
 
 fn factory_slots() -> std::sync::MutexGuard<'static, [FactorySlot; MAX_NATIVE_DOMAINS]> {
@@ -648,6 +811,7 @@ struct CreatedDirectory {
     root: PinnedDirectory,
     namespace: File,
     namespace_identity: ObjectIdentity,
+    mount_point: usize,
     parent: File,
     name: CString,
     directory: Option<File>,
@@ -697,8 +861,10 @@ impl CreatedDirectory {
             files,
             namespace: self.namespace,
             namespace_identity: self.namespace_identity,
+            mount_point: self.mount_point,
             limits,
             state: EntryState::Ready,
+            root_collected: false,
         }
     }
 }
@@ -709,13 +875,6 @@ enum SetupCustody {
 }
 
 impl SetupCustody {
-    fn root_identity(&self) -> ObjectIdentity {
-        match self {
-            Self::Created(created) => created.root.identity,
-            Self::Configured(domain) => domain.root.identity,
-        }
-    }
-
     fn close_files(self) -> io::Result<()> {
         match self {
             Self::Configured(domain) => domain.close_removed(),
@@ -910,13 +1069,17 @@ struct FactoryLease {
 }
 
 impl FactoryLease {
-    fn reserve(created: CreatedDirectory) -> io::Result<Self> {
-        let mut slots = factory_slots();
-        let index = slots
-            .iter()
-            .position(|slot| matches!(slot, FactorySlot::Vacant))
-            .ok_or_else(|| io::Error::other("native domain custody slots are full"))?;
-        slots[index] = FactorySlot::Reserved;
+    fn reserve(
+        created: CreatedDirectory,
+        limits: NativeDomainLimits,
+        parent_limits: Option<NativeDomainLimits>,
+    ) -> io::Result<Self> {
+        let index = reserve_factory_slot(
+            &mut factory_slots()[..],
+            created.root.identity,
+            limits,
+            parent_limits,
+        )?;
         Ok(Self {
             index,
             custody: Some(SetupCustody::Created(created)),
@@ -934,11 +1097,10 @@ impl FactoryLease {
             }
         }
         if let Some(custody) = self.custody.take() {
-            let identity = custody.root_identity();
             let closed = custody.close_files();
             self.close_uncertain |= closed.is_err();
             if self.close_uncertain {
-                factory_slots()[self.index] = FactorySlot::CloseUncertain(identity);
+                set_factory_state(self.index, FactoryState::CloseUncertain);
                 self.owns_slot = false;
                 return closed.and(Err(refuse(
                     "original failed factory descriptor close is uncertain",
@@ -951,7 +1113,7 @@ impl FactoryLease {
             ));
         }
         if self.owns_slot {
-            factory_slots()[self.index] = FactorySlot::Vacant;
+            factory_slots()[self.index] = None;
             self.owns_slot = false;
         }
         Ok(())
@@ -970,18 +1132,20 @@ impl Drop for FactoryLease {
             let _ = self.cleanup();
             return;
         }
-        let mut slots = factory_slots();
-        slots[self.index] = match self.custody.take() {
-            Some(custody) => FactorySlot::Held(RetainedFactoryFailure {
-                custody,
-                close_uncertain: self.close_uncertain,
-                _source: self
-                    .source
-                    .take()
-                    .unwrap_or_else(|| io::Error::other("original native factory owner abandoned")),
-            }),
-            None => FactorySlot::Vacant,
-        };
+        if let Some(custody) = self.custody.take() {
+            set_factory_state(
+                self.index,
+                FactoryState::Held(RetainedFactoryFailure {
+                    custody,
+                    close_uncertain: self.close_uncertain,
+                    _source: self.source.take().unwrap_or_else(|| {
+                        io::Error::other("original native factory owner abandoned")
+                    }),
+                }),
+            );
+        } else {
+            factory_slots()[self.index] = None;
+        }
     }
 }
 
@@ -1076,11 +1240,12 @@ fn setup_failure(source: io::Error, mut lease: FactoryLease) -> NativeDomainCrea
     }
 }
 
+/// Returns the length of the mount point of the cgroup2 mount `path` is on.
 fn validate_namespace_hierarchy(
     path: &Path,
     directory: &File,
     require_migration_write: bool,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     // clone3 checks the calling thread's source cgroup. A daemon's
     // thread-group leader alone cannot identify that migration ancestor.
     let membership = read_original(
@@ -1178,7 +1343,7 @@ fn validate_namespace_hierarchy(
             let closed = held.close();
             closed.and(checked)?;
         }
-        return Ok(());
+        return Ok(mount_point.len());
     }
     Err(refuse("no matching cgroup2 namespace mount"))
 }
@@ -1288,8 +1453,10 @@ struct NativeDomainCore {
     files: Controls,
     namespace: File,
     namespace_identity: ObjectIdentity,
+    mount_point: usize,
     limits: NativeDomainLimits,
     state: EntryState,
+    root_collected: bool,
 }
 
 /// A sealed domain has no kernel tasks. Residual charged memory can remain;
@@ -1424,13 +1591,42 @@ impl NativeDomainCore {
         self.empty().map(|_| ())
     }
 
+    /// Whether orphans of this leaf were collected, so that another look at it
+    /// may now find it empty. Entry is sealed and its one root has already been
+    /// collected by that root's owner, so every child of the daemon still in
+    /// this leaf was adopted and has no owner. Until then the root alone keeps
+    /// the leaf occupied, and collecting could take its status.
+    fn collect_orphans(&self) -> bool {
+        if !self.root_collected {
+            return false;
+        }
+        let mut directory = [0; MAX_CGROUP_PATH_BYTES];
+        let collected =
+            descriptor_path(&self.directory.directory, &mut directory).and_then(|directory| {
+                orphans::collect_as_init(|pid| {
+                    // Another process's record that cannot be read must not
+                    // end the look at the rest.
+                    orphans::membership(pid)
+                        .and_then(|file| read_original(file, MEMBERSHIP_READ_LIMIT))
+                        .is_ok_and(|named| names_leaf(&named, directory, self.mount_point))
+                })
+            });
+        // A failure proves nothing about the leaf: it stays occupied and is
+        // looked at again, exactly as if no orphan had been there.
+        collected.unwrap_or_else(|error| {
+            tracing::debug!(target: "plurx_core::adaptive_resources", %error,
+                "orphans of a native domain were not collected");
+            0
+        }) > 0
+    }
+
     pub fn try_extinction(&mut self) -> io::Result<Option<NativeDomainExtinction>> {
         if self.state != EntryState::Sealed {
             return Err(refuse("native entry must be sealed before extinction"));
         }
         self.verify()?;
         self.files.verify_limits(self.limits)?;
-        if !self.empty()? {
+        if !self.empty()? && !(self.collect_orphans() && self.empty()?) {
             return Ok(None);
         }
         Ok(Some(NativeDomainExtinction {
@@ -1600,6 +1796,13 @@ impl OwnedNativeDomain {
     pub(in crate::process) fn seal_entry(&mut self) {
         self.core_mut().seal_entry();
     }
+    /// Only the owner of this domain's one root calls this, after its own wait
+    /// returned that root's status.
+    pub(in crate::process) fn root_collected(&mut self) {
+        if let Some(core) = self.core.as_mut() {
+            core.root_collected = true;
+        }
+    }
     pub fn request_termination(&mut self) -> io::Result<()> {
         let result = self
             .core
@@ -1638,16 +1841,15 @@ impl OwnedNativeDomain {
             return Ok(false);
         }
         let core = self.core.take().expect("original removed domain");
-        let identity = core.root.identity;
         if let Err(error) = core.close_removed() {
             self.close_uncertain = true;
             if let Some(slot) = self.slot.take() {
-                factory_slots()[slot] = FactorySlot::CloseUncertain(identity);
+                set_factory_state(slot, FactoryState::CloseUncertain);
             }
             return Err(error);
         }
         if let Some(slot) = self.slot.take() {
-            factory_slots()[slot] = FactorySlot::Vacant;
+            factory_slots()[slot] = None;
         }
         Ok(true)
     }
@@ -1675,19 +1877,21 @@ impl Drop for OwnedNativeDomain {
         })();
         match cleanup {
             Ok(()) => {
-                let identity = core.root.identity;
-                factory_slots()[slot] = if core.close_removed().is_ok() && !self.close_uncertain {
-                    FactorySlot::Vacant
+                if core.close_removed().is_ok() && !self.close_uncertain {
+                    factory_slots()[slot] = None;
                 } else {
-                    FactorySlot::CloseUncertain(identity)
-                };
+                    set_factory_state(slot, FactoryState::CloseUncertain);
+                }
             }
             Err(source) => {
-                factory_slots()[slot] = FactorySlot::Held(RetainedFactoryFailure {
-                    custody: SetupCustody::Configured(core),
-                    close_uncertain: self.close_uncertain || lost_close(&source),
-                    _source: source,
-                });
+                set_factory_state(
+                    slot,
+                    FactoryState::Held(RetainedFactoryFailure {
+                        custody: SetupCustody::Configured(core),
+                        close_uncertain: self.close_uncertain || lost_close(&source),
+                        _source: source,
+                    }),
+                );
             }
         }
     }
@@ -1768,6 +1972,7 @@ mod tests {
             parent: root.directory.try_clone().unwrap(),
             root,
             namespace_identity: object(&namespace).unwrap(),
+            mount_point: 0,
             namespace,
             name: CString::new(format!("uncreated-fixture-{}", uuid::Uuid::new_v4())).unwrap(),
             directory: None,
@@ -1826,16 +2031,76 @@ mod tests {
     fn factory_slots_refuse_before_creation_and_release_proven_uncreated_leases() {
         let _serial = FACTORY_TEST_LOCK.lock().unwrap();
         let leases: Vec<_> = (0..MAX_NATIVE_DOMAINS)
-            .map(|_| FactoryLease::reserve(uncreated_factory_fixture()).unwrap())
+            .map(|_| {
+                FactoryLease::reserve(
+                    uncreated_factory_fixture(),
+                    NativeDomainLimits::new(4096, 1).unwrap(),
+                    None,
+                )
+                .unwrap()
+            })
             .collect();
-        assert!(FactoryLease::reserve(uncreated_factory_fixture()).is_err());
+        assert!(FactoryLease::reserve(
+            uncreated_factory_fixture(),
+            NativeDomainLimits::new(4096, 1).unwrap(),
+            None
+        )
+        .is_err());
         assert!(leases.iter().all(|lease| matches!(lease.custody.as_ref(), Some(SetupCustody::Created(created)) if !created.created)));
         drop(leases);
-        let retry = FactoryLease::reserve(uncreated_factory_fixture()).unwrap();
+        let retry = FactoryLease::reserve(
+            uncreated_factory_fixture(),
+            NativeDomainLimits::new(4096, 1).unwrap(),
+            None,
+        )
+        .unwrap();
         drop(retry);
-        assert!(factory_slots()
-            .iter()
-            .all(|slot| matches!(slot, FactorySlot::Vacant)));
+        assert!(factory_slots().iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn explicit_leaf_ceiling_fits_both_parent_dimensions_exactly() {
+        let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        assert!(page > 1);
+        let limits = |bytes, pids| NativeDomainLimits::new(bytes, pids).unwrap();
+        let parent = limits(4 * page, 16);
+        for (leaf, allowed) in [
+            (limits(2 * page, 8), true),
+            (parent, true),
+            (limits(4 * page + 1, 8), false),
+            (limits(5 * page, 8), false),
+            (limits(2 * page, 17), false),
+            (limits(page + 1, 8), false),
+        ] {
+            assert_eq!(
+                NativeDomainRoot::verify_finite_leaf_limits(parent, leaf).is_ok(),
+                allowed
+            );
+        }
+    }
+
+    #[test]
+    fn delegated_sibling_ceilings_fit_before_custody_changes() {
+        let root = ObjectIdentity {
+            device: 1,
+            inode: 1,
+            mount: 1,
+        };
+        let other = ObjectIdentity { inode: 2, ..root };
+        let mut slots: [FactorySlot; 3] = [const { None }; 3];
+        let parent = Some(NativeDomainLimits::new(16_384, 8).unwrap());
+        let first = NativeDomainLimits::new(8192, 4).unwrap();
+        let index = reserve_factory_slot(&mut slots, root, first, parent).unwrap();
+        let over_memory = NativeDomainLimits::new(12_288, 4).unwrap();
+        let over_tasks = NativeDomainLimits::new(8192, 5).unwrap();
+        assert!(reserve_factory_slot(&mut slots, root, over_memory, parent).is_err());
+        assert!(reserve_factory_slot(&mut slots, root, over_tasks, parent).is_err());
+        assert_eq!(slots.iter().flatten().count(), 1);
+        assert_eq!(slots[index].as_ref().unwrap().limits, first);
+        let _other = reserve_factory_slot(&mut slots, other, over_memory, parent).unwrap();
+        slots[index].as_mut().unwrap().state = FactoryState::CloseUncertain;
+        assert!(reserve_factory_slot(&mut slots, root, over_memory, parent).is_err());
+        reserve_factory_slot(&mut slots, root, first, parent).unwrap();
     }
 
     #[test]
@@ -1845,7 +2110,8 @@ mod tests {
         let original_root = created.root.identity;
         let original_name = created.name.clone();
         created.created = true;
-        let lease = FactoryLease::reserve(created).unwrap();
+        let lease = FactoryLease::reserve(created, NativeDomainLimits::new(4096, 1).unwrap(), None)
+            .unwrap();
         let slot = lease.index;
         // Wrong filesystem refuses cleanup and must retain synthetic custody.
         let mut failure = setup_failure(io::Error::from_raw_os_error(libc::ENOSPC), lease);
@@ -1853,7 +2119,7 @@ mod tests {
         assert!(failure.retry_cleanup().is_err());
         drop(failure);
         let mut slots = factory_slots();
-        let FactorySlot::Held(retained) = &slots[slot] else {
+        let FactoryState::Held(retained) = &slots[slot].as_ref().unwrap().state else {
             panic!("ignored error must retain original custody");
         };
         assert_eq!(retained._source.raw_os_error(), Some(libc::ENOSPC));
@@ -1864,7 +2130,7 @@ mod tests {
         assert_eq!(created.name, original_name);
         assert!(created.directory.is_none());
         // Fixture never created a kernel object; explicit fixture teardown.
-        slots[slot] = FactorySlot::Vacant;
+        slots[slot] = None;
     }
 
     fn unavailable_domain_fixture(state: EntryState) -> OwnedNativeDomain {
@@ -1872,7 +2138,9 @@ mod tests {
         created.directory = Some(created.root.directory.try_clone().unwrap());
         created.identity = Some(created.root.identity);
         created.created = true;
-        let mut lease = FactoryLease::reserve(created).unwrap();
+        let mut lease =
+            FactoryLease::reserve(created, NativeDomainLimits::new(4096, 1).unwrap(), None)
+                .unwrap();
         let null = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -1914,7 +2182,7 @@ mod tests {
             let slot = domain.slot.unwrap();
             drop(domain);
             let mut slots = factory_slots();
-            let FactorySlot::Held(retained) = &mut slots[slot] else {
+            let FactoryState::Held(retained) = &mut slots[slot].as_mut().unwrap().state else {
                 panic!("unknown drop must retain original slot");
             };
             let SetupCustody::Configured(core) = &retained.custody else {
@@ -1930,8 +2198,15 @@ mod tests {
                     }
             );
             assert!(retained.custody.cleanup().is_err());
+            let original = slots[slot].as_ref().unwrap();
+            let limits = original.limits;
+            let root = original.root;
+            assert!(reserve_factory_slot(&mut slots[..], root, limits, Some(limits)).is_err());
             // This fixture owns no actual cgroup or process; explicit teardown.
-            slots[slot] = FactorySlot::Vacant;
+            slots[slot] = None;
+            let replacement =
+                reserve_factory_slot(&mut slots[..], root, limits, Some(limits)).unwrap();
+            slots[replacement] = None;
         }
     }
 
@@ -2019,6 +2294,48 @@ mod tests {
         assert_eq!(proof.identity(), domain.identity());
         domain.remove_extinct(proof).unwrap();
         assert!(domain.try_extinction().is_err());
+    }
+
+    #[test]
+    #[ignore = "needs a delegated cgroup; run by make container-restart-check"]
+    fn a_start_removes_only_the_empty_leaves_of_earlier_daemons() {
+        let _serial = FACTORY_TEST_LOCK.lock().unwrap();
+        let path =
+            std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("explicit delegated root required");
+        let path = Path::new(&path);
+        let leaf = || path.join(format!("{LEAF_PREFIX}{}", uuid::Uuid::new_v4()));
+        let (empty, parent, populated) = (leaf(), leaf(), leaf());
+        let foreign = path.join(format!("{LEAF_PREFIX}operator"));
+        for directory in [&empty, &parent, &populated, &foreign] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::create_dir(parent.join("child")).unwrap();
+        let mut process = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        std::fs::write(populated.join("cgroup.procs"), process.id().to_string()).unwrap();
+
+        // A leaf that this process still owns says that it is not starting.
+        let root = NativeDomainRoot::open(path).unwrap();
+        let domain = root
+            .create_domain(NativeDomainLimits::new(64 * 1024 * 1024, 8).unwrap())
+            .unwrap();
+        assert_eq!(NativeDomainRoot::remove_ended_leaves(path).unwrap(), 0);
+        assert!(empty.exists());
+        drop(domain);
+
+        let removed = NativeDomainRoot::remove_ended_leaves(path);
+        let alive = process.try_wait().unwrap().is_none();
+        let left = [&empty, &parent, &populated, &foreign].map(|directory| directory.exists());
+        process.kill().unwrap();
+        process.wait().unwrap();
+        for directory in [&parent.join("child"), &parent, &populated, &foreign] {
+            let _ = std::fs::remove_dir(directory);
+        }
+        assert_eq!(removed.unwrap(), 1);
+        assert!(alive, "nothing ends a process");
+        assert_eq!(left, [false, true, true, true]);
     }
 
     #[test]

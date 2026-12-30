@@ -25,7 +25,9 @@ pub mod clock;
 pub mod coordination;
 #[cfg(feature = "hiqlite-store")]
 pub mod membership;
+pub mod membership_types;
 pub mod migration;
+pub mod replication_status;
 pub mod timing;
 
 pub const NODE_ID_FILENAME: &str = "node.id";

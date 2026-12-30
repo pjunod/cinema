@@ -2,7 +2,7 @@
 
 **Status:** done · records moved verbatim from `STATUS.md` on 2026-09-24
 
-**Moved here from [STATUS.md](../../STATUS.md) on 2026-09-24**, verbatim, by
+**Moved here from [STATUS.md](../status/STATUS.md) on 2026-09-24**, verbatim, by
 [LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](../ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)
 M6. Each section keeps its original heading under the date it was first
 recorded in `STATUS.md`; relative links are re-based to this folder and
@@ -10,6 +10,30 @@ nothing else changed. Newest first. These are records: a section here
 describes the state on the day it was written, and
 `tests/operations/test_status_pr_claims.py` keeps holding it to the same
 merged-pull-request rule it held in `STATUS.md`.
+
+## 2026-12-25 · One method for shared video copies
+
+- **2026-12-25 · One method for shared video copies:** Claude, E-45279CB676. The bounded copy builds for Windows and the whole-film copy is deleted. Next: a first real Windows playback run ([Windows port status](WINDOWS-PORT-STATUS.md)).
+
+## 2026-12-24 · Sign in a new device from a signed-in one
+
+- **2026-12-24 · Sign in a new device from a signed-in one:** Landed 2026-12-25 (#3000), not yet run on phones or TVs. [Design](../features/DEVICE-SIGN-IN.md).
+
+## 2026-11-09 · Pipeline contract v2 integration
+
+- **2026-11-09 · Pipeline contract v2 integration:** Owner Claude (resumed 2026-11-11 from the Codex handoff); final qualification in progress. T1–T7 are integrated; review and security corrections are complete. [Promotion #1469](http://forge.lan:3000/noirr/plurx/pulls/1469) carries qualification progress, retained passing evidence and the immutable landing receipt. [Contract](../features/PIPELINE-CONTRACT.md); [historical effort ledger](../archive/PIPELINE-V2-CINEMA-STATUS.md). Paul owns deployment and post-deploy Curator handoff acceptance.
+
+## 2026-11-07 · Pipeline contract v2 (cinema slice)
+
+Owner Claude (claude-opus-5-5, session 01BCWL9z). Built on `effort/pipeline-v2` as task PRs T1–T7 ([#1404](http://forge.lan:3000/noirr/plurx/pulls/1404)–[#1409](http://forge.lan:3000/noirr/plurx/pulls/1409) and T7 [#1463](http://forge.lan:3000/noirr/plurx/pulls/1463), the INTEGRATION.md rewrite); M0 merged to `main` as 29d61b824. The ledger is archived at [docs/archive/PIPELINE-V2-CINEMA-STATUS.md](../archive/PIPELINE-V2-CINEMA-STATUS.md); T1 is merged into the effort; what is left is review of T2–T7, the Main promotion gate and the qualification receipt.
+
+## 2026-10-26 · Subtitle completion
+
+- **2026-10-26 · Subtitle completion:** [live status](SUBTITLE-COMPLETION-STATUS.md). Owner Codex /root; [PR #1292](http://forge.lan:3000/noirr/plurx/pulls/1292) batches all caption operations and native delivery. Review and moving-runtime qualification pass; useful captions at 13.3/14.6s on two CPUs. Final gate and landing are tracked on the PR. Paul deploys.
+
+## 2026-10-25 · Progressive subtitle setup repair
+
+- **2026-10-25 · Progressive subtitle setup repair:** [live status](SUBTITLE-SETUP-REPAIR-STATUS.md). Owner Codex /root; [#1283](http://forge.lan:3000/noirr/plurx/pulls/1283) batches `codex/subtitle-setup-repair` to `main`. Install response and setup UX fixes are built locally; FIFO model-test admission is built locally. Adversarial review found no actionable issues; qualification and landing are tracked on the PR.
 
 ## 2026-10-19 · Desktop Compose host controls
 
@@ -376,3 +400,12 @@ Android versionCode 89.
 ## macOS source installation and the missing tray
 
 **Source correction built; PR review pending.** The first tray promotion packaged the companion for release archives but left `make install-macos` on the daemon-only path. Source installation now stages a complete native runtime and companion before migration; the explicit server-only path retains legacy prefix installs. [Desktop controls](../server/DESKTOP-CONTROL.md) explains installation, opening the app and separate login preferences. The focused controller/migration and installer regressions pass; independent PR review remains pending.
+
+## Desktop Compose host controls (moved from the status page on 2026-12-22)
+
+- **2026-10-19 · desktop Compose host controls:** native installer correction is
+  recorded in PR #1226. Linux Docker companion builds only the host tray,
+  pins the selected local deployment, and controls graceful lifecycle and
+  durable startup policy; source/published-image upgrades retain their existing
+  deployment paths. Focused fixture validation is recorded in its PR; real
+  desktop/engine acceptance and custom Pi ownership migration remain open.

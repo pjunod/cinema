@@ -219,6 +219,8 @@ struct PendingFiniteClose {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effect {
     Arm(Uuid),
+    #[cfg(target_os = "linux")]
+    FiniteInputArm,
     #[cfg_attr(
         not(test),
         expect(
@@ -261,6 +263,12 @@ pub(crate) enum PreReservationRefusal {
     Draining,
     #[error("original continuous create cutoff elapsed before R admission")]
     ContinuousCutoff,
+    #[cfg(target_os = "linux")]
+    #[error("direct read domain is closing")]
+    DirectReadDomainClosing,
+    #[cfg(target_os = "linux")]
+    #[error("the capacity sample expired before the reservation")]
+    CapacityEvidenceExpired,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -286,6 +294,23 @@ pub(crate) enum OperationError {
 impl From<AdmissionRefusal> for OperationError {
     fn from(error: AdmissionRefusal) -> Self {
         Self::Admission(error)
+    }
+}
+impl OperationError {
+    /// The journal's own admission check definitely refused this prepare for
+    /// another unsettled producer: nothing was committed or acquired, and a
+    /// later request can outlive it. The same condition the ledger reports as
+    /// `InsufficientEvidence`; an uncertain commit is never one.
+    pub(crate) fn journal_refusal(&self) -> Option<AdmissionRefusal> {
+        match self {
+            Self::Custody(error)
+                if error.kind == crate::resource_custody::ErrorKind::ProducerBusy
+                    && error.certainty != CommitCertainty::Unknown =>
+            {
+                Some(AdmissionRefusal::InsufficientEvidence)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -809,20 +834,18 @@ impl NodeResourceRuntime {
                                             )
                                     );
                                     let claims_match = claims.is_some_and(|claims| {
-                                        claims == [entry.memory_claim].as_slice()
+                                        matches!(claims, [claim] if ledger.rebound_claim_matches(
+                                            entry, role.demand, *claim, grant.proposed_containment, contained,
+                                        ))
                                     });
                                     if !resources_fit || !claims_match {
-                                        let normalized = claims.and_then(|claims| {
-                                            let [claim] = claims else {
-                                                return None;
-                                            };
-                                            ledger.producer_claims(role.demand, *claim, contained).ok()
-                                        });
                                         tracing::warn!(
                                             wanted_resources = ?role.demand.resources,
                                             admitted_resources = ?entry.resources,
                                             wanted_claims = ?claims,
-                                            normalized_claims = ?normalized,
+                                            wanted_containment = ?contained,
+                                            granted_containment = ?grant.proposed_containment,
+                                            admitted_containment = ?entry.contained,
                                             admitted_memory_claim = ?entry.memory_claim,
                                             admitted_task_claim = ?entry.task_claim,
                                             "finite successor demand does not match its rebound charge"
@@ -1210,6 +1233,13 @@ impl NodeResourceRuntime {
             {
                 return Err(error);
             }
+            // A direct source ends through its own retirement, which its
+            // application owner must leave first. A cancel here would also
+            // take the read domain away from the sources reading through it.
+            #[cfg(target_os = "linux")]
+            if bundle.roles.iter().any(direct_source::owns_role) {
+                return Err(error);
+            }
             // A late commit never bypasses current cap epoch/drain. Cancel each
             // intact Prepared member durably; cancellation midway retains the
             // exact pending transition and every unrefunded role.
@@ -1285,13 +1315,15 @@ impl NodeResourceRuntime {
         }
     }
 
-    /// Resolve/acknowledge the original accepted prepare for cleanup only.
+    /// Resolve/acknowledge the original prepare for cleanup only. `false`
+    /// preserves a definitely rejected/rolled-back prepare for planning's own
+    /// no-entry disposal; an uncertain commit stays an error and stays held.
     /// No eligibility check, generic cancellation or native launch is granted.
     #[cfg(target_os = "linux")]
     pub(in crate::adaptive_resources::runtime) async fn acknowledge_planning_preparation_for_cleanup(
         &self,
         owner: &OwnedPreparation,
-    ) -> Result<(), OperationError> {
+    ) -> Result<bool, OperationError> {
         self.validate_preparation(owner)?;
         let mut bundle = owner.state.lock().await;
         if !bundle
@@ -1301,7 +1333,16 @@ impl NodeResourceRuntime {
         {
             return Err(OperationError::State);
         }
-        self.acknowledge_preparation_bundle(&mut bundle).await
+        match self.acknowledge_preparation_bundle(&mut bundle).await {
+            Ok(()) => Ok(true),
+            Err(OperationError::Custody(error))
+                if finite_prepare_definitely_unaccepted(&bundle)
+                    && error.certainty != CommitCertainty::Unknown =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn acknowledge_preparation_bundle(
@@ -1330,6 +1371,14 @@ impl NodeResourceRuntime {
                     if bundle.roles.iter().any(|role| {
                         role.planning_tasks.is_some() || role.planning_metadata.is_some()
                     }) {
+                        bundle.prepare.acknowledge(&self.journal)?;
+                        return Err(error.into());
+                    }
+                    // A direct source's daemon owner, response budget and
+                    // read-domain members outlive the refusal too. Its own
+                    // retirement refunds each role once they have closed.
+                    #[cfg(target_os = "linux")]
+                    if bundle.roles.iter().any(direct_source::owns_role) {
                         bundle.prepare.acknowledge(&self.journal)?;
                         return Err(error.into());
                     }
@@ -1375,27 +1424,59 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
-    #[expect(
-        dead_code,
-        reason = "Same-command retry of an Unknown prepare is retained; no current production maintenance or fixture invokes this explicit reconciliation step yet."
-    )]
-    pub(crate) async fn retry_preparation(
-        &self,
-        owner: &OwnedPreparation,
-        deadline: Instant,
-    ) -> Result<(), OperationError> {
-        self.validate_preparation(owner)?;
-        owner
-            .state
-            .lock()
-            .await
-            .prepare
-            .retry(&self.journal, deadline)
+    /// Submit each prepare whose COMMIT outcome is unknown once more, as the
+    /// SAME retained command and operation ID: the journal either finds its
+    /// stored result or commits it now, so nothing is charged twice. The
+    /// journal refuses every other prepare behind an uncertain one, so this
+    /// covers every kind of producer and needs no caller to come back. Nothing
+    /// is refunded here; the resolved result stays with its original bundle for
+    /// that producer's own cleanup. Still uncertain means still held.
+    #[cfg(target_os = "linux")]
+    async fn resolve_uncertain_prepares(&self, deadline: Instant) {
+        for id in self.journal.uncertain_prepares() {
+            let Some(state) = self
+                .operations
+                .lock()
+                .ok()
+                .and_then(|book| book.bundles.get(&id).cloned())
+            else {
+                continue;
+            };
+            let resolved = tokio::time::timeout_at(deadline.into(), async {
+                let mut bundle = state.lock().await;
+                // Take a result no caller has read yet before submitting again.
+                let known = bundle.prepare.resolve().await;
+                if !matches!(&known, Err(OperationError::Custody(error))
+                    if error.certainty == CommitCertainty::Unknown)
+                {
+                    return known;
+                }
+                bundle.prepare.retry(&self.journal, deadline)?;
+                bundle.prepare.resolve().await
+            })
+            .await;
+            match resolved {
+                Ok(Ok(_)) => tracing::info!(operation = %id, "uncertain resource prepare resolved"),
+                Ok(Err(OperationError::Custody(error)))
+                    if error.certainty == CommitCertainty::RolledBack =>
+                {
+                    tracing::warn!(operation = %id, %error, "uncertain resource prepare was refused");
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(operation = %id, %error, "uncertain resource prepare stays held");
+                }
+                Err(_) => {
+                    tracing::warn!(operation = %id, "uncertain resource prepare stays held");
+                }
+            }
+        }
     }
 
     /// The actual owned launcher is reached only AFTER arm commit. A named root
     /// can be invoked once; ambiguous/cancelled invocation is never replayed.
-    /// LiveOnly roots remain unsupported for production restart qualification.
+    /// LiveOnly roots survive restart only as held custody, except the fixed
+    /// planning P/M graphs that `resource_custody::planning_exit` closes on a
+    /// proven PID namespace extinction.
     #[cfg(test)]
     pub(crate) async fn spawn_root(
         &self,
@@ -1513,6 +1594,12 @@ impl NodeResourceRuntime {
                 }) {
                     finite.native_arm_prior_sequence = Some(role.sequence);
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(copy) = role.copy_vod.as_mut().filter(|copy| {
+                    copy.native_plan.is_some() && named_arm == Some(copy.acquisition_id)
+                }) {
+                    copy.native_arm_prior_sequence = Some(role.sequence);
+                }
                 start_named_transition(
                     &self.journal,
                     role,
@@ -1575,12 +1662,13 @@ impl NodeResourceRuntime {
                                     .native_factory
                                     .as_ref()
                                     .ok_or(OperationError::State)?,
-                                command: &finite.command,
+                                command: finite.command.native_command(),
                                 descriptors: native_descriptors.ok_or(OperationError::State)?,
                                 allowance: plan.allowance,
                                 limits: plan.limits,
                                 deadline,
                                 continuous: role.continuous_entry_deadline.as_ref(),
+                                pid_namespace: self.owner.platform_domain.namespace.as_deref(),
                             }),
                             None => None,
                         };
@@ -1592,18 +1680,38 @@ impl NodeResourceRuntime {
                                 &mut finite.entered,
                                 #[cfg(target_os = "linux")]
                                 native,
+                                false,
                             )
                             .await
                     }
                     #[cfg(target_os = "linux")]
                     NamedAdapter::Copy => {
+                        let copy = role.copy_vod.as_mut().ok_or(OperationError::State)?;
+                        let native = match copy.native_plan.as_ref() {
+                            Some(plan) => Some(physical_graph::finite_native::NativeRootEntry {
+                                factory: copy.native_factory.as_ref().ok_or(OperationError::State)?,
+                                command: crate::process::contained_launch::FiniteNativeCommand::RollingCopy(
+                                    &copy.command,
+                                    copy.command.native_engine.as_deref().ok_or(OperationError::State)?,
+                                ),
+                                descriptors: native_descriptors.ok_or(OperationError::State)?,
+                                allowance: plan.allowance,
+                                limits: plan.limits,
+                                deadline,
+                                continuous: role.continuous_entry_deadline.as_ref(),
+                                pid_namespace: self.owner.platform_domain.namespace.as_deref(),
+                            }),
+                            None => None,
+                        };
+                        let process_creation_denied = copy.root_process_creation_denied;
                         graph
                             .spawn_selected_durable_root(
                                 command,
                                 work,
                                 arm,
-                                &mut role.copy_vod.as_mut().ok_or(OperationError::State)?.entered,
-                                None,
+                                &mut copy.entered,
+                                native,
+                                process_creation_denied,
                             )
                             .await
                     }
@@ -1990,8 +2098,16 @@ impl NodeResourceRuntime {
         if transition.effect != Effect::Settle {
             transition.operation.acknowledge(&self.journal)?;
         }
-        if let Effect::Arm(member) = transition.effect {
-            role.armed.insert(member);
+        match transition.effect {
+            Effect::Arm(member) => {
+                role.armed.insert(member);
+            }
+            #[cfg(target_os = "linux")]
+            Effect::FiniteInputArm => {
+                let finite = role.finite_vod.as_ref().ok_or(OperationError::State)?;
+                role.armed.extend(finite.source_members.iter().copied());
+            }
+            _ => {}
         }
         match transition.effect {
             Effect::Scratch(member) => scratch::acknowledge(role, member)?,
@@ -2271,9 +2387,10 @@ fn start_named_transition(
     }
     // No fresh Arm once the original continuous create cutoff has passed. A
     // transition already started still finishes through its original owner.
-    if matches!(effect, Effect::Arm(_))
-        && continuous_window_closed(role.continuous_entry_deadline.as_ref())
-    {
+    let arms_members = matches!(effect, Effect::Arm(_));
+    #[cfg(target_os = "linux")]
+    let arms_members = arms_members || effect == Effect::FiniteInputArm;
+    if arms_members && continuous_window_closed(role.continuous_entry_deadline.as_ref()) {
         return Err(OperationError::Deadline);
     }
     let handle = role.handle.clone().ok_or(OperationError::State)?;

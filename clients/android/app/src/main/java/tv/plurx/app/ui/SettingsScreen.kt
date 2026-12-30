@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.focusGroup
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Icon
@@ -57,9 +58,12 @@ import tv.plurx.app.ui.components.SafeTopRow
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.components.tvFocusRing
 import tv.plurx.app.ui.theme.Muted
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import androidx.compose.runtime.saveable.rememberSaveable
 
-private val LANGS = listOf(
+internal val LANGS = listOf(
     "eng" to "English", "jpn" to "Japanese", "spa" to "Spanish", "fre" to "French",
     "ger" to "German", "ita" to "Italian", "por" to "Portuguese", "kor" to "Korean",
     "chi" to "Chinese", "rus" to "Russian", "hin" to "Hindi", "ara" to "Arabic",
@@ -75,21 +79,28 @@ fun SettingsScreen(
     onOpenLiveTvSettings: () -> Unit = {},
     onOpenSharing: () -> Unit = {},
     onOpenRemotes: () -> Unit = {},
+    onOpenDiagnostics: () -> Unit = {},
 ) {
+    val encoreTv = LocalEncoreTv.current
+    val encore = encoreTv || LocalEncoreTouch.current
     val preferences by vm.preferences.collectAsStateWithLifecycle()
     val offlineRecords by vm.offlineRecords.collectAsStateWithLifecycle()
     val offlineBookRecords by vm.offlineBookRecords.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
-    val side = formFactor.horizontalPadding()
+    val side = pageSide()
     var audio by rememberEntryPresentation("settings:audio") { mutableStateOf(LANGS.firstOrNull { it.first == vm.audioLang } ?: LANGS.first()) }
     var confirmingSignOut by rememberEntryPresentation("settings:confirmingSignOut") { mutableStateOf(false) }
     var diagnosticSignOutConfirmation by rememberEntryPresentation("settings:diagnosticSignOutConfirmation") { mutableStateOf(false) }
     val diagnosticState by tv.plurx.app.diagnostics.DiagnosticRuntime.state.collectAsStateWithLifecycle()
-    if (diagnosticSignOutConfirmation) {
+    if (diagnosticSignOutConfirmation && !encore) {
         AlertDialog(onDismissRequest={ diagnosticSignOutConfirmation=false },title={ Text("Clear pending local reports and sign out?") },
             text={ Text("Unsubmitted local captures and support credentials are cleared on sign-out. Export or finish a report first to keep it. Submitted reports remain at support.") },
             confirmButton={ TextButton(onClick={ diagnosticSignOutConfirmation=false; vm.logout() }) { Text("Clear local reports and sign out") } },
             dismissButton={ TextButton(onClick={ diagnosticSignOutConfirmation=false }) { Text("Cancel") } })
+    }
+    var approvingDevice by rememberEntryPresentation("settings:approvingDevice") { mutableStateOf(false) }
+    if (approvingDevice && formFactor != FormFactor.Television) {
+        DeviceSignInApprover(vm, onClose = { approvingDevice = false })
     }
     // A build fact, read once and shown in About: it has no switch, so it is
     // not a Developer entry (it left Developer on 2026-10-10).
@@ -105,7 +116,7 @@ fun SettingsScreen(
         it.serverInstanceId == vm.serverInstanceId && it.userId == vm.currentUserId
     }
 
-    if (confirmingSignOut) {
+    if (confirmingSignOut && !encore) {
         AlertDialog(
             onDismissRequest = { confirmingSignOut = false },
             title = { Text("Keep this profile's downloads?") },
@@ -126,17 +137,47 @@ fun SettingsScreen(
         )
     }
 
+    val signOut = {
+        if ((diagnosticState.draft != null && diagnosticState.draft?.state != "submitted") || diagnosticState.pending.any { it.state != "submitted" }) diagnosticSignOutConfirmation = true
+        else if (currentProfileHasDownloads) confirmingSignOut = true
+        else vm.logout()
+    }
+    if (encore) {
+        val state = SettingsState(
+            vm = vm, preferences = preferences,
+            audio = audio, onAudio = { audio = it; vm.setLanguages(it.first, vm.subLang) },
+            liveTvLayout = TvLiveLayout.fromStorage(liveTvLayoutValue),
+            onLiveTvLayout = { selected -> settingsScope.launch { deviceSettings.saveLiveTvLayout(selected.storageValue) } },
+            profileStatus = profileStatus,
+            onOpenLiveTvSettings = onOpenLiveTvSettings, onOpenSharing = onOpenSharing, onOpenRemotes = onOpenRemotes,
+            onOpenDiagnostics = onOpenDiagnostics, onApproveDevice = { approvingDevice = true }, onSignOut = signOut,
+        )
+        if (encoreTv) EncoreSettings(state) else EncoreTouchSettings(state, onBack.takeUnless { LocalTabRoot.current })
+        if (diagnosticSignOutConfirmation) EncoreQuestion(
+            "Clear pending local reports?",
+            "Unsubmitted local captures and support credentials are cleared on sign-out. Export or finish a report first to keep it. Submitted reports remain at support.",
+            listOf("Cancel" to {}, "Clear local reports and sign out" to vm::logout),
+        ) { diagnosticSignOutConfirmation = false }
+        else if (confirmingSignOut) EncoreQuestion(
+            "Keep this profile's downloads?",
+            "Kept downloads stay on this device and reappear when this Cinema profile signs in again.",
+            listOf("Keep and sign out" to vm::logout, "Remove and sign out" to vm::logoutAndRemoveDownloads, "Cancel" to {}),
+        ) { confirmingSignOut = false }
+        return
+    }
+
     // This screen arrived with focus nowhere, so a television's first D-pad
-    // press was spent finding a stop instead of moving between them. Back is
-    // the one control that is always composed here.
-    val backFocus = remember { FocusRequester() }
-    RequestInitialFocus(backFocus)
+    // press was spent finding a stop instead of moving between them. A tab's
+    // first page draws no Back: focus goes to its first setting.
+    val tabRoot = LocalTabRoot.current
+    val arrivalFocus = remember { FocusRequester() }
+    RequestInitialFocus(arrivalFocus)
 
     Column(Modifier.fillMaxSize().navigationBarsPadding()) {
         SafeTopRow(
-            Modifier.fillMaxWidth().padding(start = side - 12.dp, end = side, top = 8.dp),
+            Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = 8.dp),
         ) {
-            TvIconButton(onClick = onBack, modifier = Modifier.focusRequester(backFocus)) {
+            if (!tabRoot) TvIconButton(onClick = onBack, modifier = Modifier.focusRequester(arrivalFocus)) {
                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
             }
             Text("Settings", style = MaterialTheme.typography.titleLarge)
@@ -169,6 +210,9 @@ fun SettingsScreen(
                 )
                 PreferenceSwitch("Autoplay next episode", preferences.autoplayNext, vm::setAutoplayNext)
                 PreferenceSwitch("Skip intros and credits", preferences.autoSkip, vm::setAutoSkip)
+                // A foldable only: Stop keeps what closing always did.
+                if (hasHinge(LocalContext.current)) ChoicePicker("When you close the phone", preferences.closeBehaviour,
+                    tv.plurx.app.data.CloseBehaviour.entries, { it.label }, vm::setCloseBehaviour)
                 // Graduated from Developer: a finished, device-local switch with
                 // its advisory rows. Every form factor draws it — televisions
                 // included, which is where the requirements differ most.
@@ -224,7 +268,9 @@ fun SettingsScreen(
         }
 
         Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = side, vertical = 16.dp),
+            Modifier.fillMaxSize()
+                .then(if (tabRoot) Modifier.focusRequester(arrivalFocus).focusGroup() else Modifier)
+                .verticalScroll(rememberScrollState()).padding(horizontal = side, vertical = 16.dp).padding(bottom = LocalShellInsets.current.bottom),
             verticalArrangement = Arrangement.spacedBy(28.dp),
         ) {
             // Playback → Downloads → Appearance → Account → About on every
@@ -265,14 +311,16 @@ fun SettingsScreen(
             SettingsSection("Account", null) {
                 LabeledValueRow("Signed in as", vm.username ?: "—")
                 LabeledValueRow("Server", serverSettingsLabel(vm.serverName, vm.serverHostname) ?: vm.origin)
+                // Approving from a television is out of scope, like scanning there.
+                if (formFactor != FormFactor.Television) {
+                    PreferenceAction("Sign in another device", onClick = { approvingDevice = true })
+                    PreferenceSwitch("Offer to sign in nearby devices", preferences.nearbySignIn, vm::setNearbySignIn)
+                }
                 PreferenceAction("Change server", onClick = vm::changeServer)
                 PreferenceAction(
                     "Sign out",
                     destructive = true,
-                    onClick = {
-                        if ((diagnosticState.draft != null && diagnosticState.draft?.state != "submitted") || diagnosticState.pending.any { it.state != "submitted" }) diagnosticSignOutConfirmation=true
-                        else if (currentProfileHasDownloads) confirmingSignOut = true else vm.logout()
-                    },
+                    onClick = signOut,
                 )
             }
 
@@ -294,6 +342,14 @@ fun SettingsScreen(
                 }
                 Text("Release startup profile", style = MaterialTheme.typography.bodyLarge)
                 Text(profileStatus, style = MaterialTheme.typography.bodySmall, color = Muted)
+            }
+
+            // Still being built, so it sits under a Developer heading. It
+            // reports and measures; nothing here turns captions on or off.
+            SettingsSection("Developer", null) {
+                var deviceCaptionsOpen by rememberSaveable { mutableStateOf(false) }
+                PreferenceAction("On-device captions", onClick = { deviceCaptionsOpen = !deviceCaptionsOpen })
+                if (deviceCaptionsOpen) DeviceCaptionDeveloperRows()
             }
         }
     }
@@ -331,6 +387,18 @@ private fun PreparedReplacementEnable(
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.padding(horizontal = 8.dp),
         )
+        PreparedReplacementFacts(isTelevision)
+    }
+}
+
+/**
+ * What the last quality change did and what this device can hold, in blocks a
+ * page may give a remote somewhere to stop on.
+ */
+@Composable
+internal fun PreparedReplacementFacts(isTelevision: Boolean, block: @Composable (@Composable () -> Unit) -> Unit = { it() }) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        block { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         // Two rows of advice about the last rung change, and nothing more.
         // Paul's standing rule is that features are not gated in code, so
         // these never block anything and nothing reads them back: they exist
@@ -340,7 +408,7 @@ private fun PreparedReplacementEnable(
         LabeledValueRow("Last change", advice.outcome ?: "—")
         LabeledValueRow("Server preparation", advice.preparation ?: "not reported")
         Text(
-            "Advisory only. The switch above is read once when a player opens, " +
+            "Advisory only. The switch is read once when a player opens, " +
                 "so turning it on takes effect on the next playback; these rows " +
                 "report what happened and never change it.",
             color = Muted,
@@ -352,10 +420,15 @@ private fun PreparedReplacementEnable(
         // no switch here, nothing reads these back, and a condition that is not
         // met never blocks a quality change or the handoff above.
         advice.switch?.let { measured ->
-            LabeledValueRow("Frames at the switch", measured.frames)
-            LabeledValueRow("Audio at the switch", measured.audio)
-            LabeledValueRow("Tap to new quality", measured.visibleIn)
+            // A reading recorded with its window still open has nothing to say
+            // about what it lacks: that is pending, not "Not measured".
+            fun row(value: String?) = value ?: "Not measured".takeIf { measured.settled }
+            row(measured.frames)?.let { LabeledValueRow("Frames at the switch", it) }
+            row(measured.audio)?.let { LabeledValueRow("Audio at the switch", it) }
+            row(measured.visibleIn)?.let { LabeledValueRow("Tap to new quality", it) }
         }
+        } }
+        block { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             "Measuring the switch — what it needs, and what it cannot have:",
             style = MaterialTheme.typography.bodyMedium,
@@ -371,6 +444,7 @@ private fun PreparedReplacementEnable(
                     modifier = Modifier.padding(horizontal = 8.dp),
                 )
             }
+        } }
         preparedReplacementRequirements(
             isTelevision = isTelevision,
             // A successor is never tunneled (requestsTunneling).
@@ -378,7 +452,7 @@ private fun PreparedReplacementEnable(
             sessionIsLive = null,
             observedDownloadBps = null,
             throughputKnown = false,
-        ).forEach { requirement ->
+        ).forEach { requirement -> block {
             Column(
                 Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -405,7 +479,7 @@ private fun PreparedReplacementEnable(
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-        }
+        } }
     }
 }
 
@@ -424,7 +498,7 @@ private fun SettingsSection(
 
 /** A label on the left and its read-only value on the right, like the About row. */
 @Composable
-private fun LabeledValueRow(label: String, value: String) {
+internal fun LabeledValueRow(label: String, value: String) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -442,7 +516,7 @@ private fun LabeledValueRow(label: String, value: String) {
  * colour, the one convention this app has for an irreversible action.
  */
 @Composable
-private fun PreferenceAction(label: String, destructive: Boolean = false, onClick: () -> Unit) {
+internal fun PreferenceAction(label: String, destructive: Boolean = false, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -476,16 +550,20 @@ private fun DisplayCadenceSetting(origin: String) {
         tv.plurx.app.livetv.LiveTvSettingsCard.DisplayCadence.title,
         settings.playback_display_mode_match,
     ) { if (!state.busy) state.write(tv.plurx.app.livetv.LiveTvSettingsChange.DisplayModeMatch(it)) }
-    tv.plurx.app.ui.components.Disclosure("Details") {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Requests only a same-resolution refresh rate matching the delivered cadence. A physical television and HDMI sink must verify the result; the observations below never disable or override the switch.")
-            state.developerReadiness?.items?.firstOrNull { it.id == "android_display_mode_match" }
-                ?.requirements?.forEach { requirement ->
-                    Text("${when (requirement.status) { "met" -> "Met"; "unmet" -> "Needs attention"; else -> "Not observable" }}: ${requirement.title}")
-                    Text(requirement.evidence, style = MaterialTheme.typography.bodySmall)
-                } ?: Text("Readiness is unavailable. That does not gate the switch.")
-            Text(state.message, style = MaterialTheme.typography.bodySmall)
-        }
+    tv.plurx.app.ui.components.Disclosure("Details") { DisplayCadenceDetails(state) }
+}
+
+/** What matching the refresh rate needs from this television, as observed. */
+@Composable
+internal fun DisplayCadenceDetails(state: tv.plurx.app.livetv.LiveTvAdminState) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Requests only a same-resolution refresh rate matching the delivered cadence. A physical television and HDMI sink must verify the result; the observations below never disable or override the switch.")
+        state.developerReadiness?.items?.firstOrNull { it.id == "android_display_mode_match" }
+            ?.requirements?.forEach { requirement ->
+                Text("${when (requirement.status) { "met" -> "Met"; "unmet" -> "Needs attention"; else -> "Not observable" }}: ${requirement.title}")
+                Text(requirement.evidence, style = MaterialTheme.typography.bodySmall)
+            } ?: Text("Readiness is unavailable. That does not gate the switch.")
+        Text(state.message, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -504,65 +582,128 @@ private fun PreferenceSwitch(label: String, checked: Boolean, onCheckedChange: (
     }
 }
 
-@Composable
-private fun AISubtitleSettingsSection(vm: AppViewModel) {
-    var prefs by remember { mutableStateOf<tv.plurx.app.data.AISubtitlePreferences?>(null) }
-    var settings by remember { mutableStateOf<tv.plurx.app.data.AISubtitleSettings?>(null) }
-    var status by remember { mutableStateOf("") }
-    var saving by remember { mutableStateOf(false) }
-    var details by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
-    val auth = tv.plurx.app.data.Session.playbackAuthorization().generation
-    fun current() = tv.plurx.app.data.Session.playbackAuthorization().generation == auth
-    LaunchedEffect(vm, auth) {
+/**
+ * The account's subtitle defaults and, for an administrator, what the server
+ * does when a title has none. [prefs] and [settings] are what the screen
+ * shows. Encore applies a choice when it is made ([choose]); the other
+ * layouts keep theirs until Save.
+ */
+@androidx.compose.runtime.Stable
+internal class SubtitleDefaults(private val vm: AppViewModel) {
+    var prefs by mutableStateOf<tv.plurx.app.data.AISubtitlePreferences?>(null)
+    var settings by mutableStateOf<tv.plurx.app.data.AISubtitleSettings?>(null)
+    /** Read again after a save. Kept out of [settings], which says whether a newer choice was made meanwhile. */
+    var readiness by mutableStateOf<tv.plurx.app.data.AISubtitleReadiness?>(null)
+        private set
+    var status by mutableStateOf("")
+        private set
+    /** Whether [status] says that something was stored. */
+    var applied by mutableStateOf(false)
+        private set
+    var saving by mutableStateOf(false)
+        private set
+    private var storedPrefs: tv.plurx.app.data.AISubtitlePreferences? = null
+    private var storedSettings: tv.plurx.app.data.AISubtitleSettings? = null
+    private val writes = kotlinx.coroutines.sync.Mutex()
+    private val auth = tv.plurx.app.data.Session.playbackAuthorization().generation
+    private fun current() = tv.plurx.app.data.Session.playbackAuthorization().generation == auth
+
+    suspend fun load() {
         try {
             val api = vm.api()
             val personal = api.aiSubtitlePreferences()
-            if (current()) prefs = personal
+            if (current()) { prefs = personal; storedPrefs = personal }
             if (api.me().is_admin && current()) {
                 val value = api.aiSubtitleSettings()
-                if (current()) settings = value
+                if (current()) { settings = value; storedSettings = value; readiness = value.readiness }
             }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { if (current()) status = e.message ?: "Subtitle preferences are unavailable." }
     }
-    SettingsSection("Subtitles", "Applies to playback on your account.") {
-        prefs?.let { value ->
-            val languages = if (LANGS.any { it.first == value.language }) LANGS else LANGS + (value.language to value.language)
-            ChoicePicker("Subtitle language", languages.first { it.first == value.language }, languages, { it.second },
-                onSelect = { prefs = value.copy(language = it.first) })
-            val modes = listOf("auto" to "Auto · only for foreign audio", "always" to "Always", "off" to "Off")
-            ChoicePicker("Show subtitles", modes.firstOrNull { it.first == value.mode } ?: modes.first(),
-                modes, { it.second }, onSelect = { prefs = value.copy(mode = it.first) })
-            TextButton(enabled = !saving, onClick = {
-                saving = true
-                scope.launch {
-                    try {
-                        val saved = vm.api().saveAISubtitlePreferences(value)
-                        if (current()) {
-                            prefs = saved
-                            vm.setLanguages(vm.audioLang, if (saved.mode == "off") "off" else saved.language)
-                            status = "Subtitle defaults saved."
-                        }
-                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (e: Exception) { if (current()) status = e.message ?: "Could not save subtitle defaults." }
-                    finally { saving = false }
-                }
-            }) { Text("Save defaults") }
+
+    /** Stores [value]; a newer edit made meanwhile stays on screen. */
+    suspend fun save(value: tv.plurx.app.data.AISubtitlePreferences): Boolean = write("Subtitle defaults saved.", "Could not save subtitle defaults.") {
+        val saved = vm.api().saveAISubtitlePreferences(value)
+        if (current()) {
+            storedPrefs = saved
+            if (prefs === value) prefs = saved
+            vm.setLanguages(vm.audioLang, if (saved.mode == "off") "off" else saved.language)
         }
-        settings?.let { value ->
+    }
+
+    suspend fun save(value: tv.plurx.app.data.AISubtitleSettings): Boolean = write("AI subtitle settings saved.", "Could not save AI subtitle settings.") {
+        val api = vm.api()
+        // A choice made while the one before it was being stored carries the older revision.
+        val saved = api.saveAISubtitleSettings(value.copy(revision = storedSettings?.revision ?: value.revision).update())
+        if (current()) {
+            storedSettings = saved
+            if (settings === value) settings = saved
+        }
+        // The save stands whether or not the servers' readiness can be read again.
+        catchingUnlessCancelled { api.aiSubtitleSettings().readiness }.onSuccess { if (current()) readiness = it }
+    }
+
+    private suspend fun write(done: String, failed: String, action: suspend () -> Unit): Boolean {
+        saving = true
+        return try { action(); if (current()) { status = done; applied = true }; true }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { if (current()) { status = e.message ?: failed; applied = false }; false }
+        finally { saving = false }
+    }
+
+    /** Applies a choice at once. It outlives the page, and a refusal puts back what is stored. */
+    fun choose(value: tv.plurx.app.data.AISubtitlePreferences) {
+        prefs = value
+        vm.viewModelScope.launch { writes.withLock { if (prefs === value && !save(value) && prefs === value) prefs = storedPrefs } }
+    }
+
+    fun choose(value: tv.plurx.app.data.AISubtitleSettings) {
+        settings = value
+        vm.viewModelScope.launch { writes.withLock { if (settings === value && !save(value) && settings === value) settings = storedSettings } }
+    }
+}
+
+@Composable
+internal fun rememberSubtitleDefaults(vm: AppViewModel): SubtitleDefaults {
+    val state = remember(vm, tv.plurx.app.data.Session.playbackAuthorization().generation) { SubtitleDefaults(vm) }
+    LaunchedEffect(state) { state.load() }
+    return state
+}
+
+/** The account's language, or one this app has no name for. */
+internal fun subtitleLanguages(language: String) = if (LANGS.any { it.first == language }) LANGS else LANGS + (language to language)
+internal val SubtitleModes = listOf("auto" to "Auto \u00B7 only for foreign audio", "always" to "Always", "off" to "Off")
+internal val SubtitleAudiences = listOf("everyone" to "Everyone", "admins" to "Admins only")
+internal val SubtitleQualities = listOf("fast" to "Fast", "balanced" to "Balanced", "best" to "Best")
+
+@Composable
+private fun AISubtitleSettingsSection(vm: AppViewModel) {
+    val state = rememberSubtitleDefaults(vm)
+    var details by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    SettingsSection("Subtitles", "Applies to playback on your account.") {
+        state.prefs?.let { value ->
+            val languages = subtitleLanguages(value.language)
+            ChoicePicker("Subtitle language", languages.first { it.first == value.language }, languages, { it.second },
+                onSelect = { state.prefs = value.copy(language = it.first) })
+            val modes = SubtitleModes
+            ChoicePicker("Show subtitles", modes.firstOrNull { it.first == value.mode } ?: modes.first(),
+                modes, { it.second }, onSelect = { state.prefs = value.copy(mode = it.first) })
+            TextButton(enabled = !state.saving, onClick = { scope.launch { state.save(value) } }) { Text("Save defaults") }
+        }
+        state.settings?.let { value ->
             Text("When a title has no English subtitles", style = MaterialTheme.typography.titleMedium)
-            PreferenceSwitch("Download a match", value.download_match) { settings = value.copy(download_match = it) }
-            PreferenceSwitch("Translate its other subtitles", value.translate_text) { settings = value.copy(translate_text = it) }
-            PreferenceSwitch("Create them from the audio", value.from_audio) { settings = value.copy(from_audio = it) }
-            PreferenceSwitch("Also ahead of time for new titles", value.ahead_of_time) { settings = value.copy(ahead_of_time = it) }
-            val audience = listOf("everyone" to "Everyone", "admins" to "Admins only")
+            PreferenceSwitch("Download a match", value.download_match) { state.settings = value.copy(download_match = it) }
+            PreferenceSwitch("Translate its other subtitles", value.translate_text) { state.settings = value.copy(translate_text = it) }
+            PreferenceSwitch("Create them from the audio", value.from_audio) { state.settings = value.copy(from_audio = it) }
+            PreferenceSwitch("Also ahead of time for new titles", value.ahead_of_time) { state.settings = value.copy(ahead_of_time = it) }
+            val audience = SubtitleAudiences
             ChoicePicker("Who can start AI subtitles", audience.firstOrNull { it.first == value.who } ?: audience.first(),
-                audience, { it.second }, onSelect = { settings = value.copy(who = it.first) })
-            val quality = listOf("fast" to "Fast", "balanced" to "Balanced", "best" to "Best")
+                audience, { it.second }, onSelect = { state.settings = value.copy(who = it.first) })
+            val quality = SubtitleQualities
             ChoicePicker("AI quality", quality.firstOrNull { it.first == value.quality } ?: quality[1],
-                quality, { it.second }, onSelect = { settings = value.copy(quality = it.first) })
-            value.readiness?.let { readiness ->
+                quality, { it.second }, onSelect = { state.settings = value.copy(quality = it.first) })
+            state.readiness?.let { readiness ->
                 TextButton(onClick = { details = !details }) {
                     Text("Ready on ${readiness.summary.ready} of ${readiness.summary.nodes} servers")
                 }
@@ -570,22 +711,8 @@ private fun AISubtitleSettingsSection(vm: AppViewModel) {
                     LabeledValueRow(node.label, node.state.replaceFirstChar(Char::uppercase))
                 }
             }
-            TextButton(enabled = !saving, onClick = {
-                saving = true
-                scope.launch {
-                    try {
-                        val api = vm.api()
-                        val saved = api.saveAISubtitleSettings(value.update())
-                        if (current()) {
-                            settings = saved.copy(readiness = api.aiSubtitleSettings().readiness)
-                            status = "AI subtitle settings saved."
-                        }
-                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                    catch (e: Exception) { if (current()) status = e.message ?: "Could not save AI subtitle settings." }
-                    finally { saving = false }
-                }
-            }) { Text("Save server settings") }
+            TextButton(enabled = !state.saving, onClick = { scope.launch { state.save(value) } }) { Text("Save server settings") }
         }
-        if (status.isNotEmpty()) Text(status, color = Muted)
+        if (state.status.isNotEmpty()) Text(state.status, color = Muted)
     }
 }

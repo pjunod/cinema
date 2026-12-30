@@ -39,6 +39,9 @@ function harness(route="#/"){
     TOKEN:"token",ME:{id:1,is_admin:true},location:{hash:route},PLAYER:{fileId:1,sessionId:"session",_seekPending:null},
     LIVE_TV:{serial:1,pendingChannel:null},LIVE_TV_LEASE:{current:null},LIB_VIEW:null,LIB_PER:"all",LIB_PAGE_AT:0,WATCH_ITEM_PAGE:null,AUTOPLAY:null,
     PlaybackPolicy:policy,liveTvHost:()=>host,playerInputState:()=>player.classList.contains("idle")?"hidden":"transport",
+    // No Playback info panel is open in this harness, so the panel's own
+    // outcomes (Back closes it, idle waits) never apply.
+    playerPanelOutcome:()=>null,
     playerSeekPending:()=>context.PLAYER._seekPending!=null,
     applyPlayerOutcome:(outcome,ctx)=>{calls.push(outcome);if(outcome==="reveal")player.classList.remove("idle");if(outcome==="preview")context.PLAYER._seekPending=20;return true;},
     liveTvInputState:()=>"fullscreen_controls",liveTvApplyOutcome:outcome=>{calls.push(outcome);return true;},
@@ -67,6 +70,23 @@ test("locally opened admin modal rejects select home back and publishes no label
   const modal=h.node("editwrap");modal.overlay=true;
   for(const type of ["select","home","back"])assert.equal(h.remote.dispatch({type},state),"restricted_surface");
   assert.equal(h.remote.snapshot().focused_label,null);assert.equal(h.context.location.hash,"#/");
+});
+test("an open Playback info panel takes only directions and Back, and a menu or dialog above it takes neither",()=>{
+  const h=harness(),moves=[];h.modal.classList.add("open");h.modal.style.display="block";
+  const panel=h.node("statsov");panel.overlay=true;h.player.children.push(panel);
+  Object.assign(h.context,{piMoveFocus:(root,direction)=>{moves.push([root.id,direction]);return true;},playerActivity:()=>{}});
+  const old=h.remote.snapshot();panel.classList.add("on");
+  assert.equal(h.remote.dispatch({type:"navigate",direction:"down"},old),"stale_context");
+  const state=h.remote.snapshot();assert.deepEqual([state.blocked,state.focused_id,state.focused_label,state.text_nonce],[false,null,"",null]);
+  assert.equal(h.dispatch({type:"navigate",direction:"down"}),"applied");assert.deepEqual(moves,[["statsov","down"]]);
+  assert.equal(h.dispatch({type:"navigate",direction:"sideways"}),"invalid");
+  for(const type of ["select","home","stop"])assert.equal(h.dispatch({type}),"restricted_surface");
+  assert.equal(h.dispatch({type:"set_playing",playing:false}),"restricted_surface");assert.deepEqual(h.calls,[]);
+  h.menu.classList.add("on");h.menu.dataset.kind="audio";assert.equal(h.dispatch({type:"back"}),"restricted_surface");h.menu.classList.remove("on");
+  const over=h.node("editwrap");over.overlay=true;assert.equal(h.dispatch({type:"back"}),"restricted_surface");over.hidden=true;
+  for(const state of ["failed","scrub"]){h.context.playerInputState=()=>state;assert.equal(h.dispatch({type:"back"}),"restricted_surface");}
+  h.context.playerInputState=()=>"info";
+  assert.equal(h.dispatch({type:"back"}),"applied");assert.deepEqual(h.calls,["close_info"]);
 });
 test("physical focus change fences an old Select",()=>{
   const h=harness();const one=h.item(1,0,100),two=h.item(2,100,100);h.remote.focusById("item:1");const old=h.remote.snapshot();two.focus();
@@ -149,7 +169,7 @@ test("actual VOD close pauses and removes local source before pending progress o
   Object.assign(h.context,{WATCH_CLOSE_PROMISE:null,WATCH_GENERATION:0,WATCH:null,watchDetach:()=>null,PLAY_OPEN_GATE:{invalidate:noop},play,
     reportProgress:()=>new Promise(()=>{}),beginPlaybackPreparation:{},retirePlaybackPredecessor:noop,exitPresentationModes:noop,
     clearPlayerMediaSession:noop,supersedePlaybackControlIntent:noop,teardownHls:noop,releaseSession:()=>new Promise(()=>{}),
-    finishPlaybackSeekTelemetry:noop,stopPlayerTimers:noop,clearInterval:noop,STATS_TIMER:null,resetPlaybackSurface:noop,
+    finishPlaybackSeekTelemetry:noop,stopPlayerTimers:noop,clearInterval:noop,PI_PLAYER:{},playbackInfoClose:noop,resetPlaybackSurface:noop,
     cancelHlsStartup:noop,playbackTransportMarker:()=>({})});
   for(const name of ["playbackTransportEvents","prunePlaybackPlayInvocations","cancelPlaybackPlayInvocation",
     "pausePlaybackInternally","rememberPlaybackTransportIntent","resetPlaybackTransportEvents","resetMediaSource"])
@@ -168,7 +188,7 @@ function vodPageHideHarness(){
     reportProgress:()=>new Promise(()=>{}),beginPlaybackPreparation:{},
     exitPresentationModes:noop,clearPlayerMediaSession:noop,supersedePlaybackControlIntent:noop,
     finishPlaybackSeekTelemetry:noop,stopPlayerTimers:noop,clearInterval:noop,
-    STATS_TIMER:null,resetPlaybackSurface:noop,cancelPendingSeek:noop,
+    PI_PLAYER:{},playbackInfoClose:noop,resetPlaybackSurface:noop,cancelPendingSeek:noop,
     PLAYER_WIRED:false,hasPendingPlaybackOpen:()=>false,pbWireSeek:noop,wirePlayerMedia:noop,notifyPlaybackControl:noop,
     cancelHlsStartup:noop,playbackTransportMarker:()=>({}),
     playbackSurfaceStep:noop,playbackSurfaceGeneration:()=>({}),
@@ -183,6 +203,7 @@ function vodPageHideHarness(){
       return new Promise(()=>{});
     }});
   h.context.window.addEventListener=(event,fn)=>events.set(event,fn);
+  h.context.document.getElementById("player").addEventListener=noop;
   for(const name of ["playbackTransportEvents","prunePlaybackPlayInvocations","cancelPlaybackPlayInvocation",
     "pausePlaybackInternally","rememberPlaybackTransportIntent",
     "resetPlaybackTransportEvents","resetMediaSource","destroyHlsInstance","teardownHls","retirePlaybackPredecessor"])

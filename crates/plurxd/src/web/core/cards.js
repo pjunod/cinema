@@ -14,6 +14,15 @@ function fmtDate(s){ const m=/^(\d{4})-(\d{2})-(\d{2})/.exec(s||""); if(!m) retu
   const mo=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][(+m[2])-1]||""; return `${mo} ${+m[3]}, ${m[1]}`; }
 // The 4-digit year from an ISO date/timestamp, or null.
 function airYear(s){ const m=/^(\d{4})/.exec(s||""); return m?+m[1]:null; }
+// The span an item page names beside its kind: a season's air dates
+// ("Nov 14, 2021 – Jan 16, 2022", one date when it aired in a day), otherwise
+// the model's year range ("2016–2019", "2021"). Empty when neither is known.
+function itemSpanText(p){
+  const a=p&&p.aired;
+  if(a) return a.to>a.from ? `${fmtDate(a.from)} – ${fmtDate(a.to)}` : fmtDate(a.from);
+  const y=p&&p.years;
+  return y ? `${y.from}${y.to>y.from?'–'+y.to:''}` : '';
+}
 // One meta line for a card in a watch-oriented row (Continue watching / Next up):
 // time left on a partial item (or full runtime), plus when it would finish now.
 function watchLine(it, watchCtx){

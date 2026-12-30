@@ -310,9 +310,20 @@ pub(crate) fn truehd_audio_channels(init: &Init) -> Result<u16, Fmp4Error> {
 }
 
 pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp4Error> {
+    source_aac_lc_sample_entry_facts(init, 48000)
+}
+
+pub(crate) fn source_aac_lc_sample_entry_facts(
+    init: &Init,
+    rate: u32,
+) -> Result<AacSampleEntryFacts, Fmp4Error> {
     let (kind, sample_rate, config) = audio_sample_entry(init)?;
-    if kind != *b"mp4a" || sample_rate != 48_000 << 16 || init.tracks[0].timescale != 48_000 {
-        return malformed("shared AAC requires a 48 kHz mp4a track");
+    if kind != *b"mp4a"
+        || !matches!(rate, 44100 | 48000)
+        || sample_rate != rate << 16
+        || init.tracks[0].timescale != rate
+    {
+        return malformed("AAC sample entry and media clock must match the recipe");
     }
     let bytes = &init.bytes;
     let esds = only_audio_box(bytes, config, b"esds")?;
@@ -339,7 +350,7 @@ pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp
     if tag != 5 || !specific.is_empty() {
         return malformed("shared AAC has ambiguous AudioSpecificConfig");
     }
-    parse_shared_aac_config(asc)
+    parse_aac_config_at_rate(asc, rate)
 }
 
 /// Codec and channel count proved by a Dolby audio-only init. The channel
@@ -349,7 +360,10 @@ pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp
 pub struct DolbyAudioSampleEntryFacts {
     pub codec: &'static str,
     pub channels: u16,
-    pub joc: bool,
+    /// The E-AC-3 JOC (Dolby Atmos) complexity index from the `dec3`
+    /// extension, `None` for a channel-based stream. HLS signals it as
+    /// `CHANNELS="{n}/JOC"`.
+    pub joc_complexity: Option<u8>,
 }
 
 pub fn dolby_audio_sample_entry_facts(
@@ -373,7 +387,7 @@ pub fn dolby_audio_sample_entry_facts(
             Ok(DolbyAudioSampleEntryFacts {
                 codec: "ac-3",
                 channels: dolby_base_channels(mode >> 2),
-                joc: false,
+                joc_complexity: None,
             })
         }
         b"ec-3" => {
@@ -389,6 +403,19 @@ pub fn dolby_audio_sample_entry_facts(
 fn dolby_base_channels(mode_and_lfe: u8) -> u16 {
     let mode = usize::from((mode_and_lfe >> 1) & 7);
     [2, 1, 2, 3, 3, 4, 4, 5][mode] + u16::from(mode_and_lfe & 1)
+}
+
+fn eac3_48khz_sample_entry_facts(init: &Init) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    if kind != *b"ec-3" || sample_rate != (48_000 << 16) {
+        return malformed("split E-AC-3 needs a 48 kHz sample entry");
+    }
+    let dec3 = &init.bytes[only_audio_box(&init.bytes, config, b"dec3")?];
+    let facts = ec3_config_facts(dec3)?;
+    if dec3[2] >> 6 != 0 {
+        return malformed("split E-AC-3 decoder configuration is not 48 kHz");
+    }
+    Ok(facts)
 }
 
 fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
@@ -424,15 +451,19 @@ fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Err
         }
         rest
     };
-    let joc = match extension {
-        [] | [0] => false,
-        [1, _] => true,
+    // ETSI TS 102 366 F.6: flag_ec3_extension_type_a, then
+    // complexity_index_type_a, 1 to 16. A JOC stream always names its object
+    // count, and the value is written verbatim into the HLS master.
+    let joc_complexity = match extension {
+        [] | [0] => None,
+        [1, complexity @ 1..=16] => Some(*complexity),
+        [1, _] => return malformed("dec3 JOC complexity index is outside 1 to 16"),
         _ => return malformed("unsupported dec3 extension"),
     };
     Ok(DolbyAudioSampleEntryFacts {
         codec: "ec-3",
         channels,
-        joc,
+        joc_complexity,
     })
 }
 
@@ -461,7 +492,11 @@ fn read_audio_descriptor<'a>(input: &mut &'a [u8]) -> Result<(u8, &'a [u8]), Fmp
     malformed("MPEG-4 audio descriptor length exceeds four bytes")
 }
 
+#[cfg(test)]
 fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Error> {
+    parse_aac_config_at_rate(config, 48000)
+}
+fn parse_aac_config_at_rate(config: &[u8], rate: u32) -> Result<AacSampleEntryFacts, Fmp4Error> {
     if config.len() < 2 {
         return malformed("truncated AAC AudioSpecificConfig");
     }
@@ -470,12 +505,12 @@ fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Err
     // Accept no extension, or the encoder's explicit absent-SBR extension.
     // HE-AAC, PCE, short frames and unknown extensions need another family.
     if bits >> 11 != 2
-        || (bits >> 7) & 15 != 3
+        || (bits >> 7) & 15 != if rate == 44100 { 4 } else { 3 }
         || bits & 7 != 0
         || !(1..=7).contains(&channel_config)
         || (!config[2..].is_empty() && config[2..] != [0x56, 0xe5, 0x00])
     {
-        return malformed("shared AAC requires AAC-LC, 48 kHz and 1024-sample frames");
+        return malformed("AAC requires LC at the declared rate and 1024-sample frames");
     }
     Ok(AacSampleEntryFacts {
         codec: "mp4a.40.2",
@@ -484,7 +519,7 @@ fn parse_shared_aac_config(config: &[u8]) -> Result<AacSampleEntryFacts, Fmp4Err
         } else {
             channel_config
         },
-        sample_rate: 48_000,
+        sample_rate: rate,
         samples_per_frame: 1_024,
     })
 }
@@ -498,6 +533,51 @@ pub enum HevcSampleEntryLayout {
     NotHevc,
     Single,
     Multiple { count: usize },
+}
+
+/// RFC 6381 identifier from the HEVCDecoderConfigurationRecord in `hvcC`.
+pub fn hevc_codec_from_init(init: &[u8], sample_entry: &str) -> Option<String> {
+    let type_at = init.windows(4).position(|window| window == b"hvcC")?;
+    let box_start = type_at.checked_sub(4)?;
+    let box_size = u32::from_be_bytes(init.get(box_start..type_at)?.try_into().ok()?) as usize;
+    let box_end = box_start.checked_add(box_size)?;
+    if box_size < 21 || box_end > init.len() {
+        return None;
+    }
+    let payload = init.get(type_at + 4..box_end)?;
+    if payload.len() < 13 || payload[0] != 1 {
+        return None;
+    }
+
+    let profile_byte = payload[1];
+    let profile_space = match profile_byte >> 6 {
+        0 => "",
+        1 => "A",
+        2 => "B",
+        3 => "C",
+        _ => return None,
+    };
+    let profile = profile_byte & 0x1f;
+    let tier = if profile_byte & 0x20 == 0 { 'L' } else { 'H' };
+    let compatibility = u32::from_be_bytes(payload.get(2..6)?.try_into().ok()?).reverse_bits();
+    let level = payload[12];
+    let constraints = payload.get(6..12)?;
+    let constraints_len = constraints
+        .iter()
+        .rposition(|byte| *byte != 0)
+        .map_or(0, |last| last + 1);
+    let constraints = constraints[..constraints_len]
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>();
+
+    let mut codec =
+        format!("{sample_entry}.{profile_space}{profile}.{compatibility:X}.{tier}{level}");
+    if !constraints.is_empty() {
+        codec.push('.');
+        codec.push_str(&constraints);
+    }
+    Some(codec)
 }
 
 /// Derive the exact RFC 6381 AVC identity from the selected video track.
@@ -625,6 +705,12 @@ pub struct Track {
     /// the Dolby configuration and RPUs while leaving the file-level `dby1`
     /// compatible brand behind.
     pub dolby_vision_config: bool,
+    /// Each sample holds an RPU that came from a separate metadata track
+    /// (`metadata_track`), so FFmpeg's own packet for it is that much shorter.
+    pub joined_rpus: bool,
+    /// The `hvcC` record is there and empty.
+    /// Refused everywhere but in a metadata track (`metadata_track`).
+    pub empty_hvcc: bool,
     /// Bytes of the length prefix on each NAL unit inside a sample, from
     /// `hvcC`/`avcC`. Zero when the track has no such record.
     pub nal_length_size: u8,
@@ -1170,12 +1256,15 @@ pub struct FragmentReader {
     tracks: Vec<Track>,
     saw_trailer: bool,
     reject_reinitialization: bool,
+    /// A Dolby Vision metadata track this reader folds into the picture.
+    metadata: Option<metadata_track::MetadataTrack>,
 }
 
 mod bounded_reader;
 mod child_iter;
 mod init_view;
 mod memory;
+mod metadata_track;
 pub use bounded_reader::{BoundedFragmentReader, FragmentReaderBounds};
 use child_iter::iter_children;
 pub use init_view::BorrowedInit;
@@ -1195,11 +1284,82 @@ impl FragmentReader {
         self.buf.extend_from_slice(data);
     }
 
+    /// Input bytes that can be appended after reclaiming discarded padding.
+    pub(crate) fn remaining_input_capacity(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.buf.len() - self.reclaimable_input())
+    }
+
+    /// Bytes no future unit can reference: everything already consumed, or,
+    /// while the init is pending, the padding ahead of its `ftyp`.
+    fn reclaimable_input(&self) -> usize {
+        self.init_start.unwrap_or(self.pos)
+    }
+
+    /// Drop [`Self::reclaimable_input`] while keeping a pending init intact.
+    fn reclaim_input(&mut self) {
+        let reclaimable = self.reclaimable_input();
+        if reclaimable > 0 {
+            self.buf.drain(..reclaimable);
+            self.pos -= reclaimable;
+            self.init_start = self.init_start.map(|start| start - reclaimable);
+        }
+    }
+
+    /// Grow a legacy parser's buffer only when needed and cap its capacity.
+    pub(crate) fn try_push_with_input_limit(
+        &mut self,
+        data: &[u8],
+        limit: usize,
+    ) -> Result<(), Fmp4Error> {
+        if data.len() > self.remaining_input_capacity(limit) {
+            return Err(Fmp4Error::Unsupported(
+                "legacy fMP4 input partition exhausted".into(),
+            ));
+        }
+        self.reclaim_input();
+        let required = self.buf.len() + data.len();
+        let capacity = self.buf.capacity();
+        if required > capacity {
+            let next_capacity = capacity.saturating_mul(2).max(required).min(limit);
+            self.buf
+                .try_reserve_exact(next_capacity - self.buf.len())
+                .map_err(|_| {
+                    Fmp4Error::Unsupported("legacy fMP4 input reservation failed".into())
+                })?;
+        }
+        if self.buf.capacity() > limit {
+            return Err(Fmp4Error::Unsupported(
+                "legacy fMP4 input capacity exceeded its limit".into(),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
     /// Bytes held but not yet formed into a unit. The session watches this:
     /// the byte ceiling bounds a segment, so a reader holding far more than
     /// one segment's worth is a bug, not a busy moment.
     pub fn buffered(&self) -> usize {
         self.buf.len() - self.pos
+            + self
+                .metadata
+                .as_ref()
+                .map_or(0, metadata_track::MetadataTrack::held)
+    }
+
+    /// A fragment framed outside this reader, with the RPUs of its own
+    /// metadata track moved into the picture as [`Self::next_unit`] does;
+    /// `None` while its pictures wait for theirs.
+    pub fn join_metadata(&mut self, fragment: Fragment) -> Result<Option<Fragment>, Fmp4Error> {
+        match &mut self.metadata {
+            Some(metadata) => metadata.accept(fragment),
+            None => Ok(Some(fragment)),
+        }
+    }
+
+    /// Whether this reader's stream has a metadata track to join.
+    pub fn joins_metadata(&self) -> bool {
+        self.metadata.is_some()
     }
 
     /// The next complete unit, or `Ok(None)` when more bytes are needed.
@@ -1208,12 +1368,30 @@ impl FragmentReader {
     /// session's last partial fragment is not an error to report, it is a
     /// fragment that will never finish.
     pub fn next_unit(&mut self) -> Result<Option<Unit>, Fmp4Error> {
-        self.next_unit_with_bounds(None)
+        self.next_unit_with_bounds(None, None)
+    }
+
+    pub(crate) fn next_unit_with_input_limit(
+        &mut self,
+        limit: usize,
+    ) -> Result<Option<Unit>, Fmp4Error> {
+        self.next_unit_with_bounds(None, Some(limit))
+    }
+
+    fn check_legacy_input_extent(&self, unit_bytes: usize, limit: usize) -> Result<(), Fmp4Error> {
+        let pending_prefix = self.init_start.map_or(0, |start| self.pos - start);
+        if unit_bytes > limit.saturating_sub(pending_prefix) {
+            return Err(Fmp4Error::Unsupported(
+                "declared legacy fMP4 unit exceeds input partition".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn next_unit_with_bounds(
         &mut self,
         bounds: Option<&FragmentReaderBounds>,
+        legacy_input_limit: Option<usize>,
     ) -> Result<Option<Unit>, Fmp4Error> {
         loop {
             let Some(hdr) = peek_box(&self.buf, self.pos)? else {
@@ -1225,6 +1403,9 @@ impl FragmentReader {
                     let start = self.init_start.unwrap_or(self.pos);
                     bounded_reader::check_unit_size(self.pos - start, hdr.size, bounds)?;
                 }
+            }
+            if let Some(limit) = legacy_input_limit {
+                self.check_legacy_input_extent(hdr.size, limit)?;
             }
             if !self.have(&hdr) {
                 return Ok(None);
@@ -1252,9 +1433,13 @@ impl FragmentReader {
                         self.pos = end;
                         self.init_done = true;
                         self.init_start = None;
+                        // The full table: a metadata track's own samples
+                        // still have to resolve before they are folded in.
                         self.tracks = tracks.clone();
                         self.compact();
-                        return Ok(Some(Unit::Init(Init { bytes, tracks })));
+                        let (init, metadata) = metadata_track::detach(Init { bytes, tracks })?;
+                        self.metadata = metadata;
+                        return Ok(Some(Unit::Init(init)));
                     }
                     // `free`/`skip` padding before the real boxes is legal and
                     // must not become part of `init.mp4`.
@@ -1282,6 +1467,9 @@ impl FragmentReader {
                         bounded_reader::check_box_size(&mdat, bounds)?;
                         bounded_reader::check_unit_size(hdr.size, mdat.size, bounds)?;
                     }
+                    if let Some(limit) = legacy_input_limit {
+                        self.check_legacy_input_extent(hdr.size.saturating_add(mdat.size), limit)?;
+                    }
                     if mdat.kind() != b"mdat" {
                         return malformed(format!(
                             "expected mdat after moof, found {}",
@@ -1306,10 +1494,16 @@ impl FragmentReader {
                     };
                     self.pos = end;
                     self.compact();
+                    let Some(fragment) = self.join_metadata(fragment)? else {
+                        continue;
+                    };
                     return Ok(Some(Unit::Fragment(fragment)));
                 }
                 b"mfra" => {
                     self.pos += hdr.size;
+                    if let Some(metadata) = &self.metadata {
+                        metadata.finish()?;
+                    }
                     self.saw_trailer = true;
                     self.compact();
                     return Ok(Some(Unit::Trailer));
@@ -1546,6 +1740,8 @@ fn parse_trak(payload: &[u8]) -> Result<Track, Fmp4Error> {
         has_edit_list: false,
         codec: None,
         dolby_vision_config: false,
+        joined_rpus: false,
+        empty_hvcc: false,
         nal_length_size: 0,
         default_sample_duration: 0,
         default_sample_size: 0,
@@ -1657,6 +1853,14 @@ fn parse_stbl(payload: &[u8], track: &mut Track) -> Result<(), Fmp4Error> {
                     (b"hvcC", VideoCodec::Hevc) => {
                         // Byte 21 of the HEVCDecoderConfigurationRecord packs
                         // lengthSizeMinusOne into its low two bits.
+                        //
+                        // An empty record is how FFmpeg writes a filtered
+                        // stream whose source record has no parameter sets.
+                        // Only a metadata track may be so (`metadata_track`).
+                        if rec.is_empty() {
+                            track.empty_hvcc = true;
+                            continue;
+                        }
                         if rec.len() < 22 {
                             return malformed("hvcC too short");
                         }
@@ -1729,8 +1933,10 @@ pub struct PromotionInputs {
     pub hevc_configuration: Option<crate::hevc_configuration::Proof>,
     /// HEVC VPS/SPS/PPS NAL units (types 32-34), in the order found.
     pub parameter_sets: Vec<Vec<u8>>,
-    /// Opening-sample evidence for FFmpeg's dvh1 completeness-bit omission.
-    /// Separate from missing-type promotion: later GOPs need not repeat it.
+    /// Parameter sets in force at the opening sample, for FFmpeg's dvh1
+    /// completeness-bit omission: the sample's own, or the header's when the
+    /// sample defines none. Separate from missing-type promotion: later GOPs
+    /// need not repeat it.
     /// Empty on old persisted indexes, which retain their previous behavior.
     #[serde(default)]
     pub dvh1_parameter_sets: Vec<Vec<u8>>,
@@ -1790,6 +1996,13 @@ pub struct PromotionInputs {
     /// deserializes as `false` and promotes exactly as it did.
     #[serde(default)]
     pub strip_dolby_vision: bool,
+
+    /// The parameter sets a generation writes into the random access samples
+    /// that lack them. Unlike the rest it changes samples, not the init, but
+    /// it is the same kind of fact: read once from the whole film, so that a
+    /// generation starting anywhere serves the same bytes.
+    #[serde(default, skip_serializing_if = "HevcEntrySets::is_empty")]
+    pub entry_sets: HevcEntrySets,
 }
 
 impl PromotionInputs {
@@ -1814,7 +2027,7 @@ impl PromotionInputs {
         if let Some(record) = &self.dolby_vision {
             bytes = bytes.checked_add(record.requested_heap_bytes()?)?;
         }
-        Some(bytes)
+        bytes.checked_add(self.entry_sets.requested_heap_bytes()?)
     }
 
     /// What promotion would copy out of this fragment.
@@ -1852,6 +2065,8 @@ impl PromotionInputs {
             // source file and the session's own copy options.
             dolby_vision: None,
             strip_dolby_vision: false,
+            // Never from one fragment: it is a fact about the whole film.
+            entry_sets: HevcEntrySets::default(),
             dvh1_parameter_sets_malformed: dvh1_parameter_sets.is_err(),
             dvh1_parameter_sets: dvh1_parameter_sets.unwrap_or_default(),
             repair_dvh1_depth: false,
@@ -1902,6 +2117,7 @@ impl PromotionInputs {
             && self.hdr10_sei.is_empty()
             && self.dolby_vision.is_none()
             && !self.strip_dolby_vision
+            && self.entry_sets.is_empty()
     }
 }
 
@@ -2548,6 +2764,17 @@ fn write_be_u32(bytes: &mut [u8], at: usize, value: u32) -> Result<(), Fmp4Error
 #[path = "fmp4/dvh1.rs"]
 mod dvh1;
 pub use dvh1::validate_rolling_dvh1_fragment;
+
+#[path = "fmp4/entry_sets.rs"]
+mod entry_sets;
+pub use entry_sets::{HevcActiveSets, HevcEntrySets, HevcEntrySetsScan};
+
+#[path = "fmp4/hdr10plus.rs"]
+mod hdr10plus;
+pub use hdr10plus::{
+    annexb_nals, annexb_st2094_40, av1_st2094_40, is_st2094_40, sample_st2094_40,
+    write_st2094_40_fragment, Hdr10PlusFrames, Hdr10PlusTimeline, Hdr10PlusWritten,
+};
 
 #[path = "fmp4/hdr10_index.rs"]
 mod hdr10_index;
@@ -3356,6 +3583,8 @@ pub struct CopyVideoSampleEntryFacts {
     pub width: u16,
     pub height: u16,
     pub profile_idc: u8,
+    /// AVC constraint flags validated against all SPS declarations.
+    pub avc_profile_compatibility: Option<u8>,
     pub level_idc: u8,
     pub bit_depth: u8,
     pub chroma_format_idc: u8,
@@ -3380,6 +3609,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
         configuration,
         sample_entry,
         profile_idc,
+        avc_profile_compatibility,
         level_idc,
         bit_depth,
         chroma_format_idc,
@@ -3405,6 +3635,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
                 *b"avcC",
                 location.sample_entry,
                 profile,
+                Some(record[2]),
                 level,
                 depth,
                 chroma,
@@ -3482,6 +3713,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
                 *b"hvcC",
                 sample_entry,
                 profile,
+                None,
                 record[12],
                 depth,
                 record[16] & 3,
@@ -3549,6 +3781,7 @@ pub fn copy_video_sample_entry_facts(init: &Init) -> Result<CopyVideoSampleEntry
         width,
         height,
         profile_idc,
+        avc_profile_compatibility,
         level_idc,
         bit_depth,
         chroma_format_idc,
@@ -3780,31 +4013,97 @@ pub enum InBandParameterSets {
     DifferFromSampleEntry,
 }
 
+/// What one fragment's in-band HEVC parameter sets say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampledParameterSets {
+    /// The sets of the types the sample entry configures, against it.
+    pub against_entry: InBandParameterSets,
+    /// The sets of the types it does not configure, without trailing zero
+    /// bytes. One fragment cannot judge these: a copy promotes its opening
+    /// fragment's into the `hvcC`, so they are compared across the film.
+    pub unconfigured: Vec<Vec<u8>>,
+}
+
+impl From<InBandParameterSets> for SampledParameterSets {
+    fn from(against_entry: InBandParameterSets) -> Self {
+        Self {
+            against_entry,
+            unconfigured: Vec::new(),
+        }
+    }
+}
+
+impl SampledParameterSets {
+    /// Whether this fragment changes an unconfigured set, given the fragments
+    /// before it in film order. Each type is held against the first earlier
+    /// fragment that carries it, the one a copy would promote.
+    pub fn redefines_unconfigured(&self, earlier: &[SampledParameterSets]) -> bool {
+        self.unconfigured.iter().any(|nal| {
+            let kind = hevc_nal_type(nal);
+            earlier
+                .iter()
+                .find(|sample| {
+                    sample
+                        .unconfigured
+                        .iter()
+                        .any(|known| hevc_nal_type(known) == kind)
+                })
+                .is_some_and(|first| !first.unconfigured.contains(nal))
+        })
+    }
+}
+
+/// Whether any of `fragment`'s video samples carries an in-band HEVC
+/// parameter set. False for a stream that is not HEVC.
+pub fn carries_in_band_parameter_sets(init: &Init, fragment: &Fragment) -> bool {
+    let Some(video) = init
+        .video()
+        .filter(|video| video.codec == Some(VideoCodec::Hevc))
+    else {
+        return false;
+    };
+    let Some(track) = fragment.track(video.id) else {
+        return false;
+    };
+    track.runs.iter().any(|run| {
+        let mut start = run.data_offset;
+        run.samples.iter().any(|sample| {
+            let end = start.saturating_add(sample.size as usize);
+            let found = fragment.bytes.get(start..end).is_some_and(|bytes| {
+                !hevc_parameter_set_nals(bytes, video.nal_length_size).is_empty()
+            });
+            start = end;
+            found
+        })
+    })
+}
+
 /// Compare every in-band VPS/SPS/PPS in `fragment`'s video samples with the
 /// definitions in the sample entry's `hvcC`.
 ///
 /// Byte comparison of the NAL units, ignoring trailing zero bytes (which a
 /// muxer may pad or trim without changing a definition). A type the record
-/// does not configure is not compared: filling a missing array is what
-/// promotion is for, and that path already keeps what it needs.
-pub fn compare_in_band_parameter_sets(
+/// does not configure has nothing here to be compared with, so its sets are
+/// returned for the caller to compare across fragments.
+pub fn sampled_parameter_sets(
     init: &Init,
     fragment: &Fragment,
-) -> Result<InBandParameterSets, Fmp4Error> {
+) -> Result<SampledParameterSets, Fmp4Error> {
     let Some(video) = init.video() else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
     if video.codec != Some(VideoCodec::Hevc) || video.nal_length_size == 0 {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     }
     let Some(location) = locate_configuring_hvcc(&init.bytes)? else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
     let configured = hvcc_parameter_set_nals(&init.bytes[location.payload])?;
     let Some(track) = fragment.track(video.id) else {
-        return Ok(InBandParameterSets::Absent);
+        return Ok(InBandParameterSets::Absent.into());
     };
-    let mut seen = false;
+    let mut against_entry = InBandParameterSets::Absent;
+    let mut unconfigured: Vec<Vec<u8>> = Vec::new();
     for run in &track.runs {
         let mut start = run.data_offset;
         for sample in &run.samples {
@@ -3816,26 +4115,55 @@ pub fn compare_in_band_parameter_sets(
                 })?;
             for nal in hevc_parameter_set_nals(&fragment.bytes[start..end], video.nal_length_size) {
                 let kind = hevc_nal_type(nal);
+                let nal = without_trailing_zero_bytes(nal);
                 if !configured.iter().any(|known| hevc_nal_type(known) == kind) {
+                    if !unconfigured.iter().any(|known| known == nal) {
+                        unconfigured.push(nal.to_vec());
+                    }
                     continue;
                 }
-                seen = true;
-                let nal = without_trailing_zero_bytes(nal);
                 if !configured
                     .iter()
                     .any(|known| without_trailing_zero_bytes(known) == nal)
                 {
-                    return Ok(InBandParameterSets::DifferFromSampleEntry);
+                    against_entry = InBandParameterSets::DifferFromSampleEntry;
+                } else if against_entry == InBandParameterSets::Absent {
+                    against_entry = InBandParameterSets::MatchSampleEntry;
                 }
             }
             start = end;
         }
     }
-    Ok(if seen {
-        InBandParameterSets::MatchSampleEntry
-    } else {
-        InBandParameterSets::Absent
+    Ok(SampledParameterSets {
+        against_entry,
+        unconfigured,
     })
+}
+
+/// Whether every HEVC random access sample of `fragment` carries a PPS before
+/// its first slice.
+///
+/// A copy that keeps its in-band sets because they change is entered by a seek
+/// at any of these samples. One without its own PPS decodes with the sample
+/// entry's, or with whichever definition the decoder met last.
+pub fn hevc_entries_carry_pps(init: &Init, fragment: &Fragment) -> Result<bool, Fmp4Error> {
+    let Some(video) = init.video() else {
+        return Ok(true);
+    };
+    for (_, bytes) in fragment.samples_with_bytes(video.id) {
+        let bytes = bytes.ok_or_else(|| {
+            Fmp4Error::Malformed("a sample points past the end of its fragment".into())
+        })?;
+        for nal in length_prefixed_nals(bytes, video.nal_length_size) {
+            match hevc_nal_type(nal) {
+                Some(34) => break,
+                Some(16..=21) => return Ok(false),
+                Some(0..=31) => break,
+                _ => {}
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn without_trailing_zero_bytes(nal: &[u8]) -> &[u8] {
@@ -4658,6 +4986,13 @@ fn locate_configuring_hvcc(bytes: &[u8]) -> Result<Option<HvcCLocation>, Fmp4Err
         return Ok(entries.pop());
     }
     locate_hvcc(bytes)
+}
+
+/// The init's one `hvcC` payload, verbatim. The index pass's source tap
+/// (`hevc_configuration::Scan`) reads the source's decoder configuration
+/// record from it.
+pub fn hevc_configuration_record(init: &Init) -> Result<Option<&[u8]>, Fmp4Error> {
+    Ok(locate_hvcc(&init.bytes)?.map(|location| &init.bytes[location.payload]))
 }
 
 fn locate_hvcc(bytes: &[u8]) -> Result<Option<HvcCLocation>, Fmp4Error> {
@@ -5760,6 +6095,33 @@ impl Plan {
     }
 }
 
+/// Which track's samples come first in a merged segment's `mdat`. The `moof`
+/// keeps its track order either way; only the data offsets differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PayloadOrder {
+    /// The `moof`'s own order, which puts video first.
+    TrackOrder,
+    /// Audio ahead of video. A copied segment can hold tens of megabytes of
+    /// video, and a player reading it in byte order has no sound for any of
+    /// it until that video has arrived.
+    SoundtrackFirst,
+}
+
+impl PayloadOrder {
+    /// Plan indexes in the order their payloads are written.
+    fn indexes<'a>(self, plans: &'a [Plan], init: &'a Init) -> impl Iterator<Item = usize> + 'a {
+        let leads = move |index: &usize| {
+            self == PayloadOrder::SoundtrackFirst
+                && init
+                    .track(plans[*index].track_id)
+                    .is_some_and(|track| track.kind == TrackKind::Audio)
+        };
+        (0..plans.len())
+            .filter(leads)
+            .chain((0..plans.len()).filter(move |index| !leads(index)))
+    }
+}
+
 pub(crate) fn visit_length_prefixed_hevc_nals(
     sample: &[u8],
     length_size: u8,
@@ -5811,11 +6173,16 @@ pub fn hevc_base_layer_vcl_sha256(sample: &[u8]) -> Result<[u8; 32], Fmp4Error> 
 /// FFmpeg's VCL-only HEVC filter. Compare this with the clock output from
 /// the same copy process before associating its timestamp with a muxed sample.
 pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usize), Fmp4Error> {
+    let (_, hash, len) = hevc_cbs_base_layer_vcl_picture(sample)?;
+    Ok((hash, len))
+}
+
+fn hevc_cbs_base_layer_vcl_picture(sample: &[u8]) -> Result<(u8, [u8; 32], usize), Fmp4Error> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut len = 0;
     let mut invalid = false;
-    visit_base_layer_vcl_picture(sample, |_, nal| {
+    let kind = visit_base_layer_vcl_picture(sample, |_, nal| {
         let start_code: &[u8] = if len == 0 { &[0, 0, 0, 1] } else { &[0, 0, 1] };
         invalid |= nal.windows(3).any(|bytes| bytes == [0, 0, 1]);
         hash.update(start_code);
@@ -5827,13 +6194,13 @@ pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usiz
     if invalid {
         return malformed("source witness contains an unescaped Annex-B delimiter");
     }
-    Ok((hash.finalize().into(), len))
+    Ok((kind, hash.finalize().into(), len))
 }
 
 fn visit_base_layer_vcl_picture(
     sample: &[u8],
     mut visit: impl FnMut(&[u8], &[u8]),
-) -> Result<(), Fmp4Error> {
+) -> Result<u8, Fmp4Error> {
     let mut picture = None;
     let mut malformed_header = false;
     visit_length_prefixed_hevc_nals(sample, 4, |framed, kind| {
@@ -5857,10 +6224,10 @@ fn visit_base_layer_vcl_picture(
             visit(framed, nal);
         }
     })?;
-    if malformed_header || picture.is_none() {
-        return malformed("source witness requires exactly one layer-zero coded picture");
+    match picture {
+        Some((kind, _)) if !malformed_header => Ok(kind),
+        _ => malformed("source witness requires exactly one layer-zero coded picture"),
     }
-    Ok(())
 }
 
 /// Hash HEVC EBSP payloads in FFmpeg CBS Annex-B framing, preserving every
@@ -5907,6 +6274,19 @@ pub fn hevc_sample_cbs_annex_b_len(sample: &[u8], length_size: u8) -> Result<usi
             .saturating_add(nal.len());
     })?;
     Ok(len)
+}
+
+/// The length of the one RPU a sample carries, or `None` for any other count.
+pub(crate) fn sole_rpu_len(sample: &[u8], length_size: u8) -> Option<u64> {
+    let (mut found, mut count) = (0, 0usize);
+    visit_length_prefixed_hevc_nals(sample, length_size, |framed, kind| {
+        if kind == Some(62) {
+            found = framed.len() - usize::from(length_size);
+            count += 1;
+        }
+    })
+    .ok()?;
+    (count == 1).then_some(found as u64)
 }
 
 /// Visit each NAL unit of a length-prefixed HEVC sample as FFmpeg's CBS
@@ -6019,6 +6399,7 @@ pub fn merge_retaining_bounded(
         retain_parameter_sets,
         Some(limits),
         None,
+        PayloadOrder::TrackOrder,
     )
 }
 
@@ -6030,7 +6411,15 @@ pub fn merge_retaining(
     sequence: u32,
     retain_parameter_sets: bool,
 ) -> Result<Segment, Fmp4Error> {
-    merge_retaining_inner(fragments, init, sequence, retain_parameter_sets, None, None)
+    merge_retaining_inner(
+        fragments,
+        init,
+        sequence,
+        retain_parameter_sets,
+        None,
+        None,
+        PayloadOrder::TrackOrder,
+    )
 }
 
 /// Exact span from earliest PTS to latest sample end across merged tracks.
@@ -6066,6 +6455,8 @@ pub(crate) enum MeasuredMergeError {
     Presentation(PresentationError),
 }
 
+/// [`merge_retaining`] for a shared library's copy, which also reports how long
+/// the segment presents. Like every copy segmented here, its audio leads.
 pub(crate) fn merge_retaining_measured(
     fragments: &[Fragment],
     init: &Init,
@@ -6080,6 +6471,7 @@ pub(crate) fn merge_retaining_measured(
         retain_parameter_sets,
         None,
         Some(&mut duration),
+        PayloadOrder::SoundtrackFirst,
     )
     .map_err(MeasuredMergeError::Media)?;
     Ok((segment, duration.map_err(MeasuredMergeError::Presentation)?))
@@ -6182,6 +6574,7 @@ fn merge_retaining_inner(
     retain_parameter_sets: bool,
     limits: Option<MergeMemoryLimits>,
     measured: Option<&mut Result<PresentationDuration, PresentationError>>,
+    order: PayloadOrder,
 ) -> Result<Segment, Fmp4Error> {
     let bounded = limits
         .map(|limits| merge_budget::preflight(fragments, init, retain_parameter_sets, limits))
@@ -6371,7 +6764,8 @@ fn merge_retaining_inner(
     // Each track's data is contiguous in the merged mdat, which is what lets
     // its whole contribution be one `trun` with one data offset.
     let mut base = 0usize;
-    for (i, plan) in plans.iter().enumerate() {
+    for i in order.indexes(&plans, init) {
+        let plan = &plans[i];
         let offset = moof_size + 8 + base;
         if offset > i32::MAX as usize {
             return Err(Fmp4Error::Unsupported(
@@ -6433,8 +6827,8 @@ fn merge_retaining_inner(
     out.extend_from_slice(&moof);
     out.extend_from_slice(&(mdat_size as u32).to_be_bytes());
     out.extend_from_slice(b"mdat");
-    for plan in &plans {
-        for slice in &plan.slices {
+    for i in order.indexes(&plans, init) {
+        for slice in &plans[i].slices {
             let frag = &fragments[slice.fragment];
             let end = slice.start.saturating_add(slice.source_len);
             if end > frag.bytes.len() {
@@ -6722,6 +7116,9 @@ struct MediaTime {
     /// Video ticks to add to every `tfdt`. Learned from the first fragment
     /// that carries video; `None` until one arrives.
     delta: Option<i64>,
+    /// Learned from a lead-in fragment's indexed time, so the first planned
+    /// picture must still be found exactly at `start_ticks`.
+    check_start: bool,
 }
 
 /// The boundaries a plan already decided, in film time.
@@ -6771,13 +7168,17 @@ impl PlannedAudioSegmenter {
         );
         let refuse = || {
             Fmp4Error::Unsupported(
-                "soundtrack requires one 48 kHz track and a contiguous sample-clock plan".into(),
+                "soundtrack requires one matching audio track and a contiguous sample-clock plan"
+                    .into(),
             )
         };
         if init.tracks.len() != 1
             || init.tracks[0].kind != TrackKind::Audio
-            || init.tracks[0].timescale != 48_000
-            || plan.timescale != 48_000
+            || init.tracks[0].timescale != plan.timescale
+            || plan.timescale
+                != source_copy
+                    .as_ref()
+                    .map_or(48000, crate::transcode::VodSourceAudio::sample_rate)
             || plan.version != crate::segplan::SEGPLAN_VERSION
             || plan.entries.is_empty()
             || plan.entries.len() > 100_000
@@ -6979,7 +7380,7 @@ impl PlannedAudioSegmenter {
                     } else {
                         CutReason::Clean
                     },
-                    seconds: entry.duration_ticks as f64 / 48_000.0,
+                    seconds: entry.duration_ticks as f64 / f64::from(self.plan.timescale),
                 });
                 self.entry += 1;
                 self.pending.clear();
@@ -6995,9 +7396,19 @@ impl PlannedAudioSegmenter {
     }
 }
 
+mod copied_audio;
 mod finish_budget;
+mod gop_split;
+#[cfg(any(test, feature = "fixtures"))]
+pub use gop_split::regrouped_fragment;
+pub use gop_split::split_merged_gops;
 mod finite_segmenter;
 mod prefix_budget;
+pub use copied_audio::{
+    CopiedAudioClock, CopiedAudioCodec, CopiedAudioEvidence, EvidenceError, EvidenceHeader,
+    EvidenceStream, EvidenceUnit, EvidenceWriter, IndexedFragment, UnitRecord,
+    COPIED_AUDIO_MISMATCH, EVIDENCE_HEADER_BYTES, EVIDENCE_VERSION, MIN_LOCATE_RUN,
+};
 pub use finite_segmenter::FiniteSegmenterLimits;
 
 /// Existing segment presentation rule, shared without changing legacy EXTINF.
@@ -7219,15 +7630,22 @@ pub struct Segmenter {
     video_timescale: u32,
     pending: Vec<Fragment>,
     finite_limits: Option<FiniteSegmenterLimits>,
-    copy_pending_limit: Option<(usize, usize)>,
+    copy_limits: Option<(usize, usize, usize)>,
     pending_bytes: usize,
     pending_ticks: u64,
     next_index: u64,
     media_time: Option<MediaTime>,
     boundaries: Option<Boundaries>,
     encoded_audio_boundaries: bool,
+    copied_audio: Option<copied_audio::CopiedAudio>,
     counts: SegmentCounts,
     retain_hevc_parameter_sets: bool,
+    /// The output second that is film time zero, until the first picture is
+    /// placed against it. See [`Self::placing_film_zero`].
+    unplaced_film_zero: Option<u32>,
+    film_zero: Option<u32>,
+    picture_lead_ms: Option<u32>,
+    payload_order: PayloadOrder,
 }
 
 impl Segmenter {
@@ -7239,34 +7657,176 @@ impl Segmenter {
             video_timescale,
             pending: Vec::new(),
             finite_limits: None,
-            copy_pending_limit: None,
+            copy_limits: None,
             pending_bytes: 0,
             pending_ticks: 0,
             next_index: 0,
             media_time: None,
             boundaries: None,
             encoded_audio_boundaries: false,
+            copied_audio: None,
             counts: SegmentCounts::default(),
             retain_hevc_parameter_sets: false,
+            unplaced_film_zero: None,
+            film_zero: None,
+            picture_lead_ms: None,
+            payload_order: PayloadOrder::TrackOrder,
+        }
+    }
+
+    /// The muxer put film time zero at this output second
+    /// (`transcode::rolling_copy_film_zero_seconds`).
+    ///
+    /// Native HLS players call the first picture zero, and the session has
+    /// already told them that zero is the start of the film. A recording cut
+    /// between keyframes has no picture there, so its first one is shown from
+    /// film zero until the second is due, under the sound that precedes it.
+    pub fn placing_film_zero(mut self, seconds: Option<u32>) -> Segmenter {
+        self.unplaced_film_zero = seconds;
+        self.film_zero = seconds;
+        self
+    }
+
+    /// How long after the output's earliest packet film zero is, once the first
+    /// segment is cut. hls.js calls that packet zero.
+    pub fn picture_lead_ms(&self) -> Option<u32> {
+        self.picture_lead_ms
+    }
+
+    fn hold_first_picture_from_film_zero(
+        &mut self,
+        fragment: &mut Fragment,
+    ) -> Result<(), Fmp4Error> {
+        let Some(seconds) = self.unplaced_film_zero else {
+            return Ok(());
+        };
+        let Some(video) = self.init.video().map(|video| video.id) else {
+            return Ok(());
+        };
+        let zero = u64::from(seconds) * u64::from(self.video_timescale);
+        let Some(track) = fragment.tracks.iter_mut().find(|t| t.track_id == video) else {
+            return Ok(());
+        };
+        let Some(first) = track.runs.iter_mut().flat_map(|r| &mut r.samples).next() else {
+            return Ok(());
+        };
+        self.unplaced_film_zero = None;
+        let shown = i128::from(track.base_decode_time) + i128::from(first.cto);
+        let late = shown - i128::from(zero);
+        if late <= 0 {
+            let decoded = track.base_decode_time.min(zero);
+            return self.drop_sound_before_the_film(fragment, decoded);
+        }
+        let out_of_range = || {
+            Fmp4Error::Unsupported(format!(
+                "the first picture is {late} ticks after film zero, too far to hold"
+            ))
+        };
+        let late = u32::try_from(late).map_err(|_| out_of_range())?;
+        track.base_decode_time = track
+            .base_decode_time
+            .checked_sub(u64::from(late))
+            .ok_or_else(out_of_range)?;
+        first.duration = first.duration.checked_add(late).ok_or_else(out_of_range)?;
+        let decoded = track.base_decode_time.min(zero);
+        self.drop_sound_before_the_film(fragment, decoded)
+    }
+
+    /// Drop the copied sound a correction moved ahead of the film, as
+    /// `transcode::audio_offset_filter` does for converted sound.
+    ///
+    /// hls.js starts at the earliest packet: it would show the first picture
+    /// frozen until the film began, and no playlist duration counts that time,
+    /// so its clock would be wrong in every later segment. `decoded` is where
+    /// the first picture's decoding starts, in the video timescale. The packet
+    /// before it stays, for the sound that overlaps it and a codec's priming.
+    fn drop_sound_before_the_film(
+        &self,
+        fragment: &mut Fragment,
+        decoded: u64,
+    ) -> Result<(), Fmp4Error> {
+        for track in &mut fragment.tracks {
+            let Some(info) = self
+                .init
+                .tracks
+                .iter()
+                .find(|info| info.id == track.track_id && info.kind == TrackKind::Audio)
+            else {
+                continue;
+            };
+            let limit = u128::from(decoded) * u128::from(info.timescale);
+            let before = |time: u64| u128::from(time) * u128::from(self.video_timescale) < limit;
+            for run in &mut track.runs {
+                let mut dropped = 0;
+                for sample in &run.samples {
+                    let end = track.base_decode_time + u64::from(sample.duration);
+                    if !before(end) {
+                        break;
+                    }
+                    track.base_decode_time = end;
+                    run.data_offset = run
+                        .data_offset
+                        .checked_add(sample.size as usize)
+                        .ok_or_else(|| Fmp4Error::Malformed("audio offset overflow".into()))?;
+                    dropped += 1;
+                }
+                if dropped == 0 {
+                    break;
+                }
+                run.data_offset_at = None;
+                run.samples.drain(..dropped);
+                if !run.samples.is_empty() {
+                    break;
+                }
+            }
+            track.runs.retain(|run| !run.samples.is_empty());
+        }
+        fragment.tracks.retain(|track| track.sample_count() > 0);
+        Ok(())
+    }
+
+    /// Film zero less the earliest packet of the run about to be published.
+    fn measure_picture_lead(&mut self) {
+        let Some(seconds) = self.film_zero.take() else {
+            return;
+        };
+        let earliest = self
+            .pending
+            .iter()
+            .flat_map(|fragment| &fragment.tracks)
+            .map(|track| {
+                track.base_decode_time as f64 / f64::from(self.timescale_of(track.track_id).max(1))
+            })
+            .fold(f64::INFINITY, f64::min);
+        let lead = (f64::from(seconds) - earliest) * 1_000.0;
+        if lead.is_finite() {
+            self.picture_lead_ms = Some(lead.round().max(0.0) as u32);
         }
     }
 
     /// Use the exact pending-fragment allocation reserved before the selected
     /// copy root entered. The parser cannot grow this vector or retain more
-    /// media bytes than the admitted copy graph declared.
+    /// media bytes than the admitted copy graph declared. The sink's physical
+    /// output capacity takes precedence over even the six-second cut floor.
+    /// The soft byte threshold in CutPolicy remains subject to that floor.
     pub fn new_copy_bounded(
         init: Init,
         policy: CutPolicy,
         pending: Vec<Fragment>,
         max_pending_bytes: usize,
+        max_output_bytes: usize,
     ) -> Result<Segmenter, Fmp4Error> {
-        if !pending.is_empty() || pending.capacity() == 0 || max_pending_bytes == 0 {
+        if !pending.is_empty()
+            || pending.capacity() == 0
+            || max_pending_bytes == 0
+            || max_output_bytes == 0
+        {
             return Err(Fmp4Error::Unsupported(
                 "invalid bounded copy pending reservation".into(),
             ));
         }
         let mut segmenter = Self::new(init, policy);
-        segmenter.copy_pending_limit = Some((pending.capacity(), max_pending_bytes));
+        segmenter.copy_limits = Some((pending.capacity(), max_pending_bytes, max_output_bytes));
         segmenter.pending = pending;
         Ok(segmenter)
     }
@@ -7279,6 +7839,32 @@ impl Segmenter {
     pub fn retaining_hevc_parameter_sets(mut self, retain: bool) -> Segmenter {
         self.retain_hevc_parameter_sets = retain;
         self
+    }
+
+    /// Write each segment's audio ahead of its video. Every muxed copy that
+    /// this segmenter cuts does; FFmpeg's own HLS muxer keeps its own order.
+    /// Encoded output keeps track order, so its bytes and cache keys stand.
+    pub fn leading_with_soundtrack(mut self, lead: bool) -> Segmenter {
+        self.payload_order = if lead {
+            PayloadOrder::SoundtrackFirst
+        } else {
+            PayloadOrder::TrackOrder
+        };
+        self
+    }
+
+    /// The one merge behind every published segment, so a memory partition or
+    /// the end of the stream cannot change a segment's layout.
+    fn merge_run(&self, fragments: &[Fragment], index: u64) -> Result<Segment, Fmp4Error> {
+        merge_retaining_inner(
+            fragments,
+            &self.init,
+            index as u32 + 1,
+            self.retain_hevc_parameter_sets,
+            self.finite_limits.map(|limits| limits.merge),
+            None,
+            self.payload_order,
+        )
     }
 
     /// A segmenter that cuts where a plan already decided, rather than
@@ -7379,6 +7965,7 @@ impl Segmenter {
         segmenter.media_time = Some(MediaTime {
             start_ticks,
             delta: None,
+            check_start: false,
         });
         Ok(segmenter)
     }
@@ -7419,21 +8006,49 @@ impl Segmenter {
     /// new fragment, which is the whole trick: a boundary can only be judged
     /// once you can see what comes after it.
     pub fn push(&mut self, fragment: Fragment) -> Result<Option<Published>, Fmp4Error> {
-        let mut fragment = fragment;
-        if let Some((max_fragments, max_bytes)) = self.copy_pending_limit {
-            if self
-                .pending
-                .len()
-                .checked_add(1)
-                .is_none_or(|count| count > max_fragments)
-                || self
-                    .pending_bytes
-                    .checked_add(fragment.len())
-                    .is_none_or(|bytes| bytes > max_bytes)
-            {
-                return Err(Fmp4Error::Unsupported(
-                    "copy pending fragments exceed admitted reservation".into(),
-                ));
+        self.push_with(fragment, false)
+    }
+
+    /// [`Segmenter::push`]; `placed` when the fragment is already on the
+    /// film's timeline.
+    fn push_with(
+        &mut self,
+        mut fragment: Fragment,
+        placed: bool,
+    ) -> Result<Option<Published>, Fmp4Error> {
+        // The admitted copy reservation is a ceiling like the byte and time
+        // ceilings, not a property of the stream. `frag_keyframe` emits one
+        // fragment per GOP, so an open-GOP remux with ~1 s GOPs and no clean
+        // point reaches the reserved slots long before the 15 s time ceiling.
+        // Publish what is pending in front of the fragment that would not
+        // fit; refuse only a fragment that cannot fit even on its own.
+        let mut reservation_full = false;
+        if let Some((max_fragments, max_bytes, output_limit)) = self.copy_limits {
+            let exceeds = |count: usize, bytes: usize| {
+                count
+                    .checked_add(1)
+                    .is_none_or(|count| count > max_fragments)
+                    || bytes
+                        .checked_add(fragment.len())
+                        .is_none_or(|bytes| bytes > max_bytes)
+            };
+            // Pending memory includes one extra reader unit. The writer
+            // has a separate hard limit, even before the cut floor.
+            let output_full = |pending: &[Fragment]| {
+                merge_budget::copy_output_bytes(pending, &fragment, &self.init)
+                    .map(|bytes| bytes > output_limit)
+            };
+            if exceeds(self.pending.len(), self.pending_bytes) || output_full(&self.pending)? {
+                if self.pending.is_empty()
+                    || self.boundaries.is_some()
+                    || exceeds(0, 0)
+                    || output_full(&[])?
+                {
+                    return Err(Fmp4Error::Unsupported(
+                        "copy exceeds admitted pending or output reservation".into(),
+                    ));
+                }
+                reservation_full = true;
             }
         }
         if let Some(limits) = self.finite_limits {
@@ -7446,14 +8061,32 @@ impl Segmenter {
                 ));
             }
         }
-        self.on_film_time(&mut fragment)?;
+        if !placed {
+            self.on_film_time_at(&mut fragment, None)?;
+        }
+        self.place_copied_audio(&mut fragment)?;
+        self.hold_first_picture_from_film_zero(&mut fragment)?;
         let class = classify(&fragment, &self.init);
         self.counts.fragments += 1;
         if class == CutClass::Unparseable {
             self.counts.unparseable += 1;
         }
-        let published = match self.cut_before(&fragment, class)? {
+        let cut = self.cut_before(&fragment, class)?.or_else(|| {
+            reservation_full.then_some(if class.is_clean() {
+                CutReason::Clean
+            } else {
+                CutReason::ByteCeiling
+            })
+        });
+        let published = match cut {
             Some(reason) => {
+                let carry = match self.boundaries.as_ref() {
+                    Some(plan) if self.copied_audio.is_some() => {
+                        let boundary = plan.starts[self.entry_after(plan)];
+                        self.split_copied_audio(&mut fragment, boundary)?
+                    }
+                    _ => Vec::new(),
+                };
                 if self.encoded_audio_boundaries {
                     let plan = self.boundaries.as_ref().expect("encoded plan");
                     let boundary = plan.starts[self.entry_after(plan)];
@@ -7495,7 +8128,12 @@ impl Segmenter {
                         self.pending.push(prefix);
                     }
                 }
-                Some(self.flush(reason)?)
+                let published = self.flush(reason)?;
+                for units in carry {
+                    self.pending_bytes += units.len();
+                    self.pending.push(units);
+                }
+                Some(published)
             }
             None => None,
         };
@@ -7600,13 +8238,60 @@ impl Segmenter {
 
     /// A fragment's video decode time, on the film's timeline.
     ///
-    /// After [`Segmenter::on_film_time`] the fragment already carries it; this
+    /// After [`Segmenter::on_film_time_at`] the fragment already carries it; this
     /// only picks the video track out.
     fn film_time_of(&self, fragment: &Fragment) -> Option<u64> {
         self.init
             .video()
             .and_then(|video| fragment.track(video.id))
             .map(|track| track.base_decode_time)
+    }
+
+    /// Only the final indexed video entry may absorb a short overhang
+    /// that the immutable playlist has no separate audio entry for. Keep
+    /// the ordinary split for long tails, incomplete grids and strict limits.
+    pub(crate) fn finish_copy_video(
+        &mut self,
+        planned: u64,
+        target_seconds: u32,
+    ) -> Result<Vec<Published>, Fmp4Error> {
+        // The overhang below counts only audio this generation serves.
+        self.settle_copied_audio()?;
+        if self.next_index.checked_add(1) != Some(planned)
+            || self.boundaries.is_none()
+            || self.policy.strict_max_ticks.is_some()
+            || self.pending_ticks == 0
+            || self.encoded_audio_boundaries
+        {
+            return self.finish();
+        }
+        let scale = u128::from(self.video_timescale);
+        let video = u128::from(self.pending_ticks);
+        let fits = self.init.tracks.iter().all(|track| {
+            if track.kind == TrackKind::Video {
+                return true;
+            }
+            let rate = u128::from(track.timescale);
+            let ticks: u128 = self.pending.iter()
+                .filter_map(|fragment| fragment.track(track.id))
+                .map(|data| u128::from(data.duration()))
+                .sum();
+            let overhang = (ticks * scale).saturating_sub(video * rate);
+            track.kind == TrackKind::Audio && rate != 0
+                && overhang * 1000 <= crate::segplan::COPY_AUDIO_TAIL_TOLERANCE_MS as u128 * rate * scale
+                && ticks * scale <= u128::from(self.policy.max_ticks) * rate
+                // The nearest whole second must fit EXT-X-TARGETDURATION.
+                && ticks * 2 < (2 * u128::from(target_seconds) + 1) * rate
+        });
+        if !fits {
+            return self.finish();
+        }
+        // No video boundary remains. Let both splitters use the same
+        // duration ceiling, including the finite memory preflight.
+        let boundaries = self.boundaries.take();
+        let result = self.finish();
+        self.boundaries = boundaries;
+        result
     }
 
     /// End of stream: whatever is still pending becomes the final segment(s).
@@ -7618,9 +8303,13 @@ impl Segmenter {
     /// video remains intact, every encoded sample is copied verbatim, and the
     /// tail stays within the same duration ceiling as the rest of the stream.
     pub fn finish(&mut self) -> Result<Vec<Published>, Fmp4Error> {
+        self.settle_copied_audio()?;
+        self.finish_copied_audio()?;
         if self.pending.is_empty() {
             return Ok(Vec::new());
         }
+        // A film shorter than one segment is first published here.
+        self.measure_picture_lead();
         if let Some(limits) = self.finite_limits {
             return self.finish_bounded(limits);
         }
@@ -7637,12 +8326,7 @@ impl Segmenter {
                     )));
                 }
             }
-            let segment = merge_retaining(
-                fragments,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-            )?;
+            let segment = self.merge_run(fragments, index)?;
             published.push(Published {
                 index,
                 segment,
@@ -7704,12 +8388,24 @@ impl Segmenter {
     /// leading audio-only fragments on ffmpeg's clock inside a segment whose
     /// video is on the film's is a multi-second A/V split that [`merge`]'s
     /// discontinuity repair would partly absorb and partly not count.
-    fn on_film_time(&mut self, fragment: &mut Fragment) -> Result<(), Fmp4Error> {
+    ///
+    /// `anchor` is the indexed film time of a lead-in fragment's video, used
+    /// in place of `start_ticks`; every later picture must then agree with it.
+    fn on_film_time_at(
+        &mut self,
+        fragment: &mut Fragment,
+        anchor: Option<u64>,
+    ) -> Result<(), Fmp4Error> {
         let Some(media) = self.media_time else {
             return Ok(());
         };
         let learned = match media.delta {
-            Some(delta) => delta,
+            Some(delta) => {
+                // The anchor need not carry every track: a track whose first
+                // samples arrive in a later fragment is held to the same rule.
+                self.refuse_if_any_track_lands_before_zero(fragment, delta)?;
+                delta
+            }
             None => {
                 let video = self
                     .init
@@ -7723,7 +8419,7 @@ impl Segmenter {
                 // the wire: a source whose decode times sit above 2^63 would
                 // otherwise overflow the subtraction and place the whole
                 // generation at a time of the wrong sign.
-                let delta = i128::from(media.start_ticks) - i128::from(base);
+                let delta = i128::from(anchor.unwrap_or(media.start_ticks)) - i128::from(base);
                 let delta = i64::try_from(delta).map_err(|_| {
                     Fmp4Error::Unsupported(format!(
                         "this generation's first decode time is {base}, which is \
@@ -7735,8 +8431,13 @@ impl Segmenter {
                 self.refuse_if_any_track_lands_before_zero(fragment, delta)?;
                 if let Some(media) = self.media_time.as_mut() {
                     media.delta = Some(delta);
+                    media.check_start = anchor.is_some();
                 }
-                // Everything that arrived before the anchor moves with it.
+                // Everything that arrived before the anchor moves with it,
+                // and is refused on the same terms.
+                for earlier in &self.pending {
+                    self.refuse_if_any_track_lands_before_zero(earlier, delta)?;
+                }
                 let mut pending = std::mem::take(&mut self.pending);
                 for earlier in &mut pending {
                     self.shift(earlier, delta);
@@ -7746,18 +8447,40 @@ impl Segmenter {
             }
         };
         self.shift(fragment, learned);
-        Ok(())
+        let Some(placed) = self.film_time_of(fragment) else {
+            return Ok(());
+        };
+        let expected = match (anchor, self.media_time.as_mut()) {
+            (Some(anchor), _) => Some(anchor),
+            (None, Some(media)) if media.check_start => {
+                media.check_start = false;
+                Some(media.start_ticks)
+            }
+            _ => None,
+        };
+        match expected {
+            Some(expected) if expected != placed => Err(Fmp4Error::Unsupported(format!(
+                "a picture placed at film time {placed} is indexed at {expected}; the \
+                 lead-in and the plan disagree"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Add one generation's shift to every track of one fragment.
     fn shift(&self, fragment: &mut Fragment, delta: i64) {
+        let copied = self.copied_audio.as_ref().map(|audio| audio.track_id());
         for track in &mut fragment.tracks {
             let shift = scale_signed(
                 delta,
                 self.video_timescale,
                 self.timescale_of(track.track_id),
             );
-            track.base_decode_time = track.base_decode_time.saturating_add_signed(shift);
+            // Copied audio keeps the muxer's times until its clock places it:
+            // they may lie before film zero, which no `tfdt` can hold.
+            if Some(track.track_id) != copied {
+                track.base_decode_time = track.base_decode_time.saturating_add_signed(shift);
+            }
         }
     }
 
@@ -7787,7 +8510,13 @@ impl Segmenter {
         fragment: &Fragment,
         delta: i64,
     ) -> Result<(), Fmp4Error> {
-        for track in &fragment.tracks {
+        let copied = self.copied_audio.as_ref().map(|audio| audio.track_id());
+        // Copied audio is placed by its clock, which owns film zero.
+        for track in fragment
+            .tracks
+            .iter()
+            .filter(|track| Some(track.track_id) != copied)
+        {
             let shift = scale_signed(
                 delta,
                 self.video_timescale,
@@ -7807,24 +8536,10 @@ impl Segmenter {
     }
 
     fn flush(&mut self, reason: CutReason) -> Result<Published, Fmp4Error> {
+        self.measure_picture_lead();
         let index = self.next_index;
         let seconds = self.seconds_for(&self.pending, reason);
-        let segment = if let Some(limits) = self.finite_limits {
-            merge_retaining_bounded(
-                &self.pending,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-                limits.merge,
-            )?
-        } else {
-            merge_retaining(
-                &self.pending,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-            )?
-        };
+        let segment = self.merge_run(&self.pending, index)?;
         self.pending.clear();
         self.pending_bytes = 0;
         self.pending_ticks = 0;
@@ -8008,6 +8723,80 @@ pub fn playlist_header(target_duration: u32) -> String {
     )
 }
 
+/// The earliest decode time in a finished segment, in seconds, from its own
+/// headers. Sample data is skipped, never read. `None` without a fragment.
+pub fn earliest_decode_seconds<R: std::io::Read + std::io::Seek>(
+    init: &[u8],
+    segment: &mut R,
+) -> std::io::Result<Option<f64>> {
+    /// Far above any real `moof`; a larger one is not worth the memory.
+    const MAX_MOOF_BYTES: u64 = 4 << 20;
+    let invalid = |error: Fmp4Error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    let mut reader = FragmentReader::new();
+    reader.push(init);
+    let Some(Unit::Init(init)) = reader.next_unit().map_err(invalid)? else {
+        return Ok(None);
+    };
+    let end = segment.seek(std::io::SeekFrom::End(0))?;
+    let mut at = 0;
+    let mut earliest: Option<f64> = None;
+    while end - at >= 8 {
+        segment.seek(std::io::SeekFrom::Start(at))?;
+        let mut header = [0; 16];
+        let header = &mut header[..(end - at).min(16) as usize];
+        segment.read_exact(header)?;
+        let (size, header_len) = match be_u32(header, 0) {
+            0 => (end - at, 8),
+            1 if header.len() == 16 => (
+                u64::from(be_u32(header, 8)) << 32 | u64::from(be_u32(header, 12)),
+                16,
+            ),
+            size => (u64::from(size), 8),
+        };
+        if size < header_len || size > end - at {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        if &header[4..8] == b"moof" {
+            if size > MAX_MOOF_BYTES {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            let mut moof = vec![0; size as usize];
+            segment.seek(std::io::SeekFrom::Start(at))?;
+            segment.read_exact(&mut moof)?;
+            for track in parse_moof(&moof, header_len as usize, &init.tracks).map_err(invalid)? {
+                let Some(timescale) = init
+                    .tracks
+                    .iter()
+                    .find(|known| known.id == track.track_id)
+                    .map(|known| f64::from(known.timescale.max(1)))
+                else {
+                    continue;
+                };
+                let starts = track.base_decode_time as f64 / timescale;
+                earliest = Some(earliest.map_or(starts, |known| known.min(starts)));
+            }
+        }
+        at += size;
+    }
+    Ok(earliest)
+}
+
+/// How far into its own media a stream's first picture is. A comment to every
+/// player but Cinema's hls.js one (`hlsPictureLeadMs`), which starts its clock
+/// at the media's earliest packet.
+pub const PICTURE_LEAD_TAG: &str = "#PLURX-PICTURE-LEAD-MS:";
+
+/// The longest [`picture_lead_line`]: ten digits hold any `u32`.
+pub const MAX_PICTURE_LEAD_LINE_BYTES: usize = PICTURE_LEAD_TAG.len() + 10 + 1;
+
+/// The playlist line naming a lead; empty when there is none.
+pub fn picture_lead_line(lead_ms: u32) -> String {
+    if lead_ms == 0 {
+        return String::new();
+    }
+    format!("{PICTURE_LEAD_TAG}{lead_ms}\n")
+}
+
 /// One published segment's two lines. Six decimals, from summed video sample
 /// durations in the video timescale — never wall clock, never audio.
 pub fn playlist_entry(seconds: f64, name: &str) -> String {
@@ -8027,6 +8816,7 @@ pub fn segment_name(index: u64) -> String {
     format!("seg{index:05}.m4s")
 }
 
+pub mod dts_core;
 pub mod track_projection;
 pub mod video_splice;
 mod video_splice_format;

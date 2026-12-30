@@ -2,6 +2,13 @@
 //! the player shows it: short badges for what is active (FEL, RPU, DYN) and
 //! plain detail rows for everything, including why something is not in use.
 //!
+//! A badge is active only for Cinema's own work: the server applied the
+//! enhancement itself, or it reaches the display because of what the server
+//! did to the stream. A source's own Dolby Vision handed to the display
+//! unchanged is the file's normal use; its rows say so and no badge is active.
+//! Those rows state what was delivered, never what the device is doing with
+//! it: a player that fell back from Dolby Vision still shows them truthfully.
+//!
 //! A Profile 7 enhancement layer is full (FEL) or minimal (MEL). A MEL's
 //! residual is the identity, so it adds no picture detail and the Dolby grade
 //! is all in the RPU. The complete-title scan records which one a title has;
@@ -24,7 +31,8 @@ pub enum EnhancementBadge {
     /// The RPU's reshaping (polynomial/MMR) was applied by the server.
     #[serde(rename = "RPU")]
     Rpu,
-    /// Dolby Vision dynamic display metadata (L1/L2/L8) reaches the display.
+    /// Dolby Vision dynamic display metadata (L1/L2/L8) the server applied
+    /// itself, or that reaches the display in a stream the server rewrote.
     #[serde(rename = "DYN")]
     Dyn,
 }
@@ -262,12 +270,12 @@ pub fn playback_enhancement(facts: &EnhancementFacts<'_>) -> Option<PlaybackEnha
             details.push(detail(
                 Rpu,
                 false,
-                "RPU: carried to the display, which applies it",
+                "RPU: delivered unchanged for the display to apply",
             ));
             details.push(detail(
                 Dyn,
-                true,
-                "DYN: Dolby Vision dynamic metadata carried to the display",
+                false,
+                "DYN: delivered unchanged for the display to apply",
             ));
         }
         EnhancementRoute::ConvertedProfile81 => {
@@ -295,7 +303,8 @@ pub fn playback_enhancement(facts: &EnhancementFacts<'_>) -> Option<PlaybackEnha
             details.push(detail(
                 Dyn,
                 true,
-                "DYN: Dolby Vision dynamic metadata carried to the display",
+                "DYN: Dolby Vision dynamic metadata carried to the display in the \
+                 converted Profile 8.1 stream",
             ));
         }
         EnhancementRoute::ReconstructedProfile81 { fel_contributed } => {
@@ -414,7 +423,15 @@ pub fn playback_enhancement(facts: &EnhancementFacts<'_>) -> Option<PlaybackEnha
             ));
         }
         EnhancementRoute::ToneMappedSdr => {
-            let why = "not used — this display gets SDR, tone-mapped from the HDR10 base";
+            // A declined processed SDR output names its reason here, as the
+            // HDR10 base does; the SDR statement stays (docs/API.md). The
+            // reason is formatted directly, not through `not_used`, because a
+            // worker-degraded decline can arrive while the setting reads off.
+            let sdr = "this display gets SDR, tone-mapped from the HDR10 base";
+            let why = match facts.decline_reason {
+                Some(reason) => format!("not used for this play — {reason}; {sdr}"),
+                None => format!("not used — {sdr}"),
+            };
             if mel {
                 details.push(mel_row(""));
             } else if has_el {
@@ -612,6 +629,38 @@ mod tests {
     }
 
     #[test]
+    fn tone_mapped_sdr_names_a_declined_processing_reason() {
+        let mut sdr = facts(EnhancementRoute::ToneMappedSdr);
+        let plain = playback_enhancement(&sdr).expect("DV source");
+        assert!(plain.active.is_empty());
+        assert!(plain.details.iter().any(|row| row.text
+            == "RPU: not used — this display gets SDR, tone-mapped from the HDR10 base"));
+        sdr.decline_reason =
+            Some("the client does not report HLS fMP4 HEVC (hvc1), which processed output needs");
+        // The decline wins over a setting that reads off: a worker-degraded
+        // decline is reported whatever the setting says.
+        sdr.hdr_processing_enabled = Some(false);
+        let shown = playback_enhancement(&sdr).expect("DV source");
+        assert!(shown.active.is_empty());
+        let rpu = shown
+            .details
+            .iter()
+            .find(|row| row.text.starts_with("RPU: "))
+            .expect("RPU row");
+        assert_eq!(
+            rpu.text,
+            "RPU: not used for this play — the client does not report HLS fMP4 HEVC (hvc1), \
+             which processed output needs; this display gets SDR, tone-mapped from the HDR10 base"
+        );
+        // Every client's processing-skip overlay keys on the "{badge}: not used" prefix.
+        assert!(shown
+            .details
+            .iter()
+            .filter(|row| !row.text.starts_with("DYN: "))
+            .all(|row| row.text.contains(": not used")));
+    }
+
+    #[test]
     fn unknown_settings_give_a_neutral_reason() {
         let mut base = facts(EnhancementRoute::Hdr10Base);
         base.hdr_processing_enabled = None;
@@ -622,14 +671,31 @@ mod tests {
             .all(|detail| !detail.text.contains("Settings")));
     }
 
+    /// The file's own Dolby Vision handed to the display unchanged is its
+    /// normal use, not Cinema's work: rows for what the display gets, no pills.
     #[test]
-    fn native_profile8_shows_dyn_and_no_fel_row() {
-        let mut native = facts(EnhancementRoute::NativeDolbyVision);
-        native.source_profile = Some(8);
-        native.source_el_present = Some(false);
-        let shown = playback_enhancement(&native).expect("DV source");
-        assert_eq!(shown.active, [Dyn]);
-        assert!(shown.details.iter().all(|d| d.badge != Fel));
+    fn native_delivery_has_rows_and_no_badges() {
+        for (profile, el) in [(5, false), (7, true), (8, false)] {
+            let mut native = facts(EnhancementRoute::NativeDolbyVision);
+            native.source_profile = Some(profile);
+            native.source_el_present = Some(el);
+            let shown = playback_enhancement(&native).expect("DV source");
+            assert!(shown.active.is_empty(), "profile {profile}: {shown:?}");
+            assert_eq!(shown.details.iter().any(|d| d.badge == Fel), el);
+            for badge in [Rpu, Dyn] {
+                let row = shown
+                    .details
+                    .iter()
+                    .find(|d| d.badge == badge)
+                    .expect("row");
+                assert!(
+                    !row.active
+                        && row
+                            .text
+                            .ends_with("delivered unchanged for the display to apply")
+                );
+            }
+        }
     }
 
     #[test]
@@ -707,7 +773,10 @@ mod tests {
         }
         assert!(built > 0);
         let mut reordered =
-            playback_enhancement(&facts(EnhancementRoute::NativeDolbyVision)).expect("DV source");
+            playback_enhancement(&facts(EnhancementRoute::ReconstructedProfile81 {
+                fel_contributed: true,
+            }))
+            .expect("DV source");
         reordered.active.reverse();
         reordered.active.push(Fel);
         assert!(!reordered.is_well_formed());
@@ -726,6 +795,7 @@ mod tests {
             playback_enhancement(&facts(EnhancementRoute::NativeDolbyVision)).expect("DV source");
         let levels = crate::scan::dv_levels::DvTitleLevels {
             levels: [1, 2, 6].into(),
+            untyped: Default::default(),
             cm_v40: false,
         };
         built.dv_metadata = crate::playback::dv_provenance::dv_metadata_rows(

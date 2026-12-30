@@ -17,9 +17,12 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +39,7 @@ import tv.plurx.app.data.PictureStage
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
+import tv.plurx.app.ui.theme.Palette
 import tv.plurx.app.ui.theme.Warning
 
 // ---- labelled media facts (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md) ----
@@ -125,7 +129,7 @@ internal fun FactSection(title: String, facts: List<LabelledFact>, modifier: Mod
                     Text(
                         f.value,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = if (f.style == FactStyle.DolbyVision) DvGold else OnBg,
+                        color = if (f.style != FactStyle.DolbyVision) OnBg else if (Palette.isMarquee) Warning else DvGold,
                         fontWeight = if (f.style == FactStyle.DolbyVision) FontWeight.SemiBold else null,
                     )
                     Text(f.label, style = MaterialTheme.typography.labelSmall, color = Muted)
@@ -178,7 +182,7 @@ internal fun PictureRow(
         Text("Picture", style = MaterialTheme.typography.labelLarge, color = Muted)
         Column(
             Modifier.fillMaxWidth()
-                .then(if (expandable) Modifier.clickable { open = !open } else Modifier),
+                .then(if (expandable) (if (tv.plurx.app.ui.LocalEncoreTv.current) Modifier.tvFocusRing(MaterialTheme.shapes.small, focusedScale = 1.01f) else Modifier).clickable { open = !open } else Modifier),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(picture.now, style = MaterialTheme.typography.bodyMedium, color = OnBg)
@@ -274,12 +278,29 @@ internal fun StageList(steps: List<TimelineStep>, onViewJob: ((String) -> Unit)?
  * Tapping opens the stage timeline and the server's reason.
  */
 @Composable
-internal fun EnhancementPendingChip(status: EnhancementStatus, modifier: Modifier = Modifier, onViewJob: ((String) -> Unit)? = null) {
+internal fun EnhancementPendingChip(
+    status: EnhancementStatus,
+    modifier: Modifier = Modifier,
+    /** The ring alone, at full touch size, where a word does not fit. */
+    ringOnly: Boolean = false,
+    /** Whether the stages are open, so the player's controls do not hide under them. */
+    onOpenChange: (Boolean) -> Unit = {},
+    onViewJob: ((String) -> Unit)? = null,
+) {
     val word = status.chipWord ?: return
     var open by remember { mutableStateOf(false) }
+    val reportOpen by rememberUpdatedState(onOpenChange)
+    LaunchedEffect(open) { reportOpen(open) }
+    DisposableEffect(Unit) { onDispose { reportOpen(false) } }
     val color = EnhancementTeal
     Box(modifier) {
-        Row(
+        if (ringOnly) Box(
+            Modifier.size(48.dp).clip(CircleShape).clickable { open = true }
+                .clearAndSetSemantics { contentDescription = "Enhancement $word; show its stages" },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(Modifier.size(16.dp).border(2.5.dp, color, CircleShape))
+        } else Row(
             Modifier
                 .clip(CircleShape)
                 .tvFocusRing(CircleShape)

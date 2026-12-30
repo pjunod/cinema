@@ -1,5 +1,6 @@
 #if os(iOS)
 import Network
+import UIKit
 import XCTest
 
 /// Drives the shipped screen through its ordinary login/library routes. The
@@ -19,10 +20,10 @@ final class LibraryRowsNavigationTests: XCTestCase {
         let live = app.viewerTab("Live TV")
         XCTAssertTrue(live.waitForExistence(timeout: 15), app.debugDescription)
         live.tap()
-        let view = app.buttons["Live TV view, On now"]
-        XCTAssertTrue(view.waitForExistence(timeout: 10), app.debugDescription)
-        view.tap()
-        app.buttons["Guide"].tap()
+        // On now, Guide and Recordings are always on show: no menu to open.
+        let guide = app.buttons["Guide"]
+        XCTAssertTrue(guide.waitForExistence(timeout: 10), app.debugDescription)
+        guide.tap()
 
         let grid = app.scrollViews["live-guide-grid"]
         XCTAssertTrue(grid.waitForExistence(timeout: 10), app.debugDescription)
@@ -46,6 +47,121 @@ final class LibraryRowsNavigationTests: XCTestCase {
         news.tap()
         XCTAssertTrue(app.buttons["Watch"].waitForExistence(timeout: 5),
                       "A grid programme must still open its programme actions")
+    }
+
+    /// A phone's tab bar holds five destinations and never a "More" list;
+    /// Downloads, Recordings and Settings sit behind the gear on Home and
+    /// Libraries, and the bar stays to leave them by.
+    func testPhoneTabBarHasNoMoreListAndTheGearOpensSettings() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "The gear is a phone arrangement")
+        let server = try LibraryRowsServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        XCUIDevice.shared.orientation = .portrait
+        let app = appAtLogin(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(app)
+
+        XCTAssertTrue(app.viewerTab("Home").waitForExistence(timeout: 15), app.debugDescription)
+        let bar = app.tabBars.firstMatch
+        XCTAssertFalse(bar.buttons["More"].exists, "The bar must not overflow into a More list\n\(app.debugDescription)")
+        XCTAssertFalse(bar.buttons["Settings"].exists, "Settings is behind the gear, not in the bar")
+        XCTAssertFalse(bar.buttons["Downloads"].exists, "Downloads is behind the gear, not in the bar")
+        XCTAssertTrue(app.viewerTab("Search").exists, "Search keeps its own place in the bar")
+        XCTAssertLessThanOrEqual(bar.buttons.count, 5)
+        keep(app, "phone-home")
+
+        openSettings(in: app)
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(bar.buttons["More"].exists, "Opening Settings must not add a More list")
+        XCTAssertLessThanOrEqual(bar.buttons.count, 5, "Settings takes a place in the bar; it does not add one")
+        XCTAssertTrue(app.viewerTab("Search").exists, "Search keeps its place while Settings is open")
+        keep(app, "phone-settings")
+
+        let libraries = app.viewerTab("Libraries")
+        XCTAssertTrue(libraries.isHittable, "The bar stays to leave Settings by\n\(app.debugDescription)")
+        libraries.tap()
+        XCTAssertTrue(app.buttons["phone-gear"].waitForExistence(timeout: 10), "Libraries carries the gear too")
+        keep(app, "phone-libraries")
+
+        let live = app.viewerTab("Live TV")
+        live.tap()
+        XCTAssertTrue(app.buttons["Guide"].waitForExistence(timeout: 10), app.debugDescription)
+        keep(app, "phone-live-on-now")
+        app.buttons["Guide"].tap()
+        XCTAssertTrue(app.scrollViews["live-guide-grid"].waitForExistence(timeout: 10), app.debugDescription)
+        keep(app, "phone-live-guide")
+
+        // Each gear destination in turn takes the fifth place and gives it
+        // back, and the shell survives being torn down from one of them:
+        // leaving the server from Settings is the ordinary way out.
+        app.viewerTab("Home").tap()
+        let gear = app.buttons["phone-gear"]
+        XCTAssertTrue(gear.waitForExistence(timeout: 10), app.debugDescription)
+        gear.tap()
+        let downloads = app.buttons["Downloads"]
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in downloads.exists && downloads.isHittable }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed, app.debugDescription)
+        downloads.tap()
+        XCTAssertTrue(app.viewerTab("Downloads").waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertLessThanOrEqual(bar.buttons.count, 5)
+        keep(app, "phone-downloads")
+        app.viewerTab("Home").tap()
+        XCTAssertTrue(gear.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(bar.buttons["Downloads"].exists, "Leaving a gear destination gives its place back")
+        XCTAssertTrue(app.viewerTab("Channels").exists, "Channels returns to the bar")
+        openSettings(in: app)
+        let change = app.buttons["Change server"]
+        for _ in 0..<12 {
+            if change.exists && change.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(change.isHittable, app.debugDescription)
+        change.tap()
+        XCTAssertTrue(app.buttons["Add server manually"].waitForExistence(timeout: 15),
+                      "Leaving the server from a gear destination returns to setup\n\(app.debugDescription)")
+        XCTAssertEqual(app.state, .runningForeground)
+    }
+
+    /// A poster cell filled with a wide picture draws only the middle of it.
+    /// The hidden sides must not take the taps meant for the films next to it.
+    func testTappingAPosterWithWideArtworkOpensThatFilm() throws {
+        let server = try LibraryRowsServer()
+        let origin = try server.start()
+        defer { server.stop() }
+        let app = appAtLogin(origin: origin)
+        defer { app.terminate() }
+        signInToFixture(app)
+        let films = LibraryRowsServer.wideFilms
+        let first = app.staticTexts["Wide film \(films[0])"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 15), app.debugDescription)
+        // Only drawn artwork overflows, so wait for it and give it a moment.
+        let drawn = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            server.count("/wide.png") >= films.count
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [drawn], timeout: 15), .completed)
+        Thread.sleep(forTimeInterval: 2)
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "wide-posters"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        var opened: [String] = []
+        for id in films.prefix(2) {
+            // The banner above the row names the first film too; the card's
+            // title is the lower one.
+            let titles = app.staticTexts.matching(NSPredicate(format: "label == %@", "Wide film \(id)"))
+            XCTAssertTrue(titles.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+            let title = try XCTUnwrap(titles.allElementsBoundByIndex.max { $0.frame.minY < $1.frame.minY })
+            // The middle of the poster, above its title.
+            title.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 60, dy: -100)).tap()
+            let page = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Page of film ")).firstMatch
+            XCTAssertTrue(page.waitForExistence(timeout: 10), app.debugDescription)
+            opened.append(page.label)
+            app.buttons["Back"].firstMatch.tap()
+            XCTAssertTrue(page.waitForNonExistence(timeout: 10), app.debugDescription)
+        }
+        XCTAssertEqual(opened, films.prefix(2).map { "Page of film \($0)" }, "Each poster must open its own film")
     }
 
     func testSignInCanReturnToServerPickerAndConnectAgain() throws {
@@ -144,9 +260,7 @@ final class LibraryRowsNavigationTests: XCTestCase {
             } else {
                 // A fixture from a preceding test may still be reachable at
                 // this port. Leave it through the ordinary Account control.
-                let settings = app.viewerTab("Settings")
-                XCTAssertTrue(settings.waitForExistence(timeout: 10), app.debugDescription)
-                settings.tap()
+                openSettings(in: app)
                 let change = app.buttons["Change server"]
                 for _ in 0..<12 {
                     if change.exists && change.isHittable { break }
@@ -161,6 +275,30 @@ final class LibraryRowsNavigationTests: XCTestCase {
         return app
     }
 
+    /// Settings is behind the gear on a phone and in the bar or sidebar on a
+    /// tablet; either way this is the route a person takes.
+    private func openSettings(in app: XCUIApplication) {
+        let gear = app.buttons["phone-gear"]
+        if gear.waitForExistence(timeout: 5) {
+            gear.tap()
+            let entry = app.buttons["Settings"]
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in entry.exists && entry.isHittable }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed, app.debugDescription)
+            entry.tap()
+        } else {
+            let settings = app.viewerTab("Settings")
+            XCTAssertTrue(settings.waitForExistence(timeout: 10), app.debugDescription)
+            settings.tap()
+        }
+    }
+
+    private func keep(_ app: XCUIApplication, _ name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     private func connectManually(origin: String, in app: XCUIApplication) {
         app.buttons["Add server manually"].tap()
         let address = app.textFields.firstMatch
@@ -169,8 +307,9 @@ final class LibraryRowsNavigationTests: XCTestCase {
         let previous = address.value as? String ?? ""
         address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + origin)
         let connect = app.buttons["Connect"]
-        XCTAssertTrue(connect.isHittable, app.debugDescription)
-        connect.tap()
+        XCTAssertTrue(connect.exists && connect.isEnabled, app.debugDescription)
+        // Servers found on the tester's own network can push it under the keyboard.
+        if connect.isHittable { connect.tap() } else { address.typeText("\n") }
         XCTAssertTrue(app.textFields["Username"].waitForExistence(timeout: 10), app.debugDescription)
     }
 
@@ -182,6 +321,13 @@ final class LibraryRowsNavigationTests: XCTestCase {
         app.secureTextFields["Password"].tap()
         app.secureTextFields["Password"].typeText("fixture")
         app.buttons["Sign in"].tap()
+        // A device with password saving switched on offers to keep the
+        // fixture's password, over the whole app. Decline, as a person would.
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        for offer in [app.buttons["Not Now"], system.buttons["Not Now"]] where offer.waitForExistence(timeout: 2) {
+            offer.tap()
+            break
+        }
     }
 
     private func reveal(_ label: String, in index: XCUIElement, forward: Bool) {
@@ -214,6 +360,22 @@ final class LibraryRowsNavigationTests: XCTestCase {
 private final class LibraryRowsServer: @unchecked Sendable {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "library-rows-fixture")
+    static let wideFilms = [901, 902, 903]
+    private let lock = NSLock()
+    private var requested: [String] = []
+
+    func count(_ suffix: String) -> Int {
+        lock.withLock { requested.filter { $0.hasSuffix(suffix) }.count }
+    }
+
+    private static let widePicture: Data = {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: CGSize(width: 500, height: 212), format: format).pngData { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 500, height: 212))
+        }
+    }()
 
     init() throws {
         let parameters = NWParameters.tcp
@@ -257,11 +419,19 @@ private final class LibraryRowsServer: @unchecked Sendable {
                 return
             }
             let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
-            let body = self.response(path)
-            var response = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+            let route = path.components(separatedBy: "?")[0]
+            self.lock.withLock { self.requested.append(route) }
+            let picture = route.hasSuffix("/wide.png")
+            let body = picture ? Self.widePicture : self.response(path)
+            var response = Data("HTTP/1.1 200 OK\r\nContent-Type: \(picture ? "image/png" : "application/json")\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
             response.append(body)
             connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
         }
+    }
+
+    private static func wideFilm(_ id: Int) -> [String: Any] {
+        ["id": id, "library_id": 1, "kind": "movie", "title": "Wide film \(id)", "year": 2010,
+         "overview": "Page of film \(id)", "poster": "/art/\(id)/wide.png"]
     }
 
     private func response(_ target: String) -> Data {
@@ -273,6 +443,10 @@ private final class LibraryRowsServer: @unchecked Sendable {
         case "/api/v1/auth/login": value = ["token": "fixture-only", "user": user]
         case "/api/v1/me": value = user
         case "/api/v1/server": value = ["name": "Library fixture", "instance_id": "library-fixture"]
+        case "/api/v1/hubs":
+            value = ["recently_added": Self.wideFilms.map(Self.wideFilm)]
+        case let item where item.hasPrefix("/api/v1/items/") && Int(item.dropFirst("/api/v1/items/".count)) != nil:
+            value = ["item": Self.wideFilm(Int(item.dropFirst("/api/v1/items/".count))!)]
         case "/api/v1/libraries": value = [["id": 1, "name": "Movies", "kind": "movie"]]
         case "/api/v1/live-tv/channels":
             value = ["channels": [

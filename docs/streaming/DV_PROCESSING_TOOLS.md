@@ -18,12 +18,14 @@ Linux with a C11 compiler, pkg-config and the following dependency installations
 |---|---|---|
 | FFmpeg | `bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa` | Static avcodec/avformat/avutil; HEVC decoder/parser; dovi_split, hevc_mp4toannexb and extract_extradata BSFs; Matroska/HEVC/MOV demuxers; Matroska/NUT/MP4 muxers; file protocol. No network, automatic dependency discovery, programs, avfilter or hardware decoder. |
 | libplacebo | release `v7.387.0`, API 387 — the release the native player's reconstruction builds ([upstream.lock](../../clients/linux-player/packaging/upstream.lock)) | Vulkan, glslang, dovi and xxhash enabled; libdovi integration, OpenGL, D3D11, demos and tests disabled. |
-| libdovi | dovi_tool `83e1fdad6dcd5995556235946e7c5c0f9010d5a1` | Static `dolby_vision` C API with the corresponding reviewed `libdovi/rpu_parser.h`. |
+| glslang | release `16.6.0` (tag commit `e1b562a8bed273a02f30b59b66a5d499793cede5`), with SPIRV-Tools `ef96ed763b43b59b33b31b362f09a02b729fa1c9` and SPIRV-Headers `496543121ce6419f23d6fa5d7194ba66c36212d2` from its `known_good.json` | Static, position independent, optimizer enabled; embedded in libplacebo. Built from source because Debian bookworm's glslang 12 cannot map a Vulkan 1.4 device's target, so its optimizer rejected the renderer's shaders. |
+| libdovi | dovi_tool 2.3.3 `d1abe0e27ff2c7ab3339614d06db9f8a058af6b2` with plurx's vendored, patched `dolby_vision` 3.4.0 ([prepare-dovi-source.sh](../../tools/dv_processing/prepare-dovi-source.sh), [PLURX-PATCH.md](../../vendor/dolby_vision/PLURX-PATCH.md)) | Static `dolby_vision` C API with the reviewed DoViBaker `libdovi/rpu_parser.h` (`ffba39830b694ddca0bf5f73dcf1b462713bb7f4`). |
 
 The [renderer source fetcher](../../tools/dv_processing/fetch_renderer_sources.py),
 [FFmpeg source lock](../../tools/dv_quality/backends/decoded-layers/source-lock.json)
-and [parser source lock](../../tools/dv_quality/backends/parsed-rpu/source-lock.json)
-record archive identities. The parser lock also identifies the C header source.
+and the parser preparation script record archive identities;
+[build-dependencies.sh](../../tools/dv_processing/build-dependencies.sh) pins
+the C header.
 Do not mix system FFmpeg headers with these static libraries. Reuse the existing
 source-only dependency build described in the
 [combined controls guide](DV_HDR_COMBINED_CONTROLS.md); enable the additional
@@ -56,7 +58,7 @@ The helper bundle is application source: the [Dockerfile](../../Dockerfile)
 compiles it from the build context in its `dv-processing-helpers` stage, so
 the bundle always matches the daemon built beside it. Its dependencies are a
 published, digest-pinned image built by `dv-processing-dependencies` in
-`Dockerfile.media-runtime`; [MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md) says who
+`docker/Dockerfile.media-runtime`; [MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md) says who
 owns what and how a dependency change is published. That image uses the source
 pins above, Rust 1.97.1, Debian snapshot
 `20260928T000000Z`, and hash-pinned Python build tools. The
@@ -89,7 +91,8 @@ Cargo dependencies, static FFmpeg libraries, helper source and build scripts.
 `licenses/` retains the upstream and linked Rust crate notices. To rebuild the
 bundle from its accompanying source directory, install the documented Linux
 build dependencies and hash-pinned `build-requirements.txt`, then set
-`PLURX_DV_BUILD_INPUTS` to the absolute `sources/build-inputs` directory before
+`PLURX_DV_VENDOR` to an absolute directory holding the vendored `dolby_vision`
+and `bitvec_helpers` (they are in `sources/dovi-source.tar.gz`) before
 running `build-dependencies.sh` with a new absolute prefix. Run
 `build-bundle.sh` with that prefix and a new absolute output directory. The
 scripts verify every downloaded archive or header; a mismatch refuses the
@@ -188,14 +191,14 @@ narrow; no helper JSON claim supplies missing source authority.
 The pinned [public mapper](https://code.videolan.org/videolan/libplacebo/-/blob/v7.387.0/src/include/libplacebo/utils/libav_internal.h)
 and [public shader](https://code.videolan.org/videolan/libplacebo/-/blob/v7.387.0/src/shaders/colorspace.c)
 normalize and reshape BL, add the paired EL's LINEAR_DZ residual, then apply
-color transforms. Every BL and EL plane is sampled bilinearly at its own siting
+color transforms. This paragraph describes `pq-bilinear-*`, which served
+pictures no longer use for FEL. Every BL and EL plane is sampled bilinearly at its own siting
 (EL luma co-sited horizontally, centred vertically), from UNORM16 storage holding
 each 10-bit code as code << 6. The resampled EL code is rounded to an integer
 before dequantization: NLQ offset is in EL codes, slope is S/2^23 and threshold
 T/2^23, the residual is sign(rr)·((|rr|−½)·slope+threshold) bounded by
-`vdr_in_max`, and the exact neutral code contributes zero. This is the native
-player's reconstruction, release for release and parameter for parameter;
-[the sampling record](DM-PRECISION-STATUS.md#reconstruction-sampling--one-master-for-the-server-and-the-player) has the pixel proof. This
+`vdr_in_max`, and the exact neutral code contributes zero.
+[The sampling record](DM-PRECISION-STATUS.md#reconstruction-sampling--one-master-for-the-server-and-the-player) has the pixel proof. This
 composition has no clamp, so under `pq-bilinear-*` the
 [`vdr_in_max` admission](../../tools/dv_processing/nlq_clipping.h) must still
 prove clipping cannot bind for any ten-bit EL code, including its rounding

@@ -26,7 +26,8 @@ use std::collections::HashSet;
 
 use super::*;
 use crate::store::fragment_index_cluster::{
-    analysis_backoff_ms, cluster_fragment_index_generation_key,
+    analysis_backoff_ms, analysis_canonical_cte, analysis_summary_cte,
+    cluster_fragment_index_generation_key,
 };
 use crate::store::SettingsStore;
 
@@ -91,8 +92,12 @@ async fn explain(store: &SqliteStore, sql: String) -> Vec<String> {
 async fn analysis_projections_use_the_result_key_history_index() {
     let store = SqliteStore::open_in_memory().expect("store");
     for (name, cte, relation) in [
-        ("history", ANALYSIS_CANONICAL_CTE, "classified"),
-        ("summary", ANALYSIS_SUMMARY_CTE, "summary_classified"),
+        ("history", analysis_canonical_cte("NULL"), "classified"),
+        (
+            "summary",
+            analysis_summary_cte("NULL"),
+            "summary_classified",
+        ),
     ] {
         let details = explain(
             &store,
@@ -109,7 +114,141 @@ async fn analysis_projections_use_the_result_key_history_index() {
             }),
             "{name} must probe standalone jobs by result cache key: {details:?}"
         );
+        if name == "summary" {
+            assert!(
+                details.iter().any(|detail| {
+                    detail.contains("SEARCH newer") && detail.contains("result_cache_key=?")
+                }),
+                "summary must seek newer requests by cache key: {details:?}"
+            );
+            assert!(
+                details.iter().any(|detail| {
+                    detail.contains("SEARCH fallback") && detail.contains("request_id=?")
+                }),
+                "summary must seek fallback request IDs: {details:?}"
+            );
+        }
     }
+}
+
+/// The canonical relation covers every retained request, so an attempt lookup
+/// in it runs once per request in history instead of once per returned row.
+#[tokio::test]
+async fn analysis_history_reads_attempts_only_for_the_returned_page() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let canonical = analysis_canonical_cte("NULL");
+    let relation = explain(
+        &store,
+        format!(
+            "EXPLAIN QUERY PLAN {canonical}
+             SELECT {ANALYSIS_HISTORY_COLS} FROM classified"
+        ),
+    )
+    .await;
+    assert!(
+        relation.iter().any(|detail| detail.contains("request")),
+        "the relation must still read requests: {relation:?}"
+    );
+    assert!(
+        !relation.iter().any(|detail| detail.contains("attempt")),
+        "the unpaged relation must not look up attempts: {relation:?}"
+    );
+    let page = explain(
+        &store,
+        format!(
+            "EXPLAIN QUERY PLAN {canonical}, page AS (
+               SELECT {ANALYSIS_HISTORY_COLS} FROM classified LIMIT 10)
+             SELECT {ANALYSIS_HISTORY_PAGE_COLS} FROM page"
+        ),
+    )
+    .await;
+    let lookups = page
+        .iter()
+        .filter(|detail| detail.contains("attempt"))
+        .collect::<Vec<_>>();
+    assert!(
+        !lookups.is_empty(),
+        "the page must resolve attempts: {page:?}"
+    );
+    assert!(
+        lookups
+            .iter()
+            .all(|detail| detail.contains("SEARCH attempt") && detail.contains("request_id=?")),
+        "each page lookup must seek one request's attempts: {page:?}"
+    );
+}
+
+#[tokio::test]
+async fn analysis_summary_preserves_request_ranking_and_attention_ties() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    // Seed legacy rows directly to exercise cache-key collisions and negative timestamps.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO cluster_fragment_index_jobs
+                      (cache_key, file_id, source_size, source_mtime, source_sha256,
+                       pipeline_sha256, target_node_id, state, fence, attempts, not_before_ms,
+                       last_error_code, created_at_ms, updated_at_ms)
+                     VALUES ('collision', 1, 100, 10, 'source', 'pipeline', 'node-a',
+                             'failed', 1, 1, 0, 'source_deleted', 0, 100),
+                            ('shared', 1, 100, 10, 'source', 'pipeline', 'node-a',
+                             'running', 1, 0, 0, '', 0, 20),
+                            ('', 2, 100, 20, 'source', 'pipeline', 'node-a',
+                             'failed', 1, 1, 0, 'empty_key', 0, 40);
+                 INSERT INTO analysis_requests
+                      (request_id, file_id, source_size, source_mtime, component,
+                       force_rebuild, target_node_id, state, fence, attempts, not_before_ms,
+                       result_cache_key, last_error_code, created_at_ms, updated_at_ms)
+                     VALUES ('collision', 1, 100, 10, 'fragment_index', 0,
+                             'node-a', 'failed', 1, 1, 0, NULL, 'legacy', 0, -1),
+                            ('linked', 1, 100, 11, 'fragment_index', 1,
+                             'node-a', 'submitted', 1, 0, 0, 'collision', '', 0, -2),
+                            ('a-tie', 1, 100, 12, 'fragment_index', 1,
+                             'node-a', 'submitted', 1, 0, 0, 'shared', '', 0, 10),
+                            ('z-tie', 1, 100, 13, 'fragment_index', 1,
+                             'node-a', 'submitted', 1, 0, 0, 'shared', '', 0, 10),
+                            ('empty', 1, 100, 14, 'fragment_index', 1,
+                             'node-a', 'submitted', 1, 0, 0, '', '', 0, 30);",
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed summary history");
+
+    store
+        .with_read(|conn| {
+            let summary = analysis_summary_cte("NULL");
+            let sql = format!(
+                "{summary}
+                 SELECT state, updated_at_ms FROM summary_canonical WHERE row_key = ?1"
+            );
+            let mut statement = conn.prepare(&sql)?;
+            for (key, state, time) in [
+                ("request:collision", "failed", None),
+                ("request:linked", "submitted", Some(-2)),
+                ("request:a-tie", "submitted", Some(10)),
+                ("request:z-tie", "running", Some(20)),
+                ("request:empty", "failed", Some(40)),
+            ] {
+                let row: (String, Option<i64>) =
+                    statement.query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                assert_eq!(row, (state.to_owned(), time), "{key}");
+            }
+            Ok(())
+        })
+        .await
+        .expect("summary request rows");
+
+    let summary = store.analysis_status_summary(None).await.expect("summary");
+    assert_eq!(summary.total, 6);
+    assert_eq!(summary.working, 3);
+    assert_eq!(summary.attention, 3);
+    assert_eq!(summary.latest_error_code, "empty_key");
+    // The empty-key job and its request tie on timestamp and error code.
+    // The job's row key sorts first, so the summary reports the job's file ID.
+    assert_eq!(summary.latest_error_file_id, 2);
+    assert_eq!(summary.latest_error_updated_at_ms, 40);
 }
 
 #[tokio::test]
@@ -351,6 +490,111 @@ async fn source_io_keeps_second_slot_for_playback_analysis() {
         .is_none());
 }
 
+/// A request that failed before it resolved to a worker job has no job
+/// history to project. The list shows its own charged attempts instead: an
+/// uncharged retry gives its attempt number back, so the last claim at each
+/// number is the one that spent it. Waits are left out, and so is the row's
+/// terminal `attempt_limit`.
+#[tokio::test]
+async fn analysis_history_shows_request_attempts_when_no_job_exists() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO analysis_requests
+                      (request_id, file_id, source_size, source_mtime, component,
+                       force_rebuild, target_node_id, state, fence, attempts,
+                       not_before_ms, result_cache_key, created_at_ms, updated_at_ms)
+                     VALUES ('jobless', 1, 100, 10, 'fragment_index', 0,
+                             'node-a', 'failed', 21, 5, 0, NULL, 1, 10),
+                            ('legacy', 1, 100, 10, 'fragment_index', 0,
+                             'node-b', 'failed', 2, 2, 0, NULL, 2, 20)",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE analysis_requests SET last_error_code = 'attempt_limit'
+                      WHERE request_id IN ('jobless', 'legacy')",
+                [],
+            )?;
+            // Four uncharged waits, then the charged failure, per attempt.
+            let mut epoch = 0_i64;
+            let mut claim = |conn: &rusqlite::Connection,
+                             request: &str,
+                             attempt: i64,
+                             code: &str|
+             -> rusqlite::Result<()> {
+                epoch += 1;
+                conn.execute(
+                    "INSERT INTO analysis_attempts
+                          (request_id, attempt, claim_node_id, claim_epoch,
+                           claim_expires_at_ms, phase, started_at_ms,
+                           phase_updated_at_ms, terminal_code)
+                         VALUES (?1, ?2, 'node-a', ?3, 0, 'retry_wait', ?3, ?3, ?4)",
+                    params![request, attempt, epoch, code],
+                )?;
+                Ok(())
+            };
+            for attempt in 1..=5_i64 {
+                for _ in 0..4 {
+                    claim(conn, "jobless", attempt, "hevc_census_pending")?;
+                }
+                let charged = if attempt == 3 {
+                    "hevc_census_source_unreadable"
+                } else {
+                    "hevc_census_interrupted"
+                };
+                claim(conn, "jobless", attempt, charged)?;
+            }
+            // A history the old sweep overwrote ends in attempt_limit.
+            claim(conn, "legacy", 1, "source_unavailable")?;
+            claim(conn, "legacy", 2, "attempt_limit")?;
+            conn.execute(
+                "UPDATE analysis_attempts SET phase = 'failed'
+                  WHERE claim_epoch IN (SELECT MAX(claim_epoch) FROM analysis_attempts
+                                         GROUP BY request_id)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("seed jobless requests");
+
+    let page = store
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
+        .await
+        .expect("history page");
+    let codes = |request: &str| {
+        let row = page
+            .rows
+            .iter()
+            .find(|row| row.request_id == request)
+            .expect("request row");
+        assert!(row.job_id.is_empty());
+        row.job_attempt_errors.clone()
+    };
+    assert_eq!(
+        codes("jobless"),
+        "hevc_census_interrupted,hevc_census_interrupted,hevc_census_source_unreadable,\
+         hevc_census_interrupted,hevc_census_interrupted"
+    );
+    assert_eq!(codes("legacy"), "source_unavailable");
+    assert!(
+        page.rows.iter().all(|row| row.phase == "failed"),
+        "a request's phase is its newest attempt's"
+    );
+}
+
 #[tokio::test]
 async fn analysis_history_is_canonical_paginated_and_classified() {
     let store = SqliteStore::open_in_memory().expect("store");
@@ -409,9 +653,15 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
                           (request_id, file_id, source_size, source_mtime, component,
                            force_rebuild, target_node_id, state, fence, attempts,
                            not_before_ms, created_at_ms, updated_at_ms)
-                         VALUES (?1, 1, 100, 10, 'fragment_index', 0, 'node-a',
+                         VALUES (?1, 1, 100, 10, 'fragment_index', 0, ?3,
                                  'ready', 1, 1, 0, ?2, ?2)",
-                    params![format!("ready-{index:02}"), 100 + index],
+                    // A target each: one group past 20 terminal requests
+                    // would be trimmed, and this test is about paging.
+                    params![
+                        format!("ready-{index:02}"),
+                        100 + index,
+                        format!("node-r{index:02}")
+                    ],
                 )?;
             }
             Ok(())
@@ -423,14 +673,17 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     let mut rows = Vec::new();
     loop {
         let page = store
-            .analysis_history(&AnalysisHistoryQuery {
-                limit: 10,
-                cursor,
-                filter: AnalysisHistoryFilter::All,
-                search: String::new(),
-                states: Vec::new(),
-                now_ms: 0,
-            })
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 0,
+                },
+                None,
+            )
             .await
             .expect("history page");
         assert_eq!(page.filtered_total, 31);
@@ -473,14 +726,17 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     );
 
     let expected = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: None,
-            filter: AnalysisHistoryFilter::Expected,
-            search: String::new(),
-            states: Vec::new(),
-            now_ms: 0,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::Expected,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
         .await
         .expect("expected outcomes");
     assert_eq!(expected.filtered_total, 3);
@@ -490,20 +746,23 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
         .all(|row| matches!(row.disposition.as_str(), "expected" | "unsupported")));
 
     let stale = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: None,
-            filter: AnalysisHistoryFilter::All,
-            search: String::new(),
-            states: vec!["stale".to_owned()],
-            now_ms: 1_000,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: None,
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: vec!["stale".to_owned()],
+                now_ms: 1_000,
+            },
+            None,
+        )
         .await
         .expect("stale durable state");
     assert_eq!(stale.filtered_total, 1);
     assert_eq!(stale.rows[0].request_id, "superseded");
 
-    let summary = store.analysis_status_summary().await.expect("summary");
+    let summary = store.analysis_status_summary(None).await.expect("summary");
     assert_eq!(summary.total, 31);
     assert_eq!(summary.attention, 1);
     assert_eq!(summary.expected, 3);
@@ -511,18 +770,21 @@ async fn analysis_history_is_canonical_paginated_and_classified() {
     assert_eq!(summary.latest_error_code, "source_unavailable");
 
     let past_end = store
-        .analysis_history(&AnalysisHistoryQuery {
-            limit: 10,
-            cursor: Some(AnalysisHistoryCursor {
-                sort_rank: 6,
-                updated_at_ms: 0,
-                row_key: "past-the-retained-tail".to_owned(),
-            }),
-            filter: AnalysisHistoryFilter::All,
-            search: String::new(),
-            states: Vec::new(),
-            now_ms: 0,
-        })
+        .analysis_history(
+            &AnalysisHistoryQuery {
+                limit: 10,
+                cursor: Some(AnalysisHistoryCursor {
+                    sort_rank: 6,
+                    updated_at_ms: 0,
+                    row_key: "past-the-retained-tail".to_owned(),
+                }),
+                filter: AnalysisHistoryFilter::All,
+                search: String::new(),
+                states: Vec::new(),
+                now_ms: 0,
+            },
+            None,
+        )
         .await
         .expect("valid cursor past retained tail");
     assert!(past_end.rows.is_empty());
@@ -1144,6 +1406,23 @@ async fn charged_retries_exhaust_to_a_terminal_attempt_limit() {
     assert_eq!(requests[0].state, "failed");
     assert_eq!(requests[0].attempts, 2);
     assert_eq!(requests[0].last_error_code, "attempt_limit");
+    // The sweep fails the last claim without overwriting the cause it was
+    // charged with: the history still says what spent each attempt.
+    let history = store
+        .analysis_attempts("attempts", 10)
+        .await
+        .expect("attempt history");
+    assert_eq!(
+        history
+            .iter()
+            .map(|attempt| (attempt.attempt, attempt.terminal_code.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (2, "source_attestation_failed"),
+            (1, "source_attestation_failed")
+        ]
+    );
+    assert_eq!(history[0].phase, "failed");
 }
 
 #[tokio::test]
@@ -1313,6 +1592,69 @@ async fn two_unidentified_forces_do_not_both_win() {
     );
 }
 
+/// The terminal history sweep must not undo the guard above once the force
+/// finishes. A ready blank force still refuses a second blank force, and on
+/// a small install every terminal transition sweeps the whole table, so the
+/// sweep's 30-day age gate is what keeps a just-finished forced rebuild (a
+/// candidate: force_rebuild = 1) alive long enough to refuse the second
+/// click. Without the gate the next unrelated terminal transition deletes
+/// it and the second click buys another whole-file build.
+#[tokio::test]
+async fn a_finished_force_outlives_the_history_sweep_and_still_refuses_a_second() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    store
+        .enqueue_analysis_request(&request("first-force", true, 10))
+        .await
+        .expect("the first force is admitted");
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE analysis_requests SET state = 'ready', updated_at_ms = 100
+                  WHERE request_id = 'first-force'",
+                [],
+            )?;
+            // Another source finishes a minute later: its transition sweeps
+            // the whole (short) table.
+            conn.execute(
+                "INSERT INTO analysis_requests
+                      (request_id, file_id, source_size, source_mtime, component,
+                       force_rebuild, target_node_id, state, fence, attempts,
+                       not_before_ms, created_at_ms, updated_at_ms)
+                     VALUES ('other-source', 2, 100, 20, 'fragment_index', 0,
+                             'node-a', 'queued', 0, 0, 100, 100, 100)",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE analysis_requests SET state = 'failed', updated_at_ms = 60100
+                  WHERE request_id = 'other-source'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("finish the force, then another request");
+    let second = store
+        .enqueue_analysis_request(&request("second-force", true, 60_200))
+        .await;
+    let states = store
+        .analysis_requests(10)
+        .await
+        .expect("requests")
+        .into_iter()
+        .map(|request| (request.request_id.clone(), request.state.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        states.get("first-force").map(String::as_str),
+        Some("ready"),
+        "the sweep deleted a forced rebuild younger than 30 days: {states:?}",
+    );
+    assert!(
+        !states.contains_key("second-force"),
+        "a ready force must refuse a second blank force: {second:?} {states:?}",
+    );
+}
+
 #[tokio::test]
 async fn a_terminal_generation_blocks_its_own_reuse_and_only_its_own() {
     // The fleet shape this pins: 1,939 rows sat `attempt_limit` after a
@@ -1402,53 +1744,73 @@ async fn terminal_analysis_history_is_age_and_generation_bounded() {
         })
         .await
         .expect("seed history");
-    assert_eq!(
-        store
-            .prune_analysis_requests(-1, 100)
-            .await
-            .expect("prune generation cap"),
-        5
-    );
+    // Each terminal insert trims its (file, component, target) to the 20
+    // newest: the five oldest generations went as the history grew.
     assert_eq!(
         store.analysis_requests(100).await.expect("history").len(),
         20
     );
-    assert_eq!(
-        store
-            .prune_analysis_requests(100, 100)
-            .await
-            .expect("prune by age"),
-        19
-    );
-    assert_eq!(
-        store.analysis_requests(100).await.expect("history").len(),
-        1
-    );
+    // A terminal transition 30 days after the newest generation sweeps the
+    // superseded 19; the newest generation is current and stays.
+    store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO analysis_requests
+                      (request_id, file_id, source_size, source_mtime, component,
+                       force_rebuild, target_node_id, state, fence, attempts,
+                       not_before_ms, created_at_ms, updated_at_ms)
+                     VALUES ('later', 1, 100, 10, 'skip_markers', 0, 'node-a',
+                             'queued', 0, 0, 0, 30, 30)",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE analysis_requests SET state = 'ready', updated_at_ms = ?1
+                  WHERE request_id = 'later'",
+                [30 * 24 * 60 * 60 * 1_000 + 25_i64],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("later transition");
+    let remaining = store.analysis_requests(100).await.expect("history");
+    let mut ids = remaining
+        .iter()
+        .map(|request| request.request_id.as_str())
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, ["history-24", "later"]);
 }
 
 #[tokio::test]
-async fn terminal_analysis_history_has_a_hard_global_cap() {
+async fn terminal_analysis_history_is_swept_a_window_per_transition() {
+    // The history bound is an amortized sweep (analysis_history_sweep.sql):
+    // each terminal transition examines the next 64 requests in request_id
+    // order and deletes that window's superseded or stale entries, with no
+    // 8192-row floor, for candidates older than 30 days by the firing
+    // transition's clock. The first window after the empty cursor is the firing
+    // request itself (never deleted) and terminal-00000..terminal-00062.
     let store = SqliteStore::open_in_memory().expect("store");
     seed_files(&store).await;
     store
         .with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            // One prepared statement for all 8,193 rows. Preparing this
-            // INSERT costs about 35 ms in a debug build (the table's triggers
-            // and foreign keys are compiled into every plan), so preparing it
-            // per row made this test 276 s alone and a 20-minute timeout on a
-            // loaded shard. The cap is exercised by the UPDATE below either way.
             {
                 let mut insert = transaction.prepare(
                     "INSERT INTO analysis_requests
                           (request_id, file_id, source_size, source_mtime, component,
                            force_rebuild, target_node_id, state, fence, attempts,
                            not_before_ms, created_at_ms, updated_at_ms)
-                         VALUES (?1, 1, 100, ?2, 'fragment_index', 0, 'node-a',
+                         VALUES (?1, 1, 100, ?2, 'fragment_index', 0, ?3,
                                  'failed', 0, 1, 0, ?2, ?2)",
                 )?;
-                for generation in 0_i64..=8_192 {
-                    insert.execute(params![format!("terminal-{generation:05}"), generation])?;
+                // A target each, so no group passes the 20-generation trim
+                // and only the window sweep deletes.
+                for generation in 0_i64..200 {
+                    insert.execute(params![
+                        format!("terminal-{generation:05}"),
+                        generation,
+                        format!("node-{generation:05}")
+                    ])?;
                 }
             }
             transaction.execute(
@@ -1460,8 +1822,10 @@ async fn terminal_analysis_history_has_a_hard_global_cap() {
                              'node-a', 'queued', 0, 0, 9000, 9000, 9000)",
                 [],
             )?;
+            // Thirty days and 9 s after the history: all of it is past the
+            // sweep's age gate.
             transaction.execute(
-                "UPDATE analysis_requests SET state = 'failed'
+                "UPDATE analysis_requests SET state = 'failed', updated_at_ms = 2592009000
                       WHERE request_id = 'cap-trigger'",
                 [],
             )?;
@@ -1469,20 +1833,37 @@ async fn terminal_analysis_history_has_a_hard_global_cap() {
             Ok(())
         })
         .await
-        .expect("exercise terminal cap trigger");
-    let count = store
+        .expect("exercise terminal history sweep");
+    let (count, current_kept, cursor) = store
         .with_read(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM analysis_requests
-                      WHERE state IN ('ready', 'failed', 'cancelled')",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(Into::into)
+            Ok((
+                conn.query_row(
+                    "SELECT COUNT(*) FROM analysis_requests
+                          WHERE state IN ('ready', 'failed', 'cancelled')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM analysis_requests
+                          WHERE request_id IN ('cap-trigger', 'terminal-00010')",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?,
+                conn.query_row(
+                    "SELECT after_request_id FROM analysis_history_sweep WHERE id = 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?,
+            ))
         })
         .await
-        .expect("count terminal history");
-    assert_eq!(count, 8_192);
+        .expect("read terminal history");
+    // 62 of the window's 63 older rows describe a source file that no longer
+    // matches (mtime != 10) and go; terminal-00010 still matches its file and
+    // is the newest of its group.
+    assert_eq!(count, 201 - 62);
+    assert_eq!(current_kept, 2);
+    assert_eq!(cursor, "terminal-00062");
 }
 
 #[tokio::test]
@@ -2377,6 +2758,157 @@ async fn stranded_backlog_does_not_hold_the_ceiling_against_runnable_work() {
     assert_eq!(joined.request_id, "runnable");
 }
 
+/// A failed index request that names no target (only an old row can: the
+/// enqueue refuses one) is never retired by an inventory, which does not say
+/// whether it covers every member. Nor is one whose target is missing from it.
+#[tokio::test]
+async fn a_failure_is_retired_only_when_its_target_moved_on_and_nobody_runs_its_engine() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    store
+        .enqueue_analysis_request(&request("failure", false, 10))
+        .await
+        .expect("enqueue");
+    let claimed = store
+        .claim_analysis_request("node-a", 10, 1_010)
+        .await
+        .expect("claim")
+        .expect("request");
+    assert!(store
+        .fail_analysis_request("failure", "node-a", claimed.fence, "index_source_io", 11)
+        .await
+        .expect("fail"));
+    let own = claimed.pipeline_version.as_str();
+    for (step, (target, engines, actionable)) in [
+        ("node-a", vec![("node-a", own)], true),
+        ("node-a", vec![("node-a", "another")], false),
+        (
+            "node-a",
+            vec![("node-a", "another"), ("node-b", "another")],
+            false,
+        ),
+        // node-b may claim it across nodes.
+        ("node-a", vec![("node-a", "another"), ("node-b", own)], true),
+        ("node-a", vec![("node-b", "another")], true),
+        ("", vec![("node-b", "another")], true),
+        ("", vec![("node-a", "another"), ("node-b", "another")], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE analysis_requests SET target_node_id = ?1 WHERE request_id = 'failure'",
+                    params![target],
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("retarget");
+        let live = crate::store::LiveAnalysisEngines {
+            engines: engines
+                .iter()
+                .map(|(node, engine)| ((*node).to_owned(), (*engine).to_owned()))
+                .collect(),
+            members: None,
+        };
+        let case = format!("target {target:?}, inventory {engines:?}");
+        let summary = store
+            .analysis_status_summary(Some(&live))
+            .await
+            .expect("summary");
+        assert_eq!(summary.attention, i64::from(actionable), "{case}");
+        let offered = store
+            .reopenable_analysis_requests(None, None, 10, Some(&live))
+            .await
+            .expect("reopenable");
+        assert_eq!(!offered.is_empty(), actionable, "{case}");
+        let successor = format!("again-{step}");
+        let retried = store
+            .retry_analysis_request_admin("failure", &successor, 20, Some(&live))
+            .await
+            .expect("retry");
+        // A retired failure gets no successor: it is settled as superseded.
+        let retried = retried.expect("the successor, or the settled request");
+        assert_eq!(
+            (
+                retried.request_id.as_str(),
+                retried.state.as_str(),
+                retried.last_error_code.as_str()
+            ),
+            if actionable {
+                (successor.as_str(), "queued", "")
+            } else {
+                ("failure", "failed", "pipeline_superseded")
+            },
+            "{case}"
+        );
+        let queued = store.analysis_request(&successor).await.expect("successor");
+        assert_eq!(queued.is_some(), actionable, "{case}");
+        // The next case starts from the failure alone, as it failed.
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "DELETE FROM analysis_requests WHERE request_id <> 'failure'",
+                    [],
+                )?;
+                conn.execute(
+                    "UPDATE analysis_requests SET last_error_code = 'index_source_io' WHERE request_id = 'failure'",
+                    [],
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("drop the successor");
+    }
+}
+
+/// The enqueue cap's half of the rule: a submitted request is backlog while
+/// its build waits for an engine nobody runs, and work once somebody owns it.
+#[tokio::test]
+async fn a_submitted_request_is_stranded_only_while_its_build_is_unclaimed() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    seed_files(&store).await;
+    let stranded = |live: &str| {
+        let sql = format!(
+            "SELECT COUNT(*) FROM analysis_requests WHERE state = 'submitted' AND {}",
+            crate::store::fragment_index_cluster::analysis_request_stranded_sql("?1")
+        );
+        let live = serde_json::json!([live]).to_string();
+        store.with_conn(move |conn| {
+            conn.query_row(&sql, params![live], |row| row.get::<_, i64>(0))
+                .map_err(Into::into)
+        })
+    };
+    store
+        .enqueue_analysis_request(&request("submitted", false, 10))
+        .await
+        .expect("enqueue");
+    let claimed = store
+        .claim_analysis_request("node-a", 10, 1_010)
+        .await
+        .expect("claim")
+        .expect("request");
+    let build = NewClusterFragmentIndexJob {
+        trigger: claimed.trigger.clone(),
+        target_node_id: claimed.target_node_id.clone(),
+        ..job(1, 10, 11)
+    };
+    assert!(store
+        .submit_fragment_index_analysis(&claimed, &build, 11)
+        .await
+        .expect("submit"));
+    assert_eq!(stranded("another-engine").await.expect("count"), 1);
+    assert_eq!(stranded("test-pipeline").await.expect("count"), 0);
+    store
+        .fixture_claim_cluster_fragment_index("node-a", &[], 11, 1_011)
+        .await
+        .expect("claim build")
+        .expect("build");
+    assert_eq!(stranded("another-engine").await.expect("count"), 0);
+}
+
 /// Contract-owned copy work is runnable on its own dispatcher. A full queue
 /// can still join and settle admitted work, making space for the next request.
 #[tokio::test]
@@ -2595,12 +3127,12 @@ async fn reopen_selects_by_last_error_code() {
         .await
         .expect("seed failed rows");
     let all = store
-        .reopenable_analysis_requests(None, None, 10)
+        .reopenable_analysis_requests(None, None, 10, None)
         .await
         .expect("all");
     assert_eq!(all.len(), 2);
     let one = store
-        .reopenable_analysis_requests(Some("fragment_index"), Some("attempt_limit"), 10)
+        .reopenable_analysis_requests(Some("fragment_index"), Some("attempt_limit"), 10, None)
         .await
         .expect("by code");
     assert_eq!(

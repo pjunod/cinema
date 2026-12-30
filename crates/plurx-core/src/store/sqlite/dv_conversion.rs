@@ -211,7 +211,7 @@ impl DvConversionStore for SqliteStore {
                         CASE WHEN LOWER(container) = 'mkv'
                                    AND dv_profile = 7
                                    AND dv_bl_compat_id IN (1, 6)
-                                   AND dv_el_present = 1 AND dv_rpu_present = 1
+                                   AND dv_el_present = 1 AND dv_rpu_present = 1 AND COALESCE(instr(probe_json, 'plurx_dv_layers_v1'), 0) = 0
                              THEN 1 ELSE 0 END
                    FROM files
                   WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))
@@ -232,7 +232,7 @@ impl DvConversionStore for SqliteStore {
                     "SELECT 1 FROM files
                       WHERE id = ?1 AND LOWER(container) = 'mkv' AND dv_profile = 7
                         AND dv_bl_compat_id IN (1, 6)
-                        AND dv_el_present = 1 AND dv_rpu_present = 1",
+                        AND dv_el_present = 1 AND dv_rpu_present = 1 AND COALESCE(instr(probe_json, 'plurx_dv_layers_v1'), 0) = 0",
                     [file_id],
                     |_| Ok(()),
                 )
@@ -259,7 +259,7 @@ impl DvConversionStore for SqliteStore {
                    JOIN settings s ON s.key = ?3
                   WHERE f.id = ?1 AND LOWER(f.container) = 'mkv' AND f.dv_profile = 7
                     AND f.dv_bl_compat_id IN (1, 6)
-                    AND f.dv_el_present = 1 AND f.dv_rpu_present = 1
+                    AND f.dv_el_present = 1 AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                     AND json_valid(s.value) AND json_type(s.value) = 'object'
                     AND json_extract(s.value, '$.\"' || i.library_id || '\"')
                         IN ('manual', 'auto')
@@ -340,7 +340,7 @@ impl DvConversionStore for SqliteStore {
                     AND f.dv_profile = 7
                     AND f.dv_bl_compat_id IN (1, 6)
                     AND f.dv_el_present = 1
-                    AND f.dv_rpu_present = 1
+                    AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                     AND (d.file_id IS NULL OR (?3 AND d.state = 'failed'))
                    ORDER BY CASE WHEN d.file_id IS NULL THEN 0 ELSE 1 END, f.id
                    LIMIT ?4
@@ -590,7 +590,7 @@ impl DvConversionStore for SqliteStore {
                                           AND f.dv_profile = 7
                                           AND f.dv_bl_compat_id IN (1, 6)
                                           AND f.dv_el_present = 1
-                                          AND f.dv_rpu_present = 1
+                                          AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                                      THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN d.state = 'queued' THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN d.state = 'running' THEN 1 ELSE 0 END), 0),
@@ -627,7 +627,7 @@ impl DvConversionStore for SqliteStore {
                                           AND f.dv_profile = 7
                                           AND f.dv_bl_compat_id IN (1, 6)
                                           AND f.dv_el_present = 1
-                                          AND f.dv_rpu_present = 1
+                                          AND f.dv_rpu_present = 1 AND COALESCE(instr(f.probe_json, 'plurx_dv_layers_v1'), 0) = 0
                                      THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN d.state = 'queued' THEN 1 ELSE 0 END), 0),
                    COALESCE(SUM(CASE WHEN d.state = 'running' THEN 1 ELSE 0 END), 0),
@@ -1003,6 +1003,7 @@ mod tests {
                         bl_compat_id: Some(compat_id),
                         el_present: Some(true),
                         rpu_present: Some(true),
+                        in_band_only: false,
                     },
                     raw_json: Some("{}".to_owned()),
                     ..Default::default()
@@ -1816,6 +1817,90 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
+            // The source-tail rewind removes empty access-token tables.
+            "CREATE TABLE IF NOT EXISTS access_tokens_schema",
+            // v153 replaces background_job_required_resources with the per-job
+            // view. The source-tail rewind steps its ordinal back and the lease
+            // rewind restores the published view by name.
+            "resource.value AS resource_key FROM background_jobs job",
+            // v154 adds the apply-path index extension; the source-tail rewind
+            // drops its three indexes and marker.
+            "CREATE TABLE IF NOT EXISTS apply_indexes_schema",
+            // v155 adds the terminal history sweep; the source-tail rewind
+            // drops its cursor and marker and restores the v67 trigger.
+            "CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema",
+            // v156 replaces the F+ publish and prune triggers; the
+            // source-tail rewind restores the version-1 triggers and marker.
+            "INSERT INTO background_dv_refit_schema VALUES (1, 2)",
+            // v157 adds the provisional source proof columns; the source-tail
+            // rewind drops them while no local proof exists.
+            "ADD COLUMN promoted_sha256",
+            // v158 carries the whole retention rule in the history sweep; the
+            // source-tail rewind restores the version-1 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)",
+            // v159 adds the Activity later-run indexes; the source-tail
+            // rewind drops both.
+            "CREATE INDEX IF NOT EXISTS background_jobs_later_run",
+            // v160 installs command dispatch. Both historical fixtures use
+            // the shared rewind to remove its exact empty catalogue first.
+            "CREATE TABLE job_dispatch_schema",
+            // v161 adds only the DVR paging index; the fixture drops it before v160.
+            "CREATE INDEX dvr_recordings_airing_page",
+            // v162 adds the empty native identity table.
+            "CREATE TABLE storage_identity",
+            // v163 and v164 add only subtitle scheduling indexes; the
+            // fixture rewind drops both before the native identity table.
+            "CREATE INDEX live_subtitle_translation_operations",
+            "CREATE INDEX background_jobs_subtitle_operation",
+            // v165 adds only the waiter consumer index; the fixture rewind
+            // drops it with the subtitle scheduling indexes.
+            "CREATE INDEX background_job_waiters_consumer",
+            // v166 adds the empty DV active-area table; the shared rewind
+            // drops it before v165.
+            "CREATE TABLE dv_active_area",
+            // v167 adds the unconfirmed binding and unproved core columns;
+            // the source-tail rewind drops them while nothing is unproved.
+            "ADD COLUMN unconfirmed",
+            // v168 adds only the maintenance indexes; the source-tail rewind
+            // drops them first.
+            "CREATE INDEX background_job_waiters_retry_due",
+            // v169 installs the watch signals. The shared native-identity
+            // rewind removes their triggers, indexes, empty counter and
+            // columns first.
+            "CREATE TABLE IF NOT EXISTS watched_seq",
+            // v170 adds the binge-plan tables. The shared watch-signal rewind
+            // removes them, their trigger and the outbox columns first.
+            "CREATE TABLE IF NOT EXISTS binge_plan_show",
+            // v171 replaces three watch-signal triggers and adds the
+            // user-delete leave. The shared binge rewind steps it back first.
+            "CREATE TRIGGER IF NOT EXISTS watch_signal_user_leave",
+            // v172 adds the queued-join table. The shared watch-signal v2
+            // rewind steps it back first.
+            "CREATE TABLE IF NOT EXISTS binge_join_queued",
+            // v173 adds the start intents. The shared binge v2 rewind steps
+            // it back first.
+            "CREATE TABLE IF NOT EXISTS binge_start_intent",
+            // v174 replaces two watch-signal triggers. The shared binge v3
+            // rewind steps it back first.
+            "INSERT INTO watch_signal_schema(singleton, version) VALUES (1, 3)",
+            // v175 adds the history sweep's version 3 rules; the source-tail
+            // rewind restores the version-2 trigger and marker.
+            "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 3)",
+            // v176 adds the device sign-in requests. The shared history sweep
+            // v3 rewind drops them first.
+            "CREATE TABLE IF NOT EXISTS device_sign_ins_schema",
+            // v177 adds the nearby-prompt opt-ins. The shared device sign-in
+            // rewind drops them first.
+            "CREATE TABLE IF NOT EXISTS device_sign_in_nearby",
+            // v178 adds the empty speech engine receipt tables; the
+            // source-tail rewind drops them first.
+            "CREATE TABLE subtitle_engine_receipts",
+            // v179 adds the reader turn tables and their charge triggers. The
+            // shared history sweep v3 rewind drops them before those three.
+            "CREATE TABLE reader_turn_wants",
+            // v180 adds the queue upkeep command. The shared history sweep v3
+            // rewind drops it first.
+            "CREATE TABLE queue_upkeep_commands",
         ];
 
         assert!(

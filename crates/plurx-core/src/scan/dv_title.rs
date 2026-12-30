@@ -105,6 +105,16 @@ impl TitleEligibility {
     }
 }
 
+/// A recorded kind with no full layer to reconstruct; see
+/// [`title_scan_rules_out_fel`].
+pub fn el_kind_rules_out_fel(kind: TitleConstant<TitleElKind>) -> bool {
+    match kind {
+        TitleConstant::Consistent(kind) => kind != TitleElKind::Fel,
+        TitleConstant::Inconsistent => true,
+        TitleConstant::Unknown => false,
+    }
+}
+
 impl DvTitleStats {
     /// The enhancement-layer kind, when every displayed RPU declared the same
     /// one. The scanner reads it from each RPU's NLQ: an identity residual
@@ -187,9 +197,61 @@ pub fn title_el_kind_from_probe(document: Option<&str>) -> Option<TitleElKind> {
     DvTitleStats::from_probe_json(document?)?.consistent_el_kind()
 }
 
+/// Whether the complete-title scan recorded that this title has no full
+/// enhancement layer to reconstruct: every RPU declared a minimal layer
+/// (MEL), or the RPUs disagree. The renderer refuses those RPUs, so measuring
+/// such a title can only fail. An unknown kind rules nothing out: a reused
+/// aggregate from before the field is republished as unknown without its
+/// frames ever being classified. Neither does a malformed record or a
+/// document without one.
+/// [`crate::store`]'s FEL sweeps apply the same test in SQL.
+pub fn title_scan_rules_out_fel(document: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(document)
+        .ok()
+        .and_then(|doc| doc.get(PROBE_FIELD)?.get("el_kind").cloned())
+        .is_some_and(|recorded| {
+            serde_json::from_value::<TitleConstant<TitleElKind>>(recorded)
+                .is_ok_and(el_kind_rules_out_fel)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MEL titles were FEL-qualified, refused by the renderer on every
+    /// window, and looped their title scans for days. A recorded MEL or
+    /// inconsistent kind takes a title out of qualification; an unknown or
+    /// missing record does not.
+    #[test]
+    fn a_recorded_mel_or_inconsistent_layer_leaves_fel_qualification() {
+        let doc = |el_kind: serde_json::Value| {
+            serde_json::json!({ PROBE_FIELD: { "complete": 1, "el_kind": el_kind } }).to_string()
+        };
+        assert!(!title_scan_rules_out_fel(&doc(
+            serde_json::json!({"state":"consistent","value":"fel"})
+        )));
+        assert!(!title_scan_rules_out_fel(&doc(
+            serde_json::json!({"state":"unknown"})
+        )));
+        assert!(!title_scan_rules_out_fel(&doc(serde_json::json!(
+            "garbage"
+        ))));
+        for ruled_out in [
+            serde_json::json!({"state":"consistent","value":"mel"}),
+            serde_json::json!({"state":"inconsistent"}),
+        ] {
+            assert!(
+                title_scan_rules_out_fel(&doc(ruled_out.clone())),
+                "{ruled_out}"
+            );
+        }
+        assert!(!title_scan_rules_out_fel(
+            r#"{"plurx_dv_title_v1":{"complete":1}}"#
+        ));
+        assert!(!title_scan_rules_out_fel("{}"));
+        assert!(!title_scan_rules_out_fel("not json"));
+    }
 
     fn complete() -> DvTitleStats {
         DvTitleStats {

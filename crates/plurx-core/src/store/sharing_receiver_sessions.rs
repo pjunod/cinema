@@ -1801,19 +1801,19 @@ mod tests {
                 use crate::sharing_receiver_progress::{ReceiverProgress, ReceiverProgressOutcome};
                 use crate::store::SharingReceiverProgressStore;
                 attachment.owner.lease_expires_at_ms = renewal.lease_expires_at_ms;
+                let mut delivery =
+                    crate::sharing_receiver_delivery::assert_receiver_delivery_contract(
+                        &store,
+                        &intent,
+                        &mut attachment,
+                    )
+                    .await;
                 attachment.owner.now_ms = now_ms().expect("clock");
                 let current = store
                     .prepare_receiver_session_authority(intent.clone())
                     .await
                     .expect("fresh progress authority")
                     .expect("original login");
-                let mut delivery =
-                    crate::sharing_receiver_delivery::assert_receiver_delivery_contract(
-                        &store,
-                        &current,
-                        &attachment,
-                    )
-                    .await;
                 use crate::sharing_receiver_delivery::ReceiverDeliveryWrite;
                 use crate::store::SharingReceiverDeliveryStore;
                 // A relay proof is read authority over the actual published

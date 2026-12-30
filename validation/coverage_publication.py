@@ -20,6 +20,7 @@ from validation import source_gate_landing
 
 
 COVERAGE_JOB = "Rust coverage report"
+MAIN_GATE_JOB = "publish merged image (Forgejo registry)"
 COVERAGE_CORPUS = coverage_report.COMPLETE_CORPUS
 
 
@@ -81,9 +82,9 @@ def line_counts(lines):
     return count, covered
 
 
-def coverage_record(api, repo_id, run_id, head):
+def coverage_record(api, repo_id, run_id, head, gate_name=landing.GATE_JOB):
     jobs = api.pages(f"/actions/runs/{run_id}/jobs")
-    gates = [job for job in jobs if job["name"] == landing.GATE_JOB]
+    gates = [job for job in jobs if job["name"] == gate_name]
     producers = [job for job in jobs if job["name"] == COVERAGE_JOB]
     receipts.require(len(gates) == len(producers) == 1,
                      "Ambiguous or missing promotion gate or coverage job")
@@ -151,13 +152,46 @@ def previous_landing(api):
     return receipts.sha(previous) if previous is not None else None
 
 
-def find_record(api, env, repository):
-    """Choose the newest successful run for the exact checked-out landing."""
+def publisher_head(env, repository):
     sha = receipts.sha(env["GITHUB_SHA"])
     receipts.require(env["GITHUB_REF"] == "refs/heads/main"
                      and env["GITHUB_EVENT_NAME"] in ("push", "workflow_dispatch")
                      and qualification.git_object(repository, "HEAD") == sha,
                      "Coverage publisher must check out the triggered main SHA")
+    return sha
+
+
+def find_main_record(api, env, repository, run_id):
+    """Authenticate an explicitly selected post-merge qualification."""
+    publisher_head(env, repository)
+    receipts.require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch",
+                     "Post-merge coverage requires an explicit publisher dispatch")
+    repo = api.get("")
+    repo_id = receipts.positive(repo["id"])
+    run = api.get(f"/actions/runs/{run_id}")
+    head = receipts.sha(run["commit_sha"])
+    receipts.require(repo["full_name"] == env["GITHUB_REPOSITORY"]
+                     and run["id"] == run_id and run["repository"]["id"] == repo_id
+                     and run["workflow_id"] == "ci.yml" and run["status"] == "success"
+                     and run["trigger_event"] == "workflow_dispatch" and run["prettyref"] == "main",
+                     "Post-merge coverage requires a successful exact Forgejo main qualification")
+    event = receipts.bounded_json(run["event_payload"].encode())
+    inputs = event.get("inputs") or {}
+    receipts.require(event.get("ref") == "refs/heads/main"
+                     and inputs.get("measure_coverage") in (True, "true")
+                     and inputs.get("coverage_main_sha") == head
+                     and not any(inputs.get(key) for key in (
+                         "promotion_pr", "promotion_head_sha", "promotion_base_sha",
+                         "retained_units_sha256", "retained_units_attachment_id", "retained_units_attachment_uuid",
+                         "workspace_rust_evidence", "python_unit_evidence", "predecessor_run",
+                     )),
+                     "Post-merge coverage dispatch does not match the measured commit")
+    return head, coverage_record(api, repo_id, run_id, head, MAIN_GATE_JOB)
+
+
+def find_record(api, env, repository):
+    """Choose the newest successful run for the exact checked-out landing."""
+    sha = publisher_head(env, repository)
     subject, parents, tree = commit_fields(repository, sha)
     landed = landing.landing_commit_title(subject)
     if not landed or len(parents) != 2:
@@ -190,17 +224,31 @@ def find_record(api, env, repository):
 
 def publish(env, repository=Path(".")):
     api = receipts.API(env["GITHUB_API_URL"], env["GITHUB_REPOSITORY"], env["GITHUB_TOKEN"])
-    result = find_record(api, env, repository)
-    sha = receipts.sha(env["GITHUB_SHA"])
+    main_run = env.get("COVERAGE_MAIN_RUN_ID", "")
+    if main_run:
+        receipts.require(re.fullmatch(r"[1-9][0-9]{0,18}", main_run),
+                         "Expected a positive Forgejo coverage run ID")
+        sha, result = find_main_record(api, env, repository, int(main_run))
+    else:
+        result = find_record(api, env, repository)
+        sha = receipts.sha(env["GITHUB_SHA"])
     if result is None or not landing_on_main(api, env, repository, sha):
         print("No complete matching coverage for this main landing. The previous badge stays in place.")
         return
     previous = previous_landing(api)
-    if previous is not None and not on_first_parent(repository, previous, sha):
+    if previous is not None and (
+        (main_run and previous == sha) or not on_first_parent(repository, previous, sha)
+    ):
         print(f"Preserving coverage already published for landing {previous}.")
         return
     record, percent, measured_on, provenance = result
     record["landing_commit"] = sha
+    message = f"{percent:.1f}% · {measured_on} UTC"
+    message_width = "188"
+    if main_run:
+        record.update(source_kind="post-merge", run_id=int(main_run))
+        message += f" · main {sha[:8]}"
+        message_width = "294"
     for floor, color, fill in (
         (90, "brightgreen", "#4c1"), (75, "green", "#97ca00"), (55, "yellowgreen", "#a4a61d"),
         (40, "yellow", "#dfb317"), (20, "orange", "#fe7d37"), (0, "red", "#e05d44"),
@@ -213,8 +261,8 @@ def publish(env, repository=Path(".")):
         subprocess.run([
             "scripts/publish-badge", "--branch", "badges", "--alias", "codex/badges",
             "--filename", "coverage", "--receipt", str(record_path), "--label", "unit coverage",
-            "--message", f"{percent:.1f}% · {measured_on} UTC", "--fill", fill,
-            "--json-color", color, "--label-width", "91", "--message-width", "188",
+            "--message", message, "--fill", fill,
+            "--json-color", color, "--label-width", "91", "--message-width", message_width,
         ], cwd=repository, env=env, check=True)
     print("COVERAGE_PUBLICATION=" + json.dumps({
         **provenance, "landing_commit": sha, "source_commit": record["source_commit"],

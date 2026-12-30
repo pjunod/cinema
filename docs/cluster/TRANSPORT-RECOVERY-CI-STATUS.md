@@ -259,7 +259,7 @@ and no pass is inferred from it.
 | `crates/plurx-cluster-check/src/lib.rs` | CLI dispatch and process lifecycle plumbing |
 | `benchmarks/` | Closed role-report schema; canonical schema version 3 since the Raft stream ledger (2026-11-29) |
 | `Makefile` | Contracts, role, smoke, and compatible full targets |
-| `.github/workflows/ci.yml` | Independent jobs, aggregate evidence, and promotion cancellation policy |
+| `.forgejo/workflows/ci.yml` | Independent jobs, aggregate evidence, and promotion cancellation policy |
 | `validation/` | Same-run, first-attempt, exact-candidate receipts |
 | `tests/operations/` and `tests/validation/` | Static scheduling, schema, receipt, and stale-candidate regressions |
 | Maintained docs | Commands, output interpretation, budgets, and freeze procedure |

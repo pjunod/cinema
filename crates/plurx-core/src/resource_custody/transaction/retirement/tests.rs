@@ -3,7 +3,9 @@
 use super::*;
 use crate::resource_custody::codec_v2 as v2;
 use crate::resource_custody::tests::{deadline, new_obligation};
-use crate::resource_custody::transaction::typed::tests::bootstrap::frozen_source_fixture;
+use crate::resource_custody::transaction::typed::tests::bootstrap::{
+    frozen_source_fixture, frozen_source_fixture_with_segment,
+};
 
 struct RetirementFixture {
     source: super::super::typed::tests::bootstrap::FrozenSourceFixture,
@@ -86,6 +88,7 @@ fn make_fixture_with_source(
         transfer: transfer.clone(),
         reader_ids: Vec::new(),
         reconciliation: v2::Reconciliation::LiveOwned,
+        indexed_output: None,
     };
     let settlement = v2::Settlement {
         version: 2,
@@ -219,7 +222,19 @@ fn retained_retirement_is_atomic_and_exact_retry_recovers_lost_ack() {
     let tx = f.source.storage.connection.transaction().unwrap();
     super::super::check_memory_claim_combination(
         &tx,
-        [crate::adaptive_resources::MemoryClaim::UnknownProducerPeak],
+        super::super::LiveOwner {
+            id: f.source.owner,
+            extinct_copies: &LiveExtinctCopies::default(),
+            ended: &BTreeSet::new(),
+        },
+        [(
+            crate::adaptive_resources::MemoryClaim::UnknownProducerPeak,
+            ResourceVector {
+                cpu_ns_per_second: 1,
+                processes: 1,
+                ..ResourceVector::default()
+            },
+        )],
     )
     .unwrap();
     drop(tx);
@@ -234,6 +249,182 @@ fn retained_retirement_is_atomic_and_exact_retry_recovers_lost_ack() {
         )
         .unwrap();
     assert_eq!(operation_count, 1);
+}
+
+/// Finished output is read long after its encode, and each read journals its
+/// own changes. Replaying the history for every one of them made each read
+/// slower than the last, on the one thread that journals for the whole node.
+#[test]
+fn transferred_output_replays_its_history_once_and_again_when_the_transfer_row_differs() {
+    use v2::scratch::bootstrap::{AssetChangeV3, AssetEventV3};
+    use v2::scratch::{
+        AssetEventV1, AssetIoV1, AssetObservationV1, ByteRangeV1, NativeOutcomeV1, ReaderLeaseV1,
+    };
+
+    let mut f = make_fixture_with_source(false, frozen_source_fixture_with_segment());
+    let Command::Change {
+        mutation: Mutation::RetireWithAssets(proof),
+        ..
+    } = &mut f.command.command
+    else {
+        unreachable!()
+    };
+    // Room for one reader.
+    proof.target_resources.handles += 1;
+    proof.target_resources.peak_memory_bytes += 4096;
+    let OperationResult::RetiredWithAssets { target, .. } =
+        execute(&mut f.source.storage, &f.command, f.source.owner).expect("transfer the output")
+    else {
+        panic!("retirement acknowledgment")
+    };
+    let (obligation, plan, owner) = (
+        target.obligation_id(),
+        f.source.plan.clone(),
+        f.source.owner,
+    );
+    let member = f.retained.transfer.target_member_id;
+    let storage = &mut f.source.storage;
+    // Commits one change to the transferred output and counts its replays.
+    let change = |storage: &mut storage::Storage, operation: v2::Id, event: AssetEventV1| {
+        let (sequence, identity): (i64, String) = storage
+            .connection
+            .query_row(
+                "SELECT o.sequence,m.identity_json FROM obligations o JOIN members m USING(obligation_id)
+                 WHERE o.obligation_id=?1",
+                [obligation.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let envelope: v2::Envelope = codec::decode(&identity).unwrap();
+        let Some(v2::Observed::ScratchAssetsV3 { state }) = envelope.observed else {
+            panic!("retained scratch state")
+        };
+        let command = QueuedOperation {
+            id: operation.uuid(),
+            deadline: deadline(),
+            command: Command::Change {
+                key: TransitionKey {
+                    handle: target.clone(),
+                    operation_id: operation.uuid(),
+                    expected_sequence: sequence,
+                },
+                mutation: Mutation::AssetChangeV3 {
+                    change: AssetChangeV3 {
+                        scratch_member_id: member,
+                        asset_id: plan.asset_id,
+                        generation_epoch: plan.generation_epoch,
+                        previous: state.asset.head,
+                        event: AssetEventV3::OutputV2 { event },
+                    },
+                },
+            },
+        };
+        let replays =
+            || super::super::scratch::bootstrap::HISTORY_REPLAYS.with(|count| count.get());
+        let before = replays();
+        if let Err(error) = execute(storage, &command, owner) {
+            assert_eq!(error.certainty, CommitCertainty::Unknown, "{error:?}");
+            execute(storage, &command, owner).expect("exact retry of a lost acknowledgement");
+        }
+        replays() - before
+    };
+    let new_id = || v2::Id::new(Uuid::new_v4()).unwrap();
+
+    let file = f.source.full.files[0].clone();
+    let owner_id = new_id();
+    let range = ByteRangeV1 {
+        start: 0,
+        end_exclusive: 4096,
+    };
+    // One client read, as the reader journals it: open, read, close, each an
+    // armed operation and its observation. Returns each change's replays.
+    let read_once = |storage: &mut storage::Storage| -> Vec<usize> {
+        let lease_id = new_id();
+        let lease = ReaderLeaseV1 {
+            lease_id,
+            asset_id: plan.asset_id,
+            file_id: file.file_id,
+            copy_id: new_id(),
+            owner_id,
+            memory_cap: 4096,
+            read_range: range.clone(),
+            cursor: 0,
+            acquisition_io_id: lease_id,
+        };
+        [
+            (
+                lease_id,
+                AssetIoV1::OpenReader {
+                    lease: lease.clone(),
+                },
+                AssetObservationV1::ReaderOpened {
+                    lease,
+                    native_object: file.native_object.clone(),
+                },
+            ),
+            (
+                new_id(),
+                AssetIoV1::ReadRange {
+                    lease_id,
+                    range: range.clone(),
+                },
+                AssetObservationV1::ReaderRead {
+                    lease_id,
+                    bytes_read: 4096,
+                },
+            ),
+            (
+                new_id(),
+                AssetIoV1::CloseReader { lease_id },
+                AssetObservationV1::ReaderClosed { lease_id },
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(io_id, operation, observation)| {
+            let armed = change(storage, io_id, AssetEventV1::ArmIo { io_id, operation });
+            let observed = change(
+                storage,
+                new_id(),
+                AssetEventV1::ObserveIo {
+                    io_id,
+                    native_join_operation_id: new_id(),
+                    outcome: NativeOutcomeV1::Completed,
+                    observation,
+                },
+            );
+            [armed, observed]
+        })
+        .collect()
+    };
+
+    // Only the first change after a transfer verifies the whole history.
+    assert_eq!(read_once(storage), [1, 0, 0, 0, 0, 0]);
+    assert_eq!(read_once(storage), [0; 6]);
+
+    // A change whose commit is uncertain leaves no fold for the next one.
+    storage.fail_after_commit_once = true;
+    assert_eq!(read_once(storage), [0, 1, 0, 0, 0, 0]);
+
+    // The same document in other bytes is not the row the fold was committed
+    // under. Only the replay may decide that it still describes this output.
+    let document: String = storage
+        .connection
+        .query_row(
+            "SELECT custody_json FROM retained_asset_owners WHERE obligation_id=?1",
+            [obligation.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    storage
+        .connection
+        .execute(
+            "UPDATE retained_asset_owners SET custody_json=?2 WHERE obligation_id=?1",
+            params![obligation.as_bytes(), format!("{document} ")],
+        )
+        .unwrap();
+    assert_eq!(read_once(storage), [1, 0, 0, 0, 0, 0]);
+    snapshot(&storage.connection, &storage.witness)
+        .expect("the full history still reconstructs what the reused folds wrote");
 }
 
 #[test]

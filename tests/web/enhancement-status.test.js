@@ -1,7 +1,6 @@
 "use strict";
-// The player's one pending-enhancement chip (control `enhancement_status`,
-// docs/features/ENHANCEMENT-VISIBILITY-PLAN.md): shown only while an upgrade
-// is pending, for the current generation, with its stage timeline behind it.
+// The player's enhancement chip reflects the current generation's pending
+// stage or terminal decline.
 const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const vm=require("node:vm");
@@ -38,14 +37,84 @@ test("a qualifying upgrade shows one chip whose timeline names the job",()=>{
   assert.match(html,/<li class="stg todo">.*Active/);
 });
 
-test("a trial says it is not a job, and a declined upgrade shows no chip",()=>{
+test("a trial names the processing slot and a decline offers its reason",()=>{
   const c=ctx();
   const trial=c.playerEnhancementChip({enhancementStatus:c.enhancementStatusFromWire(
     {generation:GEN,stage:"preparing",blocking:{type:"slot_trial"}},GEN)});
   assert.match(trial,/Enhancement · preparing/);
   assert.match(trial,/not a job/);
   assert.doesNotMatch(trial,/View job/);
-  const declined=c.enhancementStatusFromWire({generation:GEN,stage:"declined",reason:"no GPU"},GEN);
-  assert.equal(c.playerEnhancementChip({enhancementStatus:declined}),"");
+  const declined=c.enhancementStatusFromWire({generation:GEN,stage:"declined",reason:"no GPU <available>"},GEN);
+  const refusal=c.playerEnhancementChip({enhancementStatus:declined});
+  assert.match(refusal,/Enhancement · declined/);
+  assert.match(refusal,/no GPU &lt;available>/);
+  assert.doesNotMatch(refusal,/enh-ring|class="stages"/);
   assert.equal(c.playerEnhancementChip({}),"");
+});
+
+test("a FEL stage survives omitted receipts until current FEL is applied or declined",()=>{
+  const c=ctx();
+  const pending=c.enhancementStatusFromWire({generation:GEN,stage:"preparing"},GEN);
+  const wrong=c.enhancementStatusFromWire({generation:"stale",stage:"declined"},GEN);
+  assert.equal(c.nextEnhancementStatus(pending,wrong,null,true),pending);
+  assert.equal(c.nextEnhancementStatus(pending,null,null,true,true),pending);
+  assert.equal(c.nextEnhancementStatus(pending,null,{fel_contributed:false},true),pending);
+
+  const decline=c.enhancementStatusFromWire({generation:GEN,stage:"declined",reason:"no GPU"},GEN);
+  assert.equal(c.nextEnhancementStatus(pending,decline,null,true),decline);
+  assert.equal(c.nextEnhancementStatus(decline,null,null,true),decline);
+  assert.equal(c.nextEnhancementStatus(pending,null,{fel_contributed:true},true),null);
+  assert.equal(c.nextEnhancementStatus(pending,null,{fel_contributed:false},false),null);
+});
+
+test("an omitted accepted stage can retire an expired wait before preparation",()=>{
+  const c=ctx();
+  for(const stage of ["first_frame","qualifying"]){
+    const status=c.enhancementStatusFromWire({generation:GEN,stage},GEN);
+    assert.equal(c.nextEnhancementStatus(status,null,null,true),status);
+    assert.equal(c.nextEnhancementStatus(status,null,null,true,true),null);
+  }
+});
+
+test("clearing a predecessor's report keeps the chip during an owned enhancement switch",()=>{
+  const c=ctx();
+  const status=c.enhancementStatusFromWire({generation:GEN,stage:"preparing"},GEN);
+  const p={enhancementStatus:status,effectiveProcessing:{fel_contributed:true},processingSkip:{reason:"old"}};
+  c.clearEffectiveProcessing(p,true);
+  assert.equal(p.effectiveProcessing,null);
+  assert.equal(p.processingSkip,null);
+  assert.equal(p.enhancementStatus,status);
+  assert.match(c.playerEnhancementChip(p),/Enhancement · preparing/);
+  c.clearEffectiveProcessing(p);
+  assert.equal(c.playerEnhancementChip(p),"");
+});
+
+test("a shared enhancement offer that does not bind ends the chip as a decline",()=>{
+  const offer=(enhancement,reopens=false)=>{
+    const c=ctx();
+    c.window=c;
+    c.document={getElementById:()=>null};
+    c.PlurxPlaybackControl={validPreparation:()=>true};
+    c.SHARED_DECISION={successor(){throw new Error("the offer names another source");}};
+    for(const name of ["clientLog","playbackContext","raisePlaybackSurface","playbackSurfaceGeneration",
+      "fallBackDirectedChange","notifyPlaybackControl","renderPlayerInfo"]) c[name]=()=>{};
+    vm.runInContext(fs.readFileSync("crates/plurxd/src/web/player/prepared-replacement.js","utf8"),c);
+    const p={fileContext:{source_ref:{kind:"remote"}},controlIntentGeneration:4,
+      enhancementStatus:{stage:"preparing",reason:null},enhancementStatusIntent:4};
+    c.PLAYER=p;
+    if(reopens) c.fallBackDirectedChange=()=>{
+      c.clearEffectiveProcessing(p); p.controlIntentGeneration++;
+    };
+    assert.equal(c.handlePreparedReplacementAction(p,{action_id:"offer",session_id:"successor",enhancement}),null);
+    // The settled server omits the stage from here on.
+    p.enhancementStatus=c.nextEnhancementStatus(p.enhancementStatus,null,null,true,true);
+    return c.playerEnhancementChip(p);
+  };
+  const declined=offer({active:["FEL"],details:[],requires_effective_processing:true});
+  assert.match(declined,/Enhancement · declined/);
+  assert.match(declined,/could not be accepted/);
+  assert.doesNotMatch(declined,/enh-ring/);
+  assert.equal(offer({active:["FEL"],details:[],requires_effective_processing:true},true),"",
+    "a refusal that reopens playback leaves the chip to the new attempt");
+  assert.match(offer(undefined),/Enhancement · preparing/,"an ordinary offer does not settle the enhancement");
 });

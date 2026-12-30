@@ -149,7 +149,7 @@ state.
 
 Dependency-changing pull requests now run the official RustSec
 [`audit-check`](https://github.com/rustsec/audit-check) action through
-[`rust-audit.yml`](../../.github/workflows/rust-audit.yml). Separate jobs scan the
+[`rust-audit.yml`](../../.forgejo/workflows/rust-audit.yml). Separate jobs scan the
 shipped workspace and sanitizer-only fuzz lockfiles. The workflow has no
 advisory ignores and must pass before this branch merges. This moves the scan
 to the same clean Linux environment that evaluates the committed lockfiles

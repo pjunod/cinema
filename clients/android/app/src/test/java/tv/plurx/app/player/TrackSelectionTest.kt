@@ -180,6 +180,20 @@ class TrackSelectionTest {
             ),
         )
 
+        // The open's own stream id is appended once, last; nothing else moves.
+        assertEquals(
+            "http://tv/api/v1/files/9/stream.mp4?start=12.0&audio=3&vcodec=h264&stream=open-1",
+            progressiveRemuxUri(
+                plannedUrl = planned,
+                startSeconds = 12.0,
+                audioIndex = 3,
+                audioOffsetMs = 0,
+                caps = mapOf("vcodec" to "h264"),
+                encode = { it },
+                streamId = "open-1",
+            ),
+        )
+
         // With no selection at all the plan URL is untouched, exactly as before
         // this feature existed.
         assertEquals(

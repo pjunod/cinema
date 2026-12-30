@@ -11,6 +11,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlayerInputPolicyTest {
+    @Test
+    fun physicalTvSubtitlesOpenTheLocalPanelWhileCompanionKeepsRestrictedChoices() {
+        assertEquals(null, TrackMenuOrigin.Local.remoteMenu(television = true))
+        assertEquals(RemoteTrackMenuKind.All, TrackMenuOrigin.Companion.remoteMenu(television = true))
+        assertEquals(null, TrackMenuOrigin.Local.remoteMenu(television = false))
+        assertEquals(null, TrackMenuOrigin.Companion.remoteMenu(television = false))
+    }
+
     private val fixture = checkNotNull(
         javaClass.classLoader?.getResource("player-input-contract.json"),
     ) { "tests/playback/player-input-contract.json is not on the JVM test classpath" }

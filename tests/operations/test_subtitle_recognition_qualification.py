@@ -22,7 +22,7 @@ class RecognitionQualificationCase(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.fixture = ROOT / "crates/plurxd/src/subtitle_models/self-test.wav"
+        self.fixture = ROOT / "crates/plurxd-media-core/src/subtitle_models/self-test.wav"
 
     def test_word_error_counts_omission_insertion_and_substitution(self):
         self.assertEqual(TOOL.error_rate("Ask NOT your country", "ask your country"),

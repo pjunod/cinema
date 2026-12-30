@@ -139,7 +139,7 @@ user's devices. They are an investigation baseline, not a fleet verdict.
 
 | Surface | Anchor | Consequence |
 |---|---|---|
-| Server master | [`master_playlist_with_shape`](../../crates/plurxd/src/http/hls/playlist_text.rs) emits one `EXT-X-STREAM-INF` | The JSON ladder does not give the playback engine multiple video variants. |
+| Server master | [`master_playlist_with_shape`](../../crates/plurxd-media/src/playlist_text.rs) emits one `EXT-X-STREAM-INF` | The JSON ladder does not give the playback engine multiple video variants. |
 | Web offer and fallback | [`requestQualityChange` / `fallBackDirectedChange`](../../crates/plurxd/src/web/player/directed-change.js) | A failed offer/alignment goes to a reopen, including while the incumbent is healthy. |
 | Web exposure | [`commitPreparedReplacement` / `exposePreparedReplacementAtFrame`](../../crates/plurxd/src/web/player/prepared-replacement.js) | Two independent video/audio clocks; `PREPARED_ALIGN_SLACK_MS=250`; presentation proof then DOM layer/audio ownership swap. |
 | Web retirement and measurement | [`prepared-switch-measurement.js`](../../crates/plurxd/src/web/player/prepared-switch-measurement.js) | Delayed teardown already exists; do not propose it as missing. Dropped counters are insufficient for a held or black frame. |
@@ -783,7 +783,7 @@ Server: [`http/hls`](../../crates/plurxd/src/http/hls.rs) and its
 [`preparation`](../../crates/plurxd/src/http/hls/preparation.rs),
 [`control`](../../crates/plurxd/src/http/hls/control.rs),
 [`playlist`](../../crates/plurxd/src/http/hls/playlist.rs),
-[`playlist text`](../../crates/plurxd/src/http/hls/playlist_text.rs),
+[`playlist text`](../../crates/plurxd-media/src/playlist_text.rs),
 [`relay`](../../crates/plurxd/src/http/hls/relay.rs) modules;
 [`media sessions`](../../crates/plurxd/src/media_sessions.rs),
 [`transcode ladder`](../../crates/plurxd/src/transcode/ladder.rs),
@@ -5319,7 +5319,7 @@ labelled `1a84ce40a`; no newer binary identity is claimed.
 
 The live pipeline correction at the top of `docs/DEVELOPMENT_PIPELINE.md`
 explicitly supersedes older automatic full-qualification instructions:
-main-bound PRs use `.github/workflows/main-fast-lane.yml`, full CI is
+main-bound PRs use `.forgejo/workflows/main-fast-lane.yml`, full CI is
 manual/release-triggered, and ready state starts the lane after review.
 The actual Main promotion gate requires affected fast-lane jobs and current
 head/base refs. This agrees with the human's fast-lane-only direction.

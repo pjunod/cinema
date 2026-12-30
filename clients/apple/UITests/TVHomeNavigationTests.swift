@@ -56,5 +56,33 @@ final class TVHomeNavigationTests: TVNavigationTestCase {
         XCTAssertTrue(title.exists)
         assertFocus(app.buttons["A Movie 0"].firstMatch, in: app, context: "Home Retry returns to retained title")
     }
+
+    /// The title page draws the title's logo where its text was, keeps the
+    /// title as what is spoken, and leaves the text alone without a logo.
+    func testTitlePageShowsTheLogoInPlaceOfTheTitle() throws {
+        for logo in [true, false] {
+            let server = try TVNavigationServer(playableTitles: true, homeTitles: true,
+                                                titleBackdrop: true, titleLogo: logo)
+            let origin = try server.start()
+            defer { server.stop() }
+            let app = openSignIn(origin: origin)
+            defer { app.terminate() }
+            signInToFixture(in: app)
+            let card = app.buttons["A Movie 0"].firstMatch
+            XCTAssertTrue(card.waitForExistence(timeout: 15), app.debugDescription)
+            reachForSetup(card, in: app, limit: 8)
+            remote.press(.select)
+            let title = app.staticTexts[logo ? "detail-title-logo" : "detail-title-text"]
+            XCTAssertTrue(title.waitForExistence(timeout: 15), app.debugDescription)
+            XCTAssertEqual(title.label, "A Movie 0")
+            XCTAssertEqual(server.requestCount("/api/v1/images/title-logo.png"), logo ? 1 : 0)
+            // Let the page's own artwork and the fade settle for the picture.
+            RunLoop.main.run(until: Date().addingTimeInterval(2))
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = logo ? "title-page-with-logo" : "title-page-without-logo"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
 }
 #endif

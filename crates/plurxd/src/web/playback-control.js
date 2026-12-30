@@ -23,7 +23,7 @@
   const PREPARE_ACTION_TAG = "prepare";
   // Bounds the server already enforces, restated here so a malformed
   // preparation is refused before it reaches a second decode pipeline rather
-  // than after. Sources: crates/plurxd/src/transcode.rs MAX_HEIGHT, and
+  // than after. Sources: crates/plurxd-media-core/src/transcode.rs MAX_HEIGHT, and
   // playback_control.rs MAX_MEDIA_MILLIS / EffectiveSelection / is_node_relative_playlist.
   const MAX_HEIGHT = 2160;
   const MAX_MEDIA_MS = 366 * 24 * 60 * 60 * 1_000;
@@ -35,10 +35,10 @@
   // that renders either to a viewer as a codec is wrong.
   const DELIVERY_CODECS = Object.freeze(["source", "server_selected"]);
   const DYNAMIC_RANGES = Object.freeze(["dolby_vision", "hdr10", "hlg", "sdr"]);
-  // Exactly five. A sixth is a serde error on the server, which answers 400
+  // Exactly six. A seventh is a serde error on the server, which answers 400
   // with no `invalid_field` at all, so the client gets no help identifying it.
   const ACKNOWLEDGEMENT_STATES = Object.freeze([
-    "metadata_ready", "buffer_ready", "committed", "failed", "aborted",
+    "metadata_ready", "buffer_ready", "committed", "switched", "failed", "aborted",
   ]);
 
   // The actions this client will accept from the server, and the only ones the
@@ -129,12 +129,86 @@
         && action.control.url === `/api/v1/hls/${action.session_id}/control`))
       && (action.delivered_dolby_vision_profile == null
         || boundedInteger(action.delivered_dolby_vision_profile, 0, 255))
-      && validEffectiveSelection(action.effective_selection);
+      && validEffectiveSelection(action.effective_selection)
+      // Milliseconds the offer had left when the server built this response.
+      // Absent means no deadline (an older server or relay), never zero.
+      && (action.expires_in_ms == null
+        || boundedInteger(action.expires_in_ms, 0, Number.MAX_SAFE_INTEGER));
+  }
+
+  // ---- the preparation deadline's clock --------------------------------------
+  //
+  // The server's preparation deadline keeps running while this device sleeps.
+  // No browser promises that `performance.now()` advances through sleep, and
+  // `Date.now()` can step backwards, so neither clock alone may measure time
+  // against it. Elapsed time is a high-water mark that takes the larger step of
+  // the two on every sample: neither clock can give time back. Anything that
+  // says elapsed time may have been missed -- the page coming back, a timer
+  // firing late, the wall clock stepping back, the two clocks disagreeing --
+  // starts a new epoch, and an offer answering a request sent in an older
+  // epoch is not evidence about the offer now
+  // (docs/playback-control/PREPARATION-DEADLINE-ON-THE-WIRE.md, "Client deadline").
+  //
+  // One per control reporter, from the attachment's start, so the very first
+  // offer is checked as strictly as a later one.
+  const CLOCK_DISCONTINUITY_MS = 1000;
+  class ElapsedClock {
+    constructor(options) {
+      const value = options || {};
+      this.perfNow = value.perfNow || defaultNow;
+      this.wallNow = value.wallNow || (() => Date.now());
+      this.onDiscontinuity = typeof value.onDiscontinuity === "function"
+        ? value.onDiscontinuity : function () {};
+      this.epoch = 0;
+      this.elapsed = 0;
+      this.lastPerf = this.perfNow();
+      this.lastWall = this.wallNow();
+    }
+
+    // Advance the high-water mark and return it. A backwards wall step or a
+    // divergence between the two clocks is a discontinuity.
+    sample() {
+      const perf = this.perfNow(), wall = this.wallNow();
+      const perfStep = perf - this.lastPerf, wallStep = wall - this.lastWall;
+      this.lastPerf = perf;
+      this.lastWall = wall;
+      this.elapsed += Math.max(0, Number.isFinite(perfStep) ? perfStep : 0,
+        Number.isFinite(wallStep) ? wallStep : 0);
+      if (wallStep < 0) this.discontinuity("wall_clock_backwards");
+      else if (Math.abs(perfStep - wallStep) > CLOCK_DISCONTINUITY_MS) this.discontinuity("clock_divergence");
+      return this.elapsed;
+    }
+
+    // When a control request leaves: its elapsed time and its epoch.
+    mark() {
+      const elapsed = this.sample();
+      return { elapsed, epoch: this.epoch };
+    }
+
+    discontinuity(reason) {
+      this.epoch += 1;
+      try { this.onDiscontinuity(reason, this.epoch); } catch (_) {}
+      return this.epoch;
+    }
+
+    // A timer armed for `ms`; `fired` treats a callback more than a second
+    // late on either clock as a discontinuity.
+    arm(ms) {
+      return { perfAt: this.perfNow() + ms, wallAt: this.wallNow() + ms };
+    }
+
+    fired(armed) {
+      const late = Math.max(this.perfNow() - armed.perfAt, this.wallNow() - armed.wallAt);
+      const epoch = this.epoch;
+      this.sample();
+      if (late > CLOCK_DISCONTINUITY_MS && this.epoch === epoch) this.discontinuity("late_timer");
+      return this.elapsed;
+    }
   }
 
   // The four rules a careless client hits as 400s, and one that is a design
-  // rule rather than a field check: a `committed` may not share an exchange
-  // with `demand: "end"`. Switching and then closing is two exchanges — the
+  // rule rather than a field check: a `committed` or `switched` may not share an
+  // exchange with `demand: "end"`. Switching and then closing is two exchanges — the
   // commit, then the end — in that order.
   //
   // `committed_media_origin_ms` is the one a client will get wrong by omission
@@ -159,9 +233,9 @@
       && (value.committed_media_origin_ms == null
         || boundedInteger(value.committed_media_origin_ms, -MAX_MEDIA_MS, MAX_MEDIA_MS))
       && (value.state !== "buffer_ready" || value.buffered_through_ms != null)
-      && (value.state !== "committed" || value.first_frame_unix_ms != null)
+      && (!["committed", "switched"].includes(value.state) || value.first_frame_unix_ms != null)
       && (value.state !== "committed" || value.committed_media_origin_ms != null)
-      && (value.state !== "committed" || demand !== "end");
+      && (!["committed", "switched"].includes(value.state) || demand !== "end");
   }
 
   function validBootstrap(value) {
@@ -327,7 +401,11 @@
       this.setTimer = value.setTimer || scheduleDefault;
       this.clearTimer = value.clearTimer || cancelDefault;
       this.now = value.now || defaultNow;
+      // Optional: the attachment's preparation-deadline clock. Each send is
+      // marked on it, and each exchange reports that mark as `sent`.
+      this.clock = value.clock || null;
       this.onExchange = typeof value.onExchange === "function" ? value.onExchange : function () {};
+      this.onAuthorityLost = typeof value.onAuthorityLost === "function" ? value.onAuthorityLost : function () {};
       this.sequence = 0;
       this.acceptedSequence = 0;
       this.inFlight = false;
@@ -394,14 +472,22 @@
       const delay = retrying
         ? Math.max(0, this.nextAllowedAt - this.now())
         : Math.max(this.bootstrap.next_exchange_ms, this.nextAllowedAt - this.now());
+      const armed = this.clock ? this.clock.arm(delay) : null;
       this.timer = this.setTimer(() => {
         this.timer = null;
-        this.notify();
+        // A late cadence timer is a clock discontinuity; its owner may already
+        // have started the exchange that revalidates.
+        if (armed) this.clock.fired(armed);
+        if (this.inFlight) return;
+        // A retry is the exact request already on the wire, not a new
+        // observation. A stopping or detached reporter has no fresh capture
+        // to offer, and its uncertain request must still be resent.
+        if (!this.notify() && this.retryRequest !== null) this.drain();
       }, delay);
     }
 
     async drain() {
-      if (this.stopped || this.inFlight || !this.pending) return;
+      if (this.stopped || this.inFlight || (!this.pending && this.retryRequest === null)) return;
       const now = this.now();
       const rateAllowedAt = this.lastStartedAt === null
         ? 0 : this.lastStartedAt + MIN_EXCHANGE_MS;
@@ -445,6 +531,9 @@
           this.abortController.abort();
         }, EXCHANGE_DEADLINE_MS);
       }
+      // Marked per send, retries included: a response answers the send that
+      // carried it, and a deadline it renders starts from that send.
+      const sent = this.clock ? this.clock.mark() : null;
       try {
         const response = await this.send(
           this.bootstrap.url,
@@ -488,7 +577,7 @@
         this.acceptingCapture = requestCapture;
         try {
           this.onExchange({ request, response, error: null, capture:requestCapture,
-            intentGeneration:requestCapture.intentGeneration });
+            intentGeneration:requestCapture.intentGeneration, sent });
         } finally {
           this.acceptingCapture = null;
           if (acceptedFinal && requestCapture === this.terminalCapture) this.stop();
@@ -502,6 +591,7 @@
             || (response.action.type === "terminal"
               && sameAttachment(requestCapture, this.capture()))) {
           this.stop();
+          this.onAuthorityLost();
           return;
         }
       } catch (error) {
@@ -513,7 +603,7 @@
             reportedError.name = "TimeoutError";
           }
           this.onExchange({ request, response: null, error: reportedError,
-            capture:requestCapture, intentGeneration:requestCapture.intentGeneration });
+            capture:requestCapture, intentGeneration:requestCapture.intentGeneration, sent });
           const status = Number(reportedError && reportedError.status);
           const terminalProtocolError = reportedError
             && reportedError.name === "PlaybackControlProtocolError";
@@ -524,6 +614,7 @@
             || (status === 503 && ["control_unavailable", "serving_fenced"].includes(reportedError.code));
           const retryableTransport = status === 408 || status === 0 || !Number.isFinite(status);
           if (ownerChanged) {
+            this.onAuthorityLost();
             this.nextAllowedAt = this.now() + retryDelay(reportedError, MIN_EXCHANGE_MS);
           } else if (!terminalProtocolError && (retryableControl || retryableTransport)) {
             this.retryRequest = request;
@@ -532,6 +623,7 @@
             this.nextAllowedAt = this.now() + retryDelay(reportedError, fallback);
           } else if (status !== 410 || sameAttachment(requestCapture, this.capture())) {
             this.stop();
+            this.onAuthorityLost();
           } else {
             // Definitive death belongs to the old attachment, including any
             // retry it left queued. The successor keeps its whole capture.
@@ -836,7 +928,7 @@
   }
 
   return Object.freeze({ PROTOCOL, PREPARE_REPLACEMENT_ACTION, PREPARE_ACTION_TAG,
-    SUPPORTED_ACTIONS, SHARED_PREPARE_REPLACEMENT_ACTION, SHARED_SUPPORTED_ACTIONS, Reporter, capture, sameIntent, validBootstrap, validResponse,
+    SUPPORTED_ACTIONS, SHARED_PREPARE_REPLACEMENT_ACTION, SHARED_SUPPORTED_ACTIONS, Reporter, ElapsedClock, capture, sameIntent, validBootstrap, validResponse,
     validPreparation, validAcknowledgement, preparedPlaylistUrl,
     PREPARED_SWITCH_WINDOW_MS, PREPARED_SWITCH_SEAM_WINDOW_MS,
     PREPARED_SWITCH_SILENCE_GAP_MS, PREPARED_SWITCH_SILENCE_FLOOR,

@@ -26,13 +26,23 @@ use super::background_jobs::{
     decode, digest, encode, identifier, JobPublishOutcome, JobToken, QueueSql,
 };
 use crate::error::StoreError;
-use crate::transcode::dv_refit::{QuantisedCurves, ServableCurves};
+use crate::transcode::{
+    dv_processing::{dv_title_pairing_identity, el_pairing_refusal_message, DvTitlePairing},
+    dv_refit::{QuantisedCurves, ServableCurves, FIT_VERSION},
+    dv_refit_quick::outranked_by,
+};
 
 pub(crate) const SCHEMA: &str = include_str!("dv_refit_jobs.sql");
+/// Version 2: publication and prune reach expired scenes from their tables
+/// by key (SQLite v156).
+pub(crate) const MIGRATION_V2: &str = include_str!("dv_refit_jobs_v2.sql");
 pub const SQLITE_INTRODUCED_SCHEMA: i64 = 134;
+/// The extension generation this binary installs.
+pub(crate) const VERSION: i64 = 2;
 pub(crate) const SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name GLOB 'background_dv_refit_*' AND sql IS NOT NULL ORDER BY name";
+/// The marker's generation, which must match the shape's.
 pub(crate) const MARKER_SQL: &str =
-    "SELECT count(*) AS count FROM background_dv_refit_schema WHERE singleton=1 AND version=1";
+    "SELECT version AS count FROM background_dv_refit_schema WHERE singleton=1";
 /// The objects the extension's triggers reference.
 const DEPENDENCIES: &str = "CREATE TABLE files(id INTEGER PRIMARY KEY,path TEXT,size INTEGER,mtime INTEGER); \
      CREATE TABLE background_jobs(id TEXT,kind TEXT,state TEXT,dedupe_key TEXT,payload_json TEXT,last_error_code TEXT,claim_id TEXT,result_ref TEXT,owner_node_id TEXT,owner_boot_id TEXT,lease_expires_ms INTEGER,revision INTEGER,updated_at_ms INTEGER); \
@@ -106,8 +116,10 @@ pub enum RefitVerdict {
     /// Every scene serves identity curves, for the recorded reason.
     Identity,
     /// The helper refused the title for its content (exit 3, one stderr
-    /// line), recorded so the title is not decoded again until its identity
-    /// changes.
+    /// line), or because its layers do not pair (exit 4, a reason starting
+    /// `dv_el_pairing_refused: `), recorded so the title is not decoded again
+    /// until its identity changes. Only a content refusal lets a disk
+    /// conversion discard the enhancement layer.
     Refused,
 }
 
@@ -156,6 +168,51 @@ impl RefitTitle {
             && (0..=MAX_SCENES as i64).contains(&self.scene_count)
             && self.frames >= 0
             && (self.verdict != RefitVerdict::Refused || self.scene_count == 0)
+    }
+
+    /// What this record proves about the layer pairing of one source's video
+    /// stream, for this node's helper. Only a pass that paired exactly the
+    /// pictures the complete title scan counted (`decoded_frames`) proves the
+    /// title; a content refusal says nothing about pairing.
+    /// Only the current full fit counts: a quick fit decodes a sample of the
+    /// title yet records every frame.
+    pub fn pairing(
+        &self,
+        source_size: i64,
+        source_mtime: i64,
+        video_index: i64,
+        helper_identity: &str,
+        decoded_frames: Option<u64>,
+    ) -> DvTitlePairing {
+        if (self.source_size, self.source_mtime, self.video_index)
+            != (source_size, source_mtime, video_index)
+            || self.helper_identity != helper_identity
+            || self.fit_version != FIT_VERSION
+        {
+            return DvTitlePairing::Unproven;
+        }
+        if self.verdict == RefitVerdict::Refused {
+            return self
+                .reason
+                .as_deref()
+                .and_then(el_pairing_refusal_message)
+                .map_or(DvTitlePairing::Unproven, |reason| DvTitlePairing::Refused {
+                    reason: reason.to_owned(),
+                });
+        }
+        if self.frames <= 0 || u64::try_from(self.frames).ok() != decoded_frames {
+            return DvTitlePairing::Unproven;
+        }
+        DvTitlePairing::Proven {
+            identity: dv_title_pairing_identity(
+                self.source_size,
+                self.source_mtime,
+                self.video_index,
+                &self.helper_identity,
+                self.frames,
+                &self.curve_digest,
+            ),
+        }
     }
 }
 
@@ -274,6 +331,32 @@ impl PublishRefitJob {
     }
 }
 
+/// Which way one demand page walks the titles that need a fit. Neither walk
+/// selects different titles: both reach every demanded title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefitWalk {
+    /// By file, after this file ID: the maintenance walk.
+    Files { after_file_id: i64 },
+    /// Most recently played, added or replaced first, after this position.
+    Recent { after: Option<RecentPosition> },
+}
+
+/// A title's place in [`RefitWalk::Recent`]: its `recent_at`, then its file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentPosition {
+    pub recent_at: i64,
+    pub file_id: i64,
+}
+
+impl RefitDemand {
+    pub fn recent_position(&self) -> RecentPosition {
+        RecentPosition {
+            recent_at: self.recent_at,
+            file_id: self.file_id,
+        }
+    }
+}
+
 /// A Profile 7 FEL title whose complete title facts are published and whose
 /// current fit, or terminal outcome, is missing or was read under an older
 /// title-scan generation.
@@ -286,6 +369,9 @@ pub struct RefitDemand {
     /// source change and scanner rebind.
     pub probe_revision: i64,
     pub probe_json: String,
+    /// When the title was last played by anyone, added, or its file replaced,
+    /// whichever is latest, in Unix seconds.
+    pub recent_at: i64,
     /// The video stream of the file's current table for this source, helper
     /// and fit version, when there is one (its generation is older).
     pub stored_video_index: Option<i64>,
@@ -293,8 +379,16 @@ pub struct RefitDemand {
     /// terminally (failed, or cancelled), with their video streams.
     #[serde(default)]
     pub terminal: Vec<RefitTerminal>,
-    /// The oldest queued `dv_refit` job of the file, of any identity.
+    /// The file's oldest queued `dv_refit` job of the asked fit version, else
+    /// of any.
     pub queued: Option<RefitQueued>,
+    /// Its oldest queued job of the quick method, whichever was asked for.
+    #[serde(default)]
+    pub queued_quick: Option<RefitQueued>,
+    /// The title has a current table that the asked method never replaces. It
+    /// is listed only so that its queued quick job can be cancelled.
+    #[serde(default)]
+    pub outranked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +402,9 @@ pub struct RefitQueued {
     pub job_id: String,
     /// Its dedupe key: the identity it fits.
     pub identity: String,
+    /// The only node that may run it, when it was sent to one.
+    #[serde(default)]
+    pub target_node_id: Option<String>,
 }
 
 /// Moves a stored table's (and an identity's outcome's) title-scan
@@ -335,6 +432,10 @@ pub struct RefitProgress {
     pub fitted: i64,
     pub identity: i64,
     pub refused: i64,
+    /// Titles serving a quick fit's curves while their full fit is due. They
+    /// are not in the counts above.
+    #[serde(default)]
+    pub quick: i64,
 }
 
 /// One scene of a curve table, as copy-path serving applies it.
@@ -406,9 +507,13 @@ WITH input AS (SELECT json($1) AS body), observation AS (
 ), verdict AS (
  SELECT *,CASE WHEN state='succeeded' AND same_attempt AND result_ref=reference THEN 'already_published'
  WHEN NOT owns THEN 'lost_ownership'
+ WHEN EXISTS(SELECT 1 FROM background_dv_refit_titles t WHERE t.superseded_at_ms IS NULL
+  AND t.file_id=json_extract(body,'$.title.file_id') AND t.source_size=json_extract(body,'$.title.source_size')
+  AND t.source_mtime=json_extract(body,'$.title.source_mtime')
+  AND t.fit_version=json_extract(body,'$.outranked_by')) THEN 'artifact_conflict'
  ELSE 'published' END AS outcome FROM observation
 )
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
+INSERT INTO background_job_dv_refit_commands(id,operation,request_json,result_json)
 SELECT json_extract(body,'$.token.claim_id'),'publish_dv_refit',body,
  CASE WHEN outcome IN ('published','already_published') THEN json_object('outcome',outcome,'job_id',id,
  'result_ref',reference) ELSE json_object('outcome',outcome) END
@@ -426,27 +531,55 @@ FROM verdict RETURNING result_json
 /// is neither complete-title coverage nor evidence that every RPU was FEL.
 fn fel_sql() -> String {
     let field = crate::scan::dv_title::PROBE_FIELD;
+    // The F+ helper reads both layers out of one stream.
+    let layers = crate::scan::dv_layers::LAYERS_FIELD;
     format!(
         "f.video_codec='hevc' AND f.dv_profile=7 AND f.dv_el_present=1 AND f.dv_rpu_present=1
- AND json_valid(f.probe_json)
+ AND json_valid(f.probe_json) AND instr(f.probe_json,'{layers}')=0
  AND json_extract(f.probe_json,'$.{field}.el_kind.state')='consistent'
  AND json_extract(f.probe_json,'$.{field}.el_kind.value')='fel'"
     )
 }
 
-/// Profile 7 FEL titles after `after_file_id`, in file order, whose complete
-/// title facts are published and that need the job or a rebind: no current
+/// When a title was last of interest: the latest play by any user, the item's
+/// addition, or its file's own modification time, which moves when a file is
+/// replaced. `scanned_at` moves with every reprobe, so it only bounds an mtime
+/// that lies in the future. The user join keeps the watch lookup on
+/// `watch_state`'s primary key.
+const RECENT_SQL: &str =
+    "max(i.added_at,min(f.mtime,f.scanned_at),COALESCE((SELECT max(w.updated_at)
+  FROM users u CROSS JOIN watch_state w ON w.user_id=u.id AND w.item_id=f.item_id),0))";
+
+/// A page of Profile 7 FEL titles in `walk`'s order whose complete title facts are published and that need the job or a rebind: no current
 /// table and no terminal outcome for this source, helper and fit version
 /// read under the current title-scan generation, and no attempt running.
 /// The complete title aggregate is a precondition, not part of the identity.
+/// A title with a current table of the full method needs no quick fit, and is
+/// listed for one only while a quick job left over from before is queued. A job
+/// queued for the asked method is reported before one of the other's.
 pub(super) async fn demands<T: QueueSql>(
     store: &T,
     helper: &str,
     fit_version: &str,
     include_all: bool,
-    after_file_id: i64,
+    walk: RefitWalk,
     limit: u32,
 ) -> Result<Vec<RefitDemand>, StoreError> {
+    let (after_file_id, after_recent, position, order) = match walk {
+        RefitWalk::Files { after_file_id } => (
+            after_file_id,
+            None,
+            "ranked.file_id>json_extract($1,'$.after')",
+            "ranked.file_id",
+        ),
+        RefitWalk::Recent { after } => (
+            after.map_or(0, |at| at.file_id),
+            after.map(|at| at.recent_at),
+            "(json_extract($1,'$.after_recent') IS NULL
+  OR (ranked.recent_at,ranked.file_id)<(json_extract($1,'$.after_recent'),json_extract($1,'$.after')))",
+            "ranked.recent_at DESC,ranked.file_id DESC",
+        ),
+    };
     if !digest(helper)
         || !valid_fit_version(fit_version)
         || after_file_id < 0
@@ -461,28 +594,45 @@ pub(super) async fn demands<T: QueueSql>(
   AND {t}.helper_identity=json_extract($1,'$.helper') AND {t}.fit_version=json_extract($1,'$.fit')"
         )
     };
+    let quick_job = format!(
+        "FROM background_jobs j
+  WHERE j.kind='dv_refit' AND j.state='queued' AND json_extract(j.payload_json,'$.file_id')=+f.id
+  AND json_extract(j.payload_json,'$.fit_version')='{}'",
+        crate::transcode::dv_refit_quick::QUICK_FIT_VERSION
+    );
+    let outranked =
+        "EXISTS(SELECT 1 FROM background_dv_refit_titles t WHERE t.superseded_at_ms IS NULL
+  AND t.file_id=f.id AND t.source_size=f.size AND t.source_mtime=f.mtime
+  AND t.fit_version=json_extract($1,'$.outranked_by'))";
     let sql = format!(
         r#"
-SELECT json_object('file_id',f.id,'source_size',f.size,'source_mtime',f.mtime,'probe_revision',d.revision,
+WITH ranked AS (SELECT f.id AS file_id,{RECENT_SQL} AS recent_at
+ FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id JOIN items i ON i.id=f.item_id
+ WHERE f.video_codec='hevc' AND f.dv_profile=7 AND f.dv_el_present=1)
+SELECT json_object('file_id',f.id,'recent_at',ranked.recent_at,'source_size',f.size,'source_mtime',f.mtime,'probe_revision',d.revision,
  'probe_json',f.probe_json,
  'stored_video_index',(SELECT t.video_index FROM background_dv_refit_titles t
   WHERE t.superseded_at_ms IS NULL AND {title}),
  'terminal',json((SELECT json_group_array(json_object('identity',o.identity,'video_index',o.video_index))
   FROM background_dv_refit_outcomes o WHERE {outcome})),
  'queued',json((SELECT json_object('job_id',j.id,'identity',j.dedupe_key) FROM background_jobs j
-  WHERE j.kind='dv_refit' AND j.state='queued' AND json_extract(j.payload_json,'$.file_id')=f.id
-  ORDER BY j.created_at_ms,j.id LIMIT 1))) AS result_json
-FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
-WHERE f.id>json_extract($1,'$.after') AND {fel}
+  WHERE j.kind='dv_refit' AND j.state='queued' AND json_extract(j.payload_json,'$.file_id')=+f.id
+  ORDER BY json_extract(j.payload_json,'$.fit_version')=json_extract($1,'$.fit') DESC,j.created_at_ms,j.id LIMIT 1)),
+ 'queued_quick',json((SELECT json_object('job_id',j.id,'identity',j.dedupe_key,'target_node_id',j.target_node_id) {quick_job}
+  ORDER BY j.created_at_ms,j.id LIMIT 1)),
+ 'outranked',json(CASE WHEN {outranked} THEN 'true' ELSE 'false' END)) AS result_json
+FROM ranked JOIN files f ON f.id=ranked.file_id JOIN dv_title_jobs_demand d ON d.file_id=f.id
+WHERE {position} AND {fel}
  AND (json_extract($1,'$.all')=1 OR EXISTS(SELECT 1 FROM dv_conversions disk
   WHERE disk.file_id=f.id AND disk.state IN ('queued','running')))
  AND json_type(f.probe_json,'$.{complete}')='object' AND json_extract(f.probe_json,'$.{complete}.complete')=1
  AND NOT EXISTS(SELECT 1 FROM background_dv_refit_titles t WHERE t.superseded_at_ms IS NULL AND {title}
   AND t.probe_revision=d.revision)
+ AND (NOT {outranked} OR EXISTS(SELECT 1 {quick_job}))
  AND NOT EXISTS(SELECT 1 FROM background_dv_refit_outcomes o WHERE {outcome} AND o.probe_revision=d.revision)
  AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_refit' AND j.state IN ('running','cancelling')
-  AND json_extract(j.payload_json,'$.file_id')=f.id)
-ORDER BY f.id LIMIT json_extract($1,'$.limit')
+  AND json_extract(j.payload_json,'$.file_id')=+f.id)
+ORDER BY {order} LIMIT json_extract($1,'$.limit')
 "#,
         title = same("t"),
         outcome = same("o"),
@@ -492,7 +642,7 @@ ORDER BY f.id LIMIT json_extract($1,'$.limit')
     let rows = store
         .queue_sql(
             sql,
-            encode(&serde_json::json!({"helper":helper,"fit":fit_version,"all":include_all,"after":after_file_id,"limit":limit}))?,
+            encode(&serde_json::json!({"helper":helper,"fit":fit_version,"outranked_by":outranked_by(fit_version),"all":include_all,"after":after_file_id,"after_recent":after_recent,"limit":limit}))?,
             false,
             true,
         )
@@ -501,7 +651,9 @@ ORDER BY f.id LIMIT json_extract($1,'$.limit')
 }
 
 /// Publish the title's whole curve table under the running attempt's token,
-/// in one replicated write, and settle the job.
+/// in one replicated write, and settle the job. A quick fit never replaces a
+/// current table of the full method for the same source: that is refused as
+/// an artifact conflict, and the job stays the attempt's to settle.
 pub(super) async fn publish<T: QueueSql>(
     store: &T,
     input: PublishRefitJob,
@@ -510,7 +662,9 @@ pub(super) async fn publish<T: QueueSql>(
     input
         .check()
         .map_err(|error| StoreError::Task(format!("invalid F+ publication: {error}")))?;
-    let body = serde_json::to_value(input).map_err(|e| StoreError::Task(e.to_string()))?;
+    let outranked_by = outranked_by(&input.title.fit_version);
+    let mut body = serde_json::to_value(input).map_err(|e| StoreError::Task(e.to_string()))?;
+    body["outranked_by"] = outranked_by.into();
     let rows = store
         .queue_sql(PUBLISH_SQL.clone(), encode(&body)?, true, true)
         .await?;
@@ -530,7 +684,7 @@ async fn command<T: QueueSql>(
     body["operation"] = operation.into();
     store
         .queue_sql(
-            "INSERT INTO background_job_commands(id,operation,request_json,result_json)
+            "INSERT INTO background_job_dv_refit_commands(id,operation,request_json,result_json)
 SELECT json_extract($1,'$.id'),json_extract($1,'$.operation'),json($1),'{}' RETURNING 'true' AS result_json"
                 .into(),
             encode(&body)?,
@@ -578,13 +732,16 @@ pub(super) async fn progress<T: QueueSql>(store: &T) -> Result<RefitProgress, St
     let sql = format!(
         r#"
 SELECT json_object('fel_titles',count(*),
- 'fitted',COALESCE(sum(t.verdict='fitted'),0),'identity',COALESCE(sum(t.verdict='identity'),0),
- 'refused',COALESCE(sum(t.verdict='refused'),0)) AS result_json
+ 'fitted',COALESCE(sum(t.verdict='fitted' AND t.fit_version<>'{quick}'),0),
+ 'identity',COALESCE(sum(t.verdict='identity' AND t.fit_version<>'{quick}'),0),
+ 'refused',COALESCE(sum(t.verdict='refused'),0),
+ 'quick',COALESCE(sum(t.verdict='fitted' AND t.fit_version='{quick}'),0)) AS result_json
 FROM files f LEFT JOIN background_dv_refit_titles t ON t.file_id=f.id AND t.superseded_at_ms IS NULL
  AND t.source_size=f.size AND t.source_mtime=f.mtime
 WHERE {fel} AND json_type($1)='object'
 "#,
-        fel = fel_sql()
+        fel = fel_sql(),
+        quick = crate::transcode::dv_refit_quick::QUICK_FIT_VERSION,
     );
     let rows = store.queue_sql(sql, "{}".into(), false, false).await?;
     rows.first()
@@ -602,6 +759,35 @@ pub(super) async fn curves<T: QueueSql>(
         return Err(StoreError::Task("invalid F+ curve lookup".into()));
     }
     table(store, file_id, None).await
+}
+
+/// The current table's title row alone, for the source the file still
+/// describes: what a start reads without loading thousands of scenes. Read
+/// from this node's replica, because it only describes the title.
+pub(super) async fn title<T: QueueSql>(
+    store: &T,
+    file_id: i64,
+) -> Result<Option<RefitTitle>, StoreError> {
+    if file_id <= 0 {
+        return Err(StoreError::Task("invalid F+ title lookup".into()));
+    }
+    let rows = store
+        .queue_sql(
+            r#"
+SELECT json_object('file_id',t.file_id,'source_size',t.source_size,'source_mtime',t.source_mtime,
+ 'video_index',t.video_index,'probe_revision',t.probe_revision,'helper_identity',t.helper_identity,
+ 'fit_version',t.fit_version,'curve_digest',t.curve_digest,'verdict',t.verdict,'reason',t.reason,
+ 'gain',t.gain,'scene_count',t.scene_count,'frames',t.frames) AS result_json
+FROM background_dv_refit_titles t JOIN files f ON f.id=t.file_id AND f.size=t.source_size AND f.mtime=t.source_mtime
+WHERE t.file_id=json_extract($1,'$.file_id') AND t.superseded_at_ms IS NULL
+"#
+            .into(),
+            encode(&serde_json::json!({"file_id": file_id}))?,
+            false,
+            false,
+        )
+        .await?;
+    rows.first().map(|row| decode(row)).transpose()
 }
 
 /// One of the file's curve tables by digest, current or superseded within
@@ -701,10 +887,17 @@ ORDER BY s.scene_index
     Ok(table)
 }
 
+/// The statements that bring a catalogue at `version` to [`VERSION`].
 #[cfg(feature = "hiqlite-store")]
-pub(crate) fn statements() -> Vec<String> {
-    SCHEMA
-        .split("-- next statement")
+pub(crate) fn migration_statements(version: Option<i64>) -> Vec<String> {
+    let migrations: &[&str] = match version {
+        None => &[SCHEMA, MIGRATION_V2],
+        Some(1) => &[MIGRATION_V2],
+        _ => unreachable!("validated F+ curve schema version"),
+    };
+    migrations
+        .iter()
+        .flat_map(|migration| migration.split("-- next statement"))
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -718,16 +911,22 @@ fn rows(conn: &rusqlite::Connection) -> Result<Vec<(String, String)>, StoreError
         .map_err(StoreError::from)
 }
 
-static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+fn shape_of(migrations: &[&str]) -> Vec<(String, String)> {
     let conn = rusqlite::Connection::open_in_memory().expect("F+ schema fixture");
     conn.execute_batch(DEPENDENCIES)
         .expect("F+ schema dependencies");
-    conn.execute_batch(SCHEMA).expect("F+ schema");
+    for migration in migrations {
+        conn.execute_batch(migration).expect("F+ schema");
+    }
     rows(&conn).expect("F+ schema shape")
-});
+}
 
-/// `None` when nothing of the extension exists, `Some(1)` when its exact shape
-/// does; anything in between is refused rather than repaired.
+static SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA, MIGRATION_V2]));
+static V1_SHAPE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape_of(&[SCHEMA]));
+
+/// `None` when nothing of the extension exists, `Some(n)` when the exact
+/// shape of generation `n` does; anything in between is refused rather than
+/// repaired.
 pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreError> {
     let canonical = |rows: &[(String, String)]| {
         rows.iter()
@@ -742,6 +941,8 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
     if shape.is_empty() {
         Ok(None)
     } else if canonical(shape) == canonical(&SHAPE) {
+        Ok(Some(VERSION))
+    } else if canonical(shape) == canonical(&V1_SHAPE) {
         Ok(Some(1))
     } else {
         Err(StoreError::Migration(
@@ -751,11 +952,11 @@ pub(crate) fn version(shape: &[(String, String)]) -> Result<Option<i64>, StoreEr
 }
 
 pub(crate) fn verify_sqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
-    if version(&rows(conn)?)? != Some(1) {
+    if version(&rows(conn)?)? != Some(VERSION) {
         return Err(StoreError::Migration("F+ curve schema missing".into()));
     }
-    let count: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
-    if count != 1 {
+    let marker: i64 = conn.query_row(MARKER_SQL, [], |row| row.get(0))?;
+    if marker != VERSION {
         return Err(StoreError::Migration(
             "F+ curve schema marker missing".into(),
         ));

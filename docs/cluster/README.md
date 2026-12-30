@@ -14,6 +14,9 @@ failures.
 
 | File | Answers | |
 |---|---|---|
+| [CLUSTER-IDENTITY-PRESENTATION.md](CLUSTER-IDENTITY-PRESENTATION.md) | How a cluster presents one server to clients and the web UI, with nodes shown by a reversible switch; the behaviour per surface, what each slice built and what is not proven. | built |
+| [CLUSTER-IDENTITY-OPERATIONS.md](CLUSTER-IDENTITY-OPERATIONS.md) | How to show a cluster as one server or as its nodes, what each client sees in each position, what the apps do when a node stops, how to give the web app one public address and recover from a wrong one, and what follows a rename. | built |
+| [STANDALONE-SQLITE-PORT.md](STANDALONE-SQLITE-PORT.md) | How standalone becomes native SQLite with no Raft through a Local facade backend, and the slice and file-ownership plan. | built |
 | [CLUSTER-TIMING-BOUNDED-FIXES.md](CLUSTER-TIMING-BOUNDED-FIXES.md) | How delayed activation consumes one lease and optional reconciliation cannot starve renewal. | built |
 | [VOTER-TIMING-OBSERVATION-BUILD.md](VOTER-TIMING-OBSERVATION-BUILD.md) | Passive voter timing instrumentation, bounded collection and limits. | open |
 | [C4-PREVOTE-BUILD.md](C4-PREVOTE-BUILD.md) | C4 remedy from measured voter stalls: OpenRaft pre-vote, so a stalled voter cannot depose a healthy leader; negotiated per Raft stream. | open |
@@ -27,6 +30,7 @@ failures.
 | [CLUSTER-FACADE-SLICE-6-BUILD.md](CLUSTER-FACADE-SLICE-6-BUILD.md) | How sharing, Source and receiver custody retain fresh typed witnesses through the facade. | built |
 | [CLUSTER-FACADE-SLICE-5-BUILD.md](CLUSTER-FACADE-SLICE-5-BUILD.md) | How typed peer-call ownership and stamped owner lookup replace raw transports and the Live TV TTL. | built |
 | [ROSTER-APPLIED-MARK-BUILD.md](ROSTER-APPLIED-MARK-BUILD.md) | How bounded table revisions make directory cache invalidation selective. | built |
+| [CLIENT-INGRESS-ORIGINS.md](CLIENT-INGRESS-ORIGINS.md) | Which nodes and origins apps are given for failover, how `cluster.client_url` and the generated certificate fit, and the upgrade order. | built |
 | [LEARNER-DISCOVERY-BUILD.md](LEARNER-DISCOVERY-BUILD.md) | How Bonjour, GDM and the host companion hide learners and observe promotion without restart. | built |
 | [SHARING-AUTHORITY-A6-BUILD.md](SHARING-AUTHORITY-A6-BUILD.md) | How shared-library monitors stop proving their own authority: classified observations, one outage policy through `SessionGrace`, a cached advisory member floor, then change-driven re-observation (audit A6). | built |
 | [ASYNC-STORE-REFINEMENT-STATUS.md](ASYNC-STORE-REFINEMENT-STATUS.md) | Why the exhaustive async driver/Store refinement proof is parked, the state it reached, where the work is preserved and what restarting it needs. | open |
@@ -60,6 +64,7 @@ failures.
 | [CLUSTER-PERFORMANCE-PLAN.md](CLUSTER-PERFORMANCE-PLAN.md) | Turning replicated correctness into useful capacity. | open |
 | [CLUSTER-MEDIA-POOL-PLAN.md](CLUSTER-MEDIA-POOL-PLAN.md) | Making every node improve playback rather than just hold state. | built |
 | [CLUSTER-PANEL-FOLLOWUPS.md](CLUSTER-PANEL-FOLLOWUPS.md) | Live status, a real module seam, one credential surface. | open |
+| [CLUSTER-FEATURE-VISIBILITY.md](CLUSTER-FEATURE-VISIBILITY.md) | Which cluster features exist, whether each works on each node, and why not. | in progress |
 | [CLUSTER_TRANSPORT_RECOVERY_IMPLEMENTATION.md](CLUSTER_TRANSPORT_RECOVERY_IMPLEMENTATION.md) | Fixing buffered writes and bounding recovery end to end. | open |
 | [CLUSTER_TRANSPORT_RECOVERY_STATUS.md](CLUSTER_TRANSPORT_RECOVERY_STATUS.md) | Live implementation status of that effort. | open |
 | [CLUSTER-TRANSPORT-RECOVERY-POST-MERGE-HANDOFF.md](CLUSTER-TRANSPORT-RECOVERY-POST-MERGE-HANDOFF.md) | Finishing qualification and rollout after the merge. | open |
@@ -81,7 +86,12 @@ failures.
 | [CLUSTER-FACADE-SLICE-4-BUILD.md](CLUSTER-FACADE-SLICE-4-BUILD.md) | Execution plan for typed operations, exact outage ownership, clock proofs and claim-bound revocation rosters; preserving the landed C7 behavior. | built |
 | [CLAIM-LOCAL-VERDICT-BUILD.md](CLAIM-LOCAL-VERDICT-BUILD.md) | Build plan for audit item A1: a node proposes a job claim only when its own replica says the claim statement would accept it — shared predicates, a local verdict before the quorum pre-read, and counters that name why a claim was skipped. | open |
 | [LEADER-SHUTDOWN-HANDOFF-BUILD.md](LEADER-SHUTDOWN-HANDOFF-BUILD.md) | How a stopping leader moves leadership to a caught-up voter before its drain (audit C2): the one bounded handoff, Hiqlite patches for disabling its own elections and gating proposals, a real transfer (proposal hold, matched successor) inside `handoff_leadership`, the call site in the signal path, and before/after numbers. | built |
+| [FAILED-VOTER-START-DECISION.md](FAILED-VOTER-START-DECISION.md) | Why a voter whose startup fails exits and restarts instead of staying up to vote, what that leaves open, and what would change it. | decided |
+| [DOCKER-REPLACEMENT-CHECK.md](DOCKER-REPLACEMENT-CHECK.md) | Why `make docker-up` refuses to replace a voter while another is not ready, how to override it, what it does not cover, and how the answer stays true until the new process is ready. | built |
+| [UNSTORABLE-ENTRIES.md](UNSTORABLE-ENTRIES.md) | What to do when a node holds a committed entry because its disk is full, or rebuilds a damaged database. | built |
 | [DEAD-RAFT-CORE-EXIT-BUILD.md](DEAD-RAFT-CORE-EXIT-BUILD.md) | Why a node whose database Raft core died on a full disk served fenced for hours, and the fix (audit C7): exit non-zero on the core's own fatal state, never start a build that cannot fit, and leave no snapshot temporaries. | built |
 | [PLAYBACK-QUORUM-GAPS-RCA.md](PLAYBACK-QUORUM-GAPS-RCA.md) | Why playback died on brief quorum gaps (serving-fence lapses, fail-fast 503s, a leader-bound cache read, a dead producer polled for 55 s, an uncapped build on a voter), and the milestone plan that fixes each cause. | open |
+| [LIVE-TV-QUORUM-HOLD.md](LIVE-TV-QUORUM-HOLD.md) | What a Live TV request does while its node has lost quorum: it waits, serving nothing, for as long as the session itself is kept, on the ingress and on the owner. Also how a relayed VOD read is authorized around the same wait. | built |
+| [SERVING-LEASE-BUILD-PROFILE.md](SERVING-LEASE-BUILD-PROFILE.md) | Why lab daemons lost serving authority every few seconds with no partition (`-O0` storage-engine applies delaying the quorum-watermark sample), why authority is judged on release builds, and the deferred confirm-before-apply slice. | decided |
 | [DVR-ACTIVITY-ZERO-GENERATION-STATUS.md](DVR-ACTIVITY-ZERO-GENERATION-STATUS.md) | Why remote Activity rejected a healthy recorder's initial serving epoch, and the repair's review and promotion state. | open |
 | [IDLE-QUORUM-POLLERS-BUILD.md](IDLE-QUORUM-POLLERS-BUILD.md) | Build plan for audit item A4: background loops read settings from the applied view and check a local hint before asking the leader whether there is work, so an idle tick costs no settings or idle-inventory quorum read. | built |

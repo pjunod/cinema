@@ -243,6 +243,81 @@ fn publish(
     }
 }
 
+/// The analysis lane honours the Activity page's pause: a paused `analysis`
+/// group (or all work) refuses the coordination claim of background analysis
+/// and admits it again on resume, while a request a viewer is waiting on
+/// (`foreground`) is never held.
+#[tokio::test]
+async fn a_paused_analysis_group_refuses_the_coordination_claim_except_for_a_viewer() {
+    use super::SettingsStore;
+    for priority in ["normal", "foreground"] {
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("plurx.db");
+        let store = SqliteStore::open(&path).expect("store");
+        rusqlite::Connection::open(&path)
+            .expect("seed")
+            .execute_batch(
+                "INSERT INTO libraries (id, name, kind, paths, anime) VALUES (1, 'Films', 'movies', '[\"/films\"]', 0);
+                 INSERT INTO items (id, library_id, kind, title, sort_title) VALUES (10, 1, 'movie', 'Film', 'film');
+                 INSERT INTO files (id, item_id, path, size, mtime) VALUES (100, 10, '/films/film.mkv', 4096, 77);",
+            )
+            .expect("seed catalogue");
+        let source = source();
+        let request = store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                file_id: 100,
+                source_size: 4096,
+                source_mtime: 77,
+                component: "fragment_index".into(),
+                pipeline_version: source.pipeline_marker(),
+                video_identity: source.video_marker(),
+                requested_generation: source.requested_generation.clone(),
+                priority: priority.into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: NODE.into(),
+                not_before_ms: NOW - 10,
+                created_at_ms: NOW - 10,
+            })
+            .await
+            .expect("coordination request");
+        store
+            .establish_analysis_coordination(&request.request_id, source.clone(), NOW - 5)
+            .await
+            .expect("establish")
+            .expect("role");
+        let claim = |at: i64| {
+            store.claim_analysis_coordination(
+                &request.request_id,
+                source.clone(),
+                NODE,
+                request.fence,
+                at,
+                at + 600_000,
+            )
+        };
+        store
+            .put_setting(&job_pause_key(Some("analysis")), "true")
+            .await
+            .expect("pause");
+        let paused = claim(NOW - 1).await.expect("claim while paused");
+        if priority == "foreground" {
+            assert!(paused.is_some(), "a viewer's analysis is never paused");
+            continue;
+        }
+        assert!(paused.is_none(), "background analysis waits while paused");
+        store
+            .put_setting(&job_pause_key(Some("analysis")), "false")
+            .await
+            .expect("resume");
+        assert!(
+            claim(NOW).await.expect("claim after resume").is_some(),
+            "resumed analysis is claimed"
+        );
+    }
+}
+
 /// An admitted copy build can publish and release its slot even when unrelated
 /// maintenance has filled all remaining slots during the build.
 #[tokio::test]
@@ -1368,4 +1443,194 @@ async fn a_restarted_worker_lists_what_its_predecessor_left_and_keeps_what_it_ta
         .predecessor_analysis_coordination_with_prefix(NODE, boot, "")
         .await
         .is_err());
+}
+
+/// A copy index built before Analysis began to drain still publishes: the
+/// publisher job finishes work already accepted, so the worker enqueues it
+/// as a continuation (`enqueue_continuation`), which a drain never declines.
+/// The same job enqueued as new work is declined.
+#[tokio::test]
+async fn a_draining_analysis_group_still_takes_the_copy_index_publisher() {
+    use super::SettingsStore;
+    let fixture = fixture(true).await;
+    let payload = super::copy_index_v3_publish_payload(
+        &fixture.claim,
+        &fixture.source,
+        &artifact('a', 'b'),
+        fixture.head_epoch,
+    )
+    .expect("payload");
+    let request = || {
+        let id = uuid::Uuid::new_v4().to_string();
+        let dedupe = format!("{:064x}", rand_dedupe("publisher-while-draining"));
+        EnqueueJob {
+            id,
+            payload: payload.clone(),
+            dedupe_key: dedupe.clone(),
+            priority: 1,
+            not_before_ms: NOW,
+            now_ms: NOW,
+            request: JobRequest {
+                scope: "copy-index-v3".into(),
+                request_id: dedupe.clone(),
+                request_digest: dedupe,
+                consumer_kind: "copy_index_v3".into(),
+                consumer_ref: fixture.claim.request_id.clone(),
+                target_node_id: None,
+                deadline_ms: Some(NOW + 600_000),
+                retain_identity: false,
+            },
+        }
+    };
+    for scope in [Some("analysis"), None] {
+        fixture
+            .store
+            .put_setting(&job_drain_key(scope), "true")
+            .await
+            .expect("drain");
+        assert!(
+            matches!(
+                fixture
+                    .store
+                    .enqueue_job(request())
+                    .await
+                    .expect("new work"),
+                EnqueueOutcome::GroupDraining
+            ),
+            "{scope:?}: as new work the publisher is declined"
+        );
+        fixture
+            .store
+            .put_setting(&job_drain_key(scope), "false")
+            .await
+            .expect("undrain");
+    }
+    fixture
+        .store
+        .put_setting(&job_drain_key(Some("analysis")), "true")
+        .await
+        .expect("drain");
+    let outcome = fixture
+        .store
+        .enqueue_continuation(request(), &fixture.claim.request_id)
+        .await
+        .expect("continuation");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+}
+
+/// A failed coordinator needs no attention once the head serves the very
+/// generation it coordinated: it is no longer counted, reopened or retried.
+/// A failed coordinator of another generation of the same source is not
+/// served by that head, and a retry still releases it.
+#[tokio::test]
+async fn a_failed_coordinator_whose_generation_is_published_needs_no_attention() {
+    let fixture = fixture(true).await;
+    let store = &fixture.store;
+    let counted = |at: i64| async move {
+        store
+            .job_overview(at, None)
+            .await
+            .expect("overview")
+            .causes
+            .iter()
+            .map(|cause| cause.count)
+            .sum::<i64>()
+    };
+    let reopenable = || async {
+        store
+            .reopenable_analysis_requests(None, None, 100, None)
+            .await
+            .expect("reopenable")
+            .into_iter()
+            .map(|row| row.request_id)
+            .collect::<Vec<_>>()
+    };
+    let state = |id: String| async move {
+        let row = store
+            .analysis_request(&id)
+            .await
+            .expect("request")
+            .expect("row");
+        (row.state, row.last_error_code)
+    };
+    let failed_as = ("failed".to_owned(), "copy_publication_retry".to_owned());
+
+    // The fixture's coordinator publishes its generation and ends ready.
+    // Once the history sweep has removed that request, a later coordinator
+    // of the same generation can be made, and here it fails.
+    published(&fixture, &artifact('8', '9')).await;
+    sql(&fixture)
+        .execute(
+            "DELETE FROM analysis_requests WHERE request_id = ?1 AND state = 'ready'",
+            [&fixture.claim.request_id],
+        )
+        .expect("sweep the publisher's coordinator");
+    let served = queued(store, 'c', NODE, NOW + 11).await;
+    let claim = store
+        .claim_analysis_coordination(&served, source(), NODE, 0, NOW + 13, NOW + 600_000)
+        .await
+        .expect("claim")
+        .expect("the published generation's later claim");
+    assert!(store
+        .fail_analysis_request(
+            &served,
+            NODE,
+            claim.fence,
+            "copy_publication_retry",
+            NOW + 15
+        )
+        .await
+        .expect("fail the later coordinator"));
+    assert_eq!(counted(NOW + 16).await, 0, "its generation is published");
+    assert!(reopenable().await.is_empty());
+    assert!(store
+        .retry_analysis_request_admin(&served, "served-again", NOW + 17, None)
+        .await
+        .expect("retry")
+        .is_none());
+    assert_eq!(state(served.clone()).await, failed_as);
+
+    // Another generation of the same source fails afterwards: the head was
+    // not published at it, so it is counted and a retry releases it.
+    let mut other = source();
+    other.requested_generation = "d".repeat(64);
+    let failed = queued(store, 'd', NODE, NOW + 20).await;
+    let claim = store
+        .claim_analysis_coordination(&failed, other, NODE, 0, NOW + 25, NOW + 600_000)
+        .await
+        .expect("claim")
+        .expect("the other generation's claim");
+    assert!(store
+        .fail_analysis_request(
+            &failed,
+            NODE,
+            claim.fence,
+            "copy_publication_retry",
+            NOW + 30
+        )
+        .await
+        .expect("fail"));
+    assert_eq!(
+        counted(NOW + 40).await,
+        1,
+        "the head serves the generation it was published at, and no other"
+    );
+    assert_eq!(reopenable().await, vec![failed.clone()]);
+    let released = store
+        .retry_analysis_request_admin(&failed, "other-again", NOW + 50, None)
+        .await
+        .expect("retry")
+        .expect("another generation's failure is a retry's to release");
+    assert_eq!(
+        (released.state.as_str(), released.last_error_code.as_str()),
+        ("cancelled", "coordination_stranded")
+    );
+    assert_eq!(
+        state(served).await,
+        failed_as,
+        "a served coordinator is left as history"
+    );
 }

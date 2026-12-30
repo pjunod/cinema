@@ -851,13 +851,13 @@ mod tests {
             raster: (64, 64),
             target,
         };
-        assert!(super::super::completed_target_policy(export(raw)).is_err());
+        assert!(super::super::completed_target_policy(export(raw), false).is_err());
         let source = raw
             .resolve_sdr_floor(Some(17))
             .expect("trusted source minimum");
         let fallback = raw.resolve_sdr_floor(None).expect("fixed unknown fallback");
-        let policy =
-            super::super::completed_target_policy(export(source)).expect("resolved SDR policy");
+        let policy = super::super::completed_target_policy(export(source), false)
+            .expect("resolved SDR policy");
         assert_eq!(policy.black_1e4_nits, Some(17));
         assert_eq!(policy.peak_millinit, 100_000);
         assert_eq!(source.endpoint_args(), ["17", "4000"]);
@@ -1235,7 +1235,11 @@ mod tests {
         );
         // The runtime has no title-wide proof of identity reshaping, so it
         // never claims one.
-        let runtime = include_str!("../../../../plurxd/src/dv_runtime.rs");
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace crates");
+        let runtime = std::fs::read_to_string(crates.join("plurxd-media-core/src/dv_runtime.rs"))
+            .expect("read the media runtime");
         assert!(runtime.contains(".for_processed(self.mode, false)"));
         assert!(!runtime.contains(".for_processed(self.mode, true)"));
     }

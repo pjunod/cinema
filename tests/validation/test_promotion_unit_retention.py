@@ -1,8 +1,11 @@
 """Negative controls for candidate-bound retained unit qualification."""
+import contextlib
+import io
 import base64
 import copy
 import hashlib
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from validation import promotion_unit_retention as retention
@@ -238,7 +241,7 @@ class OriginalScopeEvidenceCase(unittest.TestCase):
         proof['command_units']['logs'].update({item['sha256']: item, command['sha256']: command})
         proof['lanes']['rust'] = [{'sha256_ref': item['sha256']}]
         proof['command_units']['commands'] = [{'sha256_ref': command['sha256']}]
-        with patch.object(commands, 'canonical', return_value={'validation': 'committed command'}):
+        with patch.dict(commands.COMMANDS, {'validation': 'committed command'}, clear=True):
             expanded = retention.expanded_document(proof)
             self.assertEqual(expanded['lanes']['rust'][0], suite)
             self.assertEqual(expanded['command_units']['commands'][0]['name'], 'validation')
@@ -762,6 +765,32 @@ class RetainedUnitCase(unittest.TestCase):
         with self.assertRaisesRegex(receipts.ReceiptError, 'authenticated writer'):
             retention.verify(API(), raw, retention.digest(raw), binding, 'd' * 40, 1, '0' * 36)
 
+    def test_a_promotions_live_main_may_move_past_the_bound_base(self):
+        # #2734, 2026-12-20: retained units are re-verified at the final
+        # receipt; a main that moved during the run must not void an effort
+        # promotion there, while an ordinary pull request's base stays exact.
+        for ref, accepted in (('integration/test-into-main', True), ('effort/test', True), ('codex/task', False)):
+            proof = dict(fixture(), branch=ref)
+            raw = json.dumps(proof).encode()
+            binding = {'pull_request': 1, 'head_sha': 'd' * 40, 'base_sha': 'c' * 40, 'head_ref': ref}
+            class API:
+                def get(self, path):
+                    if path == '': return {'id': 1}
+                    return {'number': 1, 'state': 'open', 'merged': False,
+                        'head': {'repo': {'id': 1}, 'sha': 'd' * 40, 'ref': ref},
+                        'base': {'repo': {'id': 1}, 'sha': 'e' * 40, 'ref': 'main'}}
+                def pages(self, path): return []
+            with self.subTest(ref=ref), patch.object(retention, 'verify_attachment_attestation',
+                                                     return_value=['attested']):
+                if accepted:
+                    document = retention.verify_identity(API(), raw, retention.digest(raw), binding,
+                                                         'd' * 40, 1, '0' * 36)[0]
+                    self.assertEqual(document['base_sha'], 'c' * 40)
+                else:
+                    with self.assertRaisesRegex(receipts.ReceiptError, 'identity mismatch'):
+                        retention.verify_identity(API(), raw, retention.digest(raw), binding,
+                                                  'd' * 40, 1, '0' * 36)
+
 class PrivateAttachmentCase(unittest.TestCase):
     def test_metadata_origin_uuid_and_size_are_exact(self):
         raw = b'{"private": "evidence"}'
@@ -909,3 +938,36 @@ class RetainedQualificationCase(unittest.TestCase):
             if mutation != 'missing': env['PLURX_RETAINED_UNITS'] = json.dumps(proof)
             with self.subTest(mutation=mutation), self.assertRaises(QualificationError):
                 build_receipt(env, results, 'a' * 40, 'd' * 40)
+
+
+class RetiredRustCommandUnitCase(unittest.TestCase):
+    """The cluster jobs always run their Make targets; no evidence replaces them."""
+
+    def scope_output(self, kinds):
+        proof = {'lanes': {'android_jvm': {}}, 'command_units': {kind: {} for kind in kinds}}
+        argv = ['promotion_unit_retention', '--digest', 'a' * 64, '--attachment-id', '1',
+                '--attachment-uuid', 'evidence', '--binding', json.dumps({'pull_request': 1})]
+        output = io.StringIO()
+        with patch('sys.argv', argv), patch.dict('os.environ', {'GITHUB_SHA': 'b' * 40}), \
+                patch.object(retention, 'runner_api'), patch.object(retention, 'attachment_bytes'), \
+                patch.object(retention, 'verify_enrollment', return_value=proof), \
+                contextlib.redirect_stdout(output):
+            retention.main()
+        return output.getvalue()
+
+    def test_scope_refuses_rust_command_units_and_still_adopts_the_others(self):
+        for kind in ('store_contract', 'wal', 'topology', 'transport'):
+            with self.subTest(kind=kind), self.assertRaisesRegex(receipts.ReceiptError, 'retired'):
+                self.scope_output(['validation', kind])
+        output = self.scope_output(['validation'])
+        self.assertIn('retain_validation_units=true\n', output)
+        self.assertIn('retain_android_jvm=true\n', output)
+        self.assertNotIn('store_contract', output)
+
+    def test_no_workflow_runs_retained_evidence_in_place_of_a_cluster_job(self):
+        root = Path(__file__).resolve().parents[2]
+        for workflow in sorted((root / '.forgejo/workflows').glob('*.yml')):
+            with self.subTest(workflow=workflow.name):
+                text = workflow.read_text()
+                self.assertNotIn('--compile-units', text)
+                self.assertNotRegex(text, r'(?i)retain_(store_contract|store|wal|topology|transport)_units')

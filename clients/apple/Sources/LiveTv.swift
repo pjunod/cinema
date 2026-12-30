@@ -51,7 +51,7 @@ struct LiveTvChannel: Codable, Identifiable, Equatable, Sendable {
         sourceFormat = (try? values.decodeIfPresent(LiveTvSourceFormat.self, forKey: .sourceFormat)) ?? nil
     }
     var watchable: Bool { !drm && support == "ready" }
-    var title: String { "\(guideNumber) · \(guideName)" }
+    var title: String { guideNumber.isEmpty ? guideName : "\(guideNumber) · \(guideName)" }
     var formatBadges: [String] {
         var badges = [String]()
         if let pictureClass { badges.append(pictureClass) }
@@ -196,6 +196,81 @@ enum TvLiveLayout: String, Codable, CaseIterable, Identifiable, Sendable {
 
     /// The entries the layout sheet offers.
     static var offered: [TvLiveLayout] { [.guidePreview, .guideOverlay] }
+}
+
+/// How much of the Live TV page the picture takes while a channel plays.
+/// Full screen is the fourth choice; it is a presentation, not a stored size.
+/// On now and Guide each remember their own, because a list wants a large
+/// picture beside it and a grid wants its rows.
+enum LiveTvPictureSize: String, CaseIterable, Identifiable, Sendable {
+    case small, medium, large
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .small: "Small"
+        case .medium: "Medium"
+        case .large: "Large"
+        }
+    }
+
+    static let onNowKey = "plurx.liveTvPictureSize.onNow"
+    static let guideKey = "plurx.liveTvPictureSize.guide"
+    static let onNowDefault = LiveTvPictureSize.large
+    static let guideDefault = LiveTvPictureSize.medium
+
+    /// Apple TV, On now: the picture's width beside the channel list. Large
+    /// leaves the list its 620 pt column; the smaller sizes give the list the
+    /// room instead.
+    func tvOnNowPictureWidth(contentWidth: Double) -> Double {
+        switch self {
+        case .large: return max(420, contentWidth - 620 - 24)
+        case .medium: return max(420, (contentWidth * 0.46).rounded())
+        case .small: return max(360, (contentWidth * 0.30).rounded())
+        }
+    }
+
+    /// Apple TV, Guide: the picture in the stage above the grid.
+    var tvGuidePicture: CGSize {
+        switch self {
+        case .small: return CGSize(width: 284, height: 160)
+        case .medium: return CGSize(width: 512, height: 288)
+        case .large: return CGSize(width: 768, height: 432)
+        }
+    }
+
+    /// Lines of synopsis that fit beside the stage picture.
+    var tvGuideSynopsisLines: Int {
+        switch self {
+        case .small: 1
+        case .medium: 3
+        case .large: 6
+        }
+    }
+
+    /// iPad, On now: the watch panel's share of the width beside the list.
+    var tabletOnNowShare: Double {
+        switch self {
+        case .small: 0.36
+        case .medium: 0.46
+        case .large: 0.57
+        }
+    }
+
+    /// iPad, Guide: the picture's width in the stage above the grid, never
+    /// more than half the page.
+    func tabletGuidePictureWidth(contentWidth: Double) -> Double {
+        let wanted: Double
+        switch self {
+        case .small: wanted = 280
+        case .medium: wanted = 420
+        case .large: wanted = 600
+        }
+        return min(wanted, (contentWidth * 0.5).rounded())
+    }
+
+    /// iPhone has two sizes: a strip beside the title, or the full width.
+    var phoneFullWidth: Bool { self != .small }
 }
 
 struct LiveTvLineup: Decodable, Sendable {
@@ -373,22 +448,24 @@ struct LiveTvDelivery: Decodable, Sendable {
 
 /// Pure formatting of one attached delivery. Presentation size is supplied
 /// separately because AVPlayerItem does not report encoded frame dimensions.
+/// A value it has nothing to work from is nil: no row is drawn for it, and
+/// there is no placeholder word.
 struct LiveTvPictureInfo {
-    let sourceFrame: String
-    let sourceNote: String
-    let streamFrame: String
-    let streamNote: String
-    let sourcePixelAspect: String
-    let sourceDisplayAspect: String
-    let frameComparison: String
-    let reason: String
+    let sourceFrame: String?
+    let sourceNote: String?
+    let streamFrame: String?
+    let sourcePixelAspect: String?
+    let sourceDisplayAspect: String?
+    let frameComparison: String?
+    /// The server's conversion reasons, when it gave any.
+    let reason: String?
 
-    static func frame(_ width: Int?, _ height: Int?) -> String {
+    static func frame(_ width: Int?, _ height: Int?) -> String? {
         let w = width.flatMap { (1...16_384).contains($0) ? $0 : nil }
         let h = height.flatMap { (1...16_384).contains($0) ? $0 : nil }
         if let w, let h { return "\(w)×\(h)" }
         if let h { return "Height \(h)" }
-        return "Unavailable"
+        return nil
     }
 
     static func ratio(_ text: String?) -> (Int, Int)? {
@@ -405,23 +482,23 @@ struct LiveTvPictureInfo {
         return a
     }
 
-    init(delivery: LiveTvDelivery?, channel: LiveTvChannel?) {
+    init(delivery: LiveTvDelivery?, channel: LiveTvChannel?, now: Date = Date()) {
         let source = delivery?.source
-        if source != nil {
-            sourceFrame = Self.frame(source?.width, source?.height)
+        if source != nil, let frame = Self.frame(source?.width, source?.height) {
+            sourceFrame = frame
             sourceNote = "Source probe"
         } else if let observation = channel?.sourceFormat,
-                  observation.observedAt + 1_200 > Int64(Date().timeIntervalSince1970) {
-            sourceFrame = Self.frame(observation.videoWidth, observation.videoHeight)
+                  observation.observedAt + 1_200 > Int64(now.timeIntervalSince1970),
+                  let frame = Self.frame(observation.videoWidth, observation.videoHeight) {
+            sourceFrame = frame
             sourceNote = "Last observed broadcast"
         } else {
-            sourceFrame = "Unavailable"
-            sourceNote = "Unavailable"
+            sourceFrame = nil
+            sourceNote = nil
         }
-        streamFrame = Self.frame(delivery?.output.width, delivery?.output.height)
-        streamNote = delivery == nil ? "Unavailable" : "Planned output"
+        streamFrame = delivery.flatMap { Self.frame($0.output.width, $0.output.height) }
         let sar = Self.ratio(source?.sampleAspectRatio)
-        sourcePixelAspect = sar.map { "\($0.0):\($0.1)" } ?? "Unavailable"
+        sourcePixelAspect = sar.map { "\($0.0):\($0.1)" }
         if let source, let sar, let width = source.width, let height = source.height,
            (1...16_384).contains(width), (1...16_384).contains(height) {
             let (n, overflowN) = width.multipliedReportingOverflow(by: sar.0)
@@ -429,8 +506,8 @@ struct LiveTvPictureInfo {
             if !overflowN && !overflowD {
                 let divisor = Self.gcd(n, d)
                 sourceDisplayAspect = "\(n / divisor):\(d / divisor)"
-            } else { sourceDisplayAspect = "Unavailable" }
-        } else { sourceDisplayAspect = "Unavailable" }
+            } else { sourceDisplayAspect = nil }
+        } else { sourceDisplayAspect = nil }
         if let source, let delivery, let sw = source.width, let sh = source.height,
            (1...16_384).contains(sw), (1...16_384).contains(sh),
            (1...16_384).contains(delivery.output.width), (1...16_384).contains(delivery.output.height) {
@@ -439,14 +516,14 @@ struct LiveTvPictureInfo {
             else if dw <= 0 && dh <= 0 { frameComparison = "Resolution reduction planned" }
             else if dw >= 0 && dh >= 0 { frameComparison = "Larger frame dimensions planned" }
             else { frameComparison = "Frame dimensions change planned" }
-        } else { frameComparison = "Unavailable" }
+        } else { frameComparison = nil }
         var seen = Set<String>()
         let explanations = (delivery?.reasons ?? []).compactMap { item -> String? in
             guard let value = item.explanation?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
             let key = "\(item.code ?? "")\u{0}\(value)"
             return seen.insert(key).inserted ? value : nil
         }
-        reason = explanations.isEmpty ? "The server did not provide a conversion reason." : explanations.joined(separator: " · ")
+        reason = explanations.isEmpty ? nil : explanations.joined(separator: " · ")
     }
 }
 
@@ -466,6 +543,8 @@ struct LiveTvStatus: Decodable, Sendable {
     let outputHeight: Int
     let signal: LiveTvSignal?
     var delivery: LiveTvDelivery? = nil
+    /// What this Live TV session sends (docs/API.md §9.7), keyed `live_tv`.
+    var sentStream: SentStream? = nil
 }
 
 struct LiveTvSignal: Decodable, Equatable, Sendable {
@@ -790,7 +869,7 @@ final class LiveTvAPI: LiveTvRequests, @unchecked Sendable {
         self.origin = origin
         self.token = token
         let captured = Session.shared.readAfterAuthorization
-        receiptAuthorization = captured.origin == origin && captured.token == token ? captured : nil
+        receiptAuthorization = Session.shared.isSameServer(origin) && captured.token == token ? captured : nil
         func makeSession(_ timeout: TimeInterval, delegate: URLSessionTaskDelegate) -> URLSession {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = timeout
@@ -839,10 +918,19 @@ final class LiveTvAPI: LiveTvRequests, @unchecked Sendable {
         request.httpMethod = method
         request.httpBody = body
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        if authenticated, let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        if authenticated, let token, Session.shared.mayReceive(token, at: base) { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if authenticated, let receiptAuthorization { ReadAfterHTTP.bind(receiptAuthorization, to: &request) }
-        let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: session ?? control, refuseRedirects: true)
-        guard let response = response as? HTTPURLResponse else { throw LiveTvFailure(code: "owner_unavailable") }
+        // These requests keep their own transport, so they record themselves: a
+        // channel that will not start must show in a report as a refused Live
+        // TV request with the server's code, not be absent from it.
+        let signedIn = Session.shared.playbackAuthorization.generation
+        let observed = DiagnosticRequest(request, generation: receiptAuthorization?.generation == signedIn ? signedIn : nil)
+        let data: Data
+        let answer: URLResponse
+        do { (data, answer) = try await ReadAfterHTTP.shared.data(for: request, using: session ?? control, refuseRedirects: true) }
+        catch { observed.unanswered(error); throw error }
+        guard let response = answer as? HTTPURLResponse else { throw LiveTvFailure(code: "owner_unavailable") }
+        observed.answered(response.statusCode, body: data)
         guard (200..<300).contains(response.statusCode) else {
             // Snake-case aware, because a typed refusal carries more than its
             // code — the envelope's flat `owner_decided`, and the recovery

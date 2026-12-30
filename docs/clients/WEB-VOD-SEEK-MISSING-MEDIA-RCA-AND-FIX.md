@@ -63,7 +63,7 @@ position; it does not identify the old attachment's exact fragment GET.
    return a typed 503, and then enter hls.js's 1/2/4/8/8… second retry
    ladder. The ladder was sized to outlast the server's 30 s materialization
    watchdog. An admitted blocked GET can move the
-   [VOD producer](../../crates/plurxd/src/prodsched.rs) back toward a sparse
+   [VOD producer](../../crates/plurxd-base/src/prodsched.rs) back toward a sparse
    target; an idle playhead report alone does not.
 4. The actual 8 s failure path is the
    [progress watch](../../crates/plurxd/src/web/player/transport.js): while

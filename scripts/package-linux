@@ -4,18 +4,22 @@
 #   scripts/package-linux --arch amd64|arm64 --version X.Y.Z \
 #     --binary target/release/plurxd --control-dir target/release --out DIR
 #     [--desktop-binary target-desktop/release/plurx-tray]
+#     [--tailscale-dir DIR]
 #     [--packager all|deb|rpm] [--service-policy maintainer|external]
 #
 # The paired split-debug file is read from beside the binary (BINARY.dwp, which
 # the release profile's packed split-debuginfo produces). The headless server
 # and optional GUI have separate nFPM descriptions. This stages their complete
 # controller/desktop companions and derives a guarded unit from deploy/plurxd.service.
+# DIR holds the programs of scripts/tailscale-programs for this architecture.
+# Without it the server package has no sharing node of its own and shares
+# through a Tailscale installed on the host.
 # nfpm must be on PATH (the GitHub release workflow installs a pinned build).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source_root="${PLURX_PKG_SOURCE_ROOT:-$root}"
-arch= version= binary= out= control_dir= desktop_binary=
+arch= version= binary= out= control_dir= desktop_binary= tailscale_dir=
 packager_choice=all
 service_policy=maintainer
 while [ $# -gt 0 ]; do
@@ -26,6 +30,7 @@ while [ $# -gt 0 ]; do
     --out) out=${2:?}; shift ;;
     --control-dir) control_dir=${2:?}; shift ;;
     --desktop-binary) desktop_binary=${2:?}; shift ;;
+    --tailscale-dir) tailscale_dir=${2:?}; shift ;;
     --packager) packager_choice=${2:?}; shift ;;
     --service-policy) service_policy=${2:?}; shift ;;
     *) echo "package-linux: unknown argument $1" >&2; exit 2 ;;
@@ -60,6 +65,12 @@ if [ -n "$desktop_binary" ]; then
   [ -x "$desktop_binary" ] || { echo "package-linux: missing desktop executable" >&2; exit 1; }
   verify_linux_binary "$desktop_binary"
 fi
+if [ -n "$tailscale_dir" ]; then
+  for name in tailscale tailscaled; do
+    [ -x "$tailscale_dir/$name" ] || { echo "package-linux: no executable $name in $tailscale_dir" >&2; exit 1; }
+    verify_linux_binary "$tailscale_dir/$name"
+  done
+fi
 
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -69,7 +80,10 @@ install -m 0755 "$binary" "$stage/plurxd"
 install -m 0644 "$binary.dwp" "$stage/plurxd.dwp"
 # The example configuration ships from the tree the binary was built from;
 # PLURX_PKG_SOURCE_ROOT names it when that is not this checkout.
-install -m 0644 "$source_root/plurx.example.toml" "$stage/plurx.example.toml"
+example="$source_root/deploy/plurx.example.toml"
+# Trees from before the root layout cleanup keep it at the root.
+[ -f "$example" ] || example="$source_root/plurx.example.toml"
+install -m 0644 "$example" "$stage/plurx.example.toml"
 python3 "$root/scripts/stage-subtitle-translation-notice.py" "$source_root" "$stage"
 [ -n "$control_dir" ] || { echo "package-linux: --control-dir is required" >&2; exit 2; }
 for name in plurx-control plurx-install-helper plurx-update-worker plurx-service-launch plurx-recovery; do
@@ -128,11 +142,26 @@ else
   export PLURX_PKG_DEB_MEDIA_DEPENDENCY='ffmpeg (>= 7:5.1)'
 fi
 
+server_config="$root/deploy/packaging/nfpm.yaml"
+if [ -n "$tailscale_dir" ]; then
+  # Beside plurxd, which looks nowhere else: never on PATH, where it could
+  # stand in for the host's own Tailscale.
+  install -m 0755 "$tailscale_dir/tailscale" "$tailscale_dir/tailscaled" "$stage/"
+  install -m 0644 "$root/licenses/tailscale-BSD-3-Clause.txt" "$stage/"
+  grep -qx '  # @tailscale' "$server_config" || { echo "package-linux: nfpm.yaml has no place for the Tailscale programs" >&2; exit 1; }
+  awk '$0 != "  # @tailscale" { print; next }
+    { split("tailscale tailscaled", names, " ")
+      for (i = 1; i <= 2; i++) printf "  - src: ./%s\n    dst: /usr/lib/plurx/%s\n    file_info:\n      mode: 0755\n", names[i], names[i]
+      print "  - src: ./tailscale-BSD-3-Clause.txt\n    dst: /usr/share/doc/plurxd/tailscale-BSD-3-Clause.txt\n    file_info:\n      mode: 0644" }' \
+    "$server_config" > "$stage/nfpm.yaml"
+  server_config="$stage/nfpm.yaml"
+fi
+
 packagers="deb rpm"
 [ "$packager_choice" = all ] || packagers=$packager_choice
 for packager in $packagers; do
   # nfpm resolves the config's ./ sources against its working directory.
-  (cd "$stage" && nfpm package --config "$root/deploy/packaging/nfpm.yaml" \
+  (cd "$stage" && nfpm package --config "$server_config" \
     --packager "$packager" --target "$out/" >&2)
 done
 case $arch in amd64) rpm_arch=x86_64 ;; arm64) rpm_arch=aarch64 ;; esac

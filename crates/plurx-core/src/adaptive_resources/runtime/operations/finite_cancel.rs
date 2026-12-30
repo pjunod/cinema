@@ -165,7 +165,10 @@ impl NodeResourceRuntime {
             return Err(OperationError::State);
         }
         if let Some(transition) = &role.transition {
-            if !matches!(transition.effect, Effect::Arm(_) | Effect::Source(_)) {
+            let source_prefix = matches!(transition.effect, Effect::Arm(_) | Effect::Source(_));
+            #[cfg(target_os = "linux")]
+            let source_prefix = source_prefix || transition.effect == Effect::FiniteInputArm;
+            if !source_prefix {
                 return Err(OperationError::State);
             }
             // Resume only the original captured operation. Unknown remains
@@ -733,7 +736,7 @@ mod entered_prefix_tests {
 
     #[tokio::test]
     async fn software_entered_child_step_cleanup_replays_same_original_job_without_start_waiter() {
-        let root = tempfile::tempdir().expect("actual Software entered prefix fixture");
+        let root = crate::test_tempdir().expect("actual Software entered prefix fixture");
         let (runtime, mut owner, preparation, member) =
             crate::adaptive_resources::runtime::finite_vod::cleanup_tests::original_entered_prefix_fixture(root.path());
         owner

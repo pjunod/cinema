@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Curator item pipeline</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;font-family:Inter,system-ui,sans-serif;--bg:#F7F8FA;--surface:#FFFFFF;--raised:#ECEEF2;--border:#DCDFE5;--text:#1B1D23;--text2:#555A66;--text3:#656A79;--accent:#0F766E;--accent-text:#0F766E;--on-accent:#FFFFFF;--ok:#18794E;--warn:#8A5A00;--bad:#C5312A}
+.t-dark{--bg:#0E0F13;--surface:#16181D;--raised:#1F2128;--border:#2D3039;--text:#EEEFF2;--text2:#B0B3BC;--text3:#8A8E99;--accent:#3FBFB0;--accent-text:#5FD4C6;--on-accent:#0E0F13;--ok:#4CC38A;--warn:#F0B429;--bad:#F2766B}
+a{color:var(--accent-text)}a:hover{color:var(--text)}
+.nav{display:flex;align-items:center;height:36px;padding:0 12px;border-radius:8px;border:0;background:none;color:var(--text2);font:500 14px Inter,sans-serif;text-align:left}
+.nav.on{background:var(--raised);color:var(--text);font-weight:600}
+th{padding:0 16px;height:40px;text-align:left;font-size:12px;font-weight:600;color:var(--text2)}
+td{padding:0 16px;height:44px;font-size:14px;border-top:1px solid var(--border);font-variant-numeric:tabular-nums}
+.card{border:1px solid var(--border);border-radius:12px;background:var(--surface)}
+.btn{height:36px;padding:0 14px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font:500 14px Inter,sans-serif}
+.step{flex:1 1 0;min-width:0;display:flex;flex-direction:column;gap:8px}
+.dot{width:28px;height:28px;border-radius:50%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;flex:none}
+.bar{flex-grow:1;height:2px;background:var(--border)}
+.lbl{font-size:14px;font-weight:600}
+.ts{font-size:12px;color:var(--text2)}
+.h2{margin:0;font-size:16px;font-weight:600}
+.help{font-size:13px;color:var(--text2);line-height:20px}
+</style>
+</head>
+<body>
+<div class="t-light" style="min-height: 980px; background: var(--bg); color: var(--text); display: flex; flex-wrap: wrap; align-items: stretch">
+<aside style="flex: 1 1 200px; max-width: 220px; box-sizing: border-box; padding: 24px 16px; border-right: 1px solid var(--border); display: flex; flex-direction: column; gap: 20px">
+<div style="display: flex; align-items: center; gap: 10px; padding: 0 12px; font-size: 18px; font-weight: 700"><span style="width: 10px; height: 10px; border-radius: 50%; background: var(--accent)"></span>curator</div>
+<nav aria-label="Main" style="display: flex; flex-direction: column; gap: 2px">
+<button class="nav">Dashboard</button><button class="nav on">Movies</button><button class="nav">Shows</button><button class="nav">Requests</button><button class="nav">Activity</button><button class="nav">Settings</button>
+</nav>
+</aside>
+<main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 32px; display: flex; flex-direction: column; gap: 24px">
+<div style="font-size: 13px; color: var(--text2)"><a href="#" style="text-decoration: none">Movies</a> › Salt Road</div>
+<div style="display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start">
+<div aria-hidden="true" style="width: 96px; height: 144px; border-radius: 8px; background: #40382A; flex: none"></div>
+<div style="flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 10px">
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px">
+<h1 style="margin: 0; font-size: 32px; font-weight: 700; letter-spacing: -0.01em">Salt Road</h1>
+<span style="font-size: 20px; color: var(--text2)">2026</span>
+<span style="display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--accent-text); color: var(--accent-text); font-size: 13px; font-weight: 600"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l14 8-14 8z"/></svg>Downloading</span>
+</div>
+<div class="help">Profile UHD Remux · Monitored · Requested by paul</div>
+<div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px">
+<button class="btn" style="background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600">Search now</button>
+<button class="btn">Re-match</button>
+<button class="btn">Edit profile</button>
+<button class="btn" aria-label="More actions">More</button>
+</div>
+</div>
+</div>
+<section class="card" style="padding: 20px; overflow-x: auto">
+<div style="display: flex; min-width: 760px">
+<div class="step"><div style="display: flex; align-items: center; gap: 8px"><span class="dot" style="border: 2px solid var(--accent-text); color: var(--accent-text)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg></span><span class="bar" style="background: var(--accent-text)"></span></div><div class="lbl">Wanted</div><div class="ts">09:41 · from Requests</div></div>
+<div class="step"><div style="display: flex; align-items: center; gap: 8px"><span class="dot" style="border: 2px solid var(--accent-text); color: var(--accent-text)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg></span><span class="bar" style="background: var(--accent-text)"></span></div><div class="lbl">Searching</div><div class="ts">09:58 · 14 releases found</div></div>
+<div class="step"><div style="display: flex; align-items: center; gap: 8px"><span class="dot" style="border: 2px solid var(--accent-text); color: var(--accent-text)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg></span><span class="bar" style="background: var(--accent-text)"></span></div><div class="lbl">Grabbed</div><div class="ts">10:02 · best match for profile</div></div>
+<div class="step"><div style="display: flex; align-items: center; gap: 8px"><span class="dot" style="background: var(--accent); color: var(--on-accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 25%, transparent)"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 4l14 8-14 8z"/></svg></span><span class="bar"></span></div><div class="lbl" style="color: var(--accent-text)">Downloading</div><div class="ts">64% · about 9 min left</div></div>
+<div class="step"><div style="display: flex; align-items: center; gap: 8px"><span class="dot" style="border: 2px solid var(--border)"></span><span class="bar"></span></div><div class="lbl" style="color: var(--text2)">Importing</div><div class="ts">Waiting</div></div>
+<div class="step" style="flex: 0 0 110px"><div style="display: flex; align-items: center; gap: 8px"><span class="dot" style="border: 2px solid var(--border)"></span></div><div class="lbl" style="color: var(--text2)">Available</div><div class="ts">Opens in Cinema</div></div>
+</div>
+</section>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 24px">
+<section class="card" style="padding: 20px; display: flex; flex-direction: column; gap: 12px">
+<h2 class="h2">Downloading in Runner</h2>
+<div><div style="height: 8px; border-radius: 4px; background: var(--raised); overflow: hidden"><div style="width: 64%; height: 100%; background: var(--accent)"></div></div><div style="display: flex; justify-content: space-between; margin-top: 8px; font-size: 13px; color: var(--text2); font-variant-numeric: tabular-nums"><span>64% · 38.1 of 59.6 GB</span><span>18.2 MB/s · about 9 min left</span></div></div>
+<div class="help"><span style="color: var(--text); font-weight: 500">Why this release</span> Highest score for UHD Remux: 2160p, Dolby Vision, TrueHD Atmos.</div>
+<div style="display: flex; flex-wrap: wrap; gap: 8px"><a href="runner-queue-light.html" class="btn" style="display: inline-flex; align-items: center; text-decoration: none; color: var(--text)">Open in Runner</a><button class="btn">Pause</button><button class="btn" style="border-color: var(--bad); color: var(--bad)">Cancel and search again</button></div>
+</section>
+<section class="card" style="padding: 20px; display: flex; flex-direction: column; gap: 12px">
+<h2 class="h2">Match</h2>
+<div style="display: flex; gap: 14px; align-items: center"><div aria-hidden="true" style="width: 44px; height: 66px; border-radius: 6px; background: #40382A; flex: none"></div><div><div style="font-size: 14px; font-weight: 600">Salt Road (2026)</div><div class="help">Matched by title and year · 1 h 54 min</div></div></div>
+<div style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--ok)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>High confidence</div>
+<div class="help">Wrong title? Re-match shows the alternatives side by side and can be undone.</div>
+</section>
+</div>
+<section style="display: flex; flex-direction: column; gap: 12px">
+<h2 class="h2">History</h2>
+<div class="card" style="overflow-x: auto">
+<table style="width: 100%; border-collapse: collapse; min-width: 640px">
+<thead><tr><th style="width: 90px">Time</th><th style="width: 180px">Event</th><th>Detail</th></tr></thead>
+<tbody>
+<tr><td>10:02</td><td style="font-weight: 500">Sent to Runner</td><td style="color: var(--text2)">Category movies-uhd · priority normal</td></tr>
+<tr><td>10:02</td><td style="font-weight: 500">Grabbed</td><td style="color: var(--text2)">Salt.Road.2026.2160p.Remux.DV.TrueHD.Atmos · 59.6 GB</td></tr>
+<tr><td>09:58</td><td style="font-weight: 500">Search started</td><td style="color: var(--text2)">Manual · by paul</td></tr>
+<tr><td>09:41</td><td style="font-weight: 500">Added</td><td style="color: var(--text2)">From Requests · profile UHD Remux</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+</main>
+</div>
+</body>
+</html>

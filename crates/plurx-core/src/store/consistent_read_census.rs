@@ -70,8 +70,36 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Source leases check the lease shape and the contract readiness: two more.
     // M7 startup verifies committed attempt, supersession, and outcome schema shapes.
     // Offline subtitle receipt and rolling AI policy upgrades each check committed shape.
+    // Generated HDR10+ (E-3EDECE2CA6) checks its table shape and marker: two more.
     // Enhancement admin priority settles its additive table in the committed catalogue.
-    ("hiqlite.rs", 100),
+    // Exclusive adaptive trial domains verify the committed sidecar catalogue.
+    // DVR capture custody verifies its grant triggers and journal shape.
+    // Access tokens (personal access tokens, key end dates) check shape and marker: two more.
+    // Apply-path indexes check their shape and marker: two more.
+    // The terminal history sweep checks its shape and marker: two more.
+    // Command family dispatch checks its committed shape and marker: two more.
+    // DVR airing pagination checks the committed ordered index.
+    // Subtitle scheduling indexes check both committed index statements.
+    // The waiter consumer index checks its committed statement.
+    // Watch signals (binge phase 1) check their columns, objects and object-set
+    // version: three more, in the shared versioned-object-set install that
+    // binge plans (phase 2) reuse without adding a site.
+    // Authored HDR10+ (E-A5CB6B03B7) checks its shape and marker: two more.
+    // The DV active-area table checks its committed shape: one more.
+    // Speech engine receipts check their committed shape and marker: two more.
+    // Fresh index files (E-D92D1C5E0C) check their shape and marker: two more.
+    // Title logos check their shape and marker: two more.
+    // The queue maintenance indexes check their committed statements.
+    // Reader turns check their two tables and two triggers: one more.
+    // Device sign-ins check their shape and marker: two more.
+    // The nearby table of device sign-ins checks its committed shape: one more.
+    // `settings_with_prefix` lists the sharing key holder's share records,
+    // which its caller changes and removes: one more.
+    // Deleting an account reads the adaptive ledger's shape and whether the
+    // account has history in it; a refusal reads whether playback is open. The
+    // deleted account ID mark checks its shape and marker: five more.
+    // The queue upkeep command checks its committed statements: one more.
+    ("hiqlite.rs", 140),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
@@ -89,7 +117,10 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     ("hiqlite_dv_conversion.rs", 13),
     // One capture census for local finite trial admission.
     ("hiqlite_dvr.rs", 20),
-    ("hiqlite_fragment_index_cluster.rs", 35),
+    // Each settle pass asks whether a finished job or a removed node's request
+    // is owed before it replicates either update. A lagging replica could
+    // answer no and leave committed work unsettled: two reads.
+    ("hiqlite_fragment_index_cluster.rs", 37),
     ("hiqlite_import.rs", 4),
     ("hiqlite_remote.rs", 4),
     ("hiqlite_invitations.rs", 22),
@@ -101,11 +132,23 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     ("hiqlite_live_tv_resource.rs", 1),
     // #1546: the probe-only scan's removal sweep reads the files under one folder.
     // Offload: two identity lookups and one authoritative leaf-count read.
-    ("hiqlite_media.rs", 76),
+    // HDR10+ (E-3EDECE2CA6): the first-frame walk's and the generation walk's
+    // cursors, and the scan a session pins: three more.
+    // DV packet sample (E-5738724726): that walk's cursor page, one more.
+    // Authored HDR10+ (E-A5CB6B03B7): the check's candidate page: one more.
+    // Fresh index files (E-D92D1C5E0C): discovery's committed fresh list: one more.
+    // Title logos: the item page's and Home's authority fallbacks and the
+    // backfill page: three more.
+    // The audio sample-entry backfill's candidate page: one more.
+    ("hiqlite_media.rs", 86),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
     ("hiqlite_playback_handoffs.rs", 4),
+    // Device sign-in: the claim, decision and redemption verdicts and the
+    // device's own poll each read committed authority, and so does the request
+    // a picked number is checked against.
+    ("hiqlite_device_sign_ins.rs", 5),
     ("hiqlite_pretranscode.rs", 2),
     ("hiqlite_publication.rs", 7),
     ("hiqlite_reading.rs", 2),
@@ -535,6 +578,7 @@ const STORE_TRAIT_SOURCES: &[&str] = &[
     include_str!("offline_claim.rs"),
     include_str!("offline_expiry.rs"),
     include_str!("playback_handoffs.rs"),
+    include_str!("device_sign_ins.rs"),
     include_str!("remote.rs"),
     include_str!("sharing.rs"),
     include_str!("sharing_catalogue.rs"),
@@ -579,11 +623,30 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("bridge_private_lineage_inner", STARTUP),
     ("custody_retention_schema_version", STARTUP),
     ("fragment_publication_installed", STARTUP),
+    ("hdr10plus_generated_shape", STARTUP),
+    ("hdr10plus_authored_shape", STARTUP),
+    ("title_logos_shape", STARTUP),
+    ("user_identity_shape", STARTUP),
+    ("fragment_index_fresh_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),
+    ("access_tokens_schema_version", STARTUP),
+    ("analysis_history_sweep_schema_version", STARTUP),
+    ("background_job_dispatch_installed", STARTUP),
+    ("watch_signal_schema_installed", STARTUP),
+    ("binge_schema_installed", STARTUP),
+    ("apply_indexes_schema_version", STARTUP),
+    ("later_run_index_count", STARTUP),
+    ("has_dvr_recording_airing_index", STARTUP),
+    ("subtitle_translation_index_count", STARTUP),
+    ("has_waiter_consumer_index", STARTUP),
+    ("has_maintenance_indexes", STARTUP),
+    ("has_queue_upkeep", STARTUP),
+    ("reader_turn_schema", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
+    ("dv_active_area_schema", STARTUP),
     ("dv_m7_attempt_schema", STARTUP),
     ("dv_m7_outcome_schema", STARTUP),
     ("dv_m7_supersession_schema", STARTUP),
@@ -598,6 +661,8 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("offloaded_column_present", STARTUP),
     ("playback_device_caps_shape", STARTUP),
     ("playback_handoffs_schema_version", STARTUP),
+    ("device_sign_ins_schema_version", STARTUP),
+    ("device_sign_in_nearby_schema", STARTUP),
     ("playback_input_keys_shape", STARTUP),
     ("pointer_desired_revision_column_present", STARTUP),
     ("read_lineage_snapshot", STARTUP),
@@ -608,6 +673,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("seal_legacy", STARTUP),
     ("settle_migration_attempt", STARTUP),
     ("shared_caption_schema_version", STARTUP),
+    ("subtitle_engine_receipts_schema_version", STARTUP),
     ("source_arbitration_shape", STARTUP),
     ("ai_subtitle_compat_installed", STARTUP),
     ("has_offline_stored_subtitle_column", STARTUP),
@@ -615,6 +681,8 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("storage_domain_pending_schema_version", STARTUP),
     ("install_adaptive_attempt_schema", STARTUP),
     ("install_adaptive_source_scope", STARTUP),
+    ("install_adaptive_trial_domain", STARTUP),
+    ("install_dvr_capture_custody", STARTUP),
     ("install_encoded_output_publications", STARTUP),
     ("install_resource_settings_schema", STARTUP),
     (

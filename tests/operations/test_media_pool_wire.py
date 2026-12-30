@@ -1,7 +1,7 @@
 """The media-pool wire changes only with a protocol bump and a rollout note.
 
 Placement between nodes requires an exact `PROTOCOL_VERSION`
-(`crates/plurxd/src/media_pool.rs`), and most of its envelopes are
+(`crates/plurxd-media-core/src/media_pool.rs`), and most of its envelopes are
 `#[serde(deny_unknown_fields)]`. Two consequences follow, and neither is
 visible in review of a single diff:
 
@@ -53,19 +53,23 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+DAEMON_SOURCE = "crates/plurxd/src/"
+MEDIA_CORE_SOURCE = "crates/plurxd-media-core/src/"
 WIRE_FILES = (
-    "crates/plurxd/src/media_pool.rs",
-    "crates/plurxd/src/media_sessions.rs",
-    "crates/plurxd/src/transcode/session_request.rs",
+    "crates/plurxd-media-core/src/media_pool.rs",
+    "crates/plurxd-media-core/src/media_sessions.rs",
+    "crates/plurxd-media-core/src/transcode/session_request.rs",
 )
-PROTOCOL_FILE = "crates/plurxd/src/media_pool.rs"
+PROTOCOL_FILE = WIRE_FILES[0]
 OPERATIONS = ROOT / "docs" / "OPERATIONS.md"
 ROLLING_HEADING = "## Rolling upgrades"
 
@@ -400,8 +404,17 @@ class DictTree(Tree):
 class GitTree(Tree):
     """The working tree (`rev=None`) or a commit, through git."""
 
+    # POSIX classes only: Apple Git reads the GNU escapes \s and \b as the
+    # letters s and b, and then finds no declaration at all.
+    _DEFINITION_PREFIX = (
+        r"^[[:space:]]*(pub(\([^)]*\))?[[:space:]]+)?(struct|enum)[[:space:]]+"
+    )
+    _NAME_END = r"([^[:alnum:]_]|$)"
+    _RUST_PATHSPEC = "crates/*.rs"
+
     def __init__(self, rev: str | None):
         self.rev, self._read, self._find = rev, {}, {}
+        self._refs = [rev] if rev else []
 
     def read(self, path: str) -> str | None:
         if path not in self._read:
@@ -414,15 +427,57 @@ class GitTree(Tree):
 
     def find(self, name: str) -> list[str]:
         if name not in self._find:
-            pattern = rf"^\s*(pub(\([^)]*\))?\s+)?(struct|enum)\s+{name}\b"
-            args = ["grep", "-l", "-E", pattern] + ([self.rev] if self.rev else []) + ["--", "crates/*.rs"]
-            try:
-                out = _git(*args)
-            except subprocess.CalledProcessError:
-                out = ""
-            prefix = f"{self.rev}:" if self.rev else ""
-            self._find[name] = sorted(line[len(prefix):] for line in out.splitlines() if line)
+            definitions = self._declaration_paths
+            if definitions is None:
+                pathspec = [self._RUST_PATHSPEC]
+            else:
+                pathspec = [f":(literal){os.fsdecode(path)}" for path in sorted(definitions.get(name, ()))]
+            if not pathspec:
+                self._find[name] = []
+            else:
+                # Keep the exact search on matching files so Git still controls
+                # pathname quoting and other file-list output behavior.
+                pattern = f"{self._DEFINITION_PREFIX}{name}{self._NAME_END}"
+                try:
+                    out = _git("grep", "-l", "-E", pattern, *self._refs, "--", *pathspec)
+                except subprocess.CalledProcessError:
+                    out = ""
+                prefix = f"{self.rev}:" if self.rev else ""
+                self._find[name] = sorted(line[len(prefix):] for line in out.splitlines() if line)
         return self._find[name]
+
+    @cached_property
+    def _declaration_paths(self) -> dict[str, set[bytes]] | None:
+        # Scan all tracked Rust files once. Git prints raw path bytes through
+        # NUL and the matching declaration through LF, in that order. POSIX
+        # takes the longest match, so each one ends with the whole name.
+        pattern = f"{self._DEFINITION_PREFIX}[A-Z][A-Za-z0-9_]*"
+        result = subprocess.run(
+            ["git", "grep", "--no-color", "--no-line-number", "--no-column",
+             "--text", "-z", "-o", "-E", pattern, *self._refs, "--", self._RUST_PATHSPEC],
+            cwd=ROOT, capture_output=True,
+        )
+        if result.returncode not in (0, 1):
+            return None
+
+        prefix = os.fsencode(f"{self.rev}:") if self.rev else b""
+        definitions: dict[str, set[bytes]] = {}
+        start = 0
+        while start < len(result.stdout):
+            end_path = result.stdout.find(b"\0", start)
+            end_declaration = result.stdout.find(b"\n", end_path + 1)
+            if end_path == -1 or end_declaration == -1:
+                return None
+            path = result.stdout[start:end_path]
+            if not path.startswith(prefix):
+                return None
+            declaration = result.stdout[end_path + 1:end_declaration]
+            name = re.search(rb"[A-Z][A-Za-z0-9_]*$", declaration)
+            if name is None:
+                return None
+            definitions.setdefault(name[0].decode("ascii"), set()).add(path[len(prefix):])
+            start = end_declaration + 1
+        return definitions
 
 
 #: The working tree, shared so its reads and searches are cached once.
@@ -513,12 +568,27 @@ def resolve(tree: Tree, path: str, written: str) -> list[str]:
     return own or found
 
 
+def _before_media_core(path: str) -> str:
+    return path.replace(MEDIA_CORE_SOURCE, DAEMON_SOURCE, 1) if path.startswith(MEDIA_CORE_SOURCE) else path
+
+
+def _wire_root(tree: Tree, path: str) -> str:
+    if tree.read(path) is not None:
+        return path
+    return _before_media_core(path)
+
+
+def _protocol_at(tree: Tree) -> int | None:
+    return protocol_version(tree.read(_wire_root(tree, PROTOCOL_FILE)) or "")
+
+
 def collect_wire(tree: Tree, roots: tuple[str, ...] = WIRE_FILES) -> dict[str, dict[str, Envelope]]:
     """The root envelopes of `roots`, and every in-repo type their fields name,
     followed to a fixpoint, keyed by defining file then type name."""
     wire: dict[str, dict[str, Envelope]] = {}
     queue: list[tuple[str, Envelope]] = []
-    for path in roots:
+    for root in roots:
+        path = _wire_root(tree, root)
         source = tree.read(path)
         if source is None:
             continue
@@ -579,7 +649,7 @@ def wire_findings(
     needs_bump: list[str] = []
     for path, head_envelopes in head.items():
         for key, now in head_envelopes.items():
-            before = base.get(path, {}).get(key)
+            before = base.get(path, base.get(_before_media_core(path), {})).get(key)
             if before is None:
                 continue
             if before.shape != now.shape:
@@ -773,6 +843,125 @@ class BaseResolutionTests(unittest.TestCase):
             self.assertEqual(resolve_base(), self.shared)
         with mock.patch.dict(os.environ, {"PLURX_VALIDATION_BASE": ""}):
             self.assertEqual(resolve_base(), self.shared)
+
+    def test_index_matches_per_name_git_search(self):
+        nested = self.repo / "crates/example/src"
+        nested.mkdir(parents=True)
+        first = nested / "a file.rs"
+        first.write_text("pub(crate) struct Tagged<T> {}\npub enum Tagged {}\n")
+        (nested / "b.rs").write_text("  pub(super) enum Tagged {}\nstruct TaggedExtra {}\n")
+        (nested / "line\nbreak\rand[glob].rs").write_text("struct OddPath {}\n")
+        if sys.platform.startswith("linux"):
+            with open(os.fsencode(nested) + b"/raw-\xff.rs", "wb") as file:
+                file.write(b"struct OddPath {}\n")
+        # A NUL makes Git treat the file as binary; it must stay in the index.
+        (nested / "binary.rs").write_bytes(b"struct Tagged {}\n\0\n")
+        (nested / "notes.txt").write_text("struct Tagged {}\n")
+        (self.repo / "outside.rs").write_text("struct Tagged {}\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "declaration search fixture")
+        revision = self.git("rev-parse", "HEAD")
+        first.write_text("struct WorktreeOnly {}\n")
+        (nested / "untracked.rs").write_text("struct Tagged {}\nstruct WorktreeOnly {}\n")
+        self.git("config", "grep.lineNumber", "true")
+        self.git("config", "grep.column", "true")
+
+        run = subprocess.run
+        searches = []
+
+        def record_search(args, **kwargs):
+            searches.append(args)
+            return run(args, **kwargs)
+
+        with mock.patch.object(subprocess, "run", side_effect=record_search):
+            for rev in (None, revision):
+                tree = GitTree(rev)
+                for name in ("Tagged", "TaggedExtra", "WorktreeOnly", "OddPath", "Missing"):
+                    with self.subTest(revision=rev, name=name):
+                        pattern = f"{GitTree._DEFINITION_PREFIX}{name}{GitTree._NAME_END}"
+                        refs = [rev] if rev else []
+                        try:
+                            expected = _git("grep", "-l", "-E", pattern, *refs, "--", "crates/*.rs")
+                        except subprocess.CalledProcessError as err:
+                            self.assertEqual(err.returncode, 1)
+                            expected = ""
+                        prefix = f"{rev}:" if rev else ""
+                        paths = sorted(path[len(prefix):] for path in expected.splitlines())
+                        self.assertEqual(tree.find(name), paths)
+                self.assertIn("crates/example/src/b.rs", tree.find("Tagged"))
+                self.assertIn("crates/example/src/binary.rs", tree.find("Tagged"))
+                self.assertTrue(tree.find("OddPath"))
+                self.assertEqual(tree.find("Missing"), [])
+
+        self.assertEqual(sum("-o" in args for args in searches), 2)
+        self.assertEqual(sum("crates/*.rs" not in args for args in searches), 7)
+
+    def test_failed_index_reuses_the_original_search(self):
+        failures = (
+            subprocess.CompletedProcess([], 2),
+            subprocess.CompletedProcess([], 0, b"crates/example/src/lib.rs\0struct \n"),
+        )
+        for result in failures:
+            with (
+                self.subTest(result=result),
+                mock.patch.object(subprocess, "run", return_value=result) as index,
+                mock.patch(__name__ + "._git", return_value="crates/example/src/lib.rs\n") as search,
+            ):
+                tree = GitTree(None)
+                self.assertEqual(tree.find("Example"), ["crates/example/src/lib.rs"])
+                self.assertEqual(tree.find("Example"), ["crates/example/src/lib.rs"])
+                index.assert_called_once()
+                self.assertEqual(search.call_args.args[-2:], ("--", "crates/*.rs"))
+                search.assert_called_once()
+
+    def test_type_searches_use_portable_patterns(self):
+        source = self.repo / "crates/example/src"
+        source.mkdir(parents=True)
+        fixtures = {
+            "plain.rs": "struct Foo;\n",
+            "end_of_line.rs": "pub struct Foo\nwhere\n    u8: Copy,\n{\n}\n",
+            "generic.rs": "\tpub(in crate::a)\tenum  Foo<T> { A(T) }\n",
+            "longer.rs": "struct FooBar;\nstruct Foo_;\nstruct Foo2;\n",
+            "use.rs": "// struct Foo\nfn f(_: Foo) {}\n",
+            # What the GNU escapes match when they are read as letters.
+            "letters.rs": "structsFoob\n",
+        }
+        for name, text in fixtures.items():
+            (source / name).write_text(text)
+        self.git("add", ".")
+
+        run = subprocess.run
+        patterns = []
+
+        def record_pattern(args, **kwargs):
+            patterns.append(args[args.index("-E") + 1])
+            return run(args, **kwargs)
+
+        declared = [f"crates/example/src/{name}" for name in ("end_of_line.rs", "generic.rs", "plain.rs")]
+        with mock.patch.object(subprocess, "run", side_effect=record_pattern):
+            self.assertEqual(GitTree(None).find("Foo"), declared)
+            # The search that runs when the index is unavailable finds the same.
+            unindexed = GitTree(None)
+            unindexed._declaration_paths = None
+            self.assertEqual(unindexed.find("Foo"), declared)
+        # GNU Git accepts the escapes, so on Linux only this check refuses them.
+        self.assertEqual(len(patterns), 3)
+        for pattern in patterns:
+            self.assertNotRegex(pattern, r"\\[A-Za-z<>]")
+
+    def test_index_round_trips_raw_git_path_bytes(self):
+        path = b"crates/example/bad\npath\r\xff[glob].rs"
+        output = b"HEAD:" + path + b"\0pub(crate) struct Example\n"
+        quoted = r'"HEAD:crates/example/bad\npath\r\377[glob].rs"'
+        with (
+            mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)),
+            mock.patch(__name__ + "._git", return_value=quoted + "\n") as search,
+        ):
+            tree = GitTree("HEAD")
+            self.assertEqual(tree.find("Missing"), [])
+            search.assert_not_called()
+            self.assertEqual(tree.find("Example"), [quoted[len("HEAD:"):]])
+            self.assertEqual(os.fsencode(search.call_args.args[-1]), b":(literal)" + path)
 
 
 class RuleTests(unittest.TestCase):
@@ -970,6 +1159,37 @@ class EnumAndFollowingTests(unittest.TestCase):
 class TreeTests(unittest.TestCase):
     """The rules on the real envelopes, against the merge base."""
 
+    def test_relocated_wire_still_checks_the_old_envelope(self):
+        original = """pub const PROTOCOL_VERSION: i64 = 23;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    count: u32,
+}
+"""
+        # Pin both ends independently. Using _before_media_core to construct
+        # the fixture lets a broken mapping agree with its own test data.
+        roots = ("media_pool.rs", "media_sessions.rs", "transcode/session_request.rs")
+        old = {f"crates/plurxd/src/{name}": original for name in roots}
+        moved = {f"crates/plurxd-media-core/src/{name}": original for name in roots}
+        legacy = DictTree(old)
+        base = collect_wire(legacy)
+        self.assertEqual(set(base), set(old))
+        current = DictTree(moved)
+        head = collect_wire(current)
+        self.assertEqual(set(head), set(moved))
+        self.assertEqual(wire_findings(base, head, _protocol_at(legacy), _protocol_at(current), ""), [])
+        for path in moved:
+            with self.subTest(path=path):
+                changed = DictTree({**moved, path: original.replace("count: u32,", "count: u64,")})
+                findings = wire_findings(
+                    base, collect_wire(changed),
+                    _protocol_at(legacy), _protocol_at(changed), "",
+                )
+                self.assertEqual(len(findings), 1)
+                self.assertIn("base 23, head 23", findings[0])
+                self.assertIn(f"{path}::Request (strict)", findings[0])
+
     def test_the_real_envelopes_parse(self):
         source = (ROOT / PROTOCOL_FILE).read_text(encoding="utf-8")
         envelopes = parse_envelopes(source)
@@ -985,7 +1205,7 @@ class TreeTests(unittest.TestCase):
         pool = (ROOT / PROTOCOL_FILE).read_text(encoding="utf-8")
         sessions = (ROOT / WIRE_FILES[1]).read_text(encoding="utf-8")
         version = protocol_version(pool)
-        anchor = "pub(crate) struct MediaNodeSnapshot {\n"
+        anchor = "pub struct MediaNodeSnapshot {\n"
         self.assertIn(anchor, pool)
 
         def check(pool_head: str, sessions_head: str, head_version=version, notes=""):
@@ -1001,7 +1221,7 @@ class TreeTests(unittest.TestCase):
         self.assertTrue(any("MediaNodeSnapshot.scratch" in f for f in check(bare, sessions)))
         defaulted = pool.replace(anchor, anchor + "    #[serde(default)]\n    pub scratch: bool,\n", 1)
         self.assertEqual(check(defaulted, sessions), [])
-        response = "pub(crate) struct RemoteStartResponse {\n"
+        response = "pub struct RemoteStartResponse {\n"
         strict = sessions.replace(response, response + "    pub scratch: bool,\n", 1)
         self.assertTrue(any("RemoteStartResponse (strict)" in f for f in check(pool, strict)))
         note = f"## Rolling upgrades\n- 2026-11-07: protocol {version + 1} adds scratch.\n"
@@ -1054,10 +1274,10 @@ class TreeTests(unittest.TestCase):
         findings = wire_findings(
             collect_wire(base_tree),
             collect_wire(head_tree),
-            protocol_version(base_tree.read(PROTOCOL_FILE) or ""),
-            protocol_version(head_tree.read(PROTOCOL_FILE) or ""),
+            _protocol_at(base_tree),
+            _protocol_at(head_tree),
             rollout_notes(OPERATIONS.read_text(encoding="utf-8")),
-            target_protocol=protocol_version(GitTree(target_ref()).read(PROTOCOL_FILE) or ""),
+            target_protocol=_protocol_at(GitTree(target_ref())),
         )
         self.assertEqual(findings, [], "\n".join(findings))
 

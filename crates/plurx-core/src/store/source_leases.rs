@@ -268,10 +268,67 @@ macro_rules! expanded_lease_translation_authority {
 pub(crate) const AI_AUTHORITY_MIGRATION: &str = lease_translation_authority!(current);
 pub(crate) const EXPANDED_AI_AUTHORITY_MIGRATION: &str =
     expanded_lease_translation_authority!(current);
+/// Per-job required resources: replaces only `background_job_required_resources`
+/// with a projection keyed on the job row, on either lease generation. A
+/// correlated `required.job_id = job.id` then searches one job instead of
+/// rebuilding the compound view for every job (`source_job_resources.sql`).
+pub(crate) const JOB_RESOURCES_MIGRATION: &str = include_str!("source_job_resources.sql");
+const JOB_RESOURCES_VIEW: &str = "background_job_required_resources";
+
+/// (predecessor, per-job) canonical text of the required-resources view.
+static JOB_RESOURCES_TEXT: LazyLock<(String, String)> = LazyLock::new(|| {
+    let predecessor = GENERATIONS
+        .expanded
+        .iter()
+        .find(|(name, _)| name == JOB_RESOURCES_VIEW)
+        .map(|(_, sql)| canonical(sql))
+        .expect("expanded required-resources view");
+    let db = rusqlite::Connection::open_in_memory().expect("per-job view fixture");
+    let create = statements(JOB_RESOURCES_MIGRATION)
+        .into_iter()
+        .find(|sql| sql.contains("CREATE VIEW"))
+        .expect("per-job view statement");
+    db.execute_batch(&create).expect("per-job view");
+    let per_job = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name=?1",
+            [JOB_RESOURCES_VIEW],
+            |row| row.get::<_, String>(0),
+        )
+        .expect("per-job view text");
+    (predecessor, canonical(&per_job))
+});
+
+/// `installed` with a per-job required-resources view read as its
+/// predecessor, and whether it was per-job. The overlay changes no other
+/// object, so every generation check applies unchanged to the rest.
+fn without_job_resources(installed: &[(String, String)]) -> (Vec<(String, String)>, bool) {
+    let (predecessor, per_job) = &*JOB_RESOURCES_TEXT;
+    let mut found = false;
+    let rows = installed
+        .iter()
+        .map(|(name, sql)| {
+            if name == JOB_RESOURCES_VIEW && canonical(sql) == *per_job {
+                found = true;
+                (name.clone(), predecessor.clone())
+            } else {
+                (name.clone(), sql.clone())
+            }
+        })
+        .collect();
+    (rows, found)
+}
+
+/// Whether an exact source lease generation carries the per-job view.
+pub(crate) fn job_resources_installed(installed: &[(String, String)]) -> Result<bool, StoreError> {
+    Ok(classify(installed)?.is_some_and(|(_, _, per_job)| per_job))
+}
+
 /// SQLite schema version before the expand and after it.
 pub(crate) const PRE_LEASE_VERSION: usize = 139;
 pub(crate) const EXPANDED_VERSION: usize = 140;
 /// The SQLite schema that first carries `source_leases` (import plans).
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = EXPANDED_VERSION as i64;
 
 /// How long past its expiry a lease still holds capacity: absorbs a renewal
@@ -374,6 +431,7 @@ const REWRITTEN_OBJECTS: &[&str] = &[
     "source_io_occupancy",
 ];
 
+#[cfg(feature = "hiqlite-store")]
 pub(crate) fn shape_sql() -> String {
     format!(
         "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL
@@ -403,11 +461,41 @@ fn shape(catalogue: &[(String, String)]) -> Vec<(String, String)> {
 fn canonical(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
-static EXPANDED_CATALOGUE: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
-    super::sqlite::catalogue_through(EXPANDED_VERSION).expect("expanded catalogue")
-});
-static CONTRACTED_CATALOGUE: LazyLock<Vec<(String, String)>> =
-    LazyLock::new(|| contracted_catalogue().expect("contracted catalogue"));
+/// The shapes the lease migrations left behind, read off one scratch
+/// database as it passes each version. Replaying the schema history is most
+/// of what opening a store costs, so nothing here replays it a second time.
+pub(crate) struct Generations {
+    #[cfg(any(test, feature = "hiqlite-store"))]
+    pub(crate) custody_retention: Vec<(String, String)>,
+    #[cfg(any(test, feature = "hiqlite-store"))]
+    pub(crate) storage_domain_pending: Vec<(String, String)>,
+    expanded: Vec<(String, String)>,
+    contracted: Vec<(String, String)>,
+}
+pub(crate) static GENERATIONS: LazyLock<Generations> =
+    LazyLock::new(|| Generations::replay().expect("source lease generations"));
+
+impl Generations {
+    fn replay() -> Result<Self, StoreError> {
+        let conn = super::sqlite::SqliteStore::open_migrated_through(PRE_LEASE_VERSION)?;
+        #[cfg(any(test, feature = "hiqlite-store"))]
+        let custody_retention = super::custody_retention::rows(&conn)?;
+        #[cfg(any(test, feature = "hiqlite-store"))]
+        let storage_domain_pending = super::storage_domain_pending::rows(&conn)?;
+        super::sqlite::SqliteStore::migrate_scratch(&conn, PRE_LEASE_VERSION, EXPANDED_VERSION)?;
+        let expanded = super::sqlite::catalogue(&conn)?;
+        conn.execute_batch(CONTRACT)?;
+        let contracted = super::sqlite::catalogue(&conn)?;
+        Ok(Self {
+            #[cfg(any(test, feature = "hiqlite-store"))]
+            custody_retention,
+            #[cfg(any(test, feature = "hiqlite-store"))]
+            storage_domain_pending,
+            expanded,
+            contracted,
+        })
+    }
+}
 
 const AUTHORITY_OBJECTS: &[&str] = &[
     "dispatch_turn_contenders",
@@ -445,9 +533,9 @@ fn with_ai_authority(catalogue: &[(String, String)], migration: &str) -> Vec<(St
 }
 
 static EXPANDED_AI_CATALOGUE: LazyLock<Vec<(String, String)>> =
-    LazyLock::new(|| with_ai_authority(&EXPANDED_CATALOGUE, EXPANDED_AI_AUTHORITY_MIGRATION));
+    LazyLock::new(|| with_ai_authority(&GENERATIONS.expanded, EXPANDED_AI_AUTHORITY_MIGRATION));
 static CONTRACTED_AI_CATALOGUE: LazyLock<Vec<(String, String)>> =
-    LazyLock::new(|| with_ai_authority(&CONTRACTED_CATALOGUE, AI_AUTHORITY_MIGRATION));
+    LazyLock::new(|| with_ai_authority(&GENERATIONS.contracted, AI_AUTHORITY_MIGRATION));
 
 /// Whether `installed` is another extension's objects as this binary
 /// installs them (`own`), or as the source-lease expand or contract left
@@ -456,6 +544,7 @@ pub(crate) fn accepts_extension_shape(
     installed: &[(String, String)],
     own: &[(String, String)],
 ) -> bool {
+    let (installed, _) = without_job_resources(installed);
     let canonical_rows = |rows: &[(String, String)]| {
         let mut rows = rows
             .iter()
@@ -464,7 +553,7 @@ pub(crate) fn accepts_extension_shape(
         rows.sort();
         rows
     };
-    let installed = canonical_rows(installed);
+    let installed = canonical_rows(&installed);
     let variant = |catalogue: &[(String, String)]| {
         canonical_rows(
             &catalogue
@@ -475,24 +564,23 @@ pub(crate) fn accepts_extension_shape(
         )
     };
     installed == canonical_rows(own)
-        || installed == variant(&EXPANDED_CATALOGUE)
-        || installed == variant(&CONTRACTED_CATALOGUE)
+        || installed == variant(&GENERATIONS.expanded)
+        || installed == variant(&GENERATIONS.contracted)
         || installed == variant(&EXPANDED_AI_CATALOGUE)
         || installed == variant(&CONTRACTED_AI_CATALOGUE)
 }
 
-static EXPANDED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
-    shape(&super::sqlite::catalogue_through(EXPANDED_VERSION).expect("expanded catalogue"))
-});
+static EXPANDED: LazyLock<Vec<(String, String)>> = LazyLock::new(|| shape(&GENERATIONS.expanded));
 static CONTRACTED: LazyLock<Vec<(String, String)>> =
-    LazyLock::new(|| shape(&contracted_catalogue().expect("contracted catalogue")));
+    LazyLock::new(|| shape(&GENERATIONS.contracted));
 static EXPANDED_AI: LazyLock<Vec<(String, String)>> =
     LazyLock::new(|| shape(&EXPANDED_AI_CATALOGUE));
 static CONTRACTED_AI: LazyLock<Vec<(String, String)>> =
     LazyLock::new(|| shape(&CONTRACTED_AI_CATALOGUE));
 
 /// The expanded catalogue with the contract applied.
-pub(crate) fn contracted_catalogue() -> Result<Vec<(String, String)>, StoreError> {
+#[cfg(test)]
+fn contracted_catalogue() -> Result<Vec<(String, String)>, StoreError> {
     let conn = super::sqlite::SqliteStore::open_migrated_through(EXPANDED_VERSION)?;
     conn.execute_batch(CONTRACT)?;
     super::sqlite::catalogue(&conn)
@@ -502,29 +590,31 @@ pub(crate) fn contracted_catalogue() -> Result<Vec<(String, String)>, StoreError
 /// contracted. An installed generation requires the exact objects written by
 /// its migration, including the views and triggers borrowed from earlier steps.
 pub(crate) fn version(installed: &[(String, String)]) -> Result<Option<i64>, StoreError> {
-    Ok(classify(installed)?.map(|(generation, _)| generation))
+    Ok(classify(installed)?.map(|(generation, _, _)| generation))
 }
 
 /// Whether the exact installed source lease generation uses AI subtitle authority.
 pub(crate) fn ai_authority_installed(installed: &[(String, String)]) -> Result<bool, StoreError> {
-    Ok(classify(installed)?.is_some_and(|(_, ai_authority)| ai_authority))
+    Ok(classify(installed)?.is_some_and(|(_, ai_authority, _)| ai_authority))
 }
 
-fn classify(installed: &[(String, String)]) -> Result<Option<(i64, bool)>, StoreError> {
-    let installed = shape(installed);
+/// (generation, AI authority, per-job required resources) of an exact layout.
+fn classify(installed: &[(String, String)]) -> Result<Option<(i64, bool, bool)>, StoreError> {
+    let (installed, per_job) = without_job_resources(installed);
+    let installed = shape(&installed);
     if !installed
         .iter()
         .any(|(name, _)| name.starts_with("source_lease"))
     {
         Ok(None)
     } else if installed == *EXPANDED {
-        Ok(Some((2, false)))
+        Ok(Some((2, false, per_job)))
     } else if installed == *CONTRACTED {
-        Ok(Some((3, false)))
+        Ok(Some((3, false, per_job)))
     } else if installed == *EXPANDED_AI {
-        Ok(Some((2, true)))
+        Ok(Some((2, true, per_job)))
     } else if installed == *CONTRACTED_AI {
-        Ok(Some((3, true)))
+        Ok(Some((3, true, per_job)))
     } else {
         Err(StoreError::Migration(
             "source lease schema partial or incompatible".into(),
@@ -545,7 +635,15 @@ pub(crate) fn install_for_fixture(conn: &rusqlite::Connection) {
         .expect("fixture catalogue")
             > 0
     };
+    // A migrated catalogue can hold the leases and stop before the turns.
+    let install_turns = || {
+        if !present("reader_turn_wants") {
+            conn.execute_batch(super::reader_turns::SCHEMA)
+                .expect("fixture reader turns");
+        }
+    };
     if present("source_leases") {
+        install_turns();
         return;
     }
     if !present("dispatch_turn_ready") {
@@ -570,6 +668,7 @@ pub(crate) fn install_for_fixture(conn: &rusqlite::Connection) {
         .expect("fixture root resume");
     conn.execute_batch(legacy_root_admission!(published))
         .expect("fixture legacy root admission");
+    install_turns();
     if !retention {
         conn.execute_batch(
             "DROP TRIGGER background_job_enqueue_command; DROP TRIGGER background_job_maintenance_command;",
@@ -581,6 +680,43 @@ pub(crate) fn install_for_fixture(conn: &rusqlite::Connection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_replay_reads_every_generation_as_its_own_replay_would() {
+        use super::super::{custody_retention, sqlite::SqliteStore, storage_domain_pending};
+        let before = SqliteStore::scratch_replays();
+        LazyLock::force(&EXPANDED);
+        LazyLock::force(&CONTRACTED);
+        LazyLock::force(&EXPANDED_AI);
+        LazyLock::force(&CONTRACTED_AI);
+        LazyLock::force(&JOB_RESOURCES_TEXT);
+        custody_retention::version(&GENERATIONS.custody_retention).expect("custody retention");
+        storage_domain_pending::version(&GENERATIONS.storage_domain_pending)
+            .expect("storage domain pending");
+        // None when another test of this process forced them first.
+        assert!(
+            SqliteStore::scratch_replays() - before <= 1,
+            "every oracle must come from one replay of the schema history"
+        );
+
+        let pre = SqliteStore::open_migrated_through(PRE_LEASE_VERSION).expect("pre-lease");
+        assert_eq!(
+            GENERATIONS.custody_retention,
+            custody_retention::rows(&pre).expect("custody retention rows")
+        );
+        assert_eq!(
+            GENERATIONS.storage_domain_pending,
+            storage_domain_pending::rows(&pre).expect("storage domain rows")
+        );
+        assert_eq!(
+            GENERATIONS.expanded,
+            super::super::sqlite::catalogue_through(EXPANDED_VERSION).expect("expanded")
+        );
+        assert_eq!(
+            GENERATIONS.contracted,
+            contracted_catalogue().expect("contracted")
+        );
+    }
 
     #[test]
     fn the_sqlite_migrations_are_the_expand_then_the_contract() {

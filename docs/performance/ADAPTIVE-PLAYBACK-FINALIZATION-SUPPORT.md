@@ -34,8 +34,10 @@ Production playback has no installed support hold and keeps its prior policy.
    refreshes capacity first. Installation then checks the original epoch,
    owner and ledger identity, a nonfuture `Some(observed_at)` no older than one
    second, and sufficient Known RAM. An unchanged capacity epoch is not a
-   freshness witness. The producer's serialized-cold Unknown-RAM exception
-   does not apply; support creation refuses `InsufficientEvidence` instead.
+   freshness witness. The producer's serialized-cold exception for RAM that
+   cannot be read does not apply; support creation refuses
+   `InsufficientEvidence` instead. (A node with no memory limit is not this
+   case: it publishes its physical RAM as Known.)
 3. **Commit census and accounting together.** Lock order is census → runtime
    support slot → ledger. All identity, arithmetic, capacity, duplicate, trial,
    drain, native-overage and fixed-slot checks precede insertion or allocation.

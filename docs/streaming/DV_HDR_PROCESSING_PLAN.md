@@ -53,7 +53,7 @@ are three separate capabilities; proving one does not prove the others.
 ## 2. What changes from the current code
 
 The existing [converter](../../crates/plurx-core/src/transcode/dvconvert.rs)
-and [fMP4 adapter](../../crates/plurxd/src/dvpipe.rs) rewrite RPUs while copying
+and [fMP4 adapter](../../crates/plurxd-base/src/dvpipe.rs) rewrite RPUs while copying
 compressed base picture bytes. This is not a quality re-encode. The vendored
 `ConversionMode::To81` removes residual dependence and FEL mapping as needed;
 it cannot recover enhancement-layer picture data.

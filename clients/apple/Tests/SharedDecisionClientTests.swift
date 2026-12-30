@@ -32,6 +32,19 @@ final class SharedDecisionClientTests: XCTestCase {
         XCTAssertEqual(wire["hls_hevc_sample_entries"] as? [String], [])
     }
 
+    func testHlsHevcProbeChecksPlaylistAndFragmentedMp4Separately() {
+        let playlist = "application/vnd.apple.mpegurl"
+        let mp4 = "video/mp4; codecs=\"hvc1."
+
+        XCTAssertEqual(Caps.hlsHevcSampleEntries { type in
+            type == playlist || type.hasPrefix(mp4)
+        }, ["hvc1"])
+        XCTAssertEqual(Caps.hlsHevcSampleEntries { $0.hasPrefix(mp4) }, [])
+        XCTAssertEqual(Caps.hlsHevcSampleEntries { type in
+            type == playlist || (type.hasPrefix(mp4) && !type.contains("2.4.L153"))
+        }, [])
+    }
+
     private let ref = SharedPlaybackReference(importId: "11111111-1111-4111-8111-111111111111", serverId: "22222222-2222-4222-8222-222222222222", catalogueEpoch: "33333333-3333-4333-8333-333333333333", libraryId: "9007199254740993", itemId: "9223372036854775807")
     private var base: String { "/api/v1/shared/imports/\(ref.importId)/files/" + String(repeating: "L", count: 236) }
     private var configuration: URLSessionConfiguration { let value = URLSessionConfiguration.ephemeral; value.protocolClasses = [DecisionHTTP.self]; return value }
@@ -57,6 +70,34 @@ final class SharedDecisionClientTests: XCTestCase {
         var result = Data(), buffer = [UInt8](repeating: 0, count: 4096)
         while true { let count = stream.read(&buffer, maxLength: buffer.count); if count == 0 { break }; guard count > 0 else { throw APIError.badURL }; result.append(contentsOf: buffer.prefix(count)) }
         return result
+    }
+    func testRefusedSharedDecisionIsRecordedWithItsTypedCode() async throws {
+        let shared = try await context()
+        let document = Caps.capsDocument(hevc: true, av1: false, displayHDR: false, dolbyVision: false)
+        DecisionHTTP.answer = { ($0.url!, 409, [:], Data(#"{"code":"hevc_configuration_unverified","message":"CANARY_TITLE"}"#.utf8)) }
+        do {
+            _ = try await SharedDecisionClient(testConfiguration: configuration).decisionForTest(context: shared, caps: document)
+            XCTFail("the decision was refused")
+        } catch { XCTAssertEqual((error as? APIError)?.refusalCode, "hevc_configuration_unverified") }
+        let facts = try XCTUnwrap(DiagnosticRecorder.shared.freeze().events.last { $0.domain == "network" }).facts
+        XCTAssertEqual(facts["route"], .text("playback")); XCTAssertEqual(facts["status"], .number(409))
+        XCTAssertEqual(facts["code"], .text("hevc_configuration_unverified"))
+    }
+    /// The record is of the answer, not of the error it became: an answer this
+    /// client cannot use is not a network failure, and a code counts without a
+    /// message.
+    func testSharedStartRecordsTheAnswerItself() async throws {
+        let shared = try await context(), client = try SharedDecisionClient(testConfiguration: configuration)
+        let request = CreateSessionRequest(playbackId: "shared", requestId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", caps: Caps.snapshot(displayPeak: .auto).document)
+        let listed = #"{"code":"media_session_overloaded","message":"CANARY_TITLE"}"#
+        for (status, body, code) in [(503, listed, "media_session_overloaded"), (503, #"{"code":"media_session_overloaded"}"#, "media_session_overloaded"),
+                                     (401, listed, "untyped"), (200, "", nil)] as [(Int, String, String?)] {
+            DecisionHTTP.answer = { ($0.url!, status, [:], Data(body.utf8)) }
+            do { _ = try await client.start(context: shared, request: request); XCTFail("no usable start") } catch {}
+            let facts = try XCTUnwrap(DiagnosticRecorder.shared.freeze().events.last { $0.domain == "network" }).facts
+            XCTAssertEqual(facts["route"], .text("playback")); XCTAssertEqual(facts["method"], .text("POST"))
+            XCTAssertEqual(facts["status"], .number(UInt64(status))); XCTAssertEqual(facts["code"], code.map { .text($0) }); XCTAssertNil(facts["failure"])
+        }
     }
     func testActualV2BuilderExactSourceStringsAndTypedNegotiation() async throws {
         for file in ["0", "9007199254740993", "9223372036854775807"] {

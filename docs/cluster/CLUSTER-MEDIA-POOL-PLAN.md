@@ -932,6 +932,7 @@ scheduler ticks produce one scan/provider pass.
 | Full, refresh, startup, manual, and targeted scans | `scan:library:<id>` | Item, file, metadata, root reconciliation, and completion stamps are fenced |
 | Scheduled and manual probe repair | `repair:probe` | Every repaired file upsert is fenced |
 | Artwork retry and manual artwork refresh | `provider:artwork` | Provider metadata is fenced; downloaded/generated image bytes stay local |
+| Title logos | `provider:title-logos` | Each row is fenced to the TMDB id it was asked for; image bytes stay local |
 | Genre backfill | `provider:genres` | Item patches, cursor, and disarm stamp are fenced |
 | Pre-transcode candidate pass | `candidate:pretranscode` | Candidate claim/touch/complete/forget and generation paths are fenced now; P3 replaces the singleton executor with per-worker queue fences |
 
@@ -1250,6 +1251,11 @@ named physical-device corpus and the eighty-session Raft budget remain
 unmeasured here; both need hardware this milestone did not run on. And
 `local_active_sessions` counts transcode and remux sessions only, so it is a
 drain signal for those and not for direct play.
+
+**Follow-up:** the Settings surface this section did not deliver is specified in
+[CLUSTER-FEATURE-VISIBILITY.md](CLUSTER-FEATURE-VISIBILITY.md): a cluster feature
+registry, per-node outcome counters, `GET /api/v1/cluster/features`, activity
+roles and an admission-capacity card.
 
 ## 9. Failure behavior — degraded must remain correct
 

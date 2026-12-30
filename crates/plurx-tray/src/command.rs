@@ -97,15 +97,17 @@ impl Command {
 
     /// Wall-clock bound for one invocation. Stop/restart wait for the daemon's
     /// committed drain and clean-exit receipt (and possibly a polkit dialog);
-    /// prepare downloads and verifies a release; apply only hands off to the
-    /// detached worker.
+    /// a restart then follows the new server for as long as the controller
+    /// does, ten minutes when it is slow to start; prepare downloads and
+    /// verifies a release; apply only hands off to the detached worker.
     pub fn timeout_secs(&self) -> u64 {
         match self {
             Self::Status | Self::StartupGet | Self::UpdatesStatus(_) | Self::Logs(_) => 15,
             Self::StartupSetTray(_) => 15,
             Self::StartupSetServer(_) | Self::UpdatesCancel(_) => 120,
             Self::Start | Self::UpdatesCheck | Self::UpdatesApply(_) => 180,
-            Self::Stop | Self::Restart => 360,
+            Self::Stop => 360,
+            Self::Restart => 990,
             Self::UpdatesPrepare(_) => 900,
         }
     }

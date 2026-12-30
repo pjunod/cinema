@@ -16,6 +16,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 import urllib.parse
@@ -30,6 +31,7 @@ def load_archive_owner():
     path = Path(__file__).with_name('prepare-linux-dolby-sdk')
     loader = importlib.machinery.SourceFileLoader('sealed_archive_owner', str(path))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 

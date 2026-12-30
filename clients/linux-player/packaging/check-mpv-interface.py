@@ -56,6 +56,14 @@ def main():
             assert any(event.get("event") == "property-change" for event in player.events())
             player.command("del", "user-data/osc/film")
             assert player.get("user-data/osc/film") is None
+            # Informational, never a failure: without it the player explains
+            # that a direct play cannot offer the title's own HDR10+.
+            try:
+                player.command("vf", "add", "@plurx-hdr-base:format:dolbyvision=no")
+                player.command("vf", "remove", "@plurx-hdr-base")
+                print("INFO: format filter drops Dolby Vision: direct HDR10+ (authored) available")
+            except Exception as error:  # MpvError: the build lacks the suboption.
+                print(f"INFO: direct HDR10+ (authored) unavailable on this renderer: {error}")
         finally:
             player.quit()
         log = (root / "mpv.log").read_text()

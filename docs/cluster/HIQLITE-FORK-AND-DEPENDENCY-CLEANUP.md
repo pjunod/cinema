@@ -1,6 +1,6 @@
 # The hiqlite fork and what it drags in — decide the ownership, then cut the graph
 
-**Status:** implementation in progress (M1-M3 merged, M4 merged as far as candle allows; M0 measured and M5 (d) in [#558](http://forge.lan:3000/noirr/plurx/pulls/558), M5 (b)-(c) declined on M0's numbers); M6 two accepted mechanisms, fourteen generic rows pending as of 2026-11-19 · **Executes:** §4.3 / F-sc-11 / F-hist-12 /
+**Status:** implementation in progress (M1-M3 merged, M4 merged as far as candle allows; M0 measured and M5 (d) in [#558](http://forge.lan:3000/noirr/plurx/pulls/558), M5 (b)-(c) declined on M0's numbers); M6 two accepted mechanisms, sixteen generic rows pending as of 2026-12-27 · **Executes:** §4.3 / F-sc-11 / F-hist-12 /
 F-build-ops-codehealth-5, -6, -7 from
 [ARCHITECTURE-REVIEW-2026-09-20.md](../reviews/ARCHITECTURE-REVIEW-2026-09-20.md)
 · **Written:** 2026-09-20 against `main` @ `0f02b7ea`
@@ -58,7 +58,7 @@ compiles, stop and flag it — each is refused in §4, with its reason.
    ownership the finding actually asks for.
 5. **`cluster-wal-check` already runs on PRs.** F-build-ops-codehealth-5
    asks to "run `cluster-wal-check` + `cluster-store-check` on a schedule".
-   [ci.yml:818-835](../../.github/workflows/ci.yml) runs
+   [ci.yml:818-835](../../.forgejo/workflows/ci.yml) runs
    `make cluster-wal-check` whenever the scope selector says
    `cluster_auth == 'true'`, and `vendor/hiqlite/**` is in `cluster.auth`'s
    path list ([points.toml:490-493](../../validation/points.toml)). The
@@ -291,7 +291,7 @@ tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 ```
 
 One consumer:
-[crates/plurxd/src/library_search/semantic.rs](../../crates/plurxd/src/library_search/semantic.rs),
+[crates/plurxd-app/src/library_search/semantic.rs](../../crates/plurxd-app/src/library_search/semantic.rs),
 423 lines. Subtree: 13 `gemm*` crates, `pulp`, `rayon`/`rayon-core`, `half`,
 `safetensors`, `onig` + `onig_sys` (a C build in `cargo check` too),
 `esaxx-rs`, `spm_precompiled`, `fancy-regex 0.18`. Nothing in the workspace
@@ -307,7 +307,7 @@ The lanes that would and would not compile a non-default feature:
 
 | Lane | Command | Compiles `plurxd` default features? |
 |---|---|---|
-| main fast lane, Rust gate ([main-fast-lane.yml:127-130](../../.github/workflows/main-fast-lane.yml)) | `make effort-rust-check` → `cargo check --workspace --locked --all-targets`, then `make hiqlite-vendor-clippy` | yes |
+| main fast lane, Rust gate ([main-fast-lane.yml:127-130](../../.forgejo/workflows/main-fast-lane.yml)) | `make effort-rust-check` → `cargo check --workspace --locked --all-targets`, then `make hiqlite-vendor-clippy` | yes |
 | `make unit` ([Makefile:44-46](../../Makefile)) | `cargo test --workspace --exclude plurx-cluster-check --no-fail-fast` | yes |
 | Docker ([Dockerfile:21](../../Dockerfile)) | `cargo build --locked --release -p plurxd` | yes |
 | vendor clippy ([Makefile:156-159](../../Makefile)) | `cargo clippy --manifest-path vendor/hiqlite/Cargo.toml --lib --no-default-features --features auto-heal,cache,macros,sqlite` | n/a — and note it enables `cache`, which production does not |
@@ -584,7 +584,7 @@ and none of those consults tokenizers' `SysRegex` — only `Split`,
 `ByteLevel` and `Replace` do — so the backend cannot reach an id for any
 input. Standalone builds of tokenizers 0.22.2 with each backend encode the
 fixture corpus to byte-identical ids; that comparison is committed as
-[`spikes/tokenizer-backends`](../../spikes/tokenizer-backends/Cargo.toml) and
+[`tests/workspaces/tokenizer-backends`](../../tests/workspaces/tokenizer-backends/Cargo.toml) and
 runs as `make tokenizer-backends` (§5.5).
 
 **(b) The feature.** `semantic-search = ["dep:candle-core", "dep:candle-nn",
@@ -609,7 +609,7 @@ stays a runtime setting, unchanged.
 - `Dockerfile:21` becomes `cargo build --locked --release -p plurxd
   --features semantic-search`.
 - The main fast lane's Rust gate
-  ([main-fast-lane.yml:127-130](../../.github/workflows/main-fast-lane.yml))
+  ([main-fast-lane.yml:127-130](../../.forgejo/workflows/main-fast-lane.yml))
   gains a second step: `cargo check --locked -p plurxd --features
   semantic-search`. Required, not optional — this is correction 17 and it is
   non-negotiable.
@@ -660,7 +660,7 @@ So `onig` stays until a candle release stops forcing `tokenizers/onig`
 on `plan/K-08-3-lean-probe`, which made the four inference crates optional
 behind a non-default `semantic-search` feature; the branch was deleted after
 the run and nothing from it is merged. To re-measure (for example after a
-candle upgrade), dispatch `.github/workflows/k08-build-measure.yml` on any
+candle upgrade), dispatch `.forgejo/workflows/k08-build-measure.yml` on any
 branch; it measures both sides whenever plurxd has that feature.
 
 **(d) The rayon pool, bounded without touching the global one.** The review
@@ -687,7 +687,7 @@ internal `par_iter` runs on this pool and the global pool is never built.
 `rayon` becomes a direct dependency of `plurxd`, gated by the same feature.
 
 **As built (2026-09-26, [#558](http://forge.lan:3000/noirr/plurx/pulls/558)).** `on_embed_pool` in
-[semantic.rs](../../crates/plurxd/src/library_search/semantic.rs) wraps the
+[semantic.rs](../../crates/plurxd-app/src/library_search/semantic.rs) wraps the
 whole of `Encoder::embed` (tokenize and forward). Two things were checked in
 candle 0.11.0's source first. Its CPU matmul passes gemm
 `Parallelism::Rayon(get_num_threads())`, and gemm-common runs those tasks as
@@ -811,7 +811,7 @@ runner's identity, and the M5 decision in §3.7(c) cites it.
 
 **As measured (2026-09-26, [#558](http://forge.lan:3000/noirr/plurx/pulls/558)).** Taken on the fast Rust gate's own
 runner class and container rather than by the prompt below, through the
-dispatch-only [`k08-build-measure.yml`](../../.github/workflows/k08-build-measure.yml)
+dispatch-only [`k08-build-measure.yml`](../../.forgejo/workflows/k08-build-measure.yml)
 running [`scripts/k08-build-measure`](../../scripts/k08-build-measure).
 Runner: `gha-media1-general-01`…`04` are four runners on one host, `media1`
 (`nproc` 16), with labels `self-hosted, Linux, X64, lab, general, high-cpu`
@@ -950,7 +950,7 @@ that proves it still handshakes.
 
 §3.7(a)'s benchmark only. No manifest change yet.
 
-Acceptance: `cargo test -p plurxd library_search::semantic::tokenizer_backends_agree
+Acceptance: `cargo test -p plurxd-app --lib library_search::semantic::tests::tokenizer_backends_agree
 -- --ignored` compares `onig` and `fancy-regex` token ids over the fixture
 corpus and prints the corpus size; the PR body records pass or the first
 divergence. On divergence, M5 drops (a) and says so.
@@ -965,7 +965,7 @@ met by two parts instead:
   `Replace` component, the only users of the regex backend) plus an `onig`
   regression pin against `testdata/tokenizer_corpus.ids`.
 - `make tokenizer-backends PLURX_TEST_MINILM_DIR=<dir>` is the comparison.
-  [`spikes/tokenizer-backends`](../../spikes/tokenizer-backends/Cargo.toml) is
+  [`tests/workspaces/tokenizer-backends`](../../tests/workspaces/tokenizer-backends/Cargo.toml) is
   a separate workspace that depends only on `tokenizers` =0.22.2, with its
   lock aligned to the root lock except for `fancy-regex` 0.14.0. The target
   builds it once per backend. Both builds encode the same corpus the plurxd
@@ -1190,8 +1190,14 @@ from 2026-11-18 are generic row 34. They stop the SQL writer even if the WAL
 shutdown fails, return errors when the writer has stopped and remove failed
 snapshot images and journals. The 2026-11-17 listener fix is row 35. It retains
 caller-owned listeners through startup without releasing and rebinding their
-reserved addresses. Both are pending M6. The ledgers now contain
+reserved addresses. Both are pending M6. The ledgers then contained
 sixteen generic rows, with fourteen pending and two accepted.
+
+**Rows 41 and 43 added, 2026-12-27.** The ledgers now contain
+eighteen generic rows, with sixteen pending and two accepted. Hiqlite 41 keeps the old leader's client
+stream until it has answered what it accepted, instead of failing those
+requests when another one is forwarded. Hiqlite 43 holds a committed entry that
+a node's own storage refuses, instead of recording it as applied.
 
 [Upstream PR 374](https://github.com/sebadob/hiqlite/pull/374) merged on
 2026-10-05 as
@@ -1345,7 +1351,7 @@ trailers `Agent-Model:` / `Agent-Session:` on every commit of the branch.
 | 2026-09-24 | claude-opus-5-5 | https://claude.ai/code/session_01AZemhL7Y1nXGWxUGRC2tkK | M5 | [#503](http://forge.lan:3000/noirr/plurx/pulls/503) | needs: M0. (a) cannot land (see M4); onig leaves only with (b). (b), (c) and (d) wait on M0's cost numbers per §3.7(c); no speculative feature, gate or setting was added. |
 | 2026-09-24 | claude-opus-5-5 | https://claude.ai/code/session_01AZemhL7Y1nXGWxUGRC2tkK | M0 | [#503](http://forge.lan:3000/noirr/plurx/pulls/503) | needs: the §5.1 GPT prompt run on a fast-lane runner (`gha-media1-general-01`…`04`, labels `self-hosted, Linux, X64, lab, general, high-cpu`) at the PR head; the lab3 build host is not that runner and was under load from concurrent builds. M5 cites the numbers. |
 | 2026-09-24 | claude-opus-5-5 | https://claude.ai/code/session_01AZemhL7Y1nXGWxUGRC2tkK | M6 | [#503](http://forge.lan:3000/noirr/plurx/pulls/503) | unchanged: needs public upstream issues/PRs for the generic rows (owner). Patch 20 is `plurx policy` and has no upstream row. |
-| 2026-09-25 | claude-opus-5-5 | https://claude.ai/code/session_01AZemhL7Y1nXGWxUGRC2tkK | review ([comment 4628](http://forge.lan:3000/noirr/plurx/pulls/503#issuecomment-4628)) | [#503](http://forge.lan:3000/noirr/plurx/pulls/503) | Three P2 findings, all taken. (1) The M4 two-backend run had used an uncommitted scratch crate, and the in-tree test's doc comment claimed a comparison it cannot make. The harness is now `spikes/tokenizer-backends` + `make tokenizer-backends` (§5.5 "As built"), and the programmatic inputs moved to a file both include. It reproduced the result: onig and fancy-regex identical over 143 inputs / 2094 ids, no `onig_sys` in the fancy-regex graph; one changed recorded id makes it exit non-zero. (2) THIRD-PARTY-NOTICES §4 summary and crate counts recomputed from `cargo metadata` (496 after merging main), and the `deny.toml` aws-lc comment rewritten. `LicenseNoticesCase` now holds the summary and every stated count to the full list. (3) `vendor/hiqlite/PLURX-PATCH.md`'s removal rule now separates the eight upstream-retirable rows from the twelve `plurx policy` rows, which only an owner decision retires. `test_the_removal_condition_can_be_met` pins it. The ARCHITECTURE §9 risk row's stale "Sixteen" count was corrected with it. |
+| 2026-09-25 | claude-opus-5-5 | https://claude.ai/code/session_01AZemhL7Y1nXGWxUGRC2tkK | review ([comment 4628](http://forge.lan:3000/noirr/plurx/pulls/503#issuecomment-4628)) | [#503](http://forge.lan:3000/noirr/plurx/pulls/503) | Three P2 findings, all taken. (1) The M4 two-backend run had used an uncommitted scratch crate, and the in-tree test's doc comment claimed a comparison it cannot make. The harness is now `tests/workspaces/tokenizer-backends` + `make tokenizer-backends` (§5.5 "As built"), and the programmatic inputs moved to a file both include. It reproduced the result: onig and fancy-regex identical over 143 inputs / 2094 ids, no `onig_sys` in the fancy-regex graph; one changed recorded id makes it exit non-zero. (2) THIRD-PARTY-NOTICES §4 summary and crate counts recomputed from `cargo metadata` (496 after merging main), and the `deny.toml` aws-lc comment rewritten. `LicenseNoticesCase` now holds the summary and every stated count to the full list. (3) `vendor/hiqlite/PLURX-PATCH.md`'s removal rule now separates the eight upstream-retirable rows from the twelve `plurx policy` rows, which only an owner decision retires. `test_the_removal_condition_can_be_met` pins it. The ARCHITECTURE §9 risk row's stale "Sixteen" count was corrected with it. |
 | 2026-09-26 | claude-opus-5-5 | https://claude.ai/code/session_01AZemhL7Y1nXGWxUGRC2tkK | claim | [#558](http://forge.lan:3000/noirr/plurx/pulls/558) | Third pass claimed from `abb6fe647` on `plan/K-08-3` for M0 and M5 (b)-(d). |
 | 2026-09-26 | claude-opus-5-5 | https://claude.ai/code/session_01AZemhL7Y1nXGWxUGRC2tkK | M0 · runs [3272](http://forge.lan:3000/noirr/plurx/actions/runs/3272), [3278](http://forge.lan:3000/noirr/plurx/actions/runs/3278) | [#558](http://forge.lan:3000/noirr/plurx/pulls/558) | Measured on `gha-media1-general` (host `media1`, 16 CPUs, shared with concurrent fast-lane runs) by the dispatch-only `k08-build-measure.yml`, which has no push, pull_request or schedule trigger and is not a required check. Shipped: 43 duplicate rows, cold workspace check 110.7 s / 102.6 s, warm 0.9 s / 0.2 s, plurxd check 82.4 s / 103.1 s, 836M; `CARGO_BUILD_JOBS=1` 318.4 s. The candle/tokenizers subtree is 8.7% of summed unit time and off the critical path. Table in §5.1. |
 | 2026-09-26 | claude-opus-5-5 | https://claude.ai/code/session_01AZemhL7Y1nXGWxUGRC2tkK | M5 (d) · `65334fed8` | [#558](http://forge.lan:3000/noirr/plurx/pulls/558) | `on_embed_pool`: inference runs on two named `plurx-embed` threads through `install`; the global pool is never built. `inference_runs_on_its_own_bounded_pool` passes, and fails with the pool bypassed (`current_num_threads()` is not 2). `embed_thread_scaling`: 45.5 / 37.0 / 34.8 / 34.7 / 36.1 ms per text at 1 / 2 / 4 / 8 / 16 threads. `rg build_global crates/` is empty. Fleet check: the (d) GPT prompt in §5.6. |

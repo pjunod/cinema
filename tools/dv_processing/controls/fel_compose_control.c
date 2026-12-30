@@ -3,7 +3,8 @@
 // capture and writes the composed 4:2:0 picture exactly as
 // diagnostics/fel_quality/fel_reference_compose does: 16-bit little-endian
 // planes holding hdr_bit_depth codes. run_fel_compose_parity.py compares the
-// two outputs code for code.
+// two outputs code for code. The picture is composed twice, as the helper
+// would and with the fragment passes alone, and any difference fails.
 //
 // Usage: fel_compose_control PARAMS BL.yuv EL.yuv FRAME WIDTH HEIGHT
 //                            EL_WIDTH EL_HEIGHT OUT.raw [interleaved]
@@ -121,10 +122,7 @@ int main(int argc, char **argv) {
   for (int i = 0; i < timing && !why; i++)
     why = fel_compose_render(log, gpu, &p, &bll, &ell, w, h, ew, eh, &luma, &chroma);
   if (timing > 0) {
-    pl_gpu_finish(gpu);
-    for (int k = 0; k < 4; k++)
-      for (uint64_t ns; (ns = pl_timer_query(gpu, fel_compose_gpu.timer[k])); )
-        fel_compose_gpu.timing_ns[k] += ns;
+    fel_compose_timing_drain(gpu);
     printf("{\"kind\":\"fel_compose_timing\",\"frames\":%d,\"v_luma_us\":%.1f,\"v_chroma_us\":%.1f,"
            "\"luma_us\":%.1f,\"chroma_us\":%.1f}\n", timing,
            fel_compose_gpu.timing_ns[0] / 1e3 / timing, fel_compose_gpu.timing_ns[1] / 1e3 / timing,
@@ -138,6 +136,16 @@ int main(int argc, char **argv) {
   if (!pl_tex_download(gpu, pl_tex_transfer_params(.tex = luma, .ptr = y)) ||
       !pl_tex_download(gpu, pl_tex_transfer_params(.tex = chroma, .ptr = cbcr)))
     fail("composed plane download (host-readable UNORM16 R/RG)");
+  uint16_t *fy = malloc(ny * 2), *fcbcr = malloc(nc * 4);
+  if (!fy || !fcbcr) fail("out of memory");
+  fel_compose_gpu.fragment_only = true;
+  why = fel_compose_render(log, gpu, &p, &bll, &ell, w, h, ew, eh, &luma, &chroma);
+  if (why) fail(why);
+  if (!pl_tex_download(gpu, pl_tex_transfer_params(.tex = luma, .ptr = fy)) ||
+      !pl_tex_download(gpu, pl_tex_transfer_params(.tex = chroma, .ptr = fcbcr)))
+    fail("fragment plane download (host-readable UNORM16 R/RG)");
+  if (log_errors) fail("libplacebo reported errors while composing");
+  if (memcmp(y, fy, ny * 2) || memcmp(cbcr, fcbcr, nc * 4)) fail("the fragment passes composed another picture");
   int shift = 16 - p.hdr_bit_depth;
   for (size_t i = 0; i < ny; i++) out[i] = y[i] >> shift;
   for (size_t i = 0; i < nc; i++) {
@@ -156,6 +164,6 @@ int main(int argc, char **argv) {
   }
   pl_vulkan_destroy(&vk);
   pl_log_destroy(&log);
-  free(bl); free(el); free(y); free(cbcr); free(out);
+  free(bl); free(el); free(y); free(cbcr); free(fy); free(fcbcr); free(out);
   return 0;
 }

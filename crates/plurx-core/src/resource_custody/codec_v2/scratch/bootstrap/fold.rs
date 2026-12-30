@@ -79,9 +79,39 @@ impl BootstrapFold {
     pub(crate) fn files(&self) -> &[FileObservedV1] {
         &self.output.files
     }
+    /// The one armed operation, if any, whose outcome is not recorded.
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::resource_custody) fn pending_io(&self) -> Option<PendingIo> {
+        let directory = self
+            .pending
+            .clone()
+            .map(|(io_id, operation)| PendingIo::Directory(io_id, operation));
+        directory.or_else(|| {
+            let (io_id, operation) = self.output.pending()?.clone();
+            Some(PendingIo::Output(io_id, operation))
+        })
+    }
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::resource_custody) fn readers(&self) -> &[ReaderLeaseV1] {
+        self.output.readers()
+    }
     pub(crate) fn has_reader_for_file(&self, file_id: Id) -> bool {
         self.output.has_reader_for_file(file_id)
     }
+    pub(in crate::resource_custody) fn pending_read_for_extinction(&self) -> Option<Id> {
+        if self.bootstrap.phase != BootstrapPhase::SinkReady
+            || self.output.state.lifecycle != ScratchLifecycleV1::Open
+            || self.pending.is_some()
+            || self.bootstrap.current.is_some()
+            || self.bootstrap.possible_child.is_some()
+            || self.possible_copy.is_some()
+            || !self.uncertain_copies.is_empty()
+        {
+            return None;
+        }
+        self.output.pending_read_with_only_reader_copies()
+    }
+
     pub(crate) fn frozen_snapshot(
         &self,
         plan: &ScratchPlanV3,
@@ -295,6 +325,7 @@ impl BootstrapFold {
                 }
                 return self.output.admits_slot(operation_id, event);
             }
+            AssetEventV3::RollingCopyReadersExtinctV1 { .. } => false,
         };
         if admitted {
             Ok(())
@@ -352,6 +383,21 @@ impl BootstrapFold {
                 }
                 self.observe(plan, operation_id, *io_id, &operation, result)?;
                 self.pending = None;
+            }
+            AssetEventV3::RollingCopyReadersExtinctV1 {
+                owner_id,
+                witness_owner_id,
+                closing_owner_id,
+                pending_read_id,
+            } => {
+                if *owner_id != plan.filesystem_domain.daemon_owner_id
+                    || owner_id == witness_owner_id
+                    || owner_id == closing_owner_id
+                    || self.pending_read_for_extinction() != Some(*pending_read_id)
+                {
+                    return Err(codec::invalid());
+                }
+                self.output.close_extinct_reader_domain(*pending_read_id)?;
             }
             AssetEventV3::OutputV2 { event } => {
                 // Fence records all already-possible native effects, even while

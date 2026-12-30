@@ -1,27 +1,30 @@
 //! The finite native backend uses the existing durable root and writer graph.
 use super::*;
 use crate::adaptive_resources::runtime::finite_native::NativeFactoryRef;
-use crate::adaptive_resources::runtime::finite_vod::SoftwareAvcCommand;
 use crate::cluster::clock::ContinuousDeadline;
 use crate::process::contained_launch::{
-    FiniteNativeAllowance, FiniteNativeProfile, LaunchFailure, LaunchRefusal,
+    FiniteNativeAllowance, FiniteNativeCommand, FiniteNativeProfile, LaunchFailure, LaunchRefusal,
 };
 use crate::process::containment::{NativeDomainCreateFailure, NativeDomainLimits};
 use std::os::fd::RawFd;
 
 pub(in crate::adaptive_resources) struct NativeRootEntry<'a> {
     pub factory: &'a NativeFactoryRef,
-    pub command: &'a SoftwareAvcCommand,
+    pub command: FiniteNativeCommand<'a>,
     pub descriptors: &'a [(RawFd, i32)],
     pub allowance: FiniteNativeAllowance,
     pub limits: NativeDomainLimits,
     pub deadline: Instant,
     pub continuous: Option<&'a ContinuousDeadline>,
+    /// The daemon's PID namespace as its journal owner records it.
+    pub pid_namespace: Option<&'a str>,
 }
 
 #[cfg(all(test, feature = "fixtures", target_arch = "x86_64"))]
 tokio::task_local! {
     pub(crate) static REFUSE_AFTER_NATIVE_SETUP: ();
+    /// A child that this daemon may not trace. Set once a launch asked for it.
+    pub(crate) static HIDE_CHILD_PID_NAMESPACE: std::sync::Arc<std::sync::atomic::AtomicBool>;
 }
 
 impl NativeRootEntry<'_> {
@@ -35,6 +38,18 @@ impl NativeRootEntry<'_> {
             Ok(())
         }
     }
+}
+
+/// `None` if the kernel does not show it to this daemon.
+fn child_pid_namespace(pid: u32) -> Option<String> {
+    #[cfg(all(test, feature = "fixtures", target_arch = "x86_64"))]
+    if HIDE_CHILD_PID_NAMESPACE
+        .try_with(|asked| asked.store(true, std::sync::atomic::Ordering::Relaxed))
+        .is_ok()
+    {
+        return None;
+    }
+    crate::resource_custody::recovery::pid_namespace_token(pid)
 }
 
 pub(super) struct NativeSetup {
@@ -200,7 +215,7 @@ fn check_kernel_task_capacity(
     if original.resources.processes != 1
         || state
             .capacity_observed_at
-            .is_none_or(|at| at.elapsed() > super::super::finalization_support::FRESH_FOR)
+            .is_none_or(|at| state.evidence_age(at) > super::super::finalization_support::FRESH_FOR)
         || !matches!(state.cap.kernel_tasks, Metric::Known(tasks) if tasks >= required_tasks)
         || !matches!(state.cap.memory_bytes, Metric::Known(bytes) if bytes >= state.used.peak_memory_bytes)
         || !matches!(state.cap.handles, Metric::Known(handles) if handles >= state.used.handles)
@@ -228,7 +243,10 @@ fn enter_original_root(
         .native_setup
         .as_mut()
         .expect("registered original native setup");
-    request.factory.verify_finite_limits(request.limits)?;
+    // Every failure before domain creation can close the original profile
+    // without inventing a process observation.
+    setup.refusal = Some(PrecloneRefusal::ProfileOnly);
+    request.factory.verify_finite_limits()?;
     if let Err(error) = request.check_cutoff() {
         setup.refusal = Some(PrecloneRefusal::ProfileOnly);
         return Err(error);
@@ -244,8 +262,12 @@ fn enter_original_root(
         setup.refusal = Some(PrecloneRefusal::ProfileOnly);
         return Err(error);
     }
-    request.factory.verify_finite_limits(request.limits)?;
-    let domain = match request.factory.root()?.create_domain(request.limits) {
+    request.factory.verify_finite_limits()?;
+    let factory_root = request.factory.root()?;
+    // From domain creation on, only an explicit refusal below may prove the
+    // setup closed; an unwind here must leave the reservation held.
+    setup.refusal = None;
+    let domain = match factory_root.create_domain(request.limits) {
         Ok(domain) => domain,
         Err(failure) => {
             setup.refusal = Some(PrecloneRefusal::Factory(failure));
@@ -288,6 +310,7 @@ fn enter_original_root(
             return Err(error);
         }
     };
+    setup.refusal = None;
     // The original domain/pidfd/pipes are in the graph before either the
     // registration duplication or a consuming Tokio conversion can fail.
     let mut root = retain_root(
@@ -307,10 +330,27 @@ fn enter_original_root(
     root.control = job.registered_control();
     owned.job = Some(job);
     owned.child.install_native_pipes()?;
+    if crate::resource_custody::outside_pid_namespace(
+        request.pid_namespace,
+        child_pid_namespace(pid).as_deref(),
+    ) {
+        return Err(io::Error::other(
+            "original native root is not in the PID namespace of its daemon",
+        ));
+    }
     Ok(root)
 }
 
 impl SealedPhysicalGraph {
+    /// Whether the graph retains a root cloned before its role entry failed,
+    /// and refused-root cleanup has fully reaped it. Its absence can never be
+    /// proven, so the caller may stop retrying; before the reap completes it
+    /// must keep retrying so the kill, wait and object close finish.
+    pub(in crate::adaptive_resources) async fn retains_reaped_process_root(&self) -> bool {
+        let members = self.custody.members.lock().await;
+        !members.roots.is_empty() && members.refused_root_reaped
+    }
+
     pub(in crate::adaptive_resources) async fn reap_refused_finite_native_root(
         &self,
     ) -> io::Result<bool> {
@@ -359,6 +399,9 @@ fn cleanup_partial(members: &mut Members) -> io::Result<()> {
         }
     }
     setup.profile.close_original_objects()?;
+    if !members.roots.is_empty() {
+        members.refused_root_reaped = true;
+    }
     Ok(())
 }
 

@@ -269,6 +269,8 @@ final class SharedArtworkImageState: ObservableObject {
         if let observer { Session.shared.removeAuthorizationObserver(observer) }
         observer = nil; storedImage = nil; subject = nil
     }
+    /// Only a few pictures are read at once; the rest wait their turn instead
+    /// of staying blank.
     func load(_ subject: SharedArtworkSubject?, backdrop: Bool) async {
         stop()
         guard let subject, let descriptor = try? subject.descriptor(backdrop: backdrop) else { return }
@@ -286,7 +288,18 @@ final class SharedArtworkImageState: ObservableObject {
             return
         }
         let work = Task.detached(priority: .utility) {
-            let bytes = try await subject.read(descriptor)
+            var bytes: SharedArtworkBytes?
+            var busy = 0
+            while bytes == nil {
+                do { bytes = try await subject.read(descriptor) }
+                catch SharedArtworkError.capacity { try await Task.sleep(for: .milliseconds(150)) }
+                // The sharing server was in use; it says to ask again.
+                catch APIError.http(429) where busy < 3 {
+                    busy += 1
+                    try await Task.sleep(for: .seconds(1))
+                }
+            }
+            guard let bytes else { throw CancellationError() }
             try Task.checkCancellation(); try subject.requireCurrent()
             let image = try sharedArtworkThumbnail(bytes, maximum: backdrop ? 780 : 300)
             try Task.checkCancellation(); try subject.requireCurrent(); return (image, bytes.cacheKey)
@@ -309,15 +322,19 @@ final class SharedArtworkImageState: ObservableObject {
 struct SharedArtworkImage: View {
     let subject: SharedArtworkSubject?
     var backdrop = false
+    /// A backdrop fits its frame unless the frame is a card that must be filled.
+    var fill = false
     @StateObject private var state = SharedArtworkImageState()
-    private var identity: String {
+    private var identity: String { Self.identity(subject, backdrop: backdrop) }
+    /// Changes when the picture to read does.
+    static func identity(_ subject: SharedArtworkSubject?, backdrop: Bool) -> String {
         let descriptor = try? subject?.descriptor(backdrop: backdrop)
         return [subject?.key, descriptor?.url, descriptor?.posterRevision].compactMap { $0 }.joined(separator: "|")
     }
     var body: some View {
         Group {
-            if let image = state.image { Image(uiImage: image).resizable().aspectRatio(contentMode: backdrop ? .fit : .fill) }
-            else { Image(systemName: backdrop ? "photo" : "film").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
+            if let image = state.image { Image(uiImage: image).resizable().aspectRatio(contentMode: backdrop && !fill ? .fit : .fill) }
+            else { Image(systemName: backdrop ? "photo" : "film").foregroundStyle(Palette.muted).frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
         .clipped().accessibilityHidden(true)
         .task(id: identity) { await state.load(subject, backdrop: backdrop) }

@@ -1,6 +1,6 @@
 use super::hiqlite::{database_error, HiqliteAuthStore};
 use crate::error::StoreError;
-use crate::live_tv_resource::{Backend, Snapshot, Statement, Value, SNAPSHOT_SQL};
+use crate::live_tv_resource::{snapshot_sql, Backend, LedgerSnapshot, Statement, Value};
 use async_trait::async_trait;
 use hiqlite::{macros::params, Row};
 
@@ -16,15 +16,18 @@ impl From<&mut Row<'_>> for Payload {
 }
 #[async_trait]
 impl Backend for HiqliteAuthStore {
-    async fn read_ledger(&self, user_id: i64, key: &str, now: i64) -> Result<Snapshot, StoreError> {
+    async fn read_ledger(
+        &self,
+        user_id: i64,
+        key: &str,
+        now: i64,
+        check_trial: bool,
+    ) -> Result<LedgerSnapshot, StoreError> {
+        let sql = snapshot_sql(check_trial);
         let rows = self
             .client()
             // authority: admission and lease transitions must use the committed ledger revision.
-            .query_consistent_map::<Payload, _>(
-                "read_ledger",
-                SNAPSHOT_SQL,
-                params!(user_id, key, now),
-            )
+            .query_consistent_map::<Payload, _>("read_ledger", sql, params!(user_id, key, now))
             .await?;
         let payload = rows
             .first()

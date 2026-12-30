@@ -76,6 +76,7 @@ enum FiniteTerminal {
 fn incomplete_summary(outcome: FiniteWriterOutcome) -> FiniteWriterCompletion {
     FiniteWriterCompletion {
         outcome,
+        indexed_output: None,
         produced_through: None,
         completed_output: false,
         diagnostic_bytes: 0,

@@ -16,6 +16,7 @@ import contextlib
 import http.server
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,7 +24,7 @@ import threading
 import unittest
 from unittest import mock
 
-from validation import landing
+from validation import history, landing
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).resolve().parent / "land-fixtures"
@@ -37,6 +38,27 @@ RAFT_TESTS = (
     "client_reset_during_lease_is_closed_not_reused",
     "parked_connection_whose_socket_ends_exits_and_is_not_leased",
 )
+
+
+REPO_CATALOG = """version = 1
+
+[settings]
+profiles = ["commit"]
+always_checks = ["baseline"]
+
+[[checks]]
+id = "baseline"
+title = "Baseline"
+command = "true"
+profiles = ["commit"]
+
+[[points]]
+id = "everything"
+title = "Everything"
+contract = "The fixture works."
+paths = ["**"]
+checks = ["baseline"]
+"""
 
 
 def later() -> landing.ForgeError:
@@ -55,7 +77,12 @@ class Repo:
         self.git("config", "user.email", "land@example.invalid")
         self.git("config", "commit.gpgsign", "false")
         self.write("README.md", "base\n")
-        self.main = self.commit("chore: base")
+        base = self.commit("chore: base")
+        # The corrective-history audit scripts/land runs reads both, as main
+        # has them: a catalog, and a merge ledger whose boundary has passed.
+        self.write("validation/points.toml", REPO_CATALOG)
+        self.write("validation/merge-errata.toml", f'version = 1\nenforce_after = "{base}"\nerrata = []\n')
+        self.main = self.commit("chore: the catalog and the merge ledger")
 
     def git(self, *args: str) -> str:
         return subprocess.run(("git", *args), cwd=self.root, check=True, text=True,
@@ -250,7 +277,8 @@ class LandCase(LandFixture):
         main = self.repo.commit("chore: main moved")
         tree = landing.classic_merge_tree(self.repo.root, main, self.head)
         self.assertEqual(self.repo.git("ls-tree", "-r", "--name-only", tree).splitlines(),
-                         ["README.md", "other.txt", "tests/test_thing.py"])
+                         ["README.md", "other.txt", "tests/test_thing.py",
+                          "validation/merge-errata.toml", "validation/points.toml"])
         if landing._git_version(self.repo.root) >= (2, 38):
             self.assertEqual(landing.merge_tree(self.repo.root, main, self.head), (tree, True))
         clash = self.repo.branch("claude/clash", "fix(thing): clash", {"README.md": "theirs\n"})
@@ -591,6 +619,99 @@ class LandCase(LandFixture):
                 self.assertIn(expected, err.getvalue())
                 self.assertNotIn("sekrit-token", err.getvalue())
 
+    # -- a moved main (AGENTS.md "Landing on main": test once, land the tested head) --
+
+    def notes(self) -> list[str]:
+        return [line for line in self.said if "past #7's base" in line]
+
+    def promotion(self) -> tuple[FakeForge, str]:
+        head = self.repo.branch("effort/the-thing", "feat(thing): the thing",
+                                {"thing.txt": "the thing\n"})
+        forge = FakeForge(self.repo, pull(7, "feat(thing): promote the thing", head, "",
+                                          branch="effort/the-thing"))
+        forge.effort_qualification = lambda number, head_sha, main, root, run_id: {
+            "run": run_id, "job": 6, "tree": "1" * 40, "url": "https://forge.example/runs/5"}
+        return forge, head
+
+    def test_an_effort_promotion_lands_on_its_qualification_with_both_parents_bound(self):
+        forge, head = self.promotion()
+        main = self.repo.git("rev-parse", "main")
+        sha = self.land(forge, head, qualification_run=5)
+        self.assertEqual(self.repo.git("rev-parse", f"{sha}^1", f"{sha}^2").split(), [main, head])
+        self.assertTrue(any(line.startswith("Verified ci / effort qualification: run 5")
+                            for line in self.said))
+
+    def test_an_effort_promotion_without_its_qualification_never_reaches_the_merge(self):
+        forge, head = self.promotion()
+        self.assertIn("names no qualification receipt", self.refused(forge, head))
+
+    def test_main_racing_in_after_the_last_look_is_reported_against_the_exact_tree_proof(self):
+        forge, head = self.promotion()
+        merge = forge.merge
+
+        def raced(*args):
+            self.repo.write("raced.txt", "raced in\n")
+            self.repo.commit("chore: raced in after the last look")
+            merge(*args)
+
+        forge.merge = raced
+        with self.assertRaises(landing.LandedWrong) as raised:
+            self.land(forge, head, qualification_run=5)
+        self.assertIn("not the qualified main", str(raised.exception))
+
+    def test_a_green_head_lands_over_a_moved_main_and_is_told_no_re_merge_is_needed(self):
+        self.repo.write("other.txt", "someone else landed\n")
+        self.repo.commit("chore: main moved")
+        self.repo.write("more.txt", "and again\n")
+        main = self.repo.commit("chore: main moved again")
+        sha = self.land(self.forge())
+        self.assertEqual(self.repo.git("rev-parse", f"{sha}^1", f"{sha}^2").split(), [main, self.head],
+                         "the landing merges the reviewed head itself onto the moved main")
+        [note] = self.notes()
+        self.assertIn(f"main {main[:9]} is 2 commits past #7's base", note)
+        self.assertIn("needs no re-merge and no new lane", note)
+        self.assertIn(f"git log {self.head[:9]}..{main[:9]}", note)
+
+    def test_only_the_commits_main_gained_since_the_head_last_merged_it_are_counted(self):
+        self.repo.write("other.txt", "first\n")
+        self.repo.commit("chore: main moved")
+        self.repo.git("checkout", "-q", "claude/the-fix")
+        self.repo.git("merge", "-q", "--no-ff", "main", "-m", "Merge main into the fix")
+        head = self.repo.git("rev-parse", "HEAD")
+        self.repo.git("checkout", "-q", "main")
+        self.repo.write("later.txt", "later\n")
+        main = self.repo.commit("chore: main moved after the merge")
+        self.land(self.forge(head=head), head)
+        [note] = self.notes()
+        self.assertIn(f"main {main[:9]} is 1 commit past #7's base", note)
+
+    def test_a_head_that_already_contains_main_gets_no_note(self):
+        self.assertIsNone(landing.main_moved_note(self.repo.root, 7, self.repo.git("rev-parse", "main"),
+                                                  self.head))
+        self.land(self.forge())
+        self.assertEqual(self.notes(), [])
+
+    def test_the_note_never_claims_the_gate_passed_and_an_untested_landing_still_warns(self):
+        self.repo.write("other.txt", "someone else landed\n")
+        self.repo.commit("chore: main moved")
+        self.land(self.forge(gate="failure"), untested="Paul ordered it: outage")
+        [note] = self.notes()
+        self.assertNotIn("stands", note)
+        self.assertTrue(any(line.startswith("WARNING: LANDING AN UNTESTED HEAD") for line in self.said))
+
+    def test_a_git_failure_reading_main_leaves_the_landing_alone(self):
+        with mock.patch.object(landing, "_git", side_effect=landing.HistoryError("bad object")):
+            self.assertIsNone(landing.main_moved_note(self.repo.root, 7, "a" * 40, self.head))
+
+    def test_a_conflict_says_to_merge_main_once_and_request_the_lane_once(self):
+        head = self.repo.branch("claude/conflict", "fix(thing): edit the readme", {"README.md": "theirs\n"})
+        self.repo.write("README.md", "ours\n")
+        self.repo.commit("chore: main moved")
+        forge = self.forge("fix(thing): edit the readme", head, change={"mergeable": False})
+        why = self.refused(forge, head, kind=landing.LandConflict)
+        self.assertIn("merge main into the branch once", why)
+        self.assertIn("request the lane once on the new head", why)
+
 
 class BatchForge(FakeForge):
     """A forge whose member head carries ci-fleet's batch status (docs/ci/REQUESTED-LANE.md, "Batches").
@@ -920,9 +1041,209 @@ class PushCheckCase(unittest.TestCase):
         self.assertEqual(code, 0)
 
 
+BOOKKEEPING_CATALOG = """version = 1
+
+[settings]
+profiles = ["commit"]
+always_checks = ["baseline"]
+
+[[checks]]
+id = "baseline"
+title = "Baseline"
+command = "true"
+profiles = ["commit"]
+
+[[points]]
+id = "app"
+title = "Application"
+contract = "The app works."
+paths = ["clients/**", "tests/**", "validation/**", "README.md"]
+checks = ["baseline"]
+"""
+
+
+class LandBookkeepingCase(unittest.TestCase):
+    """scripts/land audits the corrective history of the exact landing commit.
+
+    #2249 and #2250 each added an anchor row for #2239's client fix, each in
+    a tests/client-fixes.d/ fragment of its own and each right against the
+    main it was written on; both landed through scripts/land, which then
+    judged only `Regression-Test:` lines, and main carried the duplicate.
+    """
+
+    def setUp(self):
+        self.repo = Repo(self)
+        self.repo.write("validation/points.toml", BOOKKEEPING_CATALOG)
+        self.repo.write("clients/app.swift", "func basePolicy() {}\n")
+        self.repo.write("tests/client.swift", "func testBasePolicy() {}\n")
+        boundary = self.repo.commit("chore: seed the client")
+        self.repo.write("tests/client-fixes.toml", f'version = 1\nenforce_after = "{boundary}"\n')
+        self.repo.commit("chore: enforce client anchor rows")
+        self.repo.write("clients/app.swift", "func basePolicy() {}\nfunc mainPolicy() {}\n")
+        self.repo.write("tests/client.swift", "func testBasePolicy() {}\nfunc testMainPolicy() {}\n")
+        self.fix = self.repo.commit("fix(client): restore the main policy")
+        self.repo.main = self.fix
+
+    def repair(self, number: int, name: str) -> tuple[FakeForge, str]:
+        row = (f'[[fixes]]\nid = "{name}"\ncommits = ["{self.fix[:12]}"]\n'
+               'source = "clients/app.swift"\nsource_anchor = "mainPolicy"\n'
+               'test = "tests/client.swift"\ntest_anchor = "testMainPolicy"\n')
+        head = self.repo.branch(name, "chore: anchor the main policy fix",
+                                {f"tests/client-fixes.d/{name}.toml": row})
+        state = pull(number, "chore: anchor the main policy fix", head, "Changelog: none\n", branch=name)
+        return FakeForge(self.repo, state), head
+
+    def land(self, forge: FakeForge, head: str):
+        return landing.land(forge, forge.state["number"], head, self.repo.root,
+                            fetch=self.repo.fetch(head), fetch_commit=lambda _sha: None,
+                            sleep=lambda _seconds: None, say=lambda _line: None)
+
+    def test_the_second_of_two_parallel_anchor_repairs_is_refused_at_landing(self):
+        first, first_head = self.repair(8, "repair-a")
+        second, second_head = self.repair(9, "repair-b")
+        self.assertTrue(self.land(first, first_head))
+        with self.assertRaises(landing.LandRefused) as refused:
+            self.land(second, second_head)
+        self.assertIn("bookkeeping errors", str(refused.exception))
+        self.assertIn(f"client fix commit {self.fix[:12]} is anchored more than once", str(refused.exception))
+        self.assertEqual(second.merges, [], "a refused pull request must never reach the merge API")
+
+    def test_an_error_main_already_has_does_not_refuse_a_landing(self):
+        # main's fix has no anchor row; an unrelated pull request still lands.
+        head = self.repo.branch("docs", "docs: describe the client", {"README.md": "the client\n"})
+        tree = self.repo.git("merge-tree", "--write-tree", self.repo.main, head).split("\n", 1)[0]
+        own, inherited = landing.bookkeeping(
+            self.repo.root, self.repo.main, head, tree,
+            "Merge pull request 'docs: describe the client' (#10) from docs into main", "")
+        self.assertEqual(own, ())
+        self.assertTrue(any(self.fix[:8] in error and "anchor row" in error for error in inherited), inherited)
+        forge = FakeForge(self.repo, pull(10, "docs: describe the client", head, "Changelog: none\n",
+                                          branch="docs"))
+        self.assertTrue(self.land(forge, head))
+
+
+class PartialCloneCase(unittest.TestCase):
+    """A partial clone downloads file contents while the landing reads them."""
+
+    def setUp(self):
+        self.repo = Repo(self)
+        self.path = "promised.txt"
+        self.repo.write(self.path, "held back by the forge\n")
+        self.head = self.repo.commit("chore: a file this clone lacks")
+        self.repo.git("config", "uploadpack.allowFilter", "true")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.clone = Path(directory.name) / "clone"
+        self.repo.git("clone", "-q", "--no-checkout", "--filter=blob:none",
+                      self.repo.root.as_uri(), str(self.clone))
+
+    def server(self) -> tuple[str, list]:
+        """A forge that turns every git request away, and the credentials each one brought."""
+
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get_all("Authorization"))
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}", seen
+
+    def promise(self, url: str) -> None:
+        self.repo.git("-C", str(self.clone), "remote", "set-url", "origin", f"{url}/owner/repo.git")
+
+    def run_land(self, forge_url: str) -> tuple[int, str]:
+        """main_land, with a landing that only reads the file this clone lacks."""
+
+        def read(*_args, **_kwargs):
+            reader = history._CatFile(self.clone)
+            try:
+                # As the audit does: a first unreadable file, then one more try.
+                with contextlib.suppress(history.HistoryError):
+                    reader.read(f"{self.head}:{self.path}")
+                reader.read(f"{self.head}:{self.path}")
+            finally:
+                reader.close()
+
+        err = io.StringIO()
+        with (mock.patch.dict("os.environ", {"FORGEJO_TOKEN": "sekrit-token", "GIT_CONFIG_COUNT": "1",
+                                             "GIT_CONFIG_KEY_0": "land.kept", "GIT_CONFIG_VALUE_0": "yes"}),
+              mock.patch.object(landing, "land", read), contextlib.redirect_stderr(err)):
+            before = dict(os.environ)
+            code = landing.main_land(["7", "--head", self.head, "--forge-url", forge_url,
+                                      "--repo", "owner/repo", "--root", str(self.clone)])
+            self.assertEqual(dict(os.environ), before, "the token must not outlive the landing")
+        self.assertNotIn("sekrit-token", err.getvalue())
+        return code, err.getvalue()
+
+    def test_a_file_git_downloads_on_demand_is_asked_for_with_the_landing_token(self):
+        url, seen = self.server()
+        self.promise(url)
+        self.run_land(url)
+        self.assertTrue(seen, "the read never reached the forge")
+        self.assertEqual(seen[0], ["token sekrit-token"])
+
+    def test_another_host_never_sees_the_landing_token(self):
+        url, _ = self.server()
+        elsewhere, seen = self.server()
+        self.promise(elsewhere)
+        self.run_land(url)
+        self.assertTrue(seen, "the read never reached the other host")
+        self.assertEqual([sent for sent in seen if sent], [])
+
+    def test_a_failed_download_is_reported_with_what_git_said(self):
+        url, _ = self.server()
+        self.promise(url)
+        code, err = self.run_land(url)
+        self.assertEqual(code, 2)
+        self.assertIn(self.path, err)
+        self.assertIn("from promisor remote", err)
+
+    def test_closing_a_reader_whose_git_died_does_not_raise(self):
+        reader = history._CatFile(self.repo.root)
+        self.assertEqual(reader.read(f"{self.head}:README.md"), "base\n")
+        process = reader._process
+        process.kill()
+        process.wait()
+        process.stdin.write(b"left unsent")
+        reader.close()
+        self.assertTrue(process.stdin.closed and process.stdout.closed)
+        self.assertIsNone(reader._process)
+
+    def test_the_token_joins_the_git_settings_already_in_the_environment(self):
+        forge = landing.Forge("http://forge.example", "owner/repo", "sekrit-token")
+        with mock.patch.dict("os.environ", {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "land.kept",
+                                            "GIT_CONFIG_VALUE_0": "yes"}):
+            with forge.signed_in_git():
+                # A fetch inside the landing adds the header again; one must be sent.
+                env = forge._git_env()
+
+        def git_config(*args):
+            return subprocess.run(("git", "config", *args), cwd=self.repo.root, env=env, text=True,
+                                  capture_output=True, check=False).stdout.splitlines()
+        self.assertEqual(git_config("--get", "land.kept"), ["yes"])
+        self.assertEqual(git_config("--get-all", "http.http://forge.example/.extraheader")[-2:],
+                         ["", "Authorization: token sekrit-token"])
+
+
 class WiringCase(unittest.TestCase):
+    def test_main_runs_the_full_history_audit_on_every_push_and_says_what_is_new(self):
+        workflow = (ROOT / ".forgejo/workflows/landing-check.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Main's corrective history audits clean", 1)[1].split("- name:", 1)[0]
+        self.assertIn("if: always()", step)
+        self.assertIn('python3 -m validation.history --push-before "$LANDING_BEFORE" '
+                      '--candidate "$LANDING_SHA"', step)
+
     def test_the_push_to_main_workflow_runs_the_landing_check_over_the_whole_push(self):
-        workflow = (ROOT / ".github/workflows/landing-check.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/landing-check.yml").read_text(encoding="utf-8")
         self.assertRegex(workflow, r"(?m)^on:\n  push:\n    branches: \[main\]\n")
         self.assertIn("fetch-depth: 0", workflow)
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", workflow)

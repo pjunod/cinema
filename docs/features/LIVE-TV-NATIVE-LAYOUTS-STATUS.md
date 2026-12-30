@@ -205,7 +205,7 @@ remaining automated evidence is the label-triggered compile-only fast lane.
 |---|---|---|
 | Keep the approved package order on one effort branch | metadata and input contracts are the seam both native implementations consume; one integrated branch minimizes promotion overhead | a package requires an independently releasable server compatibility step |
 | Use the existing runtime Live TV enable control only | it already exposes configuration and readiness; another activation mechanism would be a hidden gate by a different name | never, unless the product-level enable contract changes explicitly |
-| Add the missing [`fast-lane` workflow](../../.github/workflows/main-fast-lane.yml) in this PR | the remote workflow ignored label events and started full suites, which could not produce the required gate without violating the resource budget; the new lane reuses the proven effort compile jobs and verifies the current head and base before promotion | once the separate full-suite scheduler replaces the legacy PR fan-out completely |
+| Add the missing [`fast-lane` workflow](../../.forgejo/workflows/main-fast-lane.yml) in this PR | the remote workflow ignored label events and started full suites, which could not produce the required gate without violating the resource budget; the new lane reuses the proven effort compile jobs and verifies the current head and base before promotion | once the separate full-suite scheduler replaces the legacy PR fan-out completely |
 
 ## Non-goals — this effort stays bounded
 

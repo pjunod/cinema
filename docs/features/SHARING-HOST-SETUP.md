@@ -1,6 +1,6 @@
 # Sharing host setup — configure the private connection when sharing is enabled
 
-**Status:** source implemented; broader qualification open · **Updated:** 2026-10-29
+**Status:** native source implemented; broader qualification open · **Updated:** 2026-12-24
 
 Companion to [the sharing implementation](SHARED-LIBRARIES-IMPLEMENTATION.md)
 (peer authority and transport) and [operations](../OPERATIONS.md#sharing-cinema-addresses--set-up-before-creating-invitations)
@@ -33,15 +33,11 @@ A manually launched native process is separate from a container. It observes
 Tailscale identity and forwarding without changing Serve, retains its observed
 native source address for private egress, and reports `native_setup_required`
 when forwarding is absent. An existing exact manual forward can be used but
-is never adopted as owned or removed on disable. Only an actual container or
-the explicit Docker bridge profile requests the external host worker.
+is never adopted as owned or removed on disable. A container runs its own node.
 
-Docker uses an independently installed host worker. The container exchanges
-only a fixed desired-state request and bounded observations through its data
-directory; it receives neither the Docker socket nor the Tailscale socket.
-Host worker registration chooses its data directory and owner locally, never
-from HTTP input. The deployment installer prepares the explicit private bridge
-and read-only node configuration before enabling that worker.
+Docker no longer uses a host component. The container joins Tailscale as its
+own device; see [Cinema's own sharing node](SHARING-OWN-NODE.md), which
+supersedes the Docker host worker, bridge and handoff this guide described.
 
 The only managed route is raw private TCP port 32443 to host loopback 32444.
 The worker preserves other Serve rules, refuses conflicting/public rules, and
@@ -55,7 +51,7 @@ to this flow.
 | Surface | Implementation | Acceptance |
 |---|---|---|
 | Native and daemon coordination | Discover native Tailscale identity; reconcile enable/disable; accept fresh process-bound Docker observations; publish local endpoint; select native egress. | Focused parser, ownership, disabled, stale-generation and manifest-preservation regressions; pinned Rust check, Clippy and format. |
-| Docker host | Bounded host worker and installer, explicit loopback publication and bridge configuration. | Fake Tailscale and filesystem lifecycle tests; exact-container/deployment checks; real host observation kept distinct from synthetic tests. |
+| Docker host (removed) | Superseded by [own node](SHARING-OWN-NODE.md); `uninstall-sharing-host` removes earlier installs. | Fake Tailscale and filesystem lifecycle tests; exact-container/deployment checks; real host observation kept distinct from synthetic tests. |
 | Web | Show setup progress and actionable host failures; advanced address editing remains available. | Focused sharing-management and Settings regressions, including saved enablement despite failed setup. |
 | Integration | Preserve scoped pairing and certificate verification. | Native receiver to private Docker source identity/import/pairing; playback acceptance recorded separately. |
 
@@ -64,58 +60,14 @@ produce only the fixed private forward, while unmanaged observation issues
 only `status` and `serve status` commands. Setup-mode and state transitions
 are logged without invitation secrets or account credentials.
 
-### Install the Docker host component once
+### Docker: removed host component
 
-The managed Docker path supports a local rootful Linux systemd host and a
-numeric nonroot Cinema container without added capabilities. Rootless,
-user-namespace-remapped and privileged containers retain the manual hosting
-path because host-root file ownership cannot authenticate the same boundary.
-The host needs Python 3.11 or later, Docker Compose 2.33.1 or later and
-Tailscale. Run from the selected Compose checkout after upgrading Cinema:
-
-```bash
-python3 scripts/install-sharing-host  # Authorize one host installation locally.
-```
-
-The installer first asks the current image for `sharing host-capabilities`.
-Older images are refused before configuration changes. It reproduces the
-running service's full Compose hash, keeps the immutable image, backs up
-configuration outside build caches, and prepares a free private bridge with
-loopback-only publication. Explicit `--config` startup and unreproducible
-environment selections are refused before replacement. Existing storage,
-startup identity, environment, hardware and ports are checked after replacement.
-
-The installed per-registration systemd worker follows the saved sharing
-switch. A rule for the exact container source `/32` rejects destinations in
-`100.64.0.0/10` on interfaces other than `tailscale0`; the worker verifies
-that Docker's user chain and that rule precede terminal accept/return rules.
-The generated node config sets `sharing.require_host_egress_guard = true`.
-That transport has no socket source until its host guard is established.
-Incoming forwarding and outgoing guard observations remain separate, so an
-incoming port conflict does not prevent already guarded outgoing connections.
-The private egress guard remains while sharing is disabled; only an owned,
-unchanged Serve forward is removed. Other Serve rules remain untouched.
-
-**How to read status:** `ready` means local host configuration was observed;
-it does not certify another home, a recipient's policy or playback. Missing
-Tailscale, sign-in, permission, conflicting port and missing host-component
-states say which host action is needed. The saved switch remains authoritative.
-
-### The host handoff carries facts rather than commands
-
-The daemon writes `sharing-host/request.json` below its private data directory.
-Schema 1 carries `generation`, `node_id`, `enabled`, `checked_at_ms`,
-`listener_profile`, `listener_address` and `container_egress`. The process
-generation changes on each start. The worker binds the data-directory inode,
-container project/service, source UID, static address and loopback publication
-to a locally installed registration; daemon input selects no executable or path.
-
-The root-owned `report.json` repeats schema/generation/node/enablement and
-carries `checked_at_ms`, `state`, `address` and `egress_guard`. The daemon
-rejects self-owned replacements, stale reports older than 30 seconds, reports
-over five seconds in the future, and mismatched generations or nodes. Managed
-egress also refuses a root-running daemon, which cannot distinguish its own
-files from host-root reports. Native ownership markers use a separate reader.
+The root host worker, its installer, the private bridge profile and the
+`request.json`/`report.json` handoff were removed in favour of
+[Cinema's own sharing node](SHARING-OWN-NODE.md). A host where the earlier
+component is installed removes it once with
+`python3 scripts/uninstall-sharing-host`; Settings → Sharing reports the
+leftover helper until then.
 
 Native Mac sockets bind both the discovered Tailnet source address and its
 owning Darwin interface. Interface loss has no ordinary-interface fallback.
@@ -175,13 +127,16 @@ email. Device sharing permits network access according to the tailnet policy;
 library authority still requires the existing explicit pairing approval and
 viewer assignments. Restrict the serving device's network policy accordingly.
 
-A recipient pastes that one invitation into Cinema. Import presents Tailscale's
-consent page inside the workflow, using the account of the **importing Cinema
+A recipient pastes that one invitation into Cinema. Choosing Import is the
+recipient's consent: Cinema accepts the device shares with the saved API key
+when that key's user owns the importing server's own Tailscale device
+([own node](SHARING-OWN-NODE.md), `accept`). Otherwise it says why and presents
+Tailscale's consent page, using the account of the **importing Cinema
 server**, which can differ from the account on a phone. A bounded read-only
 probe observes pinned reachability; success automatically continues import once.
 Browser return alone grants nothing. Route/account/draft changes retire the
 attempt; an uncertain import POST is never automatically replayed. Tailscale
-installation/sign-in and the recipient's account consent remain necessary.
+installation and sign-in remain necessary.
 Personal device shares cannot be consumed by externally tagged recipient nodes;
 Cinema does not silently change either tailnet's policy or device ownership.
 
@@ -199,6 +154,43 @@ restart. If a provider creation times out without returning its ID, Cinema
 retains an unconfirmed-outcome observation and never guesses ownership or
 replays that provider mutation. Its unused provider URL was never published;
 review such observations in Private network rather than claiming cleanup proof.
+
+An invitation carries every published serving node, up to four, so its size
+grows with the cluster. Its QR code carries the packed form below. For the v1
+text, one QR code holds 2331 bytes at medium error correction and 2953 at low;
+web, iOS and Android use low correction only for an invitation that does not
+fit at medium. Without a packed form, an invitation over 2953 bytes is offered
+as text only.
+
+### Compact QR payload — what an invitation's QR code carries
+
+The v1 text wraps base64 in base64 and spells every address, pin and consent
+link out: 2,777 bytes for a real four-node invitation, so its QR code is 181
+modules wide with its border. The values themselves are about 500 bytes.
+
+**Packed form (`CINEMA2:`), drawn since 2026-12-26.** Creating an invitation
+also returns `invitation_qr`: those values as bytes, in base32, which a QR code
+stores in its compact character mode. A four-node code is 101 modules wide at
+medium correction. `crates/plurx-core/src/sharing_invitation_pack.rs` is the
+only writer and documents the layout.
+
+- **Exact or absent.** The server unpacks what it packed and sends
+  `invitation_qr` only if that restores the same invitation. A client draws it
+  only if its own scanner reads it. Otherwise the v1 text is drawn as before.
+- **Requests stay v1.** Web, iOS and Android expand a scan to the
+  `cinema-connect-v1` text before anything else sees it, so a newer app still
+  works with an older server. Copied and pasted text is always v1.
+- **Icon.** The Cinema icon covers a square a fifth of the code wide, which
+  medium correction restores. Only packed codes carry it.
+- **Older recipients.** A Cinema from before this form refuses the small code.
+  **Show the larger code** under it draws the v1 text instead.
+
+The rows in `invitation_qr.packed` of `tests/sharing/protocol-cases.json` tie
+the Rust writer to all three scanners.
+
+**`cinema-connect-qr1:`** is an earlier, read-only form: the two JSON documents
+without base64. Scanners still accept it, but nothing draws it, because a
+four-node code would still take about 1,700 bytes.
 
 The legacy `cinema-share-v1` format remains readable. Callers explicitly using
 `include_network: false` retain the already-connected private-network path.

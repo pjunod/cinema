@@ -4,7 +4,8 @@ enum class ThemeId(val storageValue: String, val label: String) {
     Classic("classic", "Classic"),
     Terminal("terminal", "Terminal"),
     Noirr("noirr", "noirr"),
-    Meridian("meridian", "Meridian");
+    Meridian("meridian", "Meridian"),
+    Marquee("marquee", "Marquee");
 
     companion object {
         fun fromStorage(value: String?): ThemeId = entries.firstOrNull {
@@ -14,7 +15,17 @@ enum class ThemeId(val storageValue: String, val label: String) {
 }
 
 enum class ViewerLayout(val storageValue: String, val label: String) {
-    Standard("standard", "Standard"), Meridian("meridian", "Meridian");
+    Standard("standard", "Standard"), Meridian("meridian", "Meridian"), Marquee("marquee", "Marquee"),
+    Encore("encore", "Encore");
+
+    /**
+     * Whether this layout draws with Marquee's building blocks: its chrome,
+     * focus style and shared components (ENCORE-DESIGN-CONTRACT.md §2). Ask
+     * this wherever the block is shared, so a fix to it reaches both layouts;
+     * compare with [Marquee] or [Encore] only where the two differ.
+     */
+    val marqueeFamily: Boolean get() = this == Marquee || this == Encore
+
     companion object {
         fun fromStorage(value: String?): ViewerLayout = entries.firstOrNull { it.storageValue == value } ?: Standard
     }
@@ -167,6 +178,18 @@ data class ViewerPreferences(
     val autoSkip: Boolean = false,
     val autoplayNext: Boolean = true,
     val playbackInfoMode: String = "standard",
+    /**
+     * The player's companion panel (episodes beside the transport under the
+     * picture) where the window has room for it. Remembered across playbacks
+     * once the viewer hides or shows it.
+     */
+    val playerCompanion: Boolean = true,
+    /**
+     * Half folded on a table, the dock below the hinge is one touchpad
+     * instead of the buttons (player/PlayerTouchpad.kt). Remembered once the
+     * viewer switches.
+     */
+    val playerTouchpad: Boolean = false,
     val offlineQuality: OfflineQuality = OfflineQuality.Standard,
     val offlineNetwork: OfflineNetwork = OfflineNetwork.WifiOnly,
     /**
@@ -180,4 +203,21 @@ data class ViewerPreferences(
      * overrides the switch.
      */
     val preparedReplacement: Boolean = true,
+    /** On a foldable: what closing the phone during a video does (ANDROID-FOLDABLES.md). */
+    val closeBehaviour: CloseBehaviour = CloseBehaviour.Stop,
+    /** Propped like a tent, open the bedside view without asking; set by choosing it there. */
+    val bedsideOnTent: Boolean = false,
+    /** Show the card that offers to sign in a device on the same network. */
+    val nearbySignIn: Boolean = true,
 )
+
+/** What closing a foldable during a video does. Stop is what it always did. */
+enum class CloseBehaviour(val storageValue: String, val label: String) {
+    Stop("stop", "Stop"),
+    Headphones("headphones", "Keep listening with headphones"),
+    Always("always", "Keep listening always");
+
+    companion object {
+        fun fromStorage(value: String?): CloseBehaviour = entries.firstOrNull { it.storageValue == value } ?: Stop
+    }
+}

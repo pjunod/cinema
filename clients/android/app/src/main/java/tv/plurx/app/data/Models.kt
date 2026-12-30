@@ -13,11 +13,18 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 data class Server(
+    /** Additive capability-document features the server reads; absent on an older one. */
+    val capability_features: List<String> = emptyList(),
     val decoder_compaction_contract: String? = null,
     val setup_required: Boolean = false,
     val name: String? = null,
     val version: String? = null,
+    /** The cluster id: every committed voter answers with the same one. */
     val instance_id: String? = null,
+    val node_id: String? = null,
+    /** The server's switch for showing individual nodes. Absent on older
+     *  servers, which reads as off. */
+    val present_nodes: Boolean = false,
     val display_mode_match: Boolean = false,
     val playback_display_aware_auto: Boolean = false,
     val playback_auto_abr: Boolean = false,
@@ -44,11 +51,6 @@ fun serverSettingsLabel(name: String?, hostname: String?): String? {
 }
 
 @Serializable
-data class ClusterIngress(
-    val node_urls: List<String> = emptyList(),
-)
-
-@Serializable
 data class LoginReq(
     val username: String,
     val password: String,
@@ -64,6 +66,68 @@ data class User(
 
 @Serializable
 data class LoginResp(val token: String, val user: User)
+
+/* Sign in a new device from a signed-in one (docs/features/DEVICE-SIGN-IN.md). */
+
+/** Neither field has a default, so that both are always encoded. `nearby`
+ *  asks for the number signed-in devices on this network can be prompted with. */
+@Serializable
+data class DeviceSignInStartReq(val device: String, val nearby: Boolean)
+
+@Serializable
+data class DeviceSignInStart(
+    val id: String,
+    val code: String,
+    val secret: String,
+    val expires_in: Long,
+    val interval: Long = 2,
+    /** The number to show; absent when the server cannot prompt for this request. */
+    val match: Int? = null,
+)
+
+@Serializable
+data class DeviceSignInPollReq(val secret: String)
+
+/** `token` and `user` arrive once, with `status == "approved"`. */
+@Serializable
+data class DeviceSignInPoll(
+    val status: String,
+    val expires_in: Long? = null,
+    val token: String? = null,
+    val user: User? = null,
+)
+
+@Serializable
+data class DeviceSignInClaimReq(val code: String)
+
+/** A request a signed-in device on the same network may be prompted for. */
+@Serializable
+data class DeviceSignInNearby(
+    val id: String,
+    val device: String? = null,
+    val expires_in: Long = 0,
+    val choices: List<Int> = emptyList(),
+)
+
+/** A null `poll_after` means: stop asking until the next time in front. */
+@Serializable
+data class DeviceSignInNearbyList(
+    val requests: List<DeviceSignInNearby> = emptyList(),
+    val poll_after: Long? = null,
+)
+
+@Serializable
+data class DeviceSignInNumberReq(val number: Int)
+
+@Serializable
+data class DeviceSignInClaim(
+    val id: String,
+    /** Null when the new device gave no label. */
+    val device: String? = null,
+    val address: String = "",
+    val same_network: Boolean = false,
+    val expires_in: Long = 0,
+)
 
 /**
  * `GET /api/v1/features` — which optional sections the server has switched
@@ -123,6 +187,8 @@ data class Item(
     val overview: String? = null,
     val poster: String? = null,
     val backdrop: String? = null,
+    /** The title's own artwork logo, on a movie or show's detail only. */
+    val logo: String? = null,
     val season_number: Int? = null,
     val episode_number: Int? = null,
     val air_date: String? = null,
@@ -150,6 +216,8 @@ data class Item(
      * leaf is (`rollup.offloaded` counts a partial offload).
      */
     val offloaded: Boolean = false,
+    /** Set on a title from another server, whose [id] is then negative ([SharedItems]). Never on the wire. */
+    @kotlinx.serialization.Transient val shared: SharedLink? = null,
 ) {
     val hasOffloadedLeaves get() = offloaded || (rollup?.offloaded ?: 0L) > 0L
     val isPlayableVideo get() = kind == "movie" || kind == "episode" || kind == "video"
@@ -205,6 +273,10 @@ data class AudioStream(
     val language: String? = null,
     val title: String? = null,
     val default: Boolean = false,
+    /** What object audio the server's probe found; null when it does not know. Never read from [title]. */
+    val object_audio: String? = null,
+    /** Sent for Shared files. */
+    val sample_rate: Int? = null,
 )
 
 @Serializable
@@ -315,6 +387,8 @@ data class MediaFileDto(
     val vod_index_refusal: String? = null,
     val probed: Boolean = true,
     val missing_path: String? = null,
+    /** Set on a file from another server, whose [id] is then negative ([SharedItems]). Never on the wire. */
+    @kotlinx.serialization.Transient val sharedFile: SharedFileLink? = null,
 ) {
     val isEpub: Boolean
         get() = container.equals("epub", ignoreCase = true) || filename.endsWith(".epub", ignoreCase = true)
@@ -468,6 +542,8 @@ data class AudioTrack(
     val language: String? = null,
     val title: String? = null,
     val default: Boolean = false,
+    /** As [AudioStream.object_audio]. */
+    val object_audio: String? = null,
 )
 
 @Serializable
@@ -766,8 +842,28 @@ data class Decision(
      * field that answers "is this Dolby Vision".
      */
     val delivered_dolby_vision_profile: Int? = null,
+    /**
+     * Whether the HDR10+ per-picture metadata survives this delivery, beside
+     * [delivered_dynamic_range] the way [delivered_dolby_vision_profile] sits
+     * beside `"dolby_vision"`: `"hdr10"` is the grade, this says whether it is
+     * HDR10 or HDR10+. `"copied"` (the file's HDR10+ passes through unchanged),
+     * `"carried"` (a re-encode kept the file's per-picture metadata),
+     * `"generated"` (the server built HDR10+ from a Dolby Vision source) or
+     * `"not_carried"` (an HDR10+ title delivered without it: static HDR10, or
+     * an SDR tone map).
+     *
+     * **Absent means "no answer"**: an older server, a re-encode whose carriage
+     * this node cannot know, or no HDR10+ involved at all; the badge then reads
+     * exactly as it did before the field. A value this client does not know is
+     * treated as absent, so read it through
+     * [tv.plurx.app.data.Hdr10PlusDelivery]. Never a control input: playback
+     * still branches on [delivered_dynamic_range].
+     */
+    val delivered_hdr10plus: String? = null,
     /** Enhancement carried by this direct delivery; session responses replace it. */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Direct play only: the file is sent unchanged (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /** `POST /files/{id}/picture`: [picture] is null for a file without video. */
@@ -926,6 +1022,19 @@ data class DisplayTargetTexts(val reportedPeak: String?, val mappedFor: String?,
     }
 }
 
+/**
+ * The `text` of each `hdr10plus` sub-row: what the delivered stream carries and
+ * what the display does with it. The server wrote them; the client only shows them.
+ */
+data class Hdr10PlusTexts(val delivered: String?, val forDisplay: String?) {
+    companion object {
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?): Hdr10PlusTexts? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            return Hdr10PlusTexts(jsonTextAt(obj["delivered"], "text"), jsonTextAt(obj["for_display"], "text"))
+        }
+    }
+}
+
 /** A Dolby Vision enhancement the server can name; its wire spelling is [name]. */
 enum class EnhancementBadge { FEL, RPU, DYN }
 
@@ -1035,7 +1144,9 @@ data class PlaybackEnhancement(
     /**
      * This enhancement as it may be shown right now, or null when it must not
      * be: a processed delivery whose report is missing, stale or for another
-     * generation shows neither pills nor the info row. Native DYN also needs
+     * generation shows neither pills nor the info row. A carried DYN (a
+     * Profile 7 source the server converted or rebuilt as Profile 8.1; the
+     * source's own Dolby Vision delivered unchanged has no active badge) also needs
      * a configured Dolby Vision codec and a Dolby Vision display verdict;
      * server-applied dynamic mapping remains governed by its processing report.
      */
@@ -1049,7 +1160,7 @@ data class PlaybackEnhancement(
         if (requiresEffectiveProcessing) {
             return takeIf { report?.matches(activeGeneration, delivered) == true }
         }
-        // A server reports the bytes it sent. Do not award native dynamic
+        // A server reports the bytes it sent. Do not award carried dynamic
         // metadata before Media3 initializes a Dolby Vision codec, or after
         // it chooses an HEVC alternate for the same Dolby Vision input Format.
         // The two vendor aliases are Media3's configured Dolby Vision MIME types.
@@ -1102,7 +1213,11 @@ data class HlsStart(
      * so a malformed or newer shape can never fail the whole create response.
      */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `hdr10plus` Playback info row, read through [Hdr10PlusTexts.fromJson]. */
+    val hdr10plus: kotlinx.serialization.json.JsonElement? = null,
     val effective_processing: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `delivered_audio` report, read through [DeliveredAudio.fromJson]. */
+    val delivered_audio: kotlinx.serialization.json.JsonElement? = null,
     val session_id: String,
     val playlist_url: String,
     /**
@@ -1153,6 +1268,14 @@ data class HlsStart(
      */
     val delivered_dolby_vision_profile: Int? = null,
     /**
+     * This session's answer for [Decision.delivered_hdr10plus], overriding the
+     * decision's the moment the session attaches. Read together with
+     * [delivered_dynamic_range], like [delivered_dolby_vision_profile]: a
+     * session that reports a range clears the decision's value when it omits
+     * this one.
+     */
+    val delivered_hdr10plus: String? = null,
+    /**
      * Where this session's playback-control exchange lives, and the exact
      * generation and owner epoch it addresses. Absent from an older server,
      * and absent from a session the server does not consider controllable —
@@ -1177,6 +1300,8 @@ data class PlaybackSessionStatus(
     /** Explicit CPU tone-map input; `default` is policy, not source truth. */
     val tone_map_peak_nits: Long? = null,
     val tone_map_peak_source: String? = null,
+    /** HDR input delivered as SDR on any server pipeline. Absent from older servers. */
+    val tone_mapped: Boolean? = null,
     val speed: Double? = null,
     val recent_speed: Double? = null,
     val out_time_ms: Long? = null,
@@ -1220,6 +1345,8 @@ data class PlaybackSessionStatus(
     val production_ahead_seconds: Long? = null,
     val production_target_seconds: Long? = null,
     val producer_state: String? = null,
+    /** VOD arm: the session holds an admitted place in the title store (docs/API.md §9.5). */
+    val admitted: Boolean? = null,
     val ahead_seconds: Long? = null,
     val ahead_bytes: Long? = null,
     val hold_reason: String? = null,
@@ -1237,6 +1364,17 @@ data class PlaybackSessionStatus(
     val suspend_count: Long? = null,
     val last_request: String? = null,
     val idle_seconds: Long? = null,
+    /** What the server reports sending for this session (docs/API.md §9.7); read with [SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
+)
+
+/**
+ * `GET /stream/{id}/status`: a progressive remux's own registry entry. Only its
+ * description is read; it is keyed to the `stream=` id the player opened with.
+ */
+@Serializable
+data class ProgressiveStreamStatus(
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 /**
@@ -1252,6 +1390,8 @@ enum class ReopenReason {
     @kotlinx.serialization.SerialName("decode") Decode,
     @kotlinx.serialization.SerialName("hold") Hold,
     @kotlinx.serialization.SerialName("authority") Authority,
+    /** The audio output route changed and its canonical claim no longer matches the session's. Not a failure. */
+    @kotlinx.serialization.SerialName("route") Route,
 }
 
 /**

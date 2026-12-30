@@ -47,6 +47,27 @@ class SharedSharingManagementTest {
         requests.clear(); status = 409; body = """{"code":"sharing_conflict","message":"Refresh generation"}"""
         assertNotNull(runCatching { client.scope(row, emptyList()) }.exceptionOrNull()); assertEquals(1, requests.size)
     }
+    @Test fun onlyAnExplicitImportAsksCinemaToAcceptAndEachOutcomeKeepsOrDropsItsLink(): Unit = runBlocking {
+        val client = client(); val link = "https://login.tailscale.com/admin/invite/code"
+        fun reply(outcome: String?) = """{"network":[{"ts_fqdn":"a.tail1.ts.net","invite_url":"$link"}],"connected":false,"acceptance":${outcome?.let { """[{"ts_fqdn":"a.tail1.ts.net","outcome":"$it"}]""" }}}"""
+        body = reply("accepted"); val accepted = client.acceptConnection("cinema-connect-v1:AAAA")
+        assertEquals(JsonPrimitive(true), requestJSON()["accept"]); assertTrue(accepted.links.isEmpty())
+        assertTrue(accepted.reasons(late = false).isEmpty()); assertEquals(1, accepted.reasons(late = true).size)
+        body = reply("unexpected_device"); val unexpected = client.acceptConnection("cinema-connect-v1:AAAA")
+        assertTrue(unexpected.links.isEmpty()); assertEquals(1, unexpected.reasons(late = false).size)
+        body = reply("different_account"); val refused = client.acceptConnection("cinema-connect-v1:AAAA")
+        assertEquals(listOf(link), refused.links.map { it.url }); assertTrue(refused.reasons(late = false).single().contains("different Tailscale account"))
+        body = reply(null); val probed = client.connection("cinema-connect-v1:AAAA", probe = true)
+        assertNull(requestJSON()["accept"]); assertEquals(1, probed.links.size); assertTrue(probed.reasons(late = true).isEmpty())
+    }
+    @Test fun aServerThatPredatesAcceptanceIsAskedAgainWithoutIt(): Unit = runBlocking {
+        val client = client(); status = 400; body = """{"code":"sharing_invalid_request","message":"Invalid"}"""
+        beforeResponse = { if (requests.size == 2) { status = 200; body = """{"network":[],"connected":false}""" } }
+        client.acceptConnection("cinema-connect-v1:AAAA")
+        assertEquals(2, requests.size); assertNull(requestJSON()["accept"])
+        requests.clear(); beforeResponse = null; status = 503; body = """{"code":"sharing_unavailable","message":"Later"}"""
+        assertNotNull(runCatching { client.acceptConnection("cinema-connect-v1:AAAA") }.exceptionOrNull()); assertEquals(1, requests.size)
+    }
     @Test fun endpointAndAssignmentReadsFailClosedAndMutationBodyIsBounded(): Unit = runBlocking {
         val client = client()
         val endpoint = SharedSharingEndpoint("100.64.1.2", "fd7a:115c:a1e0::1", "cinema.example.ts.net", 8443, "a".repeat(64))
@@ -187,6 +208,8 @@ class SharedSharingManagementTest {
             assertNotNull(runCatching { draft.acceptInvitation(invalid, draft.snapshot()!!.revision) }.exceptionOrNull())
             assertEquals(scanned, draft.snapshot()!!.invitation)
         }
+        assertTrue(draft.acceptInvitation("cinema-connect-qr1:{}\n[{}]", draft.snapshot()!!.revision))
+        assertTrue(draft.snapshot()!!.invitation.startsWith("cinema-connect-v1:"))
         val beforeLogout = draft.snapshot()!!.revision
         Session.token = "replacement"
         assertFalse(draft.acceptInvitation(scanned, beforeLogout)); assertNull(draft.snapshot())
@@ -257,5 +280,41 @@ class SharedSharingManagementTest {
             assertEquals("new-secret", draft.snapshot()?.invitation); assertFalse(draft.accepts(old.revision))
             draft.clear(draft.snapshot()!!.revision); assertEquals("", draft.snapshot()?.invitation)
         } finally { draft.leave() }
+    }
+
+    /** `tests/sharing/protocol-cases.json` `import_rows`: a row with a null
+     *  pairing code is of an import kind the app does not manage, kept
+     *  read-only beside the rows it manages; any other row that fails the
+     *  Cinema shape still fails the whole list. */
+    @Test fun importListKeepsRowsTheAppCannotManageReadOnly(): Unit = runBlocking {
+        val fixture = Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("protocol-cases.json")).readText()).jsonObject
+        val rows = fixture.getValue("import_rows").jsonObject.getValue("rows").jsonArray.map { it.jsonObject }
+        fun expected(row: JsonObject) = row.getValue("expected").jsonPrimitive.content
+        val managed = rows.filter { expected(it) == "managed" }; val unmanaged = rows.filter { expected(it) == "unmanaged" }
+        val failing = rows.filter { expected(it) == "error" }
+        assertTrue(managed.isNotEmpty() && unmanaged.isNotEmpty() && failing.isNotEmpty())
+        assertTrue(unmanaged.all { it.getValue("row").jsonObject["pairing_code"] is JsonNull })
+        val client = client()
+        body = buildJsonObject { put("imports", JsonArray((managed + unmanaged).map { it.getValue("row") })) }.toString()
+        val list = client.imports()
+        assertEquals(managed.map { it.getValue("row").jsonObject.getValue("import").jsonObject.getValue("id").jsonPrimitive.content }, list.managed.map { it.`import`.id })
+        assertEquals(unmanaged.size, list.unmanaged.size)
+        unmanaged.zip(list.unmanaged).forEach { (row, kept) ->
+            val id = row.getValue("id").jsonPrimitive.content
+            assertEquals(id, row["source_name"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content, kept.sourceName)
+            assertEquals(id, row["state"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content, kept.state)
+            assertEquals(id, row.getValue("row").jsonObject.getValue("import").jsonObject.getValue("id").jsonPrimitive.content, kept.id)
+        }
+        list.managed.forEach { it.validate() }
+        // A Cinema row that fails its shape, or another kind's row without a
+        // legible id, fails the list as it always has.
+        for (row in failing) {
+            body = buildJsonObject { put("imports", JsonArray(listOf(managed.first().getValue("row"), row.getValue("row")))) }.toString()
+            assertNotNull(row.getValue("id").jsonPrimitive.content, runCatching { client.imports() }.exceptionOrNull())
+        }
+        // A list whose rows repeat one import is not a list the app can trust.
+        val repeated = unmanaged.first().getValue("row")
+        body = buildJsonObject { put("imports", JsonArray(listOf(repeated, repeated))) }.toString()
+        assertNotNull(runCatching { client.imports() }.exceptionOrNull())
     }
 }

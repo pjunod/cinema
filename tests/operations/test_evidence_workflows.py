@@ -127,7 +127,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
                 module.preflight(Path("/owned"), {}, "http://localhost/readyz", 10800, receipt, False)
             self.assertEqual(clock[0], 0)
     def test_manual_fuzz_only_keeps_all_five_campaigns_and_skips_runtime_sweeps(self) -> None:
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         inputs = workflow.split("    inputs:\n", 1)[1].split("\nenv:", 1)[0]
         selector = inputs.split("      fuzz_only:\n", 1)[1].split("      seed_pgs_crash:", 1)[0]
         self.assertIn("type: boolean", selector)
@@ -212,9 +212,9 @@ class EvidenceWorkflowCase(unittest.TestCase):
             self.assertEqual(command[-5:], [selector, "--", "--exact", "--ignored", "--test-threads=1"])
 
     def test_runtime_sweeps_do_not_trigger_on_prs_or_main_pushes(self) -> None:
-        for name in ("ci", "effort-ci", "lint", "cluster-store-backstop",
+        for name in ("ci", "effort-ci", "lint",
                      "release-readiness", "validation-nightly"):
-            workflow = self.read(f".github/workflows/{name}.yml")
+            workflow = self.read(f".forgejo/workflows/{name}.yml")
             triggers = workflow.split("on:\n", 1)[1].split("\njobs:", 1)[0]
             self.assertIn("workflow_dispatch:", triggers)
             self.assertNotIn("  pull_request:", triggers)
@@ -227,7 +227,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
                 self.assertIn('  schedule:\n    - cron: "0 6 * * 1"\n', triggers)
                 continue
             self.assertNotIn("  schedule:", triggers)
-        fast = self.read(".github/workflows/main-fast-lane.yml")
+        fast = self.read(".forgejo/workflows/main-fast-lane.yml")
         self.assertIn(
             "types: [opened, synchronize, reopened, ready_for_review, "
             "converted_to_draft, labeled]",
@@ -283,14 +283,10 @@ class EvidenceWorkflowCase(unittest.TestCase):
             "`pull_request` `labeled` with `fast-lane`",
             "remove the label before",
         )
-        # `swarm/` and AGENTS.md carry none of these today, and they are in
-        # scope precisely so they still carry none tomorrow: the fleet reads
-        # its role prompts, not this repository's docs, and the harness plan
-        # records two separate occasions when a process change reached docs/
-        # and never reached swarm/.
+        # AGENTS.md carries none of these today, and it is in scope precisely
+        # so it still carries none tomorrow.
         candidates = [
             *ROOT.glob("docs/**/*.md"),
-            *ROOT.glob("swarm/*.txt"),
             ROOT / "AGENTS.md",
         ]
         offenders = []
@@ -311,7 +307,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         )
 
     def test_fix_evidence_is_manual_and_report_only(self) -> None:
-        workflow = self.read(".github/workflows/fix-evidence.yml")
+        workflow = self.read(".forgejo/workflows/fix-evidence.yml")
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("  pull_request:", workflow)
         self.assertIn("inputs.base_sha", workflow)
@@ -321,7 +317,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("timeout-minutes: 60", workflow)
 
     def test_nightly_mutation_scope_is_bounded_and_artifacted(self) -> None:
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         mutation = self.read("scripts/nightly-mutation")
         self.assertIn("git log --since=7.days --name-only", mutation)
         self.assertIn("60m cargo mutants", mutation)
@@ -335,7 +331,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("name: nightly-mutation-evidence", workflow)
 
     def test_pgs_fuzzer_is_bounded_seeded_artifacted_and_gating(self) -> None:
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         self.assertIn(
             "cargo +nightly-2026-08-01 fuzz run inspect_sup fuzz/corpus/inspect_sup",
             workflow,
@@ -375,7 +371,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         """
         targets = ("fmp4_reader", "rpu_rewrite", "nfo_parse", "epub_facts")
         manifest = self.read("fuzz/parsers/Cargo.toml")
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         campaign = self.read("scripts/fuzz-campaign")
         seeds = self.read("scripts/fuzz-seeds")
 
@@ -448,7 +444,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("| Target | Executions | Corpus before → after | Outcome |", campaign)
 
     def test_nightly_deep_fuzz_and_mutation_jobs_are_independent(self) -> None:
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         deep = workflow.split("\n  deep-validation:\n", 1)[1].split("\n  pgs-fuzz:\n", 1)[0]
         fuzz = workflow.split("\n  pgs-fuzz:\n", 1)[1].split("\n  parser-fuzz:\n", 1)[0]
         parser = workflow.split("\n  parser-fuzz:\n", 1)[1].split("\n  mutation:\n", 1)[0]
@@ -467,7 +463,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
     def test_nightly_runs_and_retains_the_auto_cliff_acceptance(self) -> None:
         makefile = self.read("Makefile")
         points = self.read("validation/points.toml")
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         action = self.read(".github/actions/playwright/action.yml")
 
         self.assertIn("playback-stall-recovery:", makefile)
@@ -484,7 +480,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
 
     def test_pgs_periodic_refresh_and_completion_prune_remain_wired(self) -> None:
         apple = self.read("clients/apple/Sources/PlayerController.swift")
-        server = self.read("crates/plurxd/src/pgs_overlay.rs")
+        server = self.read("crates/plurxd-media-core/src/pgs_overlay.rs")
         self.assertIn("PGSOverlayPolicy.periodicRefreshPosition", apple)
         # The observer hands its position to the overlay step XCTest drives,
         # and that step asks for a tick refresh, never a forced one.
@@ -510,7 +506,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         apple_view = self.read("clients/apple/Sources/PlayerView.swift")
         apple_adapter = self.read("clients/apple/Sources/PlayerRemoteAdapter.swift")
         apple_policy = self.read("clients/apple/Sources/PlayerInputRouting.swift")
-        hls = module_source("crates/plurxd/src/http/hls.rs")
+        hls = module_source("crates/plurxd-http/src/http/hls.rs")
 
         self.assertIn("return realMediaPositionMs(", android)
         self.assertIn("val timeline = sessionPlaybackTimeline(hls, requestedStartMs = ms)", android)
@@ -520,13 +516,16 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("val videoDecoderEvidence = VideoDecoderEvidence()", pipeline)
         self.assertIn("videoDecoderEvidence = videoDecoderEvidence,", pipeline)
         self.assertIn(
-            "return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence)",
+            "return BuiltPlayer(player, progressiveMediaOrigin, autoTransfers, continuousSources, continuousOutput, videoDecoderEvidence, tunnelingRefusals)",
             pipeline,
         )
         self.assertIn(
-            "PreparedFrameRenderersFactory(context, continuousOutput, videoDecoderEvidence)",
+            "PreparedFrameRenderersFactory(context, continuousOutput, videoDecoderEvidence,",
             android_builder,
         )
+        # The selection must know a refused tunnelled output before it opens.
+        self.assertIn("refusesTunneling =", android_builder)
+        self.assertIn("tunnelingRefusals = tunnelingRefusals,", pipeline)
         self.assertIn("autoTransfers.complete(loadEventInfo, mediaLoadData)", pipeline)
         self.assertIn("mediaLoadData.dataType == C.DATA_TYPE_MEDIA", pipeline)
         self.assertIn("autoTransfers.discard(loadEventInfo.uri.toString())", pipeline)
@@ -547,7 +546,9 @@ class EvidenceWorkflowCase(unittest.TestCase):
         hidden = apple_policy.split("case .hidden:", 1)[1].split("case .transport:", 1)[0]
         self.assertIn("case .left, .right, .up, .down, .select, .tapSurface: .reveal", hidden)
         self.assertNotIn("controller.skip", hidden)
-        self.assertIn("skipped Apple HEVC tier normalization", hls)
+        # High-tier titles keep their own init and a real master.
+        self.assertNotIn("tier normalization", hls)
+        self.assertNotIn("should_serve_high_tier_media_playlist", hls)
 
     def test_prepared_switches_preserve_authority_and_real_frame_evidence(self) -> None:
         apple = self.read("clients/apple/Sources/PlayerController.swift")
@@ -565,10 +566,11 @@ class EvidenceWorkflowCase(unittest.TestCase):
         )[0]
         # The first park converts the wall-time lead at the incumbent's own
         # rate; the default 1.0 would mis-place the rendezvous off 1x.
-        self.assertIn(
-            "parkSuccessor(hold.park(monotonicNowMs(), realPosition(), "
-            "player.playbackParameters.speed.toDouble()), originMs, successor)",
+        self.assertRegex(
             android_poll,
+            r"parkSuccessor\(\s*hold\.park\(\s*monotonicNowMs\(\),\s*realPosition\(\),"
+            r"\s*player\.playbackParameters\.speed\.toDouble\(\),"
+            r"\s*initialLeadMs\s*=\s*lead\s*\),\s*originMs,\s*successor\s*\)",
         )
         self.assertIn("successor.seekTo(successorAttachPositionMs", android_poll)
         self.assertIn("val restored = rollbackSwitchedReplacement()", android_poll)
@@ -658,10 +660,10 @@ class EvidenceWorkflowCase(unittest.TestCase):
 
     def test_library_channel_collection_urls_match_router_and_fail_truthfully(self) -> None:
         # The router's tests moved into http/tests.rs on 2026-10-17.
-        http = self.read("crates/plurxd/src/http/mod.rs") + self.read(
-            "crates/plurxd/src/http/tests.rs"
+        http = self.read("crates/plurxd-http/src/http/mod.rs") + self.read(
+            "crates/plurxd-http/src/http/tests.rs"
         )
-        routes = self.read("crates/plurxd/src/http/library_channels.rs")
+        routes = self.read("crates/plurxd-http/src/http/library_channels.rs")
         web = self.read("crates/plurxd/src/web/pages/library-channels-page.js")
         web_errors = self.read("crates/plurxd/src/web/library-channels.js")
         apple = self.read("clients/apple/Sources/PlurxAPI.swift")
@@ -713,7 +715,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
             "private fun settleCommitOnFirstFrame", 1
         )[0]
         self.assertIn("successorReady = hold.isReady", poll)
-        self.assertIn("successorFilmMs = successorFilmPositionMs(originMs, successor.currentPosition)", poll)
+        self.assertIn("successorFilmMs = preparedFilmPositionMs(successor, originMs, successor.currentPosition)", poll)
         self.assertIn("is RendezvousHold.Step.Commit ->", poll)
         self.assertIn("successor.seekTo", poll)
         self.assertIn("commitPreparedReplacement(step.filmMs)", poll)

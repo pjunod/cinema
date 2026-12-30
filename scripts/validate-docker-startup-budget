@@ -7,12 +7,13 @@ import argparse
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import json
-import ipaddress
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,12 @@ CHUNK_ENV = "PLURX_CLUSTER_SNAPSHOT_CHUNK_TIMEOUT_SECS"
 TRANSFER_ENV = "PLURX_CLUSTER_SNAPSHOT_TRANSFER_TIMEOUT_SECS"
 INSTALL_ENV = "PLURX_CLUSTER_INSTALL_SNAPSHOT_TIMEOUT_SECS"
 CONFIG_ENV = "PLURX_CONFIG"
+DATA_DIR_ENV = "PLURX_DATA_DIR"
+DEFAULT_DATA_DIR = "/var/lib/plurx"
+# Writable roots plurxd creates its first directories under. The data root has
+# a default; the cache and scratch roots are checked only when configured.
+WRITABLE_ROOT_ENVS = (DATA_DIR_ENV, "PLURX_CACHE_DIR", "PLURX_TRANSCODE_DIR")
+POSIX_ACL_XATTR = "system.posix_acl_access"
 HEALTH_ENV = "PLURX_HEALTH_START_PERIOD"
 COMPOSE_FILE = DEPLOY / "docker-compose.yml"
 TRACKED_DEFAULT = re.compile(
@@ -575,75 +582,169 @@ def start_period_for_deployment(
     )
 
 
-def validate_sharing_bridge_recipe(document: dict[str, Any], service: dict[str, Any]) -> None:
-    """Validate an explicit readable bridge recipe, not runtime host isolation."""
-    environment = service_environment(service)
-    explicit = service_config_argument(service) or environment.get(CONFIG_ENV, "")
-    names = (explicit,) if explicit else DEFAULT_CONFIG_PATHS
-    working = str(service.get("working_dir") or "/")
-    configuration = None
-    wanted = None
-    for name in names:
-        candidate = container_path(name, working)
-        mapped, opaque = mapped_config_file(document, service, candidate)
-        if opaque:
-            # The ordinary startup-budget checker owns opaque configurations.
-            # This cannot claim evidence for a hidden listener profile.
-            return
-        if mapped is not None and mapped.is_file():
-            try:
-                configuration = tomllib.loads(mapped.read_text(encoding="utf-8"))
-            except (OSError, tomllib.TOMLDecodeError) as error:
-                raise BudgetError(f"cannot read sharing node config {mapped}: {error}") from error
-            wanted = candidate
-            break
-    if configuration is None:
-        return
-    sharing = configuration.get("sharing", {})
-    if not isinstance(sharing, dict) or sharing.get("listener_profile", "host_loopback") != "docker_bridge":
-        return
-    if service.get("network_mode"):
-        raise BudgetError("Docker Sharing bridge profile forbids network_mode")
-    egress = sharing.get("egress", {})
+def service_identity(service: dict[str, Any]) -> tuple[int, int | None, tuple[int, ...]] | None:
+    """Return the numeric uid, gid and supplementary groups plurxd runs as.
+
+    None means host ownership cannot judge it: the user is unset (the image's
+    own USER) or a name, or a group_add entry is a name, which only the image's
+    group database resolves.
+    """
+    user = service.get("user")
+    if user is None or str(user) == "":
+        return None
+    uid_text, _, gid_text = str(user).partition(":")
+    if not uid_text.isdigit() or (gid_text and not gid_text.isdigit()):
+        return None
+    added = [str(group) for group in service.get("group_add", []) or []]
+    if not all(group.isdigit() for group in added):
+        return None
+    return int(uid_text), int(gid_text) if gid_text else None, tuple(map(int, added))
+
+
+def engine_shares_host_ownership() -> bool:
+    """True only when this machine's stat() is what the container sees.
+
+    That is a local, rootful, native-Linux engine. A remote engine (DOCKER_HOST,
+    a context) keeps the bind source on another machine; Docker Desktop maps
+    ownership through its VM; rootless and userns-remap shift every uid. There
+    the daemon's own refusal of a missing source (create_host_path: false) is
+    the check, and host modes say nothing.
+    """
+    if platform.system() != "Linux":
+        return False
+    endpoint = "" if os.environ.get("DOCKER_CONTEXT") else os.environ.get("DOCKER_HOST", "")
     try:
-        address = ipaddress.IPv4Address(egress.get("address", ""))
-        private = any(address in ipaddress.IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
-        bind_ip, separator, port = str(sharing.get("bind", "")).rpartition(":")
-        listener = ipaddress.IPv4Address(bind_ip)
-        target = int(port)
-    except (ValueError, AttributeError) as error:
-        raise BudgetError("Docker Sharing needs an IPv4 bind and concrete local_address egress") from error
-    if not private or egress.get("mode") != "local_address" or listener not in (address, ipaddress.IPv4Address("0.0.0.0")) or not 1 <= target <= 65535:
-        raise BudgetError("Docker Sharing bind/egress does not match the explicit bridge profile")
-    matches = [port for port in service.get("ports", []) if isinstance(port, dict) and port.get("target") == target]
-    if len(matches) != 1 or matches[0].get("host_ip") != "127.0.0.1" or matches[0].get("protocol", "tcp") != "tcp":
-        raise BudgetError("Docker Sharing must publish its listener exactly once on host 127.0.0.1 over TCP")
+        if not endpoint:
+            endpoint = subprocess.run(
+                ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                capture_output=True, text=True, timeout=20, check=True,
+            ).stdout.strip()
+        if not endpoint.startswith("unix://"):
+            return False
+        info = json.loads(subprocess.run(
+            ["docker", "info", "--format", "{{json .}}"],
+            capture_output=True, text=True, timeout=20, check=True,
+        ).stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    if "docker desktop" in str(info.get("OperatingSystem", "")).lower():
+        return False
+    options = info.get("SecurityOptions") or []
+    return not any("name=rootless" in str(option) or "name=userns" in str(option) for option in options)
+
+
+def writable_by(status: os.stat_result, uid: int, gids: tuple[int, ...]) -> bool:
+    if uid == 0:
+        return True
+    mode = status.st_mode
+    if status.st_uid == uid:
+        return mode & 0o300 == 0o300
+    if status.st_gid in gids:
+        return mode & 0o030 == 0o030
+    return mode & 0o003 == 0o003
+
+
+def has_posix_acl(path: Path) -> bool:
     try:
-        published = int(matches[0].get("published", ""))
-    except (ValueError, TypeError) as error:
-        raise BudgetError("Docker Sharing needs one explicit host port") from error
-    if not 1 <= published <= 65535:
-        raise BudgetError("Docker Sharing needs one explicit host port")
-    networks = service.get("networks", {})
-    declared = document.get("networks", {})
-    selected = [
-        name for name, settings in networks.items()
-        if isinstance(settings, dict) and settings.get("ipv4_address") == str(address)
-        and isinstance(declared.get(name), dict) and declared[name].get("driver") == "bridge"
-        and not declared[name].get("external")
-    ] if isinstance(networks, dict) and isinstance(declared, dict) else []
-    if len(selected) != 1:
-        raise BudgetError("Docker Sharing egress must match a static address on an explicit Compose bridge")
-    priorities = {name: settings.get("gw_priority", 0) if isinstance(settings, dict) else 0 for name, settings in networks.items()}
-    if any(isinstance(value, bool) or not isinstance(value, int) for value in priorities.values()) or priorities[selected[0]] <= max([0] + [value for name, value in priorities.items() if name != selected[0]]):
-        raise BudgetError("Docker Sharing bridge must have an explicit gw_priority higher than every other attached network")
-    readonly = any(
-        isinstance(volume, dict) and volume.get("type") == "bind" and volume.get("read_only") is True
-        and container_path(str(volume.get("target", "")), "/") == wanted
-        for volume in service.get("volumes", [])
+        return POSIX_ACL_XATTR in os.listxattr(path)
+    except (AttributeError, OSError):
+        return False
+
+
+def writable_bind(service: dict[str, Any], wanted: PurePosixPath) -> tuple[Path, Path] | None:
+    """Return (bind source, host path of wanted) for the deepest bind covering it."""
+    deepest: tuple[int, dict[str, Any], PurePosixPath] | None = None
+    for volume in service.get("volumes", []) or []:
+        if not isinstance(volume, dict) or "target" not in volume:
+            continue
+        target = container_path(str(volume["target"]), "/")
+        try:
+            relative = wanted.relative_to(target)
+        except ValueError:
+            continue
+        if deepest is None or len(target.parts) > deepest[0]:
+            deepest = (len(target.parts), volume, relative)
+    if deepest is None:
+        return None
+    _, volume, relative = deepest
+    if volume.get("type") != "bind" or not volume.get("source") or volume.get("read_only") is True:
+        return None
+    source = Path(str(volume["source"]))
+    return source, source.joinpath(*relative.parts) if relative.parts else source
+
+
+def warn(message: str) -> None:
+    print(f"docker startup preflight: {message}", file=sys.stderr)
+
+
+def check_writable_root(name: str, wanted: PurePosixPath, source: Path, host: Path,
+                        identity: tuple[int, int | None, tuple[int, ...]] | None) -> None:
+    uid, gid, groups = identity if identity else (None, None, ())
+    owner = f"{uid}:{gid if gid is not None else uid}" if identity else None
+    quoted = shlex.quote(str(source))
+    # plurxd creates a configured root below its bind itself; what must exist
+    # and be writable is then the nearest directory it will create it in.
+    path = host
+    while path != source and not os.path.lexists(path):
+        path = path.parent
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise BudgetError(f"{name} bind source {source} is a symlink to nothing; point it at a directory") from None
+        how = (
+            f"sudo install -d -o {uid} -g {gid if gid is not None else uid} {quoted}" if identity
+            else "create it owned by the uid the container runs as (PUID:PGID)"
+        )
+        raise BudgetError(
+            f"{name} bind source {source} (mounted at {wanted}) does not exist; "
+            f"Compose will not create it. {how}"
+        ) from None
+    except PermissionError as error:
+        warn(f"cannot inspect {name} bind source {source} ({error}); ownership not checked")
+        return
+    except OSError as error:
+        raise BudgetError(f"cannot inspect {name} bind source {source}: {error}") from error
+    if not stat.S_ISDIR(status.st_mode):
+        raise BudgetError(f"{name} bind source {path} is not a directory")
+    if identity is None or has_posix_acl(path):
+        return
+    if writable_by(status, uid, (*((gid,) if gid is not None else ()), *groups)):
+        return
+    fix = (
+        f"sudo chmod u+rwx {shlex.quote(str(path))}" if status.st_uid == uid
+        else f"sudo chown -R {owner} {shlex.quote(str(path))}"
     )
-    if not readonly:
-        raise BudgetError("Docker Sharing node config must be an explicit read-only file bind")
+    raise BudgetError(
+        f"{name} directory {path} is owned by {status.st_uid}:{status.st_gid} mode "
+        f"{stat.S_IMODE(status.st_mode):04o}, but plurxd runs as {owner} (PUID:PGID) "
+        f"and could not write it; fix it with: {fix}"
+    )
+
+
+def validate_writable_roots(service: dict[str, Any]) -> None:
+    """Refuse a writable root plurxd could not use before Compose mutates anything.
+
+    A missing short-syntax bind source used to be created by Docker as
+    root:root 0755, so a fresh install crash-looped on plurxd's first mkdir.
+    Only a local rootful native-Linux engine can be judged from here.
+    """
+    environment = service_environment(service)
+    roots = []
+    for name in WRITABLE_ROOT_ENVS:
+        value = environment.get(name) or (DEFAULT_DATA_DIR if name == DATA_DIR_ENV else "")
+        if value:
+            wanted = container_path(value, "/")
+            bind = writable_bind(service, wanted)
+            if bind is not None:
+                roots.append((name, wanted, *bind))
+    if not roots or not engine_shares_host_ownership():
+        return
+    identity = service_identity(service)
+    for name, wanted, source, host in roots:
+        check_writable_root(name, wanted, source, host, identity)
 
 
 def validate_document(
@@ -651,7 +752,7 @@ def validate_document(
 ) -> Budget:
     limits = limits or load_source_limits()
     service = plurxd_service(document)
-    validate_sharing_bridge_recipe(document, service)
+    validate_writable_roots(service)
     health_seconds = resolved_health_seconds(service)
     (
         (chunk_seconds, chunk_source),

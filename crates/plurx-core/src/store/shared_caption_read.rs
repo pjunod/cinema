@@ -46,15 +46,29 @@ pub struct GrantCaptionRead {
     pub now_ms: i64,
     pub query: GrantCaptionQuery,
 }
+// Only content-proved assets leave the Source: an unpromoted provisional key
+// holds only on the node and boot that attested it. Within such an asset a
+// core published under an unconfirmed binding leaves only once its boot
+// re-proves the digest (`PROVED`); the asset's other cores were produced from
+// proved bytes and stay readable. An asset holding such a core never reads
+// as complete, and its manifest revision moves when the core is proved or
+// discarded, so a Shared reader re-leases to see the change.
 const SCOPE: &str = r#"a.file_id=json_extract($1,'$.principal.file_id') AND a.retired_at_ms IS NULL
+ AND (a.source_proof_kind='sha256' OR a.promoted_sha256 IS NOT NULL)
  AND EXISTS(SELECT 1 FROM files f WHERE f.id=a.file_id AND f.size=json_extract(a.source_json,'$.source_size') AND f.mtime=json_extract(a.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL)"#;
+const PROVED: &str = "s.unproved_boot IS NULL";
 const LEASE: &str = r#"l.asset_id=a.id AND a.id=json_extract($1,'$.asset_id') AND l.id=json_extract($1,'$.lease_id') AND l.grant_id=json_extract($1,'$.principal.grant_id')
  AND l.principal=json_extract($1,'$.principal.binding_sha256') AND l.file_id=a.file_id AND l.expires_at_ms>json_extract($1,'$.now_ms')"#;
-const ASSET: &str = r#"json_object('asset_id',a.id,'file_id',CAST(a.file_id AS TEXT),'content_revision',a.source_sha256,
+const ASSET: &str = concat!(
+    r#"json_object('asset_id',a.id,'file_id',CAST(a.file_id AS TEXT),'content_revision',a.source_sha256,
  'profile_id',a.profile_id,'model_id',json_extract(a.profile_json,'$.model_id'),'model_sha256',json_extract(a.profile_json,'$.model_sha256'),
  'task',COALESCE(json_extract(a.profile_json,'$.task'),'translate'),'audio_index',a.audio_index,'spoken_language',a.spoken_language,
  'output_language',CASE WHEN json_extract(a.profile_json,'$.task')='transcribe' THEN a.spoken_language ELSE 'en' END,
- 'duration_ms',a.duration_ms,'manifest_revision',CAST(a.manifest_revision AS TEXT),'state',op.state,'stopped',op.stopped,'reason',op.reason)"#;
+ 'duration_ms',a.duration_ms,'manifest_revision',CAST(a.manifest_revision AS TEXT),
+ 'state',CASE WHEN op.state='complete' AND NOT "#,
+    crate::store::subtitle_translation_publication::no_unproved_cores!(),
+    r#" THEN 'partial' ELSE op.state END,'stopped',op.stopped,'reason',op.reason)"#
+);
 fn bad() -> StoreError {
     StoreError::Task("invalid Shared caption read".into())
 }
@@ -115,7 +129,7 @@ pub(super) async fn read<T: QueueSql>(
             }
             body["low"] = (position_ms - 30_000).max(0).into();
             body["high"] = position_ms.saturating_add(90_000).into();
-            format!("SELECT json_object('segment_id',s.segment_id,'digest',s.digest,'start_ms',s.start_ms,'end_ms',s.end_ms) AS result_json FROM subtitle_translation_segments s JOIN subtitle_translation_assets a ON a.id=s.asset_id JOIN shared_caption_read_leases l ON l.asset_id=a.id WHERE {SCOPE} AND {LEASE} AND s.accepted_revision<=l.manifest_revision AND s.end_ms>json_extract($1,'$.low') AND s.start_ms<json_extract($1,'$.high') ORDER BY s.core_index LIMIT 9")
+            format!("SELECT json_object('segment_id',s.segment_id,'digest',s.digest,'start_ms',s.start_ms,'end_ms',s.end_ms) AS result_json FROM subtitle_translation_segments s JOIN subtitle_translation_assets a ON a.id=s.asset_id JOIN shared_caption_read_leases l ON l.asset_id=a.id WHERE {SCOPE} AND {LEASE} AND {PROVED} AND s.accepted_revision<=l.manifest_revision AND s.end_ms>json_extract($1,'$.low') AND s.start_ms<json_extract($1,'$.high') ORDER BY s.core_index LIMIT 9")
         }
         GrantCaptionQuery::Segment {
             asset_id,
@@ -127,7 +141,7 @@ pub(super) async fn read<T: QueueSql>(
                 return Err(bad());
             }
             body["segment_id"] = segment_id.into();
-            format!("SELECT json_object('body',s.body,'digest',s.digest) AS result_json FROM subtitle_translation_segments s JOIN subtitle_translation_assets a ON a.id=s.asset_id JOIN shared_caption_read_leases l ON l.asset_id=a.id WHERE {SCOPE} AND {LEASE} AND s.accepted_revision<=l.manifest_revision AND s.segment_id=json_extract($1,'$.segment_id')")
+            format!("SELECT json_object('body',s.body,'digest',s.digest) AS result_json FROM subtitle_translation_segments s JOIN subtitle_translation_assets a ON a.id=s.asset_id JOIN shared_caption_read_leases l ON l.asset_id=a.id WHERE {SCOPE} AND {LEASE} AND {PROVED} AND s.accepted_revision<=l.manifest_revision AND s.segment_id=json_extract($1,'$.segment_id')")
         }
     };
     store

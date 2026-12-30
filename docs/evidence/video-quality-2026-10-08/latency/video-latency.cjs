@@ -585,11 +585,15 @@ async function main() {
     { server: opt.server, server_log: "info", startup_timeout_ms: 180000 },
     path.join(scratch, "empty"),
   );
+  await api(daemon.baseUrl, "/cluster/jobs/pause", {
+    token: daemon.token,
+    method: "POST",
+    body: { group: "analysis", paused: true },
+  });
   await api(daemon.baseUrl, "/settings", {
     token: daemon.token,
     method: "PUT",
     body: {
-      vod_index_mins: 0,
       chapter_thumbnails: false,
       subtitle_backfill: false,
       cache_produce_mins: 0,

@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import tv.plurx.app.data.AudioStream
 import tv.plurx.app.data.AudioTrack
 import tv.plurx.app.data.DynamicRange
 import tv.plurx.app.data.HdrType
@@ -21,7 +22,7 @@ class MediaFactsTest {
         assertEquals(
             listOf(
                 LabelledFact("HEVC", "codec"),
-                LabelledFact("3840×2160", "2160P"),
+                LabelledFact("3840×2160", "4K"),
                 LabelledFact("HDR10", "dynamic range"),
                 LabelledFact("10-bit", "depth"),
                 LabelledFact("58.4 Mbps", "bitrate"),
@@ -118,6 +119,27 @@ class MediaFactsTest {
             activeGeneration = generation).any { it.kind == MediaFactKind.ToneMapping })
     }
 
+    /**
+     * Bad Boys: Ride or Die tone-mapped on a VA-API node: the session says
+     * `tone_mapped` but carries no peak, because that graph takes none. The
+     * pill follows the flag; the peak is only detail.
+     */
+    @Test
+    fun toneMappingPillFollowsTheSessionFlagWithoutAPeak() {
+        fun pills(mapped: Boolean?, peak: Long? = null, source: String? = null) =
+            playerMediaFacts(null, null, delivered = "sdr", toneMapped = mapped,
+                toneMapPeakNits = peak, toneMapPeakSource = source)
+                .filter { it.kind == MediaFactKind.ToneMapping }
+        assertEquals(listOf("Tone mapping"), pills(true).map { it.label })
+        assertEquals(1, pills(true, 1000, "cll").size)
+        assertTrue(pills(false).isEmpty())
+        // The flag is the server's word: a stray peak cannot overrule it.
+        assertTrue(pills(false, 1000, "cll").isEmpty())
+        // An older server sends no flag; its peak still answers.
+        assertEquals(1, pills(null, 1000, "cll").size)
+        assertTrue(pills(null).isEmpty())
+    }
+
     @Test
     fun nativeDynAndServerToneMappingDescribeDifferentAppliedPaths() {
         val file = MediaFileDto(id = 8, filename = "native-p8.mp4", hdr = "dolby_vision",
@@ -183,17 +205,37 @@ class MediaFactsTest {
             index = 0,
             codec = "eac3",
             channels = 8,
-            title = "Dolby Atmos",
+            title = "English",
             default = true,
+            object_audio = "eac3_joc",
         )
 
         val facts = playerMediaFacts(file, audio)
 
-        assertEquals(listOf("1080P", "Dolby Vision P8", "ATMOS 7.1"), facts.map { it.label })
+        assertEquals(listOf("1080p", "Dolby Vision P8", "ATMOS 7.1"), facts.map { it.label })
         assertEquals(
             listOf(MediaFactKind.Resolution, MediaFactKind.DynamicRange, MediaFactKind.Audio),
             facts.map { it.kind },
         )
+    }
+
+    @Test
+    fun objectAudioIsTheServersProbeFactAndNeverTheTitle() {
+        assertEquals("ATMOS" to "Dolby Atmos", audioMark("truehd", "truehd_atmos"))
+        assertEquals("ATMOS" to "Dolby Atmos", audioMark("eac3", "eac3_joc"))
+        assertEquals("DTS:X" to "DTS:X", audioMark("dts", "dts_x"))
+        assertEquals("TRUEHD" to "Dolby TrueHD", audioMark("truehd", "none"))
+        val titled = MediaFileDto(
+            id = 1, filename = "f.mkv",
+            audio_streams = listOf(
+                AudioStream(index = 0, codec = "dts", channels = 8, title = "Dolby Atmos", object_audio = "none"),
+                AudioStream(index = 1, codec = "truehd", channels = 8, title = null, object_audio = "truehd_atmos"),
+            ),
+        )
+        assertEquals(listOf("Atmos", "7.1"), qualityFacts(titled).map { it.label })
+        // A server that does not say leaves the codec's own name.
+        val unknown = titled.copy(audio_streams = listOf(AudioStream(index = 0, codec = "truehd", channels = 8, title = "Atmos")))
+        assertEquals(listOf("TrueHD", "7.1"), qualityFacts(unknown).map { it.label })
     }
 
     @Test
@@ -207,14 +249,14 @@ class MediaFactsTest {
         )
 
         assertEquals(
-            listOf("2160P", "HEVC", "SDR"),
+            listOf("4K", "HEVC", "SDR"),
             detailMediaFacts(file).map { it.label },
         )
     }
 
     @Test
     fun lightweightItemResolutionUsesTheSameTechnicalBadgeVocabulary() {
-        assertEquals("2160P", itemResolutionFact(2_160)?.label)
+        assertEquals("4K", itemResolutionFact(2_160)?.label)
         assertEquals(MediaFactKind.Resolution, itemResolutionFact(2_160)?.kind)
     }
 

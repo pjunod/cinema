@@ -77,7 +77,8 @@ function playbackFileSuffix(suffix){
   if(new RegExp(`^subs/${index}(?:\\.vtt)?$`).test(suffix)
     ||new RegExp(`^subs/${index}/overlay\\.json$`).test(suffix)
     ||new RegExp(`^subs/${index}/overlay/[a-f0-9]{64}/objects/[a-f0-9]{64}\\.png$`).test(suffix)
-    ||new RegExp(`^chapters/${index}/thumb$`).test(suffix)) return suffix;
+    ||new RegExp(`^chapters/${index}/thumb$`).test(suffix)
+    ||/^scrub-previews(?:\/[a-f0-9]{16}\/(?:0|[1-9][0-9]{0,3}))?$/.test(suffix)) return suffix;
   playbackFileReject();
 }
 // Only local files may start AI work or change their stored subtitle tracks.
@@ -98,12 +99,19 @@ function localPlaybackFileWorkSuffix(suffix){
 function sharedPlaybackFileSuffix(suffix){
   if(typeof suffix==="string"&&/^(?:captions|captions\/[a-f0-9]{64}\/(?:manifest|segments\/[a-f0-9]{64}))$/.test(suffix))return suffix;
   playbackFileSuffix(suffix);
-  const index=/^(?:subs|chapters)\/([0-9]+)/.exec(suffix);
+  const index=/^(?:subs|chapters|scrub-previews\/[a-f0-9]{16})\/([0-9]+)/.exec(suffix);
   if(index&&Number(index[1])>4095) playbackFileReject();
   return suffix;
 }
 function playbackFileQuery(suffix,query){
   if(!query||typeof query!=="object"||Array.isArray(query)) playbackFileReject();
+  if(/^subtitles\/[0-9]+\/timing$/.test(suffix)&&query.sync_audio_index!==undefined){
+    const {track_id, sync_audio_index, original_dialogue}=query;
+    if(Object.keys(query).length!==3||typeof track_id!=="string"||!/^provider:[1-9][0-9]{0,18}$/.test(track_id)
+      ||!Number.isSafeInteger(sync_audio_index)||sync_audio_index<0||sync_audio_index>999999
+      ||original_dialogue!==true)playbackFileReject();
+    return `track_id=${encodeURIComponent(track_id)}&sync_audio_index=${sync_audio_index}&original_dialogue=true`;
+  }
   if(suffix==="subs/stored.vtt"){
     const id=query.track_id;
     if(Object.keys(query).length!==1||typeof id!=="string"||! /^(?:[a-f0-9]{64}|provider:[0-9]{1,19})$/.test(id))playbackFileReject();
@@ -128,7 +136,7 @@ function playbackFileQuery(suffix,query){
   const capabilities=["client","device","profile","vcodec","vmaxheight","acodec", "container",
     "maxheight","hdr","dv","dvprofile","dvhls","hdr10t"];
   const allowed=suffix==="decision"?capabilities.concat(["force","audio","subtitle","audio_offset_ms",
-    "achannels","capver","hdrtypes","dvdecoders","dvraw","dvstatus"])
+    "achannels","capver","hdrtypes","dvdecoders","dvraw","dvlevels","dvstatus"])
     :suffix==="stream.mp4"?capabilities.concat(["force","audio","audio_offset_ms","start","stream"])
       :suffix.startsWith("chapters/")?["v"]
         :suffix==="ai-subtitles"?["target","audio_index"]
@@ -156,7 +164,7 @@ function playbackFileQuery(suffix,query){
       })) playbackFileReject();
     }else if(["client","profile"].includes(key)){
       if(!/^[a-zA-Z0-9_.-]{1,64}$/.test(text)) playbackFileReject();
-    }else if(["device","capver","hdrtypes","dvdecoders","dvraw","dvstatus"].includes(key)){
+    }else if(["device","capver","hdrtypes","dvdecoders","dvraw","dvlevels","dvstatus"].includes(key)){
       if(text.length>256||/[\u0000-\u001f\u007f]/.test(text)) playbackFileReject();
     }else if(key==="achannels"){
       if(!/^(?:[1-9]|1[0-6])$/.test(text)) playbackFileReject();

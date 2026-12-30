@@ -76,7 +76,7 @@ class SelectedNodePreflightTests(unittest.TestCase):
         from validation import workspace_rust_continuation as workspace
 
         raw = mirror_guard.read_file(
-            Path(__file__).resolve().parents[2] / '.github/workflows/ci.yml', binary=True)
+            Path(__file__).resolve().parents[2] / '.forgejo/workflows/ci.yml', binary=True)
         projected = workspace.selected_preflight_projection(raw)
         self.assertNotIn(b'root_ownership_retained', projected)
         self.assertNotIn(b'NODE_SELECTION', projected)
@@ -89,7 +89,11 @@ class SelectedNodePreflightTests(unittest.TestCase):
                                        b'validation.native_python_execute unsupported'),
                     raw.replace(b"&& needs.preflight.outputs.apple_native_retained != 'true'",
                                 b'&& false'),
-                    raw.replace(b'\n  rust_compile:\n', b'\n  rust_compile:\n    # unreviewed compiler job\n', 1),
-                    raw + b'\n# unreviewed workflow change\n'):
+                    raw.replace(b'\n  preflight:\n', b'\n  preflight:\n    continue-on-error: true\n', 1),
+                    raw + b'\nenv:\n  NODE_OPTIONS: --test-only\n'):
             with self.subTest(bad=bad[-100:]), self.assertRaises(r.ReceiptError):
                 workspace.selected_preflight_projection(bad)
+        for free in (raw.replace(b'\n  rust_compile:\n', b'\n  rust_compile:\n    # a comment\n', 1),
+                     raw + b'\n# a comment after the last job\n'):
+            with self.subTest(free=free[-100:]):
+                self.assertEqual(workspace.selected_preflight_projection(free), projected)

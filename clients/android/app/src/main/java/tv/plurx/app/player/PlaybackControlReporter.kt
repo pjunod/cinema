@@ -59,8 +59,8 @@ object PlaybackControl {
      * `"prepare_replacement"` as an action type never fires. The transaction is
      * named for the transaction; the tag is named for the moment.
      *
-     * `crates/plurxd/src/playback_control.rs:53` and its
-     * `ControlAction::vocabulary_name()` at `:1730` are the two sides.
+     * `crates/plurxd-playback/src/playback_control.rs` defines
+     * `PREPARE_REPLACEMENT_ACTION` and `ControlAction::vocabulary_name()`.
      *
      * [SUPPORTED_ACTIONS] spells these literally rather than referring to the
      * constants: `tests/validation/test_control_wire_conformance.py` reads that
@@ -98,8 +98,8 @@ object PlaybackControl {
     /**
      * The server's own bounds, mirrored so a malformed `prepare` is refused
      * here rather than acted on. Every one is copied from
-     * `crates/plurxd/src/playback_control.rs` — `MAX_MEDIA_MILLIS` at `:34`,
-     * `MAX_ACTION_ID_LEN` at `:56`, `MAX_PLAYLIST_URL_LEN` at `:58` — and
+     * `crates/plurxd-playback/src/playback_control.rs` — `MAX_MEDIA_MILLIS`,
+     * `MAX_ACTION_ID_LEN`, `MAX_PLAYLIST_URL_LEN` — and
      * [MAX_HEIGHT] above is already `crate::transcode::MAX_HEIGHT`.
      */
     const val MAX_MEDIA_MILLIS = 366L * 24 * 60 * 60 * 1_000
@@ -121,7 +121,7 @@ object PlaybackControl {
      * `/api/v1/hls/{session}/index.m3u8` or `…/master.m3u8` and nothing else,
      * with the session segment being the successor's own id.
      *
-     * `is_node_relative_playlist` (`playback_control.rs:1759`) is the server's
+     * `is_node_relative_playlist` (`playback_control.rs`) is the server's
      * copy of this rule, and the relay path already refuses to point a client
      * anywhere. So does this: an absolute URL is refused before any request,
      * even if a future server sends one.
@@ -415,7 +415,7 @@ data class DynamicCapabilities(
  * playing now, and inside a `prepare` action, describing the successor. The
  * difference between the two is what is about to change.
  *
- * `crates/plurxd/src/playback_control.rs:861-891`.
+ * `crates/plurxd-playback/src/playback_control.rs`.
  */
 @Serializable
 data class EffectiveSelection(
@@ -452,15 +452,21 @@ data class EffectiveSelection(
 /**
  * How far a prepared replacement got, named by the transaction it belongs to.
  *
- * Exactly five states, and a sixth is a serde error on the server — a `400`
+ * Exactly six states, and a seventh is a serde error on the server — a `400`
  * with no `invalid_field`, because it never reaches the semantic validator.
- * `crates/plurxd/src/playback_control.rs:490-534`.
+ * `crates/plurxd-playback/src/playback_control.rs`.
  */
 @Serializable
 enum class AcknowledgementState {
     @SerialName("metadata_ready") METADATA_READY,
     @SerialName("buffer_ready") BUFFER_READY,
     @SerialName("committed") COMMITTED,
+    /**
+     * Said once, to the predecessor, after the server accepted the commit: its
+     * drain can end now. A server from before 2026-09 answers `400`, which
+     * costs nothing, because this is the last thing that session is ever sent.
+     */
+    @SerialName("switched") SWITCHED,
     @SerialName("failed") FAILED,
     @SerialName("aborted") ABORTED,
 }
@@ -508,6 +514,7 @@ data class ActionAcknowledgement(
                 ) &&
             (state != AcknowledgementState.BUFFER_READY || bufferedThroughMs != null) &&
             (state != AcknowledgementState.COMMITTED || firstFrameUnixMs != null) &&
+            (state != AcknowledgementState.SWITCHED || firstFrameUnixMs != null) &&
             (state != AcknowledgementState.COMMITTED || committedMediaOriginMs != null)
 }
 
@@ -598,7 +605,7 @@ data class PlaybackControlSnapshot(
      * The acknowledgement this snapshot may actually carry.
      *
      * You may not commit a replacement on the same exchange that ends the
-     * session (`playback_control.rs:253-259`), and the pairing is a `400` that
+     * session (`playback_control.rs`), and the pairing is a `400` that
      * costs the `end` as well as the commit. Dropping the commit rather than
      * the whole snapshot is the cheaper loss: the session still ends on time
      * and the unsettled preparation is reaped at its 330 s deadline, whereas a
@@ -609,7 +616,8 @@ data class PlaybackControlSnapshot(
      */
     val sendableAcknowledgement: ActionAcknowledgement?
         get() = acknowledgement?.takeUnless {
-            demand == PlaybackDemand.END && it.state == AcknowledgementState.COMMITTED
+            demand == PlaybackDemand.END &&
+                (it.state == AcknowledgementState.COMMITTED || it.state == AcknowledgementState.SWITCHED)
         }
 }
 
@@ -728,9 +736,19 @@ data class ControlAction(
      * malformed or newer value can never invalidate the prepare action.
      */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /**
+     * `prepare` only, and optional: how many milliseconds the staged successor
+     * had left when the server built *this* response. Relative, like
+     * [revisitAfterMs], because the two clocks are not synchronised; rendered
+     * per response, so a later exchange for the same `action_id` may carry a
+     * smaller value. Absent (an older server or relay) means no deadline is
+     * known and the client behaves exactly as before.
+     * `docs/playback-control/PREPARATION-DEADLINE-ON-THE-WIRE.md`.
+     */
+    @SerialName("expires_in_ms") val expiresInMs: Long? = null,
 ) {
     /**
-     * `prepared_payload_is_valid` (`playback_control.rs:1776`), client side.
+     * `prepared_payload_is_valid` (`playback_control.rs`), client side.
      *
      * The playlist is checked against this action's *own* `session_id`, as the
      * server checks it: a URL naming a different session is not this
@@ -881,12 +899,24 @@ class PlaybackControlReporter private constructor(
      * keeps its item either way, because control reporting is not playback.
      */
     private val onGaveUp: (String) -> Unit = {},
+    /**
+     * The sleep-inclusive clock a `prepare`'s `expires_in_ms` is anchored on
+     * (`SystemClock.elapsedRealtime` in production). Null stamps nothing, and
+     * an unstamped exchange yields no local deadline.
+     */
+    private val deadlineClock: (() -> Long)? = null,
 ) {
     data class Exchange(
         val request: ControlRequest,
         val response: ControlResponse?,
         val failure: String?,
         val capture: PlaybackControlCapture,
+        /**
+         * [deadlineClock] when this request was handed to the transport. The
+         * deadline is charged from the send, not the arrival, so transit and
+         * relay queueing come out of the client's budget, never the server's.
+         */
+        val requestSentAtMs: Long? = null,
     ) {
         val intentGeneration: Long get() = capture.intentGeneration
     }
@@ -957,10 +987,11 @@ class PlaybackControlReporter private constructor(
             now: () -> Long,
             onExchange: (Exchange) -> Unit = {},
             onGaveUp: (String) -> Unit = {},
+            deadlineClock: (() -> Long)? = null,
         ): PlaybackControlReporter? {
             if (!bootstrap.isValid || !PlaybackControl.isUuid(clientInstanceId)) return null
             return PlaybackControlReporter(
-                bootstrap, clientInstanceId, owner, capture, send, pace, now, onExchange, onGaveUp,
+                bootstrap, clientInstanceId, owner, capture, send, pace, now, onExchange, onGaveUp, deadlineClock,
             )
         }
     }
@@ -1225,7 +1256,11 @@ class PlaybackControlReporter private constructor(
             capabilities = if (repeats) null else snapshot.capabilities,
             observation = snapshot.observation?.bounded(),
             acknowledgement = snapshot.sendableAcknowledgement,
-            supportedActions = PlaybackControl.SUPPORTED_ACTIONS,
+            // A predecessor being told it is finished with must not start
+            // preparing a further successor for the selection it is sent.
+            supportedActions = if (snapshot.acknowledgement?.state == AcknowledgementState.SWITCHED) {
+                PlaybackControl.SUPPORTED_ACTIONS - PlaybackControl.PREPARE_REPLACEMENT_ACTION
+            } else PlaybackControl.SUPPORTED_ACTIONS,
         )
         return PendingRequest(request, newest)
     }
@@ -1238,6 +1273,7 @@ class PlaybackControlReporter private constructor(
             inFlight = true
             bootstrap.url
         }
+        val sentAtMs = deadlineClock?.invoke()
         val outcome = try {
             Result.success(withExchangeDeadline { send(url, request) })
         } catch (cancelled: CancellationException) {
@@ -1297,7 +1333,7 @@ class PlaybackControlReporter private constructor(
                 settlementFollowUp = null
             }
         }
-        onExchange(Exchange(request, response, null, pendingRequest.capture))
+        onExchange(Exchange(request, response, null, pendingRequest.capture, sentAtMs))
         if (request.demand == PlaybackDemand.END) stop()
         else if (response.action.type == "terminal") stopForTerminal(pendingRequest.capture)
     }

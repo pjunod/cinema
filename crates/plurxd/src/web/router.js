@@ -8,7 +8,6 @@ function pagePhaseName(route){
   if(route.startsWith("#/recordings")) return "recordings";
   if(route==="#/library-channels") return "library-channels";
   if(route==="#/activity") return "activity";
-  if(route==="#/analysis") return "analysis";
   if(isSettingsRoute(route)) return "settings";
   return "home";
 }
@@ -62,6 +61,7 @@ async function render(){
     clearAutoplayNextPreparation();
   const generation=++PAGE_RENDER_GENERATION;
   CinemaRemote.clear();
+  if(typeof linkDeviceRelease==="function")linkDeviceRelease();
   cinemaRemoteRouteChanged();
   if(typeof sharedArtworkRetire==="function")sharedArtworkRetire(true);
   if(typeof sharedDecisionRetire==="function")sharedDecisionRetire();
@@ -70,6 +70,7 @@ async function render(){
   if(!TOKEN||!ME) return boot();
   clearInterval(PAGE_TIMER); PAGE_TIMER=null;
   if(!ACT_TIMER) ACT_TIMER=setInterval(pollActivity,4000);
+  if(typeof deviceSignInNearbyStart==="function")deviceSignInNearbyStart();
   // One global timer for due reminders, beside the activity one and for the
   // same reason: the overlay belongs to every page, so a per-page poller would
   // be started and stopped by routes that have nothing to do with it. Thirty
@@ -84,6 +85,8 @@ async function render(){
   // A join token is bearer authority, so leaving Settings drops the only
   // in-memory copy even before a later Settings visit clears it again.
   if(!isSettingsRoute(h)) forgetJoinToken();
+  // A just-made access token secret is bearer authority too.
+  if(!isSettingsRoute(h)&&typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   // A Settings section switch is not a page load: the aggregate the previous
   // section fetched stays cached. Anything else arriving at Settings starts
   // from a clean read. The bare #/settings and the older #/admin are rewritten
@@ -100,6 +103,7 @@ async function render(){
   dvrRouteChanged(h);
   try{
     if(h.startsWith("#/curator-consent?")) await viewCuratorConsent(generation);
+    else if(linkDeviceRoute(h)) await viewLinkDevice(generation);
     else if(h==="#/curator-connections") await viewCuratorConnections(generation);
     else if(h.startsWith("#/read/")) await viewReader(h.split("/")[2],h.split("/")[3]);
     else if(h==="#/shared"||h.startsWith("#/shared/")) await viewSharedCatalogue(generation);
@@ -117,7 +121,6 @@ async function render(){
     else if(h==="#/live-tv") await viewLiveTv(generation);
     else if(h.startsWith("#/recordings")) await viewRecordings(generation);
     else if(h==="#/library-channels") await viewLibraryChannels(generation);
-    else if(h==="#/analysis") await viewAnalysis(generation);
     else if(isSettingsRoute(h)) await viewSettings(generation,!stayingInSettings);
     else await viewHome(generation);
     // Converted routes restore at the moment their content lands; this catches

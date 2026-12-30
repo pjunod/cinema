@@ -245,7 +245,7 @@
     {
       "name": "hold: a routine paced hold is the steady state and never blocks an upgrade",
       "section": "3.2 hold (not evidence: the advisory ahead-window hold and producer_state held)",
-      "note": "The server returns `hold` on every control exchange while the rolling producer's ahead window is full (`resolve_action` and `HoldReason` in crates/plurxd/src/playback_control.rs; only a client that reports `stalled` has it withheld), and `producer_state` reads `held` whenever the producer is suspended. With a healthy buffer, a fast link and encode headroom, that is a producer paced ahead of its viewer, and it is the state upward recovery is meant to happen in. The web emits no cause kind for it; a native classifier that names it must name it `producer-paced`, outside `namedSuppression`. This case fails if `producer-paced` ever joins `namedSuppression`, which is how M0.1 would freeze Auto if it keyed on any hold.",
+      "note": "The server returns `hold` on every control exchange while the rolling producer's ahead window is full (`resolve_action` and `HoldReason` in crates/plurxd-playback/src/playback_control.rs; only a client that reports `stalled` has it withheld), and `producer_state` reads `held` whenever the producer is suspended. With a healthy buffer, a fast link and encode headroom, that is a producer paced ahead of its viewer, and it is the state upward recovery is meant to happen in. The web emits no cause kind for it; a native classifier that names it must name it `producer-paced`, outside `namedSuppression`. This case fails if `producer-paced` ever joins `namedSuppression`, which is how M0.1 would freeze Auto if it keyed on any hold.",
       "sample": {
         "estimateKbps": 24000,
         "recentEstimateKbps": 24000,
@@ -588,7 +588,7 @@
       "viewer_state": "HDR fidelity",
       "rule": "a rung change must not silently change OutputGrade; a downward step out of HDR must be reported",
       "web_gate": null,
-      "finding": "`decideRung` has no grade input and `autoControllerTick` has no grade gate, so the policy cannot tell a rung that keeps HDR10 from one that drops to SDR. The server decides the grade per rung (`hdr10_rung_fits`, `crates/plurxd/src/transcode.rs`), so the client learns of an unexpected SDR transition only after the switch has landed. Design section 3.5 wants it refused while the cause is `link:` only, and section 5.3 counts unexpected SDR transitions as an acceptance metric, so the ladder the policy is given has to carry each rung's grade. That is a server-shaped change (the ladder gains a grade per rung) and belongs to the build plan, not here."
+      "finding": "`decideRung` has no grade input and `autoControllerTick` has no grade gate, so the policy cannot tell a rung that keeps HDR10 from one that drops to SDR. The server decides the grade per rung (`hdr10_rung_fits`, `crates/plurxd-media-core/src/transcode.rs`), so the client learns of an unexpected SDR transition only after the switch has landed. Design section 3.5 wants it refused while the cause is `link:` only, and section 5.3 counts unexpected SDR transitions as an acceptance metric, so the ladder the policy is given has to carry each rung's grade. That is a server-shaped change (the ladder gains a grade per rung) and belongs to the build plan, not here."
     },
     {
       "viewer_state": "A stall-scoped control verdict",

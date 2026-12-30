@@ -129,6 +129,16 @@ class PlaybackFileContextTest {
             assertThrows(IllegalArgumentException::class.java) { bound.translatedDeliveryPath(value) }
         }
         assertThrows(IllegalArgumentException::class.java) { bound.path("decision", mapOf("upstreamURL" to "https://a.test")) }
+        // Every probe-evidence key the capability probe produces is in the
+        // decision vocabulary, at the longest value the probe can make.
+        val evidence = capabilityDiagnostics(
+            "1.2.3(45)",
+            setOf(HdrType.DOLBY_VISION),
+            (1..12).map { DolbyVisionDecoderFacts("c2.vendor.dolby-vision.decoder.number-$it", mapOf(0x20 to 0x100), tunneling = true) },
+            listOf(5),
+        )
+        assertEquals(setOf("capver", "hdrtypes", "dvdecoders", "dvraw", "dvlevels", "dvstatus"), evidence.keys)
+        bound.path("decision", evidence)
     }
     @Test fun actualLocalRetrofitCallersPreserveExactIdsAndRejectSharedFallback(): Unit = runBlocking {
         Session.origin = "https://b.test"; Session.token = "fixture-bearer"

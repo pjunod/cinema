@@ -2,7 +2,10 @@ package tv.plurx.app.player
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.Json
+import tv.plurx.app.data.PlaybackQuality
 
 /**
  * The rendezvous, driven by two simulated clocks.
@@ -343,6 +346,83 @@ class RendezvousModelTest {
         hold.seekReady(8_000) // repeated state callbacks cannot grow the same park's receipt
         hold.ready(9_000)
         assertEquals(200L, hold.observedSeekMs)
+    }
+
+    @Test
+    fun reconstructedFelWaitsForRetryRunwayOnlyAsAnOptionalUpgrade() {
+        val reconstructed = Json.decodeFromString<ControlAction>(
+            """{"type":"prepare","enhancement":{"active":["FEL","RPU","DYN"],"details":[],
+                "requires_effective_processing":false}}"""
+        )
+        val converted = Json.decodeFromString<ControlAction>(
+            """{"type":"prepare","enhancement":{"active":["DYN"],"details":[
+                {"badge":"FEL","active":false,"text":"The enhancement layer was dropped."}],
+                "requires_effective_processing":false}}"""
+        )
+        val processedHdr = Json.decodeFromString<ControlAction>(
+            """{"type":"prepare","enhancement":{"active":["RPU"],"details":[],
+                "requires_effective_processing":true}}"""
+        )
+        val directed = DirectedChange(epoch = 1, quality = PlaybackQuality.Auto)
+
+        assertTrue(shouldWaitForPreparedRetryRunway(reconstructed, false, null))
+        assertTrue(shouldWaitForPreparedRetryRunway(processedHdr, false, null))
+        assertFalse(shouldWaitForPreparedRetryRunway(converted, false, null))
+        assertFalse(shouldWaitForPreparedRetryRunway(reconstructed, true, null))
+        assertFalse(shouldWaitForPreparedRetryRunway(reconstructed, false, directed))
+    }
+
+    @Test
+    fun optionalVodMakesRoomForTheFirstColdSeekWithoutExtendingRetries() {
+        val hold = RendezvousHold(floorFilmMs = 6_006L)
+        val park = hold.park(50L, 7_103L, initialLeadMs = PROCESSED_VOD_INITIAL_LEAD_MS)
+        assertEquals(12_103L, park.rendezvousFilmMs)
+        hold.seekReady(2_800L)
+        hold.ready(4_300L)
+        val commit = hold.fire(5_050L, 12_103L, 12_103L, true, 1.0,
+            bufferedThroughForRetryMs = 16_016L)
+        assertEquals(RendezvousHold.Step.Commit(12_103L), commit)
+
+        val retry = hold.fire(5_350L, 12_403L, 12_103L, true, 1.0,
+            bufferedThroughForRetryMs = 20_020L)
+        assertEquals(RendezvousHold.Step.Repark(RendezvousHold.Park(15_403L, false)), retry)
+    }
+
+    @Test
+    fun optionalEnhancementKeepsItsParkUntilTheRetryHasLoadedRunway() {
+        val hold = RendezvousHold()
+        val parked = hold.park(563, 10_050)
+        assertEquals(11_550L, parked.rendezvousFilmMs)
+        hold.seekReady(700)
+        hold.ready(3_483)
+
+        // Media covered the first park by the time it warmed, but could not
+        // cover the new park 1.5s ahead of the current incumbent.
+        for ((elapsedMs, incumbentMs, bufferedThroughMs) in listOf(
+            Triple(3_483L, 12_969L, 16_016L),
+            Triple(5_701L, 15_188L, 18_018L),
+            Triple(8_030L, 17_519L, 20_020L),
+        )) {
+            val waiting = hold.fire(elapsedMs, incumbentMs, 11_550, true, 1.0,
+                alignmentWindowMs = 41.71, bufferedThroughForRetryMs = bufferedThroughMs)
+            assertEquals(RendezvousHold.Step.Wait(RENDEZVOUS_READY_POLL_MS), waiting)
+            assertEquals(0, hold.reparks)
+            assertEquals(11_550L, hold.rendezvousFilmMs)
+            assertTrue(hold.isReady)
+        }
+
+        // Simulate the buffer catching up to the fresh target and runway.
+        val retry = hold.fire(8_530, 18_019, 11_550, true, 1.0,
+            alignmentWindowMs = 41.71, bufferedThroughForRetryMs = 24_024)
+        assertEquals(RendezvousHold.Step.Repark(RendezvousHold.Park(19_519, false)), retry)
+        assertEquals(1, hold.reparks)
+        assertEquals(false, hold.isReady)
+
+        hold.seekReady(8_700)
+        hold.ready(8_790)
+        val committed = hold.fire(10_030, 19_519, 19_520, true, 1.0,
+            alignmentWindowMs = 41.71, bufferedThroughForRetryMs = 24_024)
+        assertEquals(RendezvousHold.Step.Commit(19_519), committed)
     }
 
     @Test

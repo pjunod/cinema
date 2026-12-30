@@ -33,7 +33,11 @@ DEPLOYED_REVISION = "c9e4edf451e12247a7aa4188903e5ba36888e7e9"
 DEPLOYED_DIGEST = "d07b5601eb330904573fbcee28a2cd3e597f401937bc7b5611a7c29ba894ea6c"
 SLICE_START = "fn normalized_probe_document("
 SLICE_END = "/// Which pacing flags"
-SHIPPED_SOURCE = ROOT / "crates/plurxd/src/ffmpeg.rs"
+# The comparator moved out of the daemon into plurxd-media (crate split, slice 3).
+# The deployed slice above is still read from ffmpeg.rs at its pinned revision.
+SHIPPED_SOURCE = ROOT / "crates/plurxd-media/src/ffprobe_compare.rs"
+PROBE_SOURCE = ROOT / "crates/plurx-core/src/scan/probe.rs"
+SHIPPED_SLICE_END = "#[cfg(test)]\nmod tests;"
 
 PRELUDE = "#![allow(dead_code, unused_imports, clippy::all)]\n"
 
@@ -199,8 +203,29 @@ mod tests {
 '''
 
 
-def slice_of(text: str) -> str:
-    return text[text.index(SLICE_START):text.index(SLICE_END)]
+def slice_of(text: str, end: str = SLICE_END) -> str:
+    return text[text.index(SLICE_START):text.index(end)]
+
+
+def probe_support() -> str:
+    """Keep the shipped comparator's core helpers in the standalone replay."""
+    source = PROBE_SOURCE.read_text()
+
+    def item(marker: str, end: str) -> str:
+        start = source.index(marker)
+        return source[start:source.index(end, start) + len(end)]
+
+    # Extract the namespace and reporter rules from the same checkout as
+    # the comparator. The pinned deployed comparator is self-contained.
+    return "\n".join((
+        "mod plurx_core { pub mod scan { pub mod probe {",
+        "use serde_json::Value;",
+        item("pub const REPORTER_FIELD:", ";"),
+        item("pub const APPLICATION_FIELD_PREFIX:", ";"),
+        item("pub fn is_application_graft(", "\n}"),
+        item("pub fn reporter_of(", "\n}"),
+        "} } }\n",
+    ))
 
 
 def project(root: Path, deployed: str, shipped: str) -> Path:
@@ -212,7 +237,7 @@ def project(root: Path, deployed: str, shipped: str) -> Path:
     (root / "src/main.rs").write_text(
         PRELUDE
         + "mod deployed {\n" + deployed + "}\n"
-        + "mod shipped {\n" + shipped + "}\n"
+        + "mod shipped {\n" + probe_support() + shipped + "}\n"
         + DRIVER + TESTS
     )
     return root / "Cargo.toml"
@@ -236,7 +261,7 @@ def main() -> None:
     ))
     digest = hashlib.sha256(deployed.encode()).hexdigest()
     assert digest == DEPLOYED_DIGEST, digest
-    shipped = slice_of(SHIPPED_SOURCE.read_text())
+    shipped = slice_of(SHIPPED_SOURCE.read_text(), SHIPPED_SLICE_END)
     print(f"Compiler: {compiler}")
     print(f"Deployed: {DEPLOYED_REVISION} (comparator SHA-256 {DEPLOYED_DIGEST})")
     print(f"Shipped:  {SHIPPED_SOURCE.relative_to(ROOT)} in this working tree", flush=True)

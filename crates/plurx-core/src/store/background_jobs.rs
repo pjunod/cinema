@@ -26,12 +26,23 @@ pub use super::background_jobs_library::{
 use super::background_jobs_maintenance::{CANCEL_WAITER_SQL, MAINTENANCE_NEEDED, MAINTENANCE_SQL};
 pub use super::background_jobs_migration::JobMigrationStatus;
 pub use super::background_jobs_observation::{
-    BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
-    SourceIoHolder, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
-    JOB_PROCESSING_WINDOW_MS, SOURCE_LEASE_KINDS,
+    analysis_lane_draining_sql, failure_is_file_verdict, job_drain_key, job_group, job_pause_key,
+    kind_supports_retry, summarize_activity, ActivitySummary, BlockedFacts, CauseActivity,
+    FailureCause, FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn,
+    JobListCursor, JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation,
+    JobRetry, KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, ScanTotals,
+    JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS,
+    JOB_PACE_WINDOW_MS,
 };
 use super::background_jobs_observation::{
-    ATTEMPTS_SQL, COUNTS_SQL, LABELS_SQL, NODE_COMPLETIONS_SQL,
+    causes_sql, job_list_sql, job_paused_sql, kind_queue_sql, latest_run_sql, request_causes_sql,
+    request_failures_page_sql, ATTEMPTS_SQL, ATTEMPT_WINDOW_SQL, COUNTS_SQL, LABELS_SQL,
+    NODE_COMPLETIONS_SQL, SCAN_TOTALS_JOBS, SCAN_TOTALS_SQL,
+};
+pub use super::background_jobs_observation::{
+    BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
+    SourceIoHolder, ARTWORK_NOT_HELD, JOB_METRIC_KINDS, JOB_METRIC_SLOTS, JOB_METRIC_STATES,
+    JOB_PROCESSING_WINDOW_MS, SOURCE_LEASE_KINDS,
 };
 pub use super::background_jobs_offline::JoinOfflineJob;
 use super::background_jobs_publication::PUBLISH_TRANSCODE_SQL;
@@ -103,6 +114,9 @@ pub(crate) const ENCODED_OUTPUT_SQLITE_SCHEMA: i64 = 97;
 // Scheduled full-library ticks reuse an equivalent pending request inside this
 // same admission statement. Reads on individual schedulers cannot deduplicate
 // competing voters, and terminal receipts must not suppress the next scan.
+// A library offer (`library_offer_interval_ms`), which every node repeats until
+// its result is visible, also reuses a finished request made within that
+// interval: the cluster runs it once per interval, not once per node.
 // Both backends execute the same admission statement and schema trigger.
 // The returned snapshot is the verdict that authorized the mutation, not a
 // follow-up read which might observe a different concurrent request.
@@ -494,6 +508,38 @@ macro_rules! claim_maintenance_reader {
     };
 }
 
+// Seek each distinct kind, then seek its newest row by kind and dedupe key.
+// The winner across kinds must be known before testing cache-repair eligibility.
+macro_rules! latest_job_for_dedupe {
+    ($key:literal) => {
+        concat!(
+            "WITH RECURSIVE kinds(kind) AS (
+               SELECT MIN(kind) FROM background_jobs
+               UNION ALL
+               SELECT (SELECT MIN(kind) FROM background_jobs WHERE kind > kinds.kind)
+               FROM kinds WHERE kinds.kind IS NOT NULL
+             )
+             SELECT winner.id FROM kinds
+             JOIN background_jobs winner ON winner.id = (
+               SELECT id FROM background_jobs WHERE kind = kinds.kind AND dedupe_key = ",
+            $key,
+            " ORDER BY created_at_ms DESC, id DESC LIMIT 1)
+             ORDER BY winner.created_at_ms DESC, winner.id DESC LIMIT 1"
+        )
+    };
+}
+
+pub(super) const CACHE_REPAIR_PREDECESSOR_SQL: &str = concat!(
+    "SELECT json_object('id', original.id, 'created_at_ms', original.created_at_ms) AS result_json
+     FROM background_jobs original WHERE original.id = (",
+    latest_job_for_dedupe!("json_extract($1, '$.dedupe_key')"),
+    ")
+       AND original.kind = 'transcode_prepare' AND original.payload_version = 1 AND original.state = 'succeeded'
+       AND json_valid(original.result_ref) AND NOT EXISTS (SELECT 1 FROM transcode_cache_locations location
+         WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
+           AND location.complete = 1)"
+);
+
 pub(super) const ENQUEUE_SQL: &str = concat!(
     r#"
 WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
@@ -522,6 +568,19 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
      AND waiter.request_digest = json_extract(body, '$.request.request_digest')
      AND waiter.state = 'pending' AND job.state IN ('queued','running')
    ORDER BY waiter.created_at_ms, waiter.request_id LIMIT 1), json_extract(body, '$.request.request_id')))
+ WHEN json_type(body, '$.library_offer_interval_ms') IS NOT NULL
+ THEN json_set(body, '$.request.request_id', COALESCE((
+   SELECT waiter.request_id FROM background_library_requests intent
+   JOIN background_job_waiters waiter ON waiter.request_scope = 'library' AND waiter.request_id = intent.request_id
+   LEFT JOIN background_jobs job ON job.id = intent.job_id
+   WHERE intent.library_id = json_extract(body, '$.payload.library_id')
+     AND waiter.request_digest = json_extract(body, '$.request.request_digest')
+     AND ((waiter.state = 'pending' AND job.state IN ('queued','running'))
+       OR (waiter.state IN ('succeeded','failed')
+         -- Bounded both ways: a receipt dated ahead by a fast clock cannot
+         -- hold every later offer until the other nodes catch up.
+         AND abs(json_extract(body, '$.now_ms') - waiter.created_at_ms) < json_extract(body, '$.library_offer_interval_ms')))
+   ORDER BY waiter.created_at_ms DESC, waiter.request_id LIMIT 1), json_extract(body, '$.request.request_id')))
  ELSE body END AS body FROM input
 ), snapshot AS MATERIALIZED (
   SELECT body,
@@ -537,12 +596,24 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     (SELECT state FROM background_job_waiters
       WHERE request_scope = json_extract(body, '$.request.scope')
         AND request_id = json_extract(body, '$.request.request_id')) AS prior_state,
-    (SELECT id FROM background_jobs WHERE dedupe_key = json_extract(body, '$.dedupe_key')
-      AND (state IN ('queued','running','cancelling') OR (json_type(body, '$.legacy_key') IS NOT NULL
-        AND (id = json_extract(body, '$.id') OR id IN (SELECT mapped.job_id FROM background_job_legacy mapped
-            WHERE mapped.state = 'materialized' AND mapped.kind = 'fragment_index_build'
-              AND json_extract(mapped.snapshot_json, '$.cache_key') = json_extract(body, '$.payload.cache_key')))))
-      ORDER BY CASE WHEN state IN ('queued','running','cancelling') THEN 0 ELSE 1 END, created_at_ms DESC, id LIMIT 1) AS keyed_job,
+    COALESCE(
+      (SELECT id FROM background_jobs
+        WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+          AND state IN ('queued','running','cancelling')),
+      CASE WHEN json_type(body, '$.legacy_key') IS NOT NULL THEN
+        (SELECT id FROM background_jobs
+          WHERE dedupe_key = json_extract(body, '$.dedupe_key')
+            AND id IN (
+              SELECT CAST(json_extract(body, '$.id') AS TEXT)
+              UNION
+              SELECT mapped.job_id FROM background_job_legacy mapped
+               WHERE mapped.state = 'materialized'
+                 AND mapped.kind = 'fragment_index_build'
+                 AND json_extract(mapped.snapshot_json, '$.cache_key')
+                     = json_extract(body, '$.payload.cache_key')
+            )
+          ORDER BY created_at_ms DESC, id LIMIT 1)
+      END) AS keyed_job,
     "#,
     text_join_job!(),
     r#" AS text_job
@@ -559,10 +630,30 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND NOT EXISTS(
       SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
       AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
-      AND f.probe_json IS NOT NULL AND json_type(f.probe_json,'$.plurx_dv_levels_v1') IS NULL
+      AND f.probe_json IS NOT NULL AND "#,
+    crate::scan::dv_levels::needs_read_sql!("f.probe_json"),
+    r#"
       AND f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1) THEN 'no_demand'
     WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND active_job IS NULL
       AND (SELECT COUNT(*) FROM background_jobs WHERE kind='dv_levels_scan'
+        AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind')='hdr10plus_generation' AND NOT EXISTS(
+      SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
+      AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
+      AND f.dv_profile IN (7, 8) AND f.dv_bl_compat_id IN (1, 6) AND COALESCE(f.hdr_format, '') <> 'HDR10+'
+      AND NOT EXISTS(SELECT 1 FROM hdr10plus_generated_r1 g WHERE g.file_id=f.id AND g.size=f.size
+        AND g.mtime=f.mtime AND g.version=json_extract(body,'$.payload.version'))) THEN 'no_demand'
+    WHEN json_extract(body,'$.payload.kind')='hdr10plus_generation' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='hdr10plus_generation'
+        AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind')='audio_equivalence_scan' AND NOT EXISTS(
+      SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
+      AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
+      AND f.probe_json IS NOT NULL AND "#,
+    crate::scan::audio_equivalence::needs_measure_sql!("f.probe_json", "f.audio_streams"),
+    r#") THEN 'no_demand'
+    WHEN json_extract(body,'$.payload.kind')='audio_equivalence_scan' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='audio_equivalence_scan'
         AND state IN ('queued','running','cancelling')) >= 64 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='dv_title_scan' AND NOT EXISTS(
       SELECT 1 FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
@@ -574,9 +665,11 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           AND prior_job IS NULL AND active_job IS NULL
           AND json_extract(body,'$.request.scope')='dv-title'
         WHEN json_type(body,'$.native_fel_head_reopen') IS NULL THEN d.terminal=0
-        ELSE json_extract(body,'$.native_fel_head_reopen')=1 AND d.terminal=1 AND prior_job IS NULL
-          AND json_extract(body,'$.request.scope')='dv-native-fel-head'
-          AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
+        ELSE json_extract(body,'$.native_fel_head_reopen')=1 AND prior_job IS NULL
+          AND ((json_extract(body,'$.request.scope')='dv-native-fel-head'
+              AND json_extract(body,'$.request.consumer_kind')='native_fel_head')
+            OR (json_extract(body,'$.request.scope')='dv-fel-requalification'
+              AND json_extract(body,'$.request.consumer_kind')='fel_requalification'))
           AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
           AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
           AND (
@@ -585,8 +678,18 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
             OR (json_extract(body,'$.native_fel_head_measure_missing')=1
              AND json_type(f.probe_json,'$.plurx_dv_fel_variants_v3.'||json_extract(body,'$.request.request_digest')) IS NULL)
           )
-          AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
-            AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=d.file_id)
+          AND (
+            (d.terminal=1 AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
+              AND j.state IN ('queued','running','cancelling') AND json_extract(j.payload_json,'$.file_id')=+d.file_id))
+            -- A viewer joins the sweep's still-queued reopen of this title,
+            -- which then serves the viewer's node first (DEMAND_ROWS).
+            OR (d.terminal=0 AND json_extract(body,'$.request.consumer_kind')='native_fel_head'
+              AND active_job IS NOT NULL AND active_state='queued'
+              AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=active_job
+                AND w.consumer_kind='fel_requalification' AND w.state='pending')
+              AND NOT EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=active_job
+                AND w.state IN ('pending','awaiting_hydration') AND w.consumer_kind!='fel_requalification'))
+          )
       END) THEN 'no_demand'
     WHEN json_type(body, '$.legacy_key') IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM background_job_legacy WHERE legacy_key = json_extract(body, '$.legacy_key')
@@ -702,8 +805,10 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         "active_job"
     ),
     r#">=2 THEN 'user_quota'
-    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND active_job IS NULL
-      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') = 'subtitle_text_model_operation' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='subtitle_text_model_operation' AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='subtitle_transcribe_managed' AND NOT ("#,
     subtitle_managed_admission!(),
     r#") THEN 'producer_fenced'
@@ -759,8 +864,9 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       SELECT 1 FROM background_jobs original WHERE original.id = json_extract(body, '$.cache_repair_of')
         AND original.kind = 'transcode_prepare' AND original.state = 'succeeded' AND original.payload_version = 1
         AND original.dedupe_key = json_extract(body, '$.dedupe_key')
-        AND original.id = (SELECT latest.id FROM background_jobs latest
-            WHERE latest.dedupe_key = original.dedupe_key ORDER BY latest.created_at_ms DESC, latest.id DESC LIMIT 1)
+        AND original.id = ("#,
+    latest_job_for_dedupe!("original.dedupe_key"),
+    r#")
         AND json_valid(original.result_ref) AND NOT EXISTS (
             SELECT 1 FROM transcode_cache_locations location
             WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
@@ -786,9 +892,13 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
       AND json_extract(body, '$.payload.kind') = 'artifact_hydrate' AND NOT EXISTS (
         SELECT 1 FROM cluster_fragment_index_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
-        WHERE 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.cache_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('fragment:' AS BLOB)) + 1) AS TEXT)
+          AND 'fragment:' || artifact.cache_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_artwork_locations artifact
-        WHERE 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
+        WHERE artifact.artifact_key = CAST(substr(CAST(json_extract(body, '$.payload.artifact_key') AS BLOB),
+          length(CAST('artwork:' AS BLOB)) + 1) AS TEXT)
+          AND 'artwork:' || artifact.artifact_key = json_extract(body, '$.payload.artifact_key')
       UNION ALL SELECT 1 FROM background_transcode_artifacts artifact JOIN files file ON file.id = artifact.file_id
           AND file.size = artifact.source_size AND file.mtime = artifact.source_mtime
         WHERE 'transcode:' || artifact.recipe_hash || ':' || artifact.manifest_digest = json_extract(body, '$.payload.artifact_key')
@@ -820,7 +930,27 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           AND state IN ('failed','cancelled')
           AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)) THEN 'domain_terminal'
     WHEN active_state = 'cancelling' THEN 'job_cancelling'
-    WHEN active_job IS NOT NULL AND text_job IS NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name') THEN 'conflict'
+    -- A draining group takes no new work. Joining live work is not new work,
+    -- nor is what continues work already accepted: a legacy import, a
+    -- delivery of a finished job, the job of an analysis or subtitle request
+    -- already queued, an offline package joining its running job, the next
+    -- phase of an accepted artifact repair, the repair build of a published
+    -- fragment index no holder can serve, a follow-on step a running job
+    -- enqueues to finish (`enqueue_continuation`), and a title scan a waiting
+    -- viewer starts (`viewer_waited`; its playback waiter commits with it).
+    WHEN active_job IS NULL AND json_type(body, '$.legacy_key') IS NULL
+      AND json_type(body, '$.delivery_parent') IS NULL AND json_type(body, '$.analysis_request') IS NULL
+      AND json_type(body, '$.subtitle_request') IS NULL AND json_type(body, '$.offline_join') IS NULL
+      AND json_type(body, '$.repair_id') IS NULL AND COALESCE(json_extract(body, '$.fragment_repair'), 0) = 0
+      AND json_type(body, '$.continuation_of') IS NULL
+      AND json_type(body, '$.viewer_waited') IS NULL
+      AND "#,
+    crate::store::background_jobs_observation::job_draining_sql!(
+        "body",
+        "json_extract(body, '$.payload.kind')"
+    ),
+    r#" THEN 'group_draining'
+    WHEN active_job IS NOT NULL AND text_job IS NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name', '$.candidate_catalog') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name', '$.candidate_catalog') THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND EXISTS (SELECT 1 FROM background_jobs WHERE id = json_extract(body, '$.id')) THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND json_extract(body, '$.priority') < 2
       AND EXISTS (SELECT 1 FROM background_job_legacy WHERE state = 'awaiting_import') THEN 'queue_full'
@@ -848,7 +978,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     ELSE 'accepted' END AS outcome
   FROM job_snapshot
 )
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_lifecycle_commands (id, operation, request_json, result_json)
 SELECT json_extract(body, '$.id'), 'enqueue', body,
   CASE outcome
     WHEN 'accepted' THEN json_object('outcome', outcome,
@@ -925,13 +1055,18 @@ macro_rules! claim_kind_demand {
     AND f.size=json_extract(background_jobs.payload_json,'$.source_size') AND f.mtime=json_extract(background_jobs.payload_json,'$.source_mtime')))
   AND (kind!='dv_title_scan' OR NOT EXISTS (
       SELECT 1 FROM background_job_waiters w
-      WHERE w.job_id=background_jobs.id AND w.consumer_kind='native_fel_head'
+      WHERE w.job_id=background_jobs.id AND w.consumer_kind IN ('native_fel_head','fel_requalification')
     ) OR EXISTS (
       SELECT 1 FROM background_job_waiters w WHERE w.job_id=background_jobs.id
         AND w.state IN ('pending','awaiting_hydration')
         AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms'))
         AND (w.consumer_kind IN ('playback_qualification','dv_title_scan')
-          OR (w.consumer_kind='native_fel_head' AND w.target_node_id=json_extract($1,'$.node_id')))
+          OR (w.consumer_kind='native_fel_head' AND w.target_node_id=json_extract($1,'$.node_id'))
+          -- A joined viewer is served first: the sweep's node waits for it.
+          OR (w.consumer_kind='fel_requalification' AND w.target_node_id=json_extract($1,'$.node_id')
+            AND NOT EXISTS (SELECT 1 FROM background_job_waiters v WHERE v.job_id=background_jobs.id
+              AND v.consumer_kind='native_fel_head' AND v.state IN ('pending','awaiting_hydration')
+              AND v.deadline_ms>json_extract($1,'$.now_ms'))))
     ))
   AND (kind!='subtitle_text_model_operation' OR ("#,
     text_admission!("payload_json", "json_extract($1,'$.now_ms')"),
@@ -1001,12 +1136,15 @@ macro_rules! lease_expired_attempt_errors {
     };
 }
 
-/// Placement, queue state, retry and attempt budget, a pending waiter, owner
-/// membership and the counters.
+/// Placement, the group pause (`job_paused_sql`), queue state, retry and
+/// attempt budget, a pending waiter, owner membership and the counters.
 macro_rules! claim_state {
     () => {
         concat!(
             r#"(target_node_id IS NULL OR target_node_id = json_extract($1, '$.node_id'))
+  AND NOT "#,
+            job_paused_sql!("background_jobs", "background_jobs.kind"),
+            r#"
   AND (state = 'queued' OR (state = 'running' AND lease_expires_ms <= json_extract($1, '$.now_ms')))
   AND (retry_deadline_ms = 0 OR retry_deadline_ms > json_extract($1, '$.now_ms'))
   AND "#,
@@ -1043,15 +1181,19 @@ macro_rules! claim_foreground_admission {
 }
 
 /// Per-root and explicit-domain holder caps, plus the unchanged provider
-/// slots. A claimant excludes only its own job's prior fences; other jobs
+/// slots. A claimant excludes its own job's prior fences; other jobs
 /// still count those leases through expiry plus grace, so a reader that may
 /// still be running stays charged while its successor starts (a05011f26).
+/// A job a viewer waits for also excludes seek-bar picture reads: nobody waits
+/// for those, they leave at their next look once such a job waits, and counted
+/// here they would hold the one slot kept for it. Other claims count them.
 macro_rules! claim_holder_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key LIKE 'source_io%' AND ",
         claim_source_holders!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')",
-            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")),
+            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND held.work_id LIKE 'scrub-read:%' AND ",
+                live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")")),
         ") AND NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key NOT LIKE 'source_io%' AND (SELECT COUNT(*) FROM background_job_reservations held WHERE held.resource_key=required.resource_key AND held.expires_at_ms>json_extract($1,'$.now_ms') AND held.job_id!=background_jobs.id)>=2)") };
 }
@@ -1065,6 +1207,21 @@ macro_rules! claim_maintenance_admission {
         " AND ",
         claim_maintenance_reader!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')", current,
             concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ")")), ")") };
+}
+
+/// Kinds of background work take turns at a full root or domain
+/// (`reader_turns`), and output preparation gives way to a read a viewer's
+/// start waits for. Work with live demand ignores both.
+macro_rules! claim_turn_admission {
+    ($job:literal) => { concat!(
+        "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
+        " AND (",
+        super::reader_turns::claim_reader_turn!("required.resource_key",
+            super::reader_turns::reader_turn_group!("background_jobs.kind"), "json_extract($1,'$.now_ms')"),
+        " OR ",
+        super::reader_turns::output_waits_for_start!("background_jobs.kind", "required.resource_key", "json_extract($1,'$.now_ms')"),
+        ") AND NOT ",
+        live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")") };
 }
 
 pub(super) const CLAIM_SQL: &str = concat!(
@@ -1102,6 +1259,8 @@ WHERE "#,
   -- durable consumer ownership, never the job's caller-supplied priority.
   AND "#,
     claim_maintenance_admission!("json_extract($1, '$.job_id')"),
+    "\n  AND ",
+    claim_turn_admission!("json_extract($1, '$.job_id')"),
     "\n"
 );
 
@@ -1234,15 +1393,20 @@ pub enum ClaimBlock {
     SourceHolders,
     /// The last node/domain reader is reserved for live demand.
     MaintenanceReader,
+    /// Another group of background work wants the reader and had less of it,
+    /// or this is output preparation and a read a viewer's start asked for
+    /// wants the reader.
+    Turn,
 }
 
 impl ClaimBlock {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::State,
         Self::KindDemand,
         Self::ForegroundWindow,
         Self::SourceHolders,
         Self::MaintenanceReader,
+        Self::Turn,
     ];
 
     #[must_use]
@@ -1253,6 +1417,7 @@ impl ClaimBlock {
             Self::ForegroundWindow => "foreground_window",
             Self::SourceHolders => "source_holders",
             Self::MaintenanceReader => "maintenance_reader",
+            Self::Turn => "turn",
         }
     }
 }
@@ -1295,7 +1460,10 @@ const CLAIM_VERDICT_SQL: &str = concat!(
     r#"), 0) AS holders_ok,
   COALESCE(("#,
     claim_maintenance_admission!("json_extract($1, '$.job_id')"),
-    r#"), 0) AS reader_ok
+    r#"), 0) AS reader_ok,
+  COALESCE(("#,
+    claim_turn_admission!("json_extract($1, '$.job_id')"),
+    r#"), 0) AS turn_ok
 FROM background_jobs
 WHERE id = json_extract($1, '$.job_id')
   AND kind = json_extract($1, '$.kind') AND payload_version = json_extract($1, '$.payload_version')
@@ -1305,7 +1473,7 @@ WHERE id = json_extract($1, '$.job_id')
   AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || json_extract($1, '$.node_id')))
 SELECT json_object('block', CASE WHEN NOT state_ok THEN 'state' WHEN NOT kind_ok THEN 'kind_demand'
     WHEN NOT foreground_ok THEN 'foreground_window' WHEN NOT holders_ok THEN 'source_holders'
-    WHEN NOT reader_ok THEN 'maintenance_reader' END,
+    WHEN NOT reader_ok THEN 'maintenance_reader' WHEN NOT turn_ok THEN 'turn' END,
   'kind_demand', json(CASE WHEN kind_ok THEN 'true' ELSE 'false' END)) AS result_json
 FROM groups"#
 );
@@ -1330,8 +1498,96 @@ const CANDIDATE_ADMISSION_SQL: &str = concat!(
     claim_holder_admission!("background_jobs.id"),
     "\n  AND ",
     claim_maintenance_admission!("background_jobs.id"),
+    "\n  AND ",
+    claim_turn_admission!("background_jobs.id"),
     ")"
 );
+
+/// The keys on which the asked jobs (`$1.jobs`) wait for a reader, with
+/// their group, for [`BackgroundJobStore::want_reader_for_jobs`]: due work
+/// this node could claim but for taken readers or another group's turn.
+/// Keys whose want is fresh are left out.
+fn wanted_job_keys_sql() -> String {
+    let now = "json_extract($1,'$.now_ms')";
+    let group = super::reader_turns::reader_want_group!("background_jobs.kind");
+    let key = "required.resource_key";
+    format!(
+        "SELECT DISTINCT json_object('key',{key},'grp',{group},'joins',{joins}) AS result_json
+        FROM background_jobs JOIN background_job_required_resources required ON required.job_id=background_jobs.id
+        WHERE background_jobs.id IN (SELECT value FROM json_each($1,'$.jobs')) AND {group} IS NOT NULL
+          AND {blocked} AND {stale} AND NOT ({group}={soundtracks} AND {checking})
+          AND NOT {live} AND {admissible}",
+        joins = super::reader_turns::starts_uncharged_wait(key, group, now),
+        soundtracks = super::reader_turns::SOUNDTRACK_GROUP,
+        checking = super::reader_turns::start_read_holds(key, now),
+        blocked = super::reader_turns::blocked_key(key, group, "json_extract($1,'$.node_id')", now),
+        stale = super::reader_turns::want_is_stale(key, group, now),
+        live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
+        admissible = concat!(
+            claim_kind_demand!(),
+            "\n  AND ",
+            claim_state!(),
+            "\n  AND ",
+            claim_foreground_admission!("background_jobs.id")
+        ),
+    )
+}
+
+/// At most [`WAITING_JOBS_PER_KEY`] queued jobs of `$1.kind` for each key that
+/// kind has to wait on, for [`BackgroundJobStore::jobs_waiting_for_reader`]:
+/// oldest first from the key's cursor in `$1.after`, then round to the ones
+/// before it.
+fn waiting_jobs_sql() -> String {
+    let now = "json_extract($1,'$.now_ms')";
+    format!(
+        "WITH {wanted}
+        SELECT json_object('key',wanted_key,'job',{JOB_JSON}) AS result_json FROM (
+          SELECT background_jobs.*,wanted.resource_key AS wanted_key,
+            ROW_NUMBER() OVER (PARTITION BY wanted.resource_key ORDER BY
+              EXISTS(SELECT 1 FROM json_each($1,'$.after') cursor WHERE cursor.key=wanted.resource_key
+                AND (background_jobs.created_at_ms,background_jobs.id)
+                  <(json_extract(cursor.value,'$.created_at_ms'),json_extract(cursor.value,'$.id'))),
+              created_at_ms,id) AS nth
+          FROM wanted CROSS JOIN background_jobs
+          WHERE kind=json_extract($1,'$.kind') AND payload_version=1 AND state='queued'
+            AND EXISTS (SELECT 1 FROM background_job_required_resources required
+              WHERE required.job_id=background_jobs.id AND required.resource_key=wanted.resource_key)
+            AND NOT {live} AND {admissible})
+        WHERE nth<={WAITING_JOBS_PER_KEY} ORDER BY wanted_key,nth",
+        wanted = super::reader_turns::wanted_keys_cte(
+            super::reader_turns::reader_want_group!("json_extract($1,'$.kind')"),
+            "json_extract($1,'$.node_id')",
+            now
+        ),
+        live = live_job_interest!("background_jobs.id", "0", "json_extract($1,'$.now_ms')", current),
+        admissible = concat!(
+            claim_kind_demand!(),
+            "\n  AND ",
+            claim_state!(),
+            "\n  AND ",
+            claim_foreground_admission!("background_jobs.id")
+        ),
+    )
+}
+
+/// Jobs one key offers to [`BackgroundJobStore::jobs_waiting_for_reader`] in
+/// one call. The caller checks each against its node, so this bounds a pass.
+pub const WAITING_JOBS_PER_KEY: usize = 128;
+
+/// Where a key's next [`BackgroundJobStore::jobs_waiting_for_reader`] starts:
+/// at this job, or the first one after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReaderWaitCursor {
+    pub created_at_ms: i64,
+    pub id: String,
+}
+
+/// A queued job and a key with no reader for it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReaderWait {
+    pub key: String,
+    pub job: BackgroundJob,
+}
 
 /// What every listing requires of a job, on either backend and whether or
 /// not the caller asked for an admissible listing: the subtitle-extraction
@@ -1345,7 +1601,18 @@ const CANDIDATE_BASE_SQL: &str = concat!(
 /// The candidate listing, with `admission` as one more predicate on each
 /// listed job: [`CANDIDATE_BASE_SQL`], or [`CANDIDATE_ADMISSION_SQL`] (which
 /// includes it through the kind-demand group) for an admissible listing.
-fn candidate_listing_sql(admission: &str) -> String {
+///
+/// `front` says whether `background_job_admin_priorities` is installed. A job
+/// an administrator moved to the front ranks above every other (rank 7), so
+/// any eligible node claims it next; the cursor carries that rank. A paused
+/// group's jobs are never listed: the claim would refuse them.
+fn candidate_listing_sql(admission: &str, front: bool) -> String {
+    let front = if front {
+        "EXISTS (SELECT 1 FROM background_job_admin_priorities fronted WHERE fronted.job_id = job.id)"
+    } else {
+        "0"
+    };
+    let paused = job_paused_sql!("job", "job.kind");
     format!(
         r#"WITH selection AS (
                 SELECT COALESCE(json_extract($1, '$.after.selected_at_ms'), json_extract($1, '$.now_ms')) AS selected_at_ms
@@ -1381,6 +1648,7 @@ fn candidate_listing_sql(admission: &str) -> String {
                 LEFT JOIN scope_usage usage ON usage.scheduling_scope = interest.scheduling_scope
                 WHERE job.kind IN (SELECT value FROM json_each($1, '$.kinds')) AND job.payload_version = 1
                     AND {admission}
+                    AND NOT {paused}
                     AND (job.target_node_id IS NULL OR job.target_node_id = json_extract($1, '$.node_id'))
                     AND (job.state = 'queued' OR (job.state = 'running' AND job.lease_expires_ms <= json_extract($1, '$.now_ms')))
                     AND (job.retry_deadline_ms = 0 OR job.retry_deadline_ms > json_extract($1, '$.now_ms'))
@@ -1394,16 +1662,18 @@ fn candidate_listing_sql(admission: &str) -> String {
                 GROUP BY job.id
             ), ranked AS (
                 SELECT job.*, eligible.scope_last_claim_ms, selection.selected_at_ms, fairness.fairness_floor,
-                    CASE WHEN job.priority = 3 THEN 6 WHEN job.priority < fairness.fairness_floor THEN 5
+                    {front} AS fronted,
+                    CASE WHEN {front} THEN 7 WHEN job.priority = 3 THEN 6 WHEN job.priority < fairness.fairness_floor THEN 5
                         ELSE job.priority * 2 END AS selection_rank
                 FROM background_jobs job JOIN eligible ON eligible.id = job.id CROSS JOIN fairness CROSS JOIN selection
             )
             SELECT json_object('job', {JOB_JSON}, 'scope_last_claim_ms', scope_last_claim_ms,
-                'selected_at_ms', selected_at_ms, 'fairness_floor', fairness_floor) AS result_json FROM ranked
+                'selected_at_ms', selected_at_ms, 'fairness_floor', fairness_floor,
+                'front', json(CASE WHEN fronted THEN 'true' ELSE 'false' END)) AS result_json FROM ranked
             WHERE json_extract($1, '$.after') IS NULL
-                OR selection_rank < CASE WHEN json_extract($1, '$.after.priority') = 3 THEN 6
+                OR selection_rank < CASE WHEN json_extract($1, '$.after.front') THEN 7 WHEN json_extract($1, '$.after.priority') = 3 THEN 6
                     WHEN json_extract($1, '$.after.priority') < fairness_floor THEN 5 ELSE json_extract($1, '$.after.priority') * 2 END
-                OR (selection_rank = CASE WHEN json_extract($1, '$.after.priority') = 3 THEN 6
+                OR (selection_rank = CASE WHEN json_extract($1, '$.after.front') THEN 7 WHEN json_extract($1, '$.after.priority') = 3 THEN 6
                     WHEN json_extract($1, '$.after.priority') < fairness_floor THEN 5 ELSE json_extract($1, '$.after.priority') * 2 END
                   AND (scope_last_claim_ms, created_at_ms, id) > (json_extract($1, '$.after.scope_last_claim_ms'),
                     json_extract($1, '$.after.created_at_ms'), json_extract($1, '$.after.id')))
@@ -1421,11 +1691,14 @@ pub mod claim_sql_fixture {
 
     #[must_use]
     pub fn candidate_listing_sql(admissible: bool) -> String {
-        super::candidate_listing_sql(if admissible {
-            super::CANDIDATE_ADMISSION_SQL
-        } else {
-            super::CANDIDATE_BASE_SQL
-        })
+        super::candidate_listing_sql(
+            if admissible {
+                super::CANDIDATE_ADMISSION_SQL
+            } else {
+                super::CANDIDATE_BASE_SQL
+            },
+            true,
+        )
     }
 }
 
@@ -1543,16 +1816,51 @@ async fn claim_attempt<T: QueueSql + ?Sized>(
             true,
         )
         .await?;
+    let outcome = match rows.first() {
+        Some(row) => ClaimOutcome::Claimed { job: decode(row)? },
+        None => ClaimOutcome::Contended,
+    };
+    if let ClaimOutcome::Claimed { job } = &outcome {
+        clear_front(store, &job.id).await;
+    }
     Ok(ClaimAttempt {
-        outcome: match rows.first() {
-            Some(row) => ClaimOutcome::Claimed { job: decode(row)? },
-            None => ClaimOutcome::Contended,
-        },
+        outcome,
         path: ClaimPath::Proposed,
     })
 }
 
-const RENEW_SQL: &str = r#"
+/// "Move to front" puts a job first once, for its next start: the claim that
+/// starts it takes it off the front. Without this a fronted job that yields,
+/// retries or loses its lease would stay ranked above playback forever (the
+/// row is otherwise removed only with the job). Best effort: a failed delete
+/// leaves the job fronted until its next claim clears it.
+async fn clear_front<T: QueueSql + ?Sized>(store: &T, job_id: &str) {
+    if !matches!(
+        store.enhancement_admin_priority_schema_ready().await,
+        Ok(true)
+    ) {
+        return;
+    }
+    let body = match encode(&serde_json::json!({"id": job_id})) {
+        Ok(body) => body,
+        Err(_) => return,
+    };
+    if let Err(error) = store
+        .queue_sql(
+            "DELETE FROM background_job_admin_priorities WHERE job_id = json_extract($1, '$.id') \
+             RETURNING 'true' AS result_json"
+                .into(),
+            body,
+            true,
+            true,
+        )
+        .await
+    {
+        tracing::debug!(%error, job_id, "clearing a claimed job's front position");
+    }
+}
+
+pub(super) const RENEW_SQL: &str = r#"
 WITH inputs AS (
   SELECT token.value AS token, json_extract($1, '$.now_ms') AS now_ms
   FROM json_each($1, '$.tokens') token
@@ -1583,7 +1891,7 @@ WITH inputs AS (
     AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || job.owner_node_id)
     AND job.revision < 9223372036854775807
 )
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_lifecycle_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.tokens[0].claim_id'), 'renew', $1,
   COALESCE(json_group_array(json(result)), '[]') FROM outcomes
 RETURNING result_json
@@ -1648,6 +1956,14 @@ pub enum LibraryTurnCapacity {
     Unavailable,
 }
 
+/// [`BackgroundJobs::hdr10plus_generation_counts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hdr10PlusGenerationCounts {
+    pub scanned: i64,
+    pub failed: i64,
+    pub waiting_on_storage: i64,
+}
+
 /// Closed registry. Supporting a payload version is an execution constraint,
 /// never a fleet-wide enablement prerequisite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1658,6 +1974,7 @@ pub enum JobKind {
     EncodedOutputPrepare,
     FragmentIndexBuild,
     SplitTrueHdPrepare,
+    AudioPacketPrepare,
     /// Canonical publication consumes verified bytes, never original media.
     FragmentIndexPublish,
     ArtifactHydrate,
@@ -1679,13 +1996,22 @@ pub enum JobKind {
     MediaProbe,
     DvTitleScan,
     DvLevelsScan,
+    /// Whether two soundtracks of a source are one program: decodes centre
+    /// channels over windows of the title (`scan::audio_equivalence`).
+    AudioEquivalenceScan,
     /// F+ curve fit of a Profile 7 FEL title: decodes the whole title on the CPU.
     DvRefit,
+    /// Generated HDR10+ for a Dolby Vision title: reads its RPUs and decodes
+    /// its base layer, so it holds a background source reader like a levels
+    /// scan.
+    Hdr10plusGeneration,
 }
 
 impl JobKind {
-    /// Learners may compute immutable results, but never own catalogue scans
-    /// or provider passes. Every publication still uses its typed transaction.
+    /// Immutable-result kinds: the artifact-only claim interface accepts
+    /// them, and they never own catalogue scans or provider passes. Every
+    /// publication still uses its typed transaction. Which of them a learner
+    /// may run is [`Self::permits_learner_execution`].
     pub const fn permits_artifact_execution(self) -> bool {
         match self {
             Self::TranscodePrepare
@@ -1693,6 +2019,7 @@ impl JobKind {
             | Self::EncodedOutputPrepare
             | Self::FragmentIndexBuild
             | Self::SplitTrueHdPrepare
+            | Self::AudioPacketPrepare
             | Self::FragmentIndexPublish
             | Self::ArtifactHydrate
             | Self::SubtitleTranscribe
@@ -1710,8 +2037,74 @@ impl JobKind {
             | Self::MediaProbe
             | Self::DvTitleScan
             | Self::DvRefit => true,
-            Self::LibraryScan | Self::MetadataRefresh | Self::DvLevelsScan => false,
+            Self::LibraryScan
+            | Self::MetadataRefresh
+            | Self::DvLevelsScan
+            | Self::Hdr10plusGeneration => false,
+            // A catalogue graft, like the levels pass.
+            Self::AudioEquivalenceScan => false,
         }
+    }
+
+    /// AI subtitle work: speech recognition, translation, and the model
+    /// installs and self-tests behind them. Embedded-track extraction
+    /// (`SubtitleExtract`) demuxes text the file already carries and is not
+    /// AI work.
+    pub const fn is_ai_subtitle(self) -> bool {
+        matches!(
+            self,
+            Self::SubtitleTranscribe
+                | Self::SubtitleTranscribeManaged
+                | Self::SubtitleModelOperation
+                | Self::SubtitleTranslationPrepare
+                | Self::SubtitleTranslationRange
+                | Self::SubtitleTextTranslate
+                | Self::SubtitleTextTranslateArtifact
+                | Self::SubtitleTextModelOperation
+        )
+    }
+
+    /// Whether a committed, ready learner may run this kind: an immutable
+    /// result that is not AI subtitle work. The owner ruled on 2026-12-19
+    /// that the learner, the cluster's slowest and most loaded node, does no
+    /// AI subtitle work; voters own it.
+    pub const fn permits_learner_execution(self) -> bool {
+        self.permits_artifact_execution() && !self.is_ai_subtitle()
+    }
+}
+
+/// A learner never runs AI subtitle work, but every AI subtitle kind stays
+/// claimable through the artifact-only interface on a voter, and the
+/// learner keeps its other immutable work, plain extraction included.
+#[cfg(test)]
+#[test]
+fn learner_execution_excludes_ai_subtitle_kinds_only() {
+    for kind in [
+        JobKind::SubtitleTranscribe,
+        JobKind::SubtitleTranscribeManaged,
+        JobKind::SubtitleModelOperation,
+        JobKind::SubtitleTranslationPrepare,
+        JobKind::SubtitleTranslationRange,
+        JobKind::SubtitleTextTranslate,
+        JobKind::SubtitleTextTranslateArtifact,
+        JobKind::SubtitleTextModelOperation,
+    ] {
+        assert!(kind.is_ai_subtitle(), "{kind:?}");
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
+        assert!(kind.permits_artifact_execution(), "{kind:?}");
+    }
+    for kind in [
+        JobKind::SubtitleExtract,
+        JobKind::FragmentIndexBuild,
+        JobKind::TranscodePrepare,
+        JobKind::ArtifactHydrate,
+        JobKind::MediaProbe,
+    ] {
+        assert!(!kind.is_ai_subtitle(), "{kind:?}");
+        assert!(kind.permits_learner_execution(), "{kind:?}");
+    }
+    for kind in [JobKind::LibraryScan, JobKind::MetadataRefresh] {
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
     }
 }
 
@@ -1895,6 +2288,15 @@ pub enum JobPayload {
         demand_key: String,
         target_node_id: String,
     },
+    AudioPacketPrepare {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        source_object_version: String,
+        demand_key: String,
+        contract: String,
+        target_node_id: String,
+    },
     /// Engine provenance never participates in contract identity or dedupe.
     FragmentIndexPublish {
         publication_version: u32,
@@ -2055,6 +2457,19 @@ pub enum JobPayload {
         source_size: i64,
         source_mtime: i64,
     },
+    /// One title's scan at one generation version, fenced to the file
+    /// identity it reads.
+    Hdr10plusGeneration {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        version: String,
+    },
+    AudioEquivalenceScan {
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+    },
     DvTitleScan {
         file_id: i64,
         source_size: i64,
@@ -2121,6 +2536,7 @@ impl JobPayload {
             Self::CopyOutputPrepare { .. } => JobKind::CopyOutputPrepare,
             Self::TranscodePrepare { .. } => JobKind::TranscodePrepare,
             Self::FragmentIndexBuild { .. } => JobKind::FragmentIndexBuild,
+            Self::AudioPacketPrepare { .. } => JobKind::AudioPacketPrepare,
             Self::SplitTrueHdPrepare { .. } => JobKind::SplitTrueHdPrepare,
             Self::FragmentIndexPublish { .. } => JobKind::FragmentIndexPublish,
             Self::ArtifactHydrate { .. } => JobKind::ArtifactHydrate,
@@ -2140,6 +2556,8 @@ impl JobPayload {
             Self::SemanticEmbedding { .. } => JobKind::SemanticEmbedding,
             Self::MediaProbe { .. } => JobKind::MediaProbe,
             Self::DvLevelsScan { .. } => JobKind::DvLevelsScan,
+            Self::Hdr10plusGeneration { .. } => JobKind::Hdr10plusGeneration,
+            Self::AudioEquivalenceScan { .. } => JobKind::AudioEquivalenceScan,
             Self::DvTitleScan { .. } => JobKind::DvTitleScan,
             Self::DvRefit { .. } => JobKind::DvRefit,
         }
@@ -2150,7 +2568,8 @@ impl JobPayload {
             Self::FragmentIndexPublish { origin_node_id, .. } => Some(origin_node_id),
             Self::EncodedOutputPrepare { intent, .. } => Some(&intent.target_node_id),
             Self::CopyOutputPrepare { intent, .. } => Some(&intent.target_node_id),
-            Self::SplitTrueHdPrepare { target_node_id, .. }
+            Self::AudioPacketPrepare { target_node_id, .. }
+            | Self::SplitTrueHdPrepare { target_node_id, .. }
             | Self::ArtifactHydrate { target_node_id, .. }
             | Self::ArtifactVerify { target_node_id, .. }
             | Self::SubtitleModelOperation { target_node_id, .. }
@@ -2271,6 +2690,27 @@ impl JobPayload {
                     && digest(source_sha256)
                     && digest(cache_key)
                     && digest(pipeline_digest)
+            }
+            Self::AudioPacketPrepare {
+                contract,
+                file_id,
+                source_size,
+                source_object_version,
+                demand_key,
+                target_node_id,
+                ..
+            } => {
+                *file_id > 0
+                    && !contract.is_empty()
+                    && contract.len() <= 4096
+                    && *source_size > 0
+                    && !source_object_version.is_empty()
+                    && source_object_version.len() <= 4096
+                    && !source_object_version
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control())
+                    && digest(demand_key)
+                    && identifier(target_node_id)
             }
             Self::SplitTrueHdPrepare {
                 file_id,
@@ -2511,7 +2951,24 @@ impl JobPayload {
                 file_id,
                 source_size,
                 ..
+            }
+            | Self::AudioEquivalenceScan {
+                file_id,
+                source_size,
+                ..
             } => *file_id > 0 && *source_size >= 0,
+            Self::Hdr10plusGeneration {
+                file_id,
+                source_size,
+                source_mtime,
+                version,
+            } => {
+                *file_id > 0
+                    && *source_size >= 0
+                    && *source_mtime >= 0
+                    && identifier(version)
+                    && version.len() <= 64
+            }
             Self::DvTitleScan {
                 file_id,
                 source_size,
@@ -2898,6 +3355,10 @@ pub enum EnqueueOutcome {
     SourceChanged,
     RequestFenced,
     DomainTerminal,
+    /// The job's group, or all background work, is draining: new work is
+    /// declined while queued and running work continues. A viewer's request
+    /// is never declined.
+    GroupDraining,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2995,6 +3456,67 @@ pub(crate) const ENHANCEMENT_ADMIN_PRIORITY_SCHEMA: &str =
 pub(crate) const ENHANCEMENT_ADMIN_PRIORITY_CATALOG: &str =
     "SELECT name,sql FROM sqlite_master WHERE name='background_job_admin_priorities' AND sql IS NOT NULL";
 
+/// [`BackgroundJobStore::front_background_job`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrontOutcome {
+    /// At the front now (or already was).
+    Fronted,
+    /// Not queued with a pending interest: nothing to move.
+    NotQueued,
+    /// A replicated store has not installed the priority table yet.
+    Unavailable,
+}
+
+/// Puts a queued job with a live interest at the administrator's front,
+/// optionally only for the listed kinds; returns a row when it did.
+const FRONT_JOB_SQL: &str = r#"INSERT INTO background_job_admin_priorities(job_id)
+   SELECT j.id FROM background_jobs j WHERE j.id=json_extract($1,'$.id')
+     AND (json_extract($1,'$.kinds') IS NULL OR j.kind IN (SELECT value FROM json_each($1,'$.kinds')))
+     AND j.payload_version=1 AND j.state='queued'
+     AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=j.id
+       AND w.state='pending' AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms')))
+   ON CONFLICT(job_id) DO NOTHING RETURNING 'true' AS result_json"#;
+
+/// Pins a queued job to one node, or clears its pin (`node_id` null);
+/// returns a row when it did. A job whose payload names its own node keeps
+/// it, and a node that has left the cluster is never pinned to.
+const PIN_JOB_SQL: &str = r#"UPDATE background_jobs SET target_node_id = json_extract($1, '$.node_id'),
+    revision = revision + 1, updated_at_ms = json_extract($1, '$.now_ms')
+  WHERE id = json_extract($1, '$.id') AND state = 'queued' AND revision < 9223372036854775807
+    AND json_extract(payload_json, '$.target_node_id') IS NULL
+    AND (json_extract($1, '$.node_id') IS NULL OR NOT EXISTS (SELECT 1 FROM settings
+      WHERE key = 'internal.cluster_job_owner_removed.' || json_extract($1, '$.node_id')))
+  RETURNING 'true' AS result_json"#;
+
+/// Per-node job counts for the overview: running by owner, queued only where
+/// the job is pinned or targeted to the node.
+const NODE_JOB_COUNTS_SQL: &str = r#"SELECT json_object('node_id', node_id,
+    'running', SUM(running), 'queued_pinned', SUM(queued)) AS result_json
+  FROM (SELECT owner_node_id AS node_id, 1 AS running, 0 AS queued FROM background_jobs
+      WHERE state = 'running' AND owner_node_id IS NOT NULL
+    UNION ALL
+    SELECT COALESCE(target_node_id, json_extract(payload_json, '$.target_node_id')), 0, 1
+      FROM background_jobs WHERE state = 'queued'
+        AND COALESCE(target_node_id, json_extract(payload_json, '$.target_node_id')) IS NOT NULL)
+  GROUP BY node_id ORDER BY node_id LIMIT json_extract($1, '$.node_limit')"#;
+
+/// How long a pinned retry's new job is held unclaimable while its pin is
+/// written. The pin releases it at once; the bound only matters if the pin
+/// never lands, and then the job runs unpinned instead of stranding.
+const PINNED_RETRY_HOLD_MS: i64 = 60_000;
+
+/// Pins and releases the job a pinned retry's enqueue just created: `id` is
+/// that enqueue's own job id, and the retry's waiter (`scope`, `request_id`)
+/// must be attached to it. Clears the admission hold on job and waiter.
+const PIN_ENQUEUED_JOB_SQL: &str = r#"UPDATE background_jobs SET target_node_id = json_extract($1, '$.node_id'),
+    not_before_ms = json_extract($1, '$.now_ms'),
+    revision = revision + 1, updated_at_ms = json_extract($1, '$.now_ms')
+  WHERE id = json_extract($1, '$.id')
+    AND id = (SELECT job_id FROM background_job_waiters
+      WHERE request_scope = json_extract($1, '$.scope') AND request_id = json_extract($1, '$.request_id'))
+    AND state = 'queued' AND target_node_id IS NULL AND revision < 9223372036854775807
+  RETURNING 'true' AS result_json"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PrioritizedEnhancementJob {
     pub id: String,
@@ -3012,6 +3534,9 @@ pub struct JobPage {
 pub struct CandidateCursor {
     /// Keep ordering inputs fixed across this bounded keyset walk.
     pub selected_at_ms: i64,
+    /// The last job was at the administrator's front (rank 7).
+    #[serde(default)]
+    pub front: bool,
     pub fairness_floor: u8,
     pub scope_last_claim_ms: i64,
     pub priority: u8,
@@ -3092,6 +3617,15 @@ pub struct CancelJob {
     pub now_ms: i64,
 }
 
+/// See [`BackgroundJobStore::refresh_output_job_catalog`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshOutputJobCatalog {
+    pub job_id: String,
+    pub dedupe_key: String,
+    pub payload: JobPayload,
+    pub now_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelWaiter {
     pub scope: String,
@@ -3150,6 +3684,9 @@ pub struct ArtifactViewerInterest {
 pub struct AnalysisPreparationObservation {
     pub has_live_viewer: bool,
     pub shared_io_eligible: bool,
+    /// Another node is reading this film in full and this queued request
+    /// will reuse its digest. Not meaningful once the request runs.
+    pub film_being_read: bool,
     pub artifact_job_id: Option<String>,
     pub artifact_state: Option<String>,
     pub hydration_job_id: Option<String>,
@@ -3175,7 +3712,7 @@ impl ArtifactViewerInterest {
 }
 
 const JOIN_ANALYSIS_VIEWER_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_viewers_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.command_id'), 'join_analysis_viewer', $1,
   json_object('joined', json('true'))
 WHERE EXISTS (SELECT 1 FROM analysis_requests request JOIN files file
@@ -3201,7 +3738,7 @@ RETURNING result_json
 "#;
 
 const JOIN_ARTIFACT_VIEWER_SQL: &str = r#"
-INSERT INTO background_job_commands (id, operation, request_json, result_json)
+INSERT INTO background_job_viewers_commands (id, operation, request_json, result_json)
 SELECT json_extract($1, '$.command_id'), 'join_artifact_viewer', $1,
   json_object('joined', json('true'))
 WHERE EXISTS (SELECT 1 FROM background_jobs job
@@ -3235,6 +3772,8 @@ WHERE EXISTS (SELECT 1 FROM background_job_waiters waiter
       AND session.state = 'active' AND session.lease_expires_at_ms > json_extract($1, '$.now_ms'))
 "#;
 
+// The Source ownership rebuild swaps the legacy refresh trigger along with
+// its session tables. Keep this command on that route for mixed-version voters.
 const REFRESH_ANALYSIS_VIEWERS_SQL: &str = r#"
 INSERT INTO background_job_commands (id, operation, request_json, result_json)
 VALUES (json_extract($1, '$.command_id'), 'refresh_analysis_viewers', $1, '{}')
@@ -3243,27 +3782,55 @@ RETURNING result_json
 
 /// The same source on multiple storage-serving nodes owns a separate
 /// derived soundtrack cache on each node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SoundtrackProof {
+    TrueHd,
+    Packets,
+}
+impl SoundtrackProof {
+    fn kind(self) -> JobKind {
+        match self {
+            Self::TrueHd => JobKind::SplitTrueHdPrepare,
+            Self::Packets => JobKind::AudioPacketPrepare,
+        }
+    }
+    pub fn key(self, demand: &str, node: &str) -> String {
+        let prefix = match self {
+            Self::TrueHd => "split-truehd",
+            Self::Packets => "audio-packets",
+        };
+        use sha2::{Digest, Sha256};
+        format!(
+            "{prefix}:{}",
+            hex::encode(Sha256::digest(format!("{demand}:{node}")))
+        )
+    }
+    fn tag(self) -> &'static str {
+        match self {
+            Self::TrueHd => "thd1",
+            Self::Packets => "pkt1",
+        }
+    }
+}
 pub fn split_truehd_job_key(demand: &str, node: &str) -> String {
-    use sha2::{Digest, Sha256};
-    format!(
-        "split-truehd:{}",
-        hex::encode(Sha256::digest(format!("{demand}:{node}")))
-    )
+    SoundtrackProof::TrueHd.key(demand, node)
 }
 
 /// No generic public enqueue endpoint is implied by this internal boundary.
 /// Domain producers authorize the request before attaching a waiter.
 #[async_trait]
 pub trait BackgroundJobStore: Send + Sync {
-    async fn latest_split_truehd_job(
+    async fn latest_soundtrack_job(
         &self,
+        proof: SoundtrackProof,
         demand_key: &str,
         node: &str,
     ) -> Result<Option<BackgroundJob>, StoreError>;
 
     /// Commit a sealed local soundtrack only under its exact source-owning job claim.
-    async fn publish_split_truehd(
+    async fn publish_soundtrack(
         &self,
+        proof: SoundtrackProof,
         token: &JobToken,
         source_object_version: &str,
         demand_key: &str,
@@ -3349,6 +3916,23 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: super::subtitle_translation_publication::PublishTranslationSegment,
     ) -> Result<bool, StoreError>;
+    /// Record the complete digest of a provisional asset without re-keying it.
+    async fn promote_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::PromoteTranslationSource,
+    ) -> Result<bool, StoreError>;
+    /// Retire this node's unpromoted provisional assets from earlier boots,
+    /// and discard exactly the unconfirmed cores no live boot can confirm.
+    async fn discard_provisional_translation_sources(
+        &self,
+        request: super::subtitle_translation_publication::DiscardProvisionalSources,
+    ) -> Result<(), StoreError>;
+    /// Confirm, release or retire this boot's unconfirmed bindings of one
+    /// digest-holding asset from the background re-proof of its digest.
+    async fn confirm_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::ConfirmTranslationSource,
+    ) -> Result<bool, StoreError>;
 
     /// File-scoped preparation history for the current catalog source only.
     /// This projection excludes payloads, paths and consumer credentials.
@@ -3431,6 +4015,20 @@ pub trait BackgroundJobStore: Send + Sync {
     async fn retire_analysis_coordination_claim(
         &self,
         claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Renew a coordination claim and the lease of its open phase. False when
+    /// the claim is no longer this one.
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Whether an open phase has used up its turn at a contended reader.
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// The code a head was quarantined with at this exact epoch and blob.
@@ -3537,6 +4135,10 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         node_id: &str,
     ) -> Result<Vec<super::background_jobs_transcription::SubtitleModelReceipt>, StoreError>;
+    async fn subtitle_engine_receipts(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<super::background_jobs_transcription::SubtitleEngineReceipt>, StoreError>;
     async fn publish_transcription_job(
         &self,
         request: super::background_jobs_transcription::PublishTranscription,
@@ -3584,20 +4186,36 @@ pub trait BackgroundJobStore: Send + Sync {
         node: &str,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
-    async fn request_dv_fel_requalification(
-        &self,
-        file_id: i64,
-        scanner: &str,
-        generation: i64,
-    ) -> Result<bool, StoreError>;
     async fn request_dv_fel_head(
         &self,
         request: super::dv_title_jobs::FelHeadRequest,
     ) -> Result<bool, StoreError>;
+    /// End `node`'s own stale-verdict sweep reopens (it can no longer
+    /// measure), up to `limit`; upkeep ends a removed node's. How many.
+    async fn retire_dv_fel_requalification(
+        &self,
+        node: &str,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<usize, StoreError>;
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError>;
-    /// Settled FEL titles whose verdict another FEL identity measured.
-    async fn dv_fel_stale_titles(&self, identity: &str, limit: u32)
-        -> Result<Vec<i64>, StoreError>;
+    /// The complete FEL titles under `scanner` whose verdict another FEL
+    /// identity measured that `node`'s `Requalify` turns should take: first
+    /// those its sweep already reopened and it may claim now, then settled
+    /// ones with no title job in flight.
+    async fn dv_fel_stale_titles(
+        &self,
+        identity: &str,
+        scanner: &str,
+        node: &str,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<i64>, StoreError>;
+    /// Retire the FEL state no lookup reads on up to `limit` titles: every
+    /// FEL key on a title whose complete-title scan rules out a full layer
+    /// (MEL), else pre-v4 verdicts, requests and the v1 verdict. The number
+    /// rewritten (zero once none remain).
+    async fn retire_obsolete_dv_fel(&self, limit: u32) -> Result<u64, StoreError>;
     /// Reopen settled Profile 7 enhancement-layer titles whose M7 outcome is
     /// missing, or `unsupported` under another M7 `identity` or fitted table
     /// (under `fit_version`), marking each reopen `pending` for both.
@@ -3681,10 +4299,52 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         dedupe_key: &str,
     ) -> Result<Option<BackgroundJob>, StoreError>;
+    async fn active_hdr10plus_generation_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Generated HDR10+ at `version`, for the Activity page: titles scanned
+    /// and titles judged unscannable for their current identity, and scans
+    /// waiting because their storage starved them.
+    async fn hdr10plus_generation_counts(
+        &self,
+        version: &str,
+    ) -> Result<Hdr10PlusGenerationCounts, StoreError>;
+    /// Record a title's generated HDR10+ (or its failure verdict) and
+    /// complete its job, atomically and only under the job's running fence.
+    async fn publish_hdr10plus_generation_job(
+        &self,
+        token: JobToken,
+        generation: &super::hdr10plus_generated::Hdr10PlusGeneration,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Graft the levels record and record the title's active-area outcome
+    /// (the `dv_active_area` row), then complete the job, atomically under
+    /// its running fence; `false` when the fence or the source moved.
     async fn publish_dv_levels_job(
         &self,
         token: JobToken,
         record: &crate::scan::dv_levels::DvLevelsRecord,
+        active_area: &crate::scan::dv_active_area::StoredOutcome,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// The active-area outcome recorded for the file's current source;
+    /// `None` (a miss) when there is none or it was read from an earlier
+    /// size or mtime.
+    async fn dv_active_area(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<crate::scan::dv_active_area::StoredOutcome>, StoreError>;
+    async fn active_audio_equivalence_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError>;
+    /// Graft the measured record and complete the job under its running
+    /// fence, atomically; `false` when the fence or the source moved.
+    async fn publish_audio_equivalence_job(
+        &self,
+        token: JobToken,
+        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     async fn publish_dv_title_job(
@@ -3746,13 +4406,13 @@ pub trait BackgroundJobStore: Send + Sync {
         output: super::dv_title_jobs::AnalysisTitleOutput,
     ) -> Result<super::dv_title_jobs::AnalysisTitleOutcome, StoreError>;
     /// Profile 7 FEL titles whose F+ fit is missing or stale for `helper`
-    /// and `fit_version`, after `after_file_id`.
+    /// and `fit_version`, one page in `walk`'s order.
     async fn dv_refit_demands(
         &self,
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError>;
     /// Publish a running F+ attempt's whole curve table in one replicated
@@ -3766,6 +4426,12 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         file_id: i64,
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError>;
+    /// The title row of the file's current F+ table, without its scenes: a
+    /// non-authoritative read, from this node's replica where it has one.
+    async fn dv_refit_title(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_refit_jobs::RefitTitle>, StoreError>;
     /// One of the file's F+ curve tables by digest: the current one, or one
     /// superseded within the last seven days.
     async fn dv_refit_curves_by_digest(
@@ -3904,6 +4570,15 @@ pub trait BackgroundJobStore: Send + Sync {
         &self,
         request: NewLibraryWork,
     ) -> Result<EnqueueOutcome, StoreError>;
+    /// Admit targeted library work that every node offers again and again
+    /// until its result is visible. An equivalent offer that is still pending,
+    /// or that was made less than `interval_ms` ago and has finished, answers
+    /// for this one ([`EnqueueOutcome::Existing`]).
+    async fn offer_library_work(
+        &self,
+        request: NewLibraryWork,
+        interval_ms: i64,
+    ) -> Result<EnqueueOutcome, StoreError>;
     async fn library_work_requests(
         &self,
         query: LibraryWorkQuery,
@@ -3977,6 +4652,50 @@ pub trait BackgroundJobStore: Send + Sync {
     /// Prefer an existing queued title scan or refit on the next ordinary
     /// priority turn. This request does not change its interests or leases.
     async fn prioritize_enhancement_job(&self, id: &str, now_ms: i64) -> Result<bool, StoreError>;
+    /// Move a queued job of any kind to the front of every node's claim
+    /// order: the same administrator priority the DV lane reads for its
+    /// enhancement jobs, which ranks the job above every other in each
+    /// candidate listing. Interests, leases and placement are unchanged.
+    async fn front_background_job(&self, id: &str, now_ms: i64)
+        -> Result<FrontOutcome, StoreError>;
+    /// Pin a queued job so only `node_id` claims it (the job's
+    /// `target_node_id`, which every claim and listing already filters on),
+    /// or clear its pin with `None`. Refuses (returns `false`) a job that is
+    /// no longer queued, one whose payload names its node, and a pin to a
+    /// node that has left the cluster.
+    async fn pin_background_job(
+        &self,
+        id: &str,
+        node_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// The Activity overview's bounded history reads.
+    /// The failed analysis requests among them are only those a retry could
+    /// help, judged against `live_engines` (`None`: the inventory is unknown,
+    /// so no engine counts as retired).
+    async fn job_overview(
+        &self,
+        now_ms: i64,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<JobOverviewObservation, StoreError>;
+    /// One page of the Activity list.
+    async fn list_job_rows(&self, query: JobListQuery) -> Result<JobListPage, StoreError>;
+    /// The newest later run of a failed or cancelled job (its retry by any
+    /// path); `None` for any other job or when there is none.
+    async fn latest_job_run(&self, job_id: &str) -> Result<Option<JobRetry>, StoreError>;
+    /// Failed analysis requests that never had a job, last error `code`, with
+    /// no live or superseding later request, that a retry could help (as in
+    /// [`Self::job_overview`]): what a cause retry acts on.
+    /// With `node_id`, only requests for that target node. Oldest first,
+    /// strictly after `after`, at most `limit`.
+    async fn analysis_request_failures(
+        &self,
+        code: &str,
+        node_id: Option<&str>,
+        after: Option<RequestFailure>,
+        limit: usize,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<Vec<RequestFailure>, StoreError>;
     /// None while a replicated store is waiting for the additive schema.
     async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError>;
     /// Bounded rotation over due, prioritized jobs for the ordinary DV lane.
@@ -3995,14 +4714,26 @@ pub trait BackgroundJobStore: Send + Sync {
     ) -> Result<Option<EncodedOutputPublicationRecord>, StoreError>;
     async fn background_staging_jobs(&self, node_id: &str) -> Result<Vec<String>, StoreError>;
     async fn enqueue_job(&self, request: EnqueueJob) -> Result<EnqueueOutcome, StoreError>;
+    /// [`Self::enqueue_job`] for a step that finishes work already accepted:
+    /// a follow-on a running job or a claimed request must enqueue to
+    /// complete (`parent` names that work, for the record). A drain never
+    /// declines it; every other admission rule applies.
+    async fn enqueue_continuation(
+        &self,
+        request: EnqueueJob,
+        parent: &str,
+    ) -> Result<EnqueueOutcome, StoreError>;
     /// A fresh administrator interest, never resurrection of old consumers.
     /// Fragment builds use the domain analysis generation path instead.
+    /// `target_node_id` pins the new job to that node in the same
+    /// transaction that enqueues it, so no other node can claim it first.
     async fn retry_background_job(
         &self,
         job_id: &str,
         request_id: &str,
         user_id: i64,
         now_ms: i64,
+        target_node_id: Option<&str>,
     ) -> Result<Option<EnqueueOutcome>, StoreError>;
     /// Atomically advance the discovery lease with the admission verdict.
     async fn enqueue_job_fenced(
@@ -4016,6 +4747,14 @@ pub trait BackgroundJobStore: Send + Sync {
     /// the authoritative pre-read, or skipped because this node's applied
     /// replica shows the claim statement refusing it.
     async fn claim_job_attempt(&self, request: ClaimJob) -> Result<ClaimAttempt, StoreError>;
+    /// Automatic scan files sharing reader capacity with a due, explicitly
+    /// requested subtitle finish. A local scheduling hint, never a grant.
+    async fn scans_behind_subtitles(
+        &self,
+        files: &[i64],
+        node: &str,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError>;
     /// The local claim verdict for a claim of `job_id` at the revision this
     /// node's applied replica holds, read from that replica alone: no quorum
     /// read, nothing written. `None` on SQLite, without a replica, or for a
@@ -4027,6 +4766,43 @@ pub trait BackgroundJobStore: Send + Sync {
         node_id: &str,
         now_ms: i64,
     ) -> Result<Option<ClaimVerdict>, StoreError>;
+    /// Record that this node could run the asked jobs but for taken readers,
+    /// so their group gets its turn (`reader_turns`). Ask only for jobs this
+    /// node can execute: a want holds a free reader for up to a minute.
+    /// Whether anything was recorded.
+    async fn want_reader_for_jobs(
+        &self,
+        jobs: &[String],
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Queued jobs of `kind` that wait for a reader and whose group has no
+    /// fresh want, a page for each key: the caller picks one this node can
+    /// execute and passes it to [`Self::want_reader_for_jobs`]. This
+    /// process's own rows, and none while nothing is contended. `after` names
+    /// the job each key's page starts at; a page goes round past the newest.
+    async fn jobs_waiting_for_reader(
+        &self,
+        kind: JobKind,
+        node_id: &str,
+        now_ms: i64,
+        after: &std::collections::BTreeMap<String, ReaderWaitCursor>,
+    ) -> Result<Vec<ReaderWait>, StoreError>;
+    /// [`Self::want_reader_for_jobs`] for the analysis requests this node's
+    /// claim would take. Asked after a claim that found none.
+    async fn want_reader_for_analysis(
+        &self,
+        claimant: super::reader_turns::AnalysisClaimant,
+    ) -> Result<bool, StoreError>;
+    /// [`Self::want_reader_for_jobs`] for a claimed copy coordinator whose
+    /// physical phase was refused: a viewer's start asked for its index.
+    async fn want_reader_for_analysis_coordination(
+        &self,
+        claim: super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Whether a running job has used up its turn at a contended reader.
+    async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError>;
     /// Read the durable claim predicates for one operator-requested job and node.
     async fn explain_job_claim(
         &self,
@@ -4210,6 +4986,17 @@ pub trait BackgroundJobStore: Send + Sync {
     /// Cancel a viewer's complete-output preparation only while queued and
     /// with only its original waiter, in the same transaction as the update.
     async fn cancel_unshared_output_job(&self, request: CancelJob) -> Result<bool, StoreError>;
+    /// Give a queued complete-output preparation the catalog of the newest
+    /// playback that joined it. The catalog only lets the job restore its
+    /// selected candidate against the planning snapshot current when it runs,
+    /// so the newest one is the one most likely to still restore; the output
+    /// itself (every other payload field) must be identical. Only a row no
+    /// worker has ever claimed is changed, and its revision moves so a claim
+    /// read against the old payload loses its compare-and-swap.
+    async fn refresh_output_job_catalog(
+        &self,
+        request: RefreshOutputJobCatalog,
+    ) -> Result<bool, StoreError>;
     async fn cancel_waiter(
         &self,
         request: CancelWaiter,
@@ -4281,6 +5068,7 @@ pub(super) async fn queue_method<F: std::future::Future>(
 
 /// The label of a queue-bridge statement: the Store method that named one
 /// ([`queue_method`]), else the bridge's own `queue_sql`.
+#[cfg(feature = "hiqlite-store")]
 pub(super) fn queue_label() -> &'static str {
     QUEUE_METHOD
         .try_with(|method| *method)
@@ -4293,6 +5081,9 @@ pub(super) fn queue_label() -> &'static str {
 pub(super) trait QueueSql: Send + Sync {
     async fn enhancement_admin_priority_schema_ready(&self) -> Result<bool, StoreError> {
         Ok(true)
+    }
+    async fn source_service_command_table(&self) -> Result<&'static str, StoreError> {
+        Ok("background_job_source_commands")
     }
     async fn queue_transaction(&self, statements: Vec<(String, String)>) -> Result<(), StoreError>;
     async fn queue_sql(
@@ -4339,12 +5130,12 @@ pub(super) fn file_job_ownership_sql(kind: &str, body: &str, file: &str) -> Stri
 
 // Use the common job and waiter histories. This distinct job kind has no
 // generic success settlement and never creates a fragment-index result.
-const PUBLISH_SPLIT_TRUEHD_SQL: &str = r#"
+const PUBLISH_SOUNDTRACK_SQL: &str = r#"
 UPDATE background_jobs AS job
 SET state = 'succeeded', result_ref = json_extract($1,'$.result_ref'),
     owner_node_id = NULL, owner_boot_id = NULL, claim_id = NULL, lease_expires_ms = NULL,
     last_error_code = NULL, revision = revision + 1, updated_at_ms = json_extract($1,'$.now')
-WHERE job.kind = 'split_true_hd_prepare' AND job.payload_version = 1 AND job.state = 'running'
+WHERE job.kind = json_extract($1,'$.kind') AND job.payload_version = 1 AND job.state = 'running'
   AND job.id = json_extract($1,'$.token.job_id')
   AND job.fence = json_extract($1,'$.token.fence')
   AND job.revision = json_extract($1,'$.token.revision') AND job.revision < 9223372036854775807
@@ -4367,12 +5158,12 @@ WHERE job.kind = 'split_true_hd_prepare' AND job.payload_version = 1 AND job.sta
       AND w.state = 'pending' AND (w.deadline_ms IS NULL OR w.deadline_ms > json_extract($1,'$.now')))
 "#;
 
-macro_rules! split_truehd_publication_observation {
+macro_rules! soundtrack_publication_observation {
     () => {
         r#"
 FROM background_jobs job JOIN background_job_attempts attempt
     ON attempt.job_id = job.id AND attempt.fence = job.fence
-WHERE job.kind = 'split_true_hd_prepare' AND job.state = 'succeeded'
+WHERE job.kind = json_extract($1,'$.kind') AND job.state = 'succeeded'
   AND job.id = json_extract($1,'$.token.job_id') AND job.result_ref = json_extract($1,'$.result_ref')
   AND json_extract(job.payload_json,'$.source_object_version') = json_extract($1,'$.object')
   AND json_extract(job.payload_json,'$.demand_key') = json_extract($1,'$.demand')
@@ -4384,7 +5175,7 @@ WHERE job.kind = 'split_true_hd_prepare' AND job.state = 'succeeded'
     };
 }
 
-const COMPLETE_SPLIT_TRUEHD_WAITERS_SQL: &str = concat!(
+const COMPLETE_SOUNDTRACK_WAITERS_SQL: &str = concat!(
     r#"
 UPDATE background_job_waiters
 SET state = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN 'cancelled' ELSE 'succeeded' END,
@@ -4393,13 +5184,13 @@ SET state = CASE WHEN deadline_ms <= json_extract($1,'$.now') THEN 'cancelled' E
 WHERE job_id = json_extract($1,'$.token.job_id') AND state = 'pending'
   AND (target_node_id IS NULL OR target_node_id = json_extract($1,'$.token.node_id'))
   AND EXISTS (SELECT 1 "#,
-    split_truehd_publication_observation!(),
+    soundtrack_publication_observation!(),
     ")"
 );
 
-const OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL: &str = concat!(
+const OBSERVE_SOUNDTRACK_PUBLICATION_SQL: &str = concat!(
     "SELECT json_quote(job.result_ref) AS result_json ",
-    split_truehd_publication_observation!(),
+    soundtrack_publication_observation!(),
 );
 
 // Claim acknowledgement and renewal reconciliation must not revive a token
@@ -4451,22 +5242,23 @@ pub(super) async fn enqueue_body<T: QueueSql>(
 
 #[async_trait]
 impl<T: QueueSql> BackgroundJobStore for T {
-    async fn latest_split_truehd_job(
+    async fn latest_soundtrack_job(
         &self,
+        proof: SoundtrackProof,
         demand_key: &str,
         node: &str,
     ) -> Result<Option<BackgroundJob>, StoreError> {
         if !digest(demand_key) || !identifier(node) {
-            return Err(invalid("invalid split TrueHD result lookup"));
+            return Err(invalid("invalid soundtrack result lookup"));
         }
         let sql = format!(
             "SELECT {JOB_JSON} AS result_json FROM background_jobs
-             WHERE kind='split_true_hd_prepare' AND dedupe_key=json_extract($1,'$.key')
+             WHERE kind=json_extract($1,'$.kind') AND dedupe_key=json_extract($1,'$.key')
                AND target_node_id=json_extract($1,'$.node')
              ORDER BY created_at_ms DESC, id DESC LIMIT 1"
         );
         let request = encode(&serde_json::json!({
-            "key": split_truehd_job_key(demand_key, node), "node": node,
+            "kind":proof.kind(),"key": proof.key(demand_key, node), "node": node,
         }))?;
         self.queue_sql(sql, request, false, true)
             .await?
@@ -4475,8 +5267,9 @@ impl<T: QueueSql> BackgroundJobStore for T {
             .transpose()
     }
 
-    async fn publish_split_truehd(
+    async fn publish_soundtrack(
         &self,
+        proof: SoundtrackProof,
         token: &JobToken,
         source_object_version: &str,
         demand_key: &str,
@@ -4490,27 +5283,22 @@ impl<T: QueueSql> BackgroundJobStore for T {
             || source_object_version.is_empty()
             || source_object_version.len() > 4096
         {
-            return Err(invalid("invalid split TrueHD publication"));
+            return Err(invalid("invalid soundtrack publication"));
         }
         let body = encode(&serde_json::json!({
             "token": token,
             "object": source_object_version,
             "demand": demand_key,
-            "result_ref": format!("thd1:{demand_key}:{manifest_sha256}"),
+            "kind":proof.kind(),"result_ref": format!("{}:{demand_key}:{manifest_sha256}",proof.tag()),
             "now": now_ms,
         }))?;
         self.queue_transaction(vec![
-            (PUBLISH_SPLIT_TRUEHD_SQL.into(), body.clone()),
-            (COMPLETE_SPLIT_TRUEHD_WAITERS_SQL.into(), body.clone()),
+            (PUBLISH_SOUNDTRACK_SQL.into(), body.clone()),
+            (COMPLETE_SOUNDTRACK_WAITERS_SQL.into(), body.clone()),
         ])
         .await?;
         let rows = self
-            .queue_sql(
-                OBSERVE_SPLIT_TRUEHD_PUBLICATION_SQL.into(),
-                body,
-                false,
-                true,
-            )
+            .queue_sql(OBSERVE_SOUNDTRACK_PUBLICATION_SQL.into(), body, false, true)
             .await?;
         Ok(!rows.is_empty())
     }
@@ -4624,6 +5412,24 @@ impl<T: QueueSql> BackgroundJobStore for T {
         request: super::subtitle_translation_publication::PublishTranslationSegment,
     ) -> Result<bool, StoreError> {
         super::subtitle_translation_publication::publish(self, request).await
+    }
+    async fn promote_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::PromoteTranslationSource,
+    ) -> Result<bool, StoreError> {
+        super::subtitle_translation_publication::promote(self, request).await
+    }
+    async fn discard_provisional_translation_sources(
+        &self,
+        request: super::subtitle_translation_publication::DiscardProvisionalSources,
+    ) -> Result<(), StoreError> {
+        super::subtitle_translation_publication::discard_provisional(self, request).await
+    }
+    async fn confirm_translation_source(
+        &self,
+        request: super::subtitle_translation_publication::ConfirmTranslationSource,
+    ) -> Result<bool, StoreError> {
+        super::subtitle_translation_publication::confirm(self, request).await
     }
 
     async fn media_preparation_history(
@@ -4770,6 +5576,21 @@ impl<T: QueueSql> BackgroundJobStore for T {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::analysis_coordination::retire_claim(self, claim, now_ms).await
+    }
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::analysis_coordination::renew_claim(self, claim, now_ms, lease_expires_ms).await
+    }
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::play_slice_over(self, &phase.custody.custody_id, now_ms).await
     }
     async fn copy_index_v3_quarantine_code(
         &self,
@@ -4934,11 +5755,15 @@ impl<T: QueueSql> BackgroundJobStore for T {
         let viewer = super::fragment_index_cluster::analysis_live_viewer_clause(
             "json_extract($1, '$.now_ms')",
         );
+        let film_being_read = super::fragment_index_cluster::analysis_film_being_read_sql(
+            "json_extract($1, '$.now_ms')",
+        );
         let statement = format!(
             r#"
 SELECT json_object(
   'has_live_viewer', CASE WHEN {viewer} THEN json('true') ELSE json('false') END,
   'shared_io_eligible', CASE WHEN {capacity} THEN json('true') ELSE json('false') END,
+  'film_being_read', CASE WHEN {film_being_read} THEN json('true') ELSE json('false') END,
   'artifact_job_id', (SELECT waiter.job_id FROM background_job_waiters waiter
       WHERE waiter.request_scope = 'analysis' AND waiter.request_id = analysis_requests.request_id),
   'artifact_state', (SELECT job.state FROM background_jobs job JOIN background_job_waiters waiter
@@ -5010,6 +5835,12 @@ LIMIT 1
     ) -> Result<Vec<super::background_jobs_transcription::SubtitleModelReceipt>, StoreError> {
         super::background_jobs_transcription::model_receipts(self, node_id).await
     }
+    async fn subtitle_engine_receipts(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<super::background_jobs_transcription::SubtitleEngineReceipt>, StoreError> {
+        super::background_jobs_transcription::engine_receipts(self, node_id).await
+    }
     async fn publish_transcription_job(
         &self,
         request: super::background_jobs_transcription::PublishTranscription,
@@ -5077,19 +5908,19 @@ LIMIT 1
     ) -> Result<bool, StoreError> {
         super::dv_title_jobs::title_can_preempt(self, candidate_id, current_id, node, now_ms).await
     }
-    async fn request_dv_fel_requalification(
-        &self,
-        file_id: i64,
-        scanner: &str,
-        generation: i64,
-    ) -> Result<bool, StoreError> {
-        super::dv_title_jobs::request_requalification(self, file_id, scanner, generation).await
-    }
     async fn request_dv_fel_head(
         &self,
         request: super::dv_title_jobs::FelHeadRequest,
     ) -> Result<bool, StoreError> {
         super::dv_title_jobs::request_fel_head(self, request).await
+    }
+    async fn retire_dv_fel_requalification(
+        &self,
+        node: &str,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<usize, StoreError> {
+        super::dv_title_jobs::retire_fel_requalification(self, Some(node), now_ms, limit).await
     }
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError> {
         super::dv_title_jobs::fel_verdict_counts(self, identity).await
@@ -5097,9 +5928,15 @@ LIMIT 1
     async fn dv_fel_stale_titles(
         &self,
         identity: &str,
+        scanner: &str,
+        node: &str,
+        now_ms: i64,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError> {
-        super::dv_title_jobs::stale_fel_titles(self, identity, limit).await
+        super::dv_title_jobs::stale_fel_titles(self, identity, scanner, node, now_ms, limit).await
+    }
+    async fn retire_obsolete_dv_fel(&self, limit: u32) -> Result<u64, StoreError> {
+        super::dv_title_jobs::retire_obsolete_fel(self, limit).await
     }
     async fn reopen_stale_dv_m7_titles(
         &self,
@@ -5205,9 +6042,68 @@ LIMIT 1
         &self,
         token: JobToken,
         record: &crate::scan::dv_levels::DvLevelsRecord,
+        active_area: &crate::scan::dv_active_area::StoredOutcome,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        super::dv_levels_jobs::publish(self, token, record, now_ms).await
+        super::dv_levels_jobs::publish(self, token, record, active_area, now_ms).await
+    }
+    async fn dv_active_area(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<crate::scan::dv_active_area::StoredOutcome>, StoreError> {
+        super::dv_active_area::outcome(self, file_id).await
+    }
+    async fn active_hdr10plus_generation_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        // Candidate selection only. A stale miss reaches the atomic enqueue/dedupe decision.
+        let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE kind='hdr10plus_generation' AND dedupe_key=$1 AND state IN ('queued','running','cancelling') LIMIT 1"), dedupe_key.to_owned(), false, false).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn publish_hdr10plus_generation_job(
+        &self,
+        token: JobToken,
+        generation: &super::hdr10plus_generated::Hdr10PlusGeneration,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::hdr10plus_generation_jobs::publish(self, token, generation, now_ms).await
+    }
+    async fn hdr10plus_generation_counts(
+        &self,
+        version: &str,
+    ) -> Result<Hdr10PlusGenerationCounts, StoreError> {
+        let request = encode(&serde_json::json!({ "version": version }))?;
+        let rows = self
+            .queue_sql(
+                super::hdr10plus_generation_jobs::COUNTS.to_owned(),
+                request,
+                false,
+                false,
+            )
+            .await?;
+        rows.first()
+            .map(|row| {
+                serde_json::from_str(row).map_err(|error| StoreError::Task(error.to_string()))
+            })
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+    async fn active_audio_equivalence_job(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<BackgroundJob>, StoreError> {
+        // Candidate selection only. A stale miss reaches the atomic enqueue/dedupe decision.
+        let rows = self.queue_sql(format!("SELECT {JOB_JSON} AS result_json FROM background_jobs WHERE kind='audio_equivalence_scan' AND dedupe_key=$1 AND state IN ('queued','running','cancelling') LIMIT 1"), dedupe_key.to_owned(), false, false).await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn publish_audio_equivalence_job(
+        &self,
+        token: JobToken,
+        record: &crate::scan::audio_equivalence::AudioEquivalenceRecord,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::audio_equivalence_jobs::publish(self, token, record, now_ms).await
     }
     async fn publish_dv_title_job(
         &self,
@@ -5288,11 +6184,10 @@ LIMIT 1
         helper: &str,
         fit_version: &str,
         include_all: bool,
-        after_file_id: i64,
+        walk: super::dv_refit_jobs::RefitWalk,
         limit: u32,
     ) -> Result<Vec<super::dv_refit_jobs::RefitDemand>, StoreError> {
-        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, after_file_id, limit)
-            .await
+        super::dv_refit_jobs::demands(self, helper, fit_version, include_all, walk, limit).await
     }
     async fn publish_dv_refit_job(
         &self,
@@ -5305,6 +6200,12 @@ LIMIT 1
         file_id: i64,
     ) -> Result<Option<super::dv_refit_jobs::RefitCurveTable>, StoreError> {
         super::dv_refit_jobs::curves(self, file_id).await
+    }
+    async fn dv_refit_title(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<super::dv_refit_jobs::RefitTitle>, StoreError> {
+        super::dv_refit_jobs::title(self, file_id).await
     }
     async fn dv_refit_curves_by_digest(
         &self,
@@ -5499,6 +6400,13 @@ LIMIT 1
     ) -> Result<EnqueueOutcome, StoreError> {
         super::background_jobs_library::enqueue(self, request).await
     }
+    async fn offer_library_work(
+        &self,
+        request: NewLibraryWork,
+        interval_ms: i64,
+    ) -> Result<EnqueueOutcome, StoreError> {
+        super::background_jobs_library::offer(self, request, interval_ms).await
+    }
     async fn library_work_requests(
         &self,
         query: LibraryWorkQuery,
@@ -5516,7 +6424,7 @@ LIMIT 1
         request: NewLibraryWork,
         seed: super::scan_request_v2::ScanRequestV2Seed,
     ) -> Result<EnqueueOutcome, StoreError> {
-        super::background_jobs_library::enqueue_with(self, request, Some(seed)).await
+        super::background_jobs_library::enqueue_with(self, request, Some(seed), None).await
     }
     async fn scan_request_v2(
         &self,
@@ -5730,21 +6638,247 @@ LIMIT 1
         if !self.enhancement_admin_priority_schema_ready().await? {
             return Ok(false);
         }
-        let rows = self.queue_sql(
-            r#"INSERT INTO background_job_admin_priorities(job_id)
-               SELECT j.id FROM background_jobs j WHERE j.id=json_extract($1,'$.id')
-                 AND j.kind IN ('dv_title_scan','dv_refit') AND j.payload_version=1 AND j.state='queued'
-                 AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=j.id
-                   AND w.state='pending' AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms')))
-               ON CONFLICT(job_id) DO NOTHING RETURNING 'true' AS result_json"#.into(),
-            encode(&serde_json::json!({"id": id, "now_ms": now_ms}))?,
-            true, true,
-        ).await?;
+        let rows = self
+            .queue_sql(
+                FRONT_JOB_SQL.into(),
+                encode(&serde_json::json!({"id": id, "now_ms": now_ms,
+                    "kinds": ["dv_title_scan", "dv_refit"]}))?,
+                true,
+                true,
+            )
+            .await?;
         if rows.is_empty() {
             Ok(self.enhancement_job_priority(id).await? == Some(true))
         } else {
             Ok(true)
         }
+    }
+
+    async fn front_background_job(
+        &self,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<FrontOutcome, StoreError> {
+        if uuid::Uuid::parse_str(id).is_err() || now_ms < 0 {
+            return Err(invalid("invalid front-of-queue request"));
+        }
+        if !self.enhancement_admin_priority_schema_ready().await? {
+            return Ok(FrontOutcome::Unavailable);
+        }
+        let rows = self
+            .queue_sql(
+                FRONT_JOB_SQL.into(),
+                encode(&serde_json::json!({"id": id, "now_ms": now_ms}))?,
+                true,
+                true,
+            )
+            .await?;
+        if !rows.is_empty() {
+            return Ok(FrontOutcome::Fronted);
+        }
+        // Already at the front: still a success while the job is queued.
+        let queued = self
+            .background_job(id)
+            .await?
+            .is_some_and(|job| job.state == JobState::Queued);
+        Ok(
+            if queued && self.enhancement_job_priority(id).await? == Some(true) {
+                FrontOutcome::Fronted
+            } else {
+                FrontOutcome::NotQueued
+            },
+        )
+    }
+
+    async fn pin_background_job(
+        &self,
+        id: &str,
+        node_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if uuid::Uuid::parse_str(id).is_err()
+            || node_id.is_some_and(|node| !identifier(node))
+            || now_ms < 0
+        {
+            return Err(invalid("invalid job placement request"));
+        }
+        Ok(!self
+            .queue_sql(
+                PIN_JOB_SQL.into(),
+                encode(&serde_json::json!({"id": id, "node_id": node_id, "now_ms": now_ms}))?,
+                true,
+                true,
+            )
+            .await?
+            .is_empty())
+    }
+
+    async fn job_overview(
+        &self,
+        now_ms: i64,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<JobOverviewObservation, StoreError> {
+        if now_ms < 0 {
+            return Err(invalid("invalid queue observation time"));
+        }
+        let body = encode(&serde_json::json!({
+            "now_ms": now_ms,
+            "failed_after_ms": now_ms - JOB_CAUSE_WINDOW_MS,
+            "finished_after_ms": now_ms - JOB_FINISHED_WINDOW_MS,
+            "pace_after_ms": now_ms - JOB_PACE_WINDOW_MS,
+            "churn_after_ms": now_ms - JOB_CHURN_WINDOW_MS,
+            "node_limit": 128,
+            "cause_limit": 128,
+            "live_engines": live_engines.map(|live| &live.engines),
+            "scan_jobs": SCAN_TOTALS_JOBS,
+        }))?;
+        let kinds = self
+            .queue_sql(kind_queue_sql(), body.clone(), false, false)
+            .await?;
+        let attempts = self
+            .queue_sql(ATTEMPT_WINDOW_SQL.into(), body.clone(), false, false)
+            .await?;
+        let mut attempts = attempts
+            .iter()
+            .map(|row| decode::<KindAttemptWindow>(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(scans) = attempts
+            .iter_mut()
+            .find(|row| row.kind == "library_scan" && row.succeeded > 0)
+        {
+            scans.scan = self
+                .queue_sql(SCAN_TOTALS_SQL.into(), body.clone(), false, false)
+                .await?
+                .first()
+                .map(|row| decode(row))
+                .transpose()?;
+        }
+        let mut causes = self
+            .queue_sql(causes_sql(), body.clone(), false, false)
+            .await?;
+        causes.extend(
+            self.queue_sql(request_causes_sql(), body.clone(), false, false)
+                .await?,
+        );
+        let nodes = self
+            .queue_sql(NODE_JOB_COUNTS_SQL.into(), body, false, false)
+            .await?;
+        Ok(JobOverviewObservation {
+            nodes: nodes
+                .iter()
+                .map(|row| decode(row))
+                .collect::<Result<_, _>>()?,
+            kinds: kinds
+                .iter()
+                .map(|row| decode(row))
+                .collect::<Result<_, _>>()?,
+            attempts,
+            causes: causes
+                .iter()
+                .map(|row| decode(row))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    async fn list_job_rows(&self, query: JobListQuery) -> Result<JobListPage, StoreError> {
+        let bounded = |value: &Option<String>, max: usize| {
+            value
+                .as_ref()
+                .is_some_and(|value| value.is_empty() || value.len() > max)
+        };
+        if query.limit == 0
+            || query.limit > MAX_PAGE_SIZE
+            || query.offset > 1_000_000
+            || query.now_ms < 0
+            || query.node_id.as_ref().is_some_and(|node| !identifier(node))
+            || bounded(&query.group, 32)
+            || bounded(&query.q, 128)
+            || bounded(&query.by, 64)
+            || bounded(&query.error_code, 64)
+        {
+            return Err(invalid("invalid background job list query"));
+        }
+        let front = if self.enhancement_admin_priority_schema_ready().await? {
+            "EXISTS (SELECT 1 FROM background_job_admin_priorities fronted WHERE fronted.job_id = job.id)"
+        } else {
+            "0"
+        };
+        #[derive(Deserialize)]
+        struct Row {
+            #[serde(flatten)]
+            row: JobListRow,
+            total: i64,
+        }
+        let mut rows = self
+            .queue_sql(
+                job_list_sql(
+                    query.state,
+                    front,
+                    query.without_live_retry || query.without_superseded,
+                ),
+                encode(&query)?,
+                false,
+                false,
+            )
+            .await?
+            .iter()
+            .map(|row| decode::<Row>(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        let total = rows.first().map_or(0, |row| row.total);
+        let more = rows.len() > query.limit;
+        rows.truncate(query.limit);
+        Ok(JobListPage {
+            total,
+            next_offset: more.then_some(query.offset + query.limit),
+            rows: rows.into_iter().map(|row| row.row).collect(),
+        })
+    }
+
+    async fn latest_job_run(&self, job_id: &str) -> Result<Option<JobRetry>, StoreError> {
+        if uuid::Uuid::parse_str(job_id).is_err() {
+            return Err(invalid("invalid background job id"));
+        }
+        self.queue_sql(
+            latest_run_sql(),
+            encode(&serde_json::json!({"id": job_id}))?,
+            false,
+            false,
+        )
+        .await?
+        .first()
+        .map(|row| decode(row))
+        .transpose()
+    }
+
+    async fn analysis_request_failures(
+        &self,
+        code: &str,
+        node_id: Option<&str>,
+        after: Option<RequestFailure>,
+        limit: usize,
+        live_engines: Option<&super::LiveAnalysisEngines>,
+    ) -> Result<Vec<RequestFailure>, StoreError> {
+        if code.is_empty()
+            || code.len() > 64
+            || node_id.is_some_and(|node| !identifier(node))
+            || limit == 0
+            || limit > MAX_PAGE_SIZE
+        {
+            return Err(invalid("invalid analysis failure page"));
+        }
+        self.queue_sql(
+            request_failures_page_sql(),
+            encode(&serde_json::json!({
+                "code": code, "node_id": node_id, "after": after, "limit": limit,
+                "live_engines": live_engines.map(|live| &live.engines),
+            }))?,
+            false,
+            false,
+        )
+        .await?
+        .iter()
+        .map(|row| decode(row))
+        .collect()
     }
 
     async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError> {
@@ -6028,13 +7162,17 @@ LIMIT 1
             return Err(invalid("invalid background candidate query"));
         }
         let body = encode(&query)?;
+        let front = self.enhancement_admin_priority_schema_ready().await?;
         // The admissible listing is this process's replica's own view, like
         // the claim verdict: SQLite (its own authority) and a client without
         // a replica list as they always did, and so does every caller that
         // did not ask for it.
         let admissible = if query.admissible_only {
-            self.local_replica_sql(candidate_listing_sql(CANDIDATE_ADMISSION_SQL), body.clone())
-                .await?
+            self.local_replica_sql(
+                candidate_listing_sql(CANDIDATE_ADMISSION_SQL, front),
+                body.clone(),
+            )
+            .await?
         } else {
             None
         };
@@ -6042,7 +7180,7 @@ LIMIT 1
             Some(rows) => rows,
             None => {
                 self.queue_sql(
-                    candidate_listing_sql(CANDIDATE_BASE_SQL),
+                    candidate_listing_sql(CANDIDATE_BASE_SQL, front),
                     body,
                     false,
                     false,
@@ -6056,6 +7194,8 @@ LIMIT 1
             scope_last_claim_ms: i64,
             selected_at_ms: i64,
             fairness_floor: u8,
+            #[serde(default)]
+            front: bool,
         }
         let mut candidates: Vec<Candidate> = rows
             .iter()
@@ -6067,6 +7207,7 @@ LIMIT 1
             .then(|| {
                 candidates.last().map(|candidate| CandidateCursor {
                     selected_at_ms: candidate.selected_at_ms,
+                    front: candidate.front,
                     fairness_floor: candidate.fairness_floor,
                     scope_last_claim_ms: candidate.scope_last_claim_ms,
                     priority: candidate.job.priority,
@@ -6102,10 +7243,14 @@ LIMIT 1
         if now_ms < 0 {
             return Err(invalid("invalid background maintenance time"));
         }
-        let request = encode(
-            &serde_json::json!({"now_ms": now_ms, "command_id": uuid::Uuid::new_v4().to_string()}),
-        )?;
+        let command_id = uuid::Uuid::new_v4().to_string();
+        let request = encode(&serde_json::json!({"now_ms": now_ms, "command_id": command_id}))?;
         let reconciled = super::background_jobs_subtitle::reconcile(self, &request).await?;
+        // A removed node's stale-verdict sweep reopens hold their titles for
+        // nobody; cancelling them settles each title again.
+        let retired =
+            super::dv_title_jobs::retire_fel_requalification(self, None, now_ms, 128).await? > 0;
+        let reconciled = reconciled || retired;
         let refreshed = !self
             .queue_sql(
                 REFRESH_ANALYSIS_VIEWERS_NEEDED.to_owned(),
@@ -6131,7 +7276,28 @@ LIMIT 1
         {
             return Ok(reconciled || refreshed);
         }
-        self.queue_sql(MAINTENANCE_SQL.to_owned(), request, true, true)
+        let due = self
+            .queue_sql(
+                super::background_queue_upkeep::CANDIDATES_SQL.to_owned(),
+                encode(&super::background_queue_upkeep::candidates_request(
+                    &command_id,
+                    now_ms,
+                ))?,
+                false,
+                false,
+            )
+            .await?;
+        let (command, request) = match due.into_iter().next() {
+            Some(request) => (super::background_queue_upkeep::UPKEEP_SQL, request),
+            None => {
+                // Expected only until this replica has applied the install.
+                tracing::warn!(
+                    "queue maintenance command is not installed as committed; using the slower one"
+                );
+                (MAINTENANCE_SQL, request)
+            }
+        };
+        self.queue_sql(command.to_owned(), request, true, true)
             .await?;
         Ok(true)
     }
@@ -6456,6 +7622,58 @@ LIMIT 1
         Ok(!rows.is_empty())
     }
 
+    async fn refresh_output_job_catalog(
+        &self,
+        request: RefreshOutputJobCatalog,
+    ) -> Result<bool, StoreError> {
+        if uuid::Uuid::parse_str(&request.job_id).is_err()
+            || request.now_ms < 0
+            || request.dedupe_key.is_empty()
+            || !matches!(
+                request.payload,
+                JobPayload::CopyOutputPrepare {
+                    candidate_catalog: Some(_),
+                    ..
+                } | JobPayload::EncodedOutputPrepare {
+                    candidate_catalog: Some(_),
+                    ..
+                }
+            )
+            || request.payload.validate().is_err()
+        {
+            return Err(invalid("invalid output catalog refresh"));
+        }
+        let rows = self
+            .queue_sql(
+                "UPDATE background_jobs SET payload_json = json_extract($1, '$.payload'),
+                    revision = revision + 1, updated_at_ms = json_extract($1, '$.now_ms')
+                 WHERE id = json_extract($1, '$.job_id') AND state = 'queued'
+                   AND kind IN ('copy_output_prepare','encoded_output_prepare')
+                   AND kind = json_extract($1, '$.payload.kind') AND payload_version = 1
+                   AND dedupe_key = json_extract($1, '$.dedupe_key')
+                   AND revision < 9223372036854775807
+                   AND payload_json != json_extract($1, '$.payload')
+                   AND json_remove(payload_json, '$.candidate_catalog')
+                     = json_remove(json_extract($1, '$.payload'), '$.candidate_catalog')
+                   AND checkpoint_json IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM background_job_attempts
+                        WHERE job_id = background_jobs.id)
+                 RETURNING 'true' AS result_json"
+                    .to_owned(),
+                // Through a `Value`, as `enqueue_body` is: the stored payload
+                // text has its keys in that order, and the statement compares
+                // payload text.
+                encode(
+                    &serde_json::to_value(&request)
+                        .map_err(|_| invalid("invalid output catalog refresh"))?,
+                )?,
+                true,
+                true,
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
     async fn cancel_unshared_output_job(&self, request: CancelJob) -> Result<bool, StoreError> {
         if uuid::Uuid::parse_str(&request.job_id).is_err() || request.now_ms < 0 {
             return Err(invalid("invalid background cancellation"));
@@ -6495,17 +7713,39 @@ LIMIT 1
         decode(row)
     }
 
+    async fn enqueue_continuation(
+        &self,
+        request: EnqueueJob,
+        parent: &str,
+    ) -> Result<EnqueueOutcome, StoreError> {
+        request.validate()?;
+        if !identifier(parent) {
+            return Err(invalid("invalid continuation parent"));
+        }
+        let mut body = enqueue_body(self, &request).await?;
+        body["continuation_of"] = parent.into();
+        let rows = self
+            .queue_sql(ENQUEUE_SQL.to_owned(), encode(&body)?, true, true)
+            .await?;
+        decode(
+            rows.first()
+                .ok_or_else(|| invalid("continuation admission returned no verdict"))?,
+        )
+    }
+
     async fn retry_background_job(
         &self,
         job_id: &str,
         request_id: &str,
         user_id: i64,
         now_ms: i64,
+        target_node_id: Option<&str>,
     ) -> Result<Option<EnqueueOutcome>, StoreError> {
         use sha2::{Digest, Sha256};
         if uuid::Uuid::parse_str(job_id).is_err()
             || uuid::Uuid::parse_str(request_id).is_err()
             || user_id <= 0
+            || target_node_id.is_some_and(|node| !identifier(node))
         {
             return Err(invalid("invalid administrator retry identity"));
         }
@@ -6547,15 +7787,48 @@ LIMIT 1
             },
         };
         request.validate()?;
+        if target_node_id.is_some() && request.payload.target_node_id().is_some() {
+            return Err(invalid("this job runs where its payload names"));
+        }
         let mut body = enqueue_body(self, &request).await?;
         body["retry_of"] = job_id.into();
+        if target_node_id.is_some() {
+            // A pinned retry is admitted held: a job this enqueue creates is
+            // not claimable until the pin below releases it, so no node can
+            // take it unpinned in between. The hold is bounded; should the
+            // pin never land, the job runs unpinned rather than stranding.
+            body["not_before_ms"] = now_ms.saturating_add(PINNED_RETRY_HOLD_MS).into();
+        }
+        // The ordinary admission: its verdict carries the specific refusal
+        // (source changed, queue full, ...) and a replay's original answer.
         let rows = self
             .queue_sql(ENQUEUE_SQL.into(), encode(&body)?, true, true)
             .await?;
-        Ok(Some(decode(
+        let outcome: EnqueueOutcome = decode(
             rows.first()
                 .ok_or_else(|| invalid("missing retry verdict"))?,
-        )?))
+        )?;
+        let Some(node_id) = target_node_id else {
+            return Ok(Some(outcome));
+        };
+        // Pin only the job this enqueue created. A retry that joined an
+        // existing job (discovery's, a viewer's) leaves its placement alone,
+        // and a replay of the same request, whose fresh `request.id` names no
+        // job, never re-pins what an administrator may have moved since.
+        if let EnqueueOutcome::Accepted { job_id, .. } = &outcome {
+            if *job_id == request.id {
+                self.queue_sql(
+                    PIN_ENQUEUED_JOB_SQL.to_owned(),
+                    encode(&serde_json::json!({"scope": request.request.scope,
+                        "request_id": request.request.request_id, "id": request.id,
+                        "node_id": node_id, "now_ms": now_ms}))?,
+                    true,
+                    true,
+                )
+                .await?;
+            }
+        }
+        Ok(Some(outcome))
     }
 
     async fn enqueue_job_fenced(
@@ -6590,14 +7863,15 @@ LIMIT 1
             && matches!(request.payload, JobPayload::TranscodePrepare { .. })
         {
             self.queue_sql(
-                "SELECT json_object('id', original.id, 'created_at_ms', original.created_at_ms) AS result_json FROM background_jobs original
-                 WHERE original.id = (SELECT id FROM background_jobs WHERE dedupe_key = json_extract($1, '$.dedupe_key')
-                    ORDER BY created_at_ms DESC, id DESC LIMIT 1)
-                   AND original.kind = 'transcode_prepare' AND original.payload_version = 1 AND original.state = 'succeeded'
-                   AND json_valid(original.result_ref) AND NOT EXISTS (SELECT 1 FROM transcode_cache_locations location
-                     WHERE location.recipe_hash = CASE WHEN json_valid(original.result_ref) THEN json_extract(original.result_ref, '$.recipe_hash') END
-                       AND location.complete = 1)".into(), encode(&request)?, false, true,
-            ).await?.first().map(|row| decode::<RepairPredecessor>(row)).transpose()?
+                CACHE_REPAIR_PREDECESSOR_SQL.into(),
+                encode(&request)?,
+                false,
+                true,
+            )
+            .await?
+            .first()
+            .map(|row| decode::<RepairPredecessor>(row))
+            .transpose()?
         } else {
             None
         };
@@ -6653,6 +7927,15 @@ LIMIT 1
         claim_attempt(self, request).await
     }
 
+    async fn scans_behind_subtitles(
+        &self,
+        files: &[i64],
+        node: &str,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        super::subtitle_translation_read::scans_behind_subtitles(self, files, node, now_ms).await
+    }
+
     async fn claim_verdict(
         &self,
         job_id: &str,
@@ -6689,6 +7972,74 @@ LIMIT 1
         };
         request.validate()?;
         Ok(local_claim_verdict(self, &encode(&request)?).await)
+    }
+
+    async fn want_reader_for_jobs(
+        &self,
+        jobs: &[String],
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        if jobs.is_empty() {
+            return Ok(false);
+        }
+        if jobs.len() > MAX_PAGE_SIZE
+            || jobs.iter().any(|job| uuid::Uuid::parse_str(job).is_err())
+            || !identifier(node_id)
+            || now_ms < 0
+        {
+            return Err(invalid("invalid reader want"));
+        }
+        super::reader_turns::record(
+            self,
+            wanted_job_keys_sql(),
+            &serde_json::json!({"jobs": jobs, "node_id": node_id, "now_ms": now_ms}),
+            now_ms,
+        )
+        .await
+    }
+
+    async fn jobs_waiting_for_reader(
+        &self,
+        kind: JobKind,
+        node_id: &str,
+        now_ms: i64,
+        after: &std::collections::BTreeMap<String, ReaderWaitCursor>,
+    ) -> Result<Vec<ReaderWait>, StoreError> {
+        if !identifier(node_id) || now_ms < 0 {
+            return Err(invalid("invalid reader wait query"));
+        }
+        self.queue_sql(
+            waiting_jobs_sql(),
+            encode(&serde_json::json!({
+                "kind": kind, "node_id": node_id, "now_ms": now_ms, "after": after,
+            }))?,
+            false,
+            false,
+        )
+        .await?
+        .iter()
+        .map(|row| decode(row))
+        .collect()
+    }
+
+    async fn want_reader_for_analysis(
+        &self,
+        claimant: super::reader_turns::AnalysisClaimant,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::want_for_analysis(self, claimant).await
+    }
+
+    async fn want_reader_for_analysis_coordination(
+        &self,
+        claim: super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::want_for_coordination(self, claim, now_ms).await
+    }
+
+    async fn reader_turn_is_over(&self, job_id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        super::reader_turns::slice_over(self, job_id, now_ms).await
     }
 
     async fn explain_job_claim(
@@ -7190,9 +8541,9 @@ SELECT json_object(
  'versions', json((SELECT json_group_array(json_object(
    'state', j.state, 'updated_at_ms', j.updated_at_ms))
    FROM (SELECT state, updated_at_ms FROM background_jobs WHERE kind = 'transcode_prepare'
-     AND json_extract(payload_json, '$.file_id') = f.id
-     AND json_extract(payload_json, '$.source_size') = f.size
-     AND json_extract(payload_json, '$.source_mtime') = f.mtime
+     AND json_extract(payload_json, '$.file_id') = +f.id
+     AND json_extract(payload_json, '$.source_size') = +f.size
+     AND json_extract(payload_json, '$.source_mtime') = +f.mtime
      ORDER BY updated_at_ms DESC LIMIT 128) j))
 ) AS result_json FROM files f JOIN items i ON i.id = f.item_id
 JOIN libraries l ON l.id = i.library_id

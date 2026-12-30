@@ -5,7 +5,7 @@ Companion to [PLAYBACK.md](PLAYBACK.md) (how a file becomes a stream) and
 you exercise those paths automatically and read the result.
 
 The playback lab generates a deterministic media corpus, boots a new isolated
-plurx server, scans the corpus through the real library API, and drives the
+Cinema server, scans the corpus through the real library API, and drives the
 shipped web player in a real browser. It does not touch your normal database or
 media. One run produces a human summary, a detailed JSON report, and JUnit XML.
 
@@ -31,7 +31,7 @@ session health, browser capabilities, and server warnings together.
 Node 22+ and `ffmpeg`/`ffprobe` are lab prerequisites; they are not new plurxd
 runtime dependencies. Chrome and Edge need no separate driver. Safari uses the
 `safaridriver` included with macOS. Firefox needs `geckodriver` on `PATH` (or
-passed with `--geckodriver`); it adds no package to plurx or the harness.
+passed with `--geckodriver`); it adds no package to Cinema or the harness.
 
 ```bash
 make playback-doctor       # check codecs, filters, browser, and the debug server
@@ -71,7 +71,7 @@ a failed native-HLS or transcode session therefore cannot poison later results.
 
 ## ATSC 1.0 caption regression on macOS
 
-The opt-in [VideoToolbox hardware test](../crates/plurxd/src/live_tv/videotoolbox_tests.rs)
+The [VideoToolbox test](../crates/plurxd-media-core/src/live_tv/videotoolbox_tests.rs)
 generates MPEG-2/AC-3 with A/53 captions, verifies caption side data, and uses
 the production source probe and shared live command builder. Its four cases
 cover 480i, 720p with AC-3 5.1, and 1080i at original and 720p output heights.
@@ -79,13 +79,12 @@ It requires two playlist entries before EOF, decodes every listed segment's
 video, and requires/decode-checks AAC on every non-final segment. A finite
 fixture's last segment may have one video frame and no audio packets.
 
-The repository pins Rust 1.97.1; use Rustup's binaries rather than Homebrew
-cargo, which does not honor that pin. At final validation, on a Mac with
-VideoToolbox access:
+On macOS with VideoToolbox, use the pinned toolchain for this opt-in test.
 
 ```bash
-rustup run 1.97.1 cargo test -p plurxd --bin plurxd \
-  live_tv_videotoolbox_atsc1 --locked -- --ignored --nocapture
+rustup run 1.97.1 cargo test --locked -p plurxd-media-core --lib \
+  live_tv::videotoolbox_tests::live_tv_videotoolbox_atsc1_publishes_decodable_segments \
+  -- --exact --ignored --nocapture
 ```
 
 `PLURX_FFMPEG` and `PLURX_FFPROBE` select another FFmpeg installation.
@@ -233,7 +232,7 @@ contracts before a browser lab:
 node --test tests/playback/web-policy.test.js
 node tests/playback/web-control.test.js
 scripts/web-hls-startup-browser-check
-cargo test -p plurxd --locked http::hls::tests
+cargo test --locked -p plurxd-http --lib http::hls::tests::
 ```
 
 The browser check serves the shipped page and vendored hls.js from an isolated
@@ -779,6 +778,12 @@ focus. Build 37 therefore keeps this physical matrix as a release gate:
 Run the iPad cases in full screen and Split View, and the iPhone cases in
 portrait and landscape. A green simulator result is source evidence; this
 table is the platform evidence the release claim depends on.
+
+## Shared-start qualification
+
+Use the [shared-start qualifier](playback-control/SHARED-START-QUALIFICATION.md)
+for a real shared-library corpus. It records the first refused Source stage
+and the results required to qualify a candidate.
 
 ## Add a regression without turning the suite into a junk drawer
 

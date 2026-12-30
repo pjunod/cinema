@@ -24,7 +24,7 @@ class ReleaseReadinessCase(unittest.TestCase):
         # The weekly tag no longer runs this helper: it reads the release's
         # existing gate (tests/operations/test_release_cut.py). The nightly
         # sweeps still run it, on the shipped media stages.
-        workflow = (ROOT / ".github/workflows/release-readiness.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/release-readiness.yml").read_text()
         self.assertNotIn('release-readiness"', workflow)
         dockerfile = (ROOT / "Dockerfile").read_text()
         self.assertIn("FROM runtime-assets AS ci", dockerfile)

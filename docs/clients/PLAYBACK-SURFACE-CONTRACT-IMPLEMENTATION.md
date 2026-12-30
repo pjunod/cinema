@@ -16,7 +16,7 @@ hardware are [APPLE-BUILD](PLAYBACK-SURFACE-APPLE-BUILD-PROMPT.md),
 [REMUX-ORIGIN-MEASUREMENT](PLAYBACK-SURFACE-REMUX-ORIGIN-MEASUREMENT-PROMPT.md).
 **Five questions are open and none of them is settled here.** They live in one
 place — the *Open rulings — the playback surface contract* section of
-[`STATUS.md`](../../STATUS.md), at the top of the file — and §4.6 and §4.7
+[`STATUS.md`](../status/STATUS.md), at the top of the file — and §4.6 and §4.7
 below point at it rather than restating it.
 
 Read the contract first — §3.0 (two owners), §3.1 (classes), §3.3 (source

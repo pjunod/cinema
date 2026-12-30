@@ -1,0 +1,123 @@
+--- a/libavfilter/vf_tonemap_videotoolbox.m
++++ b/libavfilter/vf_tonemap_videotoolbox.m
+@@ -21,8 +21,9 @@
+ #include <float.h>
+
+ #include "libavutil/avassert.h"
+ #include "libavutil/imgutils.h"
++#include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "dovi_required.h"
+ #include "libavutil/objc.h"
+@@ -324,9 +325,9 @@
+     tonemap_videotoolbox_uninit_common(avctx);
+     tonemap_videotoolbox_uninit_dovi(avctx);
+ }
+
+-static int tonemap_videotoolbox_init(AVFilterContext *avctx)
++static int tonemap_videotoolbox_init(AVFilterContext *avctx, int repaired_peak)
+ {
+     TonemapVideoToolboxContext *ctx = avctx->priv;
+     int rgb2rgb_passthrough = 1;
+     double rgb2rgb[3][3], rgb2yuv[3][3], yuv2rgb[3][3];
+@@ -404,10 +405,10 @@
+
+     if (ctx->peak)
+         ctx->src_peak = ctx->peak / 10.0f * REF_WHITE_SCALE;
+
+-    // sanity check
+-    if (ctx->src_peak <= REF_WHITE_SCALE)
++    // Preserve the frame-level fallback through initialization.
++    if (!repaired_peak && ctx->src_peak <= REF_WHITE_SCALE)
+         ctx->src_peak = 10.0f * REF_WHITE_SCALE;
+
+     // SDR peak is 1.0f
+     ctx->target_peak = 1.0f;
+@@ -870,9 +871,50 @@
+
+     [buffer commit];
+     [buffer waitUntilCompleted];
+ }
++
++/* Return a Dolby source peak in REFERENCE_WHITE units. */
++static double dovi_bt2390_peak(const AVFrame *in, const AVDOVIMetadata *dovi,
++                              int *repaired_peak)
++{
++    const AVDOVIDmData *scene = av_dovi_find_level(dovi, 1);
++    const AVDOVIColorMetadata *color = av_dovi_get_color(dovi);
++    const int has_title_peak = color->source_max_pq > color->source_min_pq &&
++                               color->source_max_pq <= 4095;
++    const AVFrameSideData *sd;
+
++    /* Preserve any nonzero peak compatible with the scene minimum and average. */
++    if (scene && scene->l1.max_pq > 0 && scene->l1.max_pq <= 4095 &&
++        scene->l1.max_pq >= FFMAX(scene->l1.min_pq, scene->l1.avg_pq))
++        return ff_determine_dovi_signal_peak(dovi, 0);
++    if (!scene && has_title_peak)
++        return ff_determine_dovi_signal_peak(dovi, 1);
++
++    *repaired_peak = 1;
++    if (has_title_peak)
++        return ff_determine_dovi_signal_peak(dovi, 1);
++
++    sd = av_frame_get_side_data(in, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
++    if (sd && sd->size >= sizeof(AVContentLightMetadata)) {
++        const AVContentLightMetadata *cll = (const AVContentLightMetadata *)sd->data;
++        if (cll->MaxCLL && cll->MaxCLL <= ST2084_MAX_LUMINANCE &&
++            cll->MaxFALL <= cll->MaxCLL)
++            return cll->MaxCLL / REFERENCE_WHITE;
++    }
++
++    sd = av_frame_get_side_data(in, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
++    if (sd && sd->size >= sizeof(AVMasteringDisplayMetadata)) {
++        const AVMasteringDisplayMetadata *md = (const AVMasteringDisplayMetadata *)sd->data;
++        const double peak = av_q2d(md->max_luminance);
++        const double min = av_q2d(md->min_luminance);
++        if (md->has_luminance && min >= 0 && peak > min && peak <= ST2084_MAX_LUMINANCE)
++            return peak / REFERENCE_WHITE;
++    }
++
++    return 1000.0 / REFERENCE_WHITE;
++}
++
+ static int tonemap_videotoolbox_filter_frame(AVFilterLink *inlink, AVFrame *input)
+ {
+     AVFilterContext    *avctx = inlink->dst;
+     AVFilterLink     *outlink = avctx->outputs[0];
+@@ -888,8 +930,9 @@
+
+     MTLPixelFormat format;
+
+     int err;
++    int repaired_peak = 0;
+
+     av_log(ctx, AV_LOG_DEBUG, "Filter input: %s, %ux%u (%"PRId64").\n",
+            av_get_pix_fmt_name(input->format),
+            input->width, input->height, input->pts);
+@@ -932,9 +975,13 @@
+
+     if (!ctx->peak) {
+         if (dovi_sd) {
+             const AVDOVIMetadata *metadata = (AVDOVIMetadata *) dovi_sd->data;
+-            ctx->src_peak = ff_determine_dovi_signal_peak(metadata, 0);
++            if (ctx->tonemap == TONEMAP_BT2390 && ctx->trc == AVCOL_TRC_BT709 &&
++                av_dovi_get_header(metadata)->disable_residual_flag)
++                ctx->src_peak = dovi_bt2390_peak(input, metadata, &repaired_peak);
++            else
++                ctx->src_peak = ff_determine_dovi_signal_peak(metadata, 0);
+             ctx->src_peak *= REF_WHITE_SCALE;
+         } else if (!ctx->src_peak) {
+             ctx->src_peak = ff_determine_signal_peak(input);
+             ctx->src_peak *= REF_WHITE_SCALE;
+@@ -985,9 +1032,9 @@
+         tonemap_videotoolbox_uninit_common(avctx);
+     }
+
+     if (!ctx->initialised) {
+-        err = tonemap_videotoolbox_init(avctx);
++        err = tonemap_videotoolbox_init(avctx, repaired_peak);
+         if (err < 0)
+             goto fail;
+
+         ctx->init_with_dovi = ctx->dovi != NULL;

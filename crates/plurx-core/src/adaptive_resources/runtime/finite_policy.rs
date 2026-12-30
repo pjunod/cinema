@@ -15,6 +15,7 @@ pub use trial_qualification::FiniteQualificationWindow;
 #[cfg(target_os = "linux")]
 pub(super) use trial_qualification::{
     local_memory_filesystem, FiniteStoppedProfile, FiniteTimingWitness, FiniteTrialKey,
+    TrialStartupWork,
 };
 
 // Fixed startup storage; observation never allocates or evicts a cooldown.

@@ -465,7 +465,11 @@ cases/samples. A compile is not a run.
   from the RPU, black/flat/clipped L1 and nonsensical trim codes, every
   bucket finite and inside the target, monotone neutral grey axis, L1
   sensitivity, trims that act at their target and fade out at the mastering
-  peak, pinned golden values of the model. Then run
+  peak, pinned golden values of the model. The application image build runs
+  this control too (Dockerfile, `dv-processing-helpers` stage, CPU only), so a
+  model change that moves the goldens fails the image until they are
+  re-derived; until 2026-12-20 nothing ran it, and two model changes
+  (3185bac989, db36550fe3) left them stale. Then run
   `python3 tools/dv_processing/controls/run_dm_parity.py
   "$CONTROL_BIN/dm_shader_control" "$EVIDENCE/parity" "$FRAMES_F32"`: the GPU
   shader against the CPU reference on real-frame crops (ΔE_ITP max 0.05,

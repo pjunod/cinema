@@ -143,6 +143,10 @@ History           <up to 16 entries, newest first>
 
 Plus, separately:
 
+- On **Android**, `Surface` is drawn only while a surface is up, and `History`
+  gives each fault's class, times and `demoted`. Take its source, what cleared
+  it and the player sample from the client log's `surface_*` events, or from a
+  phone's **Share report**.
 - **Every `surface_disagreement` row seen anywhere in the run**, from any
   device, in any recipe — with the exception that explains it. The only
   documented exception is the iOS lock-screen `playCommand` (recipe d). A

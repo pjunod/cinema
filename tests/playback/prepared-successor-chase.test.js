@@ -216,12 +216,15 @@ test("native alignment hold teardown and supersession release their owned work",
 
 test("alignment telemetry distinguishes seek timeout, buffer loss, and residual drift",async()=>{
   for(const outcome of ["timeout","buffer","drift"]){
-    const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;
+    const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;let calls=0;
     h.ctx.preparedAlignSeek=async(element,wanted)=>{
       if(outcome==="timeout")return false;
       element.currentTime=wanted;
       if(outcome==="buffer")element.readyState=2;
-      else h.incumbent.currentTime+=0.1;
+      // A latency that changes between seeks: the lead the second attempt
+      // takes from the first cannot cover it.
+      else h.incumbent.currentTime+=calls===0?0.1:0.25;
+      calls++;
       return true;
     };
     await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
@@ -229,9 +232,68 @@ test("alignment telemetry distinguishes seek timeout, buffer loss, and residual 
     assert.match(seeks[0].message,/from_ms=1034000 wanted_ms=1035005/);
     assert.match(seeks[0].message,new RegExp(`seeked=${outcome!=="timeout"}`));
     if(outcome==="buffer")assert.match(seeks[0].message,/ready_state=2 buffered=false/);
-    if(outcome==="drift")assert.match(seeks[0].message,/drift_ms=-100/);
+    if(outcome==="drift"){
+      assert.match(seeks[0].message,/lead_ms=0 .*drift_ms=-100/);
+      assert.match(seeks[1].message,/lead_ms=21 .*drift_ms=-229/);
+    }
     assert.match(h.failed[0],/could not align: attempt=2/);
   }
+});
+
+// A production node, 2026-12-10 (Chrome, MSE, 23.976 fps): both corrective seeks landed
+// exactly where they aimed, with the target buffered and 56s of runway, and
+// each was 43ms behind the incumbent, which had played on while the muted
+// successor seeked. One frame is the whole slack, so the switch failed. The
+// second attempt now aims ahead by half what the first lost, inside a frame.
+test("a second alignment seek aims ahead by half the latency the first one lost",async()=>{
+  const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;
+  const wanted=[];
+  h.ctx.preparedAlignSeek=async(element,at)=>{
+    wanted.push(at);element.currentTime=at;h.incumbent.currentTime+=0.043;return true;
+  };
+  await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
+  const seeks=h.logs.filter(row=>row.detail==="align_seek");
+  assert.equal(seeks.length,2);assert.equal(h.failed.length,0);
+  assert.match(seeks[0].message,/lead_ms=0 .*drift_ms=-43/);
+  assert.match(seeks[1].message,/lead_ms=21 .*drift_ms=-22 /);
+  // Half the 43ms lost is 21.5ms; half a 24 fps frame (20.83ms) caps it.
+  assert.ok(Math.abs((wanted[1]-wanted[0])*1000-(43+1000/48))<1e-6,"43ms of incumbent play plus the capped lead");
+  assert.equal(h.exposed.length,0,"clock alignment still waits for decoded frame proof");
+  h.prove({held:h.spare.currentTime,drift:0.022});
+  assert.equal(h.exposed.length,1);assert.equal(h.failed.length,0);
+});
+
+test("the alignment lead stays within half a frame, and an overshoot earns none",async()=>{
+  const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;
+  h.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at;h.incumbent.currentTime+=5;return true;};
+  // 5s lost would ask for a 2.5s lead; half a 24 fps frame is the most it gets.
+  await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
+  let seeks=h.logs.filter(row=>row.detail==="align_seek");
+  assert.match(seeks[1].message,/lead_ms=21 /);assert.match(h.failed[0],/could not align/);
+  const o=nativeHoldHarness();o.state.hls={};o.spare.currentTime=1034;let n=0;
+  o.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at+(n++===0?0.2:0);return true;};
+  await o.ctx.alignPreparedReplacement(o.player,o.state,o.incumbent,o.spare);
+  seeks=o.logs.filter(row=>row.detail==="align_seek");
+  assert.match(seeks[0].message,/drift_ms=200/);assert.match(seeks[1].message,/lead_ms=0 /);
+});
+
+// The lead's worst case: the first seek lost a frame or more and the second is
+// instant, so the successor lands a full lead ahead. The decoded-frame proof
+// cannot slow a successor down; half a frame ahead must still meet it, while a
+// successor more than a frame ahead never does (which is why the lead is capped).
+test("an instant second seek lands at most half a frame ahead and still meets the frame proof",async()=>{
+  const h=nativeHoldHarness();h.state.hls={};h.spare.currentTime=1034;let n=0;
+  h.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at;if(n++===0)h.incumbent.currentTime+=0.08;return true;};
+  await h.ctx.alignPreparedReplacement(h.player,h.state,h.incumbent,h.spare);
+  const seeks=h.logs.filter(row=>row.detail==="align_seek");
+  assert.match(seeks[1].message,/lead_ms=21 .*drift_ms=21 /);assert.equal(h.failed.length,0);
+  h.prove({held:h.spare.currentTime,drift:-1/48});
+  assert.equal(h.exposed.length,1);assert.equal(h.failed.length,0);
+  const far=nativeHoldHarness();far.state.hls={};far.spare.currentTime=1034;let m=0;
+  far.ctx.preparedAlignSeek=async(element,at)=>{element.currentTime=at;if(m++===0)far.incumbent.currentTime+=0.08;return true;};
+  await far.ctx.alignPreparedReplacement(far.player,far.state,far.incumbent,far.spare);
+  far.prove({held:far.spare.currentTime,drift:-0.05});
+  assert.equal(far.exposed.length,0,"a successor a frame ahead is never exposed");
 });
 
 // The 21:21 UTC Safari replay had 4338ms of buffer past the incumbent but
@@ -306,4 +368,94 @@ test("native hold tears down while initially thin or still seeking",async()=>{
     assert.equal(h.timers.size,0);assert.equal(h.state.overlapListeners,null);
     await h.arrive();assert.equal(h.exposed.length,0);assert.equal(h.failed.length,0);
   }
+});
+
+// Film position of a stream hls.js plays: the playlist names how far its zero
+// is before the first picture.
+const leadWeb=path.resolve(__dirname,"../../crates/plurxd/src/web/player");
+const leadSource=file=>fs.readFileSync(path.join(leadWeb,file),"utf8");
+const leadPlaylist=lead=>`#EXTM3U\n#EXT-X-START:TIME-OFFSET=0\n${lead}#EXTINF:1.5,\nseg00000.m4s\n`;
+
+test("the picture lead is read from the playlist hls.js kept",()=>{
+  const ctx=vm.createContext({});
+  vm.runInContext(leadSource("prepared-replacement.js"),ctx);
+  const read=m3u8=>ctx.hlsPictureLeadMs({m3u8});
+  assert.equal(read(leadPlaylist("#PLURX-PICTURE-LEAD-MS:185\n")),185);
+  assert.equal(read(leadPlaylist("#PLURX-PICTURE-LEAD-MS:185\r\n")),185);
+  // An older server, a VOD playlist, and a session with nothing to correct.
+  assert.equal(read(leadPlaylist("")),0);
+  assert.equal(read(leadPlaylist("#PLURX-PICTURE-LEAD-MS:-5\n")),0);
+  assert.equal(ctx.hlsPictureLeadMs(undefined),0);
+});
+
+test("a prepared successor moves its hls.js zero once and commits the offered origin",()=>{
+  const handlers={};
+  class Hls{
+    static Events={MANIFEST_PARSED:"manifest",ERROR:"error",LEVEL_LOADED:"level",BUFFER_APPENDED:"append"};
+    on(name,fn){(handlers[name]??=[]).push(fn);} loadSource(){} attachMedia(){}
+  }
+  const video=()=>Object.assign(new EventTarget(),{currentTime:0,buffered:{length:0},play(){return Promise.resolve();}});
+  const incumbent=video(),spare=video();
+  const state={mediaOriginMs:4500,offeredOriginMs:4500,startAtSec:0,playlistUrl:"next.m3u8",incumbentElement:incumbent};
+  const player={prepared:state,offset:0};
+  const ctx=vm.createContext({Hls,PLAYER:player,TOKEN:null,performance:{now:()=>0},setTimeout(){},clearTimeout(){},
+    document:{getElementById:()=>incumbent},PlaybackPolicy:{bandwidthSeedBps:()=>0},
+    observeQualityResourceTimings(){},bufferTargets:()=>({fwd:20,back:10}),bufferRunway:()=>0,
+    vodClientContract:()=>({}),playbackOwnsAttachedMedia:()=>true});
+  vm.runInContext(leadSource("prepared-replacement.js"),ctx);
+  ctx.preparedVideoElement=()=>spare;
+  ctx.preparedHlsAttach(player,state,spare);
+  const loaded={details:{m3u8:leadPlaylist("#PLURX-PICTURE-LEAD-MS:185\n")}};
+  for(const reload of [1,2]) for(const fn of handlers.level) fn(reload,loaded);
+  // hls.js calls the earlier sound zero: local 0.185 s is the 4.500 s picture.
+  assert.equal(state.mediaOriginMs,4315);
+  assert.equal(state.offeredOriginMs,4500);
+});
+
+test("opening a stream moves its offset once and aims at the same film time",()=>{
+  const player=leadSource("player.js"),handlers={},loads=[];
+  const open=(startAt,lead,state="active")=>{
+    for(const name in handlers) delete handlers[name];
+    loads.length=0;
+    const hls={on:(name,fn)=>(handlers[name]??=[]).push(fn),startLoad:at=>loads.push(at)};
+    const startup={state,hls,mediaAttachment:{}};
+    const ctx=vm.createContext({PLAYER:{offset:4.5},window:{},
+      beginHlsAttachment:()=>({current:()=>true}),preferNativeHls:()=>false,
+      hlsStartupEpisode:p=>{p.hls=hls;return {tgt:{},startup};},constructHls:()=>hls,
+      playbackOwnsAttachedMedia:()=>true,playbackAttemptTerminallyStopped:()=>false,
+      wireHlsObservers(){},onHlsError:()=>()=>{}});
+    ctx.Hls=ctx.window.Hls={Events:{LEVEL_LOADED:"level",ERROR:"error"},isSupported:()=>true};
+    vm.runInContext(leadSource("prepared-replacement.js"),ctx);
+    const from=player.indexOf("function attachHls(");
+    vm.runInContext(player.slice(from,player.indexOf("\n}\n",from)+2),ctx);
+    ctx.attachHls({},"next.m3u8",startAt);
+    const loaded={details:{m3u8:leadPlaylist(lead?`#PLURX-PICTURE-LEAD-MS:${lead}\n`:"")}};
+    for(const reload of [1,2]) for(const fn of handlers.level) fn(reload,loaded);
+    return ctx.PLAYER.offset;
+  };
+  // Film 5.000 s, aimed as 4.500 + 0.500 and then as 4.250 + 0.750.
+  assert.equal(open(0.5,250),4.25);
+  assert.deepEqual(loads,[0.75]);
+  // Nothing to correct, an open at the stream's own start, a paused startup.
+  assert.equal(open(0.5,0),4.5); assert.deepEqual(loads,[]);
+  assert.equal(open(0,250),4.25); assert.deepEqual(loads,[]);
+  open(0.5,250,"paused"); assert.deepEqual(loads,[]);
+});
+
+test("only the attach that opens a stream moves the player's offset",()=>{
+  // Adoption wires the observers onto a stream whose lead is already in the
+  // origin it committed, while the playlist still reloads.
+  const player=leadSource("player.js"),prepared=leadSource("prepared-replacement.js");
+  const body=(text,name)=>text.slice(text.indexOf(`function ${name}(`)).split("\n}\n")[0];
+  assert.doesNotMatch(body(player,"wireHlsObservers"),/PictureLead/);
+  assert.doesNotMatch(body(prepared,"adoptPreparedHls"),/PictureLead/);
+  assert.equal((player+prepared).match(/onHlsPictureLead\(hls,/g).length,3);
+
+  const handlers=[],ctx=vm.createContext({Hls:{Events:{LEVEL_LOADED:"level"}}});
+  vm.runInContext(prepared,ctx);
+  let current=false; const applied=[];
+  ctx.onHlsPictureLead({on:(_,fn)=>handlers.push(fn)},()=>current,ms=>applied.push(ms));
+  const loaded={details:{m3u8:leadPlaylist("#PLURX-PICTURE-LEAD-MS:93\n")}};
+  handlers[0](0,loaded); current=true; handlers[0](1,loaded); handlers[0](2,loaded);
+  assert.deepEqual(applied,[93]);
 });

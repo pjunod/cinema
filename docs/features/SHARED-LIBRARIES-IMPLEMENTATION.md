@@ -127,17 +127,13 @@ mode = "interface"
 name = "tailscale0"
 ```
 
-For Linux Docker bridge hosting, select `listener_profile = "docker_bridge"`,
-bind the process to `0.0.0.0:32444` or its static container IPv4 address, and
-set `sharing.egress.mode = "local_address"` with that concrete RFC1918 address.
-Publish only host `127.0.0.1:32444:32444`. The
-[opt-in deployment recipe](../../deploy/README.md#sharing-uses-an-explicit-linux-bridge-profile)
-and normal startup preflight check the rendered configuration; running-host
-isolation and private egress remain qualification requirements. Treat other
-containers as network peers without application authority. Do not use host
-`100.x` publication: Docker must start before Tailscale obtains an address.
-TLS files remain under the daemon's data directory at `sharing-tls`; `transport`,
-`peer_port` and `key_directory` are not configuration fields.
+Docker Cinema runs its own Tailscale device ([own node](SHARING-OWN-NODE.md)):
+the listener binds container loopback, the device's Serve forwards 32443 to
+it, and outbound peers use `PinnedEgress::OwnNode` through that device's
+private control socket. The earlier `docker_bridge` profile settings are still
+parsed but ignored. TLS files remain under the daemon's data directory at
+`sharing-tls`; `transport`, `peer_port` and `key_directory` are not
+configuration fields.
 
 Proposed initialization command and existing Tailscale commands:
 
@@ -1184,7 +1180,7 @@ Initial constants are build requirements and reviewable tuning choices:
 | `SHARING_CATALOGUE_TIMEOUT` | 10 s | Bounded browse/detail RPC; failure isolated to that import |
 | `SHARING_SOURCE_START_TIMEOUT` | `START_DEADLINE + 10 s` (currently 60 s) | Unknown outcome until reconciled |
 | `SHARING_MEDIA_IDLE_TIMEOUT` | `MEDIA_BODY_NO_PROGRESS_TIMEOUT` (currently 30 s) | No incoming media bytes, not total film duration |
-| `SHARING_CONTROL_TIMEOUT` | `EXCHANGE_DEADLINE + 6 s` (currently 10 s) | Covers held control exchange and transport |
+| `SOURCE_CONTROL_PEER_BUDGET` | 5 s | Outlasts the Source's own 4 s control exchange; clients abort a control at 6 s |
 | `SHARING_SESSIONS_PER_SERVER` | 8 | Source-wide remote slots, atomic across nodes; preparations also count |
 | `SHARING_SESSIONS_PER_GRANT` | 4 | Atomic source admission; lower existing source capacity still wins |
 | `SHARING_SESSIONS_PER_VIEWER` | 2 | Receiver admission; prepared successor consumes a real slot |
@@ -1410,6 +1406,8 @@ layer; "B-only" means no client parses that wire.
 | `resource_unsupported` (typed 422) | 1 | yes, `sharing_protocol_fixture_resource_unsupported` | B-only | B-only | B-only |
 | `playback_ids` (per-session) | 1 | yes, `sharing_protocol_fixture_per_session_playback_ids` | B-only (B to Source) | B-only | B-only |
 | `receiver_recovery` | 1 + 4 rendered | yes, `sharing_protocol_fixture_receiver_recovery_status` | yes, `sharingRecoveryHTML` | B-only (web node card) | B-only |
+| `start_refusals` (decision and initial Start answers, `retry_codes`, `sentences`, `fallback`) | 16 + 2 codes + 19 sentences | yes, `viewer_sentences_match_the_fixture_for_every_start_and_decision_code` (every `actor_error`, `unavailable` and both `invalid` answers) | yes, `shared-decision.test.js` (retry class = `streamFailure`) | yes, `SharedPlaybackControlTests` (`SharedRefusal`, `SharedStartRetry`) | yes, `SharedDecisionClientTest` (`RefusalException`, `SharedStartRetry`) |
+| `import_rows` (admin import list; null `pairing_code` = read-only, any other bad row fails the list) | 8 | client-only | not read (web renders its own list) | yes, `SharedSharingManagementTests` | yes, `SharedSharingManagementTest` |
 
 Executed 2026-10-04 on the pinned toolchain: plurx-core `--lib` filters
 `sharing_protocol sharing_shared_protocol sharing_file_resources
@@ -1849,6 +1847,13 @@ this forwarding fixture.
 ```sh
 PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test sharing_daemon_restart sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_restart -- --ignored --exact --nocapture
 ```
+
+Sharing sends a container's egress through its own node, so this test cannot
+pass inside one. On Linux, `scripts/sharing-restart-native` runs the test
+binary unprivileged on the host, mapped to root in a private user and network
+namespace that holds the fixture address. The `sharing-restart-native.yml` VM
+workflow runs it that way: dispatch it on `main` when sharing changes. Coverage
+does not wait for it.
 
 ### 16.4 Implementation progress — S3, 2026-10-02
 
@@ -2988,7 +2993,7 @@ fixture remains pending execution from this newly committed combined source.
 The candidate [relative HLS grammar](../../crates/plurx-core/src/sharing_resources.rs)
 is derived from the actual
 [router](../../crates/plurxd/src/http/mod.rs),
-[master/subtitle generator](../../crates/plurxd/src/http/hls/playlist_text.rs),
+[master/subtitle generator](../../crates/plurxd-media/src/playlist_text.rs),
 [rolling start/discontinuity projection](../../crates/plurxd/src/transcode/rolling/segment_index.rs),
 [init-object naming](../../crates/plurxd/src/transcode/session_request.rs), and
 [TS muxer arguments](../../crates/plurx-core/src/transcode/mod.rs).
@@ -5097,8 +5102,11 @@ component tests.
 
    The optimistic protocol now completes on both sides. It re-observes and
    retries only when the route identity is unchanged and the lease revision
-   advanced (`6276ee34d` for the write, `49eb0352c` for the read). Regression:
-   `source_status_survives_a_concurrent_same_owner_lease_renewal`.
+   advanced (`6276ee34d` for the write, `49eb0352c` for the read). A write that
+   lost does not write again: it uses the lease the winner just stored, once a
+   fresh consistent read proves the same authority. It writes again only when
+   that lease moved on, is not near full length, or the proof went stale.
+   Regression: `source_status_survives_a_concurrent_same_owner_lease_renewal`.
 2. **The receiver dispatch layer never saw a public path.** It sits under the
    `/api/v1` nest, and axum strips the nest prefix from the URI a nested layer
    sees. So every shared playlist, media, status and control request fell
@@ -5378,8 +5386,10 @@ The owner (`transcode/source_direct.rs`) is a `SourceViewerInner` with a
 settlement tail of `run_source_owner` became `finish_source_owner`, used by
 both. It activates and publishes its route like the VOD owner. Its 10 s tick
 renews the lease and retires the session after 300 s with no open body and no
-byte open (the VOD idle bound). Status renews the lease but never counts as
-activity.
+byte open (the VOD idle bound), counted from the later of the last byte open
+and the end of the last byte body. Status renews the lease but never counts as
+activity, and neither does a connection kept open after a body: settlement
+waits for that connection to close, idleness does not.
 
 The fence is the file. `open_source_playback_fence` opens without following
 links, requires a regular file with the scanner's size and mtime, and pins the

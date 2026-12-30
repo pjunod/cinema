@@ -122,6 +122,16 @@ impl NodeResourceRuntime {
                     .ok_or(OperationError::State)?
             };
             let bootstrap = role.bootstrap.get(&member).ok_or(OperationError::State)?;
+            // A client that stopped waiting mid-commit leaves its read's journal
+            // step unobserved here. That is no refusal: a publication clock
+            // that took it for one retired a healthy session.
+            if !role.refunded && bootstrap.response_allocation_waits(role.transition.is_some()) {
+                if let Some(progress) = bootstrap::io_slot_held(role, member) {
+                    self.wait_for_io_slot(bundle, index, member, progress, deadline)
+                        .await?;
+                    continue;
+                }
+            }
             if role.refunded
                 || role.transition.is_some()
                 || !bootstrap.response_allocation_ready()

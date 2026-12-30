@@ -3,6 +3,7 @@
 
 Usage: package-macos --daemon BUILT_PLURXD --ffmpeg-package FFMPEG_PACKAGE
        --subtitle-engine-package VERIFIED_ENGINE --output NEW_DIRECTORY
+       [--tailscale-dir PROGRAMS_OF_tailscale-programs]
        [--sign DEVELOPER_ID_IDENTITY] [--debug-symbols MATCHED_DSYM]
 The arm64 FFmpeg package must already contain its exact-source WASM parser
 and provenance. The daemon and both tools live together in bin/: the daemon's
@@ -35,6 +36,7 @@ def recipe():
     loader = importlib.machinery.SourceFileLoader("macos_daemon_package", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 
@@ -44,6 +46,7 @@ def engine_recipe():
     loader = importlib.machinery.SourceFileLoader("macos_subtitle_engine", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 
@@ -95,6 +98,28 @@ def validate_native_package(package):
     if font_tools is not None or any((package / name).exists() for name in ["fc-list", "fc-conflist", "fontconfig"]):
         validate_font_tools(package, font_tools)
     return manifest
+
+
+TAILSCALE = ("tailscale", "tailscaled")
+
+
+def add_tailscale(source, runtime, signing_identity, env):
+    """Put Cinema's own Tailscale programs beside plurxd, signed like it."""
+    for name in TAILSCALE:
+        program, destination = source / name, runtime / name
+        if program.is_symlink() or not program.is_file():
+            raise ValueError(f"missing Tailscale program {name}")
+        if destination.exists():
+            raise ValueError(f"native media package conflicts with {name}")
+        architectures = subprocess.check_output(["/usr/bin/lipo", "-archs", str(program)], env=env, timeout=30)
+        if set(architectures.decode().split()) != {"arm64"}:
+            raise ValueError(f"{name} is not arm64")
+        shutil.copyfile(program, destination)
+        destination.chmod(0o755)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", signing_identity,
+                        "--options", "runtime", str(destination)], env=env, check=True, timeout=60)
+        subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(destination)], env=env, check=True, timeout=60)
+        destination.chmod(0o555)
 
 
 def attach_desktop(output, app, controls, version, source_commit, signing_identity):
@@ -293,7 +318,8 @@ def verify_distribution(package, team_id):
     release, _, actual = verify_package_closure(package)
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
     images = [package / "Plurx Server.app"]
-    required = ["runtime/plurxd", "runtime/ffmpeg", "runtime/ffprobe", "runtime/subtitle-engine/whisper-cli"]
+    required = ["runtime/plurxd", "runtime/ffmpeg", "runtime/ffprobe", "runtime/subtitle-engine/whisper-cli",
+                *(f"runtime/{name}" for name in TAILSCALE)]
     required += ["control/" + name for name in ["plurx-control", "plurx-install-helper", "plurx-update-worker", "plurx-service-launch", "plurx-recovery"]]
     for relative in required:
         target = package / relative
@@ -391,7 +417,7 @@ def validate_debug_symbols(daemon, symbols):
 INSTALLED_ROOTS = ("/Applications", "/Library", "/System", "/usr", "/opt")
 
 
-def assemble(daemon, package, output, signing_identity, debug_symbols=None, engine_package=None):
+def assemble(daemon, package, output, signing_identity, debug_symbols=None, engine_package=None, tailscale=None):
     tool = recipe()
     if not daemon.is_absolute() or daemon.is_symlink() or not daemon.is_file():
         raise ValueError("daemon must be an explicit regular built artifact")
@@ -458,6 +484,8 @@ def assemble(daemon, package, output, signing_identity, debug_symbols=None, engi
             raise ValueError("distribution signing requires a Developer ID Application certificate")
         # Copying and signing never alter the source package or its parser.
         validate_native_package(stage / "bin")
+        if tailscale is not None:
+            add_tailscale(tailscale, stage / "bin", signing_identity, env)
         executable.chmod(0o555)
         for name in ["ffmpeg", "ffprobe"]:
             (stage / "bin" / name).chmod(0o555)
@@ -470,7 +498,8 @@ def assemble(daemon, package, output, signing_identity, debug_symbols=None, engi
                  "signing": "ad-hoc candidate" if signing_identity == "-" else "Developer ID signature; notarization not established",
                  "parser_abi": manifest["parser_abi"], "parser_sha256": manifest["module_sha256"],
                  "artifacts": {name: tool.digest(stage / "bin" / name)
-                               for name in ["plurxd", "ffmpeg", "ffprobe", "plurx-source-parser.wasm"]},
+                               for name in ["plurxd", "ffmpeg", "ffprobe", "plurx-source-parser.wasm",
+                                            *(TAILSCALE if tailscale is not None else [])]},
                  "signing_entitlements": required, "debug_symbols": symbol_facts,
                  "subtitle_engine": engine_facts,
                  "qualification": "assembly/signature integrity only; no notarization or fresh-install receipt"}
@@ -484,6 +513,7 @@ def main():
     parser.add_argument("--daemon", type=Path)
     parser.add_argument("--ffmpeg-package", type=Path)
     parser.add_argument("--subtitle-engine-package", type=Path)
+    parser.add_argument("--tailscale-dir", type=Path, help="programs for Cinema's own sharing node; without them the package shares through the host's Tailscale")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--debug-symbols", type=Path, help="explicit paired dSYM; UUID match and regular entries required; absence is recorded")
     parser.add_argument("--sign", default="-", help="explicit Developer ID identity; default '-' is a local ad-hoc candidate")
@@ -517,13 +547,13 @@ def main():
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".desktop-cohort-", dir=args.output.parent) as temporary:
             stage = Path(temporary) / "package"
-            facts = assemble(args.daemon, args.ffmpeg_package, stage, args.sign, args.debug_symbols, args.subtitle_engine_package)
+            facts = assemble(args.daemon, args.ffmpeg_package, stage, args.sign, args.debug_symbols, args.subtitle_engine_package, args.tailscale_dir)
             facts["desktop"] = attach_desktop(stage, args.desktop_app, args.control_dir, args.version, args.source_commit, args.sign)
             if args.output.exists():
                 raise ValueError("desktop output appeared during packaging")
             stage.rename(args.output)
     else:
-        facts = assemble(args.daemon, args.ffmpeg_package, args.output, args.sign, args.debug_symbols, args.subtitle_engine_package)
+        facts = assemble(args.daemon, args.ffmpeg_package, args.output, args.sign, args.debug_symbols, args.subtitle_engine_package, args.tailscale_dir)
     print(json.dumps(facts, sort_keys=True))
 
 

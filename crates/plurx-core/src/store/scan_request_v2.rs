@@ -277,9 +277,9 @@ fn stored_paths(seed: &ScanRequestV2Seed) -> Vec<StoredPath> {
 /// What a v2 request carries into its admission transaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanRequestV2Seed {
-    /// `ApiKey.id` at admission, retained for audit only: ids may be reused.
+    /// Positive API-key ID, or the negated user ID for a Cinema admin file scan.
     pub key_id: i64,
-    /// Stable credential identity: the existing SHA-256 API-key hash.
+    /// API-key SHA-256, or the reserved hash for a Cinema admin file scan.
     pub key_hash: String,
     /// Empty when the caller sent none; only a non-empty key is unique.
     pub request_key: String,
@@ -301,6 +301,19 @@ pub struct ScanRequestV2Seed {
 }
 
 impl ScanRequestV2Seed {
+    const ADMIN_FILE_HASH: &str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+
+    pub fn admin_file(user_id: i64, file: ExpectedFile) -> Self {
+        Self {
+            key_id: -user_id,
+            key_hash: Self::ADMIN_FILE_HASH.into(),
+            expected_files: vec![file],
+            probe_only: true,
+            ..Self::default()
+        }
+    }
+
     /// Whether the request is probe-only, asked for or implied.
     pub fn is_probe_only(&self) -> bool {
         self.probe_only || !self.removed_paths.is_empty() || !self.offloaded_paths.is_empty()
@@ -324,8 +337,18 @@ impl ScanRequestV2Seed {
 
     pub fn validate(&self) -> Result<(), StoreError> {
         let invalid = |what: &str| Err(StoreError::Task(format!("invalid scan request: {what}")));
-        if self.key_id <= 0 {
+        if self.key_id == 0 {
             return invalid("key id");
+        }
+        if self.key_id < 0
+            && (self.key_hash != Self::ADMIN_FILE_HASH
+                || !self.request_key.is_empty()
+                || !self.probe_only
+                || self.expected_files.len() != 1
+                || !self.removed_paths.is_empty()
+                || !self.offloaded_paths.is_empty())
+        {
+            return invalid("an admin file scan must name exactly one file");
         }
         if self.key_hash.len() != 64
             || !self

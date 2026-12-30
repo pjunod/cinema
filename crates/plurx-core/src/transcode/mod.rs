@@ -12,20 +12,24 @@
 //! graphs that keeps frames on the GPU. Which a node uses is decided by probe,
 //! not by version (PERF-PLAN §5).
 
+pub mod audio_packets;
 mod avc_qualification;
 mod decode;
 pub mod decoder_inventory;
 mod dolby;
+pub mod dv_ext_blocks;
 pub mod dv_fel_qualification;
 pub mod dv_m7_receipt;
 pub mod dv_m7_scoring;
 pub mod dv_processing;
 pub mod dv_refit;
+pub mod dv_refit_quick;
 pub mod dv_refit_serve;
 pub mod dv_refit_title;
 pub mod dvconvert;
 mod encoder;
 mod enhancement_rate;
+pub mod hdr10plus_scan;
 pub mod health;
 pub mod hevc_census;
 mod hevc_scan;
@@ -34,10 +38,12 @@ pub mod manifest;
 mod pipeline;
 pub mod progress;
 mod recipe;
+pub mod rolling_hdr10plus;
 pub mod split_master;
 pub mod truehd;
 mod vod;
 mod vod_copy_layout;
+pub mod vod_hdr10plus;
 
 pub use avc_qualification::QualifiedSdrAvc;
 pub use decode::{
@@ -70,8 +76,9 @@ pub use encoder::{
     RECONSTRUCTED_P81_RECIPE,
 };
 pub use enhancement_rate::{
-    enhancement_source_budget, enhancement_stream_rate, validate_encoded_enhancement_envelope,
-    EnhancementRateEnvelope, EnhancementRateLimits, EnhancementRateProvenance,
+    enhancement_source_budget, enhancement_stream_rate, source_hevc_level_idc,
+    validate_encoded_enhancement_envelope, EnhancementRateEnvelope, EnhancementRateLimits,
+    EnhancementRateProvenance,
 };
 pub use macos::{
     MacosProcessingAvailability, MacosProcessingContext, MacosProcessingGraph,
@@ -462,7 +469,11 @@ pub fn copy_mp4_video_timescale(probe_json: Option<&str>) -> Option<u32> {
 /// from. The copy path converts those packets through Annex B so ffmpeg's
 /// `extract_extradata` filter can rebuild a complete hvcC before muxing.
 pub fn hevc_parameter_set_promotion_required(source: &MediaFile, probe_json: Option<&str>) -> bool {
-    if !matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
+    hevc_parameter_set_promotion(CopyVideoProbeSource::from(source), probe_json)
+}
+
+fn hevc_parameter_set_promotion(source: CopyVideoProbeSource, probe_json: Option<&str>) -> bool {
+    if !source.is_hevc {
         return false;
     }
     let Ok(probe) = serde_json::from_str::<serde_json::Value>(probe_json.unwrap_or_default())
@@ -490,6 +501,49 @@ pub fn hevc_parameter_set_promotion_required(source: &MediaFile, probe_json: Opt
         == Some(23)
 }
 
+/// Scanner fields needed to resolve stored copy-video probe facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyVideoProbeSource {
+    pub is_hevc: bool,
+    pub size: i64,
+    pub mtime: i64,
+}
+
+impl From<&MediaFile> for CopyVideoProbeSource {
+    fn from(source: &MediaFile) -> Self {
+        Self {
+            is_hevc: matches!(source.video_codec.as_deref(), Some("hevc" | "h265")),
+            size: source.size,
+            mtime: source.mtime,
+        }
+    }
+}
+
+/// Probe-derived fields of the copy-video recipe, independent of node policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyVideoProbeFacts {
+    pub promotes_parameter_sets: bool,
+    pub retains_parameter_sets: bool,
+    pub packet_clock_timescale: Option<u32>,
+    /// The stream that holds this source's enhancement layer and RPUs, when
+    /// they are not in the picture's own stream.
+    pub enhancement_track: Option<u8>,
+}
+
+impl CopyVideoProbeFacts {
+    pub fn from_probe(source: CopyVideoProbeSource, probe_json: Option<&str>) -> Self {
+        Self {
+            promotes_parameter_sets: hevc_parameter_set_promotion(source, probe_json),
+            retains_parameter_sets: hevc_census::in_band_parameter_sets_vary_for(
+                source, probe_json,
+            ),
+            packet_clock_timescale: copy_mp4_video_timescale(probe_json),
+            enhancement_track: probe_json
+                .and_then(crate::scan::dv_layers::playable_enhancement_track),
+        }
+    }
+}
+
 /// Facts that determine the copied video byte stream.
 ///
 /// Keeping this as one value prevents the index, production segmenter, and
@@ -501,8 +555,11 @@ pub struct CopyVideoOptions {
     promote_hevc_parameter_sets: bool,
     dv_convert: bool,
     dv_refit_digest: Option<[u8; 32]>,
+    hdr10plus_generated_digest: Option<[u8; 32]>,
     retain_hevc_parameter_sets: bool,
+    hevc_parameter_sets_vary: bool,
     packet_clock_timescale: Option<u32>,
+    enhancement_track: Option<u8>,
 }
 
 impl CopyVideoOptions {
@@ -513,9 +570,19 @@ impl CopyVideoOptions {
             promote_hevc_parameter_sets: false,
             dv_convert: false,
             dv_refit_digest: None,
+            hdr10plus_generated_digest: None,
             retain_hevc_parameter_sets: false,
+            hevc_parameter_sets_vary: false,
             packet_clock_timescale: None,
+            enhancement_track: None,
         }
+    }
+
+    /// Where a converting copy finds its RPUs, for a source that keeps them
+    /// in a track of their own. A copy that does not convert never reads it.
+    pub const fn with_enhancement_track(mut self, track: Option<u8>) -> Self {
+        self.enhancement_track = track;
+        self
     }
 
     /// The canonical MP4 track's timescale, in which the packet clock is
@@ -555,6 +622,15 @@ impl CopyVideoOptions {
         self.retain_hevc_parameter_sets
     }
 
+    /// Whether the source's census recorded that its in-band parameter sets
+    /// redefine the record. A rolling copy keeps the sets of every title, so
+    /// there retention alone does not say this. It decides from which point the
+    /// rolling copy writes sets into bare keyframes, so it is in no argv, and
+    /// a VOD copy, which reads the whole film first, does not ask it.
+    pub const fn hevc_parameter_sets_vary(self) -> bool {
+        self.hevc_parameter_sets_vary
+    }
+
     pub const fn with_parameter_set_promotion(mut self, required: bool) -> Self {
         self.promote_hevc_parameter_sets = required;
         self
@@ -590,6 +666,7 @@ impl CopyVideoOptions {
         }
         if convert {
             self.preserve_dolby_vision = true;
+            self.hdr10plus_generated_digest = None;
         }
         self
     }
@@ -609,6 +686,25 @@ impl CopyVideoOptions {
         self.dv_refit_digest
     }
 
+    /// Write the per-shot HDR10+ a Dolby Vision title's scan generated
+    /// (`store::hdr10plus_generated`) into a stripped copy's samples, for a
+    /// display with no known peak. Only a stripping copy takes it: one that
+    /// keeps or converts the RPUs is Dolby Vision, not HDR10. Like the refit
+    /// digest it is an output-affecting fact, so it reaches the index
+    /// identity and gives the carrying copy its own index.
+    pub const fn with_hdr10plus_generated(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.hdr10plus_generated_digest = if self.preserve_dolby_vision || self.dv_convert {
+            None
+        } else {
+            digest
+        };
+        self
+    }
+
+    pub const fn hdr10plus_generated(self) -> Option<[u8; 32]> {
+        self.hdr10plus_generated_digest
+    }
+
     pub fn from_probe(
         source: &MediaFile,
         probe_json: Option<&str>,
@@ -616,11 +712,15 @@ impl CopyVideoOptions {
         preserve_dolby_vision: bool,
     ) -> Self {
         Self::new(have_dovi_bsf, preserve_dolby_vision)
-            .with_parameter_set_promotion(hevc_parameter_set_promotion_required(source, probe_json))
-            .with_parameter_set_retention(hevc_census::in_band_parameter_sets_vary(
-                source, probe_json,
-            ))
-            .with_packet_clock_timescale(copy_mp4_video_timescale(probe_json))
+            .with_probe_facts(CopyVideoProbeFacts::from_probe(source.into(), probe_json))
+    }
+
+    pub const fn with_probe_facts(mut self, facts: CopyVideoProbeFacts) -> Self {
+        self.hevc_parameter_sets_vary = facts.retains_parameter_sets;
+        self.with_parameter_set_promotion(facts.promotes_parameter_sets)
+            .with_parameter_set_retention(facts.retains_parameter_sets)
+            .with_packet_clock_timescale(facts.packet_clock_timescale)
+            .with_enhancement_track(facts.enhancement_track)
     }
 
     pub const fn promotes_parameter_sets(self) -> bool {
@@ -1770,6 +1870,28 @@ pub fn hls_args_for_plan(plan: &ResolvedTranscode, execution: &TranscodeExecutio
     rolling_args_for_plan(plan, execution, RollingMuxer::Hls)
 }
 
+/// The rolling fMP4 re-encode recipe for a fixture title, without a resolved
+/// plan: the same builder, the same timestamps and muxer flags.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn fixture_rolling_fmp4_args(
+    source: &MediaFile,
+    encoder: Encoder,
+    options: &TranscodeOptions,
+) -> Vec<String> {
+    hls_args_inner(
+        Some(source),
+        &source.path.to_string_lossy(),
+        encoder,
+        options,
+        Pacing::unpaced(),
+        "unused",
+        Some(false),
+        None,
+        DiagnosticLogging::Legacy,
+        RollingMuxer::FragmentedMp4,
+    )
+}
+
 /// Preserve the admitted movie graph and keyframe cadence while sending whole
 /// fMP4 fragments to the rolling writer, which owns HLS publication.
 pub fn rolling_fmp4_pipe_args(
@@ -2019,10 +2141,7 @@ fn hls_args_inner(
     } else {
         opts
     };
-    let suffix = opts
-        .pipeline
-        .encoder_upload(encoder)
-        .filter(|_| !vendor_gpu);
+    let suffix = opts.pipeline.encoder_handoff(encoder, !vendor_gpu);
     let mut vf = String::new();
     if let Some(prefix) = &hwdownload {
         vf.push_str(prefix);
@@ -2092,7 +2211,10 @@ fn hls_args_inner(
     let encode_audio = plan.is_none_or(|plan| plan.options().input_has_audio);
     if encode_audio {
         args.push("-map".into());
-        match opts.audio_index {
+        let delivered = opts.audio.as_ref().map_or(opts.audio_index, |audio| {
+            audio.delivered_index(opts.audio_index)
+        });
+        match delivered {
             Some(i) => args.push(format!("0:a:{i}?")),
             None => args.push("0:a:0?".to_owned()),
         }
@@ -2214,6 +2336,15 @@ fn hls_args_inner(
     }
     if let Some(proof) = plan.and_then(|plan| plan.output_contract().sdr_avc()) {
         args.extend(proof.flags());
+    }
+
+    if plan.is_some_and(|plan| {
+        plan.options().video_sample_envelope == VideoSampleEnvelope::AvcConstrainedBaseline
+    }) {
+        // Allow libx264 to signal the level this rendition actually needs.
+        // The planner bounds the top of the ladder at Level 4.0; a smaller
+        // rendition must still work for a decoder below that level.
+        args.extend(["-profile:v", "baseline", "-bf", "0"].map(str::to_owned));
     }
 
     if plan
@@ -2400,37 +2531,93 @@ fn encode_input_args_for_plan(
 /// tracks out of sync. Copy sessions therefore use `-noaccurate_seek` so both
 /// tracks retain the same preroll and `-avoid_negative_ts make_zero` can shift
 /// them onto one shared output timeline.
-/// ffprobe arguments that answer the one question a copy session cannot
+/// ffmpeg arguments that answer the one question a copy session cannot
 /// answer from its own request: **where does its timeline actually begin in
 /// the source?**
 ///
-/// A copy session seeks with `-noaccurate_seek` (see below), so the media it
-/// emits starts at the keyframe *preceding* the requested offset, and
-/// `-avoid_negative_ts make_zero` then relabels that keyframe as t=0. The
-/// requested start and the real origin therefore differ by anything from zero
-/// to a full GOP — 1–6 s on a 4K film — and anything computed against the
-/// requested start (subtitle cue shifts, most of all) is wrong by exactly that
-/// much.
+/// A copy session seeks with `-noaccurate_seek` (see below), so its picture
+/// starts at a keyframe near the requested offset, up to a full GOP away, and
+/// the audio it keeps usually starts before that picture.
 ///
-/// `-read_intervals "{start}%+#4"` makes ffprobe perform the same backward
-/// seek the demuxer will, then read four packets: no decoding, no scan, one
-/// seek and a handful of packets even on a 19 GB remux over a NAS.
-pub fn keyframe_probe_args(source_path: &str, start_seconds: f64) -> Vec<String> {
-    vec![
-        "-hide_banner".into(),
-        "-v".into(),
-        "error".into(),
-        "-select_streams".into(),
-        "v:0".into(),
-        "-show_entries".into(),
-        "packet=pts_time,dts_time,flags".into(),
-        "-read_intervals".into(),
-        format!("{start_seconds:.3}%+#4"),
-        "-of".into(),
-        "csv=p=0".into(),
-        source_path.to_owned(),
-    ]
+/// The probe *is* the session: the same input, seek, track selection, audio
+/// offset and audio encoder, stopped at the first picture, with every packet
+/// up to it printed by `framecrc`. Three things follow that a separate ffprobe
+/// seek got wrong:
+///
+/// - FFmpeg reads `-ss` on the source timeline (relative to the container's
+///   format start), while ffprobe's `-read_intervals` reads the raw container
+///   clock. On an MPEG-TS whose format start is 11.4 s those are 11.4 s apart.
+/// - Without `-copyts`, FFmpeg offsets the input by `-(format start + seek)`,
+///   so a packet's timestamp plus the seek is its position on the source
+///   timeline, the clock subtitle cues and `media_origin_ms` use. No format
+///   start has to be read or subtracted.
+/// - A stream copy drops leading non-keyframes. A demuxer whose seek lands
+///   mid-GOP (MPEG-TS) therefore begins at the *next* keyframe, after the
+///   requested start; the one video packet printed is that keyframe.
+pub fn copy_origin_probe_args(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio_index: Option<i64>,
+    transcode_audio: bool,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+) -> Vec<String> {
+    let mut args = copy_input_args(
+        source,
+        start_seconds,
+        audio_index,
+        transcode_audio,
+        Pacing::unpaced(),
+        CopyVideoOptions::new(false, false),
+        audio,
+    );
+    args.insert(0, "-nostdin".to_owned());
+    args.extend(
+        [
+            // The session's video filters rewrite bytes, never timestamps.
+            "-bsf:v",
+            "null",
+            // Stop every track at the first picture. A limit on the audio too
+            // would end the output at that earlier packet, before the picture.
+            "-frames:v",
+            "1",
+            "-shortest",
+            "-avoid_negative_ts",
+            "disabled",
+            "-f",
+            "framecrc",
+            "-",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    args
 }
+
+/// Shared canonical index recipe, before codec-specific output transforms.
+pub fn indexed_copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<String> {
+    let mut args = copy_video_args(source, options);
+    if options.dolby_vision_refit().is_none() && options.hdr10plus_generated().is_none() {
+        args.push(format!(
+            "--plurx-copy-landing-clock={}",
+            crate::segplan::COPY_LANDING_CLOCK_REVISION
+        ));
+    }
+    if options.enhancement_track.is_some()
+        && options.dv_convert
+        && source.hdr.as_deref() == Some("dolby_vision")
+    {
+        args.push(TWO_TRACK_SEAL_MARKER.into());
+    }
+    args
+}
+
+/// Index identity of a conversion whose RPUs come from a track of their own.
+/// An index sealed without it promises an init no generation serves (the seal
+/// promoted an init that was already promoted), so it must never be selected.
+/// Other recipes keep their identity: the same second promotion changed one of
+/// them only where a single SEI NAL carries HDR10 metadata and another message,
+/// and re-keying them all would read every HEVC title again.
+const TWO_TRACK_SEAL_MARKER: &str = "--plurx-two-track-init-seal=1";
 
 /// The arguments that decide the **video** bytes of a copy pipe.
 ///
@@ -2555,6 +2742,25 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
     // unreachable through today's decider, which is exactly why the argv
     // builder should not depend on that.
     if options.dv_convert && source.hdr.as_deref() == Some("dolby_vision") {
+        // RPUs that live in another track travel beside the picture as a
+        // second video track holding nothing else. `fmp4::FragmentReader`
+        // folds it into the picture, so the conversion sees one stream.
+        if let Some(track) = options.enhancement_track {
+            args.extend([
+                "-map".into(),
+                format!("0:{track}"),
+                "-bsf:v:1".into(),
+                "filter_units=pass_types=62".into(),
+            ]);
+            // A seek lands on the picture's keyframe, which the enhancement
+            // track need not share. FFmpeg would drop that track up to its own
+            // next keyframe, and with it the RPUs of the first pictures. An RPU
+            // needs no keyframe. The MP4 demuxer starts the track at an earlier
+            // keyframe itself, so those recipes keep their identity.
+            if !starts_each_track_at_a_keyframe(source) {
+                args.push("-copyinkf:v:1".into());
+            }
+        }
         args.push(DV_CONVERT_MARKER.into());
     }
     // Retention changes the bytes on every branch, including the two that
@@ -2567,6 +2773,16 @@ pub fn copy_video_args(source: &MediaFile, options: CopyVideoOptions) -> Vec<Str
         args.push(HEVC_RETAIN_PARAMETER_SETS_MARKER.into());
     }
     args
+}
+
+/// Whether FFmpeg's demuxer moves every track of this source back to a keyframe
+/// of its own on a seek. Only the MP4 one does.
+fn starts_each_track_at_a_keyframe(source: &MediaFile) -> bool {
+    source.container.as_deref().is_some_and(|container| {
+        ["mp4", "m4v", "mov"]
+            .iter()
+            .any(|name| container.eq_ignore_ascii_case(name))
+    })
 }
 
 /// The marker `copy_video_args` carries for a copy that keeps its in-band HEVC
@@ -2595,34 +2811,105 @@ pub fn strip_plurx_markers(args: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// The source-timeline origin implied by [`keyframe_probe_args`] output.
-///
-/// Prefers the first keyframe packet's decode timestamp, because that is the
-/// value `-avoid_negative_ts make_zero` subtracts to build the output
-/// timeline; the presentation timestamp is the fallback for a demuxer that
-/// reports no DTS. `None` means the probe said nothing usable, and the caller
-/// should fall back to the requested start — which is today's behaviour, so a
-/// failed probe is no worse than not probing.
-pub fn parse_keyframe_origin(stdout: &str) -> Option<f64> {
-    let rows = stdout.lines().filter_map(|line| {
-        let mut fields = line.trim().split(',');
-        let pts = fields.next()?.trim();
-        let dts = fields.next()?.trim();
-        let flags = fields.next().unwrap_or("").trim();
-        let timestamp = dts
-            .parse::<f64>()
-            .ok()
-            .or_else(|| pts.parse::<f64>().ok())?;
-        Some((timestamp, flags.contains('K')))
-    });
-    let mut first = None;
-    for (timestamp, keyframe) in rows {
-        if keyframe {
-            return Some(timestamp.max(0.0));
+/// Where a copy session begins, on the source timeline, read from
+/// [`copy_origin_probe_args`] output.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CopyOrigin {
+    /// The seek itself, which FFmpeg's output clock counts from unless a track
+    /// starts earlier.
+    pub seek: f64,
+    /// The earliest packet of any track, by decode time.
+    pub earliest: f64,
+    /// When the first picture is decoded.
+    pub first_decode: f64,
+    /// When the first picture is shown. Native HLS players call this zero.
+    pub first_picture: f64,
+    /// Whether that picture is a keyframe.
+    pub keyframe: bool,
+}
+
+/// `None` means the probe saw no picture, and the caller should fall back to
+/// the requested start, which is the behaviour without a probe.
+pub fn parse_copy_origin(stdout: &str, start_seconds: f64) -> Option<CopyOrigin> {
+    let seek = copy_seek_seconds(start_seconds);
+    let mut time_bases = std::collections::BTreeMap::new();
+    let mut video = None;
+    let mut first_decode = std::collections::BTreeMap::new();
+    let mut picture = None;
+    for line in stdout.lines().map(str::trim) {
+        if let Some((stream, base)) = line
+            .strip_prefix("#tb ")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            let (num, den) = base.trim().split_once('/')?;
+            let (num, den) = (
+                num.trim().parse::<i64>().ok()?,
+                den.trim().parse::<i64>().ok()?,
+            );
+            if num > 0 && den > 0 {
+                time_bases.insert(stream.trim().to_owned(), num as f64 / den as f64);
+            }
+            continue;
         }
-        first.get_or_insert(timestamp.max(0.0));
+        if let Some((stream, kind)) = line
+            .strip_prefix("#media_type ")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            if kind.trim() == "video" {
+                video = Some(stream.trim().to_owned());
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // stream, dts, pts, duration, size, checksum[, flags, side data...]
+        let fields: Vec<&str> = line.split(',').map(str::trim).collect();
+        let stream = (*fields.first()?).to_owned();
+        if first_decode.contains_key(&stream) {
+            continue;
+        }
+        let time_base = *time_bases.get(&stream)?;
+        let time = |at: usize| {
+            fields
+                .get(at)
+                .and_then(|field| field.parse::<i64>().ok())
+                .filter(|ticks| *ticks != i64::MIN)
+                .map(|ticks| seek + ticks as f64 * time_base)
+                .filter(|seconds| seconds.is_finite())
+        };
+        // A demuxer may report only one of the two.
+        let decode = time(1).or_else(|| time(2))?;
+        if video.as_ref() == Some(&stream) {
+            // framecrc prints `F=0x..` only when the flags are not exactly "key".
+            let keyframe = fields
+                .iter()
+                .find_map(|field| field.strip_prefix("F=0x"))
+                .is_none_or(|flags| {
+                    i64::from_str_radix(flags, 16).is_ok_and(|flags| flags & 1 == 1)
+                });
+            picture = Some((decode, time(2).unwrap_or(decode), keyframe));
+        }
+        first_decode.insert(stream, decode);
     }
-    first
+    let (first, first_picture, keyframe) = picture?;
+    Some(CopyOrigin {
+        seek,
+        earliest: first_decode.values().copied().fold(first, f64::min),
+        first_decode: first,
+        first_picture,
+        keyframe,
+    })
+}
+
+/// The seek, in seconds, exactly as [`copy_input_seek_args`] hands it to FFmpeg.
+fn copy_seek_seconds(start_seconds: f64) -> f64 {
+    if start_seconds <= 0.0 {
+        return 0.0;
+    }
+    format!("{start_seconds:.3}")
+        .parse()
+        .unwrap_or(start_seconds)
 }
 
 pub fn copy_input_seek_args(start_seconds: f64) -> Vec<String> {
@@ -2667,14 +2954,35 @@ pub fn push_audio_delivery_args(
             sample_rate,
         } => {
             args.extend(["-c:a".into(), codec.clone()]);
-            if !legacy_copy_conversion {
+            // PCM (the object render's rendered input, written as `ipcm`) and
+            // the lossless codecs have no target rate; the bitrate is only a
+            // planning budget.
+            let lossless = matches!(codec.as_str(), "flac" | "alac")
+                || codec == crate::playback::audio::OBJECT_RENDER_CODEC;
+            if lossless || !legacy_copy_conversion {
                 args.extend(["-ac".into(), channels.to_string()]);
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
                 }
             }
-            args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
-            if legacy_copy_conversion {
+            // A lossless encoder has no target rate; its bitrate is only a
+            // planning budget.
+            if codec == crate::playback::audio::OBJECT_RENDER_CODEC {
+                // 24-bit by codec; nothing to choose.
+            } else if lossless {
+                args.extend(["-bits_per_raw_sample:a".into(), "24".into()]);
+                // FLAC otherwise takes its block size from the decoder's
+                // frames: TrueHD's are 40 samples, and Apple's FLAC decoder
+                // refuses such a stream outright (AVFoundation -12848 on the
+                // Bedroom Apple TV, E-292F8E56AD). 4096 is the reference
+                // encoder's block at 48 kHz.
+                if codec == "flac" {
+                    args.extend(["-frame_size:a".into(), "4096".into()]);
+                }
+            } else {
+                args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
+            }
+            if legacy_copy_conversion && !lossless {
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
                 }
@@ -2710,6 +3018,34 @@ fn copy_input_args(
     )
 }
 
+/// The descriptor on which a producer receives the object render's PCM
+/// (`plurx-object-render`): raw s24le, 48 kHz, 7.1.4 in FFmpeg order, whose
+/// first frame is the source instant the producer's input seek names (the
+/// renderer applies the file's A/V offset itself). A producer that plans an
+/// object render without wiring this descriptor fails to open it, so an
+/// unwired path refuses rather than upmixing the bed. Descriptors 6 and 7 are
+/// the copy measurement outputs and 8 is a copy range child's HEVC source
+/// tap, so the render has its own descriptor and never collides with them.
+pub const OBJECT_RENDER_INPUT_FD: i32 = 9;
+
+/// Input options for the object render's PCM on [`OBJECT_RENDER_INPUT_FD`].
+pub fn object_render_input_args() -> Vec<String> {
+    use crate::playback::audio::{
+        OBJECT_RENDER_CHANNELS, OBJECT_RENDER_LAYOUT, OBJECT_RENDER_SAMPLE_RATE,
+    };
+    debug_assert_eq!(OBJECT_RENDER_CHANNELS, 12);
+    vec![
+        "-f".into(),
+        "s24le".into(),
+        "-sample_rate".into(),
+        OBJECT_RENDER_SAMPLE_RATE.to_string(),
+        "-ch_layout".into(),
+        OBJECT_RENDER_LAYOUT.into(),
+        "-i".into(),
+        format!("pipe:{OBJECT_RENDER_INPUT_FD}"),
+    ]
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyAudioOffsetMode {
     LegacySecondInput,
@@ -2728,6 +3064,9 @@ fn copy_input_args_with_offset_mode(
     offset_mode: CopyAudioOffsetMode,
 ) -> Vec<String> {
     let transcode_audio = audio.map_or(transcode_audio, |audio| audio.transcodes());
+    // A delivery may carry a proven same-program companion's bytes instead
+    // of the selected stream's: map, and size, the stream it delivers.
+    let audio_index = audio.map_or(audio_index, |audio| audio.delivered_index(audio_index));
     let source_path = source.path.to_string_lossy().into_owned();
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
 
@@ -2753,14 +3092,22 @@ fn copy_input_args_with_offset_mode(
     // correction as a filter on the one input instead: the second demuxer
     // read the whole source again — on NAS media, double the read traffic in
     // exactly the sessions that need the disk most (review §3.4).
-    let has_offset = source.audio_offset_ms != 0 && !source.audio_streams.is_empty();
+    // The object render is its own input: the renderer reads the source's
+    // objects and applies the file's offset, so neither a second source
+    // input nor an offset filter applies to it.
+    let object_render = audio.is_some_and(crate::playback::audio::AudioDelivery::is_object_render);
+    let has_offset =
+        source.audio_offset_ms != 0 && !source.audio_streams.is_empty() && !object_render;
     let copied_packet_offset = offset_mode == CopyAudioOffsetMode::SingleInputPacketTimestamps
         && has_offset
         && !transcode_audio
         && audio.is_none_or(|delivery| {
             !matches!(delivery.action, crate::playback::audio::AudioAction::None)
         });
-    let audio_input = if has_offset
+    let audio_input = if object_render {
+        args.extend(object_render_input_args());
+        1
+    } else if has_offset
         && !transcode_audio
         && offset_mode == CopyAudioOffsetMode::LegacySecondInput
     {
@@ -2798,6 +3145,8 @@ fn copy_input_args_with_offset_mode(
     args.push("0:v:0?".into());
     args.push("-map".into());
     match audio_index {
+        // The render input carries one stream, and it must be there.
+        _ if object_render => args.push(format!("{audio_input}:a:0")),
         Some(i) => args.push(format!("{audio_input}:a:{i}?")),
         None => args.push(format!("{audio_input}:a:0?")),
     }
@@ -2920,16 +3269,16 @@ pub fn copy_index_pipe_args_with_input(
 
 /// One index pass that writes several copy identities from one read of the
 /// input: the global options and `-i` once, then one output block per
-/// identity. `videos[0]` writes to `pipe:1` and carries the HEVC header trace;
-/// `videos[i]` writes to `pipe:{3 + i}` — fds 4, 5, … — and carries none.
+/// identity. `videos[0]` writes to `pipe:1`; `videos[i]` writes to
+/// `pipe:{3 + i}` — fds 4, 5, …
 ///
 /// Every option after `-i` is an output option, so each block is byte for
 /// byte what the one-identity argv emits after `-i`, with only its URL
-/// changed and, on every block but the first, no `trace_headers`. The trace
-/// reads the packets before any other filter in the chain, so it describes
-/// the source's parameter sets, which every identity of the file shares; one
-/// trace on stderr is one proof. A trace per block would interleave N traces
-/// into one parser.
+/// changed. No block traces its headers: the proof reads the source's
+/// packets from [`hevc_source_tap_args`], an output the pass appends after
+/// these blocks. HEVC keeps `-loglevel info`
+/// so the damaged-read scan (`hevc_configuration::SourceFaults`) sees what it
+/// did.
 pub fn copy_index_shared_args_with_input(
     source: &MediaFile,
     input: &str,
@@ -2953,10 +3302,80 @@ pub fn copy_index_shared_args_with_input(
         } else {
             format!("pipe:{}", 3 + at)
         };
-        args.extend(copy_index_output_args(source, *video, &url, at == 0));
+        args.extend(copy_index_output_args(source, *video, &url));
     }
     args
 }
+
+/// The index pass's source tap: the source's video copied, as fragmented
+/// MP4 to `url`, for `hevc_configuration::Scan`.
+///
+/// The proof is about the source's own decoder configuration, so it reads
+/// the packets before any copy filter: most recipes delete in-band parameter
+/// sets (`filter_units=remove_types=32-34`), and a promoting one rebuilds
+/// `hvcC`, either of which would hide what the proof must see. The tap's one
+/// filter, `hevc_mp4toannexb`, only adds: it writes the record's sets in
+/// band before each keyframe, and when a demuxer switches sample
+/// description mid-stream (MP4 `stsd`, delivered as new-extradata side
+/// data that the MOV muxer drops) it writes the new record's sets, so the
+/// switch reaches the scan as a parameter-set change. It never deletes a
+/// unit and passes Annex B sources through. `hev1` keeps the MOV muxer from
+/// filtering parameter sets out of the samples (it does that only for
+/// `hvc1`), and the record it writes is rebuilt from the source's
+/// extradata sets. `frag_duration` bounds a fragment when a source has a
+/// single keyframe, because nothing else in the pass bounds this output.
+/// Its packets are framed, so plurx reads them with the index's own
+/// `fmp4::BoundedFragmentReader` and reads nothing from FFmpeg's log. See
+/// `docs/streaming/HEVC-PACKET-CONFIGURATION-PROOF.md`.
+///
+/// Appended outside `copy_index_pipe_args*`, like the subtitle ride-along:
+/// it is evidence about the output, not part of what the output is.
+pub fn hevc_source_tap_args(url: &str) -> Vec<String> {
+    source_tap_args(url, "frag_keyframe+empty_moov+default_base_moof+delay_moov")
+}
+
+/// The source tap of a live copy's range child: [`hevc_source_tap_args`]
+/// with one packet per fragment (`frag_every_frame`), so each packet's
+/// inspection reaches the copy as the packet does and the copy holds at most
+/// one unframed packet of it, never a two-second fragment.
+/// `hevc_configuration::RangeTap` reads it.
+pub fn hevc_range_source_tap_args(url: &str) -> Vec<String> {
+    source_tap_args(
+        url,
+        "frag_every_frame+empty_moov+default_base_moof+delay_moov",
+    )
+}
+
+fn source_tap_args(url: &str, movflags: &str) -> Vec<String> {
+    [
+        "-map",
+        "0:v:0",
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb",
+        "-tag:v",
+        "hev1",
+        "-an",
+        "-sn",
+        "-dn",
+        "-map_chapters",
+        "-1",
+        "-frag_duration",
+        HEVC_SOURCE_TAP_FRAGMENT_MICROSECONDS,
+        "-movflags",
+        movflags,
+        "-f",
+        "mp4",
+        url,
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect()
+}
+
+/// Two seconds: a tap fragment of a 100 Mbit/s source stays near 25 MB.
+const HEVC_SOURCE_TAP_FRAGMENT_MICROSECONDS: &str = "2000000";
 
 #[derive(Clone, Copy)]
 enum CopyMp4Timeline {
@@ -2964,25 +3383,141 @@ enum CopyMp4Timeline {
     Rebased,
     /// Clocked companions compare exact samples and retain track start offsets.
     SourceClock,
+    /// [`Self::SourceClock`] with film time zero at a known output second.
+    FilmZeroAt(u32),
 }
 
-/// One identity's output block of the index pipe, writing to `url`. `trace`
-/// prepends `trace_headers` to an HEVC block's bitstream filters; see
-/// [`copy_index_shared_args_with_input`] for why only one block carries it.
+/// Where a rolling copy from the start of the film puts film time zero in its
+/// output, in seconds. `None` for a copy from anywhere else.
+///
+/// A film's first packets lie before its zero: B-frames decode ahead of the
+/// first picture and an AAC encoder primes its first packet. The muxer has to
+/// shift those onto a clock that starts at zero, by an amount its output does
+/// not show. Moving film zero further than any such packet reaches leaves it
+/// nothing to shift, so every sample's film time can be read from the output.
+///
+/// Ten seconds covers the deepest reorder H.264 and HEVC allow (16 pictures) at
+/// 2 fps. Copied sound moved earlier by a sync correction starts that much
+/// before zero, so it moves the point with it.
+pub fn rolling_copy_film_zero_seconds(source: &MediaFile, start_seconds: f64) -> Option<u32> {
+    const FILM_ZERO_SECONDS: u32 = 10;
+    if start_seconds > 0.0 || source.video_codec.is_none() {
+        return None;
+    }
+    let earlier_ms = u32::try_from(source.audio_offset_ms.min(0).unsigned_abs()).ok()?;
+    FILM_ZERO_SECONDS.checked_add(earlier_ms.div_ceil(1_000))
+}
+
+/// [`CopyMp4Timeline::FilmZeroAt`] for FFmpeg's own HLS muxer.
+///
+/// Its fragments start at zero whatever the output offset is, which it writes
+/// as an edit list that hls.js does not read. The nested MP4 muxer needs the
+/// pipe's options for the offset to reach the fragments.
+///
+/// No segmenter follows it to hold a late first picture from film zero
+/// (`fmp4::Segmenter::placing_film_zero`), so the first packet is moved there
+/// instead. The muxer gives it the time up to the second. Nor does anything
+/// drop the sound a correction moved ahead of the film, so the command does.
+pub fn place_hls_film_zero(args: &mut Vec<String>, seconds: u32) {
+    // Held no longer than a segment has room for beside a ten-second group of
+    // pictures: a session ends on a segment over sixteen seconds.
+    const HOLD: &str = "setts=pts='if(eq(N,0)*lte(PTS*TB,6),min(PTS,0),PTS)':\
+                        dts='if(eq(N,0)*lte(PTS*TB,6),DTS-max(PTS,0),DTS)'";
+    const DROP: &str = "noise=drop='lt(pts*tb,-0.1)'";
+    const TIMELINE: &str =
+        "avoid_negative_ts=make_non_negative:movflags=+frag_discont:use_editlist=0";
+    place_film_zero(args, seconds);
+    append_bitstream_filter(args, "-bsf:v", HOLD);
+    append_bitstream_filter(args, "-bsf:a", DROP);
+    // A repeated option replaces the first, so join the one TrueHD sets.
+    if let Some(at) = args.iter().position(|arg| arg == "-hls_segment_options") {
+        args[at + 1] = format!("{}:{TIMELINE}", args[at + 1]);
+    } else {
+        let output = args.len().saturating_sub(1);
+        args.splice(
+            output..output,
+            ["-hls_segment_options".to_owned(), TIMELINE.to_owned()],
+        );
+    }
+}
+
+/// Run `filter` after the bitstream filters `option` already names, in an FFmpeg
+/// command whose last argument is its output. A repeated option would replace
+/// them.
+fn append_bitstream_filter(args: &mut Vec<String>, option: &str, filter: &str) {
+    if let Some(at) = args.iter().rposition(|arg| arg == option) {
+        args[at + 1] = format!("{},{filter}", args[at + 1]);
+    } else {
+        let output = args.len().saturating_sub(1);
+        args.splice(output..output, [option.to_owned(), filter.to_owned()]);
+    }
+}
+
+/// Keep a progressive copy that starts at `seconds` inside the film, in an
+/// FFmpeg command whose last argument is its output.
+///
+/// B-frames decode before the film's first picture, AAC primes before it, and
+/// a correction can move sound before it. Players disagree about such packets,
+/// and an origin before the film cannot be named. So decode times are packed a
+/// tick apart from film zero, and sound that ends before it is not sent. The
+/// pictures keep their times. A seek to a later group of pictures is unchanged.
+///
+/// From the start, a first picture that comes well after the first sound is
+/// held from zero, as copied HLS holds it: AVPlayer honours that gap only in an
+/// edit list, and Media3 only outside one. A lead under a quarter second may be
+/// an open group's leading pictures and is left alone.
+///
+/// A source whose clock has no room for the packed ticks, down to one tick a
+/// frame, keeps its decode times.
+pub fn keep_progressive_within_film(args: &mut Vec<String>, seconds: f64) {
+    let start = seconds.max(0.0);
+    let late = if start > 0.0 {
+        "0"
+    } else {
+        "eq(N,0)*gt(PTS*TB,0.25)"
+    };
+    append_bitstream_filter(
+        args,
+        "-bsf:v",
+        &format!(
+            "setts=pts='if({late},0,PTS)':\
+             dts='if(gt(TB,0.001)+eq(DTS,NOPTS),DTS-if({late},PTS,0),\
+             if({late},0,max(DTS,N-{start}/TB)))'"
+        ),
+    );
+    append_bitstream_filter(
+        args,
+        "-bsf:a",
+        &format!(
+            "noise=drop='lte((pts+duration)*tb,-{start})',\
+             setts=ts='if(eq(TS,NOPTS),TS,max(TS,-{start}/TB))'"
+        ),
+    );
+}
+
+/// Put film zero at `seconds` in an FFmpeg command whose last argument is its
+/// output.
+fn place_film_zero(args: &mut Vec<String>, seconds: u32) {
+    let output = args.len().saturating_sub(1);
+    args.splice(
+        output..output,
+        ["-output_ts_offset".to_owned(), seconds.to_string()],
+    );
+}
+
+/// One identity's output block of the index pipe, writing to `url`.
 pub fn copy_index_output_args(
     source: &MediaFile,
     video: CopyVideoOptions,
     url: &str,
-    trace: bool,
 ) -> Vec<String> {
-    copy_index_output_args_with_timeline(source, video, url, trace, CopyMp4Timeline::Rebased)
+    copy_index_output_args_with_timeline(source, video, url, CopyMp4Timeline::Rebased)
 }
 
 fn copy_index_output_args_with_timeline(
     source: &MediaFile,
     video: CopyVideoOptions,
     url: &str,
-    trace: bool,
     timeline: CopyMp4Timeline,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
@@ -2995,15 +3530,6 @@ fn copy_index_output_args_with_timeline(
     ];
     args.extend(strip_plurx_markers(&copy_video_args(source, video)));
     append_copy_mp4_output_with_timeline(&mut args, url, timeline);
-    if trace && matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
-        if let Some(index) = args.iter().position(|arg| arg == "-bsf:v") {
-            args[index + 1] = format!("trace_headers,{}", args[index + 1]);
-        } else {
-            // Insert before the output URL so this remains an output option.
-            let at = args.len() - 1;
-            args.splice(at..at, ["-bsf:v".to_owned(), "trace_headers".to_owned()]);
-        }
-    }
     args
 }
 
@@ -3028,7 +3554,7 @@ fn append_copy_mp4_output_with_timeline(
         // group, and retain one common track origin via the initial discont;
         // without discont, MOV independently rebases each track and loses its
         // A/V start offset. No sample or edit-list repair is needed in Rust.
-        CopyMp4Timeline::SourceClock => (
+        CopyMp4Timeline::SourceClock | CopyMp4Timeline::FilmZeroAt(_) => (
             "make_non_negative",
             "frag_keyframe+empty_moov+default_base_moof+delay_moov+frag_discont",
         ),
@@ -3048,6 +3574,9 @@ fn append_copy_mp4_output_with_timeline(
         .map(|s| s.to_string()),
     );
     args.push(url.to_owned());
+    if let CopyMp4Timeline::FilmZeroAt(seconds) = timeline {
+        place_film_zero(args, seconds);
+    }
 }
 
 /// Build ffmpeg args for a copy session that plurx segments itself.
@@ -3077,6 +3606,10 @@ fn append_copy_mp4_output_with_timeline(
 /// fails the output's header and must be converted instead.
 pub fn copy_mp4_carries_audio_codec(codec: &str) -> bool {
     !matches!(codec.to_ascii_lowercase().as_str(), "truehd" | "mlp")
+}
+
+fn truehd_copy(audio: Option<&crate::playback::audio::AudioDelivery>) -> bool {
+    audio.and_then(crate::playback::audio::AudioDelivery::muxed_fmp4_copy_codec) == Some("truehd")
 }
 
 pub fn copy_pipe_args(
@@ -3126,6 +3659,29 @@ pub fn copy_pipe_args_with_audio_delivery(
     video: CopyVideoOptions,
     audio: Option<&crate::playback::audio::AudioDelivery>,
 ) -> Vec<String> {
+    copy_pipe_args_with_timeline(
+        source,
+        start_seconds,
+        audio_index,
+        transcode_audio,
+        pacing,
+        video,
+        audio,
+        CopyMp4Timeline::Rebased,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_pipe_args_with_timeline(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio_index: Option<i64>,
+    transcode_audio: bool,
+    pacing: Pacing,
+    video: CopyVideoOptions,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+    timeline: CopyMp4Timeline,
+) -> Vec<String> {
     let mut args = copy_input_args(
         source,
         start_seconds,
@@ -3135,8 +3691,72 @@ pub fn copy_pipe_args_with_audio_delivery(
         video,
         audio,
     );
-    append_copy_mp4_output(&mut args, "pipe:1");
+    if truehd_copy(audio) {
+        args.extend(["-strict".to_owned(), "experimental".to_owned()]);
+    }
+    append_copy_mp4_output_with_timeline(&mut args, "pipe:1", timeline);
     args
+}
+
+/// [`copy_pipe_args_with_audio_delivery`] for a rolling session that serves
+/// picture and sound muxed together.
+///
+/// A copy seek keeps the audio that precedes the first keyframe, so the two
+/// tracks rarely start together. The rebased mux starts both at zero by
+/// stretching the later track's first sample: a first picture held for the
+/// length of the audio lead, or a hole after the first sound. This one keeps
+/// each track's real start. With a single track there is nothing to stretch,
+/// and rebasing removes the leading gap, so such a source keeps that mux.
+///
+/// Fragment indexes, VOD generations, split renditions and `-copyts` picture
+/// clocks are cut or placed against the rebased timeline and must not use it.
+///
+/// A copy from the start of the film also puts film zero at a known point
+/// ([`rolling_copy_film_zero_seconds`]). Its position is zero without a probe,
+/// which the selected Linux path may not run; the segmenter reads the rest from
+/// the output (`fmp4::Segmenter::placing_film_zero`).
+#[allow(clippy::too_many_arguments)]
+pub fn rolling_copy_pipe_args(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio_index: Option<i64>,
+    transcode_audio: bool,
+    pacing: Pacing,
+    video: CopyVideoOptions,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+) -> Vec<String> {
+    let timeline = if let Some(seconds) = rolling_copy_film_zero_seconds(source, start_seconds) {
+        CopyMp4Timeline::FilmZeroAt(seconds)
+    } else if rolling_copy_keeps_track_starts(source, start_seconds, audio) {
+        CopyMp4Timeline::SourceClock
+    } else {
+        CopyMp4Timeline::Rebased
+    };
+    copy_pipe_args_with_timeline(
+        source,
+        start_seconds,
+        audio_index,
+        transcode_audio,
+        pacing,
+        video,
+        audio,
+        timeline,
+    )
+}
+
+/// Whether [`rolling_copy_pipe_args`] keeps each track's real start after a
+/// seek to `start_seconds`. Whoever reports the session's position asks the same question.
+pub fn rolling_copy_keeps_track_starts(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+) -> bool {
+    start_seconds > 0.0
+        && source.video_codec.is_some()
+        && !source.audio_streams.is_empty()
+        && audio.is_none_or(|delivery| {
+            !matches!(delivery.action, crate::playback::audio::AudioAction::None)
+        })
 }
 
 /// The shared video of a split copy presentation: the ordinary copy input,
@@ -3234,7 +3854,10 @@ fn inherited_copy_pipe_descriptor(url: &str) -> Option<i32> {
 /// One production playback output plus canonical video-only measurement,
 /// sharing the input and selected video recipe. The caller must inherit and
 /// concurrently drain `measurement_url` (a `pipe:N` descriptor with N >= 3).
-/// HEVC tracing belongs only to the measurement output and requires info logs.
+/// An HEVC source logs at `info`, so `hevc_configuration::SourceFaults` sees
+/// FFmpeg's warnings of a damaged read; its configuration is inspected from
+/// a source tap ([`copy_pipe_args_with_index_packet_clock_and_source_tap`]),
+/// never from that log.
 ///
 /// Copied audio offsets use a distinct one-input packet-timestamp recipe;
 /// legacy playback APIs retain their second offset input unchanged. This argv
@@ -3288,13 +3911,17 @@ fn copy_pipe_args_with_index_measurement_timeline(
         audio,
         CopyAudioOffsetMode::SingleInputPacketTimestamps,
     );
+    if truehd_copy(audio) {
+        args.extend(["-strict".to_owned(), "experimental".to_owned()]);
+    }
     append_copy_mp4_output_with_timeline(&mut args, "pipe:1", timeline);
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1 {
         return Err("index measurement requires a single production input");
     }
-    if matches!(source.video_codec.as_deref(), Some("hevc" | "h265")) {
+    if copy_inspects_hevc(source) {
         // This is a global option; change the existing option before the
         // input rather than appending another loglevel between outputs.
+        // `corrupt input packet` and its kind are warnings.
         if let Some(level) = args.iter().position(|arg| arg == "-loglevel") {
             args[level + 1] = "info".to_owned();
         }
@@ -3303,9 +3930,60 @@ fn copy_pipe_args_with_index_measurement_timeline(
         source,
         video,
         measurement_url,
-        true,
         timeline,
     ));
+    Ok(args)
+}
+
+/// Whether a copy of `source` inspects its HEVC: its range child writes a
+/// source tap and its mux reads one. One predicate for both, so a tap is
+/// never written that nothing reads, or awaited that nothing writes.
+pub fn copy_inspects_hevc(source: &MediaFile) -> bool {
+    matches!(source.video_codec.as_deref(), Some("hevc" | "h265"))
+}
+
+/// [`copy_pipe_args_with_index_and_packet_clock`] and, for an HEVC source,
+/// one more output: the source tap ([`hevc_range_source_tap_args`]) on
+/// `tap_url`, from which the copy inspects every packet's decoder
+/// configuration. It is the source's own packets before any filter of the
+/// recipe, 1:1 with the canonical and clock outputs' packets: the scan
+/// refuses a packet with no slice, the only kind the recipe's filters drop.
+/// Without HEVC the argv has no tap and `tap_url` is not written.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_pipe_args_with_index_packet_clock_and_source_tap(
+    source: &MediaFile,
+    start_seconds: f64,
+    audio_index: Option<i64>,
+    transcode_audio: bool,
+    pacing: Pacing,
+    video: CopyVideoOptions,
+    audio: Option<&crate::playback::audio::AudioDelivery>,
+    measurement_url: &str,
+    clock_url: &str,
+    tap_url: &str,
+) -> Result<Vec<String>, &'static str> {
+    let tap_descriptor = inherited_copy_pipe_descriptor(tap_url)
+        .ok_or("source tap requires an inherited pipe descriptor >= 3")?;
+    if [measurement_url, clock_url]
+        .into_iter()
+        .any(|url| inherited_copy_pipe_descriptor(url) == Some(tap_descriptor))
+    {
+        return Err("source tap requires its own descriptor");
+    }
+    let mut args = copy_pipe_args_with_index_and_packet_clock(
+        source,
+        start_seconds,
+        audio_index,
+        transcode_audio,
+        pacing,
+        video,
+        audio,
+        measurement_url,
+        clock_url,
+    )?;
+    if copy_inspects_hevc(source) {
+        args.extend(hevc_range_source_tap_args(tap_url));
+    }
     Ok(args)
 }
 
@@ -3353,7 +4031,9 @@ pub fn copy_pipe_args_with_index_and_packet_clock(
     }
     args.insert(0, "-copyts".to_owned());
     args.extend(["-map", "0:v:0?", "-an", "-sn"].map(str::to_owned));
-    let mut clock_video = strip_plurx_markers(&copy_video_args(source, video));
+    // The clock observes the picture's own packets, never a metadata track.
+    let mut clock_video =
+        strip_plurx_markers(&copy_video_args(source, video.with_enhancement_track(None)));
     if let Some(timescale) = video.packet_clock_timescale() {
         // The clock is written in the MP4 track's own time base, so a
         // timestamp FFmpeg synthesizes is rounded identically in both.
@@ -3527,6 +4207,13 @@ pub fn hls_copy_args_with_audio_delivery(
         dolby_vision,
         audio,
     );
+
+    if truehd_copy(audio) {
+        args.extend([
+            "-hls_segment_options".to_owned(),
+            "strict=experimental".to_owned(),
+        ]);
+    }
 
     // fMP4 HLS. Segments split at existing keyframes (copy can't force them), so
     // a normally-GOP'd source segments cleanly; the init segment is `init.mp4`.

@@ -366,6 +366,57 @@ async fn caller_drop_cannot_cancel_committed_arm_or_recovered_charge() {
 }
 #[cfg(unix)]
 #[tokio::test]
+async fn legacy_custody_inspection_refuses_an_unsettled_obligation_without_rewriting_it() {
+    let root = tempfile::tempdir().expect("fixture");
+    let identity = owner();
+    let (journal, _) = CustodyJournal::open(options(
+        root.path(),
+        identity.clone(),
+        InstallationContext::FirstInstallation,
+    ))
+    .expect("open old custody");
+    let (obligation, _reservation) = new_obligation(identity.owner_id, vector(1));
+    let op = Uuid::new_v4();
+    let prepared = journal
+        .prepare(
+            op,
+            PrepareBatch {
+                obligations: vec![obligation],
+                families: vec![FamilyRequest {
+                    family: journal.new_family(),
+                    roles: vec![(Role::Video, RoleTarget::New(0))],
+                }],
+                trial: true,
+            },
+            deadline(),
+        )
+        .expect("queue")
+        .wait()
+        .await
+        .expect("persist unsettled obligation");
+    assert!(matches!(prepared, OperationResult::Prepared(_)));
+    journal.acknowledge(op).expect("acknowledge prepare");
+    journal.drain().expect("close old custody");
+    let custody =
+        std::fs::canonicalize(root.path().join("resource-custody")).expect("custody root");
+    let image = custody.join("obligations.sqlite3");
+    let before = std::fs::read(&image).expect("old custody bytes");
+
+    let error = storage::verify_settled_legacy_installation(
+        &custody,
+        &identity.node_id,
+        &identity.cluster_id,
+    )
+    .expect_err("retirement must refuse active custody");
+    assert!(error.to_string().contains("must be reconciled"));
+    assert_eq!(
+        std::fs::read(&image).expect("preserved custody bytes"),
+        before
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn prepared_cancel_commits_before_refund_and_exact_retry_is_idempotent() {
     let root = tempfile::tempdir().expect("fixture");
     let identity = owner();

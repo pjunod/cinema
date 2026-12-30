@@ -33,7 +33,7 @@ test('every statement of the bundled hls.js version is the vendored one',()=>{
   assert.equal(row.split('|')[2].trim(),version,'the notices row names the vendored hls.js version');
   const stated=new Map();
   const web='crates/plurxd/src/web';
-  const files=['THIRD-PARTY-NOTICES.md','crates/plurxd/src/http/developer.rs','scripts/subtitle-readiness-browser-check']
+  const files=['THIRD-PARTY-NOTICES.md','crates/plurxd-http/src/http/developer.rs','scripts/subtitle-readiness-browser-check']
     .concat(fs.readdirSync(web,{recursive:true}).filter(f=>f.endsWith('.js')&&!f.endsWith('hls.min.js')).map(f=>`${web}/${f}`));
   for(const file of files){
     const text=fs.readFileSync(file,'utf8').replace(/\s+/g,' ');

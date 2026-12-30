@@ -311,7 +311,7 @@ function continuousQualityBoundCatalog(catalog,family){
 }
 async function openContinuousQualitySession(fileId,body,player,signal,restartSessionId=null){
   if(!player||(player.sessionId&&!(player.sessionId===restartSessionId&&player.continuousQualityBootstrap))
-    ||player.libraryChannel||body.transport!=='hlsjs'
+    ||player.libraryChannel||body.transport!=='hlsjs'||body.split_audio===false
     ||body.copy===true||body.hdr10===true||body.subtitle_burn!=null||!body.caps
     ||!window.Hls||!Hls.isSupported())return null;
   if(playbackControlSelection(player).quality.mode==='original')return null;

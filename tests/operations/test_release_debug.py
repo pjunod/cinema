@@ -168,8 +168,10 @@ class PackedDebugCase(unittest.TestCase):
         names = ("plurxd", "plurx-cluster-check")
         self.assertEqual(required_debug_binaries(source), names)
         exported, runtime = render_binary_export(source), render(source)
+        self.assertIn("COPY --from=build /plurxd.dwp /plurxd.dwp", exported)
+        self.assertIn("COPY --from=build /cluster-tools/plurx-cluster-check.dwp /plurx-cluster-check.dwp", exported)
+        self.assertEqual(required_debug_binaries(source, "standalone"), ("plurxd",))
         for name in names:
-            self.assertIn(f"COPY --from=build /{name}.dwp /{name}.dwp", exported)
             self.assertIn(f"COPY --chmod=0644 release-bin/{name}.dwp /usr/local/bin/{name}.dwp", runtime)
         with self.assertRaisesRegex(ValueError, "every binary"):
             required_debug_binaries(source.replace("COPY --from=build /plurxd.dwp /usr/local/bin/plurxd.dwp", ""))

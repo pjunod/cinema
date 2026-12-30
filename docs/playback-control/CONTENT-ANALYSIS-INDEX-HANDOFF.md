@@ -45,7 +45,7 @@ Re-verify each of these against the named file at build time in case it moved.
 | `markers_for` | `crates/plurxd/src/http/stream.rs:1067` | Built. Reads stored probe chapters, falls back to probing, backfills the cache. **Recomputed per request; nothing is persisted as an annotation.** |
 | Fragment index build | `crates/plurxd/src/fragindex.rs` (`build`, `identity_for`) | Built. Video-only; **does not decode audio, frames, or OCR text.** |
 | Fragment index store | `crates/plurx-core/src/store/mod.rs:2346` (`put_fragment_index` / `fragment_index` / `forget_fragment_index`) | Built. Node-local packed sidecar. |
-| Background indexing walk | `crates/plurxd/src/state.rs:3669`, scheduled by `DueJob::BuildFragmentIndexes` (`crates/plurxd/src/schedule.rs:41`) | Built. **Cursor-only walk** — this is what §5 replaces. Off by default; interval setting `playback.vod_index_mins` (`crates/plurx-core/src/store/mod.rs:398`). |
+| Background indexing walk | `crates/plurxd/src/state.rs:3669`, scheduled by `DueJob::BuildFragmentIndexes` (`crates/plurxd-base/src/schedule.rs:41`) | Built. **Cursor-only walk** — this is what §5 replaces. Off by default; interval setting `playback.vod_index_mins` (`crates/plurx-core/src/store/mod.rs:398`). |
 | `POST /api/v1/items/{id}/reanalyze` | `crates/plurxd/src/http/items.rs:157` | Built. **Re-runs ffprobe synchronously to repair displayed facts.** It is not an index queue. Do not redefine it. |
 | SQLite migrations | `crates/plurx-core/src/store/sqlite/mod.rs:45` (`MIGRATIONS`), version = `MIGRATIONS.len()` | Append-only array. Add new tables as a new entry; never edit an existing one. |
 | Hiqlite (replicated) schema | `crates/plurx-core/src/store/hiqlite.rs:116` onward | `CREATE TABLE IF NOT EXISTS` block. Replicated tables go here **and** in the SQLite migration. |
@@ -405,7 +405,8 @@ that was N full bitstream passes over the same file for one artifact.
 because the `(cache_key, target)` job is already terminal used to map to
 `queue_full_or_busy` with an *uncharged* retry — an infinite loop at two
 claims per tick per node, because a terminal job is still terminal next tick.
-It now settles the request as `job_terminal`.
+It now settles the request, with the terminal job's own error code
+(`job_terminal` only when that job recorded none).
 
 **Done (M5.2): one request per identity.** Background discovery now issues one
 request for each copy-video identity a file lacks, rather than one request that

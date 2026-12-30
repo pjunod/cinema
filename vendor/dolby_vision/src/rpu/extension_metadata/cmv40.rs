@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{ensure, Result};
 use bitvec_helpers::bitstream_io_reader::BsIoSliceReader;
 
 #[cfg(feature = "serde")]
@@ -48,36 +48,18 @@ impl WithExtMetadataBlocks for CmV40DmData {
     }
 
     fn parse_block(&mut self, reader: &mut BsIoSliceReader) -> Result<()> {
-        let ext_block_length = reader.read_ue()?;
-        let ext_block_level: u8 = reader.read::<8, u8>()?;
-
-        let ext_metadata_block = match ext_block_level {
-            3 => level3::ExtMetadataBlockLevel3::parse(reader)?,
-            8 => level8::ExtMetadataBlockLevel8::parse(reader, ext_block_length)?,
-            9 => level9::ExtMetadataBlockLevel9::parse(reader, ext_block_length)?,
-            10 => level10::ExtMetadataBlockLevel10::parse(reader, ext_block_length)?,
-            11 => level11::ExtMetadataBlockLevel11::parse(reader)?,
-            254 => level254::ExtMetadataBlockLevel254::parse(reader)?,
-            1 | 2 | 4 | 5 | 6 | 255 => bail!("Disallowed block level {}", ext_block_level),
-            _ => {
-                // FIXME: This returns early so the parsing doesn't actually take place
-                ensure!(
-                    false,
-                    format!(
-                        "Unknown metadata block found: Level {}, length {}, please open an issue.",
-                        ext_block_level, ext_block_length
-                    )
-                );
-
-                reserved::ReservedExtMetadataBlock::parse(
-                    ext_block_length,
-                    ext_block_level,
-                    reader,
-                )?
-            }
-        };
-
-        ext_metadata_block.validate_and_read_remaining::<Self>(reader, ext_block_length)?;
+        // PLURX-PATCH 6: one rule for every block — see `parse_ext_block`.
+        let ext_metadata_block = super::parse_ext_block::<Self>(reader, |level, length, r| {
+            Ok(Some(match level {
+                3 => level3::ExtMetadataBlockLevel3::parse(r)?,
+                8 => level8::ExtMetadataBlockLevel8::parse(r, length)?,
+                9 => level9::ExtMetadataBlockLevel9::parse(r, length)?,
+                10 => level10::ExtMetadataBlockLevel10::parse(r, length)?,
+                11 => level11::ExtMetadataBlockLevel11::parse(r)?,
+                254 => level254::ExtMetadataBlockLevel254::parse(r)?,
+                _ => return Ok(None),
+            }))
+        })?;
 
         self.ext_metadata_blocks.push(ext_metadata_block);
 
@@ -127,29 +109,45 @@ impl CmV40DmData {
     pub fn validate(&self) -> Result<()> {
         let blocks = self.blocks_ref();
 
-        let invalid_blocks_count = blocks
+        // PLURX-PATCH 6: the level and count rules are rules about typed
+        // blocks. A block kept verbatim (`Reserved`) carries a level this DM
+        // version has no reading for, or a known level in a shape the typed
+        // reading cannot carry exactly; it is neither a wrong-version block
+        // nor a second instance of the typed one.
+        let typed: Vec<&ExtMetadataBlock> = blocks
+            .iter()
+            .filter(|b| !matches!(b, ExtMetadataBlock::Reserved(_)))
+            .collect();
+
+        let invalid_blocks_count = typed
             .iter()
             .filter(|b| !Self::ALLOWED_BLOCK_LEVELS.contains(&b.level()))
             .count();
 
         let level254_count = blocks.iter().filter(|b| b.level() == 254).count();
 
-        let level3_count = blocks.iter().filter(|b| b.level() == 3).count();
+        let level3_count = typed.iter().filter(|b| b.level() == 3).count();
 
-        let level8_count = blocks.iter().filter(|b| b.level() == 8).count();
+        let level8_count = typed.iter().filter(|b| b.level() == 8).count();
 
-        let level9_count = blocks.iter().filter(|b| b.level() == 9).count();
+        let level9_count = typed.iter().filter(|b| b.level() == 9).count();
 
-        let level10_count = blocks.iter().filter(|b| b.level() == 10).count();
+        let level10_count = typed.iter().filter(|b| b.level() == 10).count();
 
-        let level11_count = blocks.iter().filter(|b| b.level() == 11).count();
+        let level11_count = typed.iter().filter(|b| b.level() == 11).count();
 
         ensure!(
             invalid_blocks_count == 0,
             "Only allowed blocks level 3, 8, 9, 10, 11 and 254"
         );
 
-        ensure!(level254_count == 1, "There must be one L254 metadata block");
+        // PLURX-PATCH 6: one typed L254, or — if its shape is new — the
+        // verbatim one; never none.
+        let typed_level254_count = typed.iter().filter(|b| b.level() == 254).count();
+        ensure!(
+            level254_count >= 1 && typed_level254_count <= 1,
+            "There must be one L254 metadata block"
+        );
 
         ensure!(
             level3_count <= 1,

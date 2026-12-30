@@ -68,10 +68,10 @@ class ArchitectureConstantCase(unittest.TestCase):
     def test_a_new_web_asset_rejects_all_four_stale_prose_surfaces(self) -> None:
         def read(path: str) -> str:
             contents = repository_read(path)
-            if path == "crates/plurxd/src/http/web.rs":
+            if path == "crates/plurxd-http/src/http/web.rs":
                 anchor = (
                     '    ("router.js",                              '
-                    'WebAsset::BodyScript,  include_str!("../web/router.js")),\n'
+                    'WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/router.js")),\n'
                 )
                 return contents.replace(anchor, anchor + anchor, 1)
             return contents
@@ -80,14 +80,14 @@ class ArchitectureConstantCase(unittest.TestCase):
 
         self.assertIn("docs/ARCHITECTURE.md", failure)
         for path in (
-            "crates/plurxd/src/http/web.rs",
+            "crates/plurxd-http/src/http/web.rs",
             "tests/web/asset-graph.js",
             "tests/web/shell-source.js",
         ):
             self.assertIn(path, failure)
         # The duplicated row above makes the synthetic read one more than
         # HEAD, whatever HEAD's count is.
-        head = _web_asset_count(repository_read("crates/plurxd/src/http/web.rs"))
+        head = _web_asset_count(repository_read("crates/plurxd-http/src/http/web.rs"))
         self.assertIn(f'must say "{_spell_cardinal(head + 1)}"', failure)
 
 

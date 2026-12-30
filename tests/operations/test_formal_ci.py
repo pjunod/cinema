@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import ast
+import importlib.machinery
+import importlib.util
+import json
 import re
 import unittest
 from pathlib import Path
@@ -10,9 +13,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = (
-    ".github/workflows/ci.yml",
-    ".github/workflows/effort-ci.yml",
-    ".github/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/ci.yml",
+    ".forgejo/workflows/effort-ci.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
 )
 
 
@@ -95,21 +98,64 @@ class FormalWorkflowContracts(unittest.TestCase):
                 preflight = gate_block(self.read(path), name)
                 selector = re.search(r"^    runs-on: \[(.*?)\]$", preflight, re.MULTILINE)
                 self.assertIsNotNone(selector)
-                labels = {value.strip() for value in selector.group(1).split(",")}
-                self.assertTrue({"self-hosted", "Linux", "X64", "lab", "general"}.issubset(labels))
-                self.assertIn("high-cpu", labels)
-                _, history = step_block(preflight, "Audit corrective-history evidence")
-                self.assertIn("run: make history-check", history)
+                # A VM entrypoint gets the CI Fleet light class's whole 3 vCPUs
+                # (its container's `--cpus 3` sizes the VM), so none runs on a
+                # smaller guest.
+                self.assertEqual("ci-fleet-plurx-light-v1", selector.group(1))
+                options = re.search(r"^      options: (.+)$", preflight, re.MULTILINE)
+                self.assertIsNotNone(options)
+                self.assertRegex(options.group(1), r"(?:^| )--cpus 3(?: |$)")
+                if not path.endswith("main-fast-lane.yml"):
+                    _, history = step_block(preflight, "Audit corrective-history evidence")
+                    self.assertIn("run: make history-check", history)
                 _, smoke = step_block(preflight, "Complete the bounded formal smoke configuration")
                 self.assertRegex(smoke, r"(?m)^\s*run: python3 scripts/check-formal smoke --package durable-jobs --cache-dir target/formal-toolchain$")
-        # Placement buys capacity; the model's required completion bound stays
-        # fixed rather than making a timed-out exploration count as evidence.
+        # The model's required completion bound is measured on these VMs
+        # (docs/ci/CI-THROUGHPUT.md §2b) and stays fixed: a timed-out
+        # exploration never counts as evidence.
         tree = ast.parse(self.read("scripts/check-formal"))
         budgets = next(node.value for node in tree.body if isinstance(node, ast.Assign)
                        and any(isinstance(target, ast.Name) and target.id == "SMOKE_CONFIG_TIMEOUTS" for target in node.targets))
         smoke_budget = next(value for key, value in zip(budgets.keys, budgets.values)
                             if isinstance(key, ast.Constant) and key.value == "smoke.cfg")
-        self.assertEqual(ast.literal_eval(smoke_budget), 60)
+        self.assertEqual(ast.literal_eval(smoke_budget), 300)
+
+    def test_the_smoke_budgets_fit_the_job_that_runs_them(self) -> None:
+        # A smoke that uses its whole budget should end as its own named
+        # failure, with a receipt, not as the job's timeout. So the three
+        # packages may take at most half of the job; the rest is for its tests.
+        loader = importlib.machinery.SourceFileLoader("check_formal_budgets", str(ROOT / "scripts/check-formal"))
+        formal = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(formal)
+        durable = formal.package_spec("durable-jobs")
+        configured = json.loads(self.read("formal/durable-jobs/mapping.json"))["configs"]["smoke.cfg"]["timeout_seconds"]
+        # config_timeout takes the smaller of the two, so a lower mapping value
+        # would silently undo the profile's limit.
+        self.assertEqual(configured, durable["smoke_config_timeouts"]["smoke.cfg"])
+        limits = durable["smoke_config_timeouts"]
+        others = max(limit for name, limit in limits.items() if name != "smoke.cfg")
+        self.assertGreaterEqual(durable["smoke_wall_budget_seconds"], configured + 2 * others)
+        budgets = sum(spec["smoke_wall_budget_seconds"] for spec in formal.PACKAGES.values())
+        for path in WORKFLOWS:
+            with self.subTest(workflow=path):
+                name = "Python unit receipts" if path.endswith("effort-ci.yml") else "fast policy and contract preflight"
+                minutes = re.search(r"^    timeout-minutes: (\d+)$", gate_block(self.read(path), name), re.MULTILINE)
+                self.assertIsNotNone(minutes)
+                self.assertLessEqual(budgets, int(minutes.group(1)) * 60 / 2)
+
+    def test_the_smoke_heap_fits_the_container_of_every_preflight(self) -> None:
+        # The VMs have no swap: a heap that may fill its container turns a
+        # larger model into a silent kill instead of an error in TLC's log.
+        tree = ast.parse(self.read("scripts/check-formal"))
+        heap = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == "SMOKE_HEAP_BYTES" for target in node.targets))
+        heap_mib = eval(compile(ast.Expression(heap), "check-formal", "eval"), {"__builtins__": {}}) // 2**20
+        for path in WORKFLOWS:
+            with self.subTest(workflow=path):
+                name = "Python unit receipts" if path.endswith("effort-ci.yml") else "fast policy and contract preflight"
+                memory = re.search(r"^      options: .*--memory (\d+)g ", gate_block(self.read(path), name), re.MULTILINE)
+                self.assertIsNotNone(memory)
+                self.assertGreaterEqual(int(memory.group(1)) * 1024 - heap_mib, 1024)
 
     def test_artifact_upload_runs_after_failure_and_retains_receipts(self) -> None:
         for path in WORKFLOWS:
@@ -127,9 +173,9 @@ class FormalWorkflowContracts(unittest.TestCase):
 
     def test_final_gate_still_requires_preflight(self) -> None:
         expected = {
-            ".github/workflows/ci.yml": "Main promotion gate",
-            ".github/workflows/effort-ci.yml": "Effort development gate",
-            ".github/workflows/main-fast-lane.yml": "Main promotion gate",
+            ".forgejo/workflows/ci.yml": "Main promotion gate",
+            ".forgejo/workflows/effort-ci.yml": "Effort development gate",
+            ".forgejo/workflows/main-fast-lane.yml": "Main promotion gate",
         }
         for path, name in expected.items():
             with self.subTest(workflow=path):

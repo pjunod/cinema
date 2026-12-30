@@ -20,6 +20,32 @@ task order, parser rules, store/API interfaces, test commands and release
 acceptance. Its explicit build decisions refine this proposal; use this
 document for the incident evidence and review provenance.
 
+## 2026-12-13 — Curator movie upgrades
+
+Live inspection of the replicated catalogue found movies split the same
+way after Curator upgrades. Two layouts caused every live movie split that
+shares a TMDB ID:
+
+- **Generated copy folder.** An upgrade kept in
+  `Title (Year) (Manual copy <hex>)` resolved to that exact new folder,
+  found no owner there, and fell back to matching the title against the
+  enriched display title (`Title: Subtitle`), which no folder can spell.
+- **Same folder, other punctuation.** An upgrade named
+  `Title - Subtitle (Year) [...]` landed in `Title Subtitle (Year)`, beside
+  a scene-named first file. A file only lends its folder's identity when its
+  title agrees with the folder's, and that comparison was exact apart from
+  case. ` - ` against ` ` failed it, so the folder owner was never asked.
+
+Movies now use the same generated-copy directory family as shows
+(`directory_family_identity`) in the scanner lookup and on both storage
+backends. A file's title agrees with its folder's when their letters and
+digits match, case-insensitively, so punctuation and spacing no longer
+matter but different words still do. Provider IDs stay metadata, not
+placement keys. A renamed movie folder still falls back to the title, which
+is the limit recorded in the implementation contract §1. Existing split
+movies need consolidation, which is not automatic: the repair below is
+show-only.
+
 ## 2026-11-13 — Curator additional-copy folders
 
 Live inspection found a separate cause for newly split episodes: interactive

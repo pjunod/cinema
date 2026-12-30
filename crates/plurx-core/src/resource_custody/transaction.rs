@@ -1,9 +1,15 @@
 //! Atomic write-ahead transitions and strict full-accounting reconstruction.
 mod assets;
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::resource_custody) mod container_exit;
 mod direct_exit;
 mod inventory;
 mod live_typed_settlement;
 mod membership;
+mod planning_exit;
+#[cfg(target_os = "linux")]
+pub(in crate::resource_custody) use planning_exit::scratch_retired_closed;
+mod reboot_exit;
 mod recovery;
 mod recovery_r;
 mod retained_settlement;
@@ -378,7 +384,7 @@ pub(super) fn snapshot(
             if let Some(group) = trial {
                 trials.insert(group);
             }
-            protected.extend(inventory::protected_paths(&inventory));
+            protected.extend(inventory.protected_paths());
             obligations.push(ObligationRecord {
                 obligation_id: id,
                 graph_id: graph,
@@ -964,6 +970,18 @@ pub(super) fn fingerprint(command: &Command) -> Result<String, CustodyError> {
             }
         }),
         #[cfg(target_os = "linux")]
+        Command::ClosePreviousPlanning { claim, proof } => planning_exit::fingerprint(claim, proof),
+        #[cfg(target_os = "linux")]
+        Command::ClosePreviousBootEndedS { claim, proof } => reboot_exit::fingerprint(claim, proof),
+        #[cfg(target_os = "linux")]
+        Command::ClosePreviousRollingCopyReaders { claim, .. } => {
+            scratch::bootstrap::reader_extinction_fingerprint(
+                claim.obligation,
+                claim.graph,
+                &claim.change,
+            )
+        }
+        #[cfg(target_os = "linux")]
         Command::RecoverRetainedS { proof, exit } => serde_json::json!({
             "recover_retained_s_v1": {
                 "journal": proof.journal_id(),
@@ -993,11 +1011,37 @@ pub(super) fn fingerprint(command: &Command) -> Result<String, CustodyError> {
             }
         }),
     };
-    let bytes = serde_json::to_vec(&value).map_err(|_| codec::invalid())?;
+    request_digest(&value)
+}
+
+fn request_digest(request: &serde_json::Value) -> Result<String, CustodyError> {
+    let bytes = serde_json::to_vec(request).map_err(|_| codec::invalid())?;
     if bytes.len() > 1024 * 1024 {
         return Err(codec::invalid());
     }
     Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+/// The append-only row of one operation, in the transaction of its effects.
+fn insert_operation(
+    tx: &Transaction<'_>,
+    operation: Uuid,
+    fingerprint: &str,
+    result: &DiskResult,
+) -> Result<(), CustodyError> {
+    tx.execute(
+        "INSERT INTO operations VALUES(?1,?2,?3)",
+        params![
+            operation.as_bytes(),
+            codec::encode(&fingerprint)?,
+            codec::encode(result)?
+        ],
+    )?;
+    let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if schema_version >= 6 {
+        membership::insert(tx, operation, result)?;
+    }
+    Ok(())
 }
 
 fn next_sequence(tx: &Transaction<'_>) -> Result<i64, CustodyError> {
@@ -1017,10 +1061,29 @@ fn next_sequence(tx: &Transaction<'_>) -> Result<i64, CustodyError> {
     Ok(next)
 }
 
+/// Run one operation, and be the only judge of its commit certainty:
+/// `NotStarted` says nothing about an earlier attempt of the same operation,
+/// `RolledBack` means its own transaction read that the operation is absent and
+/// did not reach COMMIT, and everything from COMMIT on is `Unknown`.
 pub(super) fn execute(
     storage: &mut storage::Storage,
     operation: &QueuedOperation,
     owner: Uuid,
+) -> Result<OperationResult, CustodyError> {
+    let mut reached = CommitCertainty::NotStarted;
+    execute_tracked(storage, operation, owner, &mut reached).map_err(|mut error| {
+        if error.certainty == CommitCertainty::NotStarted {
+            error.certainty = reached;
+        }
+        error
+    })
+}
+
+fn execute_tracked(
+    storage: &mut storage::Storage,
+    operation: &QueuedOperation,
+    owner: Uuid,
+    reached: &mut CommitCertainty,
 ) -> Result<OperationResult, CustodyError> {
     scratch::bootstrap::discard_staged_fold();
     storage.verify()?;
@@ -1034,6 +1097,7 @@ pub(super) fn execute(
         .connection
         .busy_timeout(remaining.min(std::time::Duration::from_millis(250)))?;
     let fingerprint = fingerprint(&operation.command)?;
+    let live_extinct = storage.live_extinct_copies.clone();
     let tx = storage
         .connection
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1058,6 +1122,7 @@ pub(super) fn execute(
         }
         decoded
     } else {
+        *reached = CommitCertainty::RolledBack;
         let current: Vec<u8> = tx.query_row(
             "SELECT current_owner_id FROM journal_meta WHERE singleton=1",
             [],
@@ -1069,6 +1134,11 @@ pub(super) fn execute(
                 "custody owner retired",
             ));
         }
+        let live = LiveOwner {
+            id: owner,
+            extinct_copies: &live_extinct,
+            ended: &storage.ended_obligations,
+        };
         let result = match &operation.command {
             Command::PrepareTyped {
                 batch,
@@ -1077,7 +1147,7 @@ pub(super) fn execute(
             } => typed::prepare(
                 &tx,
                 storage.witness.journal_id,
-                owner,
+                live,
                 operation.id,
                 batch,
                 handles,
@@ -1090,7 +1160,7 @@ pub(super) fn execute(
             } => prepare(
                 &tx,
                 storage.witness.journal_id,
-                owner,
+                live,
                 operation.id,
                 batch,
                 handles,
@@ -1104,6 +1174,25 @@ pub(super) fn execute(
                 direct_exit::close(&tx, &storage.witness, owner, operation.id, claim, exit)?
             }
             #[cfg(target_os = "linux")]
+            Command::ClosePreviousPlanning { claim, proof } => {
+                planning_exit::close(&tx, &storage.witness, owner, operation.id, claim, proof)?
+            }
+            #[cfg(target_os = "linux")]
+            Command::ClosePreviousBootEndedS { claim, proof } => {
+                reboot_exit::close(&tx, &storage.witness, owner, operation.id, claim, proof)?
+            }
+            #[cfg(target_os = "linux")]
+            Command::ClosePreviousRollingCopyReaders { claim, proof } => {
+                scratch::bootstrap::close_previous_readers(
+                    &tx,
+                    &storage.witness,
+                    owner,
+                    operation.id,
+                    claim,
+                    proof,
+                )?
+            }
+            #[cfg(target_os = "linux")]
             Command::RecoverRetainedS { proof, exit } => {
                 recovery::adopt(&tx, &storage.witness, owner, operation.id, proof, exit)?
             }
@@ -1112,24 +1201,22 @@ pub(super) fn execute(
                 recovery_r::adopt(&tx, &storage.witness, owner, operation.id, proof)?
             }
         };
-        tx.execute(
-            "INSERT INTO operations VALUES(?1,?2,?3)",
-            params![
-                operation.id.as_bytes(),
-                codec::encode(&fingerprint)?,
-                codec::encode(&result)?
-            ],
-        )?;
-        let schema_version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if schema_version >= 6 {
-            membership::insert(&tx, operation.id, &result)?;
-        }
+        insert_operation(&tx, operation.id, &fingerprint, &result)?;
         result
     };
     // Errors before COMMIT are a rollback (Transaction's drop performs it).
     // COMMIT errors are deliberately Unknown, even SQLite errors that usually
     // mean rollback. The exact operation is retained for positive reread/retry.
-    if let Err(_error) = tx.commit() {
+    *reached = CommitCertainty::Unknown;
+    #[cfg(test)]
+    let committed = if std::mem::take(&mut storage.fail_commit_once) {
+        tx.rollback().and(Err(rusqlite::Error::InvalidQuery))
+    } else {
+        tx.commit()
+    };
+    #[cfg(not(test))]
+    let committed = tx.commit();
+    if committed.is_err() {
         let mut error = CustodyError::new(ErrorKind::Storage, "custody commit result uncertain");
         error.certainty = CommitCertainty::Unknown;
         return Err(error);
@@ -1154,6 +1241,9 @@ pub(super) fn execute(
         Command::RecoverRetainedS { .. }
             | Command::RecoverActiveR { .. }
             | Command::ClosePreviousDirect { .. }
+            | Command::ClosePreviousPlanning { .. }
+            | Command::ClosePreviousBootEndedS { .. }
+            | Command::ClosePreviousRollingCopyReaders { .. }
     ) {
         snapshot(&storage.connection, &storage.witness).map_err(|mut error| {
             error.certainty = CommitCertainty::Unknown;
@@ -1162,7 +1252,40 @@ pub(super) fn execute(
     }
     match (&operation.command, disk_result) {
         #[cfg(target_os = "linux")]
+        (
+            Command::ClosePreviousRollingCopyReaders { claim, .. },
+            DiskResult::AssetChangedV3(record),
+        ) if record.ack.operation_id == operation.id
+            && record.ack.obligation_id == claim.obligation
+            && record.ack.graph_id == claim.graph
+            && record.ack.sequence > claim.prior_sequence
+            && record.change == claim.change =>
+        {
+            record.validate()?;
+            Ok(OperationResult::Changed(record.ack))
+        }
+        #[cfg(target_os = "linux")]
         (Command::ClosePreviousDirect { claim, .. }, DiskResult::Changed(ack))
+            if ack.operation_id == operation.id
+                && ack.obligation_id == claim.obligation
+                && ack.graph_id == claim.graph
+                && ack.phase == Phase::Settled
+                && ack.sequence > claim.prior_sequence =>
+        {
+            Ok(OperationResult::Changed(ack))
+        }
+        #[cfg(target_os = "linux")]
+        (Command::ClosePreviousPlanning { claim, .. }, DiskResult::Changed(ack))
+            if ack.operation_id == operation.id
+                && ack.obligation_id == claim.obligation
+                && ack.graph_id == claim.graph
+                && ack.phase == Phase::Settled
+                && ack.sequence > claim.prior_sequence =>
+        {
+            Ok(OperationResult::Changed(ack))
+        }
+        #[cfg(target_os = "linux")]
+        (Command::ClosePreviousBootEndedS { claim, .. }, DiskResult::Changed(ack))
             if ack.operation_id == operation.id
                 && ack.obligation_id == claim.obligation
                 && ack.graph_id == claim.graph
@@ -1264,12 +1387,29 @@ pub(super) fn execute(
     }
 }
 
+/// The journal's current owner, with the copies this process has proven
+/// extinct live and the earlier daemons' obligations that it has proven to
+/// have no producer. Prepares are decided for the three together.
+#[derive(Clone, Copy)]
+struct LiveOwner<'a> {
+    id: Uuid,
+    extinct_copies: &'a LiveExtinctCopies,
+    ended: &'a BTreeSet<Uuid>,
+}
+
 /// A numeric memory vector covers known allocations only. One unknown
 /// producer peak occupies the node's producer slot until it settles; an
-/// actually retained resident row carries no active producer claim.
+/// actually retained resident row carries no active producer claim, and a
+/// processless known role (a direct read) has no native peak, as in the
+/// ledger. Its bytes stay in the aggregate. A copy whose process tree is
+/// proven extinct, live or by restart, owns no live peak either. An obligation
+/// that ended with its daemon, or whose processes a reboot ended, has no
+/// producer at all, whatever it claimed; the ledger counts none for it on the
+/// same proof.
 fn check_memory_claim_combination(
     tx: &Transaction<'_>,
-    incoming: impl IntoIterator<Item = MemoryClaim>,
+    live: LiveOwner<'_>,
+    incoming: impl IntoIterator<Item = (MemoryClaim, ResourceVector)>,
 ) -> Result<(), CustodyError> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let query = if version >= 3 {
@@ -1327,12 +1467,65 @@ fn check_memory_claim_combination(
                 return Err(codec::invalid());
             }
         }
-        include_memory_claim(claim, &mut active, &mut unknown)?;
+        if live.ended.contains(&id) {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if claim == MemoryClaim::UnknownProducerPeak
+            && version >= 7
+            && scratch::bootstrap::extinct_rolling_copy_admission_path(tx, id)?.is_some()
+        {
+            // Preserve the original durable vector and scratch authority.
+            // A positively extinct local graph no longer owns a live peak.
+            continue;
+        }
+        if claim == MemoryClaim::UnknownProducerPeak
+            && live.extinct_copies.contains(id)
+            && live_extinct_copy_row(tx, live.id, id)?
+        {
+            continue;
+        }
+        if !claim.is_processless_known(resources.processes) {
+            include_memory_claim(claim, &mut active, &mut unknown)?;
+        }
     }
-    for claim in incoming {
-        include_memory_claim(claim, &mut active, &mut unknown)?;
+    for (claim, resources) in incoming {
+        if !claim.is_processless_known(resources.processes) {
+            include_memory_claim(claim, &mut active, &mut unknown)?;
+        }
     }
     Ok(())
+}
+
+/// The live extinction fact names an obligation; the row itself must still be
+/// the shape that fact can apply to: this owner's untrialed, unsettled,
+/// one-root rolling copy. Anything else keeps its unknown peak.
+fn live_extinct_copy_row(
+    tx: &Transaction<'_>,
+    owner: Uuid,
+    obligation: Uuid,
+) -> Result<bool, CustodyError> {
+    let row: Option<(Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT resources,manifest_json FROM obligations
+             WHERE obligation_id=?1 AND owner_id=?2 AND trial_group_id IS NULL
+               AND memory_claim='unknown_producer'
+               AND phase IN ('acquisition_possible','sealed','unknown_held')",
+            params![obligation.as_bytes(), owner.as_bytes()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((resources, manifest)) = row else {
+        return Ok(false);
+    };
+    if extinct_rolling_copy_capacity(codec::vector_from_bytes(&resources)?).is_none() {
+        return Ok(false);
+    }
+    Ok(matches!(
+        codec_v2::decode_manifest(&manifest)?,
+        codec_v2::ManifestDocument::V2(manifest)
+            if codec_v2::scratch::bootstrap::rolling_copy_scratch(&manifest).is_some()
+    ))
 }
 
 fn fixed_planning_metadata_manifest(
@@ -1362,7 +1555,7 @@ fn include_memory_claim(
 ) -> Result<(), CustodyError> {
     let conflict = || {
         CustodyError::new(
-            ErrorKind::Conflict,
+            ErrorKind::ProducerBusy,
             "unknown producer peak conflicts with an active producer",
         )
     };
@@ -1392,12 +1585,13 @@ fn include_memory_claim(
 fn prepare(
     tx: &Transaction<'_>,
     journal: Uuid,
-    owner: Uuid,
+    live: LiveOwner<'_>,
     operation: Uuid,
     batch: &PrepareBatch,
     handles: &[ObligationHandle],
     trial: Option<Uuid>,
 ) -> Result<DiskResult, CustodyError> {
+    let owner = live.id;
     if batch.obligations.is_empty()
         || batch.obligations.len() > 6
         || batch.obligations.len() != handles.len()
@@ -1451,7 +1645,11 @@ fn prepare(
     }
     check_memory_claim_combination(
         tx,
-        std::iter::repeat_n(MemoryClaim::default(), batch.obligations.len()),
+        live,
+        batch
+            .obligations
+            .iter()
+            .map(|new| (MemoryClaim::default(), new.resources)),
     )?;
     let sequence = next_sequence(tx)?;
     for (new, h) in batch.obligations.iter().zip(handles) {

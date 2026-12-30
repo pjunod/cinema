@@ -151,6 +151,23 @@ final class PlaybackFileContextTests: XCTestCase {
             XCTAssertThrowsError(try context.path(resource))
         }
     }
+    /// The Dolby Vision active-area timeline is one closed resource on both
+    /// routes; the Shared one takes no query and binds B's session like the
+    /// other assets.
+    func testDvActiveAreaIsOneClosedResourceOnBothRoutes() async throws {
+        XCTAssertEqual(try PlaybackFileContext.local(7).path("dv/active-area.json"), "/api/v1/files/7/dv/active-area.json")
+        Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
+        let context = try await fetch(base)
+        XCTAssertEqual(try context.path("dv/active-area.json"), base + "/dv/active-area.json")
+        let bound = try context.withSession("44444444-4444-4444-8444-444444444444")
+        XCTAssertEqual(try bound.path("dv/active-area.json"), base + "/dv/active-area.json?session=44444444-4444-4444-8444-444444444444")
+        XCTAssertThrowsError(try context.path("dv/active-area.json", query: [URLQueryItem(name: "generation", value: "a")]))
+        for context in [try PlaybackFileContext.local(7), context] {
+            for resource in ["dv/active-area", "dv/0/active-area.json", "dv/active-area.json/x", "dv/../direct", "dv/active_area.json"] {
+                XCTAssertThrowsError(try context.path(resource), resource)
+            }
+        }
+    }
     func testPublishedCaptionReadsKeepOpaqueGrantContextAndRejectWorkPaths() async throws {
         Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
         let context = try await fetch(base)

@@ -396,21 +396,32 @@ impl NodeResourceRuntime {
             .values()
             .cloned()
             .collect();
+        // One job's failure leaves only that job held and charged; every
+        // other recovered job is still reconciled. The first error is
+        // returned for the caller to classify.
+        let mut failed = None;
         for operation in operations {
-            let mut operation = operation.lock().await;
-            if !operation.acknowledged && operation.pending.is_none() {
-                operation.submit(&self.journal, deadline)?;
+            let result: Result<(), RuntimeOpenError> = async {
+                let mut operation = operation.lock().await;
+                if !operation.acknowledged && operation.pending.is_none() {
+                    operation.submit(&self.journal, deadline)?;
+                }
+                operation.resolve(self).await?;
+                if operation.preparation.is_none() {
+                    let (handle, sequence) = operation.handle.as_ref().ok_or_else(unavailable)?;
+                    let preparation = self
+                        .install_recovered_r_preparation(handle.clone(), *sequence)
+                        .map_err(|_| unavailable())?;
+                    operation.preparation = Some(preparation);
+                }
+                Ok(())
             }
-            operation.resolve(self).await?;
-            if operation.preparation.is_none() {
-                let (handle, sequence) = operation.handle.as_ref().ok_or_else(unavailable)?;
-                let preparation = self
-                    .install_recovered_r_preparation(handle.clone(), *sequence)
-                    .map_err(|_| unavailable())?;
-                operation.preparation = Some(preparation);
+            .await;
+            if let Err(error) = result {
+                failed.get_or_insert(error);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Drive native scratch cleanup, exact typed settlement, then the sole
@@ -426,35 +437,46 @@ impl NodeResourceRuntime {
             .values()
             .cloned()
             .collect();
+        // One job's failure leaves only that job held and charged; every
+        // other recovered job is still reconciled. The first error is
+        // returned for the caller to classify.
+        let mut failed = None;
         for operation in operations {
-            let (preparation, id) = {
-                let operation = operation.lock().await;
-                if !operation.acknowledged {
-                    return Err(unavailable());
-                }
-                (
-                    operation
-                        .preparation
-                        .as_ref()
-                        .ok_or_else(unavailable)?
-                        .clone(),
-                    operation.obligation_id,
-                )
-            };
-            let member = self
-                .recovered_r
-                .lock()
-                .map_err(|_| unavailable())?
-                .get(&id)
-                .ok_or_else(unavailable)?
-                .claim()
-                .scratch_member_id()
-                .uuid();
-            self.complete_recovered_r_preparation(&preparation, member, deadline)
-                .await
-                .map_err(|_| unavailable())?;
+            let result: Result<(), RuntimeOpenError> = async {
+                let (preparation, id) = {
+                    let operation = operation.lock().await;
+                    if !operation.acknowledged {
+                        return Err(unavailable());
+                    }
+                    (
+                        operation
+                            .preparation
+                            .as_ref()
+                            .ok_or_else(unavailable)?
+                            .clone(),
+                        operation.obligation_id,
+                    )
+                };
+                let member = self
+                    .recovered_r
+                    .lock()
+                    .map_err(|_| unavailable())?
+                    .get(&id)
+                    .ok_or_else(unavailable)?
+                    .claim()
+                    .scratch_member_id()
+                    .uuid();
+                self.complete_recovered_r_preparation(&preparation, member, deadline)
+                    .await
+                    .map_err(|_| unavailable())?;
+                Ok(())
+            }
+            .await;
+            if let Err(error) = result {
+                failed.get_or_insert(error);
+            }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Call synchronously while the restored R is UnknownHeld and before any

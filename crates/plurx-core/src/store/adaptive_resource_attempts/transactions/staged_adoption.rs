@@ -235,12 +235,19 @@ pub(crate) async fn stage<B: Backend>(
         "UPDATE job_leases SET expires_at_ms={deadline},revision=revision+1,updated_at_ms={now}
          WHERE resource={lease} AND owner_node_id={worker} AND fence={worker_epoch}"
     ));
-    statements.push(format!(
-        "UPDATE media_sessions SET state='active',recipe_json={recipe},response_json={response},
-         media_origin_ms={},lease_expires_at_ms={deadline},updated_at_ms={now}
-         WHERE incarnation_id={successor} AND state='starting'",
-        p.media_origin_ms
-    ));
+    statements.push_bound(
+        "UPDATE media_sessions SET state='active',recipe_json=$1,response_json=$2,
+         media_origin_ms=$3,lease_expires_at_ms=$4,updated_at_ms=$5
+         WHERE incarnation_id=$6 AND state='starting'",
+        vec![
+            p.recipe_json.clone().into(),
+            p.response_json.clone().into(),
+            p.media_origin_ms.into(),
+            deadline.into(),
+            now.into(),
+            p.incarnation_id.clone().into(),
+        ],
+    )?;
     let (columns, values) = if layout == Layout::Principal {
         (
             ",owner_key,principal_kind,share_grant_id,share_viewer_key",

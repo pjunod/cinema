@@ -10,8 +10,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Mapping, Sequence
+
+from validation.crash_evidence import CrashEvidence
 
 
 SCHEMA = 1
@@ -316,11 +319,17 @@ def run_shard(
         completed_records: list[dict[str, object]] = []
         completed_names: set[str] = set()
         last_completion = started_at
-        with log_path.open("w", encoding="utf-8") as log:
+        # SQLite can spill to /var/tmp on the runner's small root filesystem.
+        # Choose private scratch on the job volume before SQLite initializes.
+        with (
+            tempfile.TemporaryDirectory(dir=log_path.parent.resolve(), prefix="store-") as scratch,
+            log_path.open("w", encoding="utf-8") as log,
+        ):
             log.write("command: " + json.dumps(command) + "\n")
+            crashes = CrashEvidence()
             process = subprocess.Popen(
                 command,
-                env=test_environment(),
+                env={**test_environment(), "SQLITE_TMPDIR": scratch},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -359,6 +368,7 @@ def run_shard(
                     completed_names.add(name)
                     last_completion = now
             exit_code = process.wait()
+            crashes.finish({-exit_code} if exit_code < 0 else (), f"Store shard {shard_index}")
 
         receipt["completed"] = completed_records
         receipt["exit_code"] = exit_code

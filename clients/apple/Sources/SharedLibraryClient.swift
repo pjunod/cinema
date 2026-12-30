@@ -14,6 +14,23 @@ private final class SharedLibraryRedirectFence: NSObject, URLSessionTaskDelegate
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
+/// B reads one sharing server for one request at a time and refuses the rest
+/// as busy, so requests that reach the same one take turns, whichever screen
+/// sends them. Different servers do not wait for each other.
+private actor SharedServerTurns {
+    static let shared = SharedServerTurns()
+    private var taken = Set<String>()
+    private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
+    func take(_ server: String) async {
+        if taken.insert(server).inserted { return }
+        await withCheckedContinuation { waiting[server, default: []].append($0) }
+    }
+    func give(_ server: String) {
+        if waiting[server]?.isEmpty == false { waiting[server]?.removeFirst().resume() }
+        else { taken.remove(server) }
+    }
+}
+
 /// All browsing stays on the captured authenticated B origin. References are metadata, not authority.
 struct SharedLibraryClient {
     private let origin: String
@@ -32,9 +49,35 @@ struct SharedLibraryClient {
     }
     func requireCurrent() throws {
         let auth = Session.shared.playbackAuthorization
-        guard auth.origin == origin, auth.token == token, auth.generation == generation else { throw APIError.badURL }
+        guard Session.shared.isSameServer(origin), auth.token == token, auth.generation == generation else { throw APIError.badURL }
     }
+    /// Another device can still be in the way of a server's turn: the refusal
+    /// comes before anything is read or written, so it is asked again.
     private func request(_ path: String, query: [URLQueryItem] = [], enabled: Bool? = nil, post: [String: Any]? = nil) async throws -> Data {
+        let parts = path.split(separator: "/")
+        guard parts.count > 2, path.hasPrefix("shared/imports/") else {
+            return try await send(path, query: query, enabled: enabled, post: post)
+        }
+        let server = origin + "|" + parts[2]
+        await SharedServerTurns.shared.take(server)
+        let result: Result<Data, Error>
+        do {
+            var busy = 0
+            while true {
+                try Task.checkCancellation()
+                do {
+                    result = .success(try await send(path, query: query, enabled: enabled, post: post))
+                    break
+                } catch let error as APIError where error.refusalCode == "sharing_metadata_capacity" && busy < 3 {
+                    busy += 1
+                    try await Task.sleep(for: .seconds(1))
+                }
+            }
+        } catch { result = .failure(error) }
+        await SharedServerTurns.shared.give(server)
+        return try result.get()
+    }
+    private func send(_ path: String, query: [URLQueryItem], enabled: Bool?, post: [String: Any]?) async throws -> Data {
         try requireCurrent()
         var components = URLComponents(string: origin + "/api/v1/" + path)!
         if !query.isEmpty {
@@ -55,7 +98,7 @@ struct SharedLibraryClient {
         }
         let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: transport, refuseRedirects: true)
         try requireCurrent()
-        guard let response = response as? HTTPURLResponse, response.url == url,
+        guard let response = response as? HTTPURLResponse, Session.shared.answered(response.url, for: url),
               data.count <= 4_194_304 else { throw APIError.badURL }
         guard (200...299).contains(response.statusCode) else {
             struct Refusal: Decodable { let code: String; let message: String }
@@ -91,7 +134,9 @@ struct SharedLibraryClient {
                              name: $0.name, sourceName: first.sourceName, kind: $0.kind)
         }
     }
-    func page(_ library: SharedLibraryIdentity, parent: SharedPlaybackReference? = nil, q: String = "", cursor: String? = nil, limit: Int = 60) async throws -> SharedLibraryPage {
+    func page(_ library: SharedLibraryIdentity, parent: SharedPlaybackReference? = nil, q: String = "",
+              sort: SharedLibrarySort? = nil, show: SharedLibraryShow? = nil,
+              cursor: String? = nil, limit: Int = 60) async throws -> SharedLibraryPage {
         try library.validate()
         guard q.utf8.count <= 512, !q.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
               (cursor?.utf8.count ?? 0) <= 4096 else { throw APIError.badURL }
@@ -100,9 +145,13 @@ struct SharedLibraryClient {
         else { path = "shared/imports/\(library.importId)/libraries/\(library.libraryId)/items" }
         guard (1...200).contains(limit) else { throw APIError.badURL }
         var query = [URLQueryItem(name: "q", value: q), URLQueryItem(name: "limit", value: String(limit))]
+        // Older servers refuse unknown fields, so send these only when asked.
+        if let sort { query.append(URLQueryItem(name: "sort", value: sort.rawValue)) }
+        if let show { query.append(URLQueryItem(name: "show", value: show.rawValue)) }
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         var page = try decode(SharedLibraryPage.self, await request(path, query: query))
         try page.validate(in: library); try requireCurrent()
+        try page.bind(.init(library: library, parent: parent, q: q, sort: sort, show: show))
         for index in page.items.indices { try page.items[index].bindArtwork(artworkSubject(page.items[index])) }; return page
     }
     func detail(_ reference: SharedPlaybackReference) async throws -> SharedLibraryDetail {
@@ -135,21 +184,21 @@ struct SharedLibraryClient {
                                             catalogueEpoch: reference.catalogueEpoch, libraryId: reference.libraryId)
         let current = try await detail(reference).item
         guard current.kind == "episode", let season = current.parent else { return nil }
-        let episodes = try await children(of: season, kind: "episode", in: library)
+        let episodes = try await children(of: season, kind: "episode", in: library).map(\.reference)
         guard let at = episodes.firstIndex(of: reference) else { return nil }
         if episodes.indices.contains(at + 1) { return episodes[at + 1] }
         guard let series = try await detail(season).item.parent else { return nil }
-        let seasons = try await children(of: series, kind: "season", in: library)
+        let seasons = try await children(of: series, kind: "season", in: library).map(\.reference)
         guard let index = seasons.firstIndex(of: season), seasons.indices.contains(index + 1) else { return nil }
-        return try await children(of: seasons[index + 1], kind: "episode", in: library).first
+        return try await children(of: seasons[index + 1], kind: "episode", in: library).first?.reference
     }
     /// Every child of one kind, in B's order, at most ten bounded pages.
-    private func children(of parent: SharedPlaybackReference, kind: String, in library: SharedLibraryIdentity) async throws -> [SharedPlaybackReference] {
-        var rows: [SharedPlaybackReference] = [], seen = Set<SharedPlaybackReference>(), cursors = Set<String>()
+    func children(of parent: SharedPlaybackReference, kind: String, in library: SharedLibraryIdentity) async throws -> [SharedLibraryItem] {
+        var rows: [SharedLibraryItem] = [], seen = Set<SharedPlaybackReference>(), cursors = Set<String>()
         var cursor: String?
         for _ in 0..<10 {
             let page = try await self.page(library, parent: parent, cursor: cursor, limit: 200)
-            for item in page.items where item.kind == kind && seen.insert(item.reference).inserted { rows.append(item.reference) }
+            for item in page.items where item.kind == kind && seen.insert(item.reference).inserted { rows.append(item) }
             guard let next = page.nextCursor else { return rows }
             guard cursors.insert(next).inserted else { throw APIError.badURL }
             cursor = next
@@ -207,7 +256,7 @@ final class SharedArtworkSubject {
     }
     func requireCurrent() throws {
         let auth = Session.shared.playbackAuthorization
-        guard auth.origin == origin, auth.token == token, auth.generation == generation else { throw APIError.badURL }
+        guard Session.shared.isSameServer(origin), auth.token == token, auth.generation == generation else { throw APIError.badURL }
     }
     var key: String { [origin, String(generation), reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId].joined(separator: "|") }
     func posterCacheKey(for descriptor: SharedArtworkDescriptor) -> String? {
@@ -226,7 +275,10 @@ final class SharedArtworkSubject {
         try Task.checkCancellation(); try requireCurrent(); try descriptor.validate(reference: reference)
         guard descriptors.contains(descriptor) else { throw APIError.badURL }
         let admission = try SharedArtworkBudget.compressed.acquire(SharedArtworkBudget.assetLimit)
-        guard let url = URL(string: origin + descriptor.url) else { throw APIError.badURL }
+        // The node serving this sign-in now, which may not be the captured one.
+        let serving = Session.shared.playbackAuthorization
+        guard serving.token == token, serving.generation == generation,
+              let url = URL(string: serving.origin + descriptor.url) else { throw APIError.badURL }
         var request = URLRequest(url: url); request.timeoutInterval = 30
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let plan = SharedArtworkRequest(request: request, configuration: configuration, admission: admission, current: { [self] in try requireCurrent() })

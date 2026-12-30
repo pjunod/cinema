@@ -32,7 +32,7 @@ fn references(runtime: &NodeResourceRuntime) -> usize {
 
 #[tokio::test]
 async fn original_worker_join_keeps_reference_until_every_rich_payload_is_destroyed() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let path = root.path().join("source");
     std::fs::write(&path, b"original source").unwrap();
     let runtime = actual_runtime(root.path());
@@ -111,7 +111,7 @@ async fn original_worker_join_keeps_reference_until_every_rich_payload_is_destro
 
 #[tokio::test]
 async fn cancelled_application_waiter_rejoins_same_original_handle() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let path = root.path().join("source");
     std::fs::write(&path, b"original source").unwrap();
     let runtime = actual_runtime(root.path());
@@ -156,7 +156,7 @@ async fn cancelled_application_waiter_rejoins_same_original_handle() {
 
 #[tokio::test]
 async fn original_worker_panic_keeps_unknown_reference_and_forbids_successor() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let path = root.path().join("source");
     std::fs::write(&path, b"original source").unwrap();
     let runtime = actual_runtime(root.path());
@@ -196,7 +196,7 @@ async fn rich_payload_destructor_panic_never_certifies_application_close() {
             panic!("actual payload destructor panic");
         }
     }
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let path = root.path().join("source");
     std::fs::write(&path, b"original source").unwrap();
     let runtime = actual_runtime(root.path());
@@ -225,7 +225,7 @@ async fn rich_payload_destructor_panic_never_certifies_application_close() {
 fn executor_shutdown_destroys_original_payload_without_application_mutex_deadlock() {
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::spawn(move || {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_tempdir().unwrap();
         let path = root.path().join("source");
         std::fs::write(&path, b"original source").unwrap();
         let runtime = actual_runtime(root.path());

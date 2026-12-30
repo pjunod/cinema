@@ -24,6 +24,22 @@ import tv.plurx.app.data.VideoEntry
  * one veto over the server's automatic pick.
  */
 class SubtitlePolicyTest {
+    @Test
+    fun audioRouteRecomputesSubtitleCarriageAndPreservesSelection() {
+        val direct = PlaybackMediaRecipe(PlaybackQuality.Original, "direct", audioIndex = 2,
+            subtitleIndex = 7, subtitleDelivery = SubtitleDelivery.Plan, audioOffsetMs = 0)
+        fun route(mode: String, track: SubTrack, range: String = "sdr") =
+            direct.forAudioRoute(mode, false, true, track, SubtitleReadiness.OnDemand, true, range)
+        val native = requireNotNull(route("remux", srt(7)))
+        assertEquals(PlaybackMediaTransport.HlsCopy, native.desiredTransport)
+        assertEquals(SubtitleDelivery.NativeSession, native.subtitleDelivery)
+        assertEquals(direct.audioIndex, native.audioIndex)
+        assertEquals(direct.subtitleIndex, native.subtitleIndex)
+        assertEquals(SubtitleDelivery.Burn, route("remux", ass(7))?.subtitleDelivery)
+        assertNull(route("remux", ass(7), "hdr10"))
+        assertEquals(PlaybackMediaTransport.HlsTranscode, route("transcode", srt(7))?.desiredTransport)
+    }
+
     private val decisionCaps = DeviceCaps(
         v = 2,
         client = ClientInfo("android", "53", "test device"),

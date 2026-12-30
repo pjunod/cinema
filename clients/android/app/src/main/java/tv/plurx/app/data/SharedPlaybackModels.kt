@@ -61,6 +61,14 @@ internal data class SharedDecisionPresentation(
      * field that answers "is this Dolby Vision".
      */
     val delivered_dolby_vision_profile: Int? = null,
+    /**
+     * Whether the HDR10+ per-picture metadata survives this delivery, beside
+     * [delivered_dynamic_range] the way [delivered_dolby_vision_profile] sits
+     * beside `"dolby_vision"`: `"hdr10"` is the grade, this says whether it is
+     * HDR10 or HDR10+. `"copied"` · `"carried"` · `"generated"` · `"not_carried"`;
+     * see [tv.plurx.app.data.Decision.delivered_hdr10plus].
+     */
+    val delivered_hdr10plus: String? = null,
 )
 
 /** Retains every server wire field; never decoded through the numeric Local Decision. */

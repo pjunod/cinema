@@ -21,6 +21,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
 import unittest
 import urllib.parse
 import urllib.request
@@ -31,7 +33,15 @@ VERSION = 1
 MAX_BYTES = 4 * 1024 * 1024
 MAX_TESTS = 20000
 MAX_PAGES = 20
+MAX_REQUESTS = 200
+# One GET may be sent three times, which takes at most 48 s against a silent
+# forge. One API client may also spend only six retries in all, which add under
+# two minutes; qualification.py has no client and makes three GETs per binding.
+GET_TIMEOUT = 15
+GET_ATTEMPTS = 3
+MAX_RETRIES = 6
 SUITES = {"validation": "tests/validation", "operations": "tests/operations"}
+REVIEWED_SKIPS = Path(__file__).resolve().parents[1] / "tests/ci-image-skips.toml"
 JOB_PREFIX = "Python unit receipts"
 MAX_TEST_SOURCE = 1024 * 1024
 MAX_SOURCE_CACHE_BYTES = 32 * 1024 * 1024
@@ -116,6 +126,39 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ReceiptError("Receipt API redirect refused")
 
 
+def transient(error):
+    """Whether a GET got no usable answer, so that asking again may get one.
+
+    An HTTP status is an answer, and so is a refused certificate or redirect.
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return False
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, (TimeoutError, ConnectionError, http.client.IncompleteRead))
+
+
+def read_get(opener, url, headers, limit, may_retry=lambda: True):
+    """Read at most `limit` bytes of one GET, retrying only transient failures."""
+    for attempt in range(1, GET_ATTEMPTS + 1):
+        # A proxy handler rewrites the Request it is given, so never reuse one.
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(request, timeout=GET_TIMEOUT) as response:
+                data = response.read(limit)
+                missing = getattr(response, "length", None)
+            if missing and len(data) < limit:
+                # A sized read returns a cut Content-Length body without raising.
+                raise http.client.IncompleteRead(data, missing)
+            return data
+        except (OSError, http.client.HTTPException) as error:
+            if attempt == GET_ATTEMPTS or not transient(error) or not may_retry():
+                raise
+            # Path only: a query, a reason or a header may carry a secret.
+            print(f"{type(error).__name__} at {urllib.parse.urlsplit(url).path}; "
+                  f"asking again ({attempt + 1} of {GET_ATTEMPTS})", file=sys.stderr)
+        time.sleep(attempt)
+
+
 class API:
     def __init__(self, root, repository, token):
         parsed = urllib.parse.urlsplit(root)
@@ -131,23 +174,29 @@ class API:
         self.token = token
         self.opener = urllib.request.build_opener(NoRedirect())
         self.requests = 0
+        self.retries = 0
+
+    def may_retry(self):
+        """Spend one retry, which is also one request of the budget."""
+        if self.retries >= MAX_RETRIES or self.requests >= MAX_REQUESTS:
+            return False
+        self.retries += 1
+        self.requests += 1
+        return True
 
     def bytes(self, path, query=None):
         self.requests += 1
-        require(self.requests <= 200, "Receipt request budget exhausted")
-        require((path == "" or path.startswith("/")) and ".." not in path
-                and len(path) <= 1024 and re.fullmatch(r"[A-Za-z0-9_./-]*", path),
+        require(self.requests <= MAX_REQUESTS, "Receipt request budget exhausted")
+        require((path == "" or path.startswith("/"))
+                and ".." not in urllib.parse.unquote(path) and len(path) <= 1024
+                and re.fullmatch(r"(?:[A-Za-z0-9_./-]|%[0-9A-F]{2})*", path),
                 "Unsafe API path")
         url = self.root + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
-        request = urllib.request.Request(url, headers={
-            "Authorization": "token " + self.token,
-            "Accept": "application/json",
-        })
+        headers = {"Authorization": "token " + self.token, "Accept": "application/json"}
         try:
-            with self.opener.open(request, timeout=15) as response:
-                data = response.read(MAX_BYTES + 1)
+            data = read_get(self.opener, url, headers, MAX_BYTES + 1, self.may_retry)
         except urllib.error.HTTPError as error:
             # Never include URL query, response body, headers, reason or token.
             raise ReceiptHTTPError(error.code, "/repos/" + self.repository + path) from None
@@ -163,7 +212,29 @@ class API:
     def get(self, path, query=None):
         return bounded_json(self.bytes(path, query))
 
+    def forgejo_run_jobs(self, path, run_id):
+        # Forgejo returns the complete job array for this endpoint. Page and
+        # limit are ignored, so paging can reject or duplicate valid jobs.
+        jobs = self.get(path)
+        require(isinstance(jobs, list) and len(jobs) <= MAX_PAGES * 50,
+                "Invalid Forgejo run jobs inventory")
+        ids, scopes = set(), set()
+        for job in jobs:
+            require(isinstance(job, dict), "Invalid Forgejo run job")
+            job_id = positive(job.get("id"))
+            require(positive(job.get("run_id")) == run_id and job_id not in ids,
+                    "Foreign or duplicate Forgejo run job")
+            ids.add(job_id)
+            scopes.add((positive(job.get("repo_id")), positive(job.get("owner_id"))))
+        require(len(scopes) <= 1, "Mixed repository in Forgejo run jobs inventory")
+        return jobs
+
     def pages(self, path, query=None, field=None):
+        if "/api/v1/repos/" in self.root:
+            match = re.fullmatch(r"/actions/runs/([1-9][0-9]*)/jobs", path)
+            if match:
+                require(not query and field is None, "Forgejo run jobs require an unfiltered array")
+                return self.forgejo_run_jobs(path, int(match[1]))
         if ('/api/v1/repos/' in self.root
                 and re.fullmatch(r'/issues/[1-9][0-9]*/comments', path)):
             require(field is None, 'Issue comments require an unwrapped list')
@@ -182,6 +253,18 @@ class API:
         raise ReceiptError("Evidence pagination limit reached")
 
 
+def branch_tip(api, branch):
+    """The live commit of one branch, or None when the forge has no such branch."""
+    try:
+        row = api.get("/branches/" + urllib.parse.quote(branch, safe=""))
+    except ReceiptHTTPError as error:
+        if error.status == 404:
+            return None
+        raise
+    require(row["name"] == branch, "Forge answered for another branch")
+    return sha(row["commit"]["id"])
+
+
 def artifact_json(data):
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         members = archive.infolist()
@@ -197,7 +280,9 @@ def identity(api, branch, commit):
     require(branch and not branch.startswith("/") and "\n" not in branch,
             "Invalid dispatched branch")
     candidates = []
-    for pull in api.pages("/pulls", {"state": "open"}):
+    # Ask for this branch only: the forge renders a full page of open PRs in
+    # 10-15 s, past the request timeout. Every field is still checked below.
+    for pull in api.pages("/pulls", {"state": "open", "head": branch}):
         head, base = pull["head"], pull["base"]
         if (head["ref"] == branch and head["repo"]["id"] == repo_id
                 and head["sha"] == commit and base["repo"]["id"] == repo_id
@@ -766,6 +851,32 @@ def discover(suite_name):
     return tests
 
 
+def reviewed_skips():
+    """The `suite:test` skips the CI image is meant to produce, each with a
+    reviewed reason. scripts/ci-image-probe fails an entry that does not skip."""
+    names = {source: name for name, source in SUITES.items()}
+    rows = tomllib.loads(REVIEWED_SKIPS.read_text(encoding="utf-8")).get("skip", [])
+    return {names[row["suite"]] + ":" + row["test"] for row in rows}
+
+
+def failed_units(suite_name, result):
+    """The `suite:test` IDs that made a result fail, subtests under their test."""
+    broken = [test for test, _ in result.failures + result.errors] + result.unexpectedSuccesses
+    return {suite_name + ":" + (test.test_case if isinstance(test, unittest.case._SubTest) else test).id()
+            for test in broken}
+
+
+def print_failed_units(failed, shown=5):
+    """Name the failed tests on the step's last line.
+
+    The suites run one after the other and print thousands of lines, so a
+    failure in the first is otherwise followed by the second one's `OK`.
+    """
+    names = sorted(failed)
+    more = f" and {len(names) - shown} more" if len(names) > shown else ""
+    print(f"Python units failed: {len(names)}: " + ", ".join(names[:shown]) + more, flush=True)
+
+
 class RecordingResult(unittest.TextTestResult):
     def __init__(self, *args, journal, path, suite, known_ids, success_checks=None, **kwargs):
         super().__init__(*args, **kwargs)
@@ -834,14 +945,20 @@ def execute(journal, path, suites=None):
             # A positive body is persisted immediately, including in a run
             # that later fails. Recheck the dependency before writing it.
             operations_success_checks[isolated_case.id()] = lambda: dependencies.verify_staged(runtime)
-    failed = False
+    # Production only stages NumPy to run its control, so there a skip fails.
+    allowed_skips = reviewed_skips()
+    if isolated_case is not None:
+        allowed_skips.discard("operations:" + isolated_case.id())
+    failed = set()
     for suite_name in SUITES:
         tests = inventories[suite_name]
+        skipped = set()
         require(tests, "Empty unit suite")
         ids = [test.id() for test in tests]
         require(len(ids) == len(set(ids)), "Duplicate discovered test IDs")
         pending = [test for test in tests if suite_name + ":" + test.id() not in journal["passes"]]
-        print(f"{suite_name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}")
+        print(f"{suite_name}: discovered={len(tests)}, historical-passes={len(tests)-len(pending)}, pending={len(pending)}",
+              flush=True)  # a killed job keeps it
         if pending:
             if isolated_case is not None and suite_name == "operations":
                 pending = [isolated_case if test.id() == isolated_case.id() else test for test in pending]
@@ -850,11 +967,24 @@ def execute(journal, path, suites=None):
                                 known_ids=set(ids),
                                 success_checks=operations_success_checks if suite_name == "operations" else None))
             result = runner.run(unittest.TestSuite(pending))
-            failed |= not result.wasSuccessful() or bool(result.skipped) or bool(result.expectedFailures)
-        require(all(suite_name + ":" + test_id in journal["passes"] for test_id in ids)
+            # A skip is never journaled as a pass, so the next run tries it again.
+            for test, reason in result.skipped:
+                test_key = suite_name + ":" + test.id()
+                if test_key in allowed_skips:
+                    skipped.add(test_key)
+                    print(f"reviewed skip: {test_key} ({reason})")
+                else:
+                    failed.add(test_key)
+                    print(f"skipped without review, so this run fails: {test_key} ({reason})")
+            failed |= failed_units(suite_name, result)
+            failed |= {suite_name + ":" + test.id() for test, _ in result.expectedFailures}
+        require(all(suite_name + ":" + test_id in journal["passes"]
+                    or suite_name + ":" + test_id in skipped for test_id in ids)
                 or failed, "Unknown unit outcome")
     journal["complete"] = True
     atomic_json(path, journal)
+    if failed:
+        print_failed_units(failed)
     return 1 if failed else 0
 
 

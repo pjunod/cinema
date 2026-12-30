@@ -5,7 +5,7 @@
 §6.2) · fleet results pending · **Feeds:** Paul's ruling R2 (the house
 tone-map operator, and what a node does when its only fast graph is a driver
 curve) · **Code:** `crates/plurxd/src/pipeprobe/census.rs`,
-`crates/plurxd/src/pipeprobe/signal.rs`
+`crates/plurxd-media/src/pipeprobe/signal.rs`
 
 ## What it answers
 
@@ -20,6 +20,11 @@ in front of the person deciding.
 It changes nothing. Selection, the boot gate and its fixture, and every
 production filter string on every node stay as they are; the argv goldens do
 not move.
+
+*Since 2026-12-19* the boot probe also runs a neutral check on every GPU
+candidate ([TONE-MAP-NEUTRAL-GATE.md](TONE-MAP-NEUTRAL-GATE.md)), so a
+graph that is visibly darker than the CPU chain is no longer selected. The
+census still measures the differences that check allows.
 
 ## What it measures
 

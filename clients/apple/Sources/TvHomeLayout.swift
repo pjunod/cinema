@@ -37,7 +37,7 @@ enum TvHomeLayoutPolicy {
     }
 
     @MainActor
-    static func playbackContext(_ detail: ItemDetail) -> PlayContext? {
+    static func playbackContext(_ detail: ItemDetail, fromStart: Bool = false) -> PlayContext? {
         let item = detail.item
         guard item.isMovieOrEpisode || item.kind == "video" else { return nil }
         let position = item.watch?.positionMs ?? 0
@@ -45,7 +45,7 @@ enum TvHomeLayoutPolicy {
         let duration = file.durationMs ?? item.runtimeMs ?? 0
         return PlayContext(
             itemId: item.id, fileId: file.id,
-            startMs: AppModel.resumableStartMs(positionMs: position, durationMs: duration),
+            startMs: fromStart ? 0 : AppModel.resumableStartMs(positionMs: position, durationMs: duration),
             durationMs: duration, title: item.title, subtitle: item.showTitle,
             year: item.year, airDate: item.airDate, overview: item.overview
         )
@@ -54,9 +54,29 @@ enum TvHomeLayoutPolicy {
 
 @MainActor
 final class HomeFeaturePresentation: ObservableObject {
+    struct PlayRequest {
+        let itemID: Int
+        let capabilities: CapabilitySnapshot?
+        var fromStart = false
+    }
+
     @Published var play: PlayContext?
-    @Published var requestedItemID: Int?
+    @Published private(set) var request: PlayRequest?
     @Published var error: String?
+
+    var requestedItemID: Int? { request?.itemID }
+
+    func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?) {
+        requestPlay(itemID, capabilities: capabilities, fromStart: false)
+    }
+
+    func requestPlay(_ itemID: Int, capabilities: CapabilitySnapshot?, fromStart: Bool) {
+        // A shared title plays from its own page (`requestPlayback(_:)`).
+        guard itemID > 0, !startsPlayback else { return }
+        request = PlayRequest(itemID: itemID, capabilities: capabilities, fromStart: fromStart)
+    }
+
+    func finishRequest() { request = nil }
 
     /// Play has begun: its detail fetch is in flight or the player is up.
     /// Home preparation keys on this, so it is cancelled before the HLS create.
@@ -79,6 +99,15 @@ struct TvTheaterHero: View {
         #endif
     }
     private var item: Item { feature.item }
+
+    private func playFeature() {
+        #if os(tvOS)
+        // Sample the visible output before the player cover changes the route.
+        presentation.requestPlay(item.id, capabilities: Caps.snapshot(displayPeak: model.hdrDisplayPeak))
+        #else
+        presentation.requestPlay(item.id, capabilities: nil)
+        #endif
+    }
     private var resumeMs: Int {
         AppModel.resumableStartMs(
             positionMs: item.watch?.positionMs ?? 0, durationMs: item.runtimeMs ?? 0
@@ -143,7 +172,7 @@ struct TvTheaterHero: View {
             .padding(.top, 12)
         }
         .frame(maxWidth: 900, alignment: .leading)
-        .padding(.horizontal, screenHPad)
+        .pageMargin()
         .padding(.vertical, 36)
         .frame(maxWidth: .infinity, minHeight: standardTheater ? 540 : 360, alignment: .leading)
         .background {
@@ -169,6 +198,8 @@ struct TvTheaterHero: View {
             }
             .accessibilityHidden(true)
         }
+        // This layout's feature is drawn on black in every appearance.
+        .marqueeDarkGround(standardTheater)
         .tvNavigationFocusSection()
     }
 
@@ -178,9 +209,9 @@ struct TvTheaterHero: View {
             PrimaryButton(
                 title: resumeMs > 0 ? "▶  Resume · \(formatTime(resumeMs))" : "▶  Play",
                 busy: presentation.requestedItemID != nil
-            ) { presentation.requestedItemID = item.id }
+            ) { playFeature() }
             .accessibilityIdentifier("theater-play")
-            .remoteControl("home-feature:play", label: resumeMs > 0 ? "Resume" : "Play") { presentation.requestedItemID = item.id }
+            .remoteControl("home-feature:play", label: resumeMs > 0 ? "Resume" : "Play") { playFeature() }
             NavigationLink(value: Route.item(item.id)) { Text("Details") }
                 .buttonStyle(TVReadableButtonStyle(prominent: false))
                 .accessibilityIdentifier("theater-details")
@@ -192,7 +223,7 @@ struct TvTheaterHero: View {
     }
 
     @ViewBuilder private var meridianActionButtons: some View {
-                Button { presentation.requestedItemID = item.id } label: {
+                Button { playFeature() } label: {
                     HStack {
                         if presentation.requestedItemID != nil { ProgressView() }
                         Label(resumeMs > 0 ? "Resume · \(formatTime(resumeMs))" : "Play", systemImage: "play.fill")
@@ -208,7 +239,7 @@ struct TvTheaterHero: View {
                 .buttonStyle(.plain)
                 #endif
                 .accessibilityIdentifier("theater-play")
-                .remoteControl("home-feature:play", label: resumeMs > 0 ? "Resume" : "Play") { presentation.requestedItemID = item.id }
+                .remoteControl("home-feature:play", label: resumeMs > 0 ? "Resume" : "Play") { playFeature() }
                 Button("Details") { navigation.navigate(to: .item(item.id)) }
                 .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: .item(item.id)) }
                 #if os(tvOS)

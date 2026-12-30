@@ -160,12 +160,15 @@ class PlayerInputFenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.fence.web_allowed_lines(path, ["nothing();"])
 
-    def test_activity_tab_adapter_does_not_exempt_other_handlers(self):
+    def test_activity_has_no_keyboard_exemption(self):
+        # The rebuilt Activity tabs are plain buttons with no key handler of
+        # their own, so the page has no allowlisted region: any key handler
+        # added to it is a fence failure.
         relative = Path("crates/plurxd/src/web/pages/activity.js")
         lines = (ROOT / relative).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(self.fence.web_allowed_lines(relative, lines), set())
         lines.append('window.addEventListener("keydown", event => event.key);')
-        allowed = self.fence.web_allowed_lines(relative, lines)
-        failures = self.fence.scan_lines(relative, lines, allowed)
+        failures = self.fence.scan_lines(relative, lines, set())
         self.assertEqual(len(failures), 2)
         self.assertTrue(all(f":{len(lines)}:" in failure for failure in failures))
 

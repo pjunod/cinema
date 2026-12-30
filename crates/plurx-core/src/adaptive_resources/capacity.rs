@@ -1,5 +1,7 @@
-//! Independent known/unknown ceilings. Missing RAM evidence must not erase
-//! measured CPU or handle limits, and zero expansion needs no invented limit.
+//! Independent known/unknown ceilings. A ceiling that is not set is the
+//! machine's (see `resource_limits`); Unknown means it could not be read.
+//! Unreadable RAM must not erase measured CPU or handle limits, and zero
+//! expansion needs no invented limit.
 use super::{AdmissionRefusal, ResourceDimension, ResourceVector};
 use crate::process::observation::{Metric, UnknownReason};
 
@@ -50,8 +52,70 @@ impl From<Metric<ResourceVector>> for ResourceCapacity {
     }
 }
 impl ResourceCapacity {
-    /// Unknown RAM permits only the explicit serialized-cold producer policy.
-    /// Its numeric memory remains a bounded component, never a fictitious peak.
+    /// Each node-measured dimension that is Unknown, with its reason, for
+    /// diagnostics. Hardware and tuner slots are counted by their devices'
+    /// own owners, not measured here, so they are not listed.
+    pub fn unknown_measured(&self) -> Vec<(ResourceDimension, UnknownReason)> {
+        [
+            (ResourceDimension::Cpu, self.cpu_ns_per_second),
+            (ResourceDimension::Memory, self.memory_bytes),
+            (ResourceDimension::Handles, self.handles),
+            (ResourceDimension::Processes, self.processes),
+            (ResourceDimension::KernelTasks, self.kernel_tasks),
+            (ResourceDimension::Scratch, self.scratch_bytes),
+        ]
+        .into_iter()
+        .filter_map(|(dimension, metric)| match metric {
+            Metric::Unknown(reason) => Some((dimension, reason)),
+            Metric::Known(_) => None,
+        })
+        .collect()
+    }
+
+    /// Whether a reservation adding `expansion` passes this capacity's
+    /// evidence rule: the ledger's own check with nothing yet held, so an
+    /// Unknown ceiling refuses only where the reservation adds to it.
+    /// Occupancy is not judged here.
+    #[must_use]
+    pub fn admits_by_evidence(self, expansion: ResourceVector, serialized_cold: bool) -> bool {
+        self.check(ResourceVector::default(), expansion, serialized_cold)
+            .is_ok()
+    }
+
+    /// The capacity half of the ledger's admission rule against `used`,
+    /// the occupancy a snapshot reported: whether adding `expansion` keeps
+    /// every known ceiling and has evidence for every dimension it adds to.
+    /// Memory is judged with the most permissive (serialized) claim, so a
+    /// refusal here is a refusal under every memory claim. Epoch, claim
+    /// serialization and the ledger's other rules are not judged here.
+    pub fn admits_occupied(
+        self,
+        used: ResourceVector,
+        expansion: ResourceVector,
+    ) -> Result<(), AdmissionRefusal> {
+        let total = used
+            .checked_add(expansion)
+            .ok_or(AdmissionRefusal::ArithmeticOverflow)?;
+        self.check(total, expansion, true)
+    }
+
+    /// [`Self::unknown_measured`] as one log field, `memory=Inaccessible, …`,
+    /// or `none`.
+    pub fn describe_unknown(&self) -> String {
+        let unknown = self.unknown_measured();
+        if unknown.is_empty() {
+            return "none".into();
+        }
+        unknown
+            .iter()
+            .map(|(dimension, reason)| format!("{dimension:?}={reason:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Unreadable RAM permits only the explicit serialized-cold producer
+    /// policy. Its numeric memory remains a bounded component, never a
+    /// fictitious peak. (An uncapped node is not this case: it publishes RAM.)
     /// Kernel task headroom independently checks the known minimum process roots;
     /// unknown producer task peaks are serialized in the ledger, which also sums
     /// known contained task ceilings against this headroom.

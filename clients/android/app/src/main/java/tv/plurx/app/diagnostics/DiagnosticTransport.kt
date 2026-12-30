@@ -23,7 +23,8 @@ internal class DiagnosticTransport(private val app: Context, private val namespa
     companion object {
         private val client = OkHttpClient.Builder().callTimeout(10, TimeUnit.SECONDS).connectTimeout(5, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS)
             .followRedirects(false).followSslRedirects(false).cookieJar(CookieJar.NO_COOKIES).cache(null)
-            .dispatcher(Dispatcher().apply { maxRequests = 4; maxRequestsPerHost = 4 }).build()
+            .dispatcher(Dispatcher().apply { maxRequests = 4; maxRequestsPerHost = 4 })
+            .addInterceptor(tv.plurx.app.data.ClusterNodeInterceptor(attaches = false)).build()
         fun origin(text: String, development: Boolean = false): String {
             val uri = URI(text); require(uri.userInfo == null && uri.rawQuery == null && uri.rawFragment == null && (uri.path.isEmpty() || uri.path == "/"))
             require(uri.scheme == "https" || development && uri.scheme == "http" && uri.host in setOf("localhost","127.0.0.1","[::1]","::1"))

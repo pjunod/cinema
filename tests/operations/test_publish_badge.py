@@ -197,6 +197,42 @@ class PublishBadgeCase(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 publish()
 
+            subprocess.run(
+                ["git", "-C", source, "remote", "set-url", "origin", remote], check=True,
+            )
+            env.update(GITHUB_EVENT_NAME="workflow_dispatch", COVERAGE_MAIN_RUN_ID="32")
+            main_event = {"ref": "refs/heads/main", "inputs": {
+                "measure_coverage": "true", "coverage_main_sha": head,
+            }}
+            run.update(prettyref="main", event_payload=json.dumps(main_event))
+            gate["name"] = coverage_publication.MAIN_GATE_JOB
+            history.add((head, current))
+            history.add((landing, head))
+            tips["commit"]["id"] = current
+
+            main_event["inputs"]["coverage_main_sha"] = base
+            run["event_payload"] = json.dumps(main_event)
+            with self.assertRaisesRegex(coverage_publication.receipts.ReceiptError, "dispatch does not match"):
+                publish()
+            self.assertEqual(git("rev-parse", "badges"), latest)
+            main_event["inputs"]["coverage_main_sha"] = head
+            run["event_payload"] = json.dumps(main_event)
+
+            gate["status"] = "failure"
+            with self.assertRaises(coverage_publication.receipts.ReceiptError):
+                publish()
+            self.assertEqual(git("rev-parse", "badges"), latest)
+            gate["status"] = "success"
+            publish(7123)
+            post_merge = git("rev-parse", "badges")
+            saved = json.loads(git("show", "badges:coverage-receipt.json"))
+            self.assertEqual((saved["source_kind"], saved["run_id"]), ("post-merge", 32))
+            self.assertEqual(saved["landing_commit"], head)
+            self.assertEqual(saved["source_commit"], head)
+            self.assertIn("71.2% · 2026-10-28 UTC · main bbbbbbbb", git("show", "badges:coverage.svg"))
+            publish(6912)
+            self.assertEqual(git("rev-parse", "badges"), post_merge)
+
     def test_publishes_renderable_svg_json_and_preview_alias(self):
         with tempfile.TemporaryDirectory() as temporary:
             temporary_path = Path(temporary)

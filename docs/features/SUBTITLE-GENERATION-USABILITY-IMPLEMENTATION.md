@@ -550,7 +550,7 @@ or disconnected-module test substitutes for the integrated daemon.
 
 Leaf ownership in the combined T3/T4 integration is explicit: the packaging
 session owns `subtitle_models/artifacts.rs` and `subtitle_transcription.rs`;
-the UI session owns `subtitle_models/config.rs` and `subtitle_models/api.rs`;
+the UI session owns `subtitle_models/config.rs` and `http/subtitle_models.rs` (the routes, formerly `subtitle_models/api.rs`);
 the build lead owns manager orchestration, state/routes, signed observations,
 queue admission, `JobFence`, process launcher integration and integration tests.
 The Maintenance graduation additionally reserves `web/pages/settings-panels.js`,

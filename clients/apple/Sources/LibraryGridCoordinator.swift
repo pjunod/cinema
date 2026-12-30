@@ -25,6 +25,9 @@ final class LibraryGridCoordinator: ObservableObject {
     @Published private var filter: WatchFilter = .all
     @Published private var query = ""
     private var pager: LibraryMerge?
+    /// Watched state changed on screen since this walk began. The pager still
+    /// holds each title as its page delivered it.
+    private var changed: [Int: Item] = [:]
     private var fetchTask: Task<Void, Never>?
     private var driveTask: Task<Void, Never>?
     private var requestedThrough = 0
@@ -116,6 +119,15 @@ final class LibraryGridCoordinator: ObservableObject {
                 self.groups = grouped
             }
         }
+    }
+
+    /// A title was marked watched or unwatched: update its card in place, and
+    /// let an active watched filter decide whether it still belongs.
+    func apply(_ item: Item) {
+        changed[item.id] = item
+        guard items.contains(where: { $0.id == item.id }) else { return }
+        items = items.applyingReaderState(of: item)
+        filterNow()
     }
 
     func stop() {
@@ -212,7 +224,7 @@ final class LibraryGridCoordinator: ObservableObject {
                     // previous full-walk path until those servers are upgraded.
                     try await legacy(sort) { page in
                         guard generation == pageGeneration, !Task.isCancelled else { return }
-                        items = page
+                        items = changed.values.reduce(page) { $0.applyingReaderState(of: $1) }
                         filterNow()
                         loadedCount = page.count
                         total = page.count
@@ -225,7 +237,7 @@ final class LibraryGridCoordinator: ObservableObject {
                 // A returning grid must not temporarily lose its distant
                 // bookmark when only the first replacement page has arrived.
                 if !preservingItemsDuringRefresh || current.complete || (!rowsEnabled && current.decided.count >= preservedItemCount) {
-                    items = current.decided
+                    items = changed.values.reduce(current.decided) { $0.applyingReaderState(of: $1) }
                     filterNow()
                     preservingItemsDuringRefresh = false
                 }
@@ -259,6 +271,7 @@ final class LibraryGridCoordinator: ObservableObject {
         }
         self.sort = sort
         pager = LibraryMerge(libraryIds: libraryIds, sort: sort)
+        changed = [:]
         // A refresh preserves the prior content until the new first page lands.
         let generation = pageGeneration
         await fetchUntil(40)

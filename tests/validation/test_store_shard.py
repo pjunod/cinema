@@ -4,6 +4,7 @@ import copy
 import json
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 
 from validation.store_shard import (
@@ -24,7 +25,7 @@ class StoreShardCase(unittest.TestCase):
             "GITHUB_REPOSITORY": "pjunod/plurx",
             "GITHUB_SHA": "a" * 40,
             "GITHUB_WORKFLOW_REF": (
-                "pjunod/plurx/.github/workflows/ci.yml@refs/pull/1/merge"
+                "pjunod/plurx/.forgejo/workflows/ci.yml@refs/pull/1/merge"
             ),
             "GITHUB_RUN_ID": "123",
             "GITHUB_RUN_ATTEMPT": "2",
@@ -67,6 +68,9 @@ class StoreShardCase(unittest.TestCase):
             "import os\n"
             "with COUNTER.with_suffix('.stack').open('a', encoding='utf-8') as target:\n"
             "    target.write(os.environ.get('RUST_MIN_STACK', '') + '\\n')\n"
+            "scratch = Path(os.environ.get('SQLITE_TMPDIR', '.'))\n"
+            "with COUNTER.with_suffix('.scratch').open('a', encoding='utf-8') as target:\n"
+            "    target.write(json.dumps([str(scratch), scratch.is_dir()]) + '\\n')\n"
             "print(f'running {len(selected)} tests')\n"
             "for name in selected:\n"
             "    outcome = 'ignored' if name in IGNORED else 'ok'\n"
@@ -135,6 +139,21 @@ class StoreShardCase(unittest.TestCase):
                     assigned,
                 )
 
+    def test_shards_give_sqlite_private_job_storage_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            _receipts, counter = self.successful_receipts(root)
+            records = counter.with_suffix(".scratch").read_text(encoding="utf-8")
+            paths = []
+            for line in records.splitlines():
+                name, existed = json.loads(line)
+                path = Path(name)
+                self.assertTrue(existed)
+                self.assertEqual(path.parent, root)
+                self.assertFalse(path.exists())
+                paths.append(path)
+            self.assertEqual(len(set(paths)), 2)
+
     def test_the_store_binary_runs_its_test_threads_on_8_mib_stacks(self):
         # A debug build overflows libtest's 2 MiB default in the replicated
         # migration loop and aborts the whole shard; `make cluster-store-check`
@@ -154,6 +173,14 @@ class StoreShardCase(unittest.TestCase):
         )
         makefile = (Path(__file__).resolve().parents[2] / "Makefile").read_text(encoding="utf-8")
         self.assertIn(f"RUST_MIN_STACK={TEST_THREAD_STACK_BYTES} $(CARGO) test", makefile)
+
+    def test_a_hand_typed_cargo_test_gets_the_ci_test_stack(self):
+        # Without it a debug daemon-crate test overflows Rust's 2 MiB default and
+        # aborts its binary. A plain string, not `force`: the archive builds'
+        # larger compiler stack must still win.
+        root = Path(__file__).resolve().parents[2]
+        config = tomllib.loads((root / ".cargo/config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(config["env"]["RUST_MIN_STACK"], str(TEST_THREAD_STACK_BYTES))
 
     def test_validator_rejects_wrong_tree_binary_overlap_and_missing_completion(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -13,13 +13,12 @@ async function saveAnalysisSettings(btn){
   try{
     cacheSettings(await api("/settings",{method:"PUT",body:{
       vod_index_mins:Number(document.getElementById("an-every").value),
-      vod_index_cluster_cache:document.getElementById("an-enabled").checked,
       analysis_max_attempts:Number(document.getElementById("an-attempts").value),
       analysis_lease_secs:Number(document.getElementById("an-lease").value),
       analysis_backoff_base_secs:Number(document.getElementById("an-backoff-base").value),
       analysis_backoff_max_secs:Number(document.getElementById("an-backoff-max").value),
     }}));
-    const snapshot=await api("/analysis/summary");
+    const snapshot=await SETTINGS_ENDPOINTS.analysis();
     SETTINGS_DATA.analysis=snapshot; SETTINGS_LOADED.add("analysis");
     if(settingsCurrent(PAGE_RENDER_GENERATION,"analysis")) renderSettings();
     toast("Analysis settings saved");
@@ -67,15 +66,6 @@ async function saveLiveHlsRecovery(btn){
     cacheSettings(await api("/settings",{method:"PUT",body:{
       vod_live_recovery:document.getElementById("dvlr").checked}}));
     toast("Live HLS recovery setting saved"); if(btn) setCardSaved(btn);
-  }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
-}
-async function saveWindowsCompatibility(btn){
-  const err=document.getElementById("winerr"); err.textContent="";
-  if(btn) btn.disabled=true;
-  try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      dolby_vision_convert:document.getElementById("dvwin").checked}}));
-    toast("Windows compatibility setting saved"); if(btn) setCardSaved(btn);
   }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
 }
 // The DVR fields go on their own, never mixed with the Live TV tuple: that
@@ -140,6 +130,18 @@ async function saveChapterThumbnails(btn){
     toast("Chapter thumbnail setting saved"); if(btn) setCardSaved(btn);
     const card=document.getElementById("chthumbcard");
     if(card) card.outerHTML=chapterThumbnailsCard(saved,DEVELOPER_READINESS);
+  }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
+}
+async function saveScrubPreviews(btn){
+  const err=document.getElementById("scrubpreverr"); err.textContent="";
+  if(btn) btn.disabled=true;
+  try{
+    const saved=await api("/settings",{method:"PUT",body:{
+      scrub_previews:(/** @type {HTMLInputElement} */ (document.getElementById("scrubprev"))).checked}});
+    cacheSettings(saved);
+    toast("Seek bar preview setting saved"); if(btn) setCardSaved(btn);
+    const card=document.getElementById("scrubprevcard");
+    if(card) card.outerHTML=scrubPreviewsCard(saved,DEVELOPER_READINESS);
   }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
 }
 async function saveAutomaticDecoderRecovery(btn){
@@ -302,6 +304,24 @@ function chapterThumbnailsCard(s,readiness){
       </div></details>
       <div class="err" id="chthumberr" role="alert"></div>
       ${setCardFoot("saveChapterThumbnails")}`,{id:"chthumbcard"});
+}
+// Seek bar previews (docs/server/SCRUB-PREVIEWS.md). A permanent choice: the
+// pictures cost disk and idle decoding, and an operator may not want either.
+function scrubPreviewsCard(s,readiness){
+  const enabled=s.scrub_previews!==false;
+  const state=enabled
+    ? `<span class="pill" style="color:var(--good);border-color:var(--good)">enabled</span>`
+    : `<span class="pill">disabled</span>`;
+  return setCard(`${cardHead("Show pictures on the seek bar","While nobody is watching, make small pictures of each video so players can show where a scrub will land.",state)}
+      ${togRow("scrubprev",`Make seek bar previews`,`Works through the library newest first, and starts with a video someone has opened.`,enabled)}
+      <div class="hint">Playback always comes first: the work stops when anyone starts watching. The pictures use at most a tenth of the playback cache. Off makes no more and players show the time alone; pictures already made come back when this is turned on again.</div>
+      <details class="setdetails" open><summary>What it needs</summary><div class="setdetails-body">
+      ${devReq(readiness,"scrub_previews","scrub_previews_colour","ffmpeg can show HDR in ordinary colours","HDR and Dolby Vision pictures are tone-mapped so they look right on the seek bar. A video this ffmpeg cannot map gets no pictures.")}
+      ${devReq(readiness,"scrub_previews","scrub_previews_work","What this server has made","Finished and unfinished videos, the space they use, and what is being made now.")}
+      <p class="devcheck-note">Advisory only: no result disables the switch or overrides your saved choice.</p>
+      </div></details>
+      <div class="err" id="scrubpreverr" role="alert"></div>
+      ${setCardFoot("saveScrubPreviews")}`,{id:"scrubprevcard"});
 }
 // Automatic decode recovery.
 //
@@ -782,7 +802,7 @@ function outputPreparationCard(settings,readiness){
     <label class="tog" for="vod-output-preparation"><span>What a VOD start may queue<small>Off queues nothing. Copy queues remux preparation. Copy and encoded also queues a whole-title background encode. Turning a kind off cancels its queued jobs within a minute.</small></span><select id="vod-output-preparation">${opt("off","Off")}${opt("copy","Copy")}${opt("copy_and_encoded","Copy and encoded")}</select></label>
     <details class="setdetails"><summary>Details</summary><div class="setdetails-body">
     ${devReq(readiness,"output_preparation","output_budget","A retained-output budget","Preparations publish into the retained registry, bounded by the cache budget (unset is 50 GB).")}
-    ${devReq(readiness,"output_preparation","output_jobs","Queued and running preparation","Every job is in Settings → Jobs, filtered by kind, with a Cancel.")}
+    ${devReq(readiness,"output_preparation","output_jobs","Queued and running preparation","Every job is in Activity › Work, filtered by group, with a Cancel.")}
     ${devReq(readiness,"output_preparation","output_node_idle","This node's background encoder is idle","A claimed preparation yields to foreground and offline work.")}
     ${devReq(readiness,"output_preparation","output_stop","What Stop in Activity does","Stop cancels the preparation running on the node that answers; the next play of the title may queue it again.")}
     </div></details>

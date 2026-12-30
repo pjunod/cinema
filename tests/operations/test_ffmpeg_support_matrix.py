@@ -215,9 +215,11 @@ class MacOSXcodeInstallationTests(unittest.TestCase):
                             + 'cp "' + str(template) + '" "' + str(prefix / "bin/xcodes") + '"\n')
             brew.chmod(0o755)
             harness = (
-                "import importlib.machinery; from pathlib import Path; from unittest import mock; "
-                "m = importlib.machinery.SourceFileLoader('media', "
-                + repr(str(ROOT / "scripts/build-macos-source-media")) + ").load_module(); "
+                "import importlib.machinery, importlib.util, sys; from pathlib import Path; from unittest import mock; "
+                "loader = importlib.machinery.SourceFileLoader('media', "
+                + repr(str(ROOT / "scripts/build-macos-source-media")) + "); "
+                "m = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader)); "
+                "sys.modules[m.__name__] = m; loader.exec_module(m); "
                 "m.BREW_PREFIXES = [Path(" + repr(str(prefix)) + ")]; "
                 "m.recipe = lambda name: mock.Mock(ensure_homebrew=lambda: " + repr(str(brew)) + "); "
                 "m.install_xcode()")
@@ -371,8 +373,22 @@ class MediaSupportMatrixTests(unittest.TestCase):
     def test_matrix_binds_current_jellyfin_source_and_every_plurx_patch(self):
         matrix = json.loads((ROOT / "scripts/ffmpeg-support-matrix.json").read_text())
         media = load("build-macos-video-ffmpeg")
-        self.assertEqual(matrix["source_commit"], media.COMMIT)
-        self.assertEqual(matrix["source_sha256"], media.SOURCE_SHA256)
+        linux = load("prepare-linux-dolby-ffmpeg")
+        sdk = load("prepare-linux-dolby-sdk")
+        for builder in (media, linux):
+            self.assertEqual(builder.TAG, "v" + matrix["required_package"])
+            self.assertEqual(builder.COMMIT, matrix["source_commit"])
+            self.assertEqual(builder.SOURCE_SHA256, matrix["source_sha256"])
+        self.assertEqual(sdk.SOURCE_SHA, linux.SOURCE_SHA256)
+        self.assertEqual(sdk.SOURCE_COMMIT, linux.COMMIT)
+        docker = (ROOT / "docker/Dockerfile.media-runtime").read_text()
+        self.assertIn(f'ARG JELLYFIN_FFMPEG_VERSION={matrix["required_package"]}-bookworm', docker)
+        self.assertIn(f"amd64) jellyfin_sha={sdk.OFFICIAL_SHA}", docker)
+        probe = (ROOT / "scripts/build-static-ffprobe").read_text()
+        self.assertIn(f'source_tag={matrix["required_package"]}\n', probe)
+        self.assertIn(f"source_sha256={linux.SOURCE_SHA256}", probe)
+        pi = json.loads((ROOT / "deploy/pi-runtime-assets/manifest.json").read_text())
+        self.assertEqual(pi["jellyfin"]["revision"], linux.COMMIT)
         self.assertEqual(matrix["macos_patches"], {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
                          for path in (ROOT / "scripts/macos-video-ffmpeg-patches").glob("*.patch")})
         rows = {row["id"]: row for row in matrix["rows"]}
@@ -442,6 +458,13 @@ class SourceMediaPackageTests(unittest.TestCase):
 
     def test_package_missing_current_patch_is_rejected(self):
         self.manifest["compiled_source"]["local_patches"].pop("0005-match-metal-hable-reference-white.patch")
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "current Plurx FFmpeg patches"):
+            self.runtime.validate_media_package(self.package, "arm64")
+
+    def test_package_without_dolby_scene_peak_repair_is_rejected(self):
+        patch = "0008-recover-unusable-dolby-scene-peaks.patch"
+        self.manifest["compiled_source"]["local_patches"].pop(patch)
         self.write_manifest()
         with self.assertRaisesRegex(ValueError, "current Plurx FFmpeg patches"):
             self.runtime.validate_media_package(self.package, "arm64")

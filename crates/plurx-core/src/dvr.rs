@@ -75,6 +75,12 @@ pub(crate) const DVR_PURGE_CATALOG: [&str; 4] = [
     "UPDATE dvr_recordings SET item_id=NULL, file_id=NULL WHERE id=$1 AND state='deleted'",
 ];
 
+/// Match the default page's predicate verbatim so SQLite can use the partial
+/// index there while retaining its existing plans for states, cutoffs and history.
+pub(crate) const DVR_RECORDING_AIRING_INDEX: &str =
+    "CREATE INDEX dvr_recordings_airing_page ON dvr_recordings(airing_start DESC, id) WHERE (state <> 'deleted') = 1";
+pub(crate) const DVR_DEFAULT_RECORDING_PAGE_STATE: &str = "(state <> 'deleted') = 1";
+
 /// Durable DVR entities, shared verbatim by both Store backends.
 ///
 /// Every clock and random value is supplied by the application: `unixepoch()`

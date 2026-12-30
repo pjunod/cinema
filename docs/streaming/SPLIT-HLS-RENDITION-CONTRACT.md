@@ -62,8 +62,11 @@ that breaks one is refused, and the session serves muxed.
    `STABLE-RENDITION-ID` is `a{source audio index}` and unique. This is a
    client contract: the web player switches in place by it
    (`P/web/player/audio-sync.js`).
-4. **Names and languages.** NAME is unique within the group. It is the title,
-   else the language, else `Track N`; a collision appends ` (N)`. LANGUAGE goes
+4. **Names and languages.** NAME is unique within the group. It reads
+   language, then the track title when it adds something, then the
+   rendition's own codec and channel layout, joined by ` · `
+   ("English · Commentary · AAC 2.0"); with none of those known it is
+   `Track N`, and a collision appends ` (N)`. LANGUAGE goes
    through the subtitle normaliser (`language_tag`), so audio and subtitles
    agree.
 5. **Bandwidth.** BANDWIDTH is the video peak plus the largest audio peak, or
@@ -72,7 +75,9 @@ that breaks one is refused, and the session serves muxed.
 6. **Codecs and channels.** CODECS is the video codec followed by the distinct
    audio codecs, and it and CHANNELS come from the verified inits. Only AAC
    init facts exist today, so a non-AAC audio rendition is refused, and S3 adds
-   AC-3 and E-AC-3 facts. Native keeps its `hvc1.`→`hev1.` and `dvh1.`→`dvhe.`
+   AC-3 and E-AC-3 facts. A copied E-AC-3 JOC rendition writes
+   `CHANNELS="{complexity}/JOC"` from its `dec3` complexity index instead of
+   the bed channel count (Apple HLS Authoring Specification). Native keeps its `hvc1.`→`hev1.` and `dvh1.`→`dvhe.`
    rewrites, pinned in the table test.
 7. **VIDEO-RANGE.** An absent VIDEO-RANGE means SDR, so the range is always
    written from a proved fact:
@@ -193,9 +198,44 @@ claim. A bounded source packet scan proves copy for supported 48 kHz AAC-LC,
 AC-3 and E-AC-3. The proof reads at most 64 MiB of packet census output
 per track in two seconds and retains up to 64 MiB of packet evidence for
 the whole group. The AAC path handles tracks outside the proven copy
-envelope. The plans cut on the nearest audio packet boundary to each
+envelope, with one exception for a fresh start: when muxed delivery would
+copy the selected soundtrack, or a proven same-program sibling in its place,
+and the split cannot prove a copy of the selected soundtrack, the
+split is refused and the muxed copy serves the title. Until that copy's audio
+evidence is prepared, the refusal is `vod_index_pending`: it queues the
+preparation, and that play takes the rolling recovery, which sends the same
+copied soundtrack. A title with several soundtracks whose muxed delivery is
+AAC with at most two channels stays split, because its AAC encode keeps the
+codec and layout and the viewer keeps in-place switching. The plans cut on the nearest audio packet boundary to each
 video boundary. The legacy continuous encoder
 keeps its fixed AAC grid.
+
+The split preference does not cost a client audio the split cannot carry.
+For a fresh indexed video copy, placement and the owner keep the muxed
+presentation when the selected track has a qualified lossless encode or
+object render. The independent renditions would lose that delivery on their
+AAC fallback. This costs in-place soundtrack switching for that play.
+Previously issued split layouts retain their soundtrack identities.
+
+Indexed split serves only AVC video and has no DTS rendition. A
+split-capable client therefore keeps the qualified muxed copy of the soundtrack selected at create: TrueHD or DTS
+on HEVC titles, DTS on AVC ones, on both the prepared and the rolling muxed
+copy. A title started on another soundtrack is still split, and switching to
+DTS inside that session plays an encoded rendition. A client that admits the prepared TrueHD
+rendition offers both for an AVC title: the owner issues the split when that
+rendition is ready. Until then it queues the preparation and serves the muxed
+TrueHD copy, so that play has no in-place soundtrack switching.
+
+A Dolby Vision source delivered as its HDR10 base layer keeps its split only
+where a picture upgrade can follow, because the in-place upgrade rides on the
+rolling split ([audio plan](AUDIO-TRANSPORT-PARITY-PLAN.md) 3.1). That needs
+Dolby Vision HDR processing switched on, a source the processing supports,
+and a client that plays its output (`hvc1` in fMP4 over HLS) and reports its
+audio output route. These are the upgrade's own admission rules, asked before the audio carrier is chosen.
+Anywhere else the muxed copy serves the soundtrack as above. The choice is
+made at create; changing the setting applies to the next start. An explicit
+`split_audio=false`, which the Linux player sends for a title with one
+soundtrack, still takes the muxed copy.
 
 The owner opens the entire child group privately. It verifies each child
 init, reserves AAC capacity and checks the master before attaching a

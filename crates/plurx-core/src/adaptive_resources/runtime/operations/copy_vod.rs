@@ -11,15 +11,26 @@ use crate::adaptive_resources::runtime::copy_vod::{
     CopyCleanupCustody, CopyCleanupHoldDiagnostic, CopyCleanupHoldReason, CopyCloseClaim,
     CopyPipeCommand,
 };
+use crate::adaptive_resources::runtime::operations::bootstrap::RollingSegmentSlot;
 use std::process::Stdio;
 #[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/stage_fixture.rs"]
 mod stage_fixture;
 #[cfg(all(test, feature = "fixtures"))]
 pub(in crate::adaptive_resources::runtime) use stage_fixture::CopyStartFixtureStage;
+#[cfg(all(
+    test,
+    feature = "fixtures",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "copy_vod/container_restart_tests.rs"]
+mod container_restart_tests;
 #[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/physical_tests.rs"]
 mod physical_tests;
+#[cfg(all(test, feature = "fixtures"))]
+#[path = "copy_vod/restart_tests.rs"]
+mod restart_tests;
 #[cfg(all(test, feature = "fixtures"))]
 #[path = "copy_vod/runtime_tests.rs"]
 mod runtime_tests;
@@ -30,9 +41,20 @@ pub(super) struct CopyLaunch {
     pub(super) acquisition_id: Uuid,
     pub(super) source_members: [Uuid; 2],
     pub(super) command: CopyPipeCommand,
+    pub(super) native_plan: Option<super::super::finite_native::FiniteNativePlan>,
+    pub(super) native_factory: Option<super::super::finite_native::NativeFactoryRef>,
+    pub(super) native_arm_prior_sequence: Option<i64>,
     pub(super) work: Option<CopyWork>,
     pub(super) entered: bool,
     pub(super) root_observed_committed: bool,
+    /// The uncontained root's command carries the no-new-process filter and
+    /// its own process group (`process::no_fork_root`). Set only where the
+    /// hook is registered; read once by the named root spawn.
+    pub(super) root_process_creation_denied: bool,
+    /// Fixture: launch the uncontained root without the filter, as on a
+    /// kernel that lacks seccomp errno filters.
+    #[cfg(test)]
+    pub(super) withhold_no_fork_filter: bool,
     pub(super) task: Option<GraphCopyTask>,
     pub(super) task_observation: Uuid,
     pub(super) settlement_operation_id: Uuid,
@@ -56,6 +78,48 @@ pub(super) struct CopyLaunch {
     // parser join. Its structural bytes are charged before R.
     pub(super) closing: bool,
     pub(super) progress: Arc<tokio::sync::Notify>,
+}
+
+impl CopyLaunch {
+    /// Check the original graph proof against whether launch setup entered.
+    /// An entered attempt requires the named native Arm and a checked
+    /// preclone setup close before it can be treated as no process root.
+    pub(super) fn accepts_never_root_proof(
+        &self,
+        proof: &FiniteVodNeverRootClosure,
+        root_armed: bool,
+    ) -> bool {
+        proof.native_setup_closed() == self.entered
+            && (!self.entered || (self.native_plan.is_some() && root_armed))
+    }
+}
+
+/// Whether a joined uncontained rolling copy's process tree is extinct live,
+/// so its role may spend only the extinct-copy charge. The caller already
+/// holds the matched original `CopyProcessClosure` (root waited with exit
+/// status and job, parser joined, both pipes closed) and every closed source
+/// fact. On top of that this requires:
+///
+/// - kernel-denied process creation: the root was launched with the
+///   `process::no_fork_root` seccomp filter, so it never had a descendant
+///   (`no_fork_group` is recorded only then);
+/// - an entered terminal, completed or not. A killed root qualifies: it could
+///   have no descendants, so its wait is the whole tree's. `NeverEntered`
+///   keeps full R (its closure is a different, never-entered shape);
+/// - the root's own process group observed empty (ESRCH) after the wait;
+/// - no cleanup hold.
+///
+/// Restart's projection of the same charge rests on a different proof (the
+/// PID-namespace `RollingCopyReadersExtinctV1`); this is not that proof.
+fn joined_copy_extinct(
+    terminal: CopyTaskTerminal,
+    no_fork_group: Option<u32>,
+    held: bool,
+    group_absent: impl FnOnce(u32) -> bool,
+) -> bool {
+    matches!(terminal, CopyTaskTerminal::Entered(_))
+        && !held
+        && no_fork_group.is_some_and(group_absent)
 }
 
 impl NodeResourceRuntime {
@@ -200,6 +264,34 @@ impl NodeResourceRuntime {
         waiter.wait(deadline).await.map_err(Into::into)
     }
 
+    /// Read the original root's exit status, if it has one, for actor
+    /// classification only. The original join still waits for and settles it.
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources::runtime) async fn peek_copy_root_exit(
+        &self,
+        owner: &OwnedPreparation,
+        index: usize,
+    ) -> Result<Option<std::process::ExitStatus>, OperationError> {
+        self.validate_preparation(owner)?;
+        let bundle = owner.state.lock().await;
+        let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+        let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
+        if role.refunded || !copy.entered {
+            return Err(OperationError::State);
+        }
+        let root = role
+            .roots
+            .get(&copy.root_member)
+            .copied()
+            .ok_or(OperationError::State)?;
+        role.graph
+            .as_ref()
+            .ok_or(OperationError::State)?
+            .peek_root_exit(root)
+            .await
+            .map_err(Into::into)
+    }
+
     pub(in crate::adaptive_resources::runtime) async fn validate_copy_sources(
         &self,
         owner: &OwnedPreparation,
@@ -236,6 +328,7 @@ impl NodeResourceRuntime {
         acquisition_id: Uuid,
         source_members: [Uuid; 2],
         command: CopyPipeCommand,
+        native_plan: Option<super::super::finite_native::FiniteNativePlan>,
         work: Option<CopyWork>,
         app_state: Arc<crate::adaptive_resources::runtime::finite_lifetime::FiniteAppState>,
         cleanup_custody: Arc<CopyCleanupCustody>,
@@ -271,9 +364,15 @@ impl NodeResourceRuntime {
             acquisition_id,
             source_members,
             command,
+            native_plan,
+            native_factory: None,
+            native_arm_prior_sequence: None,
             work,
             entered: false,
             root_observed_committed: false,
+            root_process_creation_denied: false,
+            #[cfg(test)]
+            withhold_no_fork_filter: false,
             task: None,
             task_observation: Uuid::new_v4(),
             settlement_operation_id: Uuid::new_v4(),
@@ -298,6 +397,28 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
+    /// Wait for the operation that made `copy_segment_slot_ready` answer
+    /// `Busy`, settling it when its client has gone: nobody else would, and
+    /// the producer would sit behind it until its progress deadline. False
+    /// means this asset's slot is not what holds the producer.
+    pub(in crate::adaptive_resources::runtime) async fn settle_copy_segment_slot(
+        &self,
+        owner: &OwnedPreparation,
+        index: usize,
+        member: Uuid,
+        deadline: Instant,
+    ) -> Result<bool, OperationError> {
+        self.validate_preparation(owner)?;
+        let bundle = owner.state.lock().await;
+        let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+        let Some(progress) = super::bootstrap::io_slot_held(role, member) else {
+            return Ok(false);
+        };
+        self.wait_for_io_slot(bundle, index, member, progress, deadline)
+            .await?;
+        Ok(true)
+    }
+
     /// Read-only candidate check. The durable queue repeats its checks under
     /// this same bundle lock; this predicate never grants native entry.
     pub(in crate::adaptive_resources::runtime) async fn copy_segment_slot_ready(
@@ -306,7 +427,7 @@ impl NodeResourceRuntime {
         index: usize,
         member: Uuid,
         bytes: u64,
-    ) -> Result<bool, OperationError> {
+    ) -> Result<RollingSegmentSlot, OperationError> {
         self.validate_preparation(owner)?;
         let bundle = owner.state.lock().await;
         let role = bundle.roles.get(index).ok_or(OperationError::State)?;
@@ -327,39 +448,22 @@ impl NodeResourceRuntime {
             return Err(OperationError::State);
         }
         if role.transition.is_some() {
-            return Ok(false);
+            return Ok(RollingSegmentSlot::Busy);
         }
-        let ready = role
+        let slot = role
             .bootstrap
             .get(&member)
             .ok_or(OperationError::State)?
             .rolling_segment_slot_ready(bytes)?;
-        #[cfg(all(test, feature = "fixtures"))]
-        let full_file_window = role.typed_members.as_ref().is_some_and(|plans| {
-            plans.iter().any(|plan| match plan {
-                v2::MemberPlan::ScratchAssetsV3 { slot, plan }
-                    if slot.member_id.uuid() == member =>
-                {
-                    role.bootstrap
-                        .get(&member)
-                        .and_then(|b| b.fold())
-                        .is_some_and(|fold| {
-                            fold.state().asset.totals.resident_file_objects
-                                >= plan.limits.resident_file_objects
-                        })
-                }
-                _ => false,
-            })
-        });
         drop(bundle);
         #[cfg(all(test, feature = "fixtures"))]
-        if !ready && full_file_window {
+        if slot == RollingSegmentSlot::WindowFull {
             // The original sink registered progress.notified BEFORE this
             // actual fold preflight. No fabricated window counter or task.
             self.fixture_copy_stage(CopyStartFixtureStage::OutputWindowFull)
                 .await;
         }
-        Ok(ready)
+        Ok(slot)
     }
 
     pub(in crate::adaptive_resources::runtime) fn mark_copy_admission_failed(
@@ -471,6 +575,32 @@ impl NodeResourceRuntime {
 
     /// Start only after durable source observations. This is the sole path
     /// that moves original inherited descriptors into the selected child.
+    pub(in crate::adaptive_resources::runtime) async fn prepare_copy_native_factory(
+        self: &Arc<Self>,
+        owner: &OwnedPreparation,
+        index: usize,
+        deadline: Instant,
+    ) -> Result<(), OperationError> {
+        self.validate_preparation(owner)?;
+        let mut bundle = owner.state.lock().await;
+        let role = bundle.roles.get(index).ok_or(OperationError::State)?;
+        let copy = role.copy_vod.as_ref().ok_or(OperationError::State)?;
+        if copy.native_plan.is_none() || copy.native_factory.is_some() {
+            return Ok(());
+        }
+        self.eligible(&bundle)?;
+        let original = self
+            .prepare_native_factory(deadline, role.continuous_entry_deadline.as_ref())
+            .await?;
+        original.verify_finite_limits()?;
+        bundle.roles[index]
+            .copy_vod
+            .as_mut()
+            .ok_or(OperationError::State)?
+            .native_factory = Some(original);
+        Ok(())
+    }
+
     pub(in crate::adaptive_resources::runtime) async fn start_copy_vod(
         &self,
         owner: &OwnedPreparation,
@@ -596,6 +726,31 @@ impl NodeResourceRuntime {
                 &descriptors,
                 None,
             );
+            // An uncontained root has no namespace to prove its descendants
+            // gone, so it gets none: its last caller hook denies process
+            // creation in the kernel. A contained root is spawned by its
+            // native factory and never runs this command.
+            let copy = role.copy_vod.as_mut().ok_or(OperationError::State)?;
+            #[cfg(test)]
+            let withheld = copy.withhold_no_fork_filter;
+            #[cfg(not(test))]
+            let withheld = false;
+            copy.root_process_creation_denied = copy.native_plan.is_none()
+                && !withheld
+                && crate::process::no_fork_root::deny_process_creation(&mut command);
+            // Native entry checks kernel task capacity against an observation
+            // at most FRESH_FOR old. Source opens, ELF hashing and scratch
+            // bootstrap can outlast that since preparation, so refresh here
+            // exactly as start_finite_vod does.
+            if role
+                .copy_vod
+                .as_ref()
+                .ok_or(OperationError::State)?
+                .native_plan
+                .is_some()
+            {
+                self.refresh_admission_capacity(deadline).await?;
+            }
             let root = self
                 .launch_root_role(
                     bundle_id,
@@ -605,7 +760,7 @@ impl NodeResourceRuntime {
                     crate::process::ChildWork::realtime("rolling copy"),
                     deadline,
                     Some(acquisition_id),
-                    None,
+                    Some(&descriptors),
                 )
                 .await?;
             // Only launch_root_role's known original Enrich acknowledgment
@@ -1118,10 +1273,28 @@ impl NodeResourceRuntime {
             set_copy_hold(copy, CopyCleanupHoldReason::TerminalIdentityMismatch);
             return Err(error);
         }
-        copy.terminal = Some(terminal);
         if copy.retryable_hold == Some(CopyCleanupHoldReason::FailedParserKill) {
             copy.retryable_hold = None;
         }
+        // Admission now spends only the extinct-copy charge when the copy's
+        // process tree is gone by construction, not by a bare root wait; the
+        // journal row keeps full R until settlement. See `joined_copy_extinct`.
+        // Both books admit the next producer, so both must stop counting this
+        // one: the journal learns first, or it could refuse what the ledger
+        // has already admitted.
+        if joined_copy_extinct(
+            terminal,
+            closure.no_fork_group(),
+            copy.permanent_hold.is_some() || copy.retryable_hold.is_some(),
+            crate::process::no_fork_root::process_group_absent,
+        ) {
+            if let Some(handle) = role.handle.as_ref() {
+                if self.journal.record_live_extinct_copy(handle) {
+                    self.ledger.demote_extinct_copy(role.binding);
+                }
+            }
+        }
+        copy.terminal = Some(terminal);
         Ok(terminal)
     }
 

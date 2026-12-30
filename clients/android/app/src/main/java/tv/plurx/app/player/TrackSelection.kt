@@ -104,6 +104,9 @@ internal fun preplayQueryParams(tracks: PreplayTracks): Map<String, String> = bu
  *
  * [encode] is `Uri.encode` in the app and a plain identity in tests; the caps
  * are the only values that can contain characters needing escaping.
+ *
+ * [streamId] is this open's own `stream=` id: the server keys the remux's
+ * `/stream/{id}/status` and its description to it.
  */
 internal fun progressiveRemuxUri(
     plannedUrl: String,
@@ -112,6 +115,7 @@ internal fun progressiveRemuxUri(
     audioOffsetMs: Long,
     caps: Map<String, String>,
     encode: (String) -> String,
+    streamId: String? = null,
 ): String {
     val base = if (audioIndex != null) withoutAudioQueryParam(plannedUrl) else plannedUrl
     val out = StringBuilder(base)
@@ -120,6 +124,7 @@ internal fun progressiveRemuxUri(
     audioIndex?.let { out.append("&audio=").append(it) }
     if (audioOffsetMs != 0L) out.append("&audio_offset_ms=").append(audioOffsetMs)
     caps.forEach { (key, value) -> out.append('&').append(key).append('=').append(encode(value)) }
+    streamId?.let { out.append("&stream=").append(encode(it)) }
     return out.toString()
 }
 

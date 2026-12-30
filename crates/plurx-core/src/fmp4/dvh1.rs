@@ -1,6 +1,7 @@
 //! Repair dvh1 decoder declarations proven by the opening access unit.
 //! FFmpeg 8 omits the array completeness flags and can pass through a
-//! stale depth declaration. The complete authored tuple must agree both ways.
+//! stale depth declaration. The parameter sets in force at the opening picture
+//! must agree both ways with the ones the header configures.
 use super::*;
 
 fn is_dvh1(bytes: &[u8], location: &HvcCLocation) -> bool {
@@ -18,6 +19,13 @@ fn canonical(nals: impl IntoIterator<Item = Vec<u8>>) -> Vec<Vec<u8>> {
     nals
 }
 
+/// The parameter sets in force at this access unit: the ones it defines, or
+/// the header's own when it defines none.
+///
+/// A source whose sets are only in its header plays from that header, so the
+/// header is the whole definition and not missing evidence. FFmpeg still
+/// writes `array_completeness=0` for it. Recording the header's tuple lets a
+/// later access unit that defines anything else be refused as a change.
 pub(super) fn capture(
     init: &Init,
     sample: &[u8],
@@ -31,7 +39,8 @@ pub(super) fn capture(
     if !is_dvh1(&init.bytes, &location) {
         return Ok(Vec::new());
     }
-    let (present, complete) = hvcc_nal_arrays(&init.bytes[location.payload.clone()])?;
+    let record = &init.bytes[location.payload.clone()];
+    let (present, complete) = hvcc_nal_arrays(record)?;
     if complete || !(32..=34).all(|kind| present.contains(&kind)) {
         return Ok(Vec::new());
     }
@@ -41,6 +50,13 @@ pub(super) fn capture(
             nals.push(framed[usize::from(length_size)..].to_vec());
         }
     })?;
+    if nals.is_empty() {
+        nals.extend(
+            hvcc_parameter_set_nals(record)?
+                .into_iter()
+                .map(<[u8]>::to_vec),
+        );
+    }
     // Keep partial and conflicting tuples: the repair refuses them, and an
     // index must distinguish a contradiction from a later absent repetition.
     Ok(canonical(nals))

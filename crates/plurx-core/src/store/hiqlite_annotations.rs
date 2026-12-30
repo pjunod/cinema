@@ -7,6 +7,7 @@ use hiqlite::Row;
 use super::hiqlite::{database_error, validate_sql, HiqliteAuthStore};
 use super::AnnotationStore;
 use crate::annotations::{ItemList, ItemListFlags, ItemRatings, ListedItem, Rating, RatingSource};
+use crate::domain::Item;
 use crate::error::StoreError;
 
 struct FetchRow {
@@ -115,51 +116,65 @@ impl AnnotationStore for HiqliteAuthStore {
 
     async fn put_item_ratings(
         &self,
-        item_id: i64,
+        item: &Item,
         ratings: &ItemRatings,
-    ) -> Result<(), StoreError> {
-        let delete = "DELETE FROM library_annotations_ratings WHERE item_id = $1";
-        let insert =
-            "INSERT INTO library_annotations_ratings(item_id, source, value, scale, votes) \
-                      SELECT $1, $2, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1)";
-        let fetch = "INSERT INTO library_annotations_rating_fetches(item_id, fetched_at_ms, omdb_consulted) \
-                     SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
-                     ON CONFLICT(item_id) DO UPDATE SET fetched_at_ms = excluded.fetched_at_ms, \
-                     omdb_consulted = excluded.omdb_consulted";
+    ) -> Result<bool, StoreError> {
+        let delete = "DELETE FROM library_annotations_ratings WHERE item_id = $1
+            AND EXISTS (SELECT 1 FROM items WHERE id = $1 AND kind = $2
+                AND tmdb_id IS $3 AND imdb_id IS $4)";
+        let insert = "INSERT INTO library_annotations_ratings(item_id, source, value, scale, votes)
+            SELECT $1, $2, $3, $4, $5 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1
+                AND kind = $6 AND tmdb_id IS $7 AND imdb_id IS $8)";
+        let fetch =
+            "INSERT INTO library_annotations_rating_fetches(item_id, fetched_at_ms, omdb_consulted)
+            SELECT $1, $2, $3 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1
+                AND kind = $4 AND tmdb_id IS $5 AND imdb_id IS $6)
+            ON CONFLICT(item_id) DO UPDATE SET fetched_at_ms = excluded.fetched_at_ms,
+            omdb_consulted = excluded.omdb_consulted";
         for sql in [delete, insert, fetch] {
             validate_sql(sql)?;
         }
-        let mut statements: Vec<(String, hiqlite::Params)> =
-            vec![(delete.to_owned(), params!(item_id))];
+        let kind = item.kind.as_str();
+        let imdb_id = item.imdb_id.as_deref();
+        let mut statements = vec![(
+            delete.to_owned(),
+            params!(item.id, kind, item.tmdb_id, imdb_id),
+        )];
         for rating in &ratings.ratings {
             statements.push((
                 insert.to_owned(),
                 params!(
-                    item_id,
+                    item.id,
                     rating.source.as_str(),
                     rating.value,
                     i64::from(rating.scale),
-                    rating.votes
+                    rating.votes,
+                    kind,
+                    item.tmdb_id,
+                    imdb_id
                 ),
             ));
         }
         statements.push((
             fetch.to_owned(),
             params!(
-                item_id,
+                item.id,
                 ratings.fetched_at_ms,
-                i64::from(ratings.omdb_consulted)
+                i64::from(ratings.omdb_consulted),
+                kind,
+                item.tmdb_id,
+                imdb_id
             ),
         ));
-        for result in self
+        let results = self
             .client()
             .txn("put_item_ratings", statements)
             .await
             .map_err(database_error)?
-        {
-            result.map_err(database_error)?;
-        }
-        Ok(())
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        Ok(results.last().copied() == Some(1))
     }
 
     async fn set_item_listed(

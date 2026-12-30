@@ -263,7 +263,7 @@ function catalogChrome(active, inner){
    <div class="px-shell" id="pxshell" data-layout-shell>
      <aside class="px-side">
        <div class="px-head">
-         <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a></div>
+         <div class="px-brand"><a href="#/" class="logo">${APP_NAME}</a>${nodeLabelHtml()}</div>
          ${headerSearchHtml()}
        </div>
        <div class="px-scroll" id="pxnav">
@@ -574,14 +574,7 @@ function catalogItemBody(p){
   // never dropped — an item with a kind still says so on the page.
   const chips=[];
   if(it.recorded_at){ chips.push(`<span>${esc(fmtDate(it.recorded_at))}</span>`); }
-  if(it.kind==='show'){
-    const ys=(d.children||[]).map(c=>airYear(c.air_date)).filter(Boolean);
-    if(it.year) ys.push(it.year);
-    const y0=airYear(it.air_date); if(y0) ys.push(y0);
-    if(ys.length){ const lo=Math.min(...ys), hi=Math.max(...ys); chips.push(`<span>${lo}${hi>lo?'–'+hi:''}</span>`); }
-  } else if(it.kind==='season'){
-    const y=it.year||airYear(it.air_date); if(y) chips.push(`<span>${y}</span>`);
-  } else if(it.year){ chips.push(`<span>${it.year}</span>`); }
+  { const span=itemSpanText(p); if(span) chips.push(`<span>${esc(span)}</span>`); }
   if(runtime) chips.push(`<span>${fmtDur(runtime)}</span>`);
   if(it.rollup&&it.rollup.leaves){
     const r=it.rollup;
@@ -632,14 +625,14 @@ function catalogItemBody(p){
     }).join("");
   } else if(p.shape==="episodes"){
     const a=watchControls(it);
-    acts=(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${d.children.length} episode${d.children.length>1?'s':''}</h2>
       <div class="eplist">${d.children.map(episodeRow).join("")}</div>`;
   } else if(p.shape==="children"){
     const label = it.kind==='folder'? 'Contents'
                 : p.childLabel==='Seasons'? 'Seasons' : 'Episodes';
     const a=watchControls(it);
-    acts=(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
+    acts=bingeStripSlot(it)+(a?`<div class="actions">${a}</div>`:'')+offloadContainerActions(it);
     rest=`<h2 class="section">${label}</h2>${grid(d.children)}`;
   } else if(it.kind==='folder'){
     rest=`<div class="empty">This folder is empty.</div>`;
@@ -656,7 +649,7 @@ function catalogItemBody(p){
     <div class="dwrap">
       <div class="poster">${artHtml(it)}</div>
       <div class="dhead">${crumbs}${kick}
-        <h1>${esc(it.title)}${editBtn}${artBtn}</h1>${bookByline(it)}
+        <h1>${itemTitleHtml(it)}${editBtn}${artBtn}${p.canFixMatch?fixMatchButton(p,"px-admin"):""}</h1>${bookByline(it)}
         ${chips.length?`<div class="chips">${chips.join("")}</div>`:''}
         ${ratingsSlot(it)}
         ${(it.tags&&it.tags.length)?`<div class="chips px-tags">${it.tags.map(t=>`<span>${esc(t)}</span>`).join("")}</div>`:''}

@@ -17,8 +17,8 @@ PREFIX = 'Paperwork-Continuation: '
 RULE_MODULES = ('test_docs_index', 'test_infra_names', 'test_api_doc_routes',
                 'test_apple_build_claims', 'test_mobile_build_claims', 'test_status_page_shape',
                 'test_status_pr_claims', 'test_doc_status_audit', 'test_web_test_inventory',
-                'test_script_syntax', 'test_media_pool_wire', 'test_cluster_facade_ratchet',
-                'test_doc_size_budget')
+                'test_diagnostics_codes', 'test_script_syntax', 'test_media_pool_wire',
+                'test_cluster_facade_ratchet', 'test_doc_size_budget')
 COMPARISON_METHODS = {
     'test_cluster_facade_ratchet.ClusterFacadeRatchetTest.test_the_census_never_loosens_against_the_merge_base',
     'test_media_pool_wire.TreeTests.test_head_wire_is_compatible_with_the_base',
@@ -84,8 +84,7 @@ def binding(api, value, environment, root, mode):
     from validation.qualification import promotion_ref
     r.require(branch != 'main' and not promotion_ref(branch),
               'Paperwork continuation is limited to ordinary PR source gates')
-    r.require([row['commit']['id'] for row in api.pages('/branches') if row['name'] == branch]
-              == [pull['head']['sha']], 'Published paperwork branch moved')
+    r.require(r.branch_tip(api, branch) == pull['head']['sha'], 'Published paperwork branch moved')
     if mode == 'publication':
         r.require(not environment.get('GITHUB_RUN_ID') and not environment.get('GITHUB_EVENT_NAME')
                   and pull['draft'] is True and git(root, 'symbolic-ref', '--short', 'HEAD') == branch

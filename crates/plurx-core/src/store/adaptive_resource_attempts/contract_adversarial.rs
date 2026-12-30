@@ -204,6 +204,46 @@ async fn initial_claim_rechecks_predecessor_epoch_and_desired_before_acquisition
 }
 
 #[tokio::test]
+async fn adoption_supersedes_exactly_its_predecessor() {
+    for_each_adaptive_backend(|store, backend| async move {
+        let bystander = AttemptFixture::new(store.as_ref()).await;
+        let bystander = activate_ordinary(store.as_ref(), &ordinary(&bystander)).await;
+        let mut fixture = AttemptFixture::new(store.as_ref()).await;
+        let incumbent = activate_ordinary(store.as_ref(), &ordinary(&fixture)).await;
+        fixture.claim.binding.expected_predecessor_incarnation_id =
+            Some(Uuid::parse_str(&incumbent.incarnation_id).expect("UUID"));
+        fixture.claim.binding.expected_predecessor_owner_epoch = Some(incumbent.owner_epoch);
+        let adoption = ready_adoption(store.as_ref(), &fixture).await;
+        let outcome = match store
+            .adopt_adaptive_winner(&adoption)
+            .await
+            .expect("adoption over a live predecessor")
+        {
+            AttemptAdoption::Applied(outcome) => outcome,
+            other => panic!("{backend}: {other:?}"),
+        };
+        assert_eq!(outcome.route.state, "active", "{backend}");
+        let ended = outcome.predecessor.expect("superseded predecessor");
+        assert_eq!(ended.incarnation_id, incumbent.incarnation_id, "{backend}");
+        assert_eq!(ended.state, "ended", "{backend}");
+        assert_eq!(ended.terminal_reason.as_deref(), Some("superseded"));
+        assert_eq!(ended.lease_expires_at_ms, adoption.context.now_ms);
+        assert_eq!(ended.updated_at_ms, adoption.context.now_ms);
+        assert_eq!(
+            ended.publication_ready_at_ms,
+            MEDIA_SESSION_PUBLICATION_BLOCKED
+        );
+        let untouched = store
+            .media_session_route_by_incarnation(&bystander.incarnation_id)
+            .await
+            .expect("other user's route")
+            .expect("retained");
+        assert_eq!(untouched, bystander, "{backend}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn failed_desired_adoption_retains_provisional_lease_and_incumbent() {
     for_each_adaptive_backend(|store, _| async move {
         let mut fixture = AttemptFixture::new(store.as_ref()).await;

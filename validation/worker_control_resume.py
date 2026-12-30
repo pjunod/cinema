@@ -34,8 +34,8 @@ PROOF_JOB = "production worker controller proof"
 WORKFLOW = "main-fast-lane.yml"
 
 INVOCATION_PATHS = ("scripts/check-worker-control", ".github/workflows/main-fast-lane.yml",
-                    "verification/worker-control/toolchain.json")
-REVIEWED_POLICY = "verification/worker-control/reviewed-invocations.json"
+                    "formal/worker-control/toolchain.json")
+REVIEWED_POLICY = "formal/worker-control/reviewed-invocations.json"
 MAX_INVOCATION_BYTES = 128 * 1024
 COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -58,7 +58,7 @@ def invocation_digests(commit: str, workspace: Path) -> dict:
                      "Invocation revision is not a commit")
     result = {}
     for path in INVOCATION_PATHS:
-        ref = commit + ":" + path
+        ref = commit + ":" + mirror_guard.git_workflow_path(commit, path, workspace)
         size_bytes = raw("cat-file", "-s", ref).strip()
         receipts.require(re.fullmatch(rb"[0-9]{1,9}", size_bytes) is not None,
                          "Invocation blob size is invalid")
@@ -68,7 +68,7 @@ def invocation_digests(commit: str, workspace: Path) -> dict:
         data = raw("show", ref)
         receipts.require(len(data) == size, "Invocation blob size changed")
         if mirror_guard.is_ci_workflow(path):
-            data = mirror_guard.strip(data)
+            data = mirror_guard.historical_recipe(data)
         result[path] = hashlib.sha256(data).hexdigest()
     return result
 

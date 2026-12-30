@@ -71,6 +71,13 @@ class AudioFocusOwnershipTest {
         val play = successor.indexOf("playWhenReady = true")
         assertTrue(drop in 0 until play, "a successor drops focus before it plays")
 
+        val route = body(controller, "private suspend fun stageLocalRoute(")
+        val promote = route.indexOf("handOverAudioFocus(previous.asAudioFocusOwner(), next.asAudioFocusOwner())")
+        assertTrue(route.indexOf("stagedAudioSelected(") in 0 until promote)
+        assertTrue(route.indexOf("previous.playWhenReady = false") in 0 until promote)
+        assertTrue(promote < route.indexOf("next.volume = previous.volume"))
+        assertTrue(route.contains("next.release()"), "a refused candidate is released")
+
         val commit = body(controller, "private fun commitPreparedReplacement(")
         val take = commit.indexOf("handOverAudioFocus(previous.asAudioFocusOwner(), successor.asAudioFocusOwner())")
         assertTrue(take >= 0, "the commit hands focus to the successor")

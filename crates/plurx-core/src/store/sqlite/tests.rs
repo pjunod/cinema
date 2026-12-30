@@ -366,6 +366,7 @@ async fn home_and_library_page_reads_do_not_queue_behind_a_held_writer_transacti
     off_the_writer!("files_for_item", store.files_for_item(episode));
     off_the_writer!("child_counts", store.child_counts(&[show, season]));
     off_the_writer!("item_max_heights", store.item_max_heights(&[episode]));
+    off_the_writer!("title_logos", store.title_logos(&[show]));
     off_the_writer!("item_media_facts", store.item_media_facts(&[episode]));
     off_the_writer!("watch_map", store.watch_map(user.id, &[episode]));
     off_the_writer!("watch_rollup", store.watch_rollup(user.id, show));
@@ -883,8 +884,39 @@ async fn v6_rebuild_preserves_everything() {
     // v149 freezes the byte identity of offline stored subtitles.
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
+    // v152 adds personal access tokens and API-key end dates.
+    // v153 searches a job's required resources per job.
+    // v154 indexes lookups that replicated applies make on every node.
+    // v155 sweeps terminal analysis history behind a replicated cursor.
+    // v156 drives F+ curve retention from the expired tables.
+    // v157 lets AI subtitles bind a provisional node-local source proof.
+    // v158 carries the whole terminal-history retention rule in the sweep.
+    // v159 indexes the Activity view's later-run lookups.
+    // v160 expands command-family dispatch.
+    // v161 seeks the cursor in newest-airing DVR recording pages.
+    // v162 records native storage identity and generation.
+    // v163 indexes live subtitle operations for the finish slots.
+    // v164 indexes subtitle jobs by operation for cancellation.
+    // v165 indexes waiters by consumer for consumer-addressed settlement.
+    // v166 records each Dolby Vision title's Level 5 active-area outcome.
+    // v167 lets AI subtitles bind a digest-holding asset unconfirmed.
+    // v168 indexes the queue maintenance pass by what is due.
+    // v169 decides Curator watch signals in the watch write (binge phase 1).
+    // v170 adds the replicated binge-plan tables (binge phase 2).
+    // v171 installs watch-signal object set version 2 (binge consent).
+    // v172 records queued plan joins (binge object set version 2).
+    // v173 keeps started plans until Curator names them (binge object set
+    // version 3).
+    // v174 sends holders only for regular episodes (watch-signal object set
+    // version 3).
+    // v175 drops repeats of a failed forced analysis at its next run.
+    // v176 keeps requests to sign in a new device from a signed-in one.
+    // v177 records which of them nearby signed-in devices are offered.
+    // v178 adds the speech engine receipts beside the model receipts.
+    // v179 records turns at a full disk's readers.
+    // v180 tells the queue maintenance write which rows are due.
     assert_eq!(
-        version, 151,
+        version, 180,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2322,6 +2354,790 @@ fn published_v144_m7_history_survives_the_ai_subtitle_upgrade() {
 }
 
 #[test]
+fn development_native_v145_keeps_its_binding_through_the_published_migrations() {
+    for resumed_after_published_v145 in [false, true] {
+        let db = SqliteStore::open_migrated_through(144).expect("native v145 predecessor");
+        db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+            .expect("install development native schema");
+        let binding = (
+            "instance-a",
+            "node-a",
+            "6ed0a76c-ee57-4eaa-86fe-59b765050da0",
+        );
+        db.execute(
+            "INSERT INTO storage_identity VALUES (1, ?1, ?2, ?3)",
+            params![binding.0, binding.1, binding.2],
+        )
+        .expect("bind development native authority");
+        if resumed_after_published_v145 {
+            SqliteStore::apply_next_migration_for_test(&db).expect("replay published v145");
+        } else {
+            db.pragma_update(None, "user_version", 145)
+                .expect("stamp development native v145");
+        }
+
+        SqliteStore::migrate(&db).expect("upgrade development native schema");
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("upgraded version"),
+            SQLITE_SCHEMA_VERSION
+        );
+        let actual: (String, String, String) = db
+            .query_row(
+                "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("preserved native binding");
+        assert_eq!(
+            (actual.0.as_str(), actual.1.as_str(), actual.2.as_str()),
+            binding
+        );
+    }
+}
+
+#[test]
+fn sqlite_v152_lineages_preserve_native_binding_and_access_tokens() {
+    for has_native_identity in [false, true] {
+        let db = SqliteStore::open_migrated_through(if has_native_identity { 151 } else { 152 })
+            .expect("v152 predecessor");
+        if has_native_identity {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install pre-promotion storage identity");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=152;",
+            )
+            .expect("bind pre-promotion storage");
+        } else {
+            db.execute_batch(
+                "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+                 INSERT INTO access_tokens_personal
+                   (token_hash, user_id, name, password_digest, created_at)
+                   VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+            )
+            .expect("store a published v152 token");
+        }
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v152 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::access_tokens::verify_sqlite(&db).expect("complete access token schema");
+            if has_native_identity {
+                let binding: (String, String, String) = db
+                    .query_row(
+                        "SELECT instance_id, node_id, generation FROM storage_identity",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("native storage binding");
+                assert_eq!(
+                    binding,
+                    ("instance-a".into(), "node-a".into(), "generation-a".into())
+                );
+            } else {
+                let name: String = db
+                    .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                        row.get(0)
+                    })
+                    .expect("published token survives");
+                assert_eq!(name, "automation");
+                assert!(SqliteStore::native_authority_schema_exists(&db).expect("identity schema"));
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_v153_lineages_preserve_tokens_and_install_the_per_job_view() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION - 1
+        } else {
+            JOB_RESOURCES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v153 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=153;",
+            )
+            .expect("bind private v153");
+        }
+        db.execute_batch(
+            "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+             INSERT INTO access_tokens_personal
+               (token_hash, user_id, name, password_digest, created_at)
+               VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+        )
+        .expect("store an existing v153 token");
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v153 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            assert!(super::super::source_leases::job_resources_installed(
+                &catalogue(&db).expect("migrated catalogue")
+            )
+            .expect("exact per-job layout"));
+            let name: String = db
+                .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                    row.get(0)
+                })
+                .expect("existing access token");
+            assert_eq!(name, "automation");
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("read native identity");
+            assert_eq!(
+                binding,
+                private_native.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v154_lineages_keep_bindings_and_install_apply_indexes() {
+    let binding = ("instance-a", "node-a", "generation-a");
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION
+        } else {
+            APPLY_INDEXES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v154 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, ?1, ?2, ?3)",
+                params![binding.0, binding.1, binding.2],
+            )
+            .expect("bind private v154");
+            db.pragma_update(None, "user_version", APPLY_INDEXES_VERSION)
+                .expect("stamp private v154");
+        }
+        db.execute_batch(
+            "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+             INSERT INTO access_tokens_personal
+               (token_hash, user_id, name, password_digest, created_at)
+               VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+        )
+        .expect("store an existing v154 token");
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v154 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::apply_indexes::verify_sqlite(&db).expect("exact apply-path indexes");
+            let token: String = db
+                .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                    row.get(0)
+                })
+                .expect("existing access token");
+            assert_eq!(token, "automation");
+            let actual: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("read native identity");
+            assert_eq!(
+                actual.as_ref().map(|(instance, node, generation)| {
+                    (instance.as_str(), node.as_str(), generation.as_str())
+                }),
+                private_native.then_some(binding)
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v154_damaged_lineages_do_not_advance() {
+    for (private_native, damage, reason) in [
+        (
+            true,
+            "CREATE TABLE apply_indexes_schema (singleton INTEGER PRIMARY KEY);",
+            "apply index schema is partial",
+        ),
+        (
+            true,
+            "DROP VIEW background_job_required_resources;",
+            "source lease schema partial or incompatible",
+        ),
+        (
+            false,
+            "DROP INDEX analysis_requests_source_identity;
+             DROP INDEX cluster_fragment_index_heads_generation;
+             DROP INDEX cluster_fragment_index_jobs_file;
+             DROP TABLE apply_indexes_schema;",
+            "apply index schema missing",
+        ),
+        (
+            false,
+            "DELETE FROM apply_indexes_schema;",
+            "apply index marker missing",
+        ),
+    ] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION
+        } else {
+            APPLY_INDEXES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v154 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.pragma_update(None, "user_version", APPLY_INDEXES_VERSION)
+                .expect("stamp private v154");
+        }
+        db.execute_batch(damage).expect("damage v154 catalogue");
+        let before = catalogue(&db).expect("damaged predecessor catalogue");
+        assert!(matches!(
+            SqliteStore::migrate(&db),
+            Err(StoreError::Migration(message)) if message.contains(reason)
+        ));
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            APPLY_INDEXES_VERSION
+        );
+    }
+}
+
+#[test]
+fn sqlite_v155_upgrades_published_history_and_prior_native_identity() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            APPLY_INDEXES_VERSION
+        } else {
+            ANALYSIS_HISTORY_SWEEP_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v155 predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install the prior native identity table");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=155;",
+            )
+            .expect("stamp and bind the prior native candidate");
+        } else {
+            db.execute_batch(
+                "UPDATE analysis_history_sweep SET after_request_id='kept' WHERE id=1;",
+            )
+            .expect("advance the published sweep cursor");
+        }
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v155");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep");
+            super::super::dv_refit_jobs::verify_sqlite(&db).expect("F+ retention");
+            if private_native {
+                let binding: (String, String, String) = db
+                    .query_row(
+                        "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("original native binding");
+                assert_eq!(
+                    binding,
+                    ("instance-a".into(), "node-a".into(), "generation-a".into())
+                );
+            } else {
+                let cursor: String = db
+                    .query_row(
+                        "SELECT after_request_id FROM analysis_history_sweep WHERE id=1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("original history cursor");
+                assert_eq!(cursor, "kept");
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_v157_upgrades_published_proofs_and_preserves_native_preview_identity() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v157 predecessor");
+        if native_preview {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind preview identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
+            )
+            .expect("stamp preview schema");
+        }
+        assert_eq!(
+            SqliteStore::is_native_preview_v157(&db).expect("classify v157"),
+            native_preview
+        );
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v157");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::subtitle_translation_schema::verify_sqlite(&db)
+                .expect("published provisional proof catalogue");
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                native_preview.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v158_replays_published_sweep_and_indexes_under_native_preview_identity() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v158 predecessor");
+        if native_preview {
+            // The private native v158 put the identity table at v158, before
+            // published main took v158 (sweep v2) and v159 (later-run indexes).
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind preview identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_PROVISIONAL_VERSION,
+            )
+            .expect("stamp preview schema");
+            assert_eq!(
+                super::super::analysis_history_sweep::sqlite_version(&db).expect("sweep version"),
+                Some(1)
+            );
+        }
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v158");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::analysis_history_sweep::verify_sqlite(&db).expect("history sweep v2");
+            assert_eq!(
+                SqliteStore::later_run_index_count(&db).expect("later-run indexes"),
+                2
+            );
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                native_preview.then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+#[test]
+fn sqlite_v166_preserves_dv_active_area_when_adding_unconfirmed_subtitles() {
+    let db = SqliteStore::open_migrated_through(166).expect("open the published v166 schema");
+    db.execute(
+        "INSERT INTO dv_active_area (file_id, source_size, source_mtime, parser, outcome)
+         VALUES (1, 1234, 42, 1, 'no_active_area')",
+        [],
+    )
+    .expect("record a Dolby Vision active-area outcome");
+
+    for _ in 0..2 {
+        SqliteStore::migrate(&db).expect("upgrade or reopen the current schema");
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("schema version"),
+            SQLITE_SCHEMA_VERSION
+        );
+        let outcome: (i64, i64, i64, String) = db
+            .query_row(
+                "SELECT source_size, source_mtime, parser, outcome
+                 FROM dv_active_area WHERE file_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("preserved Dolby Vision active-area outcome");
+        assert_eq!(outcome, (1234, 42, 1, "no_active_area".into()));
+    }
+}
+
+/// Published v160 (dispatch), the private native v160 (identity before
+/// dispatch) and a native v160 that already replayed dispatch all reach the
+/// current schema with their rows and the original identity binding intact.
+#[test]
+fn sqlite_v160_replays_published_dispatch_under_native_preview_identity() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        Published,
+        NativePreview,
+        NativeReplayed,
+    }
+    for shape in [
+        Shape::Published,
+        Shape::NativePreview,
+        Shape::NativeReplayed,
+    ] {
+        let predecessor = if shape == Shape::NativePreview {
+            PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v160 predecessor");
+        if shape != Shape::Published {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind native identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION,
+            )
+            .expect("stamp native v160");
+        }
+        assert_eq!(
+            SqliteStore::is_native_preview_v160(&db).expect("classify v160"),
+            shape == Shape::NativePreview
+        );
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v160");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::background_job_dispatch::verify_sqlite(&db)
+                .expect("published command dispatch");
+            assert_eq!(
+                SqliteStore::later_run_index_count(&db).expect("later-run indexes"),
+                2
+            );
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                (shape != Shape::Published).then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+/// Published v161 (DVR airing page index), the private native v161 (identity
+/// before that index) and a native v161 that already replayed it all reach
+/// the current schema with the index and the original identity binding intact.
+#[test]
+fn sqlite_v161_replays_published_dvr_index_under_native_preview_identity() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        Published,
+        NativePreview,
+        NativeReplayed,
+    }
+    let dvr_index = |db: &rusqlite::Connection| -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name='dvr_recordings_airing_page'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("DVR airing page index")
+    };
+    for shape in [
+        Shape::Published,
+        Shape::NativePreview,
+        Shape::NativeReplayed,
+    ] {
+        let predecessor = if shape == Shape::NativePreview {
+            PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v161 predecessor");
+        if shape != Shape::Published {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install native identity");
+            db.execute(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a')",
+                [],
+            )
+            .expect("bind native identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_DISPATCH_VERSION,
+            )
+            .expect("stamp native v161");
+        }
+        assert_eq!(
+            SqliteStore::is_native_preview_v161(&db).expect("classify v161"),
+            shape == Shape::NativePreview
+        );
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v161");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::background_job_dispatch::verify_sqlite(&db)
+                .expect("published command dispatch");
+            assert_eq!(dvr_index(&db), 1);
+            let binding: Option<(String, String, String)> = db
+                .query_row(
+                    "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .expect("identity binding");
+            assert_eq!(
+                binding,
+                (shape != Shape::Published).then(|| (
+                    "instance-a".into(),
+                    "node-a".into(),
+                    "generation-a".into()
+                ))
+            );
+        }
+    }
+}
+
+/// A native v160 with only part of the dispatch catalogue is neither the
+/// private preview nor a replayed database: refuse it before any step.
+#[test]
+fn sqlite_v160_refuses_partial_dispatch_under_native_identity() {
+    let db =
+        SqliteStore::open_migrated_through(PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION as usize)
+            .expect("open published v160");
+    db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+        .expect("install native identity");
+    db.execute_batch(
+        "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+         DROP TABLE background_job_lifecycle_commands;",
+    )
+    .expect("forge a partial dispatch catalogue");
+    let before = catalogue(&db).expect("partial catalogue");
+    assert!(matches!(
+        SqliteStore::migrate(&db),
+        Err(StoreError::Migration(message)) if message.contains("command dispatch")
+    ));
+    assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("unchanged schema version"),
+        PRE_PROMOTION_NATIVE_WITH_LATER_RUN_VERSION
+    );
+}
+
+#[test]
+fn sqlite_v157_refuses_missing_proof_marker_before_advancing() {
+    for native_preview in [false, true] {
+        let predecessor = if native_preview {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION - 1
+        } else {
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("open the v157 predecessor");
+        if native_preview {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install preview native identity");
+            db.pragma_update(
+                None,
+                "user_version",
+                PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION,
+            )
+            .expect("stamp preview schema");
+        }
+        db.execute("DELETE FROM subtitle_translation_schema", [])
+            .expect("remove the publication marker");
+        let before = catalogue(&db).expect("original catalogue");
+        assert!(matches!(
+            SqliteStore::migrate(&db),
+            Err(StoreError::Migration(message)) if message.contains("progressive translation marker missing")
+        ));
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            PRE_PROMOTION_NATIVE_WITH_FINISH_VERSION
+        );
+    }
+}
+
+#[test]
+fn sqlite_v155_refuses_partial_history_before_advancing() {
+    let db = SqliteStore::open_migrated_through(APPLY_INDEXES_VERSION as usize)
+        .expect("open the prior native predecessor");
+    db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+        .expect("install the prior native identity table");
+    db.execute_batch(
+        "CREATE TABLE analysis_history_sweep_schema (singleton INTEGER PRIMARY KEY);
+         PRAGMA user_version=155;",
+    )
+    .expect("add a partial published catalogue to the prior native candidate");
+    let before = catalogue(&db).expect("ambiguous predecessor catalogue");
+    assert!(matches!(
+        SqliteStore::migrate(&db),
+        Err(StoreError::Migration(message)) if message.contains("terminal history sweep schema is partial")
+    ));
+    assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("unchanged schema version"),
+        ANALYSIS_HISTORY_SWEEP_VERSION
+    );
+}
+
+#[test]
+fn sqlite_v153_damage_refuses_without_advancing_the_schema() {
+    for private_native in [false, true] {
+        let predecessor = if private_native {
+            JOB_RESOURCES_VERSION - 1
+        } else {
+            JOB_RESOURCES_VERSION
+        };
+        let db = SqliteStore::open_migrated_through(predecessor as usize)
+            .expect("v153 lineage predecessor");
+        if private_native {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install private native identity");
+            db.execute_batch("DROP TABLE access_tokens_schema; PRAGMA user_version=153;")
+                .expect("damage the private v153 token extension");
+        } else {
+            db.execute_batch("DROP VIEW background_job_required_resources;")
+                .expect("damage the published v153 view");
+        }
+        let before = catalogue(&db).expect("damaged predecessor catalogue");
+        assert!(SqliteStore::migrate(&db).is_err());
+        assert_eq!(catalogue(&db).expect("unchanged catalogue"), before);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("unchanged schema version"),
+            153
+        );
+    }
+}
+
+#[test]
+fn sqlite_v152_partial_access_tokens_fail_without_advancing_the_schema() {
+    let db = SqliteStore::open_migrated_through(151).expect("v152 predecessor");
+    db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+        .expect("install pre-promotion storage identity");
+    db.execute_batch(
+        "CREATE TABLE access_tokens_schema (singleton INTEGER PRIMARY KEY);
+         PRAGMA user_version=152;",
+    )
+    .expect("seed partial access-token schema");
+    let prior = catalogue(&db).expect("prior schema");
+    assert!(matches!(
+        SqliteStore::migrate(&db),
+        Err(StoreError::Migration(message)) if message.contains("access token schema is partial")
+    ));
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("unchanged schema version"),
+        152
+    );
+    assert_eq!(catalogue(&db).expect("unchanged schema"), prior);
+}
+
+#[test]
 fn source_lease_ai_authority_requires_the_contracted_marker() {
     for corrupt_marker in [
         "UPDATE source_lease_schema SET version=2;",
@@ -2730,5 +3546,609 @@ fn v92_offline_audio_snapshot_upgrade_preserves_legacy_package() {
         conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .expect("upgraded version"),
         SQLITE_SCHEMA_VERSION
+    );
+}
+
+/// One show with one episode (TMDB id set) and one user, with "Send watch
+/// state to Curator" on: the smallest library a watch signal can name.
+async fn watch_signal_fixture() -> (Arc<SqliteStore>, i64, i64) {
+    use crate::domain::{ItemKind, LibraryKind, MetadataPatch, NewItem, NewLibrary};
+    use crate::store::{LibraryStore, MediaStore, UserStore};
+
+    let store = Arc::new(SqliteStore::open_in_memory().expect("open"));
+    let user = store
+        .create_user("viewer", "hash", false)
+        .await
+        .expect("user");
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Shows".into(),
+            kind: LibraryKind::Shows,
+            paths: vec![],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = |kind, parent_id, title: &str, season, episode| NewItem {
+        library_id: library.id,
+        kind,
+        parent_id,
+        title: title.to_owned(),
+        year: None,
+        season_number: season,
+        episode_number: episode,
+    };
+    let show = store
+        .insert_item(&item(ItemKind::Show, None, "Harbor Lights", None, None))
+        .await
+        .expect("show");
+    store
+        .apply_metadata(
+            show,
+            &MetadataPatch {
+                tmdb_id: Some(95_396),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("show ids");
+    let season = store
+        .insert_item(&item(ItemKind::Season, Some(show), "S1", Some(1), None))
+        .await
+        .expect("season");
+    let episode = store
+        .insert_item(&item(
+            ItemKind::Episode,
+            Some(season),
+            "Pilot",
+            Some(1),
+            Some(1),
+        ))
+        .await
+        .expect("episode");
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "1")
+        .await
+        .expect("consent");
+    (store, user.id, episode)
+}
+
+async fn pending_seqs(store: &SqliteStore) -> Vec<i64> {
+    store
+        .with_conn(|conn| {
+            Ok(conn
+                .prepare("SELECT seq FROM watched_outbox WHERE status = 'pending' ORDER BY id")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?)
+        })
+        .await
+        .expect("pending seqs")
+}
+
+/// Restoring or importing an older backup rewinds `watched_seq`. The next
+/// event still takes a `seq` above anything issued since, because the clock
+/// floor (`updated_at` in milliseconds) is past every number handed out
+/// before the backup's newer events; Curator would otherwise answer
+/// `applied:false` and the event would be lost.
+#[tokio::test]
+async fn watch_signal_seq_survives_a_rewound_counter() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    let then = store
+        .with_conn(|conn| Ok(conn.query_row("SELECT unixepoch() - 600", [], |r| r.get(0))?))
+        .await
+        .expect("clock");
+    store
+        .put_progress_at(user, episode, 99_000, Some(100_000), Some(then))
+        .await
+        .expect("dated finish");
+    // A jump straight to the end is `started` then `watched`.
+    let issued = pending_seqs(&store).await;
+    assert_eq!(
+        issued,
+        vec![then * 1000, then * 1000 + 1],
+        "the first seq is the clock floor, the next one steps"
+    );
+
+    // The restore: the counter and the queue as they were before the event.
+    store
+        .with_conn(|conn| {
+            conn.execute_batch("DELETE FROM watched_outbox; DELETE FROM watched_seq;")?;
+            Ok(())
+        })
+        .await
+        .expect("restore an older backup");
+    store
+        .set_watched_tree(user, episode, false)
+        .await
+        .expect("unmark after restore");
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark again");
+    let after = pending_seqs(&store).await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(after[0] > issued[1], "{after:?} after {issued:?}");
+    assert!(after[1] > after[0], "{after:?}");
+}
+
+/// `refs` with each user's live wire id (allocated if missing), as
+/// `merge_holder_refs` takes them.
+async fn wired(
+    store: &SqliteStore,
+    refs: &[crate::store::binge::BingeHolderRef],
+) -> Vec<crate::store::binge::WiredHolderRef> {
+    use crate::store::{JellyfinEntityKind, JellyfinIdentityStore};
+    let mut out = Vec::new();
+    for holder in refs {
+        let wire_id = store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[holder.user_id])
+            .await
+            .expect("wire id")
+            .pop()
+            .expect("allocated")
+            .wire_id
+            .to_string();
+        out.push(crate::store::binge::WiredHolderRef {
+            holder: holder.clone(),
+            wire_id,
+        });
+    }
+    out
+}
+
+/// Make `user` an active member of plan 41 on the fixture's show, or a
+/// requested one with a holder ref.
+async fn plan_41(store: &SqliteStore, user: i64, active: bool) {
+    use crate::store::binge::{BingeEpisode, BingeHolderRef, BingePlanShow};
+    use crate::store::BingeStore;
+
+    let from = BingeEpisode {
+        season: 1,
+        episode: 1,
+    };
+    store
+        .replace_plan_shows(
+            &[BingePlanShow {
+                plan_id: 41,
+                tmdb: Some(95_396),
+                imdb: None,
+                requested_by: None,
+            }],
+            10,
+        )
+        .await
+        .expect("plan");
+    if active {
+        store
+            .binge_member_activate(41, user, from, 20)
+            .await
+            .expect("active");
+    } else {
+        store
+            .binge_member_request(41, user, from, 20)
+            .await
+            .expect("requested");
+        store
+            .merge_holder_refs(
+                &wired(
+                    store,
+                    &[BingeHolderRef {
+                        plan_id: 41,
+                        user_id: user,
+                        holder_ref: "h_viewer".into(),
+                    }],
+                )
+                .await,
+                0,
+            )
+            .await
+            .expect("holder ref");
+    }
+}
+
+/// A playback beat in the middle of a watch-through decides nothing, so the
+/// triggers' `WHEN` keeps their body from running: the beat changes its one
+/// row and nothing else (no marker step, no second write of the row). The
+/// version-2 plan rules live in the body, so a plan member's beat is just as
+/// cheap.
+#[tokio::test]
+async fn a_mid_watch_beat_does_not_run_the_signal_body() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    plan_41(&store, user, true).await;
+    for position in [1_000, 10_000] {
+        store
+            .put_progress(user, episode, position, Some(100_000))
+            .await
+            .expect("start");
+    }
+    assert_eq!(pending_seqs(&store).await.len(), 1, "started");
+    let changes = store
+        .with_conn(move |conn| {
+            let before = conn.total_changes();
+            conn.execute(
+                "UPDATE watch_state SET position_ms = 50000, signal_source = 'playback'
+                  WHERE user_id = ?1 AND item_id = ?2",
+                params![user, episode],
+            )?;
+            Ok(conn.total_changes() - before)
+        })
+        .await
+        .expect("mid beat");
+    assert_eq!(
+        changes, 1,
+        "the trigger body ran for a beat that decides nothing"
+    );
+    assert_eq!(
+        pending_seqs(&store).await.len(),
+        1,
+        "nothing new was queued"
+    );
+}
+
+/// A `holder` row names its plan, is sent as anonymous, and has no `seq`
+/// (nothing on the wire ties it to the person); its time is recorded for the
+/// 24-hour refresh. Once the person is active, their rows are named, carry
+/// the plan, and are sent as the member's own consent with the setting off.
+#[tokio::test]
+async fn plan_show_rows_carry_their_plan_and_their_consent() {
+    use crate::store::WatchStore;
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "0")
+        .await
+        .expect("setting off");
+    plan_41(&store, user, false).await;
+    store
+        .put_progress(user, episode, 60_000, Some(100_000))
+        .await
+        .expect("started");
+    type Row = (
+        String,
+        String,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    );
+    let rows = |store: Arc<SqliteStore>| async move {
+        store
+            .with_conn(|conn| {
+                Ok(conn
+                    .prepare(
+                        "SELECT event, consent, plan_show, plan_ref, seq, user_ref, anon_user \
+                         FROM watched_outbox ORDER BY id",
+                    )?
+                    .query_map([], |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<Row>>>()?)
+            })
+            .await
+            .expect("outbox rows")
+    };
+    assert_eq!(
+        rows(Arc::clone(&store)).await,
+        vec![(
+            "holder".to_owned(),
+            "anonymous".to_owned(),
+            1,
+            Some(41),
+            None,
+            None,
+            Some(user)
+        )]
+    );
+    let sent: (i64, i64, i64) = store
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT plan_id, user_id, item_id FROM binge_holder_sent",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .await
+        .expect("holder sent");
+    assert_eq!(sent, (41, user, episode));
+
+    plan_41(&store, user, true).await;
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark");
+    let rows = rows(Arc::clone(&store)).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(
+        (&rows[1].0[..], &rows[1].1[..], rows[1].2, rows[1].3),
+        ("watched", "member", 1, Some(41))
+    );
+    assert!(rows[1].4.is_some(), "a named row has a seq");
+}
+
+/// Two mirror rows for one show: an active member of the higher plan is a
+/// member, and the row names that plan; anyone else is held under the lowest.
+#[tokio::test]
+async fn two_plans_on_one_show_name_the_plan_the_watcher_is_in() {
+    use crate::store::binge::{BingeEpisode, BingeHolderRef, BingePlanShow};
+    use crate::store::{BingeStore, UserStore, WatchStore};
+
+    type Row = (String, String, i64, Option<i64>, Option<i64>);
+    let (store, member, episode) = watch_signal_fixture().await;
+    store
+        .put_setting(keys::MONARR_WATCHED_SYNC, "0")
+        .await
+        .expect("setting off");
+    let other = store
+        .create_user("other", "hash", false)
+        .await
+        .expect("other")
+        .id;
+    let plan = |plan_id| BingePlanShow {
+        plan_id,
+        tmdb: Some(95_396),
+        imdb: None,
+        requested_by: None,
+    };
+    store
+        .replace_plan_shows(&[plan(41), plan(44)], 10)
+        .await
+        .expect("plans");
+    let from = BingeEpisode {
+        season: 1,
+        episode: 1,
+    };
+    store
+        .binge_member_activate(44, member, from, 20)
+        .await
+        .expect("member of 44");
+    store
+        .merge_holder_refs(
+            &wired(
+                store.as_ref(),
+                &[BingeHolderRef {
+                    plan_id: 41,
+                    user_id: other,
+                    holder_ref: "h_other".into(),
+                }],
+            )
+            .await,
+            0,
+        )
+        .await
+        .expect("holder ref");
+    for user in [member, other] {
+        store
+            .put_progress(user, episode, 60_000, Some(100_000))
+            .await
+            .expect("started");
+    }
+    let rows = store
+        .with_conn(|conn| {
+            Ok(conn
+                .prepare(
+                    "SELECT event, consent, plan_ref, user_ref, anon_user \
+                     FROM watched_outbox ORDER BY id",
+                )?
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<Row>>>()?)
+        })
+        .await
+        .expect("rows");
+    assert_eq!(
+        rows,
+        vec![
+            ("started".into(), "member".into(), 44, Some(member), None),
+            ("holder".into(), "anonymous".into(), 41, None, Some(other)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn expired_join_outcomes_and_reused_user_ids_do_not_invent_consent() {
+    use crate::store::{JellyfinEntityKind, JellyfinIdentityStore, UserStore};
+
+    // Detached leaves carry the sequence only in their wire payload.
+    async fn leave_users(store: &SqliteStore) -> Vec<String> {
+        store
+            .with_conn(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT json_extract(payload,'$.user') FROM watched_outbox
+                 WHERE event='binge_leave' AND status='pending' ORDER BY id",
+                )?;
+                let users = query
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(users)
+            })
+            .await
+            .expect("pending leaves")
+    }
+
+    for (status, expire) in [("failed", true), ("ok", true), ("ok", false)] {
+        let (store, user, _) = watch_signal_fixture().await;
+        plan_41(&store, user, false).await;
+        store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[user])
+            .await
+            .expect("wire");
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO watched_outbox(payload,event,plan_ref,user_ref,created_at)
+                 VALUES ('{}','binge_join',41,?1,30)",
+                    [user],
+                )?;
+                conn.execute(
+                    "UPDATE watched_outbox SET status=?1,updated_at=31 WHERE event='binge_join'",
+                    [status],
+                )?;
+                if expire {
+                    conn.execute("INSERT INTO watched_outbox(payload) VALUES ('{}')", [])?;
+                    conn.execute(
+                        "UPDATE watched_outbox SET status='ok',updated_at=3000000
+                              WHERE id=last_insert_rowid()",
+                        [],
+                    )?;
+                    assert_eq!(
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM watched_outbox WHERE event='binge_join'",
+                            [],
+                            |r| r.get::<_, i64>(0)
+                        )?,
+                        0
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .expect("settle join");
+        assert!(store.delete_user(user).await.expect("delete"));
+        let expected = if status == "ok" {
+            vec!["viewer"]
+        } else {
+            vec![]
+        };
+        assert_eq!(leave_users(&store).await, expected);
+        store.forget_retired_user_ids().await;
+        let next = store
+            .create_user("replacement", "hash", false)
+            .await
+            .expect("replacement")
+            .id;
+        assert_eq!(user, next);
+        plan_41(&store, next, false).await;
+        store
+            .jellyfin_entity_ids(JellyfinEntityKind::User, &[next])
+            .await
+            .expect("new wire");
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO watched_outbox(payload,event,plan_ref,user_ref,created_at)
+                          VALUES ('{}','binge_join',41,?1,30)",
+                    [next],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("unclaimed join");
+        assert!(store.delete_user(next).await.expect("delete replacement"));
+        assert_eq!(leave_users(&store).await, expected);
+    }
+}
+
+/// Deleting a user deletes their queued events and counters, and a settled
+/// row is purged 30 days after it settled by the settle of a later row.
+#[tokio::test]
+async fn watch_signal_rows_go_with_their_user_and_age_out() {
+    use crate::store::{UserStore, WatchStore, WatchedOutboxStore};
+
+    let (store, user, episode) = watch_signal_fixture().await;
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark");
+    store
+        .set_watched_tree(user, episode, false)
+        .await
+        .expect("unmark");
+    let mut due = store.due_watched(10).await.expect("claim");
+    assert_eq!(due.len(), 1, "head of line: one row per show");
+    let mut settled = due.pop().expect("head");
+    settled.status = "ok".into();
+    settled.attempts = 1;
+    store.settle_watched(&settled).await.expect("settle head");
+    // Age the settled row past 30 days, then settle another one.
+    store
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE watched_outbox SET updated_at = updated_at - 2592001 WHERE id = ?1",
+                params![settled.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("age");
+    let mut next = store
+        .due_watched(10)
+        .await
+        .expect("claim next")
+        .pop()
+        .expect("next");
+    next.status = "failed".into();
+    next.attempts = 1;
+    store.settle_watched(&next).await.expect("settle next");
+    assert_eq!(
+        store.watched_outbox_counts().await.expect("counts"),
+        (0, 0, 1),
+        "the aged delivered row was purged, the fresh failure kept"
+    );
+
+    store
+        .set_watched_tree(user, episode, true)
+        .await
+        .expect("mark again");
+    assert_eq!(pending_seqs(&store).await.len(), 1);
+    assert!(store.delete_user(user).await.expect("delete"));
+    let left = store
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM watched_outbox WHERE status = 'pending')
+                      + (SELECT count(*) FROM watched_seq)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .expect("left");
+    assert_eq!(left, 0, "a deleted user's queue and counters stay behind");
+    assert_eq!(
+        store.watched_outbox_counts().await.expect("counts"),
+        (0, 0, 1),
+        "settled history is not the user's queue"
+    );
+}
+
+/// With memory statistics on, every SQLite allocation in the process takes
+/// one global mutex. Under the plurxd-app lib tests that convoy cost 8,300 s
+/// of system CPU in one run and starved library-worker tests past their
+/// waits. `.cargo/config.toml` turns the statistics off for the bundled
+/// SQLite; this fails a build that misses it, e.g. cargo run from outside
+/// the checkout or with a forced `LIBSQLITE3_FLAGS` of its own.
+#[test]
+fn sqlite_is_built_without_global_memory_statistics() {
+    let conn = Connection::open_in_memory().expect("probe connection");
+    let off: bool = conn
+        .query_row(
+            "SELECT sqlite_compileoption_used('DEFAULT_MEMSTATUS=0')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("compile option probe");
+    assert!(
+        off,
+        "bundled SQLite was built with memory statistics on; build from inside \
+         the checkout so .cargo/config.toml sets LIBSQLITE3_FLAGS"
     );
 }

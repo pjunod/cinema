@@ -1,0 +1,1 @@
+- **2026-12-03 · Cinema Fix Match save.** Codex updated the match SQL to use the replicated database’s parameter syntax. The backend regression checks that applying a match updates the existing movie and rejects stale confirmations.

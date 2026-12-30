@@ -15,10 +15,14 @@ use crate::{
 };
 
 mod codec;
+pub(crate) mod dvr_capture_custody;
+pub(crate) mod owner_retirement;
 pub mod schema;
 pub(crate) mod source_scope;
 pub(crate) mod transactions;
+pub(crate) mod trial_domain;
 pub use codec::selected_recipe_digest;
+pub use transactions::assertion_failed;
 pub const MAX_HELD_SOURCE_VERSION_BYTES: usize = 192;
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -74,6 +78,11 @@ pub struct AdaptiveSourceScope {
 }
 
 impl AdaptiveSourceScope {
+    /// Whether source authority explicitly names a shared storage domain.
+    pub fn has_shared_trial_domain(&self) -> bool {
+        trial_domain::named_keys(self).next().is_some()
+    }
+
     pub fn attempt_domains(&self, worker_node_id: &str) -> Vec<String> {
         let mut domains = self.resource_keys.clone();
         domains.push(worker_node_id.to_owned());
@@ -228,8 +237,11 @@ pub struct AttemptClose {
 }
 
 /// An exact worker-local terminal settlement for a previously adopted winner.
-/// Created by the original physical/application owner; there is no wire
-/// decoder or resource refund capability in this Store input.
+/// Created by the original physical/application owner or, once that owner's
+/// whole process is proven gone and its custody settled, by its node from the
+/// durable row. The Store checks the same exact binding and ended route for
+/// both, never the caller's proof. There is no wire decoder or resource refund
+/// capability in this Store input.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AdoptedAttemptClose {
     pub context: MutationContext,
@@ -305,6 +317,9 @@ pub enum AttemptRefusal {
     UnsupportedPrincipal,
     StaleBinding,
     WinnerLost,
+    /// The named worker holds a durable maintenance or restart fence. Nothing
+    /// was claimed for it; another worker may still take the request.
+    WorkerFenced,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +370,20 @@ pub trait AdaptiveResourceAttemptStore: Send + Sync {
         &self,
         claim: &AttemptClaim,
     ) -> Result<AttemptMutation, StoreError>;
+    /// Confirm exclusive ownership for this exact provisional claim before native entry.
+    /// A storage error leaves the acquisition outcome unknown.
+    async fn hold_adaptive_trial_domain(
+        &self,
+        claim: &AttemptClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Acquire the global DVR trial slot and any named source domains atomically.
+    /// A storage error leaves the acquisition outcome unknown.
+    async fn hold_adaptive_dvr_trial(
+        &self,
+        claim: &AttemptClaim,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     async fn record_adaptive_prepared(
         &self,
         prepared: &PreparedAttempt,
@@ -402,12 +431,15 @@ pub trait AdaptiveResourceAttemptStore: Send + Sync {
     /// matches exactly. Missing/unsupported/released authority is an error,
     /// never an empty page. The caller must retain/recheck its original local
     /// drain token and expiry; this is no native-close or restart authority.
-    #[cfg(feature = "hiqlite-store")]
     async fn unclosed_adaptive_attempts_under_outage(
         &self,
-        outage: &crate::cluster::membership::ClusterOperationLease,
-        query: &AttemptInventoryQuery,
-    ) -> Result<AttemptInventoryPage, StoreError>;
+        _outage: &crate::cluster::membership_types::ClusterOperationLease,
+        _query: &AttemptInventoryQuery,
+    ) -> Result<AttemptInventoryPage, StoreError> {
+        Err(StoreError::Migration(
+            "replicated adaptive outage inventory is unsupported".to_owned(),
+        ))
+    }
     async fn unclosed_adaptive_attempts(
         &self,
         query: &AttemptInventoryQuery,

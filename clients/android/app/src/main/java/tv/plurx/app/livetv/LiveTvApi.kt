@@ -32,6 +32,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import tv.plurx.app.data.Net
+import tv.plurx.app.diagnostics.DiagnosticRequest
 import tv.plurx.app.data.Session
 import tv.plurx.app.data.DeveloperReadiness
 import tv.plurx.app.data.Caps
@@ -134,7 +135,8 @@ data class LiveTvChannel(
     val audio_codec: String? = null,
     val source_format: LiveTvSourceFormat? = null,
 ) {
-    val title: String get() = "$guide_number · $guide_name"
+    /** One of the server's own channels has no number. */
+    val title: String get() = if (guide_number.isEmpty()) guide_name else "$guide_number · $guide_name"
     val watchable: Boolean get() = !drm && support == "ready"
     val formatBadges: List<String> get() = buildList {
         pictureClass?.let(::add)
@@ -242,8 +244,9 @@ data class LiveTvResumeAnswer(val outcome: String, val session: LiveTvStarted? =
             }.distinct()
             val limits = caps.video.flatMap { video ->
                 (video.profiles.map { it.lowercase() }.map { it as String? }.ifEmpty { listOf(null) }).map { profile ->
-                    LiveTvVideoLimit(video.codec, profile, 3840, video.max_height ?: 2160,
-                        LiveTvRational(60, 1), sink.deinterlaces)
+                    LiveTvVideoLimit(video.codec, profile, video.max_width ?: 3840, video.max_height ?: 2160,
+                        video.max_frame_rate?.let { LiveTvRational(it.numerator, it.denominator) }
+                            ?: LiveTvRational(60, 1), sink.deinterlaces)
                 }
             }
             return LiveTvPlaybackEnvelope(
@@ -317,6 +320,8 @@ data class LiveTvStatus(
     val output_height: Int? = null,
     val signal: LiveTvSignal? = null,
     val delivery: LiveTvDelivery? = null,
+    /** What the session sends (docs/API.md §9.7); read with [tv.plurx.app.data.SentStream.fromJson]. */
+    val sent_stream: kotlinx.serialization.json.JsonElement? = null,
 )
 
 @Serializable
@@ -548,11 +553,12 @@ class LiveTvApi(origin: String, private val token: String, context: Context? = n
      */
     @Volatile private var protocols: LiveTvProtocolSupport = LiveTvProtocolSupport.legacy
     override val recoveryRoutes: Boolean get() = protocols.recoveryRoutes
-    private val client: OkHttpClient = Net.capabilityClient.newBuilder()
+    private val captured: Session.PlaybackAuthorization? = Session.playbackAuthorization()
+        .takeIf { Session.isSameServer(origin) && it.token == token }
+    private val client: OkHttpClient = Net.accountClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
         .callTimeout(45, TimeUnit.SECONDS).build().let { transport ->
-            val captured = Session.playbackAuthorization()
-            if (captured.origin == origin && captured.token == token) Net.capturedReceiptClient(captured, transport) else transport
+            if (captured != null) Net.capturedReceiptClient(captured, transport) else transport
         }
     val mediaClient: OkHttpClient = Net.capabilityClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS)
@@ -605,7 +611,12 @@ class LiveTvApi(origin: String, private val token: String, context: Context? = n
                 .apply { if (authenticated) header("Authorization", "Bearer $token") }.build()
             val call = client.newCall(request)
             call.timeout().timeout(timeout, TimeUnit.SECONDS)
-            call.execute().use { response ->
+            // This client keeps its own transport, so it records itself: a
+            // channel that will not start must show in a report as a refused
+            // Live TV request with the server's code, not be absent from it.
+            val observed = DiagnosticRequest(request, captured?.generation)
+            val answer = try { observed.answered(call.execute()) } catch (error: java.io.IOException) { observed.unanswered(call, error); throw error }
+            answer.use { response ->
                 if (method == "DELETE" && response.code in setOf(404, 410)) return@withContext ""
                 val source = response.body?.source()
                 if (source?.request(maxBytes + 1) == true) throw LiveTvFailure(if (starting) "no_answer" else "stream_failed")

@@ -534,6 +534,13 @@ pub struct SourceSkipRegion {
     pub start_ms: i64,
     pub end_ms: i64,
 }
+/// The Source's Dolby Vision record facts, for a receiver's labels only.
+///
+/// No receiver routes a shared file from these: the Source plans every shared
+/// decision and Start from its own store, which also holds facts this closed
+/// shape leaves out, such as `DolbyVisionFacts::in_band_only`. Do not build a
+/// receiver-side routing decision on them; one would need those facts on the
+/// wire first, as an explicitly requested extension older receivers never see.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceDolbyVision {

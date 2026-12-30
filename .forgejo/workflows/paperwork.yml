@@ -1,0 +1,65 @@
+name: paperwork
+
+# The fast lane runs its own paperwork job for pull requests into main. Task
+# pull requests into an effort branch otherwise allocate no jobs at all, so
+# this is the one check they get: the bookkeeping rules, in about a minute,
+# drafts included. docs/ci/PAPERWORK.md lists the rules and their fixes.
+on:
+  pull_request:
+    branches-ignore: [main]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+
+concurrency:
+  group: paperwork-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  paperwork:
+    if: github.server_url != 'https://github.com'
+    name: paperwork
+    runs-on: [ci-fleet-plurx-light-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 4g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check index rows, release counters, names and Regression-Test fields
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # Read description and title from the runner's event file.
+          # Large descriptions cannot be transported in environment variables.
+          PR_BODY_FROM_EVENT: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+          # Persistent publisher credentials must never enter a PR-controlled
+          # workflow. This job checks and fetches only; publication is external.
+        run: |
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          # main too: a page a sync merged from main is judged against main's copy.
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --force origin \
+            "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" \
+            "+refs/heads/main:refs/remotes/origin/main"
+          if python3 scripts/paperwork --base "$PR_BASE_SHA" --merge-target "origin/$BASE_REF" --body-env; then
+            exit 0
+          fi
+          # PR code has no publisher credential. The separately installed
+          # ci-fleet service independently derives supported fixes and leases
+          # one commit to this head; its bot push starts the replacement lane.
+          echo "Paperwork failed. Use make paperwork-fix locally, or inspect the trusted publisher status; no compiler jobs started."
+          exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"

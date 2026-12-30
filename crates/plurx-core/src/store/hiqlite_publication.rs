@@ -548,7 +548,7 @@ impl FencedPublicationStore for HiqliteAuthStore {
             .source_directory
             .as_deref()
             .ok_or_else(|| StoreError::Task("repair_blocked".to_owned()))?;
-        let (lower, upper) = super::show_directory_path_bounds(source_directory)?;
+        let (lower, upper) = super::directory_family_path_bounds(source_directory)?;
 
         let artwork_guard = if snapshot
             .dependency_rows
@@ -692,8 +692,9 @@ impl FencedPublicationStore for HiqliteAuthStore {
             );
             statement_params[7] = Param::StmtOutputNamed(1, "id".into());
             statements.push((
-                "INSERT INTO watch_state(user_id,item_id,position_ms,duration_ms,watched,updated_at) \
-                 SELECT $1,$2,$3,$4,$5,$6 WHERE NOT EXISTS (SELECT 1 FROM watch_state WHERE user_id=$1 AND item_id=$2) \
+                "INSERT INTO watch_state(user_id,item_id,position_ms,duration_ms,watched,updated_at,signal_phase,signal_watched) \
+                 SELECT $1,$2,$3,$4,$5,$6,source.signal_phase,source.signal_watched \
+                 FROM watch_state source WHERE source.user_id=$1 AND source.item_id=$7 AND NOT EXISTS (SELECT 1 FROM watch_state WHERE user_id=$1 AND item_id=$2) \
                  AND EXISTS (SELECT 1 FROM watch_state WHERE user_id=$1 AND item_id=$7 AND position_ms=$3 \
                    AND duration_ms IS $4 AND watched=$5 AND updated_at=$6) AND $8=$9 \
                  AND EXISTS (SELECT 1 FROM job_leases WHERE resource=$10 AND owner_node_id=$11 \
@@ -1273,6 +1274,83 @@ impl FencedPublicationStore for HiqliteAuthStore {
         )
         .await?;
         Ok(())
+    }
+
+    async fn replace_tmdb_match_fenced(
+        &self,
+        change: &crate::store::TmdbMatchChange,
+        lease: &Lease,
+        replacement: &Lease,
+    ) -> Result<bool, StoreError> {
+        use crate::store::tmdb_match::{MATCHED_RATING_ROWS, REPLACE_MATCH, REPLACE_MATCH_UPDATE};
+
+        let mut statements = Vec::new();
+        for sql in [
+            format!(
+                "{REPLACE_MATCH} AND EXISTS (SELECT 1 FROM job_leases
+                WHERE resource = $5 AND owner_node_id = $6 AND fence = $7
+                  AND revision = $8 AND expires_at_ms = $9))
+                DELETE FROM library_annotations_ratings {MATCHED_RATING_ROWS}"
+            ),
+            format!(
+                "{REPLACE_MATCH} AND EXISTS (SELECT 1 FROM job_leases
+                WHERE resource = $5 AND owner_node_id = $6 AND fence = $7
+                  AND revision = $8 AND expires_at_ms = $9))
+                DELETE FROM library_annotations_rating_fetches {MATCHED_RATING_ROWS}"
+            ),
+        ] {
+            statements.push((
+                sql,
+                params![
+                    change.item_id,
+                    change.library_id,
+                    change.kind.as_str(),
+                    change.expected_tmdb_id,
+                    lease.resource.as_str(),
+                    lease.owner_node_id.as_str(),
+                    lease_i64("fence", lease.fence)?,
+                    lease_i64("revision", lease.revision)?,
+                    lease.expires_at_unix_ms,
+                ],
+            ));
+        }
+        // Append the UPDATE fence after the shared bindings so Hiqlite sees
+        // every parameter for the first time in binding order.
+        let selection = &change.selection;
+        let genres = serde_json::to_string(&selection.genres).map_err(database_error)?;
+        statements.push((
+            format!(
+                "{REPLACE_MATCH}{REPLACE_MATCH_UPDATE}
+                AND EXISTS (SELECT 1 FROM job_leases
+                WHERE resource = $15 AND owner_node_id = $16 AND fence = $17
+                  AND revision = $18 AND expires_at_ms = $19)"
+            ),
+            params![
+                change.item_id,
+                change.library_id,
+                change.kind.as_str(),
+                change.expected_tmdb_id,
+                selection.title.as_str(),
+                sort_title_for(&selection.title),
+                selection.tmdb_id,
+                selection.year,
+                selection.overview.as_deref(),
+                selection.imdb_id.as_deref(),
+                selection.air_date.as_deref(),
+                selection.runtime_ms,
+                genres,
+                self.now()?,
+                lease.resource.as_str(),
+                lease.owner_node_id.as_str(),
+                lease_i64("fence", lease.fence)?,
+                lease_i64("revision", lease.revision)?,
+                lease.expires_at_unix_ms,
+            ],
+        ));
+        let updated = self
+            .atomic_publication("replace_tmdb_match_fenced", lease, replacement, statements)
+            .await?;
+        Ok(updated.last().copied().unwrap_or_default() > 0)
     }
 
     async fn apply_series_tmdb_hint_fenced(
@@ -1978,8 +2056,8 @@ impl FencedPublicationStore for HiqliteAuthStore {
             (
                 "DELETE FROM items WHERE library_id = $1
                  AND EXISTS (SELECT 1 FROM scan_reconcile_guards WHERE library_id = $1)
-                 AND kind = 'season' AND id NOT IN (SELECT parent_id FROM items
-                   WHERE kind = 'episode' AND parent_id IS NOT NULL)
+                 AND kind = 'season' AND NOT EXISTS (SELECT 1 FROM items child
+                   WHERE child.parent_id = items.id AND child.kind = 'episode')
                  AND EXISTS (SELECT 1 FROM job_leases WHERE resource = $2
                    AND owner_node_id = $3 AND fence = $4 AND revision = $5
                    AND expires_at_ms = $6)"
@@ -1989,8 +2067,8 @@ impl FencedPublicationStore for HiqliteAuthStore {
             (
                 "DELETE FROM items WHERE library_id = $1
                  AND EXISTS (SELECT 1 FROM scan_reconcile_guards WHERE library_id = $1)
-                 AND kind = 'show' AND id NOT IN (SELECT parent_id FROM items
-                   WHERE kind = 'season' AND parent_id IS NOT NULL)
+                 AND kind = 'show' AND NOT EXISTS (SELECT 1 FROM items child
+                   WHERE child.parent_id = items.id AND child.kind = 'season')
                  AND EXISTS (SELECT 1 FROM job_leases WHERE resource = $2
                    AND owner_node_id = $3 AND fence = $4 AND revision = $5
                    AND expires_at_ms = $6)"

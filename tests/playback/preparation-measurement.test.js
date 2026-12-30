@@ -5,8 +5,36 @@ const test = require("node:test");
 const fsp = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const lab = require("../../scripts/playback-lab");
+
+test("browser preparation waits for the authenticated home route after document load", async () => {
+  const main = { dataset: { page: "home", phase: "shell" } };
+  const context = {
+    document: { readyState: "complete", getElementById: (id) => id === "main" ? main : null },
+    play() {},
+    watchPrepare() {},
+    render() {},
+    CAPS_Q: "video=h264",
+    ME: { username: "playback-lab" },
+  };
+  const capabilities = { browser: "Firefox", native_hls: false, mse: true };
+  const readiness = [];
+  const driver = {
+    async exec() {},
+    async reload() {},
+    async eval(expression) {
+      if (expression.includes("browserLabel()")) return capabilities;
+      readiness.push(vm.runInNewContext(expression, context));
+      main.dataset.phase = "settled";
+      return readiness.at(-1);
+    },
+  };
+
+  assert.deepEqual(await lab.prepareBrowser(driver, "synthetic-token"), capabilities);
+  assert.deepEqual(readiness, [false, true]);
+});
 
 async function withTempDir(run) {
   const directory = await fsp.mkdtemp(path.join(os.tmpdir(), "plurx-preparation-test-"));

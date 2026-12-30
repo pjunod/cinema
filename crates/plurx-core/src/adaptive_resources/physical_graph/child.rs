@@ -2,9 +2,7 @@
 //! pidfd authority; converting its output adapters preserves the same FDs.
 use super::*;
 #[cfg(target_os = "linux")]
-use std::fs::File;
-#[cfg(target_os = "linux")]
-use std::os::fd::OwnedFd;
+use crate::process::contained_launch::{install_native_stderr, install_native_stdout};
 use tokio::process::Child;
 
 pub(super) struct GraphChild {
@@ -67,18 +65,8 @@ impl GraphChild {
                 "original native pipe conversion is uncertain",
             ));
         }
-        convert_native_pipe(
-            child.take_stdout(),
-            &mut self.stdout,
-            adapter_uncertain,
-            tokio_stdout,
-        )?;
-        convert_native_pipe(
-            child.take_stderr(),
-            &mut self.stderr,
-            adapter_uncertain,
-            tokio_stderr,
-        )?;
+        install_native_stdout(child.take_stdout(), &mut self.stdout, adapter_uncertain)?;
+        install_native_stderr(child.take_stderr(), &mut self.stderr, adapter_uncertain)?;
         Ok(())
     }
 
@@ -130,6 +118,51 @@ impl GraphChild {
                     .try_wait()
                     .map(|status| status.map(std::process::ExitStatus::from_raw))
             }
+        }
+    }
+
+    /// Read this child's exit without reaping it. The pid and its process
+    /// group stay reserved, so signalling, the original wait and every
+    /// closure check that follows that wait are unchanged. `None` while it
+    /// runs, and also once the original wait has consumed it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn peek_exit(&self) -> io::Result<Option<std::process::ExitStatus>> {
+        use std::os::unix::process::ExitStatusExt;
+        let Some(pid) = self.id() else {
+            return Ok(None);
+        };
+        loop {
+            // SAFETY: `information` is a valid, zeroed out-parameter.
+            let mut information = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            // SAFETY: the un-reaped child still owns `pid`; WNOWAIT leaves it
+            // waitable for its original owner.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut information,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result != 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            // SAFETY: waitid succeeded, so these are its child-exit fields.
+            if unsafe { information.si_pid() } == 0 {
+                return Ok(None);
+            }
+            // SAFETY: as above.
+            let status = unsafe { information.si_status() };
+            let raw = match information.si_code {
+                libc::CLD_EXITED => (status & 0xff) << 8,
+                libc::CLD_DUMPED => status | 0x80,
+                _ => status,
+            };
+            return Ok(Some(std::process::ExitStatus::from_raw(raw)));
         }
     }
 
@@ -199,41 +232,11 @@ impl GraphChild {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn tokio_stdout(file: File) -> io::Result<ChildStdout> {
-    ChildStdout::from_std(std::process::ChildStdout::from(OwnedFd::from(file)))
-}
-
-#[cfg(target_os = "linux")]
-fn tokio_stderr(file: File) -> io::Result<ChildStderr> {
-    ChildStderr::from_std(std::process::ChildStderr::from(OwnedFd::from(file)))
-}
-
-#[cfg(target_os = "linux")]
-fn convert_native_pipe<T>(
-    original: Option<File>,
-    converted: &mut Option<T>,
-    uncertain: &mut bool,
-    convert: impl FnOnce(File) -> io::Result<T>,
-) -> io::Result<()> {
-    if *uncertain {
-        return Err(io::Error::other(
-            "original native pipe conversion already uncertain",
-        ));
-    }
-    if let Some(file) = original {
-        // Tokio owns this consuming conversion. On Err or unwind there is no
-        // returned descriptor or checked-close receipt for the original.
-        *uncertain = true;
-        *converted = Some(convert(file)?);
-        *uncertain = false;
-    }
-    Ok(())
-}
-
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
 
     #[tokio::test]
     async fn consuming_native_pipe_conversion_failure_preserves_other_original() {
@@ -252,29 +255,16 @@ mod tests {
             let mut converted_stdout = None;
             let mut converted_stderr = None;
             let mut uncertain = false;
-            let result = convert_native_pipe(
-                Some(stdout),
-                &mut converted_stdout,
-                &mut uncertain,
-                tokio_stdout,
-            )
-            .and_then(|()| {
-                convert_native_pipe(
-                    stderr.take(),
-                    &mut converted_stderr,
-                    &mut uncertain,
-                    tokio_stderr,
-                )
-            });
+            let result = install_native_stdout(Some(stdout), &mut converted_stdout, &mut uncertain)
+                .and_then(|()| {
+                    install_native_stderr(stderr.take(), &mut converted_stderr, &mut uncertain)
+                });
             assert!(result.is_err());
             assert!(uncertain);
             assert_eq!(converted_stdout.is_none(), fail_stdout);
             assert_eq!(stderr.is_some(), fail_stdout);
             assert!(converted_stderr.is_none());
-            assert!(
-                convert_native_pipe(None, &mut converted_stdout, &mut uncertain, tokio_stdout)
-                    .is_err()
-            );
+            assert!(install_native_stdout(None, &mut converted_stdout, &mut uncertain).is_err());
         }
     }
 }

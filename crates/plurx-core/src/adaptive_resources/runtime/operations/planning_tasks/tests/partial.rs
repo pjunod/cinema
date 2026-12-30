@@ -5,7 +5,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_one_probe_closure_keeps_p_and_m_charged_until_same_pending_engine_task_finishes() {
-    let root = tempfile::tempdir().expect("durable native fixture");
+    let root = crate::test_tempdir().expect("durable native fixture");
     let (runtime, mut owner, selection, native_deadline) =
         super::joined::actual_owner(root.path()).await;
     owner

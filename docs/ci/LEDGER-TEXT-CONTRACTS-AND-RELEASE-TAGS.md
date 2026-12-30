@@ -56,7 +56,7 @@ more were found while executing it; they follow the five.
    `make release-check` (`Makefile:1584-1592`) refuses a dirty tree, an
    already-existing `v$(VERSION)` tag, a missing `## [$(VERSION)]` changelog
    section, and then runs `scripts/validate run --profile ci --all --strict`;
-   `.github/workflows/release-readiness.yml` runs it. What is missing is the
+   `.forgejo/workflows/release-readiness.yml` runs it. What is missing is the
    schedule: that workflow is `workflow_dispatch:` only, and
    `tests/operations/test_contracts.py:3081` **asserts** `schedule:` is absent
    from it. [RELEASING.md](../RELEASING.md):178 nevertheless calls it "the

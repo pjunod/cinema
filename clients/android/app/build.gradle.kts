@@ -2,6 +2,8 @@ import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.FileSystemOperations
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
@@ -18,6 +20,9 @@ abstract class GenerateReaderAssets @Inject constructor(
     @get:InputDirectory
     abstract val sourceDirectory: DirectoryProperty
 
+    @get:Input
+    abstract val assetNames: ListProperty<String>
+
     @get:OutputDirectory
     abstract val outputDirectory: DirectoryProperty
 
@@ -25,7 +30,7 @@ abstract class GenerateReaderAssets @Inject constructor(
     fun generate() {
         fileSystem.sync {
             from(sourceDirectory)
-            include("reader.js", "offline-reader.js", "offline-reader.html")
+            include(assetNames.get())
             into(outputDirectory)
         }
     }
@@ -33,7 +38,15 @@ abstract class GenerateReaderAssets @Inject constructor(
 
 val generateReaderAssets = tasks.register<GenerateReaderAssets>("generateReaderAssets") {
     sourceDirectory.set(layout.projectDirectory.dir("../../../crates/plurxd/src/web"))
+    assetNames.set(listOf("reader.js", "offline-reader.js", "offline-reader.html"))
     outputDirectory.set(layout.buildDirectory.dir("generated/reader-assets"))
+}
+
+// The fixed speech clip Settings → Developer times on-device captions with.
+val generateCaptionAssets = tasks.register<GenerateReaderAssets>("generateCaptionAssets") {
+    sourceDirectory.set(layout.projectDirectory.dir("../../../crates/plurxd-media-core/src/subtitle_models"))
+    assetNames.set(listOf("self-test.wav"))
+    outputDirectory.set(layout.buildDirectory.dir("generated/caption-assets"))
 }
 
 /**
@@ -139,7 +152,7 @@ android {
         minSdk = 28
         targetSdk = 37
         versionCode = plurxVersionCode
-        versionName = "0.10.1"
+        versionName = "0.13.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -221,6 +234,11 @@ android {
     testOptions {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
+            // 512 MiB exhausted the heap in run 22783. At 1 GiB, the long-lived
+            // worker reached 3.6 GiB RSS and the build slice killed it (22796).
+            // Recycle between groups of classes to release native memory too.
+            it.maxHeapSize = "1g"
+            it.forkEvery = 32
             // Robolectric downloads framework jars outside Gradle's repositories.
             it.systemProperty(
                 "robolectric.dependency.repo.url",
@@ -244,6 +262,10 @@ androidComponents {
     onVariants(selector().all()) { variant ->
         variant.sources.assets?.addGeneratedSourceDirectory(
             generateReaderAssets,
+            GenerateReaderAssets::outputDirectory,
+        )
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            generateCaptionAssets,
             GenerateReaderAssets::outputDirectory,
         )
     }
@@ -277,6 +299,9 @@ dependencies {
     implementation(libs.zxing.core)
     implementation(libs.firebase.messaging)
     implementation(libs.androidx.core.ktx)
+    // The fold's posture and position (ui/WindowFold.kt). Already on the
+    // runtime classpath through Compose; declared because the app reads it.
+    implementation(libs.androidx.window)
     implementation(libs.androidx.profileinstaller)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
@@ -308,6 +333,14 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.robolectric)
+    // Compose UI tests on Robolectric: the playback-info screenshot host
+    // (PlaybackInfoScreenshotTest) renders the real panel off-device.
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.ui.test.junit4)
+    // The androidTest versions, so ui-test resolves the same test stack.
+    testImplementation(libs.androidx.test.espresso)
+    testImplementation(libs.androidx.test.ext.junit)
+    testImplementation(libs.androidx.test.runner)
     // The reporter's rules are about ordering and backoff, so its tests drive
     // a virtual clock rather than waiting out real seconds.
     testImplementation(libs.kotlin.test.junit)

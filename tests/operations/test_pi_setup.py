@@ -89,16 +89,16 @@ class PiSetupTests(unittest.TestCase):
         self.assertFalse(any(line.startswith('ReadWritePaths=') and line.split('=', 1)[1] in ('/tmp', '/var/tmp') for line in lines))
 
     def test_compose_media_read_only_and_provider_build_selection(self):
-        env, text = setup.docker_files(self.args(), {'compose_service': {'build': {'dockerfile': 'Dockerfile.pi'}}})
+        env, text = setup.docker_files(self.args(), {'compose_service': {'build': {'dockerfile': 'docker/Dockerfile.pi'}}})
         service = json.loads(text)['services']['plurxd']
         self.assertTrue(service['volumes'][0]['read_only'])
-        self.assertEqual(service['build']['dockerfile'], 'Dockerfile.pi')
+        self.assertEqual(service['build']['dockerfile'], 'docker/Dockerfile.pi')
         self.assertIn('PLURX_DATA=/srv/plurx', env)
         with self.assertRaises(ValueError):
             setup.docker_files(self.args(), {'compose_service': {'privileged': True}})
 
     def test_pi_docker_scopes_namespace_profile_and_readonly_platform_proof_to_server(self):
-        _, text = setup.docker_files(self.args(), {'compose_service': {'build': {'dockerfile': 'Dockerfile.pi'}}})
+        _, text = setup.docker_files(self.args(), {'compose_service': {'build': {'dockerfile': 'docker/Dockerfile.pi'}}})
         services = json.loads(text)['services']
         server = services['plurxd']
         self.assertEqual(server['security_opt'], ['seccomp=' + str(setup.SECCOMP)])
@@ -239,6 +239,52 @@ class PiSetupTests(unittest.TestCase):
             stops = [i for i, event in enumerate(events) if event == ('run', ['systemctl', 'stop', 'plurxd'])]
             self.assertGreaterEqual(len(stops), 2)
             self.assertLess(stops[-1], restore)
+
+    def docker_upgrade_failure(self, *replaced):
+        """Fail a Docker upgrade at `make docker-up`; return the Compose commands of its rollback."""
+        with self.native_host() as (root, previous, events, service):
+            previous.update(runtime='docker', files={})
+            override = root / 'deploy/docker-compose.override.yml'
+            override.write_text('old override')
+            containers = {'plurxd': 'old-server', 'plurx-discovery': 'old-discovery'}
+            native_run = setup.run.side_effect
+            def run(argv, **kwargs):
+                command = list(map(str, argv))
+                if command[:2] == ['docker', 'inspect']:
+                    events.append(('run', command))
+                    return {'{{.Image}}': 'sha256:old', '{{.State.Running}}': 'true', '{{.Id}}': containers[command[-1]],
+                            '{{.Id}} {{.State.Running}}': containers[command[-1]] + ' true'}[command[3]] + '\n'
+                if command[:2] == ['make', 'docker-up']:
+                    self.assertEqual(override.read_text(), 'new override')
+                    containers.update({name: 'new' for name in replaced})
+                    raise subprocess.CalledProcessError(2, command)
+                if command[:2] == ['git', 'log']:
+                    return '1\n'
+                return native_run(argv, **kwargs)
+            budget = types.SimpleNamespace(parse_duration=lambda period, label=None: 60)
+            with patch.object(setup, 'run', side_effect=run), patch.object(setup, 'conflict'), \
+                 patch.object(setup, 'package_tools'), patch.object(setup, 'provision', return_value={}), \
+                 patch.object(setup, 'runtime_contract'), patch.object(setup, 'install_seccomp_profile'), \
+                 patch.object(setup, 'docker_files', return_value=('new env', 'new override')), \
+                 patch.object(setup, 'load_script', return_value=budget), patch.object(setup, 'wait_ready'), \
+                 patch.object(setup.platform, 'node', return_value='media1'):
+                for path in setup.seccomp_paths():
+                    path.write_text('profile')
+                with self.assertRaises(subprocess.CalledProcessError):
+                    setup.install(self.args(command='upgrade', media=[], data_dir=root), previous)
+            self.assertEqual(override.read_text(), 'old override')
+            self.assertFalse(setup.JOURNAL.exists())
+            return [event[1][2:] for event in events if event[0] == 'run' and event[1][:2] == ['docker', 'compose']]
+
+    def test_refused_docker_upgrade_leaves_the_running_server_alone(self):
+        self.assertEqual(self.docker_upgrade_failure(), [])
+
+    def test_failed_docker_replacement_is_stopped_and_rolled_back(self):
+        up = ['up', '-d', '--no-build', '--pull', 'never']
+        self.assertEqual(self.docker_upgrade_failure('plurxd'), [['stop'], up])
+        # The server itself was never touched, so it keeps running.
+        self.assertEqual(self.docker_upgrade_failure('plurx-discovery'),
+                         [['stop', 'plurx-discovery'], [*up, '--no-deps', 'plurx-discovery']])
 
     def test_interrupted_first_install_reconciles_new_owned_files_and_preserves_data(self):
         with self.native_host() as (root, previous, events, service):
@@ -394,7 +440,7 @@ class PiSetupTests(unittest.TestCase):
             setup.UNIT.unlink()
             setup.BINARY.unlink()
             args = self.args(data_dir=root, media=[])
-            runtime = {'compose_service': {'image': 'plurx-pi:local', 'build': {'context': str(root), 'dockerfile': 'Dockerfile.pi'}}}
+            runtime = {'compose_service': {'image': 'plurx-pi:local', 'build': {'context': str(root), 'dockerfile': 'docker/Dockerfile.pi'}}}
             def command(argv, **kwargs):
                 values = list(map(str, argv))
                 events.append(('docker-command', values))
@@ -410,6 +456,7 @@ class PiSetupTests(unittest.TestCase):
                  patch.object(setup, 'run', side_effect=command), \
                  patch.object(setup, 'load_script', return_value=contract), \
                  patch.object(setup, 'finish_transaction'), \
+                 patch.object(setup.platform, 'node', return_value='pi-fixture.lan'), \
                  patch.object(setup, 'wait_ready') as ready, contextlib.redirect_stdout(io.StringIO()):
                 setup.install(args, None)
             ready.assert_called_once_with('http://127.0.0.1:32400', 18135.0)
@@ -452,7 +499,7 @@ class PiSetupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             setup.runtime_contract(self.args(server_runtime='native'), {'ffmpeg': '/tmp/ffmpeg'})
         with self.assertRaises(ValueError):
-            setup.runtime_contract(self.args(), {'compose_service': {'build': {'context': '/tmp/unrelated', 'dockerfile': 'Dockerfile.pi'}}})
+            setup.runtime_contract(self.args(), {'compose_service': {'build': {'context': '/tmp/unrelated', 'dockerfile': 'docker/Dockerfile.pi'}}})
 
     def test_browser_promotion_refuses_unmanaged_setuid_source_before_root_copy(self):
         with patch.object(setup, 'run') as run:
@@ -522,7 +569,7 @@ class PiSetupTests(unittest.TestCase):
             profile = home / 'existing-profile.json'
             profile.write_bytes((setup.ASSETS / 'pi-worker-seccomp.json').read_bytes())
             result = {'schema': 1, 'compose_service': {'image': 'pi:source',
-                      'build': {'context': str(setup.ROOT), 'dockerfile': 'Dockerfile.pi'},
+                      'build': {'context': str(setup.ROOT), 'dockerfile': 'docker/Dockerfile.pi'},
                       'environment': {'PLURX_FFMPEG': '/opt/plurx-runtime/pi/bin/ffmpeg',
                                       'PLURX_FFPROBE': '/opt/plurx-runtime/pi/bin/ffprobe'}}}
             with patch.object(Path, 'home', return_value=home), patch.object(setup, 'root_protected', return_value=True), \

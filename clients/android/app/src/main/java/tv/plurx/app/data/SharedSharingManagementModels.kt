@@ -54,7 +54,37 @@ internal data class SharedSharingEndpointFields(val id: String = java.util.UUID.
         require(row.endpoints.size in 1..4 && SharedSharingValidation.code(pairing_code))
     }
 }
-@Serializable internal data class SharedSharingInvitation(val id: String, val invitation: String, val expires_at_ms: Long)
+/**
+ * What the app can say about an import row of a kind it does not manage (its
+ * `pairing_code` is null: never paired with a Cinema): its id, which must be a
+ * canonical UUID like every import's, and the name and state when they are
+ * legible and bounded. It carries no action.
+ */
+internal data class SharedSharingUnmanagedImport(val id: String, val sourceName: String?, val state: String?) {
+    companion object {
+        private val BIDI = setOf(0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069)
+        fun from(wire: kotlinx.serialization.json.JsonObject): SharedSharingUnmanagedImport {
+            val summary = wire["import"] as? kotlinx.serialization.json.JsonObject
+            fun text(key: String): String? = (summary?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+            val id = requireNotNull(text("id")?.takeIf(PlaybackFileContext::canonicalUuid))
+            // Each field on its own: an illegible name or state is left out, never the row.
+            val name = text("source_name")?.trim()?.let(::displayable)
+            val state = text("state")?.takeIf { it.matches(Regex("^[a-z_]{1,32}$")) }
+            return SharedSharingUnmanagedImport(id, name, state)
+        }
+        /** A name shown as it is: non-empty, at most 256 bytes, and free of
+         *  control and bidirectional formatting characters. */
+        fun displayable(name: String): String? = name.takeIf {
+            it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 256 &&
+                it.codePoints().noneMatch { cp -> Character.getType(cp) == Character.CONTROL.toInt() || cp in BIDI }
+        }
+    }
+}
+/** The whole import list: the rows the app manages, and the ones it shows read-only. */
+internal data class SharedSharingImports(val managed: List<SharedSharingImport>, val unmanaged: List<SharedSharingUnmanagedImport>)
+@Serializable internal data class SharedSharingInvitation(val id: String, val invitation: String, val expires_at_ms: Long,
+    /** The same invitation packed for a small QR code. A server from before it sends none. */
+    val invitation_qr: String? = null)
 @Serializable internal data class SharedSharingLocalLibrary(val id: Long, val name: String, val kind: String)
 @Serializable internal data class SharedSharingViewer(val id: Long, val username: String, val is_admin: Boolean)
 @Serializable internal data class SharedSharingAssignmentGroup(val library_id: String, val user_ids: List<Long>)
@@ -115,6 +145,30 @@ internal class SharedSharingAssignmentMatrix(row: SharedSharingImportSummary,
 internal object SharedSharingValidation {
     fun ids(values: List<String>) { require(values.size <= 64 && values.toSet().size == values.size && values.all(PlaybackFileContext::canonicalId)) }
     fun invitation(value: String): Boolean = value.matches(Regex("^(cinema-share-v1:[A-Za-z0-9_-]{1,10923}|cinema-connect-v1:[A-Za-z0-9_-]{1,15000})$"))
+    private const val COMPACT_PREFIX = "cinema-connect-qr1:"
+    /** Version 40 at low correction, the most bytes one QR code can hold. */
+    private const val COMPACT_MAX_LENGTH = 2953
+    private val compact = Regex("(\\{[ -~]*\\})\\n(\\[\\{[ -~]*\\}\\])")
+    /**
+     * The invitation text for a scanned payload. The QR-only compact form carries the JSON inside a
+     * `cinema-connect-v1` text without its two base64 layers: prefix, invitation JSON, newline, network
+     * JSON, in printable ASCII. A scan restores the v1 text; the v1 checks here and on the server stay
+     * the authority.
+     */
+    fun scannedInvitation(value: String): String {
+        val refused = "That QR code does not contain a Cinema sharing invitation."
+        if (value.startsWith(SharedSharingPackedInvitation.PREFIX))
+            return requireNotNull(SharedSharingPackedInvitation.unpack(value)?.takeIf(::invitation)) { refused }
+        val text = if (!value.startsWith(COMPACT_PREFIX)) value else {
+            require(value.length <= COMPACT_MAX_LENGTH) { refused }
+            val (invitation, network) = requireNotNull(compact.matchEntire(value.substring(COMPACT_PREFIX.length))) { refused }.destructured
+            val encoder = java.util.Base64.getUrlEncoder().withoutPadding()
+            fun encode(json: String) = encoder.encodeToString(json.toByteArray(Charsets.US_ASCII))
+            "cinema-connect-v1:" + encode("""{"version":1,"invitation":"cinema-share-v1:${encode(invitation)}","network":$network}""")
+        }
+        require(invitation(text)) { refused }
+        return text
+    }
     fun code(value: String): Boolean = value.matches(Regex("^[0-9a-f]{16}$"))
     fun assignments(values: List<SharedSharingAssignmentGroup>) {
         ids(values.map { it.library_id })
@@ -125,7 +179,8 @@ internal object SharedSharingValidation {
 /** Transient, account-bound pairing material; request completion never overwrites a newer edit. */
 internal class SharedSharingSecretDraft private constructor(beforeObserver: (() -> Unit)?) {
     constructor() : this(null)
-    data class Snapshot(val revision: Long, val invitation: String, val pairingCode: String)
+    /** [packedQr] belongs to exactly this [invitation]; any other edit of the text drops it. */
+    data class Snapshot(val revision: Long, val invitation: String, val pairingCode: String, val packedQr: String? = null)
     private val lock = Any()
     private val invalidation = kotlinx.coroutines.flow.MutableStateFlow(0L)
     val invalidations: kotlinx.coroutines.flow.StateFlow<Long> = invalidation
@@ -135,6 +190,7 @@ internal class SharedSharingSecretDraft private constructor(beforeObserver: (() 
     private var revision = 0L
     private var invitationValue = ""
     private var codeValue = ""
+    private var packedValue: String? = null
     private var observation: Long? = null
     init {
         beforeObserver?.invoke()
@@ -145,14 +201,14 @@ internal class SharedSharingSecretDraft private constructor(beforeObserver: (() 
         if (registration.generation != authorization.generation || !current()) retire()
     }
     private fun current(): Boolean = Session.playbackAuthorization() == authorization && authorization.token != null
-    fun edit(invitation: String? = null, pairingCode: String? = null) = synchronized(lock) {
+    fun edit(invitation: String? = null, pairingCode: String? = null, packedQr: String? = null) = synchronized(lock) {
         if (!active || !current()) { clearLocked(); return@synchronized }
-        if (invitation != null) invitationValue = invitation
+        if (invitation != null) { invitationValue = invitation; packedValue = packedQr }
         if (pairingCode != null) codeValue = pairingCode
         revision++; invalidation.value = revision
     }
     fun snapshot(): Snapshot? = synchronized(lock) {
-        if (!active || !current()) { clearLocked(); null } else Snapshot(revision, invitationValue, codeValue)
+        if (!active || !current()) { clearLocked(); null } else Snapshot(revision, invitationValue, codeValue, packedValue)
     }
     fun accepts(requestedRevision: Long): Boolean = synchronized(lock) {
         if (!active || !current()) { clearLocked(); false } else revision == requestedRevision
@@ -161,13 +217,12 @@ internal class SharedSharingSecretDraft private constructor(beforeObserver: (() 
     fun acceptInvitation(value: String, requestedRevision: Long): Boolean = synchronized(lock) {
         if (!active || !current()) { clearLocked(); return@synchronized false }
         if (revision != requestedRevision) return@synchronized false
-        require(SharedSharingValidation.invitation(value)) { "That QR code does not contain a Cinema sharing invitation." }
-        invitationValue = value; revision++; invalidation.value = revision; true
+        invitationValue = SharedSharingValidation.scannedInvitation(value); packedValue = null; revision++; invalidation.value = revision; true
     }
     fun clear(requestedRevision: Long) = synchronized(lock) {
-        if (active && current() && revision == requestedRevision) { invitationValue = ""; codeValue = ""; revision++; invalidation.value = revision }
+        if (active && current() && revision == requestedRevision) { invitationValue = ""; codeValue = ""; packedValue = null; revision++; invalidation.value = revision }
     }
-    private fun clearLocked() { active = false; invitationValue = ""; codeValue = ""; revision++ }
+    private fun clearLocked() { active = false; invitationValue = ""; codeValue = ""; packedValue = null; revision++ }
     fun retire() {
         synchronized(lock) { clearLocked(); invalidation.value = revision }
     }

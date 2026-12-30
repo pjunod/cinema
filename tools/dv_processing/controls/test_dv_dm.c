@@ -422,17 +422,21 @@ int main(int argc, char **argv) {
   // 8b. Black planes stay neutral across chromatic source probes and target classes.
   black_plane_is_neutral(&c29);
 
-  // 9. Pinned CM29 model outputs for float32 PQ probes [0.75,0.75,0.75] and
-  // [0.62,0.45,0.38]. Reproduced from dm_closed_form.h SHA-256
-  // 68719148b379a948e7db324289778fa22cfca5ba218a0efebb4b583ff13715f3 with L1
-  // [80,1528,3728]/4095, source 4000/.005, ms=-1, and the exact L2 codes below.
-  // CM4 pins above remain unchanged; all values here are model outputs, not vendor measurements.
+  // 9. Pinned model outputs for float32 PQ probes [0.75,0.75,0.75] and [0.62,0.45,0.38], the
+  // detail stage off. Model outputs, not vendor measurements. Re-derived on main a85f73b84e
+  // (gcc 12, the pinned DV dependency image; clang on arm64 agrees to the printed digit) after
+  // two intended model changes that did not re-pin them: 3185bac989 labels the CM4 six-vector
+  // knots from the L9 source gamut (rows 0-2: c4 carries saturation-vector trims, so the colour
+  // probe moves and the grey probe does not), and db36550fe3 maps exact 600/1000/2000-nit CM29
+  // P3 targets through the measured gamut table (row 3; row 4, BT.709 100 nits, keeps the
+  // analytic mapping). The image build runs this control (Dockerfile, dv-processing-helpers),
+  // so a model change that moves these fails there.
   float probe[8] = {0.75f, 0.75f, 0.75f, 1, 0.62f, 0.45f, 0.38f, 1};
   const struct { const rpu *r; unsigned nits; enum dm_prim prim; double g[6]; } golden[] = {
-    {&c4, 1000, DM_P3D65, {0.5987818, 0.5987818, 0.5987818, 0.4802569, 0.3451082, 0.2869328}},
-    {&c4, 400, DM_P3D65, {0.6024639, 0.6024639, 0.6024639, 0.5226588, 0.3718402, 0.3081956}},
-    {&c4, 100, DM_BT709, {0.5080784, 0.5080784, 0.5080784, 0.4660859, 0.3247151, 0.2794885}},
-    {&c29, 1000, DM_P3D65, {0.6817444, 0.6817445, 0.6817446, 0.6095730, 0.4369125, 0.3669640}}, // L2 2010/2180/2075/2050/2179
+    {&c4, 1000, DM_P3D65, {0.5987818, 0.5987818, 0.5987818, 0.4809225, 0.3441838, 0.2854625}},
+    {&c4, 400, DM_P3D65, {0.6024639, 0.6024639, 0.6024639, 0.5229400, 0.3714009, 0.3075300}},
+    {&c4, 100, DM_BT709, {0.5080784, 0.5080784, 0.5080784, 0.4665197, 0.3292800, 0.2834596}},
+    {&c29, 1000, DM_P3D65, {0.6817433, 0.6817456, 0.6817442, 0.6095833, 0.4369191, 0.3669613}}, // L2 2010/2180/2075/2050/2179
     {&c29, 100, DM_BT709, {0.4840604, 0.4840600, 0.4840603, 0.4678732, 0.3429843, 0.2862816}}, // L2 2076/2030/2000/2020/2030
   };
   int bad = 0;

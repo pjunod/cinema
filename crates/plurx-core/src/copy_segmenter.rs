@@ -234,8 +234,18 @@ impl From<std::io::Error> for PublishError {
 }
 
 pub trait CopyPublicationSink {
+    /// Physical limit on one serialized media segment, independent of cut policy.
+    fn max_segment_bytes(&self) -> usize {
+        usize::MAX
+    }
+
     fn first_media_sequence(&self) -> u64 {
         0
+    }
+
+    /// Authenticate the input init before any metadata normalization.
+    fn validate_opening_init(&self, _init: &Init) -> Result<(), &'static str> {
+        Ok(())
     }
 
     /// Observe the original first fragment before any video conversion.
@@ -243,15 +253,40 @@ pub trait CopyPublicationSink {
         &mut self,
         _init: &Init,
         _fragment: &fmp4::Fragment,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async {}
+    ) -> impl std::future::Future<Output = Result<(), &'static str>> + Send {
+        async { Ok(()) }
     }
 
     fn observe_dv_enhancement_layer(
         &mut self,
         _layer: crate::transcode::dvconvert::EnhancementLayer,
-    ) {
+    ) -> Result<(), &'static str> {
+        Ok(())
     }
+
+    /// Whether this sink rewrites fragments before they are segmented.
+    fn rewrites_fragments(&self) -> bool {
+        false
+    }
+
+    /// Rewrite a fragment's samples after any video conversion and before
+    /// the segmenter (the rolling writers of HDR10+, E-3EDECE2CA6). `init` is
+    /// the session's video init as the muxer wrote it.
+    fn rewrite_fragment(
+        &mut self,
+        _init: &Init,
+        _fragment: &mut fmp4::Fragment,
+    ) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// One fragment has arrived, before the segmenter decides whether it
+    /// completes a segment. The finest progress this pipe can show.
+    fn observe_fragment(&mut self, _fragment: &fmp4::Fragment) {}
+
+    /// The lead to name in every playlist, known before the first segment is
+    /// written (`fmp4::picture_lead_line`).
+    fn set_picture_lead(&mut self, lead_ms: u32);
 
     fn torn_down(&self) -> impl std::future::Future<Output = bool> + Send;
     fn write_init(
@@ -267,7 +302,8 @@ pub trait CopyPublicationSink {
     fn verify_endlist(&self) -> impl std::future::Future<Output = std::io::Result<bool>> + Send;
 }
 
-fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisionRecord, String> {
+/// Describe the Profile 8.1 output using the source's stored Dolby Vision level.
+pub fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisionRecord, String> {
     let level = file
         .dolby_vision
         .level
@@ -276,6 +312,13 @@ fn converted_dolby_vision_record(file: &MediaFile) -> Result<fmp4::DolbyVisionRe
     fmp4::DolbyVisionRecord::new(8, level, false, true, true, 1).map_err(|error| error.to_string())
 }
 
+/// `from_film_start`: the pipe begins with the film's first picture, not at a
+/// seek. Only then are the init's parameter sets known to be the ones in force
+/// ([`fmp4::HevcActiveSets`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one copy's pipe, sink, policy, source and clock, each owned by its caller"
+)]
 pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     src: R,
     sink: &mut S,
@@ -283,6 +326,8 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    from_film_start: bool,
+    film_zero_seconds: Option<u32>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
     run_copy_pipe_with(
@@ -292,6 +337,8 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
         limits,
         source,
         video,
+        from_film_start,
+        film_zero_seconds,
         None,
         cancellation,
     )
@@ -301,6 +348,10 @@ pub async fn run_copy_pipe<R: AsyncRead + Unpin, S: CopyPublicationSink>(
 /// The admitted copy graph moves this exact parser reservation into the
 /// original registered task. An overflowing box or input buffer refuses the
 /// stream without silently growing the native-work partition.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one copy's pipe, sink, policy, source and clock, each owned by its caller"
+)]
 pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     src: R,
     sink: &mut S,
@@ -308,6 +359,8 @@ pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    from_film_start: bool,
+    film_zero_seconds: Option<u32>,
     parser: PreparedCopyParser,
 ) -> Outcome {
     run_copy_pipe_with(
@@ -317,6 +370,8 @@ pub async fn run_copy_pipe_prepared<R: AsyncRead + Unpin, S: CopyPublicationSink
         limits,
         source,
         video,
+        from_film_start,
+        film_zero_seconds,
         Some(parser),
         None,
     )
@@ -334,6 +389,8 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     limits: Limits,
     source: &MediaFile,
     video: CopyVideoOptions,
+    from_film_start: bool,
+    film_zero_seconds: Option<u32>,
     parser: Option<PreparedCopyParser>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
 ) -> Outcome {
@@ -356,8 +413,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
     // ffmpeg may put HDR10's static SEIs only in that sample; Apple needs the
     // same records in hvcC before it will accept a PQ HLS variant.
     let mut pending_init: Option<(Init, fmp4::CutPolicy)> = None;
+    // The init a rewriting sink is given once the segmenter owns the muxer's.
+    let mut rewrite_init: Option<Init> = None;
     let mut segmenter: Option<Segmenter> = None;
     let mut guarded_dvh1_init: Option<Init> = None;
+    // The served init and the parameter sets in force, for a copy that keeps
+    // its in-band sets. The dvh1 guard proves every set equal to the init's,
+    // so a guarded stream has none to write.
+    let mut entry_sets: Option<(Init, fmp4::HevcActiveSets)> = None;
     let mut converter: Option<crate::vod_generation::conversion::Converter> = None;
     let mut warned_memory = false;
 
@@ -437,6 +500,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                         return Outcome::InvalidHevcConfiguration(
                             "rolling dvh1 decoder configuration changed after publication".into(),
                         );
+                    }
+                    if segmenter.is_none() {
+                        if let Err(reason) = sink.validate_opening_init(&init) {
+                            return Outcome::ReaderFailed {
+                                reason: reason.to_owned(),
+                                counts: SegmentCounts::default(),
+                            };
+                        }
                     }
                     let Some(init_video) = init.video() else {
                         return Outcome::Unsupported("the pipe's moov has no video track".into());
@@ -568,7 +639,12 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                 }
                 Unit::Fragment(mut fragment) => {
                     if let Some((init, _)) = pending_init.as_ref() {
-                        sink.observe_first_fragment(init, &fragment).await;
+                        if let Err(reason) = sink.observe_first_fragment(init, &fragment).await {
+                            return Outcome::ReaderFailed {
+                                reason: reason.to_owned(),
+                                counts: SegmentCounts::default(),
+                            };
+                        }
                     }
                     if let Some(converter) = converter.as_mut() {
                         let before = converter.report().source_profile;
@@ -589,7 +665,11 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             );
                         }
                         if before.is_none() && report.source_profile.is_some() {
-                            sink.observe_dv_enhancement_layer(report.enhancement_layer);
+                            if let Err(reason) =
+                                sink.observe_dv_enhancement_layer(report.enhancement_layer)
+                            {
+                                return Outcome::InvalidHevcConfiguration(reason.to_owned());
+                            }
                             tracing::info!(
                                 session = %session_id,
                                 source_profile = report.source_profile,
@@ -597,6 +677,14 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                                 "converting Dolby Vision to Profile 8.1: {}",
                                 report.enhancement_layer.reason()
                             );
+                        }
+                    }
+                    if sink.rewrites_fragments() {
+                        if rewrite_init.is_none() {
+                            rewrite_init = pending_init.as_ref().map(|(init, _)| init.clone());
+                        }
+                        if let Some(init) = rewrite_init.as_ref() {
+                            sink.rewrite_fragment(init, &mut fragment).await;
                         }
                     }
                     if segmenter.is_none() {
@@ -617,7 +705,7 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                         match fmp4::promote_hevc_parameter_sets(&mut init, &fragment) {
                             Ok(true) => tracing::info!(
                                 session = %session_id,
-                                "promoted in-band HEVC parameter sets into the HLS init segment"
+                                "completed the HEVC parameter sets in the HLS init segment"
                             ),
                             Ok(false) => {}
                             Err(error) => {
@@ -688,6 +776,15 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                             }
                             guarded_dvh1_init = Some(init.clone());
                             reader.reject_reinitialization();
+                        } else if retain_hevc_parameter_sets {
+                            match fmp4::HevcActiveSets::new(&init, from_film_start) {
+                                Ok(sets) => entry_sets = Some((init.clone(), sets)),
+                                Err(error) => {
+                                    return Outcome::InvalidHevcConfiguration(format!(
+                                        "reading the init's parameter sets: {error}"
+                                    ))
+                                }
+                            }
                         }
                         if let Err(e) = sink.write_init(&init).await {
                             return if sink.torn_down().await {
@@ -699,35 +796,61 @@ async fn run_copy_pipe_with<R: AsyncRead + Unpin, S: CopyPublicationSink>(
                                 }
                             };
                         }
-                        let candidate = if let Some((pending, max_bytes)) =
-                            pending_reservation.take()
-                        {
-                            match Segmenter::new_copy_bounded(init, policy, pending, max_bytes) {
-                                Ok(segmenter) => segmenter,
-                                Err(error) => {
-                                    return Outcome::ReaderFailed {
-                                        reason: format!("bounded copy segmenter: {error}"),
-                                        counts: SegmentCounts::default(),
+                        let candidate =
+                            if let Some((pending, max_bytes)) = pending_reservation.take() {
+                                match Segmenter::new_copy_bounded(
+                                    init,
+                                    policy,
+                                    pending,
+                                    max_bytes,
+                                    sink.max_segment_bytes(),
+                                ) {
+                                    Ok(segmenter) => segmenter,
+                                    Err(error) => {
+                                        return Outcome::ReaderFailed {
+                                            reason: format!("bounded copy segmenter: {error}"),
+                                            counts: SegmentCounts::default(),
+                                        }
                                     }
                                 }
-                            }
-                        } else {
-                            Segmenter::starting_at(init, policy, sink.first_media_sequence())
-                        };
-                        segmenter = Some(candidate.retaining_hevc_parameter_sets(
-                            retain_hevc_parameter_sets && !guard_dvh1,
-                        ));
+                            } else {
+                                Segmenter::starting_at(init, policy, sink.first_media_sequence())
+                            };
+                        segmenter = Some(
+                            candidate
+                                .retaining_hevc_parameter_sets(
+                                    retain_hevc_parameter_sets && !guard_dvh1,
+                                )
+                                .placing_film_zero(film_zero_seconds)
+                                .leading_with_soundtrack(true),
+                        );
                     }
                     if let Some(init) = guarded_dvh1_init.as_ref() {
                         if let Err(error) = fmp4::validate_rolling_dvh1_fragment(init, &fragment) {
                             return Outcome::InvalidHevcConfiguration(error.to_string());
                         }
                     }
+                    if let Some((init, sets)) = entry_sets.as_mut() {
+                        if let Err(error) =
+                            sets.fill(init, &mut fragment, video.hevc_parameter_sets_vary())
+                        {
+                            return Outcome::ReaderFailed {
+                                reason: format!("writing the parameter sets in force: {error}"),
+                                counts: segmenter
+                                    .as_ref()
+                                    .map_or_else(SegmentCounts::default, Segmenter::counts),
+                            };
+                        }
+                    }
                     let Some(seg) = segmenter.as_mut() else {
                         unreachable!("the first fragment constructs the segmenter");
                     };
+                    sink.observe_fragment(&fragment);
                     match seg.push(fragment) {
                         Ok(Some(published)) => {
+                            if let Some(lead_ms) = seg.picture_lead_ms() {
+                                sink.set_picture_lead(lead_ms);
+                            }
                             if let Err(e) = sink.write_segment(&published).await {
                                 if let PublishError::Contract(reason) = e {
                                     return Outcome::Unsupported(reason);
@@ -823,6 +946,9 @@ async fn finish<S: CopyPublicationSink>(
         // stops growing.
         match seg.finish() {
             Ok(published) => {
+                if let Some(lead_ms) = seg.picture_lead_ms() {
+                    sink.set_picture_lead(lead_ms);
+                }
                 for segment in published {
                     if let Err(e) = sink.write_segment(&segment).await {
                         if let PublishError::Contract(reason) = e {

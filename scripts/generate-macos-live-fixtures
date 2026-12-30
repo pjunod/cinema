@@ -4,9 +4,11 @@ import argparse
 import copy
 import hashlib
 import importlib.machinery
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 
 def run(argv):
@@ -28,8 +30,11 @@ def main():
         parser.error("explicit absolute programs required")
     args.output.mkdir(parents=True, exist_ok=False)
     initial = json.loads((args.initial / "manifest.json").read_text())
-    generator = importlib.machinery.SourceFileLoader(
-        "live_analytic", str(Path(__file__).with_name("generate-macos-video-fixtures"))).load_module()
+    loader = importlib.machinery.SourceFileLoader(
+        "live_analytic", str(Path(__file__).with_name("generate-macos-video-fixtures")))
+    generator = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    sys.modules[generator.__name__] = generator
+    loader.exec_module(generator)
     records = []
     colors = ["-color_primaries", "bt709", "-color_trc", "bt709",
               "-colorspace", "bt709", "-color_range", "tv"]

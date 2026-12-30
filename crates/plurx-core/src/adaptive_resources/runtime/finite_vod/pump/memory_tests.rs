@@ -49,7 +49,8 @@ async fn fixed_mailbox_preserves_backpressure_and_receives_pending_event_after_w
 #[test]
 fn initialized_event_has_one_bounded_clone_without_promotion_backing() {
     let original = identity();
-    let SoftwareVodEvent::Initialized(cloned) = initialized_event(&original).expect("AVC identity")
+    let SoftwareVodEvent::Initialized(cloned) =
+        initialized_event(&original, true).expect("AVC identity")
     else {
         panic!("initialization event");
     };
@@ -65,18 +66,33 @@ fn initialized_event_has_one_bounded_clone_without_promotion_backing() {
 fn rich_or_oversized_identity_is_refused_before_event_clone() {
     let mut rich = identity();
     rich.promotion.parameter_sets.push(vec![0; 1024]);
-    assert!(initialized_event(&rich).is_err());
+    assert!(initialized_event(&rich, true).is_err());
     assert_eq!(rich.promotion.parameter_sets[0].len(), 1024);
     let mut oversized = identity();
     oversized.muxer_init.push('a');
-    assert!(initialized_event(&oversized).is_err());
+    assert!(initialized_event(&oversized, true).is_err());
     let mut retained_capacity = identity();
     retained_capacity.served_init.reserve(1024);
-    assert!(initialized_event(&retained_capacity).is_err());
+    assert!(initialized_event(&retained_capacity, true).is_err());
     let mut empty_backing = identity();
     empty_backing.promotion.hdr10_sei.reserve(1);
     assert_eq!(empty_backing.promotion, PromotionInputs::default());
-    assert!(initialized_event(&empty_backing).is_err());
+    assert!(initialized_event(&empty_backing, true).is_err());
+}
+
+#[test]
+fn indexed_event_accepts_only_the_inline_v3_scan_bit() {
+    let mut sealed = identity();
+    sealed.promotion.indexed_hdr10_metadata = true;
+    assert!(initialized_event(&sealed, true).is_err());
+    let SoftwareVodEvent::Initialized(event) =
+        initialized_event(&sealed, false).expect("empty indexed metadata is inline")
+    else {
+        panic!("initialization event");
+    };
+    assert_eq!(event, sealed);
+    sealed.promotion.hdr10_sei.reserve(1);
+    assert!(initialized_event(&sealed, false).is_err());
 }
 
 #[cfg(target_os = "linux")]

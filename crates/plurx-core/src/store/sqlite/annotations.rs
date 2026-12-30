@@ -5,6 +5,7 @@ use rusqlite::{params, OptionalExtension};
 
 use super::SqliteStore;
 use crate::annotations::{ItemList, ItemListFlags, ItemRatings, ListedItem, Rating, RatingSource};
+use crate::domain::Item;
 use crate::error::StoreError;
 use crate::store::AnnotationStore;
 
@@ -59,20 +60,43 @@ impl AnnotationStore for SqliteStore {
 
     async fn put_item_ratings(
         &self,
-        item_id: i64,
+        item: &Item,
         ratings: &ItemRatings,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        let item_id = item.id;
+        let kind = item.kind;
+        let tmdb_id = item.tmdb_id;
+        let imdb_id = item.imdb_id.clone();
         let ratings = ratings.clone();
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
+            let stored = tx.execute(
+                "INSERT INTO library_annotations_rating_fetches(item_id, fetched_at_ms, omdb_consulted)
+                 SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM items WHERE id = ?1
+                    AND kind = ?4 AND tmdb_id IS ?5 AND imdb_id IS ?6)
+                 ON CONFLICT(item_id) DO UPDATE SET fetched_at_ms = excluded.fetched_at_ms,
+                 omdb_consulted = excluded.omdb_consulted",
+                params![
+                    item_id,
+                    ratings.fetched_at_ms,
+                    i64::from(ratings.omdb_consulted),
+                    kind.as_str(),
+                    tmdb_id,
+                    imdb_id,
+                ],
+            )?;
+            if stored == 0 {
+                return Ok(false);
+            }
+
             tx.execute(
                 "DELETE FROM library_annotations_ratings WHERE item_id = ?1",
                 params![item_id],
             )?;
             for rating in &ratings.ratings {
                 tx.execute(
-                    "INSERT INTO library_annotations_ratings(item_id, source, value, scale, votes) \
-                     SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM items WHERE id = ?1)",
+                    "INSERT INTO library_annotations_ratings(item_id, source, value, scale, votes)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         item_id,
                         rating.source.as_str(),
@@ -82,15 +106,8 @@ impl AnnotationStore for SqliteStore {
                     ],
                 )?;
             }
-            tx.execute(
-                "INSERT INTO library_annotations_rating_fetches(item_id, fetched_at_ms, omdb_consulted) \
-                 SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM items WHERE id = ?1) \
-                 ON CONFLICT(item_id) DO UPDATE SET fetched_at_ms = excluded.fetched_at_ms, \
-                 omdb_consulted = excluded.omdb_consulted",
-                params![item_id, ratings.fetched_at_ms, i64::from(ratings.omdb_consulted)],
-            )?;
             tx.commit()?;
-            Ok(())
+            Ok(true)
         })
         .await
     }

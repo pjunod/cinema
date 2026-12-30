@@ -2,7 +2,7 @@
 use crate::{
     error::StoreError,
     sharing::{is_tailnet_address, validate_tailnet_name},
-    sharing_tls::{bound_tcp_socket, PinnedEgress},
+    sharing_tls::{connect_tcp, PinnedEgress},
 };
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
@@ -77,12 +77,17 @@ async fn question(
     egress: &PinnedEgress,
 ) -> Result<Vec<IpAddr>, StoreError> {
     let resolver = resolver(egress);
+    let mut query = Message::query();
+    query.add_query(Query::query(name.clone(), kind));
+    let bytes = query.to_vec().map_err(|_| unavailable())?;
     let bind = match egress {
         PinnedEgress::LocalAddress(ip) if !ip.is_unspecified() && !ip.is_multicast() => {
             SocketAddr::new(*ip, 0)
         }
         PinnedEgress::LocalAddress(_) => return Err(unavailable()),
         PinnedEgress::Interface(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        // Asked for its device list instead, before any DNS question.
+        PinnedEgress::OwnNode(_) => return Err(unavailable()),
     };
     let socket = tokio::net::UdpSocket::bind(bind)
         .await
@@ -99,9 +104,6 @@ async fn question(
         return Err(unavailable());
     }
     socket.connect(resolver).await.map_err(|_| unavailable())?;
-    let mut query = Message::query();
-    query.add_query(Query::query(name.clone(), kind));
-    let bytes = query.to_vec().map_err(|_| unavailable())?;
     socket.send(&bytes).await.map_err(|_| unavailable())?;
     let mut reply = [0u8; MAX_REPLY + 1];
     let read = socket.recv(&mut reply).await.map_err(|_| unavailable())?;
@@ -110,31 +112,50 @@ async fn question(
     }
     if read >= 12 && reply[2] & 2 != 0 {
         // DNS truncation retries only the same fixed resolver over TCP.
-        let mut tcp = bound_tcp_socket(resolver, egress)?
-            .connect(resolver)
-            .await
-            .map_err(|_| unavailable())?;
-        tcp.write_u16(bytes.len() as u16)
-            .await
-            .map_err(|_| unavailable())?;
-        tcp.write_all(&bytes).await.map_err(|_| unavailable())?;
-        let length = tcp.read_u16().await.map_err(|_| unavailable())? as usize;
-        if !(12..=MAX_REPLY).contains(&length) {
-            return Err(unavailable());
-        }
-        let mut reply = vec![0u8; length];
-        tcp.read_exact(&mut reply)
-            .await
-            .map_err(|_| unavailable())?;
-        response(&reply, &query)
+        tcp_question(resolver, egress, &bytes, &query).await
     } else {
         response(&reply[..read], &query)
     }
+}
+/// One length-prefixed DNS exchange with the fixed resolver over TCP.
+async fn tcp_question(
+    resolver: SocketAddr,
+    egress: &PinnedEgress,
+    bytes: &[u8],
+    query: &Message,
+) -> Result<Vec<IpAddr>, StoreError> {
+    let mut tcp = connect_tcp(resolver, egress)
+        .await
+        .map_err(|_| unavailable())?;
+    tcp.write_u16(bytes.len() as u16)
+        .await
+        .map_err(|_| unavailable())?;
+    tcp.write_all(bytes).await.map_err(|_| unavailable())?;
+    let length = tcp.read_u16().await.map_err(|_| unavailable())? as usize;
+    if !(12..=MAX_REPLY).contains(&length) {
+        return Err(unavailable());
+    }
+    let mut reply = vec![0u8; length];
+    tcp.read_exact(&mut reply)
+        .await
+        .map_err(|_| unavailable())?;
+    response(&reply, query)
 }
 /// Resolve a full validated tailnet name through the node-local resolver,
 /// bind to the qualified egress, and return numeric answers for a pinned dial.
 pub async fn resolve_tailnet(name: &str, egress: &PinnedEgress) -> Result<Vec<IpAddr>, StoreError> {
     validate_tailnet_name(name)?;
+    if let PinnedEgress::OwnNode(node) = egress {
+        return tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::sharing_dial::addresses(node, name),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|addresses| !addresses.is_empty())
+        .ok_or_else(unavailable);
+    }
     let name = Name::from_ascii(format!("{name}.")).map_err(|_| unavailable())?;
     tokio::time::timeout(Duration::from_secs(1), async {
         let (v4, v6) = tokio::join!(

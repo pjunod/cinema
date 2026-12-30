@@ -131,20 +131,20 @@ class PreparedSwitchMeasurementTest {
         recorder.noteDroppedFrames(4_000, 2, second)
         recorder.noteCommit(atMs = 2_000, tappedAtMs = 1_000, predecessor = first, successor = second)
         recorder.noteFirstFrame(2_400)
-        val firstSwitch = recorder.reading()
-        assertTrue(firstSwitch.frames.startsWith("2 dropped"))
+        val firstSwitch = recorder.reading(10_000)!!
+        assertTrue(firstSwitch.frames!!.startsWith("2 dropped"))
         assertEquals("1400 ms", firstSwitch.visibleIn)
 
         recorder.noteDroppedFrames(6_000, 0, second)
         recorder.noteDroppedFrames(6_000, 0, third)
         recorder.noteDroppedFrames(7_500, 5, third)
         recorder.noteCommit(atMs = 6_000, tappedAtMs = 5_800, predecessor = second, successor = third)
-        val secondSwitch = recorder.reading()
+        val secondSwitch = recorder.reading(10_000)!!
         assertTrue(
             "the second switch counts the second and third pipelines, not the first",
-            secondSwitch.frames.startsWith("5 dropped"),
+            secondSwitch.frames!!.startsWith("5 dropped"),
         )
-        assertEquals("Not measured", secondSwitch.visibleIn)
+        assertNull("its first frame has not arrived", secondSwitch.visibleIn)
     }
 
     @Test
@@ -152,7 +152,27 @@ class PreparedSwitchMeasurementTest {
         val recorder = PreparedSwitchRecorder()
         recorder.noteDroppedFrames(0, 12, 1)
         assertNull(recorder.commitAtMs)
-        assertEquals(PreparedSwitchReading.unmeasured, recorder.reading())
+        assertNull(recorder.reading(10_000))
+    }
+
+    @Test
+    fun aMeasurementASwitchDidNotProduceIsNullNotWords() {
+        val recorder = PreparedSwitchRecorder()
+        recorder.noteCommit(atMs = 2_000, tappedAtMs = null, predecessor = 1, successor = 2)
+        val reading = recorder.reading(10_000)!!
+        assertNull(reading.frames)
+        assertNull(reading.visibleIn)
+        // An event stream with no events in the window is a measured zero.
+        assertTrue(reading.audio!!.startsWith("0 audio underruns"))
+    }
+
+    @Test
+    fun aReadingSettlesOnlyOnceTheWindowAfterTheCommitHasPassed() {
+        val recorder = PreparedSwitchRecorder()
+        recorder.noteCommit(atMs = 2_000, tappedAtMs = null, predecessor = 1, successor = 2)
+        assertFalse(recorder.reading(2_000)!!.settled)
+        assertFalse(recorder.reading(2_000 + PREPARED_SWITCH_WINDOW_MS - 1)!!.settled)
+        assertTrue(recorder.reading(2_000 + PREPARED_SWITCH_WINDOW_MS)!!.settled)
     }
 
     @Test
@@ -167,7 +187,7 @@ class PreparedSwitchMeasurementTest {
         repeat(4) { recorder.noteDroppedFrames(0, 1, 100 + it) }
         recorder.noteCommit(atMs = 0, tappedAtMs = null, predecessor = 1, successor = 2)
         // Still answers, and answers from the retained tail rather than throwing.
-        assertTrue(recorder.reading().frames.isNotEmpty())
+        assertTrue(recorder.reading(10_000)!!.audio!!.isNotEmpty())
     }
 
     @Test

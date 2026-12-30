@@ -32,11 +32,11 @@ CHILD_HEADER = "use super::*;\n\n"
 _BLOCK = re.compile(r"// split: begin ([\w-]+)\n(.*?)// split: end \1\n", re.S)
 _PATH = re.compile(r'#\[path = "([^"]+)"\]')
 _RESTATED = {
-    "crates/plurxd/src/http/hls.rs": ("pub(in crate::http) ", "pub(in crate::http::hls) "),
+    "crates/plurxd-http/src/http/hls.rs": ("pub(in crate::http) ", "pub(in crate::http::hls) "),
 }
 # A path the parent wrote relative to its own parent gains one `super::` in
 # a child (hls.rs's `super::stream::` is `super::super::stream::` there).
-_RELOCATED = {"crates/plurxd/src/http/hls.rs": ("super::super::", "super::")}
+_RELOCATED = {"crates/plurxd-http/src/http/hls.rs": ("super::super::", "super::")}
 
 
 def _resolve(path: str | pathlib.Path) -> pathlib.Path:

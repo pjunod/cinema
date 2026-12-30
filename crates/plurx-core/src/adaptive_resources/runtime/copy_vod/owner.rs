@@ -3,7 +3,9 @@
 use super::*;
 use crate::adaptive_resources::physical_graph::copy_vod::copy_task_structural_bytes;
 use crate::adaptive_resources::physical_graph::copy_vod::CopyWork;
-use crate::adaptive_resources::runtime::finite_vod::{finite_directory_path, FiniteVodError};
+use crate::adaptive_resources::runtime::finite_vod::{
+    finite_directory_path, FiniteOutputKind, FiniteVodError,
+};
 use crate::adaptive_resources::runtime::finite_vod::{
     FiniteClientStateLease, FiniteMetadataLease, FiniteReader, FiniteResponseBuffer,
 };
@@ -152,6 +154,18 @@ fn known_copy_memory(
     Ok((task, total))
 }
 
+/// How much media the original copy parser has received, and whether it is
+/// holding its pipe because the bounded resident window has no room. A held
+/// parser makes no progress on purpose, so an observer must not time it.
+///
+/// Media arrives one keyframe interval at a time, so a healthy copy can be
+/// silent for as long as the longest interval its segment contract admits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyProducerProgress {
+    pub received_ms: i64,
+    pub waiting_for_room: bool,
+}
+
 /// The original producer selector. Dropping it cannot refund the journaled
 /// role; the runtime retains native cells and transition IDs across waits.
 pub struct CopyVodOwner {
@@ -169,6 +183,7 @@ pub struct CopyVodOwner {
     app_state: Arc<super::super::finite_lifetime::FiniteAppState>,
     cleanup_custody: Arc<CopyCleanupCustody>,
     progress: Arc<tokio::sync::Notify>,
+    producer_progress: tokio::sync::watch::Receiver<CopyProducerProgress>,
     // Last: this guard observes destruction of the rich owner fields above.
     _app_guard: Arc<super::super::finite_lifetime::FiniteAppGuard>,
 }
@@ -323,6 +338,7 @@ pub struct CopyOutput {
     playlist_commit: Arc<tokio::sync::Mutex<()>>,
     playlist_capacity: usize,
     target_seconds: u32,
+    producer_progress: tokio::sync::watch::Receiver<CopyProducerProgress>,
     _app_guard: Arc<super::super::finite_lifetime::FiniteAppGuard>,
 }
 /// Journal-known but not yet visible through HTTP. The rolling actor must
@@ -340,6 +356,11 @@ impl CopyOutput {
     pub fn directory_path(&self) -> &Path {
         &self.directory_path
     }
+    /// Follow the original parser's production. The channel closes when the
+    /// parser's sink is gone; its result is a separate observation.
+    pub fn producer_progress(&self) -> tokio::sync::watch::Receiver<CopyProducerProgress> {
+        self.producer_progress.clone()
+    }
     /// Observe only the original registered parser result. The owner retains
     /// actual root, pipe, native jobs and typed retirement separately.
     pub async fn wait_producer_result(
@@ -352,6 +373,20 @@ impl CopyOutput {
             .await
             .map_err(FiniteVodError::from)?;
         Ok(CopyProductionResult::from_terminal(summary))
+    }
+    /// Observe the original root's real exit status without reaping it, so
+    /// the owner's join and closure checks are unchanged. `None` when it has
+    /// not exited by `deadline` or its owner has begun closing it.
+    pub async fn wait_producer_exit(&self, deadline: Instant) -> Option<std::process::ExitStatus> {
+        loop {
+            match self.runtime.peek_copy_root_exit(&self.preparation, 0).await {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(None) | Err(_) => return None,
+            }
+        }
     }
     /// A scratch object can exist before the bounded copy sink commits the
     /// playlist that names it. Only a journal-known playlist revision makes
@@ -529,6 +564,15 @@ impl CopyOutput {
             write!(&mut selected,
             "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-START:TIME-OFFSET=0\n",
             self.target_seconds).map_err(|_| invalid())?;
+            // The writer names its lead once, in the header this one replaces.
+            if let Some(lead) = produced
+                .lines()
+                .take_while(|line| !line.starts_with("#EXTINF:"))
+                .find(|line| line.starts_with(crate::fmp4::PICTURE_LEAD_TAG))
+            {
+                selected.push_str(lead);
+                selected.push('\n');
+            }
             let mut lines = produced.lines();
             let mut next = first;
             let mut produced_last = None;
@@ -718,6 +762,7 @@ impl CopyVodOwner {
             playlist_commit: Arc::clone(&self.playlist_commit),
             playlist_capacity: self.playlist_capacity,
             target_seconds: self.target_seconds,
+            producer_progress: self.producer_progress.clone(),
             _app_guard: Arc::clone(&self._app_guard),
         }
     }
@@ -734,6 +779,9 @@ impl CopyVodOwner {
     pub async fn prepare_inputs(&mut self, deadline: Instant) -> Result<(), FiniteVodError> {
         self.runtime
             .resolve_preparation(&self.preparation, deadline)
+            .await?;
+        self.runtime
+            .prepare_copy_native_factory(&self.preparation, 0, deadline)
             .await?;
         for (member, spec) in self.source_members.iter().zip(&mut self.source_specs) {
             if spec.is_some() {
@@ -851,7 +899,7 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(invalid)?;
-        let (_, path) = finite_directory_path(root, rendition_id)?;
+        let (_, path) = finite_directory_path(root, rendition_id, FiniteOutputKind::Encoded)?;
         Ok(path)
     }
 
@@ -866,7 +914,7 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(invalid)?;
-        let (_, directory) = finite_directory_path(root, rendition_id)?;
+        let (_, directory) = finite_directory_path(root, rendition_id, FiniteOutputKind::Encoded)?;
         Ok(directory.capacity())
     }
 
@@ -882,7 +930,8 @@ impl NodeResourceRuntime {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(invalid)?;
-        let (_, directory) = finite_directory_path(root, &request.rendition_id)?;
+        let (_, directory) =
+            finite_directory_path(root, &request.rendition_id, FiniteOutputKind::Encoded)?;
         let binary_path = request.command.executable().path().to_owned();
         known_copy_memory(self, request, directory.capacity(), binary_path.capacity())
             .map(|(_, total)| total)
@@ -923,7 +972,7 @@ impl NodeResourceRuntime {
             .and_then(|p| p.to_str())
             .ok_or_else(invalid_before_reservation)?;
         let (protected_child, selected_directory_path) =
-            finite_directory_path(root, &request.rendition_id)
+            finite_directory_path(root, &request.rendition_id, FiniteOutputKind::Encoded)
                 .map_err(|_| invalid_before_reservation())?;
         let components: Vec<String> = root
             .strip_prefix('/')
@@ -945,6 +994,16 @@ impl NodeResourceRuntime {
         let Metric::Known(resources) = request.demand.resources else {
             return Err(invalid_before_reservation());
         };
+        let native_plan = self.copy_native_plan(&request.command);
+        if request.command.native_engine.is_some() && native_plan.is_none() {
+            return Err(invalid_before_reservation());
+        }
+        let (native_handles, native_memory) = match native_plan.as_ref() {
+            Some(plan) => plan
+                .requested_resources()
+                .ok_or_else(invalid_before_reservation)?,
+            None => (0, 0),
+        };
         let bounds = &request.output;
         let max_pending_bytes = request
             .parser_limits
@@ -961,10 +1020,17 @@ impl NodeResourceRuntime {
             binary_path_projected,
         )
         .map_err(|_| invalid_before_reservation())?;
+        let minimum_handles = u64::from(bounds.live_handles)
+            .checked_add(9)
+            .and_then(|handles| handles.checked_add(native_handles))
+            .ok_or_else(invalid_before_reservation)?;
+        let minimum_memory = minimum_total_memory
+            .checked_add(native_memory)
+            .ok_or_else(invalid_before_reservation)?;
         if resources.processes != 1 || resources.cpu_ns_per_second == 0
             || resources.hardware_slots != 0 || resources.tuner_slots != 0
-            || resources.handles < u64::from(bounds.live_handles).saturating_add(9)
-            || resources.peak_memory_bytes < minimum_total_memory
+            || resources.handles < minimum_handles
+            || resources.peak_memory_bytes < minimum_memory
             || resources.scratch_bytes < bounds.reserved_storage_bytes
             || request.demand.trial
             // The naming range bounds lifetime indices. The resident limit
@@ -1170,7 +1236,11 @@ impl NodeResourceRuntime {
                 .to_str()
                 .ok_or_else(invalid_before_reservation)?
                 .to_owned(),
-            recovery: if self.owner.platform_domain.continuity_provider.as_deref()
+            recovery: if native_plan.is_some() {
+                RecoveryMethod::LiveOnly {
+                    reason: v2::FINITE_NATIVE_LIVE_ONLY_REASON.into(),
+                }
+            } else if self.owner.platform_domain.continuity_provider.as_deref()
                 == Some("linux_kernel_pid_namespace_v1")
                 && matches!(&self.owner.os_boot, BootIdentity::Known { provider, .. }
                     if provider == "linux_kernel_boot_id")
@@ -1238,7 +1308,10 @@ impl NodeResourceRuntime {
             retained: None,
         }];
         let family = self.new_family()?;
-        let preparation = match self.prepare_typed_families_claiming(
+        let contained = native_plan
+            .as_ref()
+            .and_then(|plan| self.contained_producer_bound(plan));
+        let preparation = match self.prepare_typed_families_claiming_initialized_collected(
             &[FamilyDemand {
                 identity: family,
                 roles: &roles,
@@ -1248,9 +1321,15 @@ impl NodeResourceRuntime {
                 members: plans,
             }],
             Some(&[MemoryClaim::UnknownProducerPeak]),
+            None,
             deadline,
+            None,
+            false,
+            contained,
+            None,
+            |_| (),
         ) {
-            Ok(preparation) => preparation,
+            Ok((preparation, ())) => preparation,
             Err(error) => {
                 let _ = self.remove_unused_family(family);
                 return Err(error.into());
@@ -1275,6 +1354,7 @@ impl NodeResourceRuntime {
             root_acquisition_id.uuid(),
             source_members,
             request.command,
+            native_plan,
             None,
             Arc::clone(&app_state),
             Arc::clone(&cleanup_custody),
@@ -1314,6 +1394,7 @@ impl NodeResourceRuntime {
             let produced_playlist = sink.produced_playlist_handle();
             let served_playlist = sink.served_playlist_handle();
             let playlist_commit = sink.publication_gate_handle();
+            let producer_progress = sink.progress_handle();
             let work = CopyWork {
                 sink,
                 source: parser_source,
@@ -1354,6 +1435,7 @@ impl NodeResourceRuntime {
                 app_state: Arc::clone(&app_state),
                 cleanup_custody,
                 progress,
+                producer_progress,
                 _app_guard: app_guard,
             })
         })();

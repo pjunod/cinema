@@ -54,7 +54,7 @@ local runs on identical model, mapping, runner and input hashes. This includes
 unfiltered bounded safety and a ten-step pause-to-publication witness. The
 bound permits one pause/reacquisition pair across a finite execution; it does
 not prove physical I/O, journal recovery, concurrent pauses or paused-worker
-liveness. See the [durable-job contract](../../verification/durable-jobs/CONTRACT.md).
+liveness. See the [durable-job contract](../../formal/durable-jobs/CONTRACT.md).
 Operation-progress and worker-refinement correspondence retain their protocol
 safety scope and explicitly name the additional external settlement waits.
 The main gate and landing remain recorded by PR #1366.

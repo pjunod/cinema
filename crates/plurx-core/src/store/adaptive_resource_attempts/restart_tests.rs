@@ -149,6 +149,51 @@ async fn channel_recipe_adoption_uses_frozen_original_root_binding() {
     .await;
 }
 
+/// A channel start binds its purpose before placement and its sealed recipe
+/// before activation; the second write replaces the first, and only the
+/// recipe bound last is authority.
+#[tokio::test]
+async fn a_rebound_channel_recipe_replaces_the_pre_seal_one() {
+    for_each_adaptive_backend(|store, _| async move {
+        let fixture = AttemptFixture::new(store.as_ref()).await;
+        let sealed = "{\"library_channel\":{\"fixture\":true},\"sealed\":true}";
+        let adoption = ready_adoption_recipe(store.as_ref(), &fixture, sealed).await;
+        let record = |recipe: &'static str, now_ms| {
+            let store = store.clone();
+            let binding = fixture.claim.binding.clone();
+            async move {
+                store
+                    .record_library_channel_session_recipe(
+                        &binding.principal,
+                        &binding.key.request_id,
+                        &binding.key.request_incarnation_id.to_string(),
+                        recipe,
+                        now_ms,
+                    )
+                    .await
+                    .expect("record the channel recipe")
+            }
+        };
+        assert!(record("{\"library_channel\":{\"fixture\":true}}", 10_003).await);
+        assert!(
+            store.adopt_adaptive_winner(&adoption).await.is_err(),
+            "the pre-seal recipe is not authority for the sealed session"
+        );
+        assert!(
+            record(sealed, 10_004).await,
+            "the same attempt rebinds its sealed recipe"
+        );
+        assert!(matches!(
+            store
+                .adopt_adaptive_winner(&adoption)
+                .await
+                .expect("sealed recipe adoption"),
+            AttemptAdoption::Applied(_)
+        ));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn unsupported_sharing_principal_never_coerces_into_local_adaptive_authority() {
     for_each_adaptive_backend(|store, _| async move {

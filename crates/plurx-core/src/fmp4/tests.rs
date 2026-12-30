@@ -4,6 +4,74 @@ use std::process::Command;
 
 use crate::testfixtures::{ffmpeg, ffprobe, pipe, pipe_path, run};
 
+#[test]
+fn legacy_input_limit_checks_reservation_boundary_and_reclaims_padding() {
+    let mut reader = FragmentReader::new();
+    let padding = [0, 0, 0, 8, b'f', b'r', b'e', b'e'];
+    let limit = padding.len();
+    reader.try_push_with_input_limit(&padding, limit).unwrap();
+    assert_eq!(reader.buf.capacity(), limit);
+    assert!(
+        reader.try_push_with_input_limit(&[0], limit).is_err(),
+        "one extra byte is refused before growing the input buffer"
+    );
+    assert_eq!(reader.buf, padding);
+    assert_eq!(reader.buf.capacity(), limit);
+    assert!(reader.next_unit_with_input_limit(limit).unwrap().is_none());
+    assert_eq!(reader.remaining_input_capacity(limit), limit);
+    reader.try_push_with_input_limit(&padding, limit).unwrap();
+    assert_eq!(reader.buf, padding);
+    assert_eq!(reader.buf.capacity(), limit);
+}
+
+#[test]
+fn legacy_input_limit_reclaims_padding_ahead_of_pending_init() {
+    let mut reader = FragmentReader::new();
+    let padding = [0, 0, 0, 8, b'f', b'r', b'e', b'e'];
+    let ftyp = [
+        0, 0, 0, 16, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0,
+    ];
+    let limit = 64;
+    let moov_size = u8::try_from(limit - ftyp.len()).unwrap();
+    let moov_header = [0, 0, 0, moov_size, b'm', b'o', b'o', b'v'];
+    reader.try_push_with_input_limit(&padding, limit).unwrap();
+    reader.try_push_with_input_limit(&ftyp, limit).unwrap();
+    assert!(reader.next_unit_with_input_limit(limit).unwrap().is_none());
+    assert_eq!(
+        reader.remaining_input_capacity(limit),
+        limit - ftyp.len(),
+        "padding ahead of ftyp is not part of the pending init"
+    );
+    reader
+        .try_push_with_input_limit(&moov_header, limit)
+        .unwrap();
+    assert_eq!(&reader.buf[..ftyp.len()], &ftyp);
+    assert!(reader.next_unit_with_input_limit(limit).unwrap().is_none());
+    assert_eq!(
+        reader.remaining_input_capacity(limit),
+        limit - ftyp.len() - moov_header.len()
+    );
+}
+
+#[test]
+fn legacy_input_limit_refuses_oversized_fragment_at_media_header() {
+    let mut reader = FragmentReader {
+        init_done: true,
+        ..FragmentReader::new()
+    };
+    let limit = 64;
+    let moof = [0, 0, 0, 8, b'm', b'o', b'o', b'f'];
+    let mdat = [0, 0, 0, 57, b'm', b'd', b'a', b't'];
+    reader.try_push_with_input_limit(&moof, limit).unwrap();
+    assert!(reader.next_unit_with_input_limit(limit).unwrap().is_none());
+    reader.try_push_with_input_limit(&mdat, limit).unwrap();
+    let capacity = reader.buf.capacity();
+    let failure = reader.next_unit_with_input_limit(limit).unwrap_err();
+    assert!(failure.to_string().contains("declared legacy fMP4 unit"));
+    assert_eq!(reader.buffered(), moof.len() + mdat.len());
+    assert_eq!(reader.buf.capacity(), capacity);
+}
+
 fn shared_audio_init() -> Init {
     Init {
         bytes: vec![],
@@ -13,6 +81,8 @@ fn shared_audio_init() -> Init {
             timescale: 48_000,
             codec: None,
             dolby_vision_config: false,
+            joined_rpus: false,
+            empty_hvcc: false,
             has_edit_list: false,
             nal_length_size: 0,
             default_sample_duration: 1_024,
@@ -54,6 +124,64 @@ fn shared_audio_fragment(start_sample: u32, count: u32, final_duration: Option<u
             }],
         }],
     }
+}
+
+#[test]
+fn copied_aac_native_clock_keeps_packet_hashes_and_restart_boundaries() {
+    use sha2::{Digest, Sha256};
+    let mut init = shared_audio_init();
+    init.tracks[0].timescale = 44100;
+    let mut plan = crate::transcode::vod_shared_audio_plan(4100, 160);
+    plan.timescale = 44100;
+    let last = plan.entries.last_mut().expect("last interval");
+    last.duration_ticks = last.duration_ticks.div_ceil(1024) * 1024;
+    let count = (last.end_ticks() / 1024) as u32;
+    let packets = (0..count)
+        .map(|i| (Sha256::digest(i.to_be_bytes()).into(), 4))
+        .collect();
+    let source = crate::transcode::VodSourceAudio::at_rate("aac", 2, 44100, 0, packets)
+        .expect("native AAC proof");
+    let start = plan.entries[1].start_ticks / 1024;
+    let mut full = PlannedAudioSegmenter::with_source_copy(
+        init.clone(),
+        plan.clone(),
+        0,
+        Some(source.clone()),
+    )
+    .expect("initial segmenter");
+    let segments = full
+        .push(shared_audio_fragment(0, count, None))
+        .expect("segment all packets");
+    assert!(full.complete());
+    let mut restart = PlannedAudioSegmenter::with_source_copy(
+        init.clone(),
+        plan.clone(),
+        1,
+        Some(source.clone()),
+    )
+    .expect("restart segmenter");
+    let resumed = restart
+        .push(shared_audio_fragment(
+            start as u32,
+            count - start as u32,
+            None,
+        ))
+        .expect("segment suffix");
+    for (a, b) in segments[1..].iter().zip(&resumed) {
+        assert_eq!(a.segment.bytes, b.segment.bytes);
+        assert_eq!(
+            b.seconds,
+            plan.entries[b.index as usize].duration_ticks as f64 / 44100.
+        );
+    }
+    assert!(restart.complete());
+    let mut bad =
+        PlannedAudioSegmenter::with_source_copy(init.clone(), plan.clone(), 0, Some(source))
+            .expect("tamper control");
+    let mut edited = shared_audio_fragment(0, count, None);
+    edited.bytes[1] ^= 1;
+    assert!(bad.push(edited).is_err());
+    assert!(PlannedAudioSegmenter::new(init, plan, 0).is_err());
 }
 
 #[test]
@@ -268,7 +396,7 @@ fn dolby_soundtrack_facts_verify_actual_ac3_and_ec3_configuration() {
             DolbyAudioSampleEntryFacts {
                 codec,
                 channels,
-                joc: false,
+                joc_complexity: None,
             }
         );
         init.tracks.push(init.tracks[0].clone());
@@ -282,9 +410,22 @@ fn ec3_soundtrack_facts_include_dependent_channels_and_joc() {
     let mut config = vec![0, 0, 0x20, 0x0f, 0x02, 0x02];
     let facts = ec3_config_facts(&config).expect("dependent-channel configuration");
     assert_eq!(facts.channels, 8);
-    assert!(!facts.joc);
+    assert_eq!(facts.joc_complexity, None);
     config.extend([1, 16]);
-    assert!(ec3_config_facts(&config).expect("JOC configuration").joc);
+    assert_eq!(
+        ec3_config_facts(&config)
+            .expect("JOC configuration")
+            .joc_complexity,
+        Some(16)
+    );
+    for outside in [0, 17, 255] {
+        config[7] = outside;
+        assert!(
+            ec3_config_facts(&config).is_err(),
+            "complexity index {outside} is outside 1 to 16"
+        );
+    }
+    config[7] = 16;
     assert!(ec3_config_facts(&config[..5]).is_err());
     assert!(ec3_config_facts(&config[..7]).is_err());
     config[1] = 1;
@@ -353,6 +494,171 @@ fn continuous_avc_facts_come_from_the_actual_single_sample_entry() {
 }
 
 /// Everything a feed produces, in order.
+/// The link the audio sample-entry decision depends on. A file whose `ac-3`
+/// entry misnames E-AC-3 samples is taken off direct play because any copy
+/// the server writes is labelled by its packager, not by the source's entry.
+/// This is that claim, on the copy pipe's own argv: for an input labelled
+/// `ac-3` whose samples each hold an AC-3 core and an E-AC-3 dependent frame,
+/// the init segment carries an `ec-3` entry, and its `dec3` describes the
+/// 5.1 core plus a dependent substream placing the Lrs/Rrs pair: 8 channels.
+///
+/// FFmpeg writes that entry from the packets, which is why every copy output
+/// carries `delay_moov`: without it the same copy has no packet to read when
+/// the `moov` is due, and fails instead of mislabelling.
+#[test]
+fn a_copy_of_ac3_labelled_eac3_is_written_under_an_ec3_entry_for_all_eight_channels() {
+    use crate::domain::AudioStream;
+    use crate::playback::{decide, AudioAction, DeviceProfile, PlaybackMethod, RenderCaps};
+    use crate::transcode::{copy_pipe_args_with_audio_delivery, CopyVideoOptions, Pacing};
+
+    crate::testfixtures::require_ffmpeg();
+    let dir = tempfile::tempdir().expect("fixture dir");
+    let path = dir.path().join("ac3-labelled-eac3.mp4");
+    std::fs::write(&path, crate::testfixtures::ac3_labelled_eac3_mp4(64)).expect("fixture");
+
+    // The fixture is the fault: the container says AC-3, the probe E-AC-3.
+    let probed: serde_json::Value = serde_json::from_slice(&run(Command::new(ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+        ])
+        .arg(&path)))
+    .expect("ffprobe document");
+    let probed = crate::scan::probe::parse_probe_json(&probed).audio_streams;
+    let [stream] = probed.as_slice() else {
+        panic!("one audio stream: {probed:?}");
+    };
+    assert_eq!(
+        (
+            stream.codec.as_str(),
+            stream.channels,
+            stream.sample_entry.as_deref()
+        ),
+        ("eac3", Some(8), Some("ac-3"))
+    );
+    assert!(stream.sample_entry_contradiction().is_some());
+    let source_entry = {
+        let bytes = std::fs::read(&path).expect("fixture bytes");
+        let at = bytes
+            .windows(4)
+            .position(|window| window == b"stsd")
+            .expect("sample description");
+        bytes[at + 16..at + 20].to_vec()
+    };
+    assert_eq!(source_entry, b"ac-3");
+
+    // Decide it as a passthrough box does, and build the copy that decision
+    // asks for with the production argv.
+    let mut source = crate::testfixtures::hevc_media_file(path);
+    source.container = Some("mp4".into());
+    source.video_codec = None;
+    source.video_profile = None;
+    source.audio_streams = vec![AudioStream {
+        index: 0,
+        default: true,
+        ..stream.clone()
+    }];
+    let tv = DeviceProfile::from_caps_v2(
+        &serde_json::from_str(
+            r#"{"v":2,"video":[{"codec":"hevc"}],"audio":["aac","ac3","eac3"],
+                "containers":["mkv","mp4"],
+                "audio_sinks":[{"codec":"eac3","max_channels":8,"passthrough":true,
+                                "sample_rates_hz":[48000]}]}"#,
+        )
+        .expect("caps"),
+    );
+    let decision = decide(&source, &tv, &RenderCaps::proven(true));
+    assert_eq!(
+        decision.method,
+        PlaybackMethod::Remux,
+        "{:?}",
+        decision.reasons
+    );
+    assert_eq!(
+        decision.delivered_audio.action,
+        AudioAction::Copy {
+            codec: "eac3".to_owned(),
+            channels: 8
+        }
+    );
+    let argv = copy_pipe_args_with_audio_delivery(
+        &source,
+        0.0,
+        None,
+        decision.transcode_audio,
+        Pacing::unpaced(),
+        CopyVideoOptions::new(false, false),
+        Some(&decision.delivered_audio),
+    );
+    assert!(
+        argv.windows(2).any(|pair| pair == ["-c:a", "copy"]),
+        "{argv:?}"
+    );
+    let movflags = argv
+        .iter()
+        .position(|arg| arg == "-movflags")
+        .map(|at| argv[at + 1].clone())
+        .expect("copy output movflags");
+    assert!(movflags.contains("delay_moov"), "{movflags}");
+
+    let bytes = run(Command::new(ffmpeg()).args(&argv));
+    let (init, fragments, _) = read_all(&bytes);
+    assert_eq!(
+        dolby_audio_sample_entry_facts(&init).expect("Dolby decoder configuration"),
+        DolbyAudioSampleEntryFacts {
+            codec: "ec-3",
+            channels: 8,
+            joc_complexity: None,
+        }
+    );
+    // The record itself: 640 kbit/s, one independent substream; 48 kHz with
+    // the core's bsid 6; 3/2 with LFE; one dependent substream.
+    let dec3 = init
+        .bytes
+        .windows(4)
+        .position(|window| window == b"dec3")
+        .expect("dec3 record");
+    assert_eq!(
+        init.bytes[dec3 + 4..dec3 + 9],
+        [0x14, 0x00, 0x0C, 0x0F, 0x02]
+    );
+    // Its `chan_loc` depends on the FFmpeg that muxed it. The frame's chanmap
+    // says Lrs/Rrs, which the record spells 0x02 (ETSI TS 102 366 F.6), as
+    // 9.1 does. Releases through 9.0, the shipped Jellyfin 8.1 builds among
+    // them, shift the chanmap instead (`(channel_map >> 5) & 0x1f` in
+    // movenc.c) and write 0x10. Either names one pair, so the count above is
+    // eight, and the copied frames carry their own chanmap.
+    let chan_loc = init.bytes[dec3 + 9];
+    assert!(matches!(chan_loc, 0x02 | 0x10), "chan_loc {chan_loc:#04x}");
+    assert!(
+        !init.bytes.windows(4).any(|window| window == b"dac3"),
+        "the AC-3 record does not survive the copy"
+    );
+    // Nothing was encoded: every access unit's bytes went through.
+    let copied: usize = fragments.iter().map(|fragment| fragment.bytes.len()).sum();
+    assert!(copied > 64 * (2560 + 512), "{copied}");
+
+    // The reason every copy output asks for `delay_moov`.
+    let mut eager = argv.clone();
+    let at = eager
+        .iter()
+        .position(|arg| arg == "-movflags")
+        .expect("copy output movflags");
+    eager[at + 1] = movflags.replace("+delay_moov", "");
+    let refused = Command::new(ffmpeg())
+        .args(&eager)
+        .output()
+        .expect("running ffmpeg");
+    assert!(
+        !refused.status.success(),
+        "an eager moov cannot describe this stream"
+    );
+}
+
 fn read_all(feed: &[u8]) -> (Init, Vec<Fragment>, bool) {
     let mut reader = FragmentReader::new();
     reader.push(feed);
@@ -2752,6 +3058,133 @@ fn a_strict_rolling_target_cuts_before_the_crossing_fragment() {
     );
 }
 
+/// The selected rolling copy reserves a fixed number of pending-fragment
+/// slots. `frag_keyframe` emits one fragment per GOP, so a remux with ~1 s
+/// open GOPs and no clean point fills those slots before any policy ceiling
+/// (The Wild Robot, file 99: 8 slots, ~1.15 s GOPs, 48 MB / 15 s ceilings).
+/// The full reservation must end the segment like any other ceiling, not
+/// refuse the stream.
+#[test]
+fn a_full_copy_pending_reservation_cuts_instead_of_refusing_the_stream() {
+    let feed = pipe("open-gop");
+    let (init, fragments, _) = read_all(&feed);
+    assert!(fragments.len() > 4, "fixture needs several GOP fragments");
+    let timescale = init.video().expect("video").timescale;
+    // Floors and ceilings the fixture never reaches: only the reservation
+    // can end a segment before the stream does.
+    let policy = CutPolicy::new(600, 600, usize::MAX, 600, timescale);
+    let slots = 2;
+    let mut segmenter = Segmenter::new_copy_bounded(
+        init,
+        policy,
+        Vec::with_capacity(slots),
+        usize::MAX,
+        usize::MAX,
+    )
+    .expect("bounded copy segmenter");
+    let total = fragments.len();
+    let mut published = Vec::new();
+    for fragment in fragments {
+        if let Some(segment) = segmenter
+            .push(fragment)
+            .expect("a full reservation is a cut, not a refusal")
+        {
+            published.push(segment);
+        }
+    }
+    published.extend(segmenter.finish().expect("final segment"));
+    assert_eq!(published.len(), total.div_ceil(slots));
+    for segment in &published[..published.len() - 1] {
+        assert_ne!(segment.reason, CutReason::EndOfStream);
+    }
+    assert_eq!(segmenter.counts().fragments as usize, total);
+}
+
+#[test]
+fn bounded_copy_cuts_before_the_merged_gop_exceeds_the_output_slot() {
+    let (init, fragments, _) = read_all(&pipe("open-gop"));
+    let pair = &fragments[..2];
+    let merged = merge_retaining(pair, &init, 1, true).unwrap();
+    let exact = merged.bytes.len();
+    let make = |limit| {
+        // Even a one-byte soft threshold must wait for the floor. Only
+        // the sink's actual output slot can force a cut here.
+        let policy = CutPolicy::new(600, 600, 1, 600, init.video().unwrap().timescale);
+        Segmenter::new_copy_bounded(
+            init.clone(),
+            policy,
+            Vec::with_capacity(8),
+            2 * exact,
+            limit,
+        )
+        .unwrap()
+        .retaining_hevc_parameter_sets(true)
+    };
+    let mut fits = make(exact);
+    for f in pair {
+        assert!(fits.push(f.clone()).unwrap().is_none());
+    }
+    assert_eq!(fits.finish().unwrap()[0].segment.bytes, merged.bytes);
+
+    let mut cuts = make(exact - 1);
+    assert!(cuts.push(pair[0].clone()).unwrap().is_none());
+    let first = cuts.push(pair[1].clone()).unwrap().expect("early cut");
+    let mut tail = cuts.finish().unwrap();
+    assert_eq!(tail.len(), 1);
+    for (i, segment) in [first, tail.remove(0)].into_iter().enumerate() {
+        assert_eq!(segment.index, i as u64);
+        assert!(segment.segment.bytes.len() < exact);
+        let single = merge_retaining(&pair[i..=i], &init, i as u32 + 1, true).unwrap();
+        assert_eq!(segment.segment.bytes, single.bytes);
+    }
+    let single_size = merge_retaining(&pair[..1], &init, 1, true)
+        .unwrap()
+        .bytes
+        .len();
+    let mut too_small = make(single_size - 1);
+    assert!(matches!(
+        too_small.push(pair[0].clone()),
+        Err(Fmp4Error::Unsupported(_))
+    ));
+    assert_eq!(too_small.counts().fragments, 0);
+}
+
+#[test]
+fn copy_output_budget_includes_expanded_audio_sample_records() {
+    let init = shared_audio_init();
+    let first = shared_audio_fragment(0, 1200, None);
+    let mut next = shared_audio_fragment(1200, 1200, None);
+    let base = STYP.len() + 24 + 8 + SIDX_BYTES + 64;
+    let size = merge_budget::copy_output_bytes(std::slice::from_ref(&first), &next, &init).unwrap();
+    assert_eq!(size, base + 2400 * (4 + 12));
+    next.tracks[0].runs[0].samples[0].cto = 1;
+    let expanded = merge_budget::copy_output_bytes(&[first], &next, &init).unwrap();
+    assert_eq!(expanded, size + 2400 * 4);
+}
+
+#[test]
+fn rolling_copy_cuts_before_merged_output_exceeds_writer_credit() {
+    let (init, fragments, _) = read_all(&pipe("open-gop"));
+    let timescale = init.video().expect("video").timescale;
+    let pair = &fragments[..2];
+    let limit = merge(pair, &init, 1).unwrap().bytes.len() - 1;
+    let policy = CutPolicy::new(600, 600, limit, 600, timescale);
+    let mut copy =
+        Segmenter::new_copy_bounded(init, policy, Vec::with_capacity(8), limit * 2, limit)
+            .expect("pending memory permits both fragments");
+    let mut input = fragments.into_iter();
+    assert!(copy.push(input.next().unwrap()).unwrap().is_none());
+    let first = copy
+        .push(input.next().unwrap())
+        .unwrap()
+        .expect("cut before overflow");
+    let last = copy.finish().unwrap();
+    assert_eq!(last.len(), 1, "keep the incoming fragment");
+    assert!(first.segment.bytes.len() <= limit);
+    assert!(last[0].segment.bytes.len() <= limit);
+    assert_eq!(copy.counts().fragments, 2);
+}
+
 #[test]
 fn a_fragment_larger_than_the_strict_rolling_target_is_typed_unsupported() {
     let feed = pipe("open-gop");
@@ -2823,6 +3256,8 @@ fn muxed_init() -> Init {
         has_edit_list: false,
         codec: None,
         dolby_vision_config: false,
+        joined_rpus: false,
+        empty_hvcc: false,
         nal_length_size: 4,
         default_sample_duration: 0,
         default_sample_size: 0,
@@ -2924,6 +3359,41 @@ fn a_generation_that_would_start_before_the_film_is_refused_not_clamped() {
     let message = error.to_string();
     assert!(message.contains("track 2"), "{message}");
     assert!(message.contains("negative"), "{message}");
+}
+
+#[test]
+fn a_track_that_first_appears_behind_the_anchor_is_refused_not_clamped() {
+    // The anchor need not carry audio: a landing GOP separated from the GOP
+    // it was written with is video alone, and its audio follows in the next
+    // fragment. That audio is held to the anchor's rule.
+    let init = muxed_init();
+    let policy = CutPolicy::new(1, 1, 64 * 1024 * 1024, 15, 24_000);
+    let mut segmenter = Segmenter::resuming_at(init, policy, 0, 0).expect("video-bearing init");
+    assert!(segmenter
+        .push(synthetic(1, 12_000, 1_000, 1, 4_000))
+        .expect("the video-only anchor")
+        .is_none());
+    let error = segmenter
+        .push(synthetic_muxed(13_000, 0))
+        .expect_err("audio cannot start before the film");
+    let message = error.to_string();
+    assert!(message.contains("track 2"), "{message}");
+    assert!(message.contains("negative"), "{message}");
+}
+
+#[test]
+fn a_track_that_arrived_ahead_of_the_anchor_is_refused_not_clamped() {
+    let init = muxed_init();
+    let policy = CutPolicy::new(1, 1, 64 * 1024 * 1024, 15, 24_000);
+    let mut segmenter = Segmenter::resuming_at(init, policy, 0, 0).expect("video-bearing init");
+    assert!(segmenter
+        .push(synthetic(2, 0, 1_024, 40, 300))
+        .expect("audio waits for the anchor")
+        .is_none());
+    let error = segmenter
+        .push(synthetic(1, 12_000, 1_000, 24, 4_000))
+        .expect_err("audio cannot start before the film");
+    assert!(error.to_string().contains("track 2"), "{error}");
 }
 
 #[test]
@@ -3170,6 +3640,7 @@ fn captured_inputs_survive_a_round_trip_through_storage() {
         repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c], vec![0x42, 0x01, 0x01]],
         hdr10_sei: vec![vec![0x4e, 0x01, 0x89]],
+        entry_sets: Default::default(),
     };
     let text = serde_json::to_string(&inputs).expect("encode");
     let back: PromotionInputs = serde_json::from_str(&text).expect("decode");
@@ -4541,6 +5012,7 @@ fn the_pipe_declares_the_same_tracks_as_the_hls_muxer() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -4562,6 +5034,7 @@ fn the_pipe_declares_the_same_tracks_as_the_hls_muxer() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: vec![],
         subtitle_streams: vec![],
@@ -4649,6 +5122,7 @@ fn encoded_vod_restarts_keep_init_identity_across_chapters() {
     );
 
     let file = MediaFile {
+        audio_equivalence: Vec::new(),
         downloaded_subtitles: Vec::new(),
         id: 1,
         item_id: 1,
@@ -4670,6 +5144,7 @@ fn encoded_vod_restarts_keep_init_identity_across_chapters() {
         max_fall: None,
         mastering_max_luminance: None,
         luminance_source: None,
+        hdr10plus_authored: None,
         bitrate: Some(1_000_000),
         audio_streams: vec![AudioStream {
             index: 0,
@@ -4904,4 +5379,362 @@ fn guarded_reinitialization_has_a_typed_unsupported_kind() {
         Fmp4Error::Malformed(INIT_CONTRACT_CHANGED.into()).unsupported_kind(),
         None
     );
+}
+
+#[test]
+fn hevc_codec_from_init_reads_the_hvcc_record() {
+    // hvcC version 1, Main 10, Main tier, compatibility 0x20000000 (RFC 6381
+    // reverse-bit value 4), no constraint bytes, level 120.
+    let mut init = vec![0, 0, 0, 21];
+    init.extend_from_slice(b"hvcC");
+    init.extend_from_slice(&[1, 0x02, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120]);
+    assert_eq!(
+        hevc_codec_from_init(&init, "hvc1").as_deref(),
+        Some("hvc1.2.4.L120")
+    );
+
+    // A record that is not version 1, or a box cut short, is not described.
+    let mut unversioned = init.clone();
+    unversioned[8] = 0;
+    assert!(hevc_codec_from_init(&unversioned, "hvc1").is_none());
+    assert!(hevc_codec_from_init(&init[..20], "hvc1").is_none());
+    assert!(hevc_codec_from_init(b"no record here", "hvc1").is_none());
+}
+
+/// Every copied audio unit a segment carries: its decode time and bytes.
+fn segment_audio(init: &Init, segment: &Published) -> Vec<(u64, Vec<u8>)> {
+    let audio = init
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .expect("an audio track")
+        .id;
+    let mut reader = FragmentReader::new();
+    reader.push(&init.bytes);
+    reader.push(&segment.segment.bytes);
+    let mut units = Vec::new();
+    while let Some(unit) = reader.next_unit().expect("a published segment parses") {
+        let Unit::Fragment(fragment) = unit else {
+            continue;
+        };
+        let Some(track) = fragment.track(audio) else {
+            continue;
+        };
+        let mut time = track.base_decode_time;
+        for (sample, bytes) in fragment.samples_with_bytes(audio) {
+            units.push((time, bytes.expect("unit bytes").to_vec()));
+            time += u64::from(sample.duration);
+        }
+    }
+    units
+}
+
+/// The bug this clock exists for, measured on a device: a restarted TrueHD
+/// remux generation lost or repeated whole access units at its join with the
+/// generation before it, because Matroska's millisecond clock lets the new
+/// seek's skip and the old muxer's fragment flush disagree.
+///
+/// For every planned boundary, a generation restarted there must publish
+/// audio byte-identical to the continuous generation's segments, so that the
+/// continuous segments before the boundary and the restarted ones after it
+/// carry every source unit once, in order, on one clock. A seek one entry
+/// earlier always serves. A seek inside the target entry lands on its
+/// picture with no lead-in; it serves only when the demuxer kept every unit
+/// the entry owns, and otherwise refuses rather than publish a gap.
+#[test]
+fn restarted_generations_publish_the_continuous_copied_audio_units() {
+    let source = crate::testfixtures::source_with_truehd();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    assert!(
+        evidence.header().units > 10_000,
+        "12 s of TrueHD is 14400 units"
+    );
+    assert_eq!(evidence.width(), Some(40), "a TrueHD unit is 1/1200 s");
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+/// The same laid out as a disc remux. A generation's first fragment then
+/// starts later than its picture, because ffmpeg guesses the landing
+/// keyframe's decode time; placing the audio by that start put it 83 ms off
+/// on a real film, and every seek and restart failed.
+#[test]
+fn restarted_generations_publish_the_continuous_audio_of_a_disc_remux() {
+    let source = crate::testfixtures::source_with_remux_truehd();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+/// The same when the landing GOP ends before the late guess is caught up, so
+/// that even its fragment's end is displaced and the next one's decides.
+#[test]
+fn restarted_generations_publish_the_continuous_audio_after_a_short_remux_gop() {
+    let source = crate::testfixtures::source_with_short_gop_remux_truehd();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+/// Two GOPs that end while ffmpeg's guess is still ahead of the source: each
+/// lasts exactly as long as its row and sits 4000 ticks late. Neither may
+/// decide the anchor; the first fragment to end after the landing picture is
+/// shown does.
+#[test]
+fn a_displaced_gop_as_long_as_its_row_does_not_decide_the_anchor() {
+    let source = crate::testfixtures::source_with_truehd();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    let policy = CutPolicy::new(6, 6, 64 * 1024 * 1024, 15, 24_000);
+    let mut segmenter = Segmenter::following_copied_audio(
+        muxed_init(),
+        policy,
+        1,
+        vec![128_000],
+        CopiedAudioClock::new(evidence, 0),
+    )
+    .expect("a copied-audio plan");
+    let row = |dts, duration| IndexedFragment {
+        dts,
+        duration,
+        first_cto: Some(5_000),
+    };
+    let mut place = |base, samples, row: IndexedFragment| {
+        let mut fragment = synthetic(1, base, 1_000, samples, 4_000);
+        assert!(segmenter
+            .place_by_index(&mut fragment, row)
+            .expect("placed"));
+        let video = fragment.track(1).expect("video");
+        let duration: u64 = video.samples().map(|s| u64::from(s.duration)).sum();
+        assert_eq!((video.base_decode_time, duration), (row.dts, row.duration));
+        let delta = segmenter.media_time.expect("placed").delta;
+        (delta.expect("learned"), segmenter.copied_audio_waits())
+    };
+    // Muxer time 0 is film time 104 000, 4000 past the landing picture's own.
+    assert_eq!(place(0, 2, row(100_000, 2_000)), (100_000, true));
+    assert_eq!(place(2_000, 2, row(102_000, 2_000)), (100_000, true));
+    assert_eq!(place(4_000, 20, row(104_000, 24_000)), (104_000, false));
+}
+
+/// The same for Opus whose frames change duration: every unit is placed
+/// where the source clock puts it, not at a multiple of one width.
+#[test]
+fn restarted_generations_publish_the_continuous_variable_duration_audio() {
+    let source = crate::testfixtures::source_with_variable_opus();
+    let evidence = crate::testfixtures::source_audio_evidence(&source, [1; 32]);
+    assert_eq!(evidence.header().runs, 0, "the frames differ in duration");
+    restarts_publish_the_continuous_copied_audio(&source, evidence);
+}
+
+fn restarts_publish_the_continuous_copied_audio(
+    source: &std::path::Path,
+    evidence: std::sync::Arc<CopiedAudioEvidence>,
+) {
+    let units = evidence.header().units;
+    let rate = u64::from(evidence.header().stream.rate);
+
+    let (init, fragments, _) = read_all(&crate::testfixtures::copied_audio_pipe(source, 0.0));
+    let video = init.video().expect("video").id;
+    let audio = init
+        .tracks
+        .iter()
+        .find(|track| track.kind == TrackKind::Audio)
+        .expect("copied audio")
+        .id;
+    let timescale = init.video().expect("video").timescale;
+    // One plan entry per fragment; the continuous generation is already on
+    // the film clock.
+    let starts: Vec<u64> = fragments
+        .iter()
+        .filter_map(|fragment| fragment.track(video))
+        .map(|track| track.base_decode_time)
+        .collect();
+    let rows: Vec<IndexedFragment> = fragments
+        .iter()
+        .filter_map(|fragment| fragment.track(video))
+        .map(|track| IndexedFragment {
+            dts: track.base_decode_time,
+            duration: track.samples().map(|s| u64::from(s.duration)).sum(),
+            first_cto: track.samples().next().map(|sample| sample.cto),
+        })
+        .collect();
+    assert_eq!(starts[0], 0);
+    // The prepared origin: the source's audio-to-picture offset carried onto
+    // the film clock. Both source tracks start at 0 ms, so it is the first
+    // picture's composition offset in audio ticks.
+    let first_cto = fragments[0]
+        .track(video)
+        .expect("video")
+        .samples()
+        .next()
+        .expect("a picture")
+        .cto;
+    let origin = u64::try_from(first_cto).expect("positive") * rate / u64::from(timescale);
+    let clock = CopiedAudioClock::new(std::sync::Arc::clone(&evidence), origin as i64);
+    // The muxer's second unit is the first one it times faithfully.
+    let observed = fragments[0].track(audio).expect("audio");
+    assert_eq!(
+        observed.base_decode_time + u64::from(observed.samples().next().expect("unit").duration),
+        clock.tick(1).expect("tick"),
+        "the origin agrees with the continuous generation"
+    );
+    let policy = CutPolicy::new(6, 6, 64 * 1024 * 1024, 15, timescale);
+
+    let mut continuous =
+        Segmenter::following_copied_audio(init.clone(), policy, 0, starts.clone(), clock.clone())
+            .expect("a copied-audio plan");
+    let mut published = Vec::new();
+    for fragment in &fragments {
+        published.extend(continuous.push(fragment.clone()).expect("segmenting"));
+    }
+    published.extend(continuous.finish().expect("every unit published"));
+    let continuous: Vec<Vec<(u64, Vec<u8>)>> = published
+        .iter()
+        .map(|segment| segment_audio(&init, segment))
+        .collect();
+    let mut records = Vec::new();
+    evidence.read(0, units, &mut records).expect("records");
+    let expect_source = |units: &[(u64, Vec<u8>)], what: &str| {
+        assert_eq!(units.len(), records.len(), "{what}: unit count");
+        for (ordinal, ((time, bytes), record)) in units.iter().zip(&records).enumerate() {
+            assert_eq!(*time, origin + record.start, "{what}: unit {ordinal} time");
+            assert!(record.record.matches(bytes), "{what}: unit {ordinal}");
+        }
+    };
+    expect_source(&continuous.concat(), "continuous generation");
+
+    let video_bytes = |fragments: &[Fragment], id: u32| -> Vec<usize> {
+        fragments
+            .iter()
+            .filter_map(|fragment| fragment.track(id).map(TrackFragment::byte_len))
+            .collect()
+    };
+    let original = video_bytes(&fragments, video);
+    for target in 1..starts.len() {
+        // FFmpeg seeks B-frame video 3/23 s early, so ask for just past that
+        // after the target's first picture is shown.
+        let shown = |row: IndexedFragment| row.dts as i64 + row.first_cto.expect("measured");
+        let inside = (
+            (shown(rows[target]) - shown(rows[0])) as f64 / f64::from(timescale) + 0.135,
+            "inside the target",
+        );
+        let earlier = (
+            starts[target - 1] as f64 / f64::from(timescale),
+            "one entry earlier",
+        );
+        for (seconds, seek) in [inside, earlier] {
+            let (second_init, second, _) =
+                read_all(&crate::testfixtures::copied_audio_pipe(source, seconds));
+            let second_video = second_init.video().expect("video").id;
+            let second: Vec<Fragment> = second
+                .into_iter()
+                .flat_map(|fragment| {
+                    split_merged_gops(fragment, &second_init.tracks, second_video).expect("split")
+                })
+                .collect();
+            let observed = video_bytes(&second, second_video);
+            let landing = (0..=target)
+                .find(|&row| original[row..].starts_with(&observed[..3.min(observed.len())]))
+                .expect("the seek lands at or before its target");
+            if seek == "inside the target" {
+                assert_eq!(landing, target, "the seek lands on the target picture");
+            }
+            let mut segmenter = Segmenter::following_copied_audio(
+                second_init.clone(),
+                policy,
+                target as u64,
+                starts[target..].to_vec(),
+                clock.clone(),
+            )
+            .expect("a copied-audio plan");
+            let mut discard = target - landing;
+            let mut row = landing;
+            let mut restarted = Vec::new();
+            let result = (|| -> Result<(), Fmp4Error> {
+                for fragment in &second {
+                    let indexed = fragment.track(second_video).map(|_| {
+                        row += 1;
+                        rows[row - 1]
+                    });
+                    if discard > 0 {
+                        discard -= usize::from(indexed.is_some());
+                        segmenter.lead_in(fragment.clone(), indexed)?;
+                    } else if let Some(indexed) = indexed {
+                        restarted.extend(segmenter.push_indexed(fragment.clone(), indexed)?);
+                    } else {
+                        restarted.extend(segmenter.push(fragment.clone())?);
+                    }
+                }
+                restarted.extend(segmenter.finish()?);
+                Ok(())
+            })();
+            let what = format!("restart at entry {target} seeking {seek}");
+            if let Err(error) = result {
+                assert!(
+                    landing == target && error.to_string().contains("first planned entry owns"),
+                    "{what}: {error}"
+                );
+                continue;
+            }
+            assert_eq!(restarted.len(), continuous.len() - target, "{what}");
+            for segment in &restarted {
+                let index = segment.index as usize;
+                assert_eq!(
+                    segment_audio(&second_init, segment),
+                    continuous[index],
+                    "{what}: segment {index} audio"
+                );
+            }
+            let mut joined = continuous[..target].concat();
+            for segment in &restarted {
+                joined.extend(segment_audio(&second_init, segment));
+            }
+            expect_source(&joined, &what);
+        }
+    }
+}
+
+/// The first picture is placed once, before anything is published, and the
+/// lead counts from whichever track's packet comes first.
+#[test]
+fn a_late_first_picture_is_held_from_film_zero_and_the_lead_is_measured() {
+    let policy = || CutPolicy::new(1, 1, 64 * 1024 * 1024, 15, 24_000);
+    let zero = 10 * 24_000;
+    let run = |decode: u64, cto: i64, audio: u64| {
+        let mut segmenter = Segmenter::new(muxed_init(), policy()).placing_film_zero(Some(10));
+        let mut fragment = synthetic_muxed(decode, audio);
+        fragment.tracks[0].runs[0].samples[0].cto = cto;
+        assert!(segmenter.push(fragment).expect("first").is_none());
+        assert_eq!(
+            segmenter.picture_lead_ms(),
+            None,
+            "nothing is published yet"
+        );
+        let video = segmenter.pending[0].track(1).expect("video");
+        let placed = (video.base_decode_time, video.runs[0].samples[0].duration);
+        segmenter.finish().expect("tail");
+        (placed, segmenter.picture_lead_ms())
+    };
+    // On time: two frames of reorder, and sound 21 ms before zero.
+    assert_eq!(
+        run(zero - 2_000, 2_000, 480_000 - 1_024),
+        ((zero - 2_000, 1_000), Some(83))
+    );
+    // Three seconds late: decoded from zero's side, held until the second.
+    assert_eq!(
+        run(zero + 72_000 - 2_000, 2_000, 480_000 - 1_024),
+        ((zero - 2_000, 73_000), Some(83))
+    );
+    // Sound corrected to start half a second before the film: 23 of its packets
+    // end before the first picture is decoded, and are not sent.
+    assert_eq!(run(zero, 0, 480_000 - 24_000), ((zero, 1_000), Some(9)));
+    let mut segmenter = Segmenter::new(muxed_init(), policy()).placing_film_zero(Some(10));
+    let whole = synthetic_muxed(zero, 480_000 - 24_000);
+    let sent = track_samples(&whole, 2);
+    segmenter.push(whole).expect("first");
+    let kept = segmenter.pending[0].track(2).expect("sound");
+    assert_eq!(kept.base_decode_time, 480_000 - 24_000 + 23 * 1_024);
+    assert_eq!(track_samples(&segmenter.pending[0], 2), sent[23..]);
+    let mut unplaced = Segmenter::new(muxed_init(), policy());
+    unplaced.push(synthetic_muxed(0, 0)).expect("first");
+    unplaced.finish().expect("tail");
+    assert_eq!(unplaced.picture_lead_ms(), None);
+    assert_eq!(picture_lead_line(0), "");
+    assert!(picture_lead_line(u32::MAX).len() <= MAX_PICTURE_LEAD_LINE_BYTES);
 }

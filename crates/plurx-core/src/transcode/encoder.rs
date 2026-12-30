@@ -2090,14 +2090,14 @@ where
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, _job) = match crate::process::spawn_job_owned(
+    let mut child = match crate::process::spawn_job_reaped(
         &mut command,
         crate::process::ChildWork::background("encoder rate-control probe"),
     ) {
         Ok(spawned) => spawned,
         Err(error) => return YieldingProbe::Completed(Err(error.to_string())),
     };
-    let mut stderr = child.stderr.take().expect("piped probe stderr");
+    let mut stderr = child.take_stderr().expect("piped probe stderr");
     let stderr_reader = tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
 

@@ -142,7 +142,7 @@ impl Hdr10IndexMetadata {
     }
 }
 
-fn sei_messages(nal: &[u8]) -> Result<Vec<(usize, Vec<u8>)>, Fmp4Error> {
+pub(super) fn sei_messages(nal: &[u8]) -> Result<Vec<(usize, Vec<u8>)>, Fmp4Error> {
     if nal.len() < 3 {
         return malformed("truncated prefix SEI");
     }
@@ -190,7 +190,7 @@ fn read_sei_number(bytes: &[u8], pos: &mut usize) -> Option<usize> {
     }
 }
 
-fn encode_sei(header: &[u8], messages: &[(usize, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn encode_sei(header: &[u8], messages: &[(usize, Vec<u8>)]) -> Vec<u8> {
     let mut rbsp = Vec::new();
     for (kind, payload) in messages {
         for mut value in [*kind, payload.len()] {
@@ -628,7 +628,11 @@ impl Hdr10OutputMetadata {
     }
 }
 
-fn append_framed_nal(out: &mut Vec<u8>, nal: &[u8], length_size: u8) -> Result<(), Fmp4Error> {
+pub(super) fn append_framed_nal(
+    out: &mut Vec<u8>,
+    nal: &[u8],
+    length_size: u8,
+) -> Result<(), Fmp4Error> {
     let len = u32::try_from(nal.len())
         .map_err(|_| Fmp4Error::Unsupported("processed HDR10 NAL exceeds u32".into()))?;
     if !(1..=4).contains(&length_size) || u64::from(len) >= (1u64 << (length_size * 8)) {
@@ -656,7 +660,7 @@ fn append_array(record: &mut Vec<u8>, header: u8, nals: &[Vec<u8>]) -> Result<()
     Ok(())
 }
 
-fn resize_box(
+pub(super) fn resize_box(
     bytes: &mut [u8],
     at: BoxAt,
     old_len: usize,

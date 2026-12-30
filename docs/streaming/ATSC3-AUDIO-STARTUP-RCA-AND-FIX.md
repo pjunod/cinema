@@ -68,7 +68,7 @@ cancelled session. This change preserves cancellation semantics.
 
 ## Implementation boundaries
 
-The [delivery planner](../../crates/plurxd/src/live_tv_delivery.rs) makes
+The [delivery planner](../../crates/plurxd-base/src/live_tv_delivery.rs) makes
 these decisions before FFmpeg starts:
 
 1. **Treat zero audio facts as unknown.** The

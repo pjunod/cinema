@@ -7,7 +7,7 @@ with `PLURX_DV_WINDOW_DESTINATION=profile81`), is compared with two
 alternatives over the same source frames:
 
 - reference: the helper's own FEL master render (`fel`,
-  `pq-bilinear-rgb48-v1`, native raster) - the composed picture before any
+  `pq-ccm001-rgb48-v1`, native raster) - the composed picture before any
   encode;
 - EL dropped: the plain P7 -> P8.1 conversion. The window's elementary stream
   is converted with `dovi_tool -m 2` (libdovi `To81`, the conversion plurx's
@@ -75,13 +75,17 @@ def helper_env():
 
 def video_facts(path):
     doc = json.loads(run([FFPROBE, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
-                          'stream=index,width,height,time_base,start_pts,r_frame_rate',
+                          'stream=index,width,height,time_base,start_pts,r_frame_rate:'
+                          'stream_side_data=side_data_type,dv_version_major,dv_profile,'
+                          'dv_bl_signal_compatibility_id,bl_present_flag,el_present_flag,rpu_present_flag',
                           '-of', 'json', str(path)]).stdout)
     return doc['streams'][0]
 
 
-def render(work, source, mode, frames, raster, start, end, origin, export='pq-bilinear-rgb48-v1'):
+def render(work, source, mode, frames, raster, start, end, origin, export='rgb48-v1'):
     """Helper window render to a NUT; returns (nut path, decoder report)."""
+    # The exports the daemon requests: only a FEL picture is composed.
+    export = f"pq-{'ccm001' if mode == 'fel' else 'bilinear'}-{export}"
     out = work / f'render-{mode}-{source.stem}-{export}'
     out.mkdir()
     nut = out / 'picture.nut'
@@ -243,6 +247,12 @@ def main():
     run([MKVMERGE, '-q', '-o', str(converted), '--default-duration',
          f'0:{rate.numerator}/{rate.denominator}p', str(converted_hevc)])
     conv_facts = video_facts(converted)
+    configs = [record for record in conv_facts.get('side_data_list', [])
+               if record.get('side_data_type') == 'DOVI configuration record']
+    if len(configs) != 1 or tuple(configs[0].get(field) for field in (
+            'dv_version_major', 'dv_profile', 'dv_bl_signal_compatibility_id',
+            'bl_present_flag', 'el_present_flag', 'rpu_present_flag')) != (1, 8, 1, 1, 0, 1):
+        raise SystemExit(f'EL-dropped control must declare Profile 8.1 BL+RPU: {configs}')
     conv_origin = Fraction(conv_facts.get('start_pts') or 0) * Fraction(conv_facts['time_base'])
     window_seconds = Fraction(meta['duration_ticks'], numerator)
     dropped_nut, dropped_decoder, _, _ = render(work, converted, 'base-rpu', frames, raster,
@@ -251,7 +261,7 @@ def main():
     # The same two pictures through production's pre-encode 4:2:0 export, so
     # chroma subsampling and the Y'CbCr -> R'G'B' step are identical for both
     # and the difference left is composition alone.
-    yuv = 'pq-bilinear-yuv420p10-v1'
+    yuv = 'yuv420p10-v1'
     composed_yuv, _, _, _ = render(work, source, 'fel', frames, raster, start, end, origin, yuv)
     dropped_yuv, _, _, _ = render(work, converted, 'base-rpu', frames, raster, conv_origin,
                                   conv_origin + window_seconds, conv_origin, yuv)

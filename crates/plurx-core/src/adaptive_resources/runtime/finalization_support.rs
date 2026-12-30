@@ -293,13 +293,21 @@ impl FinalizationSupportLease {
         path: &std::path::Path,
         identity: crate::process::containment::NativeDomainIdentity,
         limits: crate::process::containment::NativeDomainLimits,
+        require_clean_parent: bool,
     ) -> Result<SupportPayloadRef<super::finite_native::NativeFactoryPayload>, AdmissionRefusal>
     {
         let requested =
             native_factory_support_storage_bytes().ok_or(AdmissionRefusal::ArithmeticOverflow)?;
         let (original, _state, mut pending) = self.activate_payload(
             requested,
-            || super::finite_native::NativeFactoryPayload::open(path, identity, limits),
+            || {
+                super::finite_native::NativeFactoryPayload::open(
+                    path,
+                    identity,
+                    limits,
+                    require_clean_parent,
+                )
+            },
             |original| OwnedPayload { original },
         )?;
         // The actual standing task is already the prepaid native thread.

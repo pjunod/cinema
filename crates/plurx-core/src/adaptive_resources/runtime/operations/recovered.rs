@@ -4,6 +4,45 @@ use super::super::response_memory::{FiniteResponseBuffer, ResponseBudget};
 use super::*;
 
 impl NodeResourceRuntime {
+    pub(in crate::adaptive_resources::runtime) fn recovered_retained_response_layout(
+        claim: &crate::resource_custody::recovery::RetainedSImportClaim,
+        resources: ResourceVector,
+    ) -> Result<(usize, usize), OperationError> {
+        // Reconstruct only the finite profile's original two-body response
+        // partition. The rest cannot become fresh buffer credit: it also owns
+        // the daemon rendition metadata and imported inventory.
+        let native_memory = claim
+            .plan()
+            .limits
+            .resident_memory_bytes
+            .checked_add(claim.plan().bootstrap().bounds.resident_memory_bytes)
+            .and_then(|n| n.checked_add(64 * 1024))
+            .and_then(|n| n.checked_add(claim.full().resident_inventory_bytes().ok()?))
+            .ok_or(OperationError::State)?;
+        let payload_capacity = usize::try_from(claim.plan().limits.one_file_logical_bytes)
+            .map_err(|_| OperationError::State)?;
+        let response_memory = FiniteResponseBuffer::required_partition_bytes(payload_capacity, 2)
+            .ok_or(OperationError::State)?;
+        let metadata_memory = resources
+            .peak_memory_bytes
+            .checked_sub(native_memory)
+            .and_then(|n| n.checked_sub(response_memory))
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or(OperationError::State)?;
+        let app_memory =
+            crate::adaptive_resources::runtime::finite_lifetime::requested_heap_bytes()
+                .ok_or(OperationError::State)?;
+        let metadata_memory = metadata_memory
+            .checked_sub(app_memory)
+            .filter(|remaining| *remaining > 0)
+            .ok_or(OperationError::State)?;
+        Ok((
+            usize::try_from(response_memory).map_err(|_| OperationError::State)?,
+            metadata_memory,
+        ))
+    }
+
     pub(in crate::adaptive_resources::runtime) fn install_recovered_finite_preparation(
         &self,
         handle: ObligationHandle,
@@ -52,39 +91,9 @@ impl NodeResourceRuntime {
             }
             (entry.resources, entry.state)
         };
-        // Reconstruct only the finite profile's original two-body response
-        // partition. The rest cannot become fresh buffer credit: it also owns
-        // the daemon rendition metadata and imported inventory.
-        let native_memory = claim
-            .plan()
-            .limits
-            .resident_memory_bytes
-            .checked_add(claim.plan().bootstrap().bounds.resident_memory_bytes)
-            .and_then(|n| n.checked_add(64 * 1024))
-            .and_then(|n| n.checked_add(claim.full().resident_inventory_bytes().ok()?))
-            .ok_or(OperationError::State)?;
-        let payload_capacity = usize::try_from(claim.plan().limits.one_file_logical_bytes)
-            .map_err(|_| OperationError::State)?;
-        let response_memory = FiniteResponseBuffer::required_partition_bytes(payload_capacity, 2)
-            .ok_or(OperationError::State)?;
-        let metadata_memory = resources
-            .peak_memory_bytes
-            .checked_sub(native_memory)
-            .and_then(|n| n.checked_sub(response_memory))
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n > 0)
-            .ok_or(OperationError::State)?;
-        let app_memory =
-            crate::adaptive_resources::runtime::finite_lifetime::requested_heap_bytes()
-                .ok_or(OperationError::State)?;
-        let metadata_memory = metadata_memory
-            .checked_sub(app_memory)
-            .filter(|remaining| *remaining > 0)
-            .ok_or(OperationError::State)?;
-        let response_budget = ResponseBudget::with_metadata(
-            usize::try_from(response_memory).map_err(|_| OperationError::State)?,
-            metadata_memory,
-        )?;
+        let (response_memory, metadata_memory) =
+            Self::recovered_retained_response_layout(claim, resources)?;
+        let response_budget = ResponseBudget::with_metadata(response_memory, metadata_memory)?;
         let protection = super::protection::RoleProtection::of(Some(&manifest.members));
         let role = OwnedRole {
             // No original create cutoff survives a restart; local deadlines still apply.

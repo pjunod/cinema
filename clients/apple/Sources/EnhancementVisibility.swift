@@ -12,6 +12,8 @@ enum EnhancementPalette {
     static let amber = Color(red: 0xE0 / 255, green: 0xA2 / 255, blue: 0x2E / 255)
     static let green = Color(red: 0x3F / 255, green: 0xB9 / 255, blue: 0x6B / 255)
     static let gold = Color(red: 0xC9 / 255, green: 0x9A / 255, blue: 0x2B / 255)
+    /// Gold as text. Marquee's warning colour is the same hue and reads on its light page.
+    static var goldText: Color { Palette.isMarquee ? StatusPalette.color(.warn) : gold }
 }
 
 enum FactMetrics {
@@ -21,6 +23,8 @@ enum FactMetrics {
     static let cellSpacing: CGFloat = 36
     static let lineSpacing: CGFloat = 12
     static let headingWidth: CGFloat = 190
+    /// The heading column when the label is raised to 23 pt on Marquee.
+    static let marqueeHeadingWidth: CGFloat = 250
     static let rowPadding: CGFloat = 10
     #else
     static let valueSize: CGFloat = 15
@@ -77,17 +81,18 @@ struct WrappingCells: Layout {
 
 /// One fact: the value over a small secondary label.
 struct FactCell: View {
+    @Environment(\.marqueeTV) private var marqueeTV
     let fact: TrackFacts.Fact
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(fact.value)
                 .font(.system(size: FactMetrics.valueSize, weight: .semibold, design: .rounded))
-                .foregroundStyle(fact.emphasis == .dolbyVision ? EnhancementPalette.gold : Palette.onBg)
+                .foregroundStyle(fact.emphasis == .dolbyVision ? EnhancementPalette.goldText : Palette.onBg)
                 .lineLimit(fact.emphasis == .wide ? 3 : 2)
                 .fixedSize(horizontal: false, vertical: true)
             Text(fact.label)
-                .font(.system(size: FactMetrics.labelSize, weight: .medium, design: .rounded))
+                .font(.system(size: MarqueeTVType.size(FactMetrics.labelSize, marquee: marqueeTV), weight: .medium, design: .rounded))
                 .foregroundStyle(Palette.muted)
                 .lineLimit(1)
         }
@@ -107,12 +112,13 @@ struct HairlineDivider: View {
 /// A labelled row of cells: Video, Dolby Vision or File. The heading sits above
 /// the cells on a phone and to their left on a television.
 struct FactRowView: View {
+    @Environment(\.marqueeTV) private var marqueeTV
     let row: TrackFacts.FactRow
 
     var body: some View {
         #if os(tvOS)
         HStack(alignment: .firstTextBaseline, spacing: 20) {
-            RowHeading(text: row.label).frame(width: FactMetrics.headingWidth, alignment: .leading)
+            RowHeading(text: row.label).frame(width: marqueeTV ? FactMetrics.marqueeHeadingWidth : FactMetrics.headingWidth, alignment: .leading)
             WrappingCells { ForEach(row.facts) { FactCell(fact: $0) } }
         }
         #else
@@ -125,13 +131,16 @@ struct FactRowView: View {
 }
 
 struct RowHeading: View {
+    @Environment(\.marqueeTV) private var marqueeTV
+    @Environment(\.encoreLayout) private var encoreLayout
     let text: String
 
     var body: some View {
         Text(text.uppercased())
-            .font(.system(size: FactMetrics.labelSize, weight: .bold, design: .rounded))
+            .font(.system(size: MarqueeTVType.size(FactMetrics.labelSize, marquee: marqueeTV), weight: .bold, design: .rounded))
             .tracking(1.2)
-            .foregroundStyle(Palette.accent.opacity(0.9))
+            // Encore keeps amber for progress and the selected tab.
+            .foregroundStyle(marqueeTV && encoreLayout ? Palette.muted : Palette.accent.opacity(0.9))
             .accessibilityAddTraits(.isHeader)
     }
 }
@@ -204,6 +213,7 @@ struct StageMarker: View {
 
 /// One timeline step, for both the Picture row's stages and the player's.
 struct StageLine: View {
+    @Environment(\.marqueeTV) private var marqueeTV
     let marker: StageMarker.Phase
     let label: String
     let detail: String?
@@ -222,7 +232,7 @@ struct StageLine: View {
                     .foregroundStyle(onDarkChrome ? Color.white : Palette.onBg)
                 if let detail, !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: FactMetrics.labelSize + 1, weight: .medium, design: .rounded))
+                        .font(.system(size: MarqueeTVType.size(FactMetrics.labelSize + 1, marquee: marqueeTV), weight: .medium, design: .rounded))
                         .foregroundStyle(onDarkChrome ? Color.white.opacity(0.7) : Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -231,7 +241,7 @@ struct StageLine: View {
             if let viewJob {
                 Button(action: viewJob) {
                     Text("View job")
-                        .font(.system(size: FactMetrics.labelSize + 2, weight: .semibold, design: .rounded))
+                        .font(.system(size: MarqueeTVType.size(FactMetrics.labelSize + 2, marquee: marqueeTV), weight: .semibold, design: .rounded))
                         .foregroundStyle(Palette.accent)
                 }
                 .buttonStyle(.plain)
@@ -244,6 +254,7 @@ struct StageLine: View {
 /// Siri Remote) the status expands the stage list; Prepare, when offered,
 /// sits under the status line and is the only thing here that starts work.
 struct PictureRowView: View {
+    @Environment(\.marqueeTV) private var marqueeTV
     let outlook: PictureOutlook
     /// True while a Prepare request is in flight.
     let busy: Bool
@@ -264,7 +275,7 @@ struct PictureRowView: View {
                         statusLine
                         Spacer(minLength: 0)
                         Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: FactMetrics.labelSize + 1, weight: .semibold))
+                            .font(.system(size: MarqueeTVType.size(FactMetrics.labelSize + 1, marquee: marqueeTV), weight: .semibold))
                             .foregroundStyle(Palette.muted)
                             .padding(.top, 4)
                             .accessibilityHidden(true)
@@ -330,6 +341,7 @@ struct PictureRowView: View {
 
 /// The four-step timeline behind the player's pending-enhancement chip.
 struct EnhancementTimelineView: View {
+    @Environment(\.marqueeTV) private var marqueeTV
     let status: EnhancementStatus
     var onDarkChrome = false
     var openJob: ((String) -> Void)? = nil
@@ -343,7 +355,7 @@ struct EnhancementTimelineView: View {
             }
             if let reason = status.reason {
                 Text(reason)
-                    .font(.system(size: FactMetrics.labelSize + 1, weight: .regular, design: .rounded))
+                    .font(.system(size: MarqueeTVType.size(FactMetrics.labelSize + 1, marquee: marqueeTV), weight: .regular, design: .rounded))
                     .foregroundStyle(onDarkChrome ? Color.white.opacity(0.7) : Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 2)

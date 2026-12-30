@@ -73,7 +73,7 @@ base; confirm signatures again when implementation starts.
 |---|---|---|
 | Core policy | `crates/plurx-core/src/playback/mod.rs`: `RenderCaps`, `HdrRoute`, `source_grade`, `hdr_route`, `target_grade`, `dv_handling` | Add destination-aware strategy without changing native-copy and force/subtitle semantics |
 | Source conversion | `crates/plurx-core/src/transcode/dvconvert.rs`: `convert_length_prefixed(sample, nal_length_size, out)` | Keep base-copy converter as fallback; retain MEL/FEL classification without calling it reconstruction |
-| fMP4 conversion | `crates/plurxd/src/dvpipe.rs`: `Converter::for_init`, `convert`, report | Reuse tested timing/container behavior only where semantically appropriate |
+| fMP4 conversion | `crates/plurxd-base/src/dvpipe.rs`: `Converter::for_init`, `convert`, report | Reuse tested timing/container behavior only where semantically appropriate |
 | Metadata library | `vendor/dolby_vision/src/rpu/dovi_rpu.rs`: `ConversionMode::To81` | Inspect adaptation semantics; no assumption this is a FEL authoring engine |
 | Video graph | `crates/plurx-core/src/transcode/pipeline.rs`, `decode.rs`, `encoder.rs` | Explicit supported decoder/renderer/encoder combinations and output contracts |
 | Identity | `crates/plurx-core/src/transcode/recipe.rs`: `Recipe`, `PipelineDigest` | Include semantic processing and target policy in cache identity |

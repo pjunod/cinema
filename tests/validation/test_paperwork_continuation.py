@@ -30,9 +30,34 @@ class PaperworkContinuationTests(unittest.TestCase):
                 'base': {'repo': repo, 'ref': 'main', 'sha': 'b' * 40}}
         api = Mock()
         api.get.side_effect = lambda path: repo if path == '' else (
-            {'commit': {'id': 'b' * 40}} if path == '/branches/main' else pull)
-        api.pages.return_value = [{'name': 'codex/work', 'commit': {'id': 'd' * 40}}]
+            {'commit': {'id': 'b' * 40}} if path == '/branches/main' else
+            self.branch('d' * 40) if path == '/branches/codex%2Fwork' else pull)
         return api, pull
+
+    def branch(self, tip):
+        return {'name': 'codex/work', 'commit': {'id': tip}}
+
+    def test_branch_lookup_asks_for_one_branch_however_many_exist(self):
+        api, _ = self.facts()
+        served = api.get.side_effect
+        # What the real client answers past 1,000 branches.
+        api.pages.side_effect = r.ReceiptError('Evidence pagination limit reached')
+        def git(root, *args):
+            return 'a' * 40 if args == ('rev-parse', 'HEAD') else ('codex/work' if args[0] == 'symbolic-ref' else '')
+        with patch.object(pc, 'git', side_effect=git), patch.object(pc, 'ancestor', return_value=True):
+            self.assertEqual(pc.binding(api, self.value(), {}, '.', 'publication')[0]['head_ref'], 'codex/work')
+            for answer in (r.ReceiptHTTPError(404, '/repos/owner/repo/branches/codex%2Fwork'),
+                           self.branch('e' * 40)):
+                def get(path):
+                    if path != '/branches/codex%2Fwork':
+                        return served(path)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                api.get.side_effect = get
+                with self.subTest(answer=answer), \
+                        self.assertRaisesRegex(r.ReceiptError, 'Published paperwork branch moved'):
+                    pc.binding(api, self.value(), {}, '.', 'publication')
 
     def test_enrollment_is_unique_closed_and_bound_to_an_immutable_descriptor(self):
         body = pc.PREFIX + json.dumps(self.value())
@@ -75,15 +100,15 @@ class PaperworkContinuationTests(unittest.TestCase):
 
     def test_ci_event_run_head_and_current_main_are_authenticated_together(self):
         api, pull = self.facts(); pull['head']['sha'] = 'a' * 40
-        api.pages.return_value = [{'name': 'codex/work', 'commit': {'id': 'a' * 40}}]
         repo = pull['head']['repo']; event = {'pull_request': copy.deepcopy(pull)}
         run = {'id': 9, 'repository': repo, 'commit_sha': 'a' * 40, 'status': 'running',
                'workflow_id': 'main-fast-lane.yml', 'trigger_event': 'pull_request',
                'event_payload': json.dumps(event)}
         main = {'commit': {'id': 'b' * 40}}
         api.get.side_effect = lambda path: repo if path == '' else (main if path == '/branches/main'
-                           else run if path == '/actions/runs/9' else pull)
-        workflow = mirror_guard.read_file(Path(__file__).resolve().parents[2] / '.github/workflows/main-fast-lane.yml', binary=True)
+                           else run if path == '/actions/runs/9'
+                           else self.branch('a' * 40) if path == '/branches/codex%2Fwork' else pull)
+        workflow = mirror_guard.read_file(Path(__file__).resolve().parents[2] / '.forgejo/workflows/main-fast-lane.yml', binary=True)
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'event.json'; path.write_text(json.dumps(event))
             env = {'GITHUB_RUN_ID': '9', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': 'a' * 40,
@@ -105,9 +130,9 @@ class PaperworkContinuationTests(unittest.TestCase):
 
     def test_workflow_projection_allows_only_the_paperwork_environment_line(self):
         from validation import nextest_shard_continuation as n
-        raw = mirror_guard.read_file(Path(__file__).resolve().parents[2] / '.github/workflows/main-fast-lane.yml', binary=True)
+        raw = mirror_guard.read_file(Path(__file__).resolve().parents[2] / '.forgejo/workflows/main-fast-lane.yml', binary=True)
         projected = n.projected_main_workflow(raw)
-        self.assertEqual(pc.retention.digest(projected), n.HARNESS['.github/workflows/main-fast-lane.yml'])
+        self.assertNotIn(b'PLURX_PAPERWORK_CONTINUATION', projected)
         line = b'          PLURX_PAPERWORK_CONTINUATION: preliminary\n'
         moved = raw.replace(line, b'', 1).replace(b'  scope:\n', b'  scope:\n' + line, 1)
         for changed in (raw + line, moved, raw.replace(b'run --suite-dir tests/validation', b'run --suite-dir tests/other')):
@@ -242,7 +267,6 @@ class PaperworkContinuationTests(unittest.TestCase):
         repo = pull['head']['repo']
         pull['head']['sha'] = 'a' * 40
         bind = {**self.scope(), 'base_ref': 'main'}
-        api.pages.return_value[0]['commit']['id'] = 'a' * 40
         value = self.value()
         inputs = {'promotion_pr': str(value['pr']), 'promotion_head_sha': value['head'],
                   'promotion_base_sha': value['base']}
@@ -250,6 +274,7 @@ class PaperworkContinuationTests(unittest.TestCase):
         run = {'id': 9, 'repository': repo, 'commit_sha': bind['head_sha'], 'status': 'running',
                'workflow_id': 'ci.yml', 'trigger_event': 'workflow_dispatch'}
         api.get.side_effect = lambda path: {'': repo, '/pulls/17': pull, '/actions/runs/9': run,
+                                            '/branches/codex%2Fwork': self.branch('a' * 40),
                                             '/branches/main': {'commit': {'id': bind['base_sha']}}}[path]
         env = {'GITHUB_RUN_ID': '9', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SHA': bind['head_sha']}
         with patch.object(q, '_resolve_manual_binding_and_pull', return_value=(bind, pull)), \

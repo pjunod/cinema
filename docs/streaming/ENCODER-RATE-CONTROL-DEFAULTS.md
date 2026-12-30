@@ -350,7 +350,7 @@ Record in this document's §7 and in OPERATIONS.md that NVENC, VA-API and
 VideoToolbox defaults remain Bitrate with the observation that would unpark
 each: a node whose `plurx_sessions_total{encoder="nvenc"|"vaapi"|
 "videotoolbox"}` is non-zero for a week. That metric exists
-([`telemetry.rs:221-225`](../../crates/plurxd/src/telemetry.rs)).
+([`telemetry.rs:221-225`](../../crates/plurxd-telemetry/src/telemetry.rs)).
 
 Acceptance: `curl -s http://<node>:32400/metrics | grep
 plurx_sessions_total` across media1, lab3, lab4, lab6 shows which families

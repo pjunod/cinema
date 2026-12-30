@@ -84,10 +84,21 @@ enum LandscapeAccentPanelMetrics {
 }
 
 struct PosterCard: View {
+    /// Set on Marquee tvOS screens: no copy there is under 23 pt.
+    @Environment(\.marqueeTV) private var marqueeTV
+    @Environment(\.encoreLayout) private var encoreLayout
     let item: Item
     var width: CGFloat = shelfPosterWidth
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(tvOS)
+        if encoreLayout { MarqueeTVPosterCard(item: item, width: width) } else { card }
+        #else
+        if encoreLayout { EncoreTouchPoster(item: item, width: width) } else { card }
+        #endif
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottomLeading) {
                 AuthImage(
@@ -99,6 +110,8 @@ struct PosterCard: View {
                     .clipped()
                     .background(Palette.surfaceHi)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    // Marquee dims the picture alone, so the badge over it reads.
+                    .opacity(item.isOffloaded && Palette.isMarquee ? 0.5 : 1)
 
                 cardBadges
 
@@ -130,20 +143,20 @@ struct PosterCard: View {
             }
             .aspectRatio(2 / 3, contentMode: .fit)
             // Offloaded: the files are gone, the title stays — dimmed, not hidden.
-            .opacity(item.isOffloaded ? 0.5 : 1)
+            .opacity(item.isOffloaded && !Palette.isMarquee ? 0.5 : 1)
 
             #if os(tvOS)
             // One title line and one quiet line: a medium row is short
             // enough that two rows fit on the screen.
             Text(item.title)
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .semibold))
                 .foregroundColor(Palette.onBg)
                 .lineLimit(1)
             let quiet = [cardShelfMetadata(item), resolutionLabel(item.resolution) ?? ""]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             if !quiet.isEmpty {
                 Text(quiet)
-                    .font(.system(size: 22, weight: .medium))
+                    .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                     .foregroundColor(Palette.muted)
                     .lineLimit(1)
             }
@@ -192,6 +205,9 @@ struct PosterCard: View {
         }
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
@@ -199,7 +215,7 @@ struct PosterCard: View {
         VStack(alignment: .leading, spacing: 5) {
             if item.watch?.watched == true {
                 Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.white, Palette.accent)
+                    .foregroundStyle(Palette.accentInk, Palette.accent)
                     .padding(7)
             }
             Spacer()
@@ -208,12 +224,23 @@ struct PosterCard: View {
 }
 
 struct LandscapeCard: View {
+    /// Set on Marquee tvOS screens: no copy there is under 23 pt.
+    @Environment(\.marqueeTV) private var marqueeTV
     let item: Item
     var width: CGFloat = shelfLandscapeWidth
     var reservesEpisodeSubtitleLine = false
     var copyStyle: LandscapeCardCopyStyle = .plain
+    @Environment(\.encoreLayout) private var encoreLayout
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(tvOS)
+        if encoreLayout { MarqueeTVLandscapeCard(item: item, width: width) } else { card }
+        #else
+        if encoreLayout { EncoreTouchLandscape(item: item, width: width) } else { card }
+        #endif
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack(alignment: .bottom) {
                 AuthImage(
@@ -267,13 +294,16 @@ struct LandscapeCard: View {
             }
         }
         .frame(width: width, alignment: .leading)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder
     private var continueWatchingCopy: some View {
         Text(landscapeCardShowTitle(item) ?? item.title)
             #if os(tvOS)
-            .font(.system(size: 22, weight: .semibold))
+            .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .semibold))
             #else
             .font(.headline.weight(.semibold))
             #endif
@@ -298,7 +328,7 @@ struct LandscapeCard: View {
             }
         }
         #if os(tvOS)
-        .font(.system(size: 22, weight: .medium))
+        .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
         #else
         .font(.system(.caption, design: .rounded).weight(.medium))
         #endif
@@ -309,14 +339,14 @@ struct LandscapeCard: View {
     private var standardLandscapeCopy: some View {
         #if os(tvOS)
         Text(landscapeCardShowTitle(item) ?? item.title)
-            .font(.system(size: 22, weight: .semibold))
+            .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .semibold))
             .foregroundColor(Palette.onBg)
             .lineLimit(1)
         let quiet = [landscapeCardShowTitle(item) != nil ? item.title : "", cardShelfMetadata(item)]
             .filter { !$0.isEmpty }.joined(separator: " · ")
         // Always one quiet line, so landscape rows keep a single height.
         Text(quiet.isEmpty ? " " : quiet)
-            .font(.system(size: 22, weight: .medium))
+            .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
             .foregroundColor(Palette.muted)
             .lineLimit(1)
             .accessibilityHidden(quiet.isEmpty)
@@ -361,6 +391,8 @@ struct LandscapeCard: View {
 }
 
 struct EpisodeCard: View {
+    /// Set on Marquee tvOS screens: no copy there is under 23 pt.
+    @Environment(\.marqueeTV) private var marqueeTV
     #if os(tvOS)
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     #endif
@@ -368,6 +400,8 @@ struct EpisodeCard: View {
     var width: CGFloat = shelfLandscapeWidth
     var isStarting = false
     var remoteShelf: String? = nil
+    /// The episode's binge state, when its show has a plan.
+    var badge: BingeBadge? = nil
     let onPlay: () -> Void
 
     var body: some View {
@@ -381,20 +415,12 @@ struct EpisodeCard: View {
             .posterButtonStyle()
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(episodeCardPlayAccessibilityLabel(item))
-            .accessibilityValue(tvEpisodeCardAccessibilityValue(item, isStarting: isStarting))
+            .accessibilityValue(withBingeBadge(tvEpisodeCardAccessibilityValue(item, isStarting: isStarting)))
             .accessibilityIdentifier("episode-card:\(item.id)")
             .modifier(RemoteEpisodePlayModifier(shelf: remoteShelf, item: item, onPlay: onPlay))
-            // Select plays; a long press offers the details page. One focus
-            // stop per episode instead of a second button under every card.
-            .contextMenu {
-                Button {
-                    navigation.navigate(to: .item(item.id))
-                } label: {
-                    Label("Episode details", systemImage: "info.circle")
-                }
-                .accessibilityLabel(episodeCardDetailsAccessibilityLabel(item))
-                .accessibilityIdentifier("episode-details:\(item.id)")
-            }
+            // Select plays; a long press offers the details page and the rest.
+            // One focus stop per episode, not a second button under each card.
+            .titleQuickActions(item, pressPlays: true)
         }
         .frame(width: width, alignment: .leading)
         // The phone remote's details key stays registered and still
@@ -430,10 +456,11 @@ struct EpisodeCard: View {
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(episodeCardDetailsAccessibilityLabel(item))
-                .accessibilityValue(episodeCardDetailsAccessibilityValue(item))
+                .accessibilityValue(withBingeBadge(episodeCardDetailsAccessibilityValue(item)))
             }
         }
         .frame(width: width, alignment: .leading)
+        .titleQuickActions(item, pressPlays: true)
         #endif
     }
 
@@ -503,7 +530,7 @@ struct EpisodeCard: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(episodeCardTitle(item))
                 #if os(tvOS)
-                .font(.system(size: 22, weight: .semibold))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .semibold))
                 #else
                 .font(.callout.weight(.semibold))
                 #endif
@@ -512,7 +539,7 @@ struct EpisodeCard: View {
             #if os(tvOS)
             if let overview = item.overview, !overview.isEmpty {
                 Text(overview)
-                    .font(.system(size: 22, weight: .medium))
+                    .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                     .foregroundColor(Palette.muted)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -521,7 +548,7 @@ struct EpisodeCard: View {
 
             Text(episodeCardMeta(item))
                 #if os(tvOS)
-                .font(.system(size: 22, weight: .medium))
+                .font(.system(size: MarqueeTVType.size(22, marquee: marqueeTV), weight: .medium))
                 #else
                 .font(.system(.caption, design: .monospaced))
                 #endif
@@ -529,8 +556,20 @@ struct EpisodeCard: View {
                 .lineLimit(1)
 
             EpisodeMediaSummary(badges: episodeMediaSummaryBadges(item))
+
+            if let badge {
+                BingeEpisodeBadgeView(badge: badge)
+                    .accessibilityIdentifier("binge-badge:\(item.id)")
+            }
         }
         .frame(width: width, alignment: .leading)
+    }
+
+    /// The card is one accessibility element, so its binge state is part of
+    /// the value it reads.
+    private func withBingeBadge(_ value: String) -> String {
+        guard let badge else { return value }
+        return value.isEmpty ? badge.text : value + ", " + badge.text
     }
 
     private func perform(_ action: EpisodeCardAction) {
@@ -551,7 +590,7 @@ private struct RemoteEpisodeDetailsModifier: ViewModifier {
     func body(content: Content) -> some View {
         if let shelf {
             content.remoteControl(shelf + ":details:\(item.id)", label: "Details for " + item.title, managesFocus: managesFocus) {
-                navigation.navigate(to: .item(item.id))
+                navigation.navigate(to: item.route)
             }
         } else { content }
     }
@@ -591,27 +630,55 @@ struct TVReadableInformation: View {
         return regions
     }
     private var regions: [String] { Self.readingRegions(text) }
-    private var keys: [String] { regions.indices.map { "info:paragraph:\($0)" } + ["info:close"] }
+    private var keys: [String] { regions.indices.map { "info:paragraph:\($0)" } + (sidePanel ? [] : ["info:close"]) }
+    @Environment(\.encoreLayout) private var encoreLayout
+    /// Encore's television panels have no Close row: Back closes them.
+    private var sidePanel: Bool {
+        #if os(tvOS)
+        encoreLayout
+        #else
+        false
+        #endif
+    }
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(tvOS)
+        if sidePanel {
+            EncoreSidePanel(title: title) { paragraphs }
+                .remoteScope(scope)
+                .onAppear(perform: enter)
+        } else { card }
+        #else
+        card
+        #endif
+    }
+
+    private func enter() {
+        navigation.setOrder(scope: scope, keys: keys, columns: 1)
+        if let first = keys.first { navigation.focusControl(scope: scope, key: first) }
+    }
+
+    private var paragraphs: some View {
+        ForEach(Array(regions.enumerated()), id: \.offset) { index, region in
+            // A native button supplies the focus environment to
+            // its style. This reading target has no activation;
+            // VoiceOver still describes it as static text.
+            Button {} label: { Text(region).font(.body).fixedSize(horizontal: false, vertical: true) }
+                .buttonStyle(TVReadableParagraphStyle())
+                .accessibilityRemoveTraits(.isButton)
+                .accessibilityAddTraits(.isStaticText)
+                .id("info:paragraph:\(index)")
+                .accessibilityIdentifier("info:paragraph:\(index)")
+                .remoteControl("info:paragraph:\(index)", label: "Synopsis part \(index + 1)") {}
+        }
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 24) {
             Text(title).font(.title.bold())
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 24) {
-                        ForEach(Array(regions.enumerated()), id: \.offset) { index, region in
-                            // A native button supplies the focus environment to
-                            // its style. This reading target has no activation;
-                            // VoiceOver still describes it as static text.
-                            Button {} label: { Text(region).font(.body).fixedSize(horizontal: false, vertical: true) }
-                                .buttonStyle(TVReadableParagraphStyle())
-                                .accessibilityRemoveTraits(.isButton)
-                                .accessibilityAddTraits(.isStaticText)
-                                .id("info:paragraph:\(index)")
-                                .accessibilityIdentifier("info:paragraph:\(index)")
-                                .remoteControl("info:paragraph:\(index)", label: "Synopsis part \(index + 1)") {}
-                        }
-                    }
+                    LazyVStack(alignment: .leading, spacing: 24) { paragraphs }
                     // Keep the focus stroke inside the scroll viewport even
                     // when the first or last reading region is at its edge.
                     .padding(8)
@@ -630,10 +697,7 @@ struct TVReadableInformation: View {
         .frame(maxWidth: 1100, maxHeight: 800)
         .background(Palette.surface)
         .remoteScope(scope)
-        .onAppear {
-            navigation.setOrder(scope: scope, keys: keys, columns: 1)
-            if let first = keys.first { navigation.focusControl(scope: scope, key: first) }
-        }
+        .onAppear(perform: enter)
     }
 }
 
@@ -749,26 +813,38 @@ struct MediaRow: View {
     var style: MediaRowStyle = .poster
     var collection: LibraryCollection?
     var destination: LibraryCollection?
+    /// "840 movies", after the title.
+    var count: String? = nil
+    /// Another server's library: its heading says whose, and See All opens it.
+    var sharedLibrary: SharedLibraryRow? = nil
     var landscapeCopyStyle: LandscapeCardCopyStyle = .plain
     var startingEpisodeID: Int?
     var onPlayEpisode: ((Item) -> Void)?
+    /// An episode's binge badge, matched by number from the show's plan.
+    var episodeBadge: ((Item) -> BingeBadge?)? = nil
+    #if os(tvOS)
+    @Environment(\.marqueeTV) private var marqueeTV
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
+    #endif
 
     var body: some View {
-        if !items.isEmpty || destination != nil {
-            VStack(alignment: .leading, spacing: 12) {
+        if !items.isEmpty || seeAll != nil {
+            VStack(alignment: .leading, spacing: headingGap) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(title)
-                        #if os(tvOS)
-                        .font(.system(size: 30, weight: .semibold))
-                        #else
-                        .font(.headline.weight(.semibold))
-                        #endif
-                        .foregroundColor(Palette.onBg)
+                    headingText
                     #if os(iOS)
                     Spacer()
+                    if shelfStyle.encore, let shelf = remoteShelf.flatMap(EncoreShelf.init), items.count > 2 {
+                        EncoreSeeAll(title: title) { EncoreShelfPage(title: title, shelf: shelf) }
+                    }
                     #endif
-                    if let destination {
-                        NavigationLink(value: Route.collection(destination)) {
+                    if let seeAll {
+                        NavigationLink(value: seeAll.route) {
                             HStack(spacing: 8) {
                                 Text("See All")
                                 Image(systemName: "chevron.right")
@@ -777,14 +853,18 @@ struct MediaRow: View {
                             .font(.system(.caption, design: .rounded).weight(.bold))
                         }
                         .shelfActionButtonStyle()
-                        .accessibilityIdentifier("library-open-\(destination.id)")
-                        .remoteControl("collection:" + destination.id, label: destination.title) { remoteNavigation.navigate(to: .collection(destination)) }
+                        .modifier(EncoreQuietLink())
+                        .accessibilityIdentifier("library-open-\(seeAll.id)")
+                        .remoteControl("collection:" + seeAll.id, label: seeAll.label) { remoteNavigation.navigate(to: seeAll.route) }
                     }
                     #if os(tvOS)
                     Spacer()
                     #endif
                 }
-                .padding(.horizontal, screenHPad)
+                #if os(iOS)
+                .frame(minHeight: shelfStyle.headingHeight)
+                #endif
+                .pageMargin()
 
                 ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -792,44 +872,48 @@ struct MediaRow: View {
                         ForEach(items) { item in
                             switch style {
                             case .poster:
-                                NavigationLink(value: Route.item(item.id)) {
+                                NavigationLink(value: item.route) {
                                     PosterCard(
                                         item: item,
-                                        width: model.posterSize.posterWidth
+                                        width: posterWidth
                                     )
                                 }
                                 .id(item.id)
                                 .posterButtonStyle()
+                                .titleQuickActions(item)
                                 .modifier(RemoteShelfItemModifier(shelf: remoteShelf, item: item))
                             case .landscape:
-                                NavigationLink(value: Route.item(item.id)) {
+                                NavigationLink(value: item.route) {
                                     LandscapeCard(
                                         item: item,
-                                        width: model.posterSize.landscapeWidth,
+                                        width: landscapeWidth,
                                         reservesEpisodeSubtitleLine: reservesEpisodeSubtitleLine,
                                         copyStyle: landscapeCopyStyle
                                     )
                                 }
                                 .id(item.id)
                                 .posterButtonStyle()
+                                .titleQuickActions(item)
                                 .modifier(RemoteShelfItemModifier(shelf: remoteShelf, item: item))
                             case .episode:
                                 EpisodeCard(
                                     item: item,
-                                    width: model.posterSize.landscapeWidth,
+                                    width: landscapeWidth,
                                     isStarting: episodeCardIsStarting(
                                         startingEpisodeID: startingEpisodeID,
                                         itemID: item.id
                                     ),
                                     remoteShelf: remoteShelf,
+                                    badge: episodeBadge?(item),
                                     onPlay: { onPlayEpisode?(item) }
                                 ).id(item.id)
                             }
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
 
                 }
+                .encoreRail()
                 .onChange(of: remoteNavigation.focusRequestRevision) { _, _ in
                     guard let shelf = remoteShelf, let key = remoteNavigation.requestedFocus,
                           let id = Self.realizedItemID(key: key, shelf: shelf) else { return }
@@ -837,9 +921,61 @@ struct MediaRow: View {
                 }
                 }
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, rowPadding)
             .tvNavigationFocusSection()
         }
+    }
+
+    /// The title, and for Libraries how many titles and whose.
+    @ViewBuilder private var headingText: some View {
+        #if os(iOS)
+        if count != nil || sharedLibrary != nil {
+            // On a narrow screen the facts go under the title, so neither is cut.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) { titleText; headingFacts }
+                VStack(alignment: .leading, spacing: 2) {
+                    titleText
+                    HStack(alignment: .firstTextBaseline) { headingFacts }
+                }
+            }
+        } else {
+            titleText
+        }
+        #else
+        titleText
+        headingFacts
+        #endif
+    }
+
+    private var titleText: some View {
+        Text(title)
+            #if os(tvOS)
+            .font(.system(size: marqueeTV ? MarqueeTVMetrics.section : 30, weight: .semibold))
+            #else
+            .font(shelfStyle.heading)
+            #endif
+            .foregroundColor(Palette.onBg)
+    }
+
+    @ViewBuilder private var headingFacts: some View {
+        if let count {
+            Text(count)
+                #if os(tvOS)
+                .font(.system(size: MarqueeTVMetrics.secondary))
+                #else
+                .font(.footnote)
+                #endif
+                .foregroundColor(Palette.muted)
+                .lineLimit(1)
+        }
+        if let sharedLibrary {
+            EncoreFrom(serverName: SharedLibraryCopy.sourceName(sharedLibrary.sourceName), quiet: true)
+        }
+    }
+
+    private var seeAll: (route: Route, id: String, label: String)? {
+        if let destination { return (.collection(destination), destination.id, destination.title) }
+        return sharedLibrary.map { (.sharedLibrary($0, parent: nil, title: nil), "shared:" + $0.id, $0.name) }
     }
 
     static func realizedItemID(key: String, shelf: String) -> Int? {
@@ -854,7 +990,21 @@ struct MediaRow: View {
         #if os(tvOS)
         return 24
         #else
-        return 16
+        return shelfStyle.spacing
+        #endif
+    }
+    private var posterWidth: CGFloat {
+        #if os(tvOS)
+        return model.posterSize.posterWidth
+        #else
+        return shelfStyle.posterWidth(model.posterSize)
+        #endif
+    }
+    private var landscapeWidth: CGFloat {
+        #if os(tvOS)
+        return model.posterSize.landscapeWidth
+        #else
+        return shelfStyle.landscapeWidth(model.posterSize)
         #endif
     }
 
@@ -932,37 +1082,49 @@ struct ComingSoonRow: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     let entries: [ComingSoonEntry]
+    #if os(tvOS)
+    private let headingGap: CGFloat = 12
+    private let rowPadding: CGFloat = 10
+    private var posterWidth: CGFloat { model.posterSize.posterWidth }
+    #else
+    @Environment(\.shelfStyle) private var shelfStyle
+    private var headingGap: CGFloat { shelfStyle.headingGap }
+    private var rowPadding: CGFloat { shelfStyle.rowPadding }
+    private var posterWidth: CGFloat { shelfStyle.posterWidth(model.posterSize) }
+    #endif
 
     var body: some View {
         if !entries.isEmpty {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: headingGap) {
                 Text("Coming Soon")
                     #if os(tvOS)
                     .font(.title3.weight(.semibold))
                     #else
-                    .font(.headline.weight(.semibold))
+                    .font(shelfStyle.heading)
+                    .frame(minHeight: shelfStyle.headingHeight)
                     #endif
                     .foregroundColor(Palette.onBg)
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
                 ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     MediaShelf(spacing: comingSoonSpacing, itemCount: entries.count) {
                         ForEach(entries) { entry in
                             if let itemId = entry.itemId {
                                 NavigationLink(value: Route.item(itemId)) {
-                                    ComingSoonCard(entry: entry, width: model.posterSize.posterWidth)
+                                    ComingSoonCard(entry: entry, width: posterWidth)
                                 }
                                 .posterButtonStyle()
                                 .id(entry.id)
                                 .remoteControl("shelf:3:comingsoon:" + entry.id, label: entry.title) { navigation.navigate(to: .item(itemId)) }
                             } else {
-                                ComingSoonCard(entry: entry, width: model.posterSize.posterWidth)
+                                ComingSoonCard(entry: entry, width: posterWidth)
                             }
                         }
                     }
-                    .padding(.horizontal, screenHPad)
+                    .pageMargin()
 
                 }
+                .encoreRail()
                 .onChange(of: navigation.focusRequestRevision) { _, _ in
                     let key = navigation.requestedFocus
                     let prefix = "shelf:3:comingsoon:"
@@ -973,7 +1135,7 @@ struct ComingSoonRow: View {
                 }
                 }
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, rowPadding)
             .tvNavigationFocusSection()
         }
     }
@@ -982,7 +1144,7 @@ struct ComingSoonRow: View {
         #if os(tvOS)
         return 24
         #else
-        return 16
+        return shelfStyle.spacing
         #endif
     }
 }
@@ -990,8 +1152,23 @@ struct ComingSoonRow: View {
 private struct ComingSoonCard: View {
     let entry: ComingSoonEntry
     let width: CGFloat
+    #if os(iOS)
+    @Environment(\.encoreLayout) private var encoreLayout
+    #endif
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        #if os(iOS)
+        if encoreLayout {
+            EncoreTouchCard(path: entry.poster, title: entry.title,
+                            line: [shortDate(entry.date), entry.detail].filter { !$0.isEmpty }.joined(separator: " · "),
+                            size: CGSize(width: width, height: width * 1.5))
+        } else { card }
+        #else
+        card
+        #endif
+    }
+
+    private var card: some View {
         VStack(alignment: .leading, spacing: 7) {
             ZStack(alignment: .bottomLeading) {
                 AuthImage(
@@ -1029,6 +1206,9 @@ private struct ComingSoonCard: View {
         }
         .frame(width: width, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
+        // A filled picture is wider or taller than its cell. Clipping hides the
+        // rest but leaves it tappable, over the cards on either side.
+        .contentShape(Rectangle())
     }
 }
 
@@ -1117,7 +1297,7 @@ func cardShelfMetadata(_ item: Item) -> String {
     return parts.joined(separator: "  ")
 }
 
-private func shortDate(_ raw: String) -> String {
+func shortDate(_ raw: String) -> String {
     let datePart = String(raw.prefix(10))
     let parser = DateFormatter()
     parser.locale = Locale(identifier: "en_US_POSIX")
@@ -1135,7 +1315,7 @@ private struct RemoteShelfItemModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if let shelf {
-            content.remoteControl(shelf + ":item:\(item.id)", label: item.title) { navigation.navigate(to: .item(item.id)) }
+            content.remoteControl(shelf + ":item:\(item.id)", label: item.title) { navigation.navigate(to: item.route) }
         } else { content }
     }
 }

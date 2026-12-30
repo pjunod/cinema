@@ -197,6 +197,8 @@ impl Fixture {
                  started_at INTEGER NOT NULL) STRICT;
              CREATE TABLE cluster_node_http (node_id TEXT PRIMARY KEY, \
                  public_http_url TEXT NOT NULL) STRICT;
+             CREATE TABLE cluster_node_client_origin (node_id TEXT PRIMARY KEY, \
+                 origin TEXT NOT NULL) STRICT;
              CREATE TABLE cluster_node_progress (node_id TEXT PRIMARY KEY, \
                  bounded_read_ready INTEGER NOT NULL, observed_at INTEGER NOT NULL) STRICT;",
         )
@@ -259,6 +261,11 @@ impl Fixture {
                 raft_id: u64::try_from(raft_id).unwrap_or_default(),
                 last_seen_at: row.get("last_seen_at")?,
                 http_base: row.get("public_http_url")?,
+                // The producers this file copies never read it.
+                client_origin: match row.get("client_origin") {
+                    Err(rusqlite::Error::InvalidColumnName(_)) => None,
+                    origin => origin?,
+                },
                 bounded_read_ready: row.get("bounded_read_ready")?,
                 observed_at: row.get("observed_at")?,
             })
@@ -498,6 +505,64 @@ fn artwork_keeps_sql_order_and_uncapped_noncommitted_endpoints() {
     assert!(snapshot
         .artwork(NOW + NODE_REACHABLE_WINDOW_MS + 2)
         .is_empty());
+}
+
+/// A client is sent only to a committed voter heard from recently that says
+/// where clients reach it.
+#[test]
+fn client_ingress_names_only_fresh_committed_voters_with_a_client_origin() {
+    let rows = vec![
+        NodeRow {
+            last_seen_at: STALE,
+            ..NodeRow::ready(2)
+        },
+        NodeRow::ready(3), // a voter that publishes no client origin
+        NodeRow {
+            role: Some("learner"),
+            ..NodeRow::ready(4)
+        },
+        NodeRow::ready(5), // a row Raft does not list
+        NodeRow {
+            fenced: true,
+            ..NodeRow::ready(6)
+        },
+        NodeRow {
+            removed: true,
+            ..NodeRow::ready(7)
+        },
+        // Neither media readiness nor a peer endpoint is required.
+        NodeRow {
+            http: false,
+            progress: None,
+            ..NodeRow::ready(8)
+        },
+        NodeRow {
+            last_seen_at: NOW - NODE_REACHABLE_WINDOW_MS,
+            ..NodeRow::ready(9)
+        },
+    ];
+    let db = Fixture::new(1, &[1, 2, 3, 4, 6, 7, 8, 9], &[1, 2, 3, 6, 7, 8, 9], &rows);
+    for id in [2, 4, 5, 6, 7, 8, 9] {
+        db.db
+            .execute(
+                "INSERT INTO cluster_node_client_origin VALUES (?1, ?2)",
+                rusqlite::params![node_id(id), format!("https://media{id}.lan:32443")],
+            )
+            .expect("client origin row");
+    }
+    let snapshot = db.snapshot();
+    assert_eq!(
+        snapshot
+            .client_ingress(NOW)
+            .into_iter()
+            .map(|peer| (peer.node_id, peer.http_base))
+            .collect::<Vec<_>>(),
+        [8, 9].map(|id| (node_id(id), Some(format!("https://media{id}.lan:32443"))))
+    );
+    assert!(snapshot
+        .client_ingress(NOW + NODE_REACHABLE_WINDOW_MS + 1)
+        .is_empty());
+    assert!(RosterSnapshot::standalone().client_ingress(NOW).is_empty());
 }
 
 #[test]

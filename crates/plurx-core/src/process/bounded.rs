@@ -31,11 +31,15 @@ tokio::task_local! {
 /// Give a directly awaited operation cooperative cancellation. The caller must
 /// signal this token and await the operation, not drop it: owned children reap
 /// before returning. Spawned tasks deliberately do not inherit this scope.
-pub async fn cancellable<T>(
+// A plain fn, not `async fn`: an `async fn` keeps its unstarted argument and
+// the running scope in separate coroutine slots, doubling every wrapped
+// future. Nested wrappers multiplied the post-split job futures past the
+// 2 MiB tokio worker stack (plurxd c0a57a44 stack overflow).
+pub fn cancellable<F: std::future::Future>(
     cancellation: CancellationToken,
-    operation: impl std::future::Future<Output = T>,
-) -> T {
-    WORK_CANCELLATION.scope(cancellation, operation).await
+    operation: F,
+) -> tokio::task::futures::TaskLocalFuture<CancellationToken, F> {
+    WORK_CANCELLATION.scope(cancellation, operation)
 }
 
 /// Diagnostic uncertainty only; none of these values grants native closure.
@@ -64,11 +68,13 @@ pub trait OriginalWorkKeeper: Send + Sync {
 /// Directly awaited bounded work inherits this original keeper. Spawned work
 /// does not inherit task locals; this module explicitly carries the keeper to
 /// its own reaper and pipe tasks. This scope grants no native absence proof.
-pub async fn with_original_work_keeper<T>(
+/// A plain fn for the same reason as [`cancellable`]: it adds no copy of
+/// `operation` to the caller's future.
+pub fn with_original_work_keeper<F: std::future::Future>(
     keeper: Arc<dyn OriginalWorkKeeper>,
-    operation: impl std::future::Future<Output = T>,
-) -> T {
-    ORIGINAL_WORK_KEEPER.scope(keeper, operation).await
+    operation: F,
+) -> tokio::task::futures::TaskLocalFuture<Arc<dyn OriginalWorkKeeper>, F> {
+    ORIGINAL_WORK_KEEPER.scope(keeper, operation)
 }
 
 /// Clone only the same opt-in original owner. Existing worker launchers must
@@ -275,7 +281,7 @@ pub async fn output_command(
         Environment::Service,
         None,
         &[],
-        None,
+        StdoutTarget::Retained,
         None,
     )
     .await
@@ -318,7 +324,37 @@ pub async fn output_command_with_descriptors(
         Environment::Service,
         None,
         &[],
+        StdoutTarget::Retained,
+        Some(manifest),
+    )
+    .await
+}
+
+/// Receives a child's stdout in order, chunk by chunk. It runs on the pipe's
+/// own task and must not block.
+pub type StdoutFold = Box<dyn FnMut(&[u8]) + Send>;
+
+/// [`output_command_with_descriptors`] for a caller that reduces stdout as it
+/// arrives. Nothing of stdout is retained, so its length has no cap: the wall
+/// time bounds it. The returned output's `stdout` is empty, and the fold has
+/// seen every byte once this returns `Ok`.
+pub async fn output_command_folding_stdout_with_descriptors(
+    command: &mut Command,
+    wall_time: Duration,
+    max_stderr_bytes: usize,
+    work: super::ChildWork,
+    manifest: std::sync::Arc<super::source_lifetime::DescriptorManifest>,
+    fold: StdoutFold,
+) -> io::Result<Output> {
+    output_command_environment(
+        command,
+        wall_time,
+        max_stderr_bytes,
+        work,
+        Environment::Service,
         None,
+        &[],
+        StdoutTarget::Folded(fold),
         Some(manifest),
     )
     .await
@@ -368,7 +404,7 @@ async fn output_command_clean_environment(
         Environment::Clean,
         None,
         &[],
-        None,
+        StdoutTarget::Retained,
         manifest,
     )
     .await
@@ -391,7 +427,7 @@ pub async fn output_command_inherited_env(
         Environment::Inherited,
         None,
         &[],
-        None,
+        StdoutTarget::Retained,
         None,
     )
     .await
@@ -421,7 +457,7 @@ pub async fn output_command_bundle_env(
         Environment::Clean,
         None,
         bundle_env,
-        None,
+        StdoutTarget::Retained,
         None,
     )
     .await
@@ -478,22 +514,29 @@ pub async fn output_command_bundle_env_to_file(
         Environment::Clean,
         None,
         bundle_env,
-        Some(stdout),
+        StdoutTarget::File(stdout),
         manifest,
     )
     .await
 }
 
-/// A clean-environment child whose stderr retains only selected complete lines.
-/// The selector receives each line with its original newline, if present. All
-/// stderr is drained; selected overflow or any line above 8 KiB fails at EOF.
+/// Receives a child's stderr in order, one complete line at a time with its
+/// original newline, if present. It runs on the pipe's own task and must not
+/// block.
+pub type StderrLineFold = Box<dyn FnMut(&[u8]) + Send>;
+
+/// A clean-environment child whose stderr the caller reduces line by line as it
+/// arrives. Nothing of stderr is retained, so its length has no cap: the wall
+/// time bounds it. A line above 8 KiB is not passed on and fails at EOF. The
+/// returned output's `stderr` is empty, and the fold has seen every line once
+/// this returns `Ok`.
 /// Stdout and child lifetime/cancellation retain the ordinary bounded semantics.
-pub async fn output_command_clean_env_selected_stderr(
+pub async fn output_command_clean_env_folding_stderr_lines(
     command: &mut Command,
     wall_time: Duration,
-    max_output_bytes: usize,
+    max_stdout_bytes: usize,
     work: super::ChildWork,
-    select: fn(&[u8]) -> bool,
+    fold: StderrLineFold,
 ) -> io::Result<Output> {
     if !std::path::Path::new(command.as_std().get_program()).is_absolute() {
         return Err(io::Error::new(
@@ -504,12 +547,12 @@ pub async fn output_command_clean_env_selected_stderr(
     output_command_environment(
         command,
         wall_time,
-        max_output_bytes,
+        max_stdout_bytes,
         work,
         Environment::Clean,
-        Some(select),
+        Some(fold),
         &[],
-        None,
+        StdoutTarget::Retained,
         None,
     )
     .await
@@ -522,6 +565,16 @@ enum Environment {
     Inherited,
 }
 
+/// Where a bounded child's stdout goes.
+enum StdoutTarget {
+    /// Kept in memory up to the output cap.
+    Retained,
+    /// Written by the child itself.
+    File(std::fs::File),
+    /// Handed to the caller's fold as it arrives.
+    Folded(StdoutFold),
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one process owner binds environment, pipe selection and retained output destination"
@@ -532,9 +585,9 @@ async fn output_command_environment(
     max_output_bytes: usize,
     work: super::ChildWork,
     environment: Environment,
-    stderr_selector: Option<fn(&[u8]) -> bool>,
+    stderr_fold: Option<StderrLineFold>,
     bundle_env: &[(String, std::ffi::OsString)],
-    stdout_file: Option<std::fs::File>,
+    stdout_target: StdoutTarget,
     manifest: Option<std::sync::Arc<super::source_lifetime::DescriptorManifest>>,
 ) -> io::Result<Output> {
     check_cancellation()?;
@@ -549,6 +602,11 @@ async fn output_command_environment(
     for (name, value) in bundle_env {
         command.env(name, value);
     }
+    let (stdout_file, stdout_fold) = match stdout_target {
+        StdoutTarget::Retained => (None, None),
+        StdoutTarget::File(file) => (Some(file), None),
+        StdoutTarget::Folded(fold) => (None, Some(fold)),
+    };
     let stdout_to_file = stdout_file.is_some();
     command
         .stdin(std::process::Stdio::null())
@@ -617,7 +675,10 @@ async fn output_command_environment(
             reader,
             keeper: original_keeper(),
         };
-        tokio::spawn(drain_capped_owned(pipe, max_output_bytes, None))
+        match stdout_fold {
+            Some(fold) => tokio::spawn(drain_folded_owned(pipe, fold)),
+            None => tokio::spawn(drain_capped_owned(pipe, max_output_bytes, None)),
+        }
     });
     let stderr = OriginalPipe {
         reader: stderr,
@@ -626,7 +687,7 @@ async fn output_command_environment(
     let mut stderr = Some(tokio::spawn(drain_capped_owned(
         stderr,
         max_output_bytes,
-        stderr_selector,
+        stderr_fold,
     )));
     #[cfg(target_os = "linux")]
     let source_group = (pause_guard.is_some()
@@ -701,16 +762,35 @@ struct OriginalPipe<R> {
 async fn drain_capped_owned<R: AsyncRead + Unpin>(
     mut original: OriginalPipe<R>,
     cap: usize,
-    select: Option<fn(&[u8]) -> bool>,
+    fold: Option<StderrLineFold>,
 ) -> io::Result<Vec<u8>> {
-    let result = match select {
-        Some(select) => drain_selected_lines(&mut original.reader, cap, select).await,
+    let result = match fold {
+        Some(fold) => drain_folded_lines(&mut original.reader, fold)
+            .await
+            .map(|()| Vec::new()),
         None => drain_capped(&mut original.reader, cap).await,
     };
     if result.is_err() {
         retain_uncertainty(&original.keeper, OriginalWorkUncertainty::PipeDrainFailed);
     }
     result
+}
+
+async fn drain_folded_owned<R: AsyncRead + Unpin>(
+    mut original: OriginalPipe<R>,
+    mut fold: StdoutFold,
+) -> io::Result<Vec<u8>> {
+    let mut chunk = [0_u8; 8 * 1024];
+    loop {
+        match original.reader.read(&mut chunk).await {
+            Ok(0) => return Ok(Vec::new()),
+            Ok(read) => fold(&chunk[..read]),
+            Err(error) => {
+                retain_uncertainty(&original.keeper, OriginalWorkUncertainty::PipeDrainFailed);
+                return Err(error);
+            }
+        }
+    }
 }
 
 type OriginalPipeTask = Option<tokio::task::JoinHandle<io::Result<Vec<u8>>>>;
@@ -767,40 +847,37 @@ pub(super) async fn drain_capped(
     }
 }
 
-const SELECTED_STDERR_LINE_BYTES: usize = 8 * 1024;
+const FOLDED_STDERR_LINE_BYTES: usize = 8 * 1024;
 
-/// Retention is bounded independently of ignored metadata. Invalid input is
+/// Hands each complete line to `fold` and keeps none. An overlong line is
 /// remembered until EOF so no early error can close a full child pipe.
-async fn drain_selected_lines(
+async fn drain_folded_lines(
     mut reader: impl AsyncRead + Unpin,
-    max_output_bytes: usize,
-    select: fn(&[u8]) -> bool,
-) -> io::Result<Vec<u8>> {
-    let mut retained = Vec::with_capacity(max_output_bytes.min(SELECTED_STDERR_LINE_BYTES));
-    let mut line = Vec::with_capacity(SELECTED_STDERR_LINE_BYTES);
+    mut fold: StderrLineFold,
+) -> io::Result<()> {
+    let mut line = Vec::with_capacity(FOLDED_STDERR_LINE_BYTES);
     let mut chunk = [0_u8; 8 * 1024];
     let mut discarding_line = false;
-    let mut invalid = None;
+    let mut overlong = false;
     loop {
         let read = reader.read(&mut chunk).await?;
         if read == 0 {
-            if !discarding_line && !line.is_empty() && select(&line) {
-                if line.len() > max_output_bytes.saturating_sub(retained.len()) {
-                    invalid = Some("selected stderr exceeds retained byte limit");
-                } else {
-                    retained.reserve_exact(line.len());
-                    retained.extend_from_slice(&line);
-                }
+            if !line.is_empty() {
+                fold(&line);
             }
-            return match invalid {
-                Some(reason) => Err(io::Error::new(io::ErrorKind::InvalidData, reason)),
-                None => Ok(retained),
+            return if overlong {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stderr line exceeds 8 KiB",
+                ))
+            } else {
+                Ok(())
             };
         }
         for byte in &chunk[..read] {
             if !discarding_line {
-                if line.len() == SELECTED_STDERR_LINE_BYTES {
-                    invalid = Some("stderr line exceeds 8 KiB");
+                if line.len() == FOLDED_STDERR_LINE_BYTES {
+                    overlong = true;
                     discarding_line = true;
                     line.clear();
                 } else {
@@ -808,13 +885,8 @@ async fn drain_selected_lines(
                 }
             }
             if *byte == b'\n' {
-                if !discarding_line && select(&line) {
-                    if line.len() > max_output_bytes.saturating_sub(retained.len()) {
-                        invalid = Some("selected stderr exceeds retained byte limit");
-                    } else {
-                        retained.reserve_exact(line.len());
-                        retained.extend_from_slice(&line);
-                    }
+                if !discarding_line {
+                    fold(&line);
                 }
                 line.clear();
                 discarding_line = false;
@@ -828,6 +900,61 @@ mod tests {
     use super::*;
 
     const TEST_WORK: super::super::ChildWork = super::super::ChildWork::background("bounded test");
+
+    /// A future that keeps a 64 KiB local alive across a suspension point.
+    async fn large_work() -> usize {
+        let held = std::hint::black_box([7_u8; 64 * 1024]);
+        tokio::task::yield_now().await;
+        held.iter().map(|byte| usize::from(*byte)).sum()
+    }
+
+    /// Regression for the plurxd c0a57a44 tokio-worker stack overflow: an
+    /// `async fn` scope wrapper kept a second full copy of the work it wraps,
+    /// and nested wrappers multiplied job futures past the 2 MiB worker stack.
+    #[tokio::test]
+    async fn scope_wrappers_hold_one_copy_of_the_wrapped_future() {
+        struct Quiet;
+        impl OriginalWorkKeeper for Quiet {
+            fn retain_uncertainty(&self, _reason: OriginalWorkUncertainty) {}
+        }
+        let work = std::mem::size_of_val(&large_work());
+        assert!(work >= 64 * 1024, "fixture must be large: {work}");
+        let slack = 1024;
+
+        let wrapped = cancellable(CancellationToken::new(), large_work());
+        assert!(
+            std::mem::size_of_val(&wrapped) < work + slack,
+            "cancellable copies its work"
+        );
+        assert_eq!(wrapped.await, 7 * 64 * 1024);
+
+        let wrapped = with_original_work_keeper(Arc::new(Quiet), large_work());
+        assert!(
+            std::mem::size_of_val(&wrapped) < work + slack,
+            "with_original_work_keeper copies its work"
+        );
+        assert_eq!(wrapped.await, 7 * 64 * 1024);
+
+        let wrapped = pausable(
+            SourcePauseController::new(Duration::from_secs(1)),
+            large_work(),
+        );
+        assert!(
+            std::mem::size_of_val(&wrapped) < work + slack,
+            "pausable copies its work"
+        );
+        assert_eq!(wrapped.await, 7 * 64 * 1024);
+
+        let nested = cancellable(
+            CancellationToken::new(),
+            with_original_work_keeper(Arc::new(Quiet), large_work()),
+        );
+        assert!(
+            std::mem::size_of_val(&nested) < work + 2 * slack,
+            "nested scopes must not multiply the work"
+        );
+        assert_eq!(nested.await, 7 * 64 * 1024);
+    }
 
     #[test]
     fn unpolled_pipe_future_drops_reader_before_original_keeper() {
@@ -906,84 +1033,76 @@ mod tests {
         assert_eq!(std::fs::read(path).expect("saved prefix"), vec![0; 17]);
     }
 
-    fn selected_record(line: &[u8]) -> bool {
-        line.starts_with(b"frame:")
+    type Lines = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    fn collecting() -> (Lines, StderrLineFold) {
+        let lines = Lines::default();
+        let sink = Arc::clone(&lines);
+        let fold = Box::new(move |line: &[u8]| {
+            sink.lock().expect("folded lines").push(line.to_vec());
+        });
+        (lines, fold)
     }
 
     #[tokio::test]
-    async fn selected_stderr_ignores_large_metadata_and_preserves_split_records() {
+    async fn folded_stderr_passes_every_line_of_a_long_log_and_joins_split_records() {
         use tokio::io::AsyncWriteExt;
         let (mut writer, reader) = tokio::io::duplex(11);
         let writing = tokio::spawn(async move {
-            writer.write_all(b"frame: first\n").await?;
-            for _ in 0..32768 {
-                writer
-                    .write_all(b"ignored metadata continuation and side data\n")
-                    .await?;
+            for n in 0..32768 {
+                writer.write_all(format!("frame: {n}\n").as_bytes()).await?;
             }
             writer.write_all(b"frame: final without newline").await
         });
-        let retained = tokio::time::timeout(
-            Duration::from_secs(10),
-            drain_selected_lines(reader, 64, selected_record),
-        )
-        .await
-        .expect("reader reaches EOF")
-        .expect("selected bounded records");
-        writing
+        let (lines, fold) = collecting();
+        tokio::time::timeout(Duration::from_secs(10), drain_folded_lines(reader, fold))
             .await
-            .expect("writer joined")
-            .expect("all metadata drained");
-        assert_eq!(retained, b"frame: first\nframe: final without newline");
+            .expect("reader reaches EOF")
+            .expect("every line");
+        writing.await.expect("writer joined").expect("all drained");
+        let lines = lines.lock().expect("folded lines");
+        assert_eq!(lines.len(), 32769);
+        assert_eq!(lines[32767], b"frame: 32767\n");
+        assert_eq!(lines[32768], b"frame: final without newline");
     }
 
     #[tokio::test]
-    async fn selected_stderr_overflow_and_overlong_lines_drain_before_refusal() {
+    async fn folded_stderr_overlong_lines_drain_before_refusal() {
         use tokio::io::AsyncWriteExt;
-        for (bytes, cap) in [
-            (b"frame: over cap\n".to_vec(), 3),
+        let overlong = vec![b'x'; FOLDED_STDERR_LINE_BYTES + 1];
+        for (bytes, passed) in [
             (
-                [
-                    vec![b'x'; SELECTED_STDERR_LINE_BYTES + 1],
-                    b"\nframe: valid\n".to_vec(),
-                ]
-                .concat(),
-                64,
+                [overlong.clone(), b"\nframe: valid\n".to_vec()].concat(),
+                vec![b"frame: valid\n".to_vec()],
             ),
-            (vec![b'x'; SELECTED_STDERR_LINE_BYTES + 1], 64),
+            (overlong, vec![]),
         ] {
             let (mut writer, reader) = tokio::io::duplex(7);
-            let writing = tokio::spawn(async move {
-                writer.write_all(&bytes).await?;
-                if bytes.last() == Some(&b'\n') {
-                    writer.write_all(b"ignored tail\n").await?;
-                }
-                Ok::<_, io::Error>(())
-            });
-            let failure = tokio::time::timeout(
-                Duration::from_secs(5),
-                drain_selected_lines(reader, cap, selected_record),
-            )
-            .await
-            .expect("refusal waits for EOF")
-            .expect_err("incomplete records cannot be accepted");
+            let writing = tokio::spawn(async move { writer.write_all(&bytes).await });
+            let (lines, fold) = collecting();
+            let failure =
+                tokio::time::timeout(Duration::from_secs(5), drain_folded_lines(reader, fold))
+                    .await
+                    .expect("refusal waits for EOF")
+                    .expect_err("an incomplete log cannot be accepted");
             assert_eq!(failure.kind(), io::ErrorKind::InvalidData);
             writing
                 .await
                 .expect("writer joined")
-                .expect("overflow did not close the pipe early");
+                .expect("the refusal did not close the pipe early");
+            assert_eq!(*lines.lock().expect("folded lines"), passed);
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn selected_stderr_child_uses_existing_clean_environment_owner() {
-        let relative = output_command_clean_env_selected_stderr(
+    async fn folded_stderr_child_uses_existing_clean_environment_owner() {
+        let relative = output_command_clean_env_folding_stderr_lines(
             &mut Command::new("sh"),
             Duration::from_secs(5),
             64,
             TEST_WORK,
-            selected_record,
+            collecting().1,
         )
         .await
         .expect_err("absolute executable required");
@@ -991,20 +1110,25 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args([
             "-c",
-            "printf 'ignored\\nframe: final\\n' >&2; printf '%s' \"$LC_ALL\"",
+            "printf 'first\\nframe: final\\n' >&2; printf '%s' \"$LC_ALL\"",
         ]);
-        let output = output_command_clean_env_selected_stderr(
+        let (lines, fold) = collecting();
+        let output = output_command_clean_env_folding_stderr_lines(
             &mut command,
             Duration::from_secs(5),
             64,
             TEST_WORK,
-            selected_record,
+            fold,
         )
         .await
-        .expect("owned selected output");
+        .expect("owned folded output");
         assert!(output.status.success());
         assert_eq!(output.stdout, b"C");
-        assert_eq!(output.stderr, b"frame: final\n");
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            *lines.lock().expect("folded lines"),
+            [b"first\n".to_vec(), b"frame: final\n".to_vec()]
+        );
     }
 
     #[tokio::test]

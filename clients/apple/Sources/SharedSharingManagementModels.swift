@@ -104,9 +104,67 @@ struct SharedSharingImport: Decodable, Identifiable {
               (1...4).contains(row.endpoints.count), SharedSharingValidation.code(pairingCode) else { throw APIError.badURL }
     }
 }
+/// One row of the import list. A row whose `pairing_code` is null belongs to
+/// an import kind this app does not manage (one never paired with a Cinema,
+/// such as a Plex import), so it is kept as `.unmanaged` and shown read-only
+/// instead of failing the list. Every other row is a Cinema import and is held
+/// to the full shape: one that fails it still fails the whole list.
+enum SharedSharingImportRow: Decodable {
+    case managed(SharedSharingImport)
+    case unmanaged(SharedSharingUnmanagedImport)
+    private enum Keys: String, CodingKey { case pairingCode }
+    init(from decoder: Decoder) throws {
+        let keys = try decoder.container(keyedBy: Keys.self)
+        if keys.contains(.pairingCode), try keys.decodeNil(forKey: .pairingCode) {
+            self = .unmanaged(try SharedSharingUnmanagedImport(from: decoder))
+        } else {
+            let row = try SharedSharingImport(from: decoder)
+            try row.validate()
+            self = .managed(row)
+        }
+    }
+}
+/// What the app can say about a row it cannot manage: its id, which must be a
+/// canonical UUID like every import's, and the name and state when they are
+/// legible and bounded. It carries no action.
+struct SharedSharingUnmanagedImport: Identifiable, Equatable {
+    let id: String
+    let sourceName: String?
+    let state: String?
+    init(id: String, sourceName: String?, state: String?) { self.id = id; self.sourceName = sourceName; self.state = state }
+    private enum RowKeys: String, CodingKey { case `import` }
+    private enum SummaryKeys: String, CodingKey { case id, sourceName, state }
+    init(from decoder: Decoder) throws {
+        let summary = try decoder.container(keyedBy: RowKeys.self).nestedContainer(keyedBy: SummaryKeys.self, forKey: .import)
+        let id = try summary.decode(String.self, forKey: .id)
+        guard PlaybackFileContext.canonicalUUID(id) else { throw APIError.badURL }
+        self.id = id
+        // Each field on its own: an illegible name or state is left out, never
+        // the row.
+        let name = (try? summary.decodeIfPresent(String.self, forKey: .sourceName))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        sourceName = name.flatMap(Self.displayable)
+        state = (try? summary.decodeIfPresent(String.self, forKey: .state)).flatMap { PlaybackFileContext.matches($0, "^[a-z_]{1,32}$") ? $0 : nil }
+    }
+    /// A name shown as it is: non-empty, at most 256 bytes, and free of
+    /// control and bidirectional formatting characters.
+    static func displayable(_ name: String) -> String? {
+        let bidi: Set<UInt32> = [0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069]
+        guard !name.isEmpty, name.utf8.count <= 256,
+              !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control || bidi.contains($0.value) }) else { return nil }
+        return name
+    }
+}
+/// The whole import list: the rows the app manages, and the ones it shows
+/// read-only.
+struct SharedSharingImports {
+    var managed: [SharedSharingImport]
+    var unmanaged: [SharedSharingUnmanagedImport]
+}
 struct SharedSharingInvitation: Decodable {
     let id: String
     let invitation: String
+    /// The same invitation packed for a small QR code. A server from before it sends none.
+    let invitationQr: String?
     let expiresAtMs: Int64
 }
 struct SharedSharingLocalLibrary: Decodable, Identifiable {
@@ -229,7 +287,8 @@ final class SharedSharingSecretDraft: ObservableObject {
         Self.registryLock.lock(); Self.registry.removeValue(forKey: draftId); Self.registryLock.unlock()
     }
     let objectWillChange = ObservableObjectPublisher()
-    struct Snapshot { let revision: UInt64; let invitation: String; let pairingCode: String }
+    /// `packedQR` belongs to exactly this `invitation`; any other edit of the text drops it.
+    struct Snapshot { let revision: UInt64; let invitation: String; let pairingCode: String; let packedQR: String? }
     private let lock = NSLock()
     private let authorization = Session.shared.playbackAuthorization
     private var observation: UUID?
@@ -237,6 +296,7 @@ final class SharedSharingSecretDraft: ObservableObject {
     private var revision: UInt64 = 0
     private var invitationValue = ""
     private var codeValue = ""
+    private var packedValue: String?
     init() { installObserver() }
     #if DEBUG
     init(beforeObserver: () -> Void) { beforeObserver(); installObserver() }
@@ -250,16 +310,16 @@ final class SharedSharingSecretDraft: ObservableObject {
     deinit { removeDraftRegistration(); if let observation { Session.shared.removeAuthorizationObserver(observation) } }
     private func current() -> Bool {
         let now = Session.shared.playbackAuthorization
-        return now.generation == authorization.generation && now.origin == authorization.origin && now.token == authorization.token && now.token != nil
+        return now.generation == authorization.generation && Session.shared.isSameServer(authorization.origin) && now.token == authorization.token && now.token != nil
     }
     private func notifyPresentation() {
         if Thread.isMainThread { objectWillChange.send() }
         else { DispatchQueue.main.async { [weak self] in self?.objectWillChange.send() } }
     }
-    func edit(invitation: String? = nil, pairingCode: String? = nil) {
+    func edit(invitation: String? = nil, pairingCode: String? = nil, packedQR: String? = nil) {
         lock.lock(); defer { lock.unlock(); notifyPresentation() }
         guard active, current() else { clearLocked(); return }
-        if let invitation { invitationValue = invitation }
+        if let invitation { invitationValue = invitation; packedValue = packedQR }
         if let pairingCode { codeValue = pairingCode }
         revision += 1
     }
@@ -269,13 +329,13 @@ final class SharedSharingSecretDraft: ObservableObject {
         lock.lock(); defer { lock.unlock(); notifyPresentation() }
         guard active, current() else { clearLocked(); return false }
         guard revision == requestedRevision else { return false }
-        invitationValue = invitation; revision += 1
+        invitationValue = invitation; packedValue = nil; revision += 1
         return true
     }
     func snapshot() -> Snapshot? {
         lock.lock(); defer { lock.unlock() }
         guard active, current() else { clearLocked(); return nil }
-        return Snapshot(revision: revision, invitation: invitationValue, pairingCode: codeValue)
+        return Snapshot(revision: revision, invitation: invitationValue, pairingCode: codeValue, packedQR: packedValue)
     }
     func accepts(_ requestedRevision: UInt64) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -284,9 +344,9 @@ final class SharedSharingSecretDraft: ObservableObject {
     }
     func clear(ifRevision requestedRevision: UInt64) {
         lock.lock(); defer { lock.unlock(); notifyPresentation() }
-        if active, current(), revision == requestedRevision { invitationValue = ""; codeValue = ""; revision += 1 }
+        if active, current(), revision == requestedRevision { invitationValue = ""; codeValue = ""; packedValue = nil; revision += 1 }
     }
-    private func clearLocked() { active = false; invitationValue = ""; codeValue = ""; revision += 1 }
+    private func clearLocked() { active = false; invitationValue = ""; codeValue = ""; packedValue = nil; revision += 1 }
     func retire() {
         lock.lock(); clearLocked(); lock.unlock()
         // Authority is already invalidated; presentation updates run on the UI queue.

@@ -5,6 +5,9 @@ package tv.plurx.app.livetv
 import android.app.Activity
 import android.content.Context
 import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -21,8 +24,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import tv.plurx.app.data.Session
 import tv.plurx.app.player.PlayerRole
 import tv.plurx.app.player.PlurxPlayerBuilder
 import tv.plurx.app.player.DisplayModeMatchResult
@@ -90,6 +95,10 @@ data class LiveTvPlayerState(
     val guide: LiveTvGuide? = null,
     val watching: LiveTvChannel? = null,
     val status: LiveTvStatus? = null,
+    /** The session [status] was read for; playback info checks `sent_stream` against it. */
+    val statusSession: String? = null,
+    /** When [status] was read (elapsed realtime), so playback info can draw its age. */
+    val statusObservedAtMs: Long? = null,
 )
 
 /** Dedicated live player: no VOD controller, watch progress, queue or timeline. */
@@ -127,7 +136,12 @@ class LiveTvPlayer private constructor(context: Context) {
     @Volatile private var retain = false
     private val mutableState = MutableStateFlow(LiveTvPlayerState())
     val state = mutableState.asStateFlow()
-    var player: ExoPlayer? = null
+    init {
+        // The tuned session's lease and control calls name one origin.
+        scope.launch { Session.holdOriginWhile(mutableState.map { it.watching != null }) }
+    }
+    /** Snapshot state: the screen's hosts follow a replaced or released player. */
+    var player: ExoPlayer? by mutableStateOf(null)
         private set
 
     fun load(origin: String, token: String) {
@@ -404,6 +418,8 @@ class LiveTvPlayer private constructor(context: Context) {
                             val current = mutableState.value
                             mutableState.value = current.copy(
                                 status = status,
+                                statusSession = started.session_id,
+                                statusObservedAtMs = android.os.SystemClock.elapsedRealtime(),
                                 watching = observed?.takeIf { it.id == current.watching?.id }
                                     ?: current.watching,
                                 channels = if (observed == null) current.channels else current.channels.map {

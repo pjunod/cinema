@@ -14,21 +14,35 @@
 //! first. Clock, identity, capacity and adaptive control messages are real.
 //! This is placement/ownership evidence, not a performance measurement.
 //!
-//! Skips without `PLURX_FFMPEG`, which names the encoder both daemons and
-//! the fixture generator use.
+//! Two tests share that cluster:
+//!
+//! - `two_voters_share_an_index_follow_clock_evidence_and_serve_a_create` runs
+//!   on any Unix host with FFmpeg and is part of `make cluster-daemon-check`.
+//!   It proves everything up to the placement decision, not the decision.
+//! - `adaptive_create_places_on_a_peer_...` proves the decision and is ignored
+//!   by default. Only Linux publishes the worker quote it needs, and on x86-64
+//!   GNU a worker quotes only from its own clean delegated cgroup v2 root as a
+//!   non-root user with `clone3` and Landlock ABI 6. A default container has
+//!   none of these. Run on a host without them, it fails and says what is
+//!   missing.
+//!
+//! Neither test skips. `PLURX_FFMPEG` names the encoder both daemons and the
+//! fixture generator use; unset, all three use `ffmpeg` from `PATH`, and
+//! without one the tests fail.
 
 // A test, never a daemon child: the launcher rule in clippy.toml is for
 // production code.
 #![allow(clippy::disallowed_methods)]
 #![cfg(unix)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, Permissions};
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +62,7 @@ const ADOPT_PATH: &str = "/internal/cluster/media/adaptive-attempts/adopt";
 const CANCEL_PATH: &str = "/internal/cluster/media/adaptive-attempts/cancel";
 const SNAPSHOT_PATH: &str = "/internal/v1/media/snapshot";
 const OFFERS_PATH: &str = "/internal/v1/media/offers";
+const RESPONSE_SIGNATURE_HEADER: &str = "x-plurx-response-signature";
 #[cfg(target_os = "linux")]
 const START_PATH: &str = "/internal/cluster/media/sessions/start";
 // Canonical ladder rungs. Arbitrary requested heights can resolve to the same
@@ -97,9 +112,20 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn spawn(config: &Path, log: PathBuf, hostname: &str, encoder: &str) -> Self {
+    fn spawn(
+        config: &Path,
+        log: PathBuf,
+        hostname: &str,
+        encoder: &str,
+        native_root: Option<&Path>,
+    ) -> Self {
         Self::spawn_configured(config, log, hostname, |command| {
             command.env("PLURX_HWACCEL", encoder);
+            if let Some(root) = native_root {
+                command
+                    .env("PLURX_NATIVE_CGROUP_ROOT", root)
+                    .env_remove("PLURX_NATIVE_CGROUP_LEAF_LIMITS");
+            }
         })
     }
 
@@ -115,16 +141,24 @@ impl Daemon {
         command
             .args(["--config", config.to_str().expect("config path"), "run"])
             .env("NO_COLOR", "1")
-            .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             .env("PLURX_NODE_HOSTNAME", hostname)
             .env("PLURX_HWACCEL", "software")
             .env(
                 "PLURX_LOG",
-                "info,plurxd::http::hls=debug,plurxd::transcode=debug,plurxd::media_sessions=debug",
+                concat!(
+                    "info,plurxd::http::hls=debug,plurxd::transcode=debug,",
+                    "plurxd::media_sessions=debug,",
+                    "plurx_core::adaptive_resources::runtime::operations::planning_tasks=debug"
+                ),
             )
             .stdin(Stdio::null())
             .stdout(Stdio::from(output))
             .stderr(Stdio::from(errors));
+        if std::env::var_os("PLURX_QUAL_KEEP_PRODUCTION_SCHEDULER").is_some() {
+            command.env_remove("PLURX_TEST_SCHEDULER_TICK_MS");
+        } else {
+            command.env("PLURX_TEST_SCHEDULER_TICK_MS", "250");
+        }
         configure(&mut command);
         let child = command.spawn().expect("spawn plurxd");
         Self { child, log }
@@ -134,6 +168,32 @@ impl Daemon {
         if let Some(status) = self.child.try_wait().expect("daemon status") {
             let log = std::fs::read_to_string(&self.log).unwrap_or_default();
             panic!("{context}: daemon exited {status}: {log}");
+        }
+    }
+
+    /// Wait outside the viewer budget. The fixture starts its first cold
+    /// route with the boot-time Live TV graph self-test already joined.
+    async fn wait_for_boot_caption_probe(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(360);
+        loop {
+            self.assert_running("waiting for the boot caption probe");
+            if let Ok(file) = File::open(&self.log) {
+                for line in BufReader::new(file).lines().map_while(Result::ok) {
+                    if line.contains("caption graph probe complete") {
+                        return;
+                    }
+                    assert!(
+                        !line.contains("caption graph probe unavailable"),
+                        "boot caption probe did not complete: {line}"
+                    );
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "boot caption probe did not settle before the playback control{}",
+                self.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
@@ -178,15 +238,25 @@ async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
 // requests by path, and can refuse clock probes in its direction only.
 // ---------------------------------------------------------------------------
 
+type PreparationReplies = BTreeMap<(PrepareStage, u16, bool), u64>;
+
 #[derive(Clone)]
 struct ProxyState {
     target: String,
     prefer_worker: bool,
     block_clock: Arc<AtomicBool>,
     hits: Arc<Mutex<HashMap<String, u64>>>,
+    preparation: Arc<Mutex<PreparationReplies>>,
+    signed_whole_planner_offers: Arc<AtomicU64>,
     #[cfg(target_os = "linux")]
     hardware_start: Arc<Mutex<Option<HardwareStartObservation>>>,
     client: reqwest::Client,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum PrepareStage {
+    Register,
+    Grant,
 }
 
 #[cfg(target_os = "linux")]
@@ -214,6 +284,8 @@ impl PeerProxy {
             prefer_worker,
             block_clock: Arc::new(AtomicBool::new(false)),
             hits: Arc::new(Mutex::new(HashMap::new())),
+            preparation: Arc::new(Mutex::new(BTreeMap::new())),
+            signed_whole_planner_offers: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "linux")]
             hardware_start: Arc::new(Mutex::new(None)),
             client: reqwest::Client::builder()
@@ -241,6 +313,14 @@ impl PeerProxy {
 
     fn block_clock(&self, blocked: bool) {
         self.state.block_clock.store(blocked, Ordering::SeqCst);
+    }
+
+    fn preparation_replies(&self) -> PreparationReplies {
+        self.state
+            .preparation
+            .lock()
+            .expect("Prepare stage observations")
+            .clone()
     }
 
     fn hits(&self, path: &str) -> u64 {
@@ -282,6 +362,14 @@ async fn forward(State(state): State<ProxyState>, request: Request<Body>) -> Res
         .flatten()
         .and_then(|value| value["cutoff_unix_ms"].as_i64())
         .filter(|cutoff| *cutoff > 0);
+    let prepare_stage = (path == PREPARE_PATH)
+        .then(|| serde_json::from_slice::<Value>(&body).ok())
+        .flatten()
+        .and_then(|value| match value["stage"].as_str()? {
+            "register" => Some(PrepareStage::Register),
+            "grant" => Some(PrepareStage::Grant),
+            _ => None,
+        });
     parts.headers.remove("host");
     parts.headers.remove("content-length");
     let Ok(upstream) = state
@@ -318,10 +406,34 @@ async fn forward(State(state): State<ProxyState>, request: Request<Body>) -> Res
             .lock()
             .expect("hardware Start evidence") = Some(observation);
     }
-    if status.is_success() && state.prefer_worker {
-        // Isolate the clock/ownership scenarios from this shared host's I/O
-        // timing. These are synthetic advisory measurements only: no quote,
-        // eligibility, capacity, identity or control field is changed.
+    if let Some(stage) = prepare_stage {
+        let clock_refused = status == StatusCode::SERVICE_UNAVAILABLE
+            && serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|value| value["code"] == "cluster_clock_grant_refused");
+        *state
+            .preparation
+            .lock()
+            .expect("Prepare stage observations")
+            .entry((stage, status.as_u16(), clock_refused))
+            .or_default() += 1;
+    }
+    let signed = headers.contains_key(RESPONSE_SIGNATURE_HEADER);
+    if signed
+        && status.is_success()
+        && path == OFFERS_PATH
+        && serde_json::from_slice::<Value>(&bytes).is_ok_and(|offer| {
+            offer["whole_planner_quote"].is_object()
+                && offer["finite_service"].is_null()
+                && offer["initial_hardware_vod"].as_bool() != Some(true)
+        })
+    {
+        state
+            .signed_whole_planner_offers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if status.is_success() && state.prefer_worker && !signed {
+        // Only unsigned advisory readings can be adjusted for deterministic
+        // ranking. Forward authenticated offer bytes unchanged.
         if path == SNAPSHOT_PATH || path == OFFERS_PATH {
             let mut value: Value = serde_json::from_slice(&bytes).expect("peer advisory JSON");
             if path == SNAPSHOT_PATH {
@@ -388,11 +500,20 @@ fn node_config(
 }
 
 impl Cluster {
-    async fn start(root: tempfile::TempDir) -> Self {
-        Self::start_with_encoder(root, "software", true).await
+    /// The hardware fixtures' cluster: daemons keep the caller's native root.
+    #[cfg(target_os = "linux")]
+    async fn start_with_encoder(root: tempfile::TempDir, encoder: &str, prefer_peer: bool) -> Self {
+        Self::start(root, encoder, prefer_peer, [None, None]).await
     }
 
-    async fn start_with_encoder(root: tempfile::TempDir, encoder: &str, prefer_peer: bool) -> Self {
+    /// `native_roots` are node A's and node B's delegated cgroup roots. A
+    /// daemon refuses a root another daemon has used, so they never share one.
+    async fn start(
+        root: tempfile::TempDir,
+        encoder: &str,
+        prefer_peer: bool,
+        native_roots: [Option<&Path>; 2],
+    ) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(45))
@@ -421,6 +542,7 @@ impl Cluster {
             root.path().join("node-a.log"),
             "adaptive-a",
             encoder,
+            native_roots[0],
         );
         wait_ready(&client, &mut node_a, a_http).await;
         let a_base = format!("http://127.0.0.1:{a_http}");
@@ -475,6 +597,7 @@ impl Cluster {
             root.path().join("node-b.log"),
             "adaptive-b",
             encoder,
+            native_roots[1],
         );
         wait_ready(&client, &mut node_b, b_http).await;
         let b_base = format!("http://127.0.0.1:{b_http}");
@@ -618,7 +741,10 @@ impl Cluster {
             .as_array()
             .and_then(|nodes| nodes.iter().find(|node| node["node_id"] == self.b_id.as_str()))
             .map(|node| json!({"quote": node["adaptive_worker_quote"], "protocol": node["protocol_version"]}));
-        format!("\nA offers at {height}: {offers}\nA view of B: {b:?}\nA directory: remote_placement_ready={}", directory["remote_placement_ready"])
+        format!(
+            "\nA offers at {height}: {offers}\nA view of B: {b:?}\nA directory: remote_placement_ready={}",
+            directory["remote_placement_ready"]
+        )
     }
 
     /// Wait for a fresh quote and real eligibility for the next unused rung.
@@ -679,8 +805,8 @@ impl Cluster {
         }
     }
 
-    /// One create per scenario. A different placement or any publication
-    /// refusal fails that scenario instead of consuming another rendition.
+    /// One original Create identity per scenario, including a bounded
+    /// client replay when that owner reports a typed transient response.
     async fn create_for_outcome(
         &mut self,
         file_id: i64,
@@ -689,6 +815,16 @@ impl Cluster {
         refused: &mut Vec<String>,
     ) -> i64 {
         let height = self.height_ranking_b_first(file_id).await;
+        let port_a = reqwest::Url::parse(&self.a_base)
+            .expect("node A URL")
+            .port()
+            .expect("node A port");
+        let port_b = reqwest::Url::parse(&self.b_base)
+            .expect("node B URL")
+            .port()
+            .expect("node B port");
+        wait_ready(&self.client, &mut self.node_a, port_a).await;
+        wait_ready(&self.client, &mut self.node_b, port_b).await;
         let before = placements(&self.metrics(&self.a_base).await, outcome);
         self.used_heights.push(height);
         if let Err(error) = self.create_and_play(file_id, height, playback).await {
@@ -697,7 +833,8 @@ impl Cluster {
         assert_eq!(
             placements(&self.metrics(&self.a_base).await, outcome),
             before + 1,
-            "create did not produce outcome {outcome} (refused: {refused:?}){}",
+            "create did not produce outcome {outcome} (refused: {refused:?}, Prepare stage/status/clock replies: {:?}){}",
+            self.proxy_b.preparation_replies(),
             self.logs()
         );
         height
@@ -712,28 +849,81 @@ impl Cluster {
         height: i64,
         playback: &str,
     ) -> Result<Value, String> {
-        let response = self
-            .client
-            .post(format!(
-                "{}/api/v1/files/{file_id}/hls/sessions",
-                self.a_base
-            ))
-            .bearer_auth(&self.token)
-            .json(&json!({"playback_id": playback, "height": height}))
-            .send()
-            .await
-            .expect("HLS create on A");
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if status != StatusCode::OK {
-            return Err(format!("create {playback} refused: {status} {body}"));
-        }
-        let started: Value = serde_json::from_str(&body).expect("start JSON");
+        let url = format!("{}/api/v1/files/{file_id}/hls/sessions", self.a_base);
+        let request = json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "playback_id": playback,
+            "height": height,
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let started = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "create {playback} exhausted its original startup budget"
+                ));
+            }
+            let response = self
+                .client
+                .post(&url)
+                .bearer_auth(&self.token)
+                .header(
+                    "x-plurx-startup-remaining-ms",
+                    remaining.as_millis().to_string(),
+                )
+                .json(&request)
+                .timeout(remaining)
+                .send()
+                .await
+                .map_err(|error| format!("create {playback}: {error}"))?;
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs);
+            let body = response
+                .text()
+                .await
+                .map_err(|error| format!("reading create {playback}: {error}"))?;
+            let payload = serde_json::from_str::<Value>(&body)
+                .map_err(|_| format!("invalid create {playback} response: {status} {body}"))?;
+            if status == StatusCode::OK {
+                break payload;
+            }
+            let retryable = status == StatusCode::SERVICE_UNAVAILABLE
+                && matches!(
+                    payload["code"].as_str(),
+                    Some("media_owner_transition" | "startup_timeout")
+                );
+            let Some(delay) = retry_after.filter(|delay| {
+                retryable && *delay < deadline.saturating_duration_since(Instant::now())
+            }) else {
+                return Err(format!("create {playback} refused: {status} {body}"));
+            };
+            tokio::time::sleep(delay).await;
+        };
         assert_eq!(
             started["height"], height,
             "scenario must use its own canonical rung"
         );
-        self.play_created(&started, playback, false).await;
+        self.play_created(&started, playback, true).await;
+        let session = started["session_id"].as_str().expect("original session");
+        let stop = self
+            .client
+            .delete(format!("{}/api/v1/hls/{session}", self.a_base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|error| format!("ending the original viewer {playback}: {error}"))?;
+        if stop.status() != StatusCode::NO_CONTENT {
+            return Err(format!(
+                "ending the original viewer {playback}: {}",
+                stop.status()
+            ));
+        }
         Ok(started)
     }
 
@@ -867,6 +1057,70 @@ async fn get_json(client: &reqwest::Client, base: &str, token: &str, path: &str)
     response.json().await.expect("JSON body")
 }
 
+/// Whether the node at `base` can serve a published index of the file: its
+/// own item detail, so its source attestation reaches the artifact whichever
+/// voter built it. `partial` means one of a Dolby Vision title's identities.
+async fn has_fragment_index(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    item_path: &str,
+    file_id: i64,
+) -> bool {
+    get_json(client, base, token, item_path).await["files"]
+        .as_array()
+        .is_some_and(|files| {
+            files.iter().any(|file| {
+                file["id"] == file_id
+                    && matches!(
+                        file["vod_index_status"].as_str(),
+                        Some("indexed" | "partial")
+                    )
+            })
+        })
+}
+
+/// Have the node at `base` prepare the file's index itself. A voter that did
+/// not build the shared index attests its own source object only when asked;
+/// until then a VOD start there answers `vod_index_pending`.
+async fn prepare_fragment_index(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    item_path: &str,
+    file_id: i64,
+    logs: impl Fn() -> String,
+) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut requested = false;
+    while !has_fragment_index(client, base, token, item_path, file_id).await {
+        assert!(
+            Instant::now() < deadline,
+            "{base} never published file {file_id}'s fragment index (requested: {requested}){}",
+            logs()
+        );
+        if !requested {
+            let response = client
+                .post(format!("{base}/api/v1/files/{file_id}/analysis"))
+                .bearer_auth(token)
+                .json(&json!({"components": ["fragment_index"]}))
+                .send()
+                .await
+                .expect("request the fragment index");
+            let status = response.status();
+            requested = status == StatusCode::ACCEPTED;
+            // The serving gate answers 503 while authority refreshes.
+            assert!(
+                requested || status == StatusCode::SERVICE_UNAVAILABLE,
+                "fragment index request on {base}: {status} {}{}",
+                response.text().await.unwrap_or_default(),
+                logs()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 fn write_fixture(ffmpeg: &str, path: &Path, video: &str, audio: &str, gop: &str) {
     let output = Command::new(ffmpeg)
         .args([
@@ -911,7 +1165,7 @@ async fn scan_fixture(
     token: &str,
     media: &Path,
     peer: Option<(&Daemon, &str)>,
-) -> i64 {
+) -> (i64, String) {
     let logs = |node: &Daemon| {
         let primary = node.diagnostics();
         match peer {
@@ -934,7 +1188,7 @@ async fn scan_fixture(
         .as_i64()
         .expect("library id");
     let deadline = Instant::now() + Duration::from_secs(90);
-    let file_id = loop {
+    let (item_path, file_id) = loop {
         node.assert_running("waiting for the scan");
         let page = get_json(
             client,
@@ -961,10 +1215,10 @@ async fn scan_fixture(
                         .as_array()
                         .is_some_and(|files| files.iter().any(|file| file["id"] == file_id))
                     {
-                        break file_id;
+                        break (path, file_id);
                     }
                 } else {
-                    break file_id;
+                    break (path, file_id);
                 }
             }
         }
@@ -979,49 +1233,38 @@ async fn scan_fixture(
     // may hold the indexing lease.
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
-        let indexed = std::iter::once(&*node)
-            .chain(peer.map(|(peer, _)| peer))
-            .any(|daemon| {
-                daemon.diagnostics().lines().any(|line| {
-                    line.contains("fragment indexing pass finished")
-                        && line
-                            .split_once("built_files=")
-                            .and_then(|(_, tail)| tail.split_once(']'))
-                            .and_then(|(ids, _)| {
-                                serde_json::from_str::<Vec<i64>>(&format!("{ids}]")).ok()
-                            })
-                            .is_some_and(|ids| ids.contains(&file_id))
-                })
-            });
-        if indexed {
-            return file_id;
+        node.assert_running("waiting for the published fragment index");
+        for base in std::iter::once(base).chain(peer.map(|(_, base)| base)) {
+            if has_fragment_index(client, base, token, &item_path, file_id).await {
+                return (file_id, item_path);
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "fragment index was not built\n{}",
+            "no voter published file {file_id}'s fragment index\n{}",
             logs(node)
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_be_proved() {
-    let Ok(ffmpeg) = std::env::var("PLURX_FFMPEG") else {
-        eprintln!("SKIP: PLURX_FFMPEG is unset; this test needs a real encoder");
-        return;
-    };
+/// Two voters with cross-node placement on, one title both can serve, and
+/// clock evidence in each direction.
+async fn two_voters_with_an_indexed_title(native_roots: [Option<&Path>; 2]) -> (Cluster, i64) {
+    plurx_core::testfixtures::require_ffmpeg();
     let root = canonical_tempdir();
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     write_fixture(
-        &ffmpeg,
+        &plurx_core::testfixtures::ffmpeg(),
         &media.join("Adaptive Two Node (2024).mkv"),
         "testsrc=size=1280x720:rate=24:duration=8",
         "sine=frequency=440:sample_rate=48000:duration=8",
         "48",
     );
-    let mut cluster = Cluster::start(root).await;
+    let mut cluster = Cluster::start(root, "software", true, native_roots).await;
+    cluster.node_a.wait_for_boot_caption_probe().await;
+    cluster.node_b.wait_for_boot_caption_probe().await;
 
     let enabled = cluster
         .client
@@ -1032,7 +1275,7 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
         .await
         .expect("enable cross-node placement");
     assert_eq!(enabled.status(), StatusCode::OK);
-    let file_id = scan_fixture(
+    let (file_id, item_path) = scan_fixture(
         &cluster.client,
         &mut cluster.node_a,
         &cluster.a_base,
@@ -1041,20 +1284,128 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
         Some((&cluster.node_b, &cluster.b_base)),
     )
     .await;
+    for base in [&cluster.a_base, &cluster.b_base] {
+        prepare_fragment_index(
+            &cluster.client,
+            base,
+            &cluster.token,
+            &item_path,
+            file_id,
+            || cluster.logs(),
+        )
+        .await;
+    }
     // One probe round in each direction (10 s interval).
+    for base in [cluster.a_base.clone(), cluster.b_base.clone()] {
+        cluster
+            .wait_grant_policy(&base, "met", Duration::from_secs(60))
+            .await;
+    }
+    (cluster, file_id)
+}
+
+/// Everything the placement test below stands on, on any host: the join, the
+/// scan, an index each voter can serve, a grant policy that follows each
+/// direction's clock evidence alone, and a created rendition played through A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_voters_share_an_index_follow_clock_evidence_and_serve_a_create() {
+    // A private path outside cgroupfs, so a delegated runner behaves like the
+    // default container and neither daemon can become an adaptive worker.
+    let undelegated = canonical_tempdir();
+    let roots = [Some(undelegated.path()); 2];
+    let (mut cluster, file_id) = two_voters_with_an_indexed_title(roots).await;
     let (a_base, b_base) = (cluster.a_base.clone(), cluster.b_base.clone());
+
+    // Blocking B's clock answers removes A's evidence and leaves B's alone.
+    cluster.proxy_b.block_clock(true);
+    cluster
+        .wait_grant_policy(&a_base, "unmet", Duration::from_secs(60))
+        .await;
+    assert_eq!(cluster.grant_policy(&b_base).await, "met");
+    cluster.proxy_b.block_clock(false);
     cluster
         .wait_grant_policy(&a_base, "met", Duration::from_secs(60))
         .await;
+    cluster.proxy_a.block_clock(true);
+    cluster
+        .wait_grant_policy(&b_base, "unmet", Duration::from_secs(60))
+        .await;
+    assert_eq!(cluster.grant_policy(&a_base).await, "met");
+    cluster.proxy_a.block_clock(false);
     cluster
         .wait_grant_policy(&b_base, "met", Duration::from_secs(60))
         .await;
+
+    // Other platforms publish no adaptive worker quote. One that starts to
+    // must run the placement test too.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let directory = cluster.get_json(&a_base, "/api/v1/cluster/media").await;
+        let nodes = directory["nodes"].as_array().expect("media nodes");
+        assert!(
+            nodes
+                .iter()
+                .any(|node| node["node_id"] == cluster.b_id.as_str())
+                && nodes
+                    .iter()
+                    .all(|node| node["adaptive_worker_quote"].is_null()),
+            "this platform now quotes adaptive workers: run the placement test on it: {directory}"
+        );
+    }
+    if let Err(error) = cluster
+        .create_and_play(file_id, HEIGHTS[0], "adaptive-two-node-undelegated")
+        .await
+    {
+        panic!("{error}{}", cluster.logs());
+    }
+    assert_eq!(
+        cluster.producer_failures(),
+        0,
+        "a producer died during the run{}",
+        cluster.logs()
+    );
+}
+
+/// Node A's and node B's delegated roots, or a panic naming what this host
+/// lacks: the placement test never passes without placing.
+fn placement_native_roots() -> [Option<PathBuf>; 2] {
+    #[cfg(not(target_os = "linux"))]
+    panic!("adaptive placement needs Linux: no other platform publishes an adaptive worker quote");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let roots = [
+            "PLURX_TEST_FINITE_NATIVE_ROOT",
+            "PLURX_TEST_FINITE_NATIVE_PEER_ROOT",
+        ]
+        .map(singleton_trial::unused_native_delegation);
+        assert_ne!(roots[0], roots[1], "each daemon needs its own root");
+        roots.map(Some)
+    }
+    #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+    [None, None]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Linux and, on x86-64, two clean delegated cgroup v2 roots, non-root clone3, Landlock ABI6 and the packaged FFmpeg"]
+async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_be_proved() {
+    let native_roots = placement_native_roots();
+    let (mut cluster, file_id) =
+        two_voters_with_an_indexed_title(native_roots.each_ref().map(Option::as_deref)).await;
+    let (a_base, b_base) = (cluster.a_base.clone(), cluster.b_base.clone());
 
     // 1. Remote placement: A's ranking puts B first, so B receives Register,
     //    Grant and Adopt, and no accepted deadline is refused anywhere.
     let before_a = cluster.metrics(&a_base).await;
     let prepares = cluster.proxy_b.hits(PREPARE_PATH);
     let adopts = cluster.proxy_b.hits(ADOPT_PATH);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let starts = cluster.proxy_b.hits(START_PATH);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let signed_offers = cluster
+        .proxy_b
+        .state
+        .signed_whole_planner_offers
+        .load(Ordering::Relaxed);
     let mut refused = Vec::new();
     cluster
         .create_for_outcome(file_id, "adaptive-two-node-remote", "placed", &mut refused)
@@ -1075,6 +1426,23 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
         cluster.proxy_b.hits(ADOPT_PATH) > adopts,
         "B received Adopt"
     );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        assert!(
+            cluster
+                .proxy_b
+                .state
+                .signed_whole_planner_offers
+                .load(Ordering::Relaxed)
+                > signed_offers,
+            "B signed a standalone whole-planner quote"
+        );
+        assert_eq!(
+            cluster.proxy_b.hits(START_PATH),
+            starts,
+            "the quoted placement must not fall through to the ordinary remote Start"
+        );
+    }
     for (node, text) in [("A", &after_a), ("B", &after_b)] {
         assert_eq!(
             continuous_refusals(text, "entry"),
@@ -1138,6 +1506,17 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
     let before_b = cluster.metrics(&b_base).await;
     let prepares = cluster.proxy_b.hits(PREPARE_PATH);
     let cancels = cluster.proxy_b.hits(CANCEL_PATH);
+    let typed_grant = (
+        PrepareStage::Grant,
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        true,
+    );
+    let before_wire = cluster
+        .proxy_b
+        .preparation_replies()
+        .get(&typed_grant)
+        .copied()
+        .unwrap_or(0);
     cluster
         .create_for_outcome(
             file_id,
@@ -1161,6 +1540,12 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
     assert!(
         cluster.proxy_b.hits(PREPARE_PATH) >= prepares + 2,
         "B received Register and the refused Grant"
+    );
+    let replies = cluster.proxy_b.preparation_replies();
+    assert_eq!(
+        replies.get(&typed_grant).copied().unwrap_or(0),
+        before_wire + 1,
+        "the worker returned a typed refusal during Grant: {replies:?}"
     );
     assert!(
         cluster.proxy_b.hits(CANCEL_PATH) > cancels,

@@ -148,8 +148,8 @@ class RegressionFieldCase(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            (root / ".github" / "workflows").mkdir(parents=True)
-            (root / ".github" / "workflows" / "main-fast-lane.yml").write_text(
+            (root / ".forgejo" / "workflows").mkdir(parents=True)
+            (root / ".forgejo" / "workflows" / "main-fast-lane.yml").write_text(
                 textwrap.dedent(
                     """\
                     jobs:
@@ -183,7 +183,7 @@ class RegressionFieldCase(unittest.TestCase):
         self.assertIn("tests/operations", directories)
         self.assertIn("tests/playback/web-policy.test.js", files)
         lane = (
-            REPO_ROOT / ".github" / "workflows" / "main-fast-lane.yml"
+            REPO_ROOT / ".forgejo" / "workflows" / "main-fast-lane.yml"
         ).read_text(encoding="utf-8")
         from validation.main_preflight_adoption import NODE, run_commands
 
@@ -254,8 +254,8 @@ class RegressionFieldCase(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "app.py").write_text("A = 1\n", encoding="utf-8")
-            (root / ".github" / "workflows").mkdir(parents=True)
-            (root / ".github" / "workflows" / "main-fast-lane.yml").write_text(
+            (root / ".forgejo" / "workflows").mkdir(parents=True)
+            (root / ".forgejo" / "workflows" / "main-fast-lane.yml").write_text(
                 "jobs:\n  preflight:\n    steps:\n      - run: python3 -m unittest discover -s tests\n",
                 encoding="utf-8",
             )
@@ -314,7 +314,7 @@ class RegressionFieldCase(unittest.TestCase):
         sets the boundary -- and must not block anyone before it.
         """
 
-        lane = (REPO_ROOT / ".github" / "workflows" / "main-fast-lane.yml").read_text(
+        lane = (REPO_ROOT / ".forgejo" / "workflows" / "main-fast-lane.yml").read_text(
             encoding="utf-8"
         )
         # The field is checked by the lane's first job, `paperwork`, which
@@ -387,7 +387,7 @@ class PrDescriptionTransportCase(unittest.TestCase):
     def test_all_pr_description_consumers_select_event_file_instead_of_large_environment_value(self):
         for name in ("paperwork.yml", "main-fast-lane.yml"):
             with self.subTest(workflow=name):
-                source = (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+                source = (REPO_ROOT / ".forgejo" / "workflows" / name).read_text(encoding="utf-8")
                 self.assertNotIn("github.event.pull_request.body", source)
                 self.assertNotIn("PR_TITLE:", source)
                 step = source.split("- name: Check index rows, release counters, names and Regression-Test fields", 1)[1]

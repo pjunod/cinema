@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Decide which plurxd build an installation needs: `standalone` or `cluster`.
+
+The default plurxd build is SQLite-only and carries no Hiqlite, Hiqlite-WAL
+or OpenRaft. Cluster support is compiled in only for an installation that is
+configured for a cluster. Every source build path asks this script rather than
+choosing on its own:
+
+    scripts/plurxd-variant [--config PATH] [--default-data-dir PATH]
+                           [--systemd-unit NAME | --launchd-plist PATH]
+    scripts/plurxd-variant --compose          # the deploy/ Compose stack
+
+A service manager's own environment, working directory and `--config`
+argument are what the daemon sees, so `--systemd-unit` and `--launchd-plist`
+read them from the installed service. `--default-data-dir` is the data
+directory the service would get when nothing names one (the tracked unit's
+`PLURX_DATA_DIR`).
+
+It prints `standalone` or `cluster` on stdout and the reason on stderr. It
+reads and never writes, so it is safe to run before the build exists.
+
+The answer is `cluster` when any of these hold, in this order:
+
+1. `PLURXD_VARIANT` says so (`cluster` or `standalone`; empty or `auto`
+   decides from the installation). This is the only sticky choice.
+2. The configuration requests a cluster: a `[cluster]` table in plurx.toml
+   with any key other than `credential_key_file`, or a non-empty
+   `PLURX_CLUSTER_*`, `PLURX_SHARED_CACHE_DIR` or `PLURX_SHARED_CACHE_ID`
+   environment variable (the variables that set `cluster.*` in
+   crates/plurx-core/src/config.rs; a contract test holds the two together). Over-selecting here is harmless: a
+   cluster build with default cluster settings still runs native SQLite.
+3. The data directory already belongs to a cluster: its `storage-mode.json`
+   says `cluster`, or there is no manifest but legacy Hiqlite state exists.
+   That legacy case fails closed to `cluster`, because only the daemon can
+   tell an admitted voter from a private single node it may retire, and a
+   standalone build refuses an admitted voter rather than starting.
+
+Anything this script cannot read (an opaque Compose mount, an unreadable
+directory or EnvironmentFile, a malformed manifest, plurx.toml on a Python
+without `tomllib`) also answers `cluster`. A wrong `cluster`
+costs build time; a wrong `standalone` is a member that refuses to start.
+The daemon enforces the same rules at startup
+(crates/plurxd/src/startup_store.rs), so a mistake here can never open the
+wrong store: it can only refuse.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import shlex
+import subprocess
+from pathlib import Path, PurePosixPath
+import sys
+from typing import Any, Callable, Mapping
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11 (macOS /usr/bin/python3, Ubuntu 22.04)
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
+TOML_ERRORS: tuple[type[BaseException], ...] = (tomllib.TOMLDecodeError,) if tomllib else ()
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STANDALONE = "standalone"
+CLUSTER = "cluster"
+VARIANTS = (STANDALONE, CLUSTER)
+OVERRIDE_ENV = "PLURXD_VARIANT"
+CLUSTER_ENV_PREFIX = "PLURX_CLUSTER_"
+# Other variables that set a `cluster.*` field other than credential_key_file.
+CLUSTER_ENV_NAMES = frozenset({"PLURX_SHARED_CACHE_DIR", "PLURX_SHARED_CACHE_ID"})
+CONFIG_ENV = "PLURX_CONFIG"
+DATA_DIR_ENV = "PLURX_DATA_DIR"
+DEFAULT_CONFIG_PATHS = ("plurx.toml", "/etc/plurx/plurx.toml")
+DEFAULT_DATA_DIR = "./data"
+# Shared by both backends; it does not request a cluster (ClusterConfig::requests_cluster).
+SHARED_CLUSTER_KEYS = frozenset({"credential_key_file"})
+# plurx-core storage/mode.rs MANIFEST_FILENAME and StorageMode.
+MANIFEST = "storage-mode.json"
+SQLITE_MODES = frozenset({"sqlite", "standalone"})
+CLUSTER_MODES = frozenset({"cluster"})
+# plurx-core storage/native_retirement.rs LEGACY_EVIDENCE, resolved. A
+# contract test holds the two lists together.
+LEGACY_EVIDENCE = (
+    "hiqlite",
+    "hiqlite-activated.json",
+    "membership.json",
+    "migration",
+    "hiqlite.incoming",
+    "hiqlite.before-readdress",
+    "hiqlite-activation.in-progress",
+    "hiqlite-readdress.json",
+    "secret_raft",
+    "secret_api",
+)
+# An interrupted private single-node retirement: either build finishes it.
+RETIREMENT_INTENT = "native-legacy-retirement.json"
+
+
+class Decision:
+    def __init__(self, variant: str, reason: str) -> None:
+        self.variant = variant
+        self.reason = reason
+
+
+def override(environment: Mapping[str, str]) -> Decision | None:
+    value = environment.get(OVERRIDE_ENV, "").strip().lower()
+    if value in ("", "auto"):
+        return None
+    if value not in VARIANTS:
+        raise SystemExit(f"plurxd-variant: {OVERRIDE_ENV}={value!r} is not one of auto, standalone, cluster")
+    return Decision(value, f"{OVERRIDE_ENV}={value}")
+
+
+def config_requests_cluster(document: Mapping[str, Any]) -> str | None:
+    table = document.get("cluster")
+    if table is None:
+        return None
+    if not isinstance(table, dict):
+        return "[cluster] is not a table"
+    keys = sorted(set(table) - SHARED_CLUSTER_KEYS)
+    return f"[cluster] sets {', '.join(keys)}" if keys else None
+
+
+def environment_requests_cluster(environment: Mapping[str, str]) -> str | None:
+    names = sorted(name for name, value in environment.items()
+                   if (name.startswith(CLUSTER_ENV_PREFIX) or name in CLUSTER_ENV_NAMES)
+                   and str(value).strip())
+    return f"{', '.join(names)} set" if names else None
+
+
+class Unparsable(Exception):
+    pass
+
+
+def read_config(path: Path) -> dict[str, Any]:
+    if tomllib is None:
+        raise Unparsable(f"{path} exists but Python {sys.version.split()[0]} cannot parse TOML "
+                         "(needs 3.11+ or tomli); set PLURXD_VARIANT to choose")
+    with path.open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def data_dir_variant(path: Path) -> Decision | None:
+    """Classify an existing data directory; None means nothing to keep."""
+
+    try:
+        if not path.exists():
+            return None
+        if not path.is_dir():
+            return Decision(CLUSTER, f"data path {path} is not a directory")
+        manifest = path / MANIFEST
+        if manifest.exists():
+            try:
+                mode = json.loads(manifest.read_text(encoding="utf-8")).get("mode")
+            except (ValueError, AttributeError) as error:
+                return Decision(CLUSTER, f"{manifest} is unreadable ({error})")
+            if mode in SQLITE_MODES:
+                return Decision(STANDALONE, f"{manifest} says {mode}")
+            if mode in CLUSTER_MODES:
+                return Decision(CLUSTER, f"{manifest} says {mode}")
+            return Decision(CLUSTER, f"{manifest} has unknown mode {mode!r}")
+        if (path / RETIREMENT_INTENT).exists():
+            return Decision(STANDALONE, f"{path} is finishing a single-node retirement")
+        for name in LEGACY_EVIDENCE:
+            if os.path.lexists(path / name):
+                return Decision(CLUSTER, f"{path / name} is legacy cluster state without a storage manifest")
+        return None
+    except PermissionError as error:
+        return Decision(CLUSTER, f"cannot read {path} ({error}); run as a user that can")
+
+
+def decide(
+    environment: Mapping[str, str],
+    config: Callable[[], tuple[dict[str, Any] | None, str]],
+    data_dir: Callable[[dict[str, Any] | None], tuple[Path | None, str]],
+) -> Decision:
+    chosen = override(environment)
+    if chosen:
+        return chosen
+    reason = environment_requests_cluster(environment)
+    if reason:
+        return Decision(CLUSTER, reason)
+    document, source = config()
+    if document is None and source:
+        return Decision(CLUSTER, source)
+    if document is not None:
+        reason = config_requests_cluster(document)
+        if reason:
+            return Decision(CLUSTER, f"{source}: {reason}")
+    path, opaque = data_dir(document)
+    if path is None:
+        return Decision(CLUSTER, opaque)
+    found = data_dir_variant(path)
+    if found:
+        return found
+    return Decision(STANDALONE, f"no cluster configuration; {path} holds no cluster storage")
+
+
+def configured_data_dir(document: dict[str, Any] | None, environment: Mapping[str, str]) -> str:
+    if environment.get(DATA_DIR_ENV):
+        return environment[DATA_DIR_ENV]
+    storage = (document or {}).get("storage")
+    if isinstance(storage, dict) and isinstance(storage.get("data_dir"), str):
+        return storage["data_dir"]
+    return DEFAULT_DATA_DIR
+
+
+def resolve(path: str, working_directory: str) -> Path:
+    candidate = Path(path)
+    return candidate if candidate.is_absolute() else Path(working_directory) / candidate
+
+
+def systemd_service(unit: str) -> tuple[dict[str, str], str, str | None, str]:
+    """The environment, working directory, --config and any unreadable part of a unit.
+
+    systemd applies `Environment=` first and lets `EnvironmentFile=` override
+    it (systemd.exec(5)), so the files are read second.
+    """
+
+    def show(name: str) -> str:
+        try:
+            result = subprocess.run(["systemctl", "show", unit, f"--property={name}", "--value"],
+                                    check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            return ""
+        return result.stdout.strip() if result.returncode == 0 else ""
+
+    if show("LoadState") != "loaded":
+        return {}, "/", None, ""
+    environment: dict[str, str] = {}
+    try:
+        assignments = shlex.split(show("Environment"))
+    except ValueError:
+        assignments = show("Environment").split()
+    for assignment in assignments:
+        key, separator, value = assignment.partition("=")
+        if separator:
+            environment[key] = value
+    opaque = ""
+    for entry in show("EnvironmentFiles").splitlines():
+        name = entry.split(" (", 1)[0].strip()
+        if not name:
+            continue
+        try:
+            text = Path(name).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError) as error:
+            opaque = opaque or f"cannot read EnvironmentFile {name} of {unit} ({error}); run as a user that can"
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
+            if line and not line.startswith(("#", ";")) and "=" in line:
+                key, value = line.split("=", 1)
+                environment[key.strip()] = value.strip().strip('"').strip("'")
+    arguments: list[str] = []
+    for block in show("ExecStart").split("argv[]=")[1:]:
+        try:
+            arguments = shlex.split(block.split(" ;", 1)[0])
+        except ValueError:
+            arguments = block.split(" ;", 1)[0].split()
+    return environment, show("WorkingDirectory") or "/", config_argument(arguments), opaque
+
+
+def launchd_service(path: Path) -> tuple[dict[str, str], str, str | None, str]:
+    try:
+        if not path.is_file():
+            return {}, "/", None, ""
+        with path.open("rb") as handle:
+            document = plistlib.load(handle)
+    except (OSError, plistlib.InvalidFileException, ValueError) as error:
+        return {}, "/", None, f"cannot read {path} ({error})"
+    environment = {str(key): str(value) for key, value in (document.get("EnvironmentVariables") or {}).items()}
+    arguments = [str(argument) for argument in document.get("ProgramArguments") or []]
+    return environment, str(document.get("WorkingDirectory") or "/"), config_argument(arguments), ""
+
+
+def config_argument(arguments: list[str]) -> str | None:
+    for index, argument in enumerate(arguments):
+        if argument.startswith("--config="):
+            return argument.partition("=")[2] or None
+        if argument == "--config" and index + 1 < len(arguments):
+            return arguments[index + 1]
+    return None
+
+
+def native(arguments: argparse.Namespace, environment: Mapping[str, str]) -> Decision:
+    working_directory = os.getcwd()
+    service_config: str | None = None
+    if arguments.systemd_unit or arguments.launchd_plist:
+        # The daemon sees the service's environment, not this shell's.
+        service_env, working_directory, service_config, opaque = (
+            systemd_service(arguments.systemd_unit) if arguments.systemd_unit
+            else launchd_service(Path(arguments.launchd_plist)))
+        environment = {**service_env, OVERRIDE_ENV: environment.get(OVERRIDE_ENV, "")}
+        if opaque:
+            chosen = override(environment)
+            return chosen or Decision(CLUSTER, opaque)
+
+    def config() -> tuple[dict[str, Any] | None, str]:
+        explicit = arguments.config or service_config or environment.get(CONFIG_ENV, "")
+        for name in (explicit,) if explicit else DEFAULT_CONFIG_PATHS:
+            path = resolve(name, working_directory)
+            try:
+                if path.is_file():
+                    return read_config(path), str(path)
+            except PermissionError as error:
+                return None, f"cannot read {path} ({error}); run as a user that can"
+            except Unparsable as error:
+                return None, str(error)
+            except TOML_ERRORS as error:
+                return None, f"{path} is not valid TOML ({error})"
+            if explicit:
+                return None, f"configuration {path} does not exist"
+        return None, ""
+
+    def data_dir(document: dict[str, Any] | None) -> tuple[Path | None, str]:
+        if environment.get(DATA_DIR_ENV) or arguments.default_data_dir is None:
+            return resolve(configured_data_dir(document, environment), working_directory), ""
+        storage = (document or {}).get("storage")
+        if isinstance(storage, dict) and isinstance(storage.get("data_dir"), str):
+            return resolve(storage["data_dir"], working_directory), ""
+        return Path(arguments.default_data_dir), ""
+
+    return decide(environment, config, data_dir)
+
+
+def budget_module() -> Any:
+    path = ROOT / "scripts" / "validate-docker-startup-budget"
+    loader = importlib.machinery.SourceFileLoader("validate_docker_startup_budget", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses resolve the budget's string annotations through
+    # sys.modules (Python 3.14 fails on an unregistered module).
+    sys.modules[module.__name__] = module
+    loader.exec_module(module)
+    return module
+
+
+def compose(document: dict[str, Any], budget: Any, host_environment: Mapping[str, str]) -> Decision:
+    """The Compose stack's answer, from the config Compose itself resolved."""
+
+    service = budget.plurxd_service(document)
+    service_env = budget.service_environment(service)
+    build = service.get("build") if isinstance(service.get("build"), dict) else {}
+    arguments = build.get("args") or {}
+    if isinstance(arguments, list):
+        arguments = dict(str(entry).partition("=")[::2] for entry in arguments)
+    # `.env` reaches Compose interpolation, not this process: read the
+    # override from the resolved build argument, then from the caller.
+    environment = {**service_env,
+                   OVERRIDE_ENV: str(arguments.get(OVERRIDE_ENV) or host_environment.get(OVERRIDE_ENV, ""))}
+    working_directory = str(service.get("working_dir") or "/")
+
+    def mapped(name: str) -> tuple[Path | None, bool]:
+        return budget.mapped_config_file(document, service, budget.container_path(name, working_directory))
+
+    def config() -> tuple[dict[str, Any] | None, str]:
+        explicit = budget.service_config_argument(service) or service_env.get(CONFIG_ENV, "")
+        for name in (explicit,) if explicit else DEFAULT_CONFIG_PATHS:
+            path, opaque = mapped(name)
+            if opaque:
+                return None, f"config {name} is behind an opaque mount"
+            if path is None:
+                continue
+            try:
+                if path.is_file():
+                    return read_config(path), f"{path} (container {name})"
+            except PermissionError as error:
+                return None, f"cannot read {path} ({error}); run as a user that can"
+            except Unparsable as error:
+                return None, str(error)
+            except TOML_ERRORS as error:
+                return None, f"{path} is not valid TOML ({error})"
+        return None, ""
+
+    def data_dir(document: dict[str, Any] | None) -> tuple[Path | None, str]:
+        name = configured_data_dir(document, service_env)
+        path, opaque = mapped(name)
+        if path is None:
+            kind = "an opaque mount" if opaque else "no bind mount"
+            return None, f"data directory {name} is behind {kind}; set {OVERRIDE_ENV} in deploy/.env"
+        return path, ""
+
+    return decide(environment, config, data_dir)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser.add_argument("--config", help="plurx.toml the daemon will read")
+    parser.add_argument("--default-data-dir", help="data directory when neither the environment nor plurx.toml names one")
+    service = parser.add_mutually_exclusive_group()
+    service.add_argument("--systemd-unit", help="read the daemon's environment from this installed unit")
+    service.add_argument("--launchd-plist", help="read the daemon's environment from this launchd plist")
+    parser.add_argument("--compose", action="store_true", help="decide for the deploy/ Compose stack")
+    arguments = parser.parse_args(argv)
+    if arguments.compose:
+        budget = budget_module()
+        try:
+            decision = compose(budget.resolved_compose_document(), budget, os.environ)
+        except budget.BudgetError as error:
+            decision = Decision(CLUSTER, f"cannot resolve the Compose config ({error})")
+    else:
+        decision = native(arguments, os.environ)
+    print(f"plurxd-variant: {decision.variant}: {decision.reason}", file=sys.stderr)
+    print(decision.variant)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

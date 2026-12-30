@@ -38,6 +38,27 @@ impl Segmenter {
         starts: Vec<u64>,
         limits: FiniteSegmenterLimits,
     ) -> Result<Self, Fmp4Error> {
+        Self::following_finite(init, policy, start_index, starts, limits, true)
+    }
+
+    pub(crate) fn following_copy_bounded(
+        init: Init,
+        policy: CutPolicy,
+        start_index: u64,
+        starts: Vec<u64>,
+        limits: FiniteSegmenterLimits,
+    ) -> Result<Self, Fmp4Error> {
+        Self::following_finite(init, policy, start_index, starts, limits, false)
+    }
+
+    fn following_finite(
+        init: Init,
+        policy: CutPolicy,
+        start_index: u64,
+        starts: Vec<u64>,
+        limits: FiniteSegmenterLimits,
+        encoded: bool,
+    ) -> Result<Self, Fmp4Error> {
         limits.validate()?;
         if init
             .video()
@@ -51,7 +72,11 @@ impl Segmenter {
                 "finite segmenter requires ordinary AVC".into(),
             ));
         }
-        let mut segmenter = Self::following_encoded(init, policy, start_index, starts)?;
+        let mut segmenter = if encoded {
+            Self::following_encoded(init, policy, start_index, starts)?
+        } else {
+            Self::following(init, policy, start_index, starts)?
+        };
         segmenter.reserve_pending_fragments(limits.retained_fragments)?;
         segmenter.finite_limits = Some(limits);
         Ok(segmenter)
@@ -105,13 +130,7 @@ impl Segmenter {
                     )));
                 }
             }
-            let segment = merge_retaining_bounded(
-                fragments,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-                limits.merge,
-            )?;
+            let segment = self.merge_run(fragments, index)?;
             published.push(Published {
                 index,
                 segment,
@@ -146,6 +165,8 @@ mod tests {
                 has_edit_list: false,
                 codec: Some(VideoCodec::H264),
                 dolby_vision_config: false,
+                joined_rpus: false,
+                empty_hvcc: false,
                 nal_length_size: 4,
                 default_sample_duration: 0,
                 default_sample_size: 0,
@@ -254,6 +275,101 @@ mod tests {
             }],
         });
         incoming
+    }
+
+    #[test]
+    fn final_copy_keeps_short_audio_only_when_no_tail_is_planned() {
+        let policy = CutPolicy::new(1, 1, 64 * 1024, 2, 24_000);
+        let publish = |bounded: bool, policy: CutPolicy, extra: u32, entries: u64| {
+            let mut segmenter = if bounded {
+                Segmenter::following_copy_bounded(muxed_init(), policy, 0, vec![0], limits())
+            } else {
+                Segmenter::following(muxed_init(), policy, 0, vec![0])
+            }
+            .expect("indexed AVC");
+            let mut av = boundary_fragment();
+            for track in &mut av.tracks {
+                track.base_decode_time = 0;
+            }
+            for (sample, duration) in av.tracks[1].runs[0]
+                .samples
+                .iter_mut()
+                .zip([16_000, 16_000, 16_000, extra])
+            {
+                sample.duration = duration;
+            }
+            assert!(segmenter.push(av).expect("buffer").is_none());
+            segmenter.finish_copy_video(entries, 1).expect("publish")
+        };
+        for (policy, extra, entries, count) in [
+            (policy, 1_024, 1, 1),
+            (policy, 2_400, 1, 1),
+            (policy, 2_401, 1, 2),
+            (policy, 1_024, 2, 2),
+            (policy.with_strict_max_seconds(2, 24_000), 1_024, 1, 2),
+            (CutPolicy::new(1, 1, 64 * 1024, 1, 24_000), 1_024, 1, 2),
+        ] {
+            let output = publish(false, policy, extra, entries);
+            assert_eq!(output, publish(true, policy, extra, entries));
+            assert_eq!(output.len(), count);
+            if count == 1 {
+                assert!((output[0].seconds - (1.0 + f64::from(extra) / 48_000.0)).abs() < 1e-9);
+            }
+        }
+    }
+
+    /// A copy sends its sound first whichever merge publishes it, and moves
+    /// only bytes: the timing and samples each track declares are unchanged.
+    #[test]
+    fn every_copy_merge_path_leads_with_the_soundtrack() {
+        let policy = CutPolicy::new(1, 1, 64 * 1024, 24, 24_000);
+        let mut source = boundary_fragment();
+        for track in &mut source.tracks {
+            track.base_decode_time = 0;
+        }
+        source.bytes[8..16].fill(1);
+        source.bytes[16..32].fill(2);
+        let publish = |segmenter: Segmenter, lead: bool| {
+            let mut segmenter = segmenter.leading_with_soundtrack(lead);
+            assert!(segmenter.push(source.clone()).expect("buffer").is_none());
+            let mut published = segmenter.finish().expect("publish");
+            assert_eq!(published.len(), 1);
+            published.remove(0).segment.bytes
+        };
+        let ordinary = || Segmenter::following(muxed_init(), policy, 0, vec![0]).unwrap();
+        let bounded = || {
+            Segmenter::following_copy_bounded(muxed_init(), policy, 0, vec![0], limits()).unwrap()
+        };
+        let rolling = || {
+            Segmenter::new_copy_bounded(muxed_init(), policy, Vec::with_capacity(2), 4096, 4096)
+                .unwrap()
+        };
+        let led = publish(ordinary(), true);
+        assert_eq!(led, publish(bounded(), true));
+        assert_eq!(led, publish(rolling(), true));
+        let plain = publish(ordinary(), false);
+
+        let mdat = led.len() - 24;
+        assert_eq!(led[mdat..], [[2; 16].as_slice(), &[1; 8]].concat());
+        assert_eq!(plain[mdat..], [[1; 8].as_slice(), &[2; 16]].concat());
+        let read = |bytes: &[u8]| {
+            let moof = bytes.windows(4).position(|w| w == b"moof").expect("moof") - 4;
+            let tracks = parse_moof(&bytes[moof..mdat - 8], 8, &muxed_init().tracks).unwrap();
+            let samples = |id: u32| {
+                let track = tracks.iter().find(|t| t.track_id == id).expect("track");
+                let run = &track.runs[0];
+                let end = run.data_offset + run.byte_len();
+                let timing: Vec<_> = run
+                    .samples
+                    .iter()
+                    .map(|s| (s.duration, s.size, s.flags, s.cto))
+                    .collect();
+                let payload = bytes[moof + run.data_offset..moof + end].to_vec();
+                (track.base_decode_time, timing, payload)
+            };
+            (samples(1), samples(2))
+        };
+        assert_eq!(read(&led), read(&plain));
     }
 
     #[test]

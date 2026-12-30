@@ -115,7 +115,7 @@ fn local_plan(runtime: &NodeResourceRuntime) -> TypedGraphPlan {
 
 #[tokio::test]
 async fn source_copy_and_vod_task_plans_bind_once_to_the_actual_prepared_graph() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let owner = typed::prepare_typed(&runtime, vec![local_plan(&runtime)], false);
     runtime
@@ -185,7 +185,7 @@ async fn source_copy_and_vod_task_plans_bind_once_to_the_actual_prepared_graph()
 
 #[tokio::test]
 async fn stale_source_domain_is_not_rewritten_by_local_graph_binding() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let mut plan = local_plan(&runtime);
     let foreign_owner = id();

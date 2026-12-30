@@ -78,27 +78,27 @@ use tokio::time::Instant as TokioInstant;
 // Compile the production daemon policy directly. This avoids a test-only
 // coalescer and keeps the already-governed plurxd source path as its sole home.
 #[allow(dead_code)] // Response fields are consumed by HTTP, not this load driver.
-#[path = "../../plurxd/src/progress.rs"]
+#[path = "../../plurxd-base/src/progress.rs"]
 mod production_progress;
 use production_progress::ProgressCoalescer;
 
 // Compile the production daemon lease lifecycle directly. A harness-only
 // heartbeat would not prove that a paused provider job self-fences in plurxd.
 #[allow(dead_code)] // Fixed production policy is used by plurxd; the harness injects a short one.
-#[path = "../../plurxd/src/job_lease.rs"]
+#[path = "../../plurxd-base/src/job_lease.rs"]
 mod production_job_lease;
 use production_job_lease::ActiveJobLease;
 
-// Compile the production daemon serving fence directly. The partition proof
-// below is a separate live process, but its readiness decision must remain the
-// exact projection used by plurxd rather than a harness imitation.
-#[allow(dead_code)]
-#[path = "../../plurxd/src/serving_fence.rs"]
-mod production_serving_fence;
+// Use the production daemon serving fence itself (plurxd-cluster, which
+// plurxd re-exports). The partition proof below is a separate live process,
+// but its readiness decision must remain the exact projection used by plurxd
+// rather than a harness imitation.
+use plurxd_cluster::serving_fence as production_serving_fence;
 use production_serving_fence::ServingFence;
 
 mod cluster_activity;
 mod failure_drills;
+mod held_leader;
 mod named_runner;
 #[cfg(test)]
 mod storage_evidence;
@@ -358,8 +358,15 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             if args.get(2).is_some() {
                 bail!("leader-shutdown-load accepts no arguments");
             }
-            run_leader_shutdown_under_write_load_case().await
+            run_leader_shutdown_under_write_load_case(1).await
         }
+        Some("leader-shutdown-concurrent-load") => {
+            if args.get(2).is_some() {
+                bail!("leader-shutdown-concurrent-load accepts no arguments");
+            }
+            run_leader_shutdown_under_write_load_case(CONCURRENT_FOLLOWER_LANES).await
+        }
+        Some("held-leader") => held_leader::run(args.get(2).map(String::as_str)).await,
         Some("learner") => run_learner_membership_case().await.map(|_| ()),
         Some("proxy-fixture") => failure_drills::run_proxy_fixture_command().await,
         Some("singleton") => run_singleton_takeover_case().await,
@@ -907,6 +914,7 @@ async fn controller() -> Result<()> {
     println!("cluster-check: four-voter leader self-leave with one survivor down");
     run_degraded_four_voter_leader_self_leave_case().await?;
     run_leader_shutdown_cases().await?;
+    held_leader::run(None).await?;
     println!("cluster-check: rolling quorum-watermark stream compatibility");
     run_quorum_watermark_rolling_compatibility_case().await?;
     println!("cluster-check: P3a three-column watermark compatibility");
@@ -5375,12 +5383,17 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     let root = tempfile::tempdir().context("degraded four-voter leave data root")?;
     let (mut cluster, _) = start_cluster_with_port_retry(&executable, root.path(), 4).await?;
 
-    cluster.request(1, Request::Bootstrap).await?.require_ok()?;
+    cluster
+        .request(1, Request::Bootstrap)
+        .await?
+        .require_ok()
+        .context("bootstrap the four-voter leave fixture")?;
     for node_id in 2..=4 {
         cluster
             .request(node_id, Request::Open)
             .await?
-            .require_ok()?;
+            .require_ok()
+            .with_context(|| format!("open voter {node_id} for the degraded leave"))?;
     }
     cluster.wait_for_voters(&[1, 2, 3, 4]).await?;
 
@@ -5397,28 +5410,11 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     cluster
         .request(departed, Request::LeaveVoter)
         .await?
-        .require_ok()?;
-    cluster
-        .request(
-            departed,
-            Request::HeartbeatPreservesTombstone {
-                node_id: harness_node_identity(departed),
-            },
-        )
-        .await?
-        .require_ok()?;
-    require_membership_error(
-        cluster
-            .request(
-                departed,
-                Request::ClaimArtworkRepair {
-                    item_id: 9_004,
-                    lease_ms: 100,
-                },
-            )
-            .await?,
-        "local_node_not_active",
-    )?;
+        .require_ok()
+        .context("commit the degraded leader's self-leave")?;
+
+    // The leave commits before the surviving quorum elects. Wait for the
+    // new leader before forcing a subsequent heartbeat from the removed node.
     cluster.wait_for_voters(&remaining).await?;
 
     let live_survivors = remaining
@@ -5440,17 +5436,41 @@ async fn run_degraded_four_voter_leader_self_leave_case() -> Result<()> {
     cluster
         .wait_for_membership_roster(observer, &remaining, successor)
         .await?;
+    cluster
+        .request(
+            departed,
+            Request::HeartbeatPreservesTombstone {
+                node_id: harness_node_identity(departed),
+            },
+        )
+        .await?
+        .require_ok()
+        .context("confirm the removed leader's heartbeat preserves its tombstone")?;
+    require_membership_error(
+        cluster
+            .request(
+                departed,
+                Request::ClaimArtworkRepair {
+                    item_id: 9_004,
+                    lease_ms: 100,
+                },
+            )
+            .await?,
+        "local_node_not_active",
+    )?;
     cluster.shutdown_all().await?;
     Ok(())
 }
 
-/// The four stop-time handoff cases, in the order `controller()` and the
+/// The stop-time handoff cases, in the order `controller()` and the
 /// `leader-shutdown` mode run them.
 async fn run_leader_shutdown_cases() -> Result<()> {
     println!("cluster-check: a stopping leader hands off before it stops");
     run_leader_shutdown_handoff_case().await?;
     println!("cluster-check: a stopping leader hands off under write load");
-    run_leader_shutdown_under_write_load_case().await?;
+    run_leader_shutdown_under_write_load_case(1).await?;
+    println!("cluster-check: a stopping leader answers a follower's concurrent writes");
+    run_leader_shutdown_under_write_load_case(CONCURRENT_FOLLOWER_LANES).await?;
     println!("cluster-check: a stopping follower moves nothing");
     run_follower_shutdown_noop_case().await?;
     println!("cluster-check: a stopping leader with no live follower stops in order");
@@ -5459,6 +5479,8 @@ async fn run_leader_shutdown_cases() -> Result<()> {
     run_departing_voter_never_campaigns_case().await
 }
 
+/// Writes the follower keeps in flight in the concurrent write-load case.
+const CONCURRENT_FOLLOWER_LANES: u32 = 16;
 /// How often the leader-shutdown cases sample the survivors' Raft view.
 const LEADER_SHUTDOWN_SAMPLE_EVERY: Duration = Duration::from_millis(100);
 /// A leader must be older than its 4 s leader lease before the handoff, or it
@@ -5593,7 +5615,7 @@ async fn wait_for_handoff_candidates(cluster: &mut ClusterProcesses, observer: u
                         && !node.removal_pending
                         && node.apply_lag_entries == Some(0)
                 });
-            if ready && status.nodes.len() == 3 {
+            if ready && status.nodes.len() == cluster.nodes.len() {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -5610,18 +5632,27 @@ async fn wait_for_handoff_candidates(cluster: &mut ClusterProcesses, observer: u
 async fn start_leader_shutdown_cluster(
     label: &str,
 ) -> Result<(ClusterProcesses, tempfile::TempDir, u64)> {
+    start_heartbeating_cluster(label, 3).await
+}
+
+async fn start_heartbeating_cluster(
+    label: &str,
+    voters: u64,
+) -> Result<(ClusterProcesses, tempfile::TempDir, u64)> {
     let executable = harness_executable()?;
     let root = tempfile::tempdir().with_context(|| format!("{label} data root"))?;
-    let (mut cluster, _) = start_cluster_with_port_retry(&executable, root.path(), 3).await?;
+    let (mut cluster, _) = start_cluster_with_port_retry(&executable, root.path(), voters).await?;
     cluster.request(1, Request::Bootstrap).await?.require_ok()?;
-    for node_id in 2..=3 {
+    for node_id in 2..=voters {
         cluster
             .request(node_id, Request::Open)
             .await?
             .require_ok()?;
     }
-    cluster.wait_for_voters(&[1, 2, 3]).await?;
-    for node_id in 1..=3 {
+    cluster
+        .wait_for_voters(&(1..=voters).collect::<Vec<_>>())
+        .await?;
+    for node_id in 1..=voters {
         cluster
             .request(node_id, Request::StartHeartbeatLoop)
             .await?
@@ -5712,7 +5743,12 @@ async fn run_leader_shutdown_handoff_case() -> Result<()> {
 /// refused it, and the survivors went one election without a leader. Now the
 /// candidate wins at once, no writer sees a failure, and every acknowledged
 /// row is committed.
-async fn run_leader_shutdown_under_write_load_case() -> Result<()> {
+///
+/// `follower_lanes` is how many writes the follower keeps in flight. They
+/// share one stream to the leader, so with several of them the first refusal
+/// moves the client to the successor while the old leader still owes the
+/// others an answer. Each must get that answer rather than a failure.
+async fn run_leader_shutdown_under_write_load_case(follower_lanes: u32) -> Result<()> {
     let (mut cluster, _root, leader) = start_leader_shutdown_cluster("write load").await?;
     let survivors = (1..=3)
         .filter(|node_id| *node_id != leader)
@@ -5722,9 +5758,9 @@ async fn run_leader_shutdown_under_write_load_case() -> Result<()> {
         Response::Metrics { current_term, .. } => current_term,
         other => bail!("leader metrics: {other:?}"),
     };
-    for writer in [leader, follower] {
+    for (writer, lanes) in [(leader, 1), (follower, follower_lanes)] {
         cluster
-            .request(writer, Request::StartWriteLoad { writer })
+            .request(writer, Request::StartWriteLoad { writer, lanes })
             .await?
             .require_ok()?;
     }
@@ -5778,7 +5814,8 @@ async fn run_leader_shutdown_under_write_load_case() -> Result<()> {
         }
     }
     println!(
-        "cluster-check: leader-shutdown under load won={won} outcome={outcome} \
+        "cluster-check: leader-shutdown under load follower_lanes={follower_lanes} \
+         won={won} outcome={outcome} \
          leader={leader} successor={successor:?} term={term_before}->{term_after} \
          handoff_ms={elapsed_ms} request_ms={} longest_leaderless_gap_ms={} \
          longest_handover_ms={} writers={reports:?} committed={committed:?}",
@@ -5922,8 +5959,11 @@ async fn run_departing_voter_never_campaigns_case() -> Result<()> {
     Ok(())
 }
 
-/// M3d: real voter processes must converge on one logical name while exposing
-/// distinct node records through both LAN discovery projections.
+/// M3d: real voter processes must converge on one logical name. By default GDM
+/// presents one shared server and names each node beside it, while Bonjour
+/// keeps one record per node. These harness voters run no HTTP or GDM server,
+/// so this proves the replicated facts and the wire format. `plurxd`'s
+/// `cluster_activity` test drives the served answers of three real daemons.
 async fn prove_cluster_discovery(cluster: &mut ClusterProcesses) -> Result<()> {
     let seeds = ["Living Room", "wrong-node-two", "wrong-node-three"];
     let mut node_ids = BTreeSet::new();
@@ -5953,7 +5993,7 @@ async fn prove_cluster_discovery(cluster: &mut ClusterProcesses) -> Result<()> {
                     || name != "Living Room"
                     || mdns_node_id != node_id
                     || !mdns_name.starts_with("Living Room · ")
-                    || !gdm.contains(&format!("Resource-Identifier: {node_id}\r\n"))
+                    || !gdm.contains(&format!("Resource-Identifier: {INSTANCE_ID}\r\n"))
                     || !gdm.contains(&format!("Logical-Identifier: {INSTANCE_ID}\r\n"))
                     || !gdm.contains(&format!("Node-Identifier: {node_id}\r\n"))
                     || !gdm.contains("Name: Living Room\r\n")
@@ -6136,6 +6176,9 @@ async fn run_learner_membership_case() -> Result<failure_drills::LearnerDrillObs
     /// complete removal. Keeping the identities distinct also proves token
     /// allocation does not reuse a tombstoned node id.
     const PROMOTED: u64 = 5;
+    /// Long enough to outlast every leader-answered read of an open, and well
+    /// inside the bounded wait that has to absorb it.
+    const UPGRADED_VOTER_APPLY_HOLD_MS: u64 = 3_000;
     const CATCHUP_KEY: &str = "learner.catchup";
     const CATCHUP_VALUE: &str = "committed-while-the-learner-was-down";
     const SNAPSHOT_KEY: &str = "cluster.growth.compaction.learner-snapshot";
@@ -6219,14 +6262,15 @@ async fn run_learner_membership_case() -> Result<failure_drills::LearnerDrillObs
     )?;
 
     // Upgrade that node the way an operator does: stop the process, start the
-    // new binary. Quorum survives the restart because two voters remain.
+    // new binary. Quorum survives the restart because two voters remain. Its
+    // replica replays the log while it opens, so hold that replay: its first
+    // heartbeat must wait for the membership tables it reads locally, not fail
+    // because they have not arrived yet.
     cluster.kill(OLD_BINARY_VOTER).await?;
-    cluster
-        .spawn_node(
-            &executable,
-            NodeLaunch::voter(OLD_BINARY_VOTER, cluster_root.clone(), specs[..3].to_vec()),
-        )
-        .await?;
+    let mut upgraded =
+        NodeLaunch::voter(OLD_BINARY_VOTER, cluster_root.clone(), specs[..3].to_vec());
+    upgraded.hold_apply_at_start_ms = UPGRADED_VOTER_APPLY_HOLD_MS;
+    cluster.spawn_node(&executable, upgraded).await?;
     cluster
         .request(OLD_BINARY_VOTER, Request::Open)
         .await?
@@ -7903,6 +7947,7 @@ async fn run_failure_case(
     let mut loss_started = None;
     let mut recovery_millis = None;
     let mut request_errors = 0_u64;
+    let mut unknown_outcome_replays = 0_u64;
     let mut raw_write_latency_millis = Vec::with_capacity(usize::try_from(
         failure_drills::FAILURE_DRILL_WRITE_OPERATIONS,
     )?);
@@ -7910,7 +7955,10 @@ async fn run_failure_case(
     // Keep one fixed-cadence workload running across the process loss. There
     // is deliberately no readiness wait between kill and write 33: the first
     // surviving request absorbs the election, and its acknowledged completion
-    // is the recovery point retained in the artifact.
+    // is the recovery point retained in the artifact. That request can reach
+    // the dead leader's stream before the client sees it close. The client
+    // must not replay a write whose outcome is unknown, so the drill does what
+    // an idempotent caller does: write the same value once more, on record.
     for ordinal in 0..failure_drills::FAILURE_DRILL_WRITE_OPERATIONS {
         if ordinal == failure_drills::FAILURE_DRILL_WRITE_OPERATIONS / 2 {
             loss_started = Some(Instant::now());
@@ -7923,10 +7971,25 @@ async fn run_failure_case(
         };
         let value = format!("failure-drill-{failure_name}-{ordinal:02}");
         let attempt_started = Instant::now();
-        let outcome = cluster
-            .request(request_target, Request::TopologyWrite { ordinal, value })
+        let write = || Request::TopologyWrite {
+            ordinal,
+            value: value.clone(),
+        };
+        let mut outcome = cluster
+            .request(request_target, write())
             .await
             .and_then(Response::require_ok);
+        if let Err(error) = &outcome {
+            let error = format!("{error:#}");
+            if failure_drills::write_outcome_is_unknown(&failure_name, ordinal, &error) {
+                eprintln!("cluster-check: {failure_name} workload write {ordinal} is written once more: {error}");
+                unknown_outcome_replays += 1;
+                outcome = cluster
+                    .request(request_target, write())
+                    .await
+                    .and_then(Response::require_ok);
+            }
+        }
         raw_write_latency_millis.push(u64::try_from(attempt_started.elapsed().as_millis())?);
         if let Err(error) = outcome {
             request_errors = request_errors.saturating_add(1);
@@ -8158,7 +8221,7 @@ async fn run_failure_case(
     }
     cluster.assert_running().await?;
 
-    let request_attempts = u64::try_from(raw_write_latency_millis.len())?;
+    let request_attempts = u64::try_from(raw_write_latency_millis.len())? + unknown_outcome_replays;
     let observation = failure_drills::FailureDrillObservation {
         target: failure_name,
         initial_leader: leader,
@@ -8167,6 +8230,7 @@ async fn run_failure_case(
         write_operations: failure_drills::FAILURE_DRILL_WRITE_OPERATIONS,
         request_attempts,
         request_errors,
+        unknown_outcome_replays,
         raw_write_latency_millis,
         recovery_millis,
         writes_preserved,
@@ -8222,6 +8286,11 @@ pub struct NodeLaunch {
     /// far side only by a `plurx-core` compiled with `cluster-validation`.
     #[serde(default)]
     pub emulate_pre_learner_heartbeat: bool,
+    /// Hold this process's local SQLite apply for this long from its start, so
+    /// its replica is still behind the cluster when its store opens. Zero, the
+    /// default, applies normally.
+    #[serde(default)]
+    pub hold_apply_at_start_ms: u64,
 }
 
 /// A voter launch with no emulation, which is what almost every call site
@@ -8241,6 +8310,7 @@ impl NodeLaunch {
             emulate_p3a_watermark_handler: false,
             role: ClusterRole::Voter,
             emulate_pre_learner_heartbeat: false,
+            hold_apply_at_start_ms: 0,
         }
     }
 
@@ -8546,11 +8616,24 @@ pub enum Request {
     /// own elections off and, if it leads, hand leadership to a caught-up
     /// survivor under the one bound. The process keeps serving afterwards.
     ShutdownHandoff,
+    /// One write to the write-load table; an error is an ordinary answer.
+    ProbeWrite {
+        writer: u64,
+        seq: i64,
+    },
+    /// Bound this voter's own database, so its storage refuses what grows it.
+    LimitDatabasePages {
+        pages: u32,
+    },
+    /// The committed entry this voter's storage refuses, if any.
+    HeldEntry,
     /// Start one writer on this voter that inserts `(writer, seq)` rows into
     /// `c2_handoff_load` back to back through the ordinary client write path,
     /// forwarding to the leader when this voter follows.
     StartWriteLoad {
         writer: u64,
+        /// Writes this voter keeps in flight.
+        lanes: u32,
     },
     /// Stop this voter's writer and report what it observed.
     StopWriteLoad,
@@ -8687,6 +8770,10 @@ impl Request {
     fn response_timeout(&self) -> Duration {
         match self {
             Self::SeedRecoveryImage { .. } => Duration::from_secs(900),
+            // Bootstrap builds the whole replicated schema. It takes about 4 s
+            // and has taken 11 s on a loaded host, so it is held to the start
+            // limit rather than to an ordinary request's.
+            Self::Bootstrap => START_TIMEOUT,
             Self::ForceCompaction { .. } => COMPACTION_RESPONSE_TIMEOUT,
             Self::WriteWithoutQuorum => WRITE_WITHOUT_QUORUM_RESPONSE_TIMEOUT,
             Self::ShutdownHandoff => SHUTDOWN_HANDOFF_RESPONSE_TIMEOUT,
@@ -8784,6 +8871,10 @@ pub enum Response {
         outcome: String,
         successor: Option<u64>,
         elapsed_ms: u64,
+    },
+    HeldEntry {
+        index: Option<u64>,
+        held_ms: u64,
     },
     /// What one writer saw: writes acknowledged, writes that returned an
     /// error (with the first error), and the slowest acknowledged write.
@@ -9631,6 +9722,7 @@ impl ClusterProcesses {
                 emulate_old_watermark_handler: old_handler_node == Some(node_id),
                 emulate_p3a_watermark_handler: p3a_handler_node == Some(node_id),
                 emulate_pre_learner_heartbeat: pre_learner_heartbeat_node == Some(node_id),
+                hold_apply_at_start_ms: 0,
                 ..NodeLaunch::voter(node_id, root.to_path_buf(), specs.clone())
             };
             nodes.push(Some(NodeProcess::spawn(executable, &launch)?));
@@ -10438,11 +10530,21 @@ pub async fn node(launch: NodeLaunch) -> Result<()> {
         let _ = ServerTlsConfig::server_config_self_signed(&launch.listen_addr).await;
         let admission =
             Arc::new(plurx_core::cluster::membership::StartupMembershipAdmission::default());
+        if launch.hold_apply_at_start_ms > 0 {
+            hiqlite::validation_pause_apply();
+        }
         let client =
             hiqlite::start_node_with_membership_admission(node_config(&launch)?, admission.clone())
                 .await
                 .context("start hiqlite voter")?;
         client.wait_until_healthy_db().await;
+        if launch.hold_apply_at_start_ms > 0 {
+            let hold = Duration::from_millis(launch.hold_apply_at_start_ms);
+            tokio::spawn(async move {
+                tokio::time::sleep(hold).await;
+                hiqlite::validation_resume_apply();
+            });
+        }
         // The original membership phase starts after vendor catch-up and is
         // retained by this same local client. Never replace it on a request.
         admission.install_startup_deadline(TokioInstant::now() + startup_timeout)?;
@@ -10827,6 +10929,7 @@ async fn handle_request(
                 instance_id: INSTANCE_ID,
                 name: &name,
                 node_id: Some(&node_id),
+                present_nodes: false,
             };
             let gdm = String::from_utf8(plurx_compat_plex::gdm::response_for(
                 &advertisement,
@@ -11567,8 +11670,8 @@ async fn handle_request(
             membership_ref(membership)?.trigger_local_election().await?;
             Ok(Response::Ok)
         }
-        Request::StartWriteLoad { writer } => {
-            write_load::start(client.clone(), writer).await?;
+        Request::StartWriteLoad { writer, lanes } => {
+            write_load::start(client.clone(), writer, lanes).await?;
             Ok(Response::Ok)
         }
         Request::StopWriteLoad => {
@@ -11583,6 +11686,25 @@ async fn handle_request(
         Request::CountWriteLoad { writer } => Ok(Response::Count {
             count: write_load::count(client, writer).await?,
         }),
+        Request::ProbeWrite { writer, seq } => {
+            Ok(match write_load::probe(client, writer, seq).await {
+                Ok(()) => Response::Ok,
+                Err(_) => Response::Flag { value: false },
+            })
+        }
+        Request::LimitDatabasePages { pages } => {
+            client.validation_limit_local_db_pages(pages).await?;
+            Ok(Response::Ok)
+        }
+        Request::HeldEntry => {
+            let held = *client.local_db_held_entry()?.borrow();
+            Ok(Response::HeldEntry {
+                index: held.map(|held| held.index),
+                held_ms: held.map_or(0, |held| {
+                    u64::try_from(held.since.elapsed().as_millis()).unwrap_or(u64::MAX)
+                }),
+            })
+        }
         Request::ShutdownHandoff => {
             let started = Instant::now();
             let outcome = membership_ref(membership)?.handoff_for_shutdown().await;
@@ -12622,7 +12744,10 @@ async fn membership_manager_with_identity_artwork_url(
             api_address: local.api.clone(),
         },
         "https://shared-join-lb.invalid".to_owned(),
-        artwork_http,
+        plurx_core::cluster::membership::NodeHttpOrigins {
+            artwork: artwork_http,
+            client: None,
+        },
         JoinSecrets {
             raft: RAFT_SECRET.to_owned(),
             api: API_SECRET.to_owned(),

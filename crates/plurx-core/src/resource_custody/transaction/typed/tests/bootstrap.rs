@@ -137,7 +137,7 @@ pub(in crate::resource_custody) struct FrozenSourceFixture {
     pub(in crate::resource_custody) full: FrozenScratchV3,
 }
 
-fn apply_event(
+pub(super) fn apply_event(
     f: &mut Fixture,
     fold: BootstrapFold,
     handle: &ObligationHandle,
@@ -191,14 +191,19 @@ fn observed_directory(
 }
 
 pub(in crate::resource_custody) fn frozen_source_fixture() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(false)
+    frozen_source_fixture_for_schema(false, false)
+}
+
+/// The same source with one published segment, so its output can be read.
+pub(in crate::resource_custody) fn frozen_source_fixture_with_segment() -> FrozenSourceFixture {
+    frozen_source_fixture_for_schema(false, true)
 }
 
 pub(in crate::resource_custody) fn frozen_source_fixture_v6() -> FrozenSourceFixture {
-    frozen_source_fixture_for_schema(true)
+    frozen_source_fixture_for_schema(true, false)
 }
 
-fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
+fn frozen_source_fixture_for_schema(v6: bool, segment: bool) -> FrozenSourceFixture {
     let mut f = bootstrap();
     if v6 {
         super::install_empty_v6_fixture(&mut f.storage);
@@ -206,11 +211,14 @@ fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
     let Command::PrepareTyped { batch, .. } = &mut f.command.command else {
         unreachable!()
     };
-    let v2::MemberPlan::ScratchAssetsV3 { slot, plan } =
+    let v2::MemberPlan::ScratchAssetsV3 { slot, mut plan } =
         batch.obligations[0].manifest.members[2].clone()
     else {
         unreachable!()
     };
+    if segment {
+        plan.limits.reader_leases = 1;
+    }
     let member = slot.member_id;
     let slot = v2::MemberSlot {
         member_id: member,
@@ -384,6 +392,62 @@ fn frozen_source_fixture_for_schema(v6: bool) -> FrozenSourceFixture {
             },
         },
     );
+    if segment {
+        let publish = id();
+        let observe = id();
+        fold = apply_event(
+            &mut f,
+            fold,
+            &handle,
+            member,
+            &plan,
+            publish.uuid(),
+            AssetEventV3::OutputV2 {
+                event: AssetEventV1::ArmIo {
+                    io_id: publish,
+                    operation: AssetIoV1::PublishNew {
+                        slot_id: FileSlotId(publish),
+                        output: OutputKey::Segment { index: 1 },
+                        logical_end: 4096,
+                        payload_capacity: 4096,
+                        copy_id: id(),
+                    },
+                },
+            },
+        );
+        let mut native_object = fold.state().asset.directory.unwrap().native_object;
+        native_object.file_type = v2::FileType::Regular;
+        fold = apply_event(
+            &mut f,
+            fold,
+            &handle,
+            member,
+            &plan,
+            observe.uuid(),
+            AssetEventV3::OutputV2 {
+                event: AssetEventV1::ObserveIo {
+                    io_id: publish,
+                    native_join_operation_id: id(),
+                    outcome: NativeOutcomeV1::Completed,
+                    observation: AssetObservationV1::File {
+                        observed: FileObservedV1 {
+                            file_id: observe,
+                            slot_id: FileSlotId(publish),
+                            creation_io_id: publish,
+                            native_object,
+                            temporary: false,
+                            published: Some(OutputKey::Segment { index: 1 }),
+                            logical_len: 4096,
+                            reported_allocated_bytes: v2::NativeValue::Known { value: 4096 },
+                            charged_bytes: plan.limits.storage_for(4096).unwrap(),
+                            held_copy_ids: vec![],
+                        },
+                        content_binding: Some("segment".into()),
+                    },
+                },
+            },
+        );
+    }
     let fence = Uuid::new_v4();
     fold = apply_event(
         &mut f,
@@ -748,4 +812,55 @@ fn scratch_v3_old_decoder_rejects_new_results_without_sql_schema_change() {
     assert_eq!(catalog_after, catalog_before);
 
     snapshot(&f.storage.connection, &f.storage.witness).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn journal_keeps_unknown_peak_without_an_exact_rolling_copy_extinction() {
+    use crate::adaptive_resources::MemoryClaim;
+
+    let mut f = bootstrap();
+    let Command::PrepareTyped { batch, trial, .. } = &mut f.command.command else {
+        unreachable!();
+    };
+    batch.trial = false;
+    *trial = None;
+    batch.obligations[0].memory_claim = MemoryClaim::UnknownProducerPeak;
+    let incoming = [(MemoryClaim::default(), vector(1))];
+    let (handle, member, plan) = arm(&mut f);
+    let owner = f.owner;
+    let assert_producer_conflict = |storage: &mut storage::Storage| {
+        let live = LiveOwner {
+            id: owner,
+            extinct_copies: &storage.live_extinct_copies.clone(),
+            ended: &storage.ended_obligations,
+        };
+        let tx = storage.connection.transaction().unwrap();
+        let result = check_memory_claim_combination(&tx, live, incoming);
+        assert_eq!(result.unwrap_err().kind, ErrorKind::ProducerBusy);
+    };
+    assert_producer_conflict(&mut f.storage);
+
+    // Even at the tail, a marker-looking result from another graph
+    // vocabulary cannot change the effective producer occupancy.
+    let command = root_arm(&f, &handle, member, &plan);
+    execute(&mut f.storage, &command, f.owner).unwrap();
+    let mut result: DiskResult = codec::decode(&result_json(&f, command.id)).unwrap();
+    let DiskResult::AssetChangedV3(record) = &mut result else {
+        unreachable!();
+    };
+    record.change.event = AssetEventV3::RollingCopyReadersExtinctV1 {
+        owner_id: v2::Id::new(f.owner).unwrap(),
+        witness_owner_id: id(),
+        closing_owner_id: id(),
+        pending_read_id: id(),
+    };
+    f.storage
+        .connection
+        .execute(
+            "UPDATE operations SET result_json=?2 WHERE operation_id=?1",
+            params![command.id.as_bytes(), codec::encode(&result).unwrap()],
+        )
+        .unwrap();
+    assert_producer_conflict(&mut f.storage);
 }

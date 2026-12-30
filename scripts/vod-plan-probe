@@ -56,6 +56,7 @@ def _load_gop_census():
     loader = importlib.machinery.SourceFileLoader("gopcensus", path)
     spec = importlib.util.spec_from_loader("gopcensus", loader)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module.__name__] = module
     loader.exec_module(module)
     return module
 

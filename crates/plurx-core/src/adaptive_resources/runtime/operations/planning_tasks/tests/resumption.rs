@@ -71,7 +71,7 @@ pub(super) async fn finish_metadata(
 #[tokio::test]
 async fn actual_enrichment_waiter_deadline_resumes_same_queued_operation_after_four_root_observations(
 ) {
-    let root = tempfile::tempdir().expect("durable native fixture");
+    let root = crate::test_tempdir().expect("durable native fixture");
     let (runtime, mut owner, selection, native_deadline) =
         super::joined::actual_owner(root.path()).await;
     owner

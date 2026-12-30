@@ -276,6 +276,20 @@ test('versioned family accepts primary-only startup and only additive verified u
  assert.equal(context.continuousQualityFamilyUpdate(first,replaced),false);
  assert.equal(context.continuousQualityFamilyUpdate(first,{...next,family_revision:1}),false);
 });
+test('an explicit muxed request skips the continuous HLS family',async()=>{
+ const requests=[],scope=vm.createContext({window:{Hls:{}},Hls:{isSupported:()=>true},
+  playbackControlSelection:()=>({quality:{mode:'manual',height:1080}}),
+  api:async url=>{requests.push(url);return {version:1,candidates:[],pairs:[]};}});
+ vm.runInContext(fs.readFileSync('crates/plurxd/src/web/player/continuous-quality.js','utf8'),scope);
+ const body={transport:'hlsjs',height:1080,split_audio:false,caps:{transports:['hls-split-av-v1']}};
+ const owner=new AbortController(),player={};
+ assert.equal(await scope.openContinuousQualitySession(1,body,player,owner.signal),null);
+ assert.deepEqual(requests,[]);
+ const recovering={sessionId:'previous',continuousQualityBootstrap:{}};
+ assert.equal(await scope.openContinuousQualitySession(1,body,recovering,owner.signal,'previous'),null);
+ assert.deepEqual(requests,[]);
+});
+
 test('primary-only continuous bootstrap retains work until its owner aborts or a terminal refusal',async()=>{
  for(const outcome of ['ready','abort','terminal']){
   const {companion,...family}=startupFamily(),session=uuid(71),owner=new AbortController(),released=[],gets=[],waits=[];

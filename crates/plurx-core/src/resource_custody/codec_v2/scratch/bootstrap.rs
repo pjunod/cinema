@@ -72,6 +72,12 @@ pub(crate) struct BootstrapBoundsV1 {
     pub child_directory_reserve_bytes: u64,
     pub parent_entry_reserve_bytes: u64,
 }
+/// The operation whose outcome the journal lacks.
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::resource_custody) enum PendingIo {
+    Directory(Id, BootstrapIoV1),
+    Output(Id, AssetIoV1),
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BootstrapPhase {
@@ -242,6 +248,12 @@ pub(crate) enum AssetEventV3 {
         native_join_operation_id: Id,
         result: BootstrapResultV1,
     },
+    RollingCopyReadersExtinctV1 {
+        owner_id: Id,
+        witness_owner_id: Id,
+        closing_owner_id: Id,
+        pending_read_id: Id,
+    },
     OutputV2 {
         event: AssetEventV1,
     },
@@ -270,6 +282,40 @@ impl ScratchPlanV3 {
             directory_mode: None,
         }
     }
+}
+
+pub(in crate::resource_custody) fn rolling_copy_scratch(
+    manifest: &crate::resource_custody::codec_v2::Manifest,
+) -> Option<(Id, &ScratchPlanV3)> {
+    use crate::resource_custody::codec_v2::{MemberPlan, VodActor};
+    let [_, _, _, _, _] = manifest.members.as_slice() else {
+        return None;
+    };
+    let (slot, plan) = manifest.members.iter().find_map(|member| match member {
+        MemberPlan::ScratchAssetsV3 { slot, plan }
+            if plan.outputs.naming == OutputNamingV1::CopyRollingV1 =>
+        {
+            Some((slot, plan))
+        }
+        _ => None,
+    })?;
+    let copy = manifest.members.iter().any(|member| {
+        matches!(member,
+            MemberPlan::VodOutputTaskV1 { slot: task_slot, task }
+            if task.actor == VodActor::RollingCopyV1
+                && task.asset_id == plan.asset_id
+                && task_slot.depends_on.contains(&slot.member_id)
+        )
+    });
+    if !copy
+        || slot.owned_by.is_some()
+        || !slot.depends_on.is_empty()
+        || slot.protected_paths.as_slice() != [plan.bootstrap().protected_child_path.as_str()]
+        || plan.filesystem_domain.daemon_owner_id != manifest.owner_id
+    {
+        return None;
+    }
+    Some((slot.member_id, plan))
 }
 
 pub(crate) fn validate_plan(plan: &ScratchPlanV3) -> Result<(), CustodyError> {

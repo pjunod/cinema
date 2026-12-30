@@ -14,7 +14,7 @@ function detail(ref=reference,locator="L".repeat(236)){return {file_base:`/api/v
 test("same numeric source file cannot collide with local playback resources or source keys",()=>{
   const h=harness(),local=h.localPlaybackFileContext(7),shared=h.sharedPlaybackFileContextFromDetail(reference,detail());
   assert.equal(h.playbackFileUrl(local,"decision"),"/api/v1/files/7/decision");
-  for(const suffix of ["decision","hls/sessions","direct","stream.mp4","subs/0.vtt","subs/0/overlay.json","chapters/0/thumb"]){
+  for(const suffix of ["decision","hls/sessions","direct","stream.mp4","subs/0.vtt","subs/0/overlay.json","chapters/0/thumb","scrub-previews","scrub-previews/00112233aabbccdd/28"]){
     const url=h.playbackFileUrl(shared,suffix);
     assert.equal(url,detail().file_base+"/"+suffix);
     assert.ok(!url.startsWith("/api/v1/files/7/"));
@@ -43,7 +43,7 @@ test("contexts copy source authority and retain exact unsafe-for-Number source I
 });
 test("file suffixes and query keys stay closed and typed",()=>{
   const h=harness(),c=h.sharedPlaybackFileContextFromDetail(reference,detail());
-  for(const suffix of ["../direct","direct?url=x","/direct","subs/-1","subs/01","chapters/1000000/thumb","download","content","subs/0/overlay/../objects/x.png"])
+  for(const suffix of ["../direct","direct?url=x","/direct","subs/-1","subs/01","chapters/1000000/thumb","download","content","scrub-previews/","scrub-previews/28","scrub-previews/00112233aabbccdd/01","scrub-previews/00112233aabbccdd/4096","scrub-previews/../0/1","subs/0/overlay/../objects/x.png"])
     assert.throws(()=>h.playbackFileUrl(c,suffix));
   for(const query of [{url:"https://upstream"},{token:"secret"},{session:reference.import_id},{start:Infinity},{audio:1.1},{audio_offset_ms:15001},{vcodec:"hevc&token=x"},{force:"unknown"}])
     assert.throws(()=>h.playbackFileUrl(c,"stream.mp4",query));
@@ -162,7 +162,7 @@ test("shipped preplay choices and every file resource caller retain A/B collisio
   assert.equal(h.requests[1].url,detail().file_base.slice(7)+"/hls/sessions");
   h.attach(shared);
   assert.equal(h.subtitle(0),detail().file_base+"/subs/0");
-  assert.equal(h.thumb({id:"7",fileContext:shared,mtime:123},0),detail().file_base+"/chapters/0/thumb?v=123");
+  assert.equal(h.thumb({id:"7",fileContext:shared,mtime:123},0),detail().file_base+"/chapters/0/thumb");
   const progressive=h.remux(shared,0,4);
   assert.ok(progressive.startsWith(detail().file_base+"/stream.mp4?"));
   assert.match(progressive,/start=4\.0/);assert.match(progressive,/stream=/);
@@ -185,7 +185,6 @@ test("shared progress and continuation cannot reach local item routes before adm
 test("file route census allows only explicit local administration and reader exceptions",async()=>{
   const exceptions={
     "pages/reader.js":["`/files/${routeFileId}/publication`"],
-    "pages/analysis.js":["`/files/${row.file_id}/analysis`"],
     "detail/track-facts.js":["`/files/${fileId}/analysis`","`/files/${id}/preparation`"],
     // Caption generation is a Local-only administrative job, never a shared Source action.
     "detail/preplay-selection.js":["`/files/${encodeURIComponent(fileId)}/subtitles/transcribe`","`/files/${fileId}/subtitles/search?language=${encodeURIComponent(language)}`","`/files/${fileId}/subtitles/download`","`/api/v1/files/${exactWireId(file)}/content`","`/files/${id}/dv-conversion`"],
@@ -277,7 +276,7 @@ test("shipped remux and session-start callers preserve legitimate full engine ca
   const remote=new URL(h.remux(shared,1,2),"http://cinema.invalid");
   assert.ok(remote.pathname.startsWith(detail().file_base+"/stream.mp4"));
   for(const [key,value]of original)assert.equal(remote.searchParams.get(key),value,key);
-  const extra={achannels:6,capver:"2",hdrtypes:"1,2",dvdecoders:"decoder-1",dvraw:"5,8",dvstatus:"proven"};
+  const extra={achannels:6,capver:"2",hdrtypes:"1,2",dvdecoders:"decoder-1",dvraw:"5,8",dvlevels:"32:256,256:64|t;512:256",dvstatus:"proven"};
   assert.ok(h.url(shared,"decision",extra).includes("achannels=6"));
   assert.throws(()=>h.url(shared,"stream.mp4",extra));
   assert.throws(()=>h.url(shared,"decision",{achannels:17}));
@@ -522,6 +521,7 @@ test("unified subtitle work uses exact local file paths without a playback sessi
   for(const [suffix,query,wire] of [
     ["ai-subtitles",{target:"en",audio_index:0},"target=en&audio_index=0"],
     ["subtitles/search",{language:"pt-BR"},"language=pt-BR"],
+    ["subtitles/2/timing",{track_id:"provider:71",sync_audio_index:1,original_dialogue:true},"track_id=provider%3A71&sync_audio_index=1&original_dialogue=true"],
     ["subtitles/2/timing",{track_id},`track_id=${track_id}`],
     ["subtitles/2",{track_id},`track_id=${track_id}`],
     ["subs/stored.vtt",{track_id},`track_id=${track_id}`],
@@ -532,6 +532,11 @@ test("unified subtitle work uses exact local file paths without a playback sessi
   }
   assert.throws(()=>h.playbackFileUrl(local,"ai-subtitles",{target:"en&token=other"}));
   assert.throws(()=>h.playbackFileUrl(local,"subtitles/2/timing",{track_id:"different-track"}));
+  const sync={track_id:"provider:71",sync_audio_index:1,original_dialogue:true};
+  for(const change of [{track_id},{sync_audio_index:-1},{original_dialogue:false},{extra:1}]){
+    assert.throws(()=>h.playbackFileUrl(local,"subtitles/2/timing",{...sync,...change}));
+  }
+  assert.throws(()=>h.playbackFileUrl(local,"subtitles/2",sync));
   assert.throws(()=>h.playbackFileUrl(local,"subs/stored.vtt"));
   assert.throws(()=>h.playbackFileUrl(local,"subs/stored.vtt",{track_id:"different-track"}));
 });

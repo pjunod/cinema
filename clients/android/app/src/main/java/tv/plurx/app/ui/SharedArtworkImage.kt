@@ -17,9 +17,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import tv.plurx.app.data.Session
 import tv.plurx.app.data.SharedArtworkBitmap
+import tv.plurx.app.data.SharedArtworkBudget
 import tv.plurx.app.data.SharedArtworkSubject
 import java.util.concurrent.atomic.AtomicReference
 
@@ -51,8 +56,20 @@ private class SharedArtworkPainter(private val storage: SharedArtworkBitmap, pri
     override fun applyAlpha(alpha: Float): Boolean { paint.alpha = (alpha.coerceIn(0f, 1f) * 255).toInt(); return true }
 }
 
+/**
+ * A page of posters asks for more at once than [SharedArtworkBudget] admits,
+ * and what it does not admit fails for good. These take turns instead: as many
+ * reads as the budget holds, and one decode, whose workspace is nearly half of it.
+ */
+private val artworkReads = Semaphore(4)
+private val artworkDecode = Mutex()
+
+/** [waits] for a turn where many are on screen; without it a picture the budget has no room for is not drawn. */
 @Composable
-internal fun SharedArtworkImage(subject: SharedArtworkSubject?, backdrop: Boolean = false, modifier: Modifier = Modifier) {
+internal fun SharedArtworkImage(
+    subject: SharedArtworkSubject?, backdrop: Boolean = false, modifier: Modifier = Modifier,
+    contentScale: ContentScale = if (backdrop) ContentScale.Fit else ContentScale.Crop, waits: Boolean = false,
+) {
     val descriptor = remember(subject, backdrop) { runCatching { subject?.descriptor(backdrop) }.getOrNull() }
     val identity = listOfNotNull(subject?.key, descriptor?.url, descriptor?.posterRevision).joinToString("|")
     var painter by remember(identity) { mutableStateOf<Painter?>(null) }
@@ -73,14 +90,16 @@ internal fun SharedArtworkImage(subject: SharedArtworkSubject?, backdrop: Boolea
         try {
             val cacheKey = subject.posterCacheKey(descriptor)
             val cached = cacheKey?.let { SharedPosterCache.bitmaps.get(it) }
-            val (bitmap, verifiedKey) = if (cached != null) Pair(cached, null) else withContext(Dispatchers.IO) {
+            suspend fun load() = withContext(Dispatchers.IO) {
                 subject.read(descriptor).use { payload ->
                     currentCoroutineContext().ensureActive(); subject.requireCurrent()
-                    payload.thumbnail(if (backdrop) 780 else 300).also {
-                        pending.set(it); currentCoroutineContext().ensureActive(); subject.requireCurrent()
-                    } to payload.cacheKey
+                    fun decode() = payload.thumbnail(if (backdrop) 780 else 300).also { pending.set(it) }
+                    val decoded = if (waits) artworkDecode.withLock { decode() } else decode()
+                    currentCoroutineContext().ensureActive(); subject.requireCurrent()
+                    decoded to payload.cacheKey
                 }
             }
+            val (bitmap, verifiedKey) = if (cached != null) Pair(cached, null) else if (waits) artworkReads.withPermit { load() } else load()
             currentCoroutineContext().ensureActive(); subject.requireCurrent()
             painter = SharedArtworkPainter(bitmap, subject)
             pending.set(null)
@@ -97,6 +116,6 @@ internal fun SharedArtworkImage(subject: SharedArtworkSubject?, backdrop: Boolea
         }
     }
     val image = painter
-    if (image != null) Image(painter = image, contentDescription = null, modifier = modifier, contentScale = if (backdrop) ContentScale.Fit else ContentScale.Crop)
+    if (image != null) Image(painter = image, contentDescription = null, modifier = modifier, contentScale = contentScale)
     else Text("", modifier = modifier)
 }

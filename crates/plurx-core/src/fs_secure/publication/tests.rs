@@ -57,7 +57,7 @@ fn native_publication_write_retries_are_bounded_and_partial_errors_are_not_succe
 
 #[test]
 fn held_publication_with_missing_parent_descriptor_never_falls_back_to_a_path() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let directory = open_directory_nofollow_blocking(root.path()).unwrap();
     let request =
         PublicationRequest::for_operation(INIT_NAME, b"payload".to_vec(), uuid::Uuid::new_v4())
@@ -75,7 +75,7 @@ fn held_publication_with_missing_parent_descriptor_never_falls_back_to_a_path() 
 
 #[test]
 fn native_publication_preserves_the_original_payload_allocation() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let mut payload = Vec::with_capacity(4096);
     payload.extend_from_slice(b"payload");
     let pointer = payload.as_ptr();
@@ -92,7 +92,7 @@ fn native_publication_preserves_the_original_payload_allocation() {
 
 #[test]
 fn completed_payload_releases_only_after_the_held_directory_returns() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let directory = open_directory_nofollow_blocking(root.path()).unwrap();
     let original_directory_fd = directory.as_raw_fd();
     let mut payload = Vec::with_capacity(4096);
@@ -123,7 +123,7 @@ fn completed_payload_releases_only_after_the_held_directory_returns() {
 #[test]
 fn failed_or_unknown_file_close_keeps_directory_and_payload_unreleasable() {
     for close_state in [FileCloseState::Failed(libc::EIO), FileCloseState::Unknown] {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_tempdir().unwrap();
         let directory = open_directory_nofollow_blocking(root.path()).unwrap();
         let request =
             PublicationRequest::for_operation(INIT_NAME, b"payload".to_vec(), uuid::Uuid::new_v4())
@@ -145,7 +145,7 @@ fn failed_or_unknown_file_close_keeps_directory_and_payload_unreleasable() {
 
 #[test]
 fn failed_publication_attempt_cannot_write_again() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     std::fs::write(root.path().join(INIT_NAME), b"existing").unwrap();
     let mut native =
         PublicationIo::new(root.path().to_owned(), INIT_NAME, b"replacement".to_vec()).unwrap();
@@ -171,7 +171,7 @@ fn failed_publication_attempt_cannot_write_again() {
 
 #[test]
 fn failed_acquisition_cannot_start_publication() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let directory = open_directory_nofollow_blocking(root.path()).unwrap();
     let request =
         PublicationRequest::for_operation(INIT_NAME, b"payload".to_vec(), uuid::Uuid::new_v4())

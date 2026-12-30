@@ -348,7 +348,7 @@ def runtime_contract(args, runtime):
         provider = runtime.get('compose_service')
         if not isinstance(provider, dict) or provider.get('build', {}).get('context') != str(ROOT):
             raise ValueError('Docker provider must build the current source checkout')
-        if provider.get('build', {}).get('dockerfile') != 'Dockerfile.pi':
+        if provider.get('build', {}).get('dockerfile') != 'docker/Dockerfile.pi':
             raise ValueError('Docker provider must select the managed Pi Dockerfile')
         docker_files(args, runtime)
 
@@ -417,7 +417,7 @@ def prepare_compose_runtime(existing_profile=None):
         service = value.get('compose_service') if isinstance(value, dict) else None
         if not isinstance(value, dict) or value.get('schema') != 1 or not isinstance(service, dict):
             raise ValueError('Pi runtime provider omitted its versioned Compose service')
-        if service.get('build', {}).get('context') != str(ROOT) or service.get('build', {}).get('dockerfile') != 'Dockerfile.pi':
+        if service.get('build', {}).get('context') != str(ROOT) or service.get('build', {}).get('dockerfile') != 'docker/Dockerfile.pi':
             raise ValueError('Pi runtime provider must build the current Pi checkout')
         if set(service) - {'image', 'build', 'devices', 'group_add', 'environment'}:
             raise ValueError('Pi runtime provider returned unsupported Compose settings')
@@ -516,10 +516,12 @@ def begin_transaction(args, previous, action='install'):
     value = {'owner': OWNER, 'uid': os.getuid(), 'checkout': str(ROOT), 'id': identity,
              'role': args.role, 'runtime': args.server_runtime, 'action': action,
              'phase': 'prepared', 'previous': previous, 'snapshots': {}, 'browser_paths': [],
-             'old_running': False, 'old_image': None, 'old_containers_running': {}, 'old_enabled': False}
+             'old_running': False, 'old_image': None, 'old_containers': {}, 'old_containers_running': {}, 'old_enabled': False}
     if previous and args.role != 'cinema':
         if args.server_runtime == 'docker':
             value['old_image'] = run(['docker', 'inspect', '--format', '{{.Image}}', 'plurxd'], root=True, capture=True).strip()
+            value['old_containers'] = {name: run(['docker', 'inspect', '--format', '{{.Id}}', name], root=True, capture=True).strip()
+                                       for name in ('plurxd', 'plurx-discovery')}
             value['old_containers_running'] = {name: run(['docker', 'inspect', '--format', '{{.State.Running}}', name], root=True, capture=True).strip() == 'true'
                                               for name in ('plurxd', 'plurx-discovery')}
             value['old_running'] = value['old_containers_running']['plurxd']
@@ -590,6 +592,28 @@ def cleanup_obsolete_browser(value):
             run(['rm', '-rf', directory], root=True)
 
 
+def replaced_containers(value):
+    """The containers this deployment changed, and so the ones to undo.
+
+    A failed build, or a cluster that cannot spare this server yet, ends the
+    deployment before anything is replaced. Stopping the server then would take
+    down a healthy voter to undo nothing.
+    """
+    names = ('plurxd', 'plurx-discovery')
+    if not value.get('old_containers'):
+        return names  # nothing was running, or an older pi-setup wrote the journal
+    changed = []
+    for name in names:
+        try:
+            current = run(['docker', 'inspect', '--format', '{{.Id}} {{.State.Running}}', name], root=True, capture=True).split()
+        except subprocess.CalledProcessError:
+            current = []
+        if current != [value['old_containers'][name], 'true' if value['old_containers_running'][name] else 'false']:
+            changed.append(name)
+    # Discovery follows the server, so a changed server takes both back.
+    return names if 'plurxd' in changed else tuple(changed)
+
+
 def recover_transaction(value):
     if value['phase'] in ('committed', 'rolled-back'):
         if value['phase'] == 'committed':
@@ -605,6 +629,11 @@ def recover_transaction(value):
     previous = value['previous']
     deployed = value['phase'] == 'deployment'
     server = value['role'] != 'cinema'
+    only = []
+    if deployed and server and value['runtime'] == 'docker' and previous:
+        undo = replaced_containers(value)
+        server = bool(undo)  # with none replaced, only the files need restoring
+        only = [] if 'plurxd' in undo else list(undo)
     # Stop the replacement BEFORE restoring its executable; start on an active unit is a no-op.
     if deployed and server:
         if value['runtime'] == 'native':
@@ -613,7 +642,7 @@ def recover_transaction(value):
                 if previous is None:
                     run(['systemctl', 'disable', 'plurxd'], root=True)
         elif (ROOT / 'deploy/docker-compose.override.yml').exists():
-            run(['docker', 'compose', 'down' if previous is None else 'stop'], root=True, cwd=ROOT / 'deploy')
+            run(['docker', 'compose', 'down' if previous is None else 'stop', *only], root=True, cwd=ROOT / 'deploy')
     for filename, snapshot in value['snapshots'].items():
         path = Path(filename)
         if snapshot['present']:
@@ -648,7 +677,8 @@ def recover_transaction(value):
                 period = run(['python3', ROOT / 'scripts/validate-docker-startup-budget', '--emit-start-period'], root=True, capture=True, env=environment).strip()
                 environment['PLURX_HEALTH_START_PERIOD'] = period
                 run(['python3', ROOT / 'scripts/validate-docker-startup-budget'], root=True, env=environment)
-                run(['docker', 'compose', 'up', '-d', '--no-build', '--pull', 'never'], root=True, cwd=ROOT / 'deploy', env=environment)
+                run(['docker', 'compose', 'up', '-d', '--no-build', '--pull', 'never', *(['--no-deps', *only] if only else [])],
+                    root=True, cwd=ROOT / 'deploy', env=environment)
                 if value['old_running']:
                     contract = load_script('validate-docker-startup-budget', 'scripts')
                     wait_ready('http://127.0.0.1:32400', float(contract.parse_duration(period, 'rollback health grace')))
@@ -732,7 +762,7 @@ def install(args, previous):
         elif server:
             binary = args.binary or (Path(runtime['server_binary']) if runtime.get('server_binary') else None)
             if binary is None:
-                run(['cargo', 'build', '--locked', '--release', '-j', '4', '-p', 'plurxd'])
+                run(['cargo', 'build', '--locked', '--release', '-j', '4', '-p', 'plurxd', '--features', 'cluster'])
                 binary = ROOT / 'target/release/plurxd'
             run([binary, '--version'], capture=True)
             if not args.data_dir.exists():

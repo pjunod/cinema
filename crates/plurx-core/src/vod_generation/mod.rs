@@ -48,7 +48,12 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 mod bounded;
 pub mod conversion;
+pub(crate) mod indexed_avc;
 pub use bounded::GenerationMemoryLimits;
+pub mod memory_bound;
+pub mod parser_input;
+pub use memory_bound::{MemoryPartition, OrdinaryGenerationMemoryBound};
+pub use parser_input::{copy_parser_input_bytes, encoded_parser_input_bytes};
 pub mod identity;
 
 /// Stable non-secret correlation for bearer session capabilities.
@@ -90,15 +95,6 @@ const READ_CHUNK: usize = 256 * 1024;
 // and retain at least one fully proven row. This is a supported bound, not
 // a claim that every demuxer recovers within it; longer damage refuses.
 const FITTED_MAX_PREROLL_FRAGMENTS: usize = LANDING_WINDOW - 1;
-
-/// Mirror of the copy segmenter’s `MEMORY_WARN_BYTES`, with the landing buffer
-/// counted in: before the landing resolves nothing can be published, so the
-/// buffered fragments are held memory exactly as pending segments are. The
-/// landing itself is bounded — [`LANDING_WINDOW`] fragments decide it, and an
-/// ambiguous one reads further only while it holds less than the policy's
-/// segment byte ceiling — so a generation that trips this is one whose plan
-/// has stopped cutting, not one that is still finding its feet.
-const MEMORY_WARN_BYTES: usize = 160 * 1024 * 1024;
 
 /// Why a generation could not serve its plan. Every variant is a typed
 /// producer failure the serving layer reports; none of them is a fallback.
@@ -144,6 +140,15 @@ pub enum Failure {
     /// as unserved by this process, so a reopened session plans from its
     /// next index.
     SealedInit(String),
+    /// An ordinary generation's producer emitted more than its own recipe
+    /// permits into one memory partition
+    /// ([`OrdinaryGenerationMemoryBound`]). Refused before the bytes are
+    /// held, rather than growing past the bound.
+    MemoryBound {
+        partition: MemoryPartition,
+        held: usize,
+        bound: usize,
+    },
 }
 
 /// How a generation ended.
@@ -170,6 +175,110 @@ pub type LandingClock = Box<
 >;
 
 pub use crate::segplan::LandingTime;
+
+/// Reads the source's HDR10+ payloads for film seconds `[start, start +
+/// duration)`: every picture presenting there, each with its ST 2094-40
+/// message or none (`crate::transcode::vod_hdr10plus`).
+pub type Hdr10PlusSpans = std::sync::Arc<
+    dyn Fn(
+            f64,
+            f64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<crate::fmp4::Hdr10PlusTimeline, String>>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
+
+/// What an encoded generation needs to carry its source's HDR10+ metadata.
+pub struct Hdr10PlusCarriage {
+    pub spans: Hdr10PlusSpans,
+    pub grid: crate::transcode::VodFrameGrid,
+    /// Film seconds the title runs for; no span is read past it.
+    pub film_seconds: f64,
+    /// Shared with whoever reports the session, so Playback info can say
+    /// whether the metadata reached the encoded pictures.
+    pub report: std::sync::Arc<Hdr10PlusReport>,
+}
+
+/// Encoded pictures written so far, across a rendition's generations.
+#[derive(Debug, Default)]
+pub struct Hdr10PlusReport {
+    /// Pictures that carry their source picture's ST 2094-40 message.
+    pub carried: std::sync::atomic::AtomicU64,
+    /// Pictures whose source picture carried none.
+    pub uncovered: std::sync::atomic::AtomicU64,
+}
+
+/// One generation's progress through the source's HDR10+ timeline.
+struct Hdr10PlusState {
+    carriage: Hdr10PlusCarriage,
+    /// Film ticks the generation's trim starts at.
+    first_ticks: u64,
+    timeline: crate::fmp4::Hdr10PlusTimeline,
+    /// Film seconds read so far, from the generation's start.
+    covered: f64,
+    next: Option<tokio::task::JoinHandle<Result<crate::fmp4::Hdr10PlusTimeline, String>>>,
+}
+
+impl Hdr10PlusState {
+    fn new(carriage: Hdr10PlusCarriage, first_ticks: u64) -> Self {
+        let covered = first_ticks as f64 / f64::from(carriage.grid.numerator);
+        let mut state = Self {
+            carriage,
+            first_ticks,
+            timeline: crate::fmp4::Hdr10PlusTimeline::default(),
+            covered,
+            next: None,
+        };
+        // Overlap the first read with the encoder's start-up.
+        state.prefetch();
+        state
+    }
+
+    fn prefetch(&mut self) {
+        if self.next.is_none() && self.covered < self.carriage.film_seconds {
+            let spans = std::sync::Arc::clone(&self.carriage.spans);
+            let start = self.covered;
+            self.next = Some(tokio::spawn(async move {
+                spans(
+                    start,
+                    crate::transcode::vod_hdr10plus::HDR10PLUS_SPAN_SECONDS,
+                )
+                .await
+            }));
+        }
+    }
+
+    /// Read spans until film second `until` is covered (or the title ends).
+    async fn cover(&mut self, until: f64) -> Result<(), String> {
+        while self.covered < until && self.covered < self.carriage.film_seconds {
+            self.prefetch();
+            let span = self
+                .next
+                .take()
+                .expect("a span is in flight while coverage is short")
+                .await
+                .map_err(|error| format!("the HDR10+ source read stopped: {error}"))??;
+            self.timeline
+                .extend(span)
+                .map_err(|error| error.to_string())?;
+            self.covered += crate::transcode::vod_hdr10plus::HDR10PLUS_SPAN_SECONDS;
+        }
+        self.prefetch();
+        Ok(())
+    }
+}
+
+impl Drop for Hdr10PlusState {
+    fn drop(&mut self) {
+        if let Some(next) = self.next.take() {
+            next.abort();
+        }
+    }
+}
 
 /// Why the landing time did not place an ambiguous landing.
 #[derive(Debug, Clone)]
@@ -216,6 +325,12 @@ pub struct Generation {
     /// warm at the cut. Its origin is a film-global 1024-sample boundary.
     pub encoded_audio_anchor: Option<u64>,
     pub source_audio: Option<crate::transcode::VodSourceAudio>,
+    /// A copy generation's muxed copied audio, verified unit by unit against
+    /// its prepared source evidence and cut by its canonical clock. Its seek
+    /// must start at least one entry before `start_entry`: the landing then
+    /// discards whole fragments, and units the target entry owns are kept
+    /// from them ([`crate::fmp4::Segmenter::lead_in`]).
+    pub copied_audio: Option<crate::fmp4::CopiedAudioClock>,
     /// Frozen output cadence; copy generations have no encoded grid.
     pub encoded_frame_ticks: Option<u32>,
     /// Explicit reconstructed video phase on the encoder's AAC-preroll
@@ -240,6 +355,11 @@ pub struct Generation {
     /// The exact fitted table named by this generation's rendition identity.
     /// Its source clock is established only after the index landing is known.
     pub dv_refit: Option<std::sync::Arc<crate::transcode::dv_refit_serve::ServedCurveTable>>,
+    /// The generated-HDR10+ scan a stripped copy carries (the daemon's
+    /// `hdr10plus_copy_serving`). Like `dv_refit`, its rewrite is placed on
+    /// the source clock only once the landing is known.
+    pub hdr10plus_copy:
+        Option<std::sync::Arc<crate::store::hdr10plus_generated::Hdr10PlusGeneration>>,
     /// Keep the video samples' in-band HEVC parameter sets when merging.
     ///
     /// The recipe's own answer, for the same reason as
@@ -252,6 +372,22 @@ pub struct Generation {
     /// at or before this entry's start).
     pub start_entry: u32,
     pub policy: CutPolicy,
+    /// The ordinary parser's input bound: the largest init or `moof`+`mdat`
+    /// this generation's recipe can emit ([`copy_parser_input_bytes`],
+    /// [`encoded_parser_input_bytes`]). A declared unit beyond it is refused
+    /// at its header. A finite generation uses its explicit reader bounds.
+    pub parser_input_bytes: usize,
+    /// Carry the source's HDR10+ metadata into this encoded generation's
+    /// pictures. `None` for copy generations, which keep it in place.
+    pub hdr10plus: Option<Hdr10PlusCarriage>,
+}
+
+impl Generation {
+    /// Whether this generation republishes the source's own video samples.
+    /// Only an encoded generation has a frozen output cadence.
+    pub fn is_copy(&self) -> bool {
+        self.encoded_frame_ticks.is_none()
+    }
 }
 
 /// Where film-indexed segments go. Implemented by the rendition layer
@@ -289,7 +425,7 @@ where
     R: AsyncRead + Unpin,
     S: Sink,
 {
-    run_inner(src, generation, sink, session_log, None).await
+    run_inner(src, generation, sink, session_log, None, None).await
 }
 
 /// Finite parser/retention path; the caller reserves this partition separately
@@ -305,12 +441,21 @@ where
     R: AsyncRead + Unpin,
     S: Sink,
 {
-    if generation.dv_refit.is_some() {
+    if generation.index.is_some()
+        || generation.landing_clock.is_some()
+        || generation.convert_dolby_vision
+        || generation.dv_refit.is_some()
+        || generation.hdr10plus_copy.is_some()
+        || generation.retain_hevc_parameter_sets
+        || generation.encoded_audio_anchor.is_none()
+        || generation.encoded_frame_ticks.is_none()
+        || generation.identity.promotion != crate::fmp4::PromotionInputs::default()
+    {
         return Outcome::Failed(Failure::Stream(
-            "F+ conversion is outside the bounded generation profile".into(),
+            "finite generation requires ordinary encoded AVC".into(),
         ));
     }
-    run_inner(src, generation, sink, session_log, Some(limits)).await
+    run_inner(src, generation, sink, session_log, Some(limits), None).await
 }
 
 async fn run_inner<R, S>(
@@ -319,6 +464,7 @@ async fn run_inner<R, S>(
     sink: &S,
     session_log: &str,
     memory_limits: Option<GenerationMemoryLimits>,
+    indexed_bound: Option<OrdinaryGenerationMemoryBound>,
 ) -> Outcome
 where
     R: AsyncRead + Unpin,
@@ -328,19 +474,6 @@ where
         if let Err(error) = limits.validate() {
             return Outcome::Failed(Failure::Stream(error.to_string()));
         }
-    }
-    if memory_limits.is_some()
-        && (generation.index.is_some()
-            || generation.landing_clock.is_some()
-            || generation.convert_dolby_vision
-            || generation.retain_hevc_parameter_sets
-            || generation.encoded_audio_anchor.is_none()
-            || generation.encoded_frame_ticks.is_none()
-            || generation.identity.promotion != crate::fmp4::PromotionInputs::default())
-    {
-        return Outcome::Failed(Failure::Stream(
-            "finite generation requires ordinary encoded AVC".into(),
-        ));
     }
     let (landing, observed, mut buf) = if let Some(limits) = memory_limits {
         let allocated = (|| {
@@ -360,13 +493,39 @@ where
     } else {
         (Vec::new(), Vec::new(), vec![0u8; READ_CHUNK])
     };
-    let mut reader = match bounded::Reader::new(memory_limits) {
+    let mut reader = match bounded::Reader::new(memory_limits, generation.parser_input_bytes) {
         Ok(reader) => reader,
         Err(error) => return Outcome::Failed(Failure::Stream(error.to_string())),
     };
     let encoded_entry = generation.start_entry;
     let landing_clock = generation.landing_clock.take();
+    let hdr10plus = generation.hdr10plus.take().and_then(|carriage| {
+        let first = generation.plan.entry(generation.start_entry)?.start_ticks;
+        Some(Hdr10PlusState::new(carriage, first))
+    });
+    let memory_bound = indexed_bound.or_else(|| {
+        memory_limits.is_none().then(|| {
+            OrdinaryGenerationMemoryBound::derive(
+                generation.parser_input_bytes,
+                &generation.policy,
+                generation.dv_refit.is_some() || generation.hdr10plus_copy.is_some(),
+            )
+        })
+    });
+    if let Some(bound) = memory_bound {
+        tracing::debug!(
+            session = %session_log_id(session_log),
+            parser_bytes = bound.parser,
+            landing_bytes = bound.landing,
+            segment_bytes = bound.segment,
+            total_bytes = bound.total(),
+            "ordinary vod generation memory bound"
+        );
+    }
     let mut state = GenerationRun {
+        hdr10plus,
+        generated_copy: None,
+        entry_init: None,
         generation,
         landing_clock,
         fitted_landing_time: None,
@@ -389,7 +548,8 @@ where
         verify_row: None,
         segmenter: None,
         produced_through: None,
-        warned_memory: false,
+        memory_bound,
+        finite_indexed: indexed_bound.is_some(),
         encoded_entry,
         encoded_init: None,
         audio_segmenter: None,
@@ -399,7 +559,7 @@ where
         let capacity = reader.read_capacity(buf.len());
         if capacity == 0 {
             return Outcome::Failed(Failure::Stream(
-                "finite parser input partition exhausted".into(),
+                "fMP4 parser input partition exhausted".into(),
             ));
         }
         let n = match src.read(&mut buf[..capacity]).await {
@@ -433,7 +593,7 @@ where
             };
             let step = match unit {
                 Unit::Init(muxer) => state.on_init(muxer),
-                Unit::Fragment(fragment) => state.on_fragment(fragment, reader.buffered()).await,
+                Unit::Fragment(fragment) => state.on_fragment(fragment).await,
                 // ffmpeg's random-access index, written at EOF. Never
                 // published; a plan entry's bytes are already complete.
                 Unit::Trailer => Ok(()),
@@ -505,10 +665,19 @@ struct GenerationRun<'a, S> {
     verify_row: Option<usize>,
     segmenter: Option<Segmenter>,
     produced_through: Option<u32>,
-    warned_memory: bool,
+    /// The ordinary path's daemon-side partitions; the finite path is
+    /// bounded by its explicit memory limits instead.
+    memory_bound: Option<OrdinaryGenerationMemoryBound>,
+    finite_indexed: bool,
     encoded_entry: u32,
     encoded_init: Option<Init>,
     audio_segmenter: Option<crate::fmp4::PlannedAudioSegmenter>,
+    hdr10plus: Option<Hdr10PlusState>,
+    /// The stripped copy's generated-HDR10+ rewrite, placed at the landing.
+    generated_copy: Option<GeneratedCopyRewrite>,
+    /// The served init, held when the index names parameter sets to write into
+    /// random access samples that lack them.
+    entry_init: Option<Init>,
 }
 
 /// Select a fully proven suffix; the only omitted rows are identified preroll
@@ -559,7 +728,42 @@ fn proved_fitted_preroll_start(
     None
 }
 
+/// A stripped copy's generated-HDR10+ rewrite on its landing's source clock.
+pub struct GeneratedCopyRewrite {
+    pub generation: std::sync::Arc<crate::store::hdr10plus_generated::Hdr10PlusGeneration>,
+    pub clock: crate::transcode::dv_refit_serve::SourceClock,
+    pub init: Init,
+}
+
+impl GeneratedCopyRewrite {
+    pub fn apply(&self, fragment: &mut Fragment) -> Result<(), String> {
+        let clock = self.clock;
+        // The scan's shots and the landing's clock must count the same ticks,
+        // or every shot lands on the wrong pictures.
+        if clock.source_time_base != self.generation.time_base {
+            return Err(format!(
+                "the generated HDR10+ scan is in {:?}, the copy's source clock in {:?}",
+                self.generation.time_base, clock.source_time_base
+            ));
+        }
+        crate::fmp4::write_st2094_40_fragment(fragment, &self.init, |time| {
+            let pts = clock
+                .source_pts(time.presentation())
+                .map_err(|error| crate::fmp4::Fmp4Error::Unsupported(error.to_string()))?;
+            Ok(self.generation.payload_at(pts))
+        })
+        .map(|_| ())
+        .map_err(|error| format!("writing generated HDR10+: {error}"))
+    }
+}
+
 impl<S: Sink> GenerationRun<'_, S> {
+    /// Whether this generation rewrites its copy on the landing's source
+    /// clock: the F+ refit or generated HDR10+.
+    fn fitted(&self) -> bool {
+        self.generation.dv_refit.is_some() || self.generation.hdr10plus_copy.is_some()
+    }
+
     /// Prove this generation's pipe still produces the rendition's init, and
     /// keep the *served* form for the segmenter.
     ///
@@ -589,7 +793,16 @@ impl<S: Sink> GenerationRun<'_, S> {
         match self.generation.identity.served_init_for(&muxer) {
             Ok(served) => {
                 self.video_id = served.video().map(|video| video.id);
-                if self.generation.dv_refit.is_some() {
+                if self.generation.retain_hevc_parameter_sets
+                    && self
+                        .generation
+                        .index
+                        .as_ref()
+                        .is_some_and(|index| !index.promotion.entry_sets.is_empty())
+                {
+                    self.entry_init = Some(served.clone());
+                }
+                if self.fitted() {
                     self.fitted_init = Some(served.clone());
                 }
                 if self.generation.index.is_none() {
@@ -655,7 +868,44 @@ impl<S: Sink> GenerationRun<'_, S> {
         }
     }
 
-    async fn on_fragment(&mut self, fragment: Fragment, reader_held: usize) -> Result<(), Outcome> {
+    /// Hand the generation one fragment per GOP, as its index counts them.
+    ///
+    /// A copy generation is placed and verified by weighing each fragment
+    /// against one index row, and the index pipe carries video alone, so its
+    /// fragments are single GOPs. This pipe's muxer also waits for audio
+    /// before it writes anything (`delay_moov`), and a keyframe that arrives
+    /// while it waits starts no fragment: a landing GOP shorter than the
+    /// audio's lag behind the seek is written together with the next one.
+    /// Such a fragment weighs two rows and matches neither, so it is cut back
+    /// into the fragments the index describes before anything measures it.
+    async fn on_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+        // Only until the generation has landed: the muxer then holds a sample
+        // of every track, and each fragment answers to its own index row.
+        if self.segmenter.is_some() {
+            return self.on_gop_fragment(fragment).await;
+        }
+        let (Some(_), Some(served), Some(video_id), None) = (
+            self.generation.index.as_ref(),
+            self.served.as_ref(),
+            self.video_id,
+            self.audio_segmenter.as_ref(),
+        ) else {
+            return self.on_gop_fragment(fragment).await;
+        };
+        let pieces = crate::fmp4::split_merged_gops(fragment, &served.tracks, video_id).map_err(
+            |error| {
+                Outcome::Failed(Failure::Stream(format!(
+                    "a fragment holding several GOPs could not be separated: {error}"
+                )))
+            },
+        )?;
+        for piece in pieces {
+            self.on_gop_fragment(piece).await?;
+        }
+        Ok(())
+    }
+
+    async fn on_gop_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
         // Before anything measures it. The landing matcher compares video
         // byte counts against the index, and the index for a converting
@@ -665,6 +915,7 @@ impl<S: Sink> GenerationRun<'_, S> {
         let mut fragment = fragment;
         self.place_reconstructed_video(&mut fragment)?;
         self.validate_encoded_fragment(&fragment)?;
+        self.carry_hdr10plus(&mut fragment).await?;
         self.place_encoded_audio(&mut fragment)?;
         if let Some(segmenter) = self.audio_segmenter.as_mut() {
             if fragment.tracks.is_empty() {
@@ -692,10 +943,7 @@ impl<S: Sink> GenerationRun<'_, S> {
             }
             return Ok(());
         }
-        if self.generation.dv_refit.is_some()
-            && self.segmenter.is_some()
-            && self.video_bytes_of(&fragment).is_some()
-        {
+        if self.fitted() && self.segmenter.is_some() && self.video_bytes_of(&fragment).is_some() {
             let row = self
                 .fitted_next_row
                 .ok_or_else(|| landing_failed("fitted producer lost its proof cursor".into()))?;
@@ -747,6 +995,11 @@ impl<S: Sink> GenerationRun<'_, S> {
                 );
             }
         }
+        if let Some(rewrite) = self.generated_copy.as_ref() {
+            rewrite
+                .apply(&mut fragment)
+                .map_err(|why| Outcome::Failed(Failure::Stream(why)))?;
+        }
         let fragment = fragment;
         if self.segmenter.is_some() {
             self.feed_landed(fragment).await?;
@@ -759,6 +1012,7 @@ impl<S: Sink> GenerationRun<'_, S> {
             if let Some(bytes) = self.video_bytes_of(&fragment) {
                 self.observed.push(bytes);
             }
+            self.check_memory_bound(MemoryPartition::Landing, self.landing_bytes, fragment.len())?;
             self.landing_bytes += fragment.len();
             self.landing.push(fragment);
             // A full window is answered at once unless it is ambiguous, in
@@ -772,7 +1026,75 @@ impl<S: Sink> GenerationRun<'_, S> {
                 self.engage(false).await?;
             }
         }
-        self.warn_memory(reader_held);
+        Ok(())
+    }
+
+    /// Write each encoded picture's source HDR10+ message into it.
+    ///
+    /// The encoder dropped the metadata (no FFmpeg encoder wrapper forwards
+    /// it), so the generation puts it back after the muxer, the way `dvpipe`
+    /// rewrites Dolby Vision RPUs. A refusal fails the generation: its
+    /// rendition identity promises the metadata, and publishing a segment
+    /// without it would serve media that identity does not describe.
+    async fn carry_hdr10plus(&mut self, fragment: &mut Fragment) -> Result<(), Outcome> {
+        let (Some(state), Some(init)) = (self.hdr10plus.as_mut(), self.encoded_init.as_ref())
+        else {
+            return Ok(());
+        };
+        let Some(track) = init.video().and_then(|video| fragment.track(video.id)) else {
+            return Ok(());
+        };
+        let failed =
+            |why: String| Outcome::Failed(Failure::Stream(format!("HDR10+ carriage: {why}")));
+        let origin = self
+            .generation
+            .plan
+            .entry(self.generation.start_entry)
+            .expect("start entry")
+            .start_ticks;
+        let grid = state.carriage.grid;
+        if self.generation.plan.timescale != grid.numerator {
+            return Err(failed(format!(
+                "the plan's {}-tick clock is not the {}-tick frame grid",
+                self.generation.plan.timescale, grid.numerator
+            )));
+        }
+        let timescale = f64::from(grid.numerator);
+        let start = origin + track.base_decode_time;
+        let end = start + track.duration();
+        state
+            .cover(
+                end as f64 / timescale
+                    + crate::transcode::vod_hdr10plus::HDR10PLUS_SPAN_TAIL_SECONDS,
+            )
+            .await
+            .map_err(failed)?;
+        // Pictures more than a span before this fragment cannot be shown again.
+        let (num, den) = state.timeline.time_base();
+        if num != 0 {
+            let keep = (start as f64 / timescale
+                - crate::transcode::vod_hdr10plus::HDR10PLUS_SPAN_LEAD_SECONDS)
+                * f64::from(den)
+                / f64::from(num);
+            state.timeline.forget_before(keep.floor() as i64);
+        }
+        let frames = state.timeline.frozen();
+        let first = state.first_ticks;
+        let written = crate::fmp4::write_st2094_40_fragment(fragment, init, |time| {
+            let film = u64::try_from(i128::from(origin) + time.presentation()).map_err(|_| {
+                crate::fmp4::Fmp4Error::Unsupported("encoded picture precedes film zero".into())
+            })?;
+            crate::transcode::vod_hdr10plus::vod_hdr10plus_payload(&frames, grid, film, first)
+                .map_err(crate::fmp4::Fmp4Error::Unsupported)
+        })
+        .map_err(|error| failed(error.to_string()))?;
+        let report = &state.carriage.report;
+        report
+            .carried
+            .fetch_add(written.carried, std::sync::atomic::Ordering::Relaxed);
+        report
+            .uncovered
+            .fetch_add(written.uncovered, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1008,11 +1330,13 @@ impl<S: Sink> GenerationRun<'_, S> {
                 None => row == 0,
             })
             .collect();
-        let table = self
-            .generation
-            .dv_refit
-            .as_ref()
-            .ok_or_else(|| landing_failed("fitted conversion lost its pinned table".into()))?;
+        let table = self.generation.dv_refit.clone();
+        let generated = self.generation.hdr10plus_copy.clone();
+        if table.is_none() && generated.is_none() {
+            return Err(landing_failed(
+                "fitted conversion lost its pinned table".into(),
+            ));
+        }
         let mut match_found = None;
         for candidate in candidates {
             let Some((landed, first_slot, first_dts, translation)) = proved_fitted_preroll_start(
@@ -1028,16 +1352,31 @@ impl<S: Sink> GenerationRun<'_, S> {
                 index, landed, first_dts,
             )
             .map_err(|error| landing_failed(format!("fitted landing clock: {error}")))?;
-            let mut converter = conversion::Converter::for_init(init)
-                .and_then(|ready| ready.with_refit(std::sync::Arc::clone(table), clock))
-                .map_err(|error| landing_failed(format!("fitted conversion: {error}")))?;
+            let mut converter = match &table {
+                Some(table) => Some(
+                    conversion::Converter::for_init(init)
+                        .and_then(|ready| ready.with_refit(std::sync::Arc::clone(table), clock))
+                        .map_err(|error| landing_failed(format!("fitted conversion: {error}")))?,
+                ),
+                None => None,
+            };
+            let rewrite = generated.as_ref().map(|generation| GeneratedCopyRewrite {
+                generation: std::sync::Arc::clone(generation),
+                clock,
+                init: init.clone(),
+            });
             let mut converted = Vec::with_capacity(self.landing.len() - first_slot);
             let mut observed = Vec::with_capacity(raw.len());
             for original in &self.landing[first_slot..] {
                 let mut fragment = original.clone();
-                converter
-                    .convert(&mut fragment)
-                    .map_err(|error| landing_failed(format!("fitted conversion: {error}")))?;
+                if let Some(converter) = converter.as_mut() {
+                    converter
+                        .convert(&mut fragment)
+                        .map_err(|error| landing_failed(format!("fitted conversion: {error}")))?;
+                }
+                if let Some(rewrite) = rewrite.as_ref() {
+                    rewrite.apply(&mut fragment).map_err(landing_failed)?;
+                }
                 if let Some(bytes) = self.video_bytes_of(&fragment) {
                     observed.push(bytes);
                 }
@@ -1055,10 +1394,11 @@ impl<S: Sink> GenerationRun<'_, S> {
                         "multiple fitted landing rows agree with the converted bytes".into(),
                     ));
                 }
-                match_found = Some((landed, converted, observed, converter, translation));
+                match_found = Some((landed, converted, observed, converter, rewrite, translation));
             }
         }
-        let Some((landed, converted, observed, converter, translation)) = match_found else {
+        let Some((landed, converted, observed, converter, rewrite, translation)) = match_found
+        else {
             return Err(landing_failed(
                 "no fitted landing row agrees with coded samples, cadence and converted bytes"
                     .into(),
@@ -1069,7 +1409,8 @@ impl<S: Sink> GenerationRun<'_, S> {
         self.landing_bytes = converted.iter().map(|fragment| fragment.bytes.len()).sum();
         self.landing = converted;
         self.observed = observed;
-        self.converter = Some(converter);
+        self.converter = converter;
+        self.generated_copy = rewrite;
         Ok(Some(landed))
     }
 
@@ -1094,7 +1435,7 @@ impl<S: Sink> GenerationRun<'_, S> {
             // Copy's demuxer may land before, but never after, the plan RAP,
             // so the target row bounds every possible landing.
             let readable = !at_end && self.landing_bytes < self.generation.policy.max_bytes;
-            let row = if self.generation.dv_refit.is_some() {
+            let row = if self.fitted() {
                 let index = index.clone();
                 let Some(row) = self.match_fitted_landing(&index, target, readable).await? else {
                     return Ok(());
@@ -1180,8 +1521,29 @@ impl<S: Sink> GenerationRun<'_, S> {
             .served
             .take()
             .expect("the landing buffer fills only after the init");
-        let placed = if let Some(limits) = self.memory_limits {
-            Segmenter::following_encoded_bounded(
+        let placed = if let Some(clock) = self.generation.copied_audio.take() {
+            if self.memory_limits.is_some()
+                || self.generation.index.is_none()
+                || self.generation.encoded_audio_anchor.is_some()
+            {
+                return Err(landing_failed(
+                    "copied audio is verified only on an ordinary indexed copy".into(),
+                ));
+            }
+            Segmenter::following_copied_audio(
+                init,
+                self.generation.policy,
+                u64::from(start_entry),
+                starts,
+                clock,
+            )
+        } else if let Some(limits) = self.memory_limits {
+            let following = if self.finite_indexed {
+                Segmenter::following_copy_bounded
+            } else {
+                Segmenter::following_encoded_bounded
+            };
+            following(
                 init,
                 self.generation.policy,
                 u64::from(start_entry),
@@ -1204,7 +1566,8 @@ impl<S: Sink> GenerationRun<'_, S> {
                     "placing the generation against its plan: {error}"
                 )))
             })?
-            .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets);
+            .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets)
+            .leading_with_soundtrack(self.generation.is_copy());
         self.segmenter = Some(segmenter);
 
         // Drop the first `discards` video-carrying fragments — the index
@@ -1260,8 +1623,9 @@ impl<S: Sink> GenerationRun<'_, S> {
     /// One fragment after the landing: keep verifying the candidate index,
     /// including after earlier segments were published, drop it while the
     /// discard to the target entry is unfinished, and otherwise cut it.
-    async fn feed_landed(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+    async fn feed_landed(&mut self, mut fragment: Fragment) -> Result<(), Outcome> {
         let video_bytes = self.video_bytes_of(&fragment);
+        let mut indexed = None;
         if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
             let expected = self
                 .generation
@@ -1276,25 +1640,72 @@ impl<S: Sink> GenerationRun<'_, S> {
                      {expected:?}"
                 )));
             }
+            indexed = self
+                .generation
+                .index
+                .as_ref()
+                .and_then(|index| index.rows.get(row))
+                .map(crate::fmp4::IndexedFragment::from);
             self.verify_row = Some(row + 1);
+            // After the row was verified, because the index weighs what the
+            // pipe emits, and before the segmenter places the fragment: writing
+            // reads the fragment's times back from its bytes, which that
+            // placement does not touch.
+            if self.discard_remaining == 0 {
+                if let (Some(init), Some(index)) = (&self.entry_init, &self.generation.index) {
+                    index
+                        .promotion
+                        .entry_sets
+                        .fill(init, &mut fragment, row)
+                        .map_err(|error| {
+                            Outcome::Failed(Failure::Stream(format!(
+                                "writing the parameter sets in force at index row {row}: {error}"
+                            )))
+                        })?;
+                }
+            }
         }
         if self.discard_remaining > 0 {
             if video_bytes.is_some() {
                 self.discard_remaining -= 1;
             }
+            let segmenter = self
+                .segmenter
+                .as_mut()
+                .expect("only called once the landing built the segmenter");
+            if segmenter.copies_audio() {
+                segmenter
+                    .lead_in(fragment, indexed)
+                    .map_err(|error| landing_failed(format!("copied audio lead-in: {error}")))?;
+                let held = segmenter.pending_bytes();
+                self.check_memory_bound(MemoryPartition::Segment, held, 0)?;
+            }
             return Ok(());
         }
-        self.push_to_segmenter(fragment).await?;
-        Ok(())
+        self.push_to_segmenter(fragment, indexed).await
     }
 
-    async fn push_to_segmenter(&mut self, fragment: Fragment) -> Result<(), Outcome> {
+    async fn push_to_segmenter(
+        &mut self,
+        fragment: Fragment,
+        indexed: Option<crate::fmp4::IndexedFragment>,
+    ) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
+        let pending = self
+            .segmenter
+            .as_ref()
+            .map(Segmenter::pending_bytes)
+            .unwrap_or(0);
+        self.check_memory_bound(MemoryPartition::Segment, pending, fragment.len())?;
         let segmenter = self
             .segmenter
             .as_mut()
             .expect("only called once the landing built the segmenter");
-        let published = match segmenter.push(fragment) {
+        let pushed = match indexed {
+            Some(row) => segmenter.push_indexed(fragment, row),
+            None => segmenter.push(fragment),
+        };
+        let published = match pushed {
             Ok(published) => published,
             Err(error) => {
                 return Err(Outcome::Failed(Failure::Stream(format!(
@@ -1369,11 +1780,19 @@ impl<S: Sink> GenerationRun<'_, S> {
             }
         }
         if complete
-            && self.generation.dv_refit.is_some()
+            && self.fitted()
             && self.fitted_next_row != self.generation.index.as_ref().map(|index| index.rows.len())
         {
             return landing_failed(
                 "fitted producer ended before every indexed row was verified".into(),
+            );
+        }
+        if complete
+            && self.finite_indexed
+            && self.verify_row != self.generation.index.as_ref().map(|index| index.rows.len())
+        {
+            return landing_failed(
+                "finite indexed producer ended before every row was verified".into(),
             );
         }
         let Some(mut segmenter) = self.segmenter.take() else {
@@ -1406,7 +1825,18 @@ impl<S: Sink> GenerationRun<'_, S> {
         // end of every complete watch. Any other out-of-plan index stays the
         // hard sink failure it is.
         let planned = self.generation.plan.len() as u64;
-        match segmenter.finish() {
+        let plan = &self.generation.plan;
+        let result = if self.generation.index.is_some()
+            && plan
+                .entries
+                .last()
+                .is_some_and(|entry| entry.kind == PlanEntryKind::Video)
+        {
+            segmenter.finish_copy_video(planned, plan.target_duration)
+        } else {
+            segmenter.finish()
+        };
+        match result {
             Ok(published) => {
                 for segment in published {
                     if segment.index == planned {
@@ -1443,25 +1873,30 @@ impl<S: Sink> GenerationRun<'_, S> {
         Some(u32::try_from(track.byte_len()).unwrap_or(u32::MAX))
     }
 
-    fn warn_memory(&mut self, reader_held: usize) {
-        if self.warned_memory {
-            return;
+    /// Refuse a fragment that would carry an ordinary partition past its
+    /// derived bound, before it is held.
+    fn check_memory_bound(
+        &self,
+        partition: MemoryPartition,
+        held: usize,
+        incoming: usize,
+    ) -> Result<(), Outcome> {
+        let Some(bound) = self.memory_bound else {
+            return Ok(());
+        };
+        let limit = match partition {
+            MemoryPartition::Landing => bound.landing,
+            MemoryPartition::Segment => bound.segment,
+        };
+        let next = held.saturating_add(incoming);
+        if next > limit {
+            return Err(Outcome::Failed(Failure::MemoryBound {
+                partition,
+                held: next,
+                bound: limit,
+            }));
         }
-        let pending = self
-            .segmenter
-            .as_ref()
-            .map(Segmenter::pending_bytes)
-            .unwrap_or(0);
-        let held = pending + self.landing_bytes + reader_held;
-        if held > MEMORY_WARN_BYTES {
-            self.warned_memory = true;
-            tracing::warn!(
-                session = %session_log_id(self.session_log),
-                held_bytes = held,
-                "vod generation is holding more than a segment's worth of \
-                 bytes; the plan's ceiling should have cut before here"
-            );
-        }
+        Ok(())
     }
 }
 

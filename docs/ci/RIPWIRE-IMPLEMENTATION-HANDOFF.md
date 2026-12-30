@@ -53,9 +53,9 @@ orientation point, not permission to overwrite subsequent work.
 |---|---|---|
 | [AGENTS.md](../../AGENTS.md) | Main-bound draft, exactly one adversarial review, findings addressed, ready, `fast-lane`, green current-head `Main promotion gate`. | Ripwire output is advisory evidence; it cannot approve or merge work. |
 | [CLAUDE.md](../../CLAUDE.md) | Delegates repository policy to AGENTS. | Put the shared navigation pointer in AGENTS; avoid duplicated policy. |
-| [swarm/config.json](../../swarm/config.json) | Schema 3; Codex runs through `exec -C {clone}`; required executables currently contain `gh`; builder workers include `gpt-5.6-sol`. | A repository-relative CLI needs no new provider or model routing. |
-| [swarm/builder.txt](../../swarm/builder.txt), [swarm/core.txt](../../swarm/core.txt) | Existing task reading and implementation guidance. | Add a compact optional navigation recipe after the measured trial. |
-| [swarm/project.txt](../../swarm/project.txt) | Contains stale references to re-review and branch protection alongside the queue protocol. | AGENTS is authoritative. Do not copy those stale rules into this integration or rewrite queue behavior. |
+| `swarm/config.json` (removed) | Schema 3; Codex runs through `exec -C {clone}`; required executables currently contain `gh`; builder workers include `gpt-5.6-sol`. | A repository-relative CLI needs no new provider or model routing. |
+| `swarm/builder.txt` (removed), `swarm/core.txt` (removed) | Existing task reading and implementation guidance. | Add a compact optional navigation recipe after the measured trial. |
+| `swarm/project.txt` (removed) | Contains stale references to re-review and branch protection alongside the queue protocol. | AGENTS is authoritative. Do not copy those stale rules into this integration or rewrite queue behavior. |
 | [Makefile](../../Makefile) | `validation-lint`, `operations-check`, `history-check`, `fmt-check`, `effort-rust-check`, `lint` already exist. | Add explicit Ripwire convenience targets only; no prerequisite edges into existing targets. |
 | [validation/runner.py](../../validation/runner.py) | `plan --profile P --paths …`, `--changed-from REF`, and `--point ID` select catalog work without running it. | Consult the catalog independently of Ripwire's suggested tests. |
 | [validation/points.toml](../../validation/points.toml) | `validation.framework` owns harness/catalog tooling; `ci.operations` owns operations tests. | Assign every new governed file in its introducing commit. |
@@ -165,7 +165,7 @@ All paths in this table are proposed unless linked to an existing file.
 | `RIPWIRE-PILOT.md`, beside this handoff | New measured result, created during implementation and indexed then. |
 | [Makefile](../../Makefile) | Add `ripwire-setup`, `ripwire-doctor`, and `ripwire-smoke`; each delegates to its script. |
 | [validation/points.toml](../../validation/points.toml) | Add scripts, lock, fixture tree, and new docs to `validation.framework`; operations tests already match `ci.operations`. |
-| [AGENTS.md](../../AGENTS.md), [swarm/builder.txt](../../swarm/builder.txt), [swarm/core.txt](../../swarm/core.txt) | After §8's result, a short navigation pointer/recipe that preserves existing authority. |
+| [AGENTS.md](../../AGENTS.md), `swarm/builder.txt` (removed), `swarm/core.txt` (removed) | After §8's result, a short navigation pointer/recipe that preserves existing authority. |
 | [docs/README.md](../README.md) | Rows for the usage guide and measured report when those files exist. |
 
 Do not build a generic plugin platform or a second indexer. Keep the adapter

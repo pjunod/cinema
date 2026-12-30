@@ -30,6 +30,10 @@ internal class SharedFixture(itemId: String) {
     var controls = 0
     var startReply: (Int, JsonObject) -> String = { index, body -> if (body["presentation"]?.jsonPrimitive?.content == "direct") directReply(index) else hlsReply(index) }
     var decisionWire: (String) -> String = { decision("remux") }
+    /** Status of the n-th Start (1-based); [startReply] is its body. */
+    var startStatus: (Int) -> Int = { 200 }
+    /** Each Start's `X-Plurx-Startup-Remaining-Ms`, in order (null = not sent). */
+    val startClocks = mutableListOf<String?>()
 
     fun login() { Session.origin = "https://b.test"; Session.token = "shared-bearer" }
     fun session(index: Int) = "aaaaaaaa-aaaa-4aaa-8aaa-%012d".format(index)
@@ -92,7 +96,11 @@ internal class SharedFixture(itemId: String) {
         }
         log += name; bodies += name to text
         when {
-            name == "start" -> response(request, startReply(++starts, Json.parseToJsonElement(text).jsonObject))
+            name == "start" -> {
+                startClocks += request.header("X-Plurx-Startup-Remaining-Ms")
+                val index = ++starts
+                response(request, startReply(index, Json.parseToJsonElement(text).jsonObject), startStatus(index))
+            }
             name.startsWith("decision") -> response(request, decisionWire(request.url.query ?: ""))
             name.startsWith("control") -> control(++controls, Json.parseToJsonElement(text).jsonObject).let { (status, reply) -> response(request, reply, status) }
             name.startsWith("status") -> response(request, status(starts))

@@ -6,7 +6,7 @@
 
 - **What this is:** Every endpoint plurxd serves and which credential authorizes it; the specification is this file (no OpenAPI document exists), written from the routers and handlers on 2026-10-26.
 - **Where it stands:**
-  - Live reference; maintained with behavior changes. The intro states the merged route inventory as of 2026-11-20.
+  - Live reference; maintained with behavior changes. The intro states the merged route inventory as of 2026-12-18.
 - **Read further only for:**
   - the five surfaces and credentials: `## 1. Surfaces — five things on one port`; `## 2. Authentication — two bearer kinds and five capabilities`
   - error envelopes: `## 3. Errors — three envelopes, and the gates that answer first`
@@ -23,13 +23,13 @@ implement, and [INTEGRATION.md](INTEGRATION.md) for the Curator seam in
 particular.
 
 **There is no OpenAPI document.** The native API was designed to have one and
-does not: `crates/plurxd/src/http/mod.rs` still says a description "will be
+does not: `crates/plurxd-http/src/http/mod.rs` still says a description "will be
 generated from these routes as they stabilize", and nothing generates it yet.
 This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-11-30, plurx has 454 routes declared by the ordinary listener's
+As of 2026-12-26, Cinema has 530 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 454 routes across the registered routers.
+plurx has 530 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -81,7 +81,7 @@ Five surfaces, five different rules:
   for the pinned Infuse and Android TV clients, using shared native authentication
   and permanent item identities. Implementation and qualification remain open (§25).
 - **Plex-compat** — XML at Plex's own absolute paths, `X-Plex-Token` carrying
-  a plurx token. Tier 1: the endpoint set the Kodi-family clients actually
+  a Cinema token. Tier 1: the endpoint set the Kodi-family clients actually
   use. plex.tv is never contacted.
 - **Web app and health** — unauthenticated static assets, plus the three
   endpoints a load balancer and a Prometheus scraper need.
@@ -96,7 +96,7 @@ Five surfaces, five different rules:
 ### 2.1 One carrier chain, two credential kinds
 
 Every bearer credential travels through one function, `token_from_parts`
-(`crates/plurxd/src/http/extract.rs`), which checks three carriers in this
+(`crates/plurxd-http/src/http/extract.rs`), which checks three carriers in this
 fixed order and takes the first hit:
 
 1. `Authorization: Bearer <secret>` — the `Bearer ` prefix is stripped and the
@@ -117,6 +117,7 @@ prefix, not by the carrier:
 | Login token | 64 hex chars (32 random bytes) | `POST /api/v1/auth/login`, `POST /api/v1/setup` | SHA-256 of the secret, in `tokens` |
 | API key | `plx_` + 32 hex chars (16 random bytes) | `POST /api/v1/keys` | SHA-256 of the secret, in `api_keys` |
 | Playback handoff token | 64 hex chars, like a login token | `POST /api/v1/playback-handoffs/redeem` (§13.2) | SHA-256 in `playback_handoffs_tokens` — never in `tokens` |
+| Personal access token | `plt_` + 64 hex chars (32 random bytes) | `POST /api/v1/me/access-tokens` (§4.6), Settings → Integrations → Access tokens | SHA-256 in `access_tokens_personal` — never in `tokens` |
 
 The `plx_` prefix says which table to look in *before* any lookup, so a key
 and a token are never tried against each other's store and "not found" keeps
@@ -142,13 +143,21 @@ audience (`TokenAudience` in `crates/plurx-core/src/store/mod.rs`):
 |---|---|---|
 | `Native` | a `tokens` row with no Jellyfin marker | `AuthUser` and every extractor built on it |
 | `JellyfinCompatibility` | a `tokens` row with a `jellyfin_login_tokens` marker | the Jellyfin façade only (§22) |
+| `Native` (personal access token) | an `access_tokens_personal` row, before its `expires_at`, whose stored password digest still matches the account | `AuthUser` and every extractor built on it, exactly as a sign-in of the same account |
 | `PlaybackHandoff` | a `playback_handoffs_tokens` row (not in `tokens`), unexpired, whose minting token still exists | `PlaybackPrincipal` (the decision, HLS create, direct play, text subtitle, item progress and client-log routes, for one file) and `HandoffToken` (self-revocation, restricted context and explicit next-episode advancement) — §13.2 |
 
 `AuthUser` asks for the native audience, so a Jellyfin login or a playback
 handoff token is an unknown bearer there: 401, exactly as for a token that was
 never minted. A handoff token is kept out of `tokens` on purpose: every native
 lookup reads only that table, so even a binary older than the handoff tables,
-still serving during a rolling upgrade, finds nothing and answers 401.
+still serving during a rolling upgrade, finds nothing and answers 401. A
+personal access token is kept out of `tokens` for the same reason: an older
+node refuses it rather than treating it as a sign-in it cannot end. It is never
+a cached proof of any kind: `CacheOnlyAdminUser` accepts one only through its
+Store fallback, asked afresh on every request, so an ended or revoked token is
+refused by the recovery reads at once. It is accepted only in the
+`Authorization` and `X-Api-Key` headers — never as `?token=` (a URL ends up in
+histories and logs) and never by the Plex mirror.
 
 `ScopedKey` returns 401 rather than 403 for a login token because the
 credential is the wrong *kind*, and 403 would suggest the right token could
@@ -252,7 +261,10 @@ their sign-in screen with the reason:
 Its row is not deleted and its activity is not refreshed (that would revive
 it); it stays in the devices list marked `expired` until revoked. Turning the
 option off makes every login token valid again until revoked — today's
-non-expiring behaviour. API keys (`plx_`) never expire this way.
+non-expiring behaviour. API keys (`plx_`) and personal access tokens (`plt_`)
+never expire this way: each has its own absolute end date instead (§4.5,
+§4.6), checked on every request, and a key or token past it answers the same
+401 as an unknown one.
 
 Otherwise a token stops working only when its row is deleted:
 
@@ -262,12 +274,19 @@ Otherwise a token stops working only when its row is deleted:
 | `PUT /api/v1/users/{id}` with a `password` | every token of that user |
 | `DELETE /api/v1/users/{id}` | every token of that user, by cascade |
 | `DELETE /api/v1/keys/{id}` | that API key |
+| `POST /api/v1/keys/{id}/replace` | that key's old secret (the key keeps its id, name and scopes) |
+| `DELETE /api/v1/me/access-tokens/{fingerprint}`, `DELETE /api/v1/users/{id}/access-tokens/{fingerprint}` | that personal access token |
+| `POST /api/v1/me/access-tokens/{fingerprint}/replace` | that token's old secret |
 | `DELETE /api/v1/playback-handoffs/self` | that playback handoff token |
 
 A playback handoff token also stops working, with no delete, six hours after
 redemption or as soon as the token that minted it is deleted by any row above
 (§13.2). It leaves the devices list at that moment and is pruned within the
-hour.
+hour. A personal access token also stops working, with no delete, at its
+`expires_at` and as soon as its account's password changes: the row stores a
+digest of the password hash it was minted under, so a reset on any node ends
+it even if that node predates the token table. Deleting the account deletes
+its tokens by cascade.
 
 Demotion (`is_admin: false`) deletes no tokens and does not need to, because
 `AdminUser` re-reads the flag per request. Every revoking handler wraps its
@@ -388,15 +407,22 @@ families. No `/api/v1/cluster/*` path matches either.
 |---|---|---|---|
 | GET | `/api/v1/server` | public | Identity, version, and whether first-run setup is required |
 | GET | `/api/v1/server/discovery` | public | Store-free `{ "advertise": bool }`: standalone/voter true, learner/absent false; available through learner, maintenance and fenced admission, with `Cache-Control: no-store` |
-| GET | `/api/v1/server/node` | bearer | The answering node's `hostname` and the `display_name` clients show for this server |
+| GET | `/api/v1/server/node` | bearer | The answering node's `hostname`, the `display_name` clients show for this server, and `cluster_member` |
 | POST | `/api/v1/setup` | public, only while zero users exist | Creates the first admin and returns a token |
 | POST | `/api/v1/auth/login` | public | Verifies credentials, mints a token |
 | POST | `/api/v1/auth/logout` | bearer | Deletes this token's digest, cluster-wide |
+| POST | `/api/v1/auth/device-sign-ins` | public | A device that is not signed in starts a request and gets the code to show (§4.8) |
+| POST | `/api/v1/auth/device-sign-ins/{id}/poll` | **none** — the request's `secret` is the credential | Where the request stands; once approved, the token, **once** |
+| POST | `/api/v1/auth/device-sign-ins/claim` | bearer, not a personal access token | Looks a code up and binds the request to this sign-in |
+| GET | `/api/v1/auth/device-sign-ins/nearby` | bearer, not a personal access token | Requests this client may offer to approve without a scan |
+| POST | `/api/v1/auth/device-sign-ins/{id}/claim` | bearer, not a personal access token | Claims a nearby request by the number on its screen |
+| POST | `/api/v1/auth/device-sign-ins/{id}/approve` | the bearer that claimed it | Signs the device in as the caller; 204 |
+| POST | `/api/v1/auth/device-sign-ins/{id}/deny` | the bearer that claimed it | Declines; 204 |
 | GET | `/api/v1/me` | bearer | The caller's own user record |
 | GET | `/api/v1/features` | bearer | Which optional sections to list in navigation: `live_tv`, `recordings` (the DVR switch), `shared_libraries`, `library_channels`. Presentation only — the routes stay reachable |
 | GET | `/api/v1/me/devices` | bearer | This account's bounded token inventory; eight-hex digest prefixes only, plus `expires_at` (null while sign-ins do not expire) and `expired` |
 | DELETE | `/api/v1/me/devices/{prefix}` | bearer | Revokes one other device through the cluster revocation fence; the current device must use logout |
-| GET | `/api/v1/playback/devices` | bearer, or scoped key `playback:read` | Signed-in devices with the capabilities each last sent on a `POST /files/{id}/decision` that succeeded: `devices[{id (token prefix), user, device, client, last_seen_at, recorded_at (when the abilities last changed), hdr{dolby_vision, dv_profiles, fel, profile5, hdr10, hlg, hdr10plus}}]`, most recently used first. A user sees their own (at most 256); the key sees every account's (at most 1024), for Curator's HDR ranking (Curator ADR 0031). The record is a row owned by the native login token (`playback_device_caps_r1`, foreign keys cascading from `tokens` and `users`): logout, `DELETE /me/devices/{prefix}`, a password reset and deleting the user remove it with the token; an idle-expired sign-in is not listed. A handoff token and a Jellyfin login record nothing; volatile fields (client build and user agent, window size, peak provenance, learned-limit wording) are not kept, and a document over 16 KiB is not kept |
+| GET | `/api/v1/playback/devices` | bearer, or scoped key `playback:read` | Signed-in devices with the capabilities each last sent on a `POST /files/{id}/decision` that succeeded: `devices[{id (token prefix), user, device, client, soc (the chip the device named, kept as at most 64 printable characters, or null; never an input to a decision), last_seen_at, recorded_at (when the abilities, or the chip the device names, last changed), hdr{dolby_vision, dv_profiles, fel, profile5, hdr10, hlg, peak_nits_bucket, hdr10plus}}]`, most recently used first. `peak_nits_bucket` is the HDR10 target bucket of the display's reported peak (null when none was reported); `hdr10plus` is the display's own HDR10+ claim (null when the client cannot ask). A user sees their own (at most 256); the key sees every account's (at most 1024), for Curator's HDR ranking (Curator ADR 0031). The record is a row owned by the native login token (`playback_device_caps_r1`, foreign keys cascading from `tokens` and `users`): logout, `DELETE /me/devices/{prefix}`, a password reset and deleting the user remove it with the token; an idle-expired sign-in is not listed. A handoff token and a Jellyfin login record nothing; volatile fields (client build and user agent, window size, peak provenance, learned-limit wording) are not kept, and a document over 16 KiB is not kept |
 | GET | `/api/v1/users` | admin | Every user; never any password hash |
 | POST | `/api/v1/users` | admin | Creates a user |
 | PUT | `/api/v1/users/{id}` | admin | Sets password and/or admin flag |
@@ -406,6 +432,15 @@ families. No `/api/v1/cluster/*` path matches either.
 | GET | `/api/v1/keys` | admin | Lists API keys; never the hash or the secret |
 | POST | `/api/v1/keys` | admin | Creates a key, returning the secret **once** |
 | DELETE | `/api/v1/keys/{id}` | admin | Revokes a key |
+| PATCH | `/api/v1/keys/{id}` | admin | Renames, re-scopes, disables or enables a key, or sets or clears its end date (§4.5) |
+| POST | `/api/v1/keys/{id}/replace` | admin | Gives a key a new secret, returned **once**; the old one stops |
+| GET | `/api/v1/me/access-tokens` | bearer | The caller's own personal access tokens; fingerprints only (§4.6) |
+| POST | `/api/v1/me/access-tokens` | bearer, not a personal access token; password re-entered | Mints a personal access token for the caller's own account, returning the secret **once** |
+| PATCH | `/api/v1/me/access-tokens/{fingerprint}` | bearer | Renames one of the caller's tokens or changes its end date |
+| POST | `/api/v1/me/access-tokens/{fingerprint}/replace` | bearer, not a personal access token; password re-entered | A new secret for one of the caller's tokens, returned **once** |
+| DELETE | `/api/v1/me/access-tokens/{fingerprint}` | bearer | Revokes one of the caller's tokens through the cluster revocation fence |
+| DELETE | `/api/v1/users/{id}/access-tokens/{fingerprint}` | admin | Revokes one of any account's tokens through the same fence |
+| GET | `/api/v1/access-tokens` | admin | Every credential that can call the API, for Settings → Integrations → Access tokens (§4.7) |
 
 ### 4.1 `GET /api/v1/server`
 
@@ -414,19 +449,31 @@ candidate must not attach a saved token, and the answer must carry nothing a
 stranger should not read. The cluster's other ingress origins are therefore
 *not* here — they live behind `GET /api/v1/cluster/ingress` (§19).
 
-Fields: `name`, `version` (bare semver, which is what clients compare), `build`
+Fields: `name` (the configured name; the default `plurx` means nobody chose
+one, so a client must not list or title a server with it: use the announced
+hostname), `version` (bare semver, which is what clients compare), `build`
 (git description), `built_at`, `instance_id`, `node_id`,
-`cluster_advertisement`, `uptime_seconds`, `setup_required`, `android_app`,
+`cluster_advertisement`, `present_nodes` (the replicated
+`cluster.present_nodes` switch, default `false`: whether Plex clients are
+shown each cluster node instead of one server; it has no effect on a server
+outside a cluster), `public_url` (the replicated `cluster.public_url`, the one
+address for the web app; absent when none is set), `uptime_seconds`, `setup_required`, `android_app`,
 `playback_auto_abr` (always `true`: adaptive Auto is always on),
 `display_mode_match` (the replicated Android-TV cadence switch; missing storage
 is `false`). Also `decoder_compaction_contract`, `display_aware_auto_protocol`
 (always `"route-v1"` on this build) and `playback_display_aware_auto` (always
-`true`) — see §7.4.
+`true`) — see §7.4. `capability_features` (added 2026-12-20) lists the
+additive `DeviceCaps` features this server reads, as versioned tokens
+(`video_packaging_v1`); a server that predates it sends no list, which a
+client reads as none. A token covers its field's vocabulary: a new value
+ships under a new token.
 
 `GET /api/v1/server/node` (signed in) names the machine: `hostname` (the
 answering node's short hostname, the name the cluster roster shows; absent
 when it has none) and `display_name` — the operator's chosen name, else the
-hostname, else `name`. It is a separate route because a hostname is not for
+hostname, else `name`. `cluster_member` is true while the node is a member of a
+cluster, by the rule that decides whether Plex-compatible clients may be shown
+it; the web app names the node in its header only then. It is a separate route because a hostname is not for
 an unauthenticated caller. `GET /api/v1/system` (admin) carries both too.
 
 ### 4.2 `POST /api/v1/setup`
@@ -472,6 +519,12 @@ yourself**. They surface as 409 `cannot remove admin from the last admin
 account`, 409 `cannot delete the last admin`, and 400 `you cannot delete the
 account you are signed in with`.
 
+Deleting an account also ends its playback. While a server still runs or
+releases one of its adaptive playbacks the account is kept and the answer is
+409 `this account still has playback in progress; stop it and try again in a
+few minutes; a server that played it must be running to finish`. What remains of a deleted account's playback history stays under
+its old ID, and no later account ever gets that ID.
+
 Passwords must be at least 8 characters. A duplicate username is 409. Setting
 a password deletes every token of that user in the same transaction;
 `is_admin: true` *plus* a password is executed as one statement rather than
@@ -479,16 +532,172 @@ two, so the demotion/reset pair stays inside a single peer bracket.
 
 ### 4.5 API keys
 
-`KeyDto` is `{id, name, scopes, created_at, last_used_at, disabled}`. The
+`KeyDto` is `{id, name, scopes, created_at, last_used_at, disabled,
+expires_at}`. The
 stored hash is deliberately excluded: listing keys is a routine, frequently
 open settings screen, and the hash has no business on it.
 
-`POST` takes `{name, scopes}` and refuses three things with a 400 that names
+`POST` takes `{name, scopes, expires_at?}` (the end date under the rules
+below, written with the key: if it cannot be saved the key is withdrawn) and
+refuses three things with a 400 that names
 the fix: an empty name (`a key needs a name — it is how you will know which
 one to revoke`), an empty scope list, and any scope outside §2.3. The response
 is the only one that ever carries `key_secret`. It is not retrievable
 afterwards, and losing it means issuing a new key — which is the correct cost
 of never storing it.
+
+`PATCH /api/v1/keys/{id}` takes any of `{name, scopes, disabled, expires_at}`
+and answers with the edited `KeyDto`. Scopes are validated as at creation.
+`expires_at` is Unix seconds at least a minute and at most ten years ahead, or
+`null` to clear it; the end date lives in its own table
+(`access_tokens_key_expiry`), so `api_keys` keeps its shape, and `ScopedKey`
+refuses a key past it with the same 401 as a revoked key. During a rolling
+upgrade a node built before end dates existed does not read them; the end is
+enforced once every node runs a build that has it. `POST
+/api/v1/keys/{id}/replace` returns the `KeyDto` plus a new `key_secret`; the old
+secret stops in the same write and the key keeps its id, name, scopes and end
+date.
+
+### 4.6 Personal access tokens
+
+A personal access token is a sign-in with a name and an end date, for a
+development session, a script or the `plurxd` command line. It acts as the
+account that made it, on every route a sign-in of that account opens, with
+that account's **current** role: demote the account and its tokens lose the
+administrator routes on their next request. It is a native bearer (§2.2), not
+an API-key scope.
+
+`POST /api/v1/me/access-tokens` takes `{name, password, expires_at?}`:
+
+- **Self only.** It mints for the signed-in account. There is no route that
+  mints one acting as somebody else; to make one for another account, sign in
+  as that account.
+- **Interactive.** `password` is the account's password, checked under the
+  login throttle. A wrong one is 403 `password_incorrect` (not 401, so a
+  browser does not treat its own sign-in as ended). A caller presenting a
+  personal access token is refused with 403 `interactive_sign_in_required`
+  here and wherever a credential is minted or a secret replaced — personal
+  access tokens, `POST /api/v1/keys` and `/keys/{id}/replace`,
+  `POST /api/v1/delegation/clients` and `/clients/{id}/secret`, both join-token
+  routes — and when re-dating a token or starting a playback handoff, so a
+  leaked token cannot multiply or extend itself.
+- **Absolute end date.** `expires_at` is Unix seconds, at least a minute and at
+  most ten years ahead; `null` means never, chosen explicitly; absent means 90
+  days from now. A token is exempt from the idle sign-out of §2.5.
+- **Bounded.** `name` is 1–100 bytes; an account holds at most 50 tokens
+  (409 beyond that).
+
+The answer is `{token, secret}` where `token` is
+`{fingerprint, user_id, username, is_admin, name, created_at, last_used_at,
+expires_at, expired}` and `secret` (`plt_…`) is shown this once. Only its
+SHA-256 is stored; `fingerprint` is the first eight hex characters of it.
+`last_used_at` is refreshed at most once a minute.
+
+`PATCH /api/v1/me/access-tokens/{fingerprint}` takes `{name?, expires_at?,
+password?}` with the same rules. Making a token last longer (a later end, or
+`null`) needs `password` (403 `password_required` without it); shortening does
+not. A token past its end cannot be re-dated (409): generate a new one. `POST …/{fingerprint}/replace` takes `{password}` and
+returns `{token, secret}` with the same name and dates. `DELETE
+…/{fingerprint}` revokes it; an administrator revokes any account's token with
+`DELETE /api/v1/users/{id}/access-tokens/{fingerprint}`. Administrators can
+revoke but not rename, re-date or replace another account's token. Revocation
+and replacement are conditional on the cluster cache-revocation claim (503 to
+retry if it is lost). `POST /api/v1/auth/logout` with a personal access token
+is 400 `personal_access_token` and changes nothing: it is revoked here, not
+signed out. An account holds at most 50 live tokens; ended ones do not count
+and are cleared a month after they end. A personal
+access token cannot start a playback handoff (§13.2): a handoff belongs to the
+sign-in that started it and ends with it, so `POST /api/v1/playback-handoffs`
+with one is 403 `interactive_sign_in_required`. Minting,
+changes and revocation are logged under the `plurxd::integrate` target, as API
+keys are.
+
+### 4.7 `GET /api/v1/access-tokens`
+
+The administrator's single read behind Settings → Integrations → Access
+tokens:
+
+| Field | What it holds |
+|---|---|
+| `now` | the server's clock, Unix seconds |
+| `current` | the fingerprint of the credential this request carried |
+| `personal_access_tokens` | every account's tokens, newest first, as in §4.6 (at most 1000) |
+| `api_keys` | every `KeyDto` (§4.5) |
+| `app_connections` | every active app connection `{id, name, redirect, generation, people}`; `people` counts accounts with a live grant (see "Optional Curator household login") |
+| `join_tokens` | outstanding (issued, unexpired) node join tokens `{fingerprint, raft_id, role, created_at, expires_at}` in milliseconds, at most 100; `null` on a server that is not a cluster |
+| `sign_ins` | every account's sign-ins, most recently used first, at most 1000: `{fingerprint, user_id, username, is_admin, kind, device, created_at, last_seen_at, expires_at, ends_at, expired, current}`. `kind` is `sign_in`, `jellyfin` (a Jellyfin-compatibility login) or `playback_handoff` (a live handoff token, whose `expires_at` is absolute); `ends_at` is when it stops if left unused, or the handoff's end; `current` marks the caller's own sign-in |
+| `sign_in_idle_days` | the idle window while sign-ins expire, else `null` |
+
+No secret and no digest beyond an eight-character fingerprint is ever in it.
+
+### 4.8 Device sign-in — signing in a new device from a signed-in one
+
+A device that is not signed in shows a QR code and a short code; a person
+signed in on another device looks the code up, sees which device is asking and
+approves. Design, QR payload and safety rules:
+[features/DEVICE-SIGN-IN.md](features/DEVICE-SIGN-IN.md). Every body is capped
+at **8 KiB**, and the routes answer on the same nodes as `/auth/login`
+(maintenance yes, a non-voting learner no).
+
+`POST /api/v1/auth/device-sign-ins` takes `{"device"?}` (the label rules of
+§4.3) and returns 201 `{"id", "code", "secret", "expires_in": 300,
+"interval": 2}`. `code` is two groups of four from
+`23456789ABCDEFGHJKLMNPQRSTUVWXYZ`; `secret` is 43 base64url characters and
+stays on the device. 429 `sign_in_requests_busy` while the caller's address (its
+/64 on IPv6) holds 5 live requests, a proxy's address holds 64, or the server
+512. With `"nearby": true` it also returns `"match"`, a number from 10 to 99 to
+show on the device, when the caller connected directly from an RFC 1918 or IPv6
+unique-local address outside Tailscale's range; otherwise the field is absent.
+
+`POST …/{id}/poll` takes `{"secret"}` and returns 200 with `status`:
+`pending` or `scanned` (both with `expires_in`), `approved` (with `token` and
+`user`, as login returns them), `denied`, or `expired`. The token is created by
+the poll that reports `approved`, in the transaction that spends the request,
+so a second poll says `expired` even if the first response was lost; the unused
+session then stays in `/me/devices` until revoked or idle-expired. `expired`
+also covers an approver whose sign-in ended first. An unknown id and a wrong
+secret are the same 404, and an ended request becomes a 404 once it is pruned,
+10 minutes or more after its deadline.
+
+`POST …/claim` takes `{"code"}` (case, `-` and spaces ignored) and returns
+`{"id", "device", "address", "same_network", "expires_in"}`; `device` is null
+when the device sent no label. `same_network` is true when both callers have
+the same address or both are on private ones (loopback only with loopback), and
+false when the address seen for either is a proxy's: a proxy in
+`trusted_proxies` that named no client, or any `X-Forwarded-For`, `Forwarded`,
+`X-Real-IP` or `Via` from one that is not listed. A proxy that is neither listed
+nor adds a header cannot be detected, and can make it true for a device
+anywhere. The first claim binds the request to that sign-in, which may claim it
+again. 404 `sign_in_code_unknown` when no live, undecided request has
+the code or another sign-in holds it; 429 `sign_in_code_backoff` with
+`Retry-After` after 5 unknown codes from one account in 10 minutes (counted per
+node); 403 `interactive_sign_in_required` for a personal access token.
+
+`GET …/nearby` returns `{"requests": [{"id", "device", "expires_in",
+"choices"}], "poll_after"}`: at most three unclaimed requests that asked for the
+nearby prompt from the caller's home network and another address, oldest first.
+The home network is a subnet the server itself is on that holds both (private
+addresses only, no wider than /16 or IPv6 /48, no point-to-point link), or else
+one /24 (IPv6 /64). `choices` is three numbers, ascending, one of them the
+request's `match`; no address is returned. `poll_after` is 10 seconds, or null
+when the caller came through a proxy or its address can never qualify.
+
+`POST …/{id}/claim` takes `{"number"}` and answers as `…/claim` does. 409
+`sign_in_match_wrong` for a wrong number, which ends the nearby prompt for that
+request (its code still works) and counts with the wrong codes above; 404
+`sign_in_request_gone` when the request is not one the caller may be offered,
+expired, was answered or closed, or is claimed by another sign-in. The sign-in
+that claimed it may send the number again.
+
+`POST …/{id}/approve` and `…/deny` take no body and return 204; 404 for any
+bearer but the one that claimed it, 410 `sign_in_request_gone` once the request
+expired or was answered.
+
+The new token is an ordinary sign-in (§2): listed by `/me/devices` under the
+device's label, revoked by itself, and not ended by the approver signing out.
+Requests live in the `device_sign_ins*` extension (SQLite v176; the same table
+on a cluster) with the code and secret stored as SHA-256; the nearby opt-in and
+its closing time are in `device_sign_in_nearby` (v177).
 
 ---
 
@@ -498,6 +707,9 @@ of never storing it.
 |---|---|---|---|
 | GET | `/api/v1/settings` | admin | Full settings snapshot; capacity provenance includes a separate atomic revision snapshot |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+| GET | `/api/v1/settings/public-url` | admin | Asks the saved public address, from this node and for at most 5 s, whether it answers as this server; advisory |
+| GET | `/api/v1/maintenance` | admin | This node's id, hostname and platform, and each Maintenance job's last run (`probe_retry`, `artwork_retry`, `transcode_cleanup` (this node), `scan_on_startup`, `cache_produce`): `started_at`, `finished_at` (null while running), `trigger`, `node_id`, a per-job `result` or an `error` |
+| POST | `/api/v1/maintenance/jobs/{job}/run` | admin | Run now for `probe_retry`, `artwork_retry` or `transcode_cleanup`: 202 with the started run; 409 when it is already running or this node may not take the cluster-wide lease; 404 for any other job |
 | PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
 | GET | `/api/v1/system` | admin | Environment diagnostics, counters and `resource_ownership` (node-local selected playback accounting, explicit Unknown peaks, startup custody and optional bounded planning-owner/cleanup counts and `copy_cleanup` holds with original reservation vectors and typed reasons; null means unavailable, an empty array means no holds observed, and restart alone grants no refund; not whole-node coverage) |
 
@@ -507,6 +719,7 @@ of never storing it.
 | GET | `/api/v1/system/https` | admin | Addressed-node saved, desired and actually active HTTPS configuration, decimal-string revision, environment overrides and loaded public certificate facts; no-store |
 | PUT | `/api/v1/system/https` | admin | Saves restart-only node-local HTTPS intent with required node identity and revision guards; 16 KiB JSON, no forwarding or replicated settings |
 | GET | `/api/v1/system/https/certificate` | admin | Downloads only the loaded active public certificate chain as PEM; no-store, attachment, 404 when inactive |
+| GET | `/api/v1/system/io` | admin, or Curator's key (`monarr_api_key`) as `Authorization: Bearer` | How Cinema uses the library disks, in the shape Curator also serves (Curator reads this report; Runner is not a peer): `devices` (one per NFS export, id in its `host:/path` form, `{device_id, label, kind:"nfs", state, stores:[{path, state, latency_ms, read_bps, write_bps, node, read_bytes_per_s, write_bytes_per_s, read_ms, write_ms}]}`, state `ok`/`strained`/`saturated`, the worst across nodes), `claims` (background reads, `{app, device_id, class, kind, bytes_est, started, ttl, node, title}`, `started` RFC 3339, `ttl` seconds), `generated_at` (RFC 3339) and `ttl_s` (60: older is unknown). Advisory; playback never waits on it |
 | GET | `/api/v1/system/logs` | admin | Tail of the in-memory log ring |
 | GET | `/api/v1/system/playback-events` | admin | Node-local playback observations |
 | GET | `/api/v1/system/library-shape` | admin | Codec and HDR census over the library |
@@ -523,14 +736,21 @@ of never storing it.
 | POST | `/api/v1/developer/macos-video-processing/reprobe` | admin | Returns 202 with the current report and requests a bounded worker-local compatibility observation; saved preference and running plans stay unchanged |
 | POST | `/api/v1/client-log` | bearer | Files one client-side playback error into the server log |
 | GET | `/api/v1/scan/status` | bearer | Per-library scan status |
-| GET | `/api/v1/activity` | bearer | Flat list of what the server is doing |
-| GET | `/api/v1/activity/detail` | bearer; admin sees more | The activity page. Admin responses include `source_processed[]`: Source-owned Dolby Vision preparation and rendition work with one-way `stop_id`, optional one-way published `session_id`, title, grant, viewer, reason, and `node_id`. They also include `receiver_processed[]` for actual retained B processed successors, with one-way `stop_id`, Receiver node, Source server ID and current import display name where available, viewer ID and an honest shared-item fallback title. The page joins published Source rows to their delivery by `session_id` and shows separate preparation and B successor rows. No trial bytes, progress percentage or invented start time is implied |
-| GET | `/api/v1/activity/starts` | admin | Query `limit`, `before`. One row per playback start across the cluster, newest first: each media-session create (route `vod` or `rolling`, a retry that replayed its owner's session included) and each direct or progressive request that opened a start (route `direct` or `progressive`, so a `vod_index_pending` fallback to the remux is its own row): time, title, client build, route, refusal, phases, owner node, time to first frame, outcome, index state and the `index now` action (from each title's own newest fragment-index request). `outcome` `unobserved` means no client report reached the node that handled the start (the report may have gone to another node). `before` is the `next_before` cursor of the previous page; a node's page never ends inside a millisecond, so rows sharing one are not skipped. Every committed member is asked, learners included; members that did not answer are listed under `unavailable`; their starts are missing, not absent |
+| GET | `/api/v1/activity` | bearer | Flat list of what the server is doing. Every signed-in household member reads it, so a `record` entry says only what is recording: `label` `Recording <title>`, `detail` `<channel number> <channel name> · <N> min left`, `percent` of the capture window. The capture's file path and the tuner's node are not in it; the recorder's owner is in a recording's diagnostics (`can_view_diagnostics`). Rows that stand for several viewers or jobs (`stream`, `live_tv`, `background_jobs`) also carry `count`; `stream` counts HLS sessions, remuxes and direct plays |
+| GET | `/api/v1/activity/detail` | bearer; admin sees more | The activity page. Admin responses include `source_processed[]`: Source-owned Dolby Vision preparation and rendition work with one-way `stop_id`, optional one-way published `session_id`, title, `grant` (the receiving server's name), `viewer` (its one-way code), reason, and `node_id`. They also include `receiver_processed[]` for actual retained B processed successors, with one-way `stop_id`, Receiver node, Source server ID and current import display name where available, viewer ID and an honest shared-item fallback title. The page joins published Source rows to their delivery by `session_id` and shows separate preparation and B successor rows. No trial bytes, progress percentage or invented start time is implied |
+| GET | `/api/v1/activity/starts` | admin | Query `limit`, `before`. One row per playback start across the cluster, newest first: each media-session create (route `vod` or `rolling`, a retry that replayed its owner's session included) and each direct or progressive request that opened a start (route `direct` or `progressive`, so a `vod_index_pending` fallback to the remux is its own row): time, title, client build, route, refusal, phases, owner node, time to first frame, outcome, the engine (`engine` `copy` or `transcode` and `encoder`, from the session's own start row; null for a refusal, a direct or progressive start, or a session another node owns), `rolling_reason` and `rolling_detail` (the VOD refusal that put a `rolling` start on the rolling engine, `requested_live`, `preferred_native_fel`, or `preferred_browser_hdr10_split`), `start_kind` (the client's `cold-start`, `resume`, …), on a rolling start the server's share of the start (`first_publication_ms` from the create's arrival to the first playlist the session could serve, `startup_policy` `native`, `hlsjs` or `mpv` for the window that playlist had to fill, `first_publication_media_ms` and `first_publication_bytes` for what it held, `producer_speed_milli`; null for already published output or when the answering node did not record both the create and the first publication, including cross-node starts), `source` (the file's container, video codec, height, `hdr` and `hdr_format`), index state and the `index now` action (from each title's own newest fragment-index request). `outcome` `unobserved` means no client report reached the node that handled the start (the report may have gone to another node). `before` is the `next_before` cursor of the previous page; a node's page never ends inside a millisecond, so rows sharing one are not skipped. Every committed member is asked, learners included; members that did not answer are listed under `unavailable`; their starts are missing, not absent |
 | DELETE | `/api/v1/activity/sessions/{id}` | admin | Stops one local transcode or VOD session, or a Source processed operation by its Activity `stop_id`. A remote Source stop resolves its committed owner from the signed Activity snapshot and sends a signed, node-bound peer request; 503 means the owner did not confirm physical settlement |
 | DELETE | `/api/v1/activity/offline/{id}` | admin | Cancels and deletes one visible offline package |
 | DELETE | `/api/v1/activity/producer` | admin | Stops the pre-transcode producer after the current title |
 | DELETE | `/api/v1/activity/retained/{nonce}` | admin | Releases one retained rolling output this node holds |
 | DELETE | `/api/v1/activity/processes/{pid}` | admin | Kills one child process the Activity page lists |
+| POST | `/api/v1/activity/streams/stop` | admin | Body `{node_id, kind, id}`, `kind` one of `session`, `direct`, `live`, `shared`. Stops one stream on the named node (`node_id` null or this node: here; otherwise forwarded, signed, to that node). See "Activity controls" below |
+| POST | `/api/v1/activity/processes/stop` | admin | Body `{node_id, pid}`. `DELETE /activity/processes/{pid}` on the named node |
+| POST | `/api/v1/activity/retained/release` | admin | Body `{node_id, nonce}`. `DELETE /activity/retained/{nonce}` on the named node |
+| POST | `/api/v1/activity/offline/stop` | admin | Body `{node_id, id}`. `DELETE /activity/offline/{id}` on the named node |
+| POST | `/api/v1/activity/producer/skip` | admin | Optional body `{node_id}`. Abandons the title the pre-transcode pass is on (its job is cancelled) and moves on to the next; 404 when no title is in progress |
+| POST | `/api/v1/activity/disks/retry` | admin | Body `{node_id?, disk}`: the named node lifts its back-off on `disk` (an NFS `server:/export`) after a starved HDR10+ generation read, so the next title on it starts at once; 404 when that node holds no wait on the disk |
+| POST | `/api/v1/activity/producer/stop` | admin | Optional body `{node_id}`. `DELETE /activity/producer` on the named node: its pre-transcode pass stops after the current title and an output preparation it runs is cancelled; 404 when that node's pass is not running |
 
 Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
 
@@ -604,7 +824,10 @@ false and saves regardless of readiness. Its Developer item reports helper and
 HDR10-E preference, active processed-root peak reports, title-scan eligibility
 counts and per-bucket live media versus retained-cache bytes. Display caps accept
 optional integer `display.max_nits` and optional `display.peak_source` (`platform`
-or `viewer`); no display minimum is collected. Unknown/out-of-range peaks keep
+or `viewer`); no display minimum is collected. Optional boolean
+`display.hdr10plus` says whether the display applies HDR10+ dynamic metadata
+(Android reads it from the display's HDR types; browsers and Apple cannot ask
+and omit it). It is diagnostic only and never changes the route. Unknown/out-of-range peaks keep
 the master grade. See [the targeting contract](streaming/DISPLAY-TARGETED-DV-BUILD.md#server-phase-1).
 
 The Developer readiness item `macos_hevc_output` reports
@@ -613,11 +836,29 @@ The Developer readiness item `macos_hevc_output` reports
 observations mean unobserved, not supported; a pending probe means unknown.
 These observations never reject a saved choice.
 
+`cluster_present_nodes` is an admin-writable boolean (default `false`), stored
+as `cluster.present_nodes` and reported to every client as `present_nodes` on
+`GET /api/v1/server` (§4). On, each cluster member presents its node id to Plex
+clients instead of the cluster id. Saving it never depends on readiness.
+
+`cluster_public_url` is an admin-writable string (default `""`), stored as
+`cluster.public_url` and reported to every client as `public_url` on
+`GET /api/v1/server` (§4). It must be an absolute `http` or `https` origin with
+no path, query, fragment or user information, else 400; it is stored in
+canonical form, and an empty value clears it. While it is set and
+`cluster_present_nodes` is off, a browser page load of the web app on any other
+host name answers 302 to the same path there. No API route is redirected.
+`GET /api/v1/settings/public-url` answers `{"url", "answer"}` for the saved
+address: `this_server`, `redirect_loop` (this server, but its page is redirected
+back to the same address, because a proxy does not pass the original `Host`),
+`another_server` or `no_answer`, and both null when none is set. It follows
+redirects only to the same host name. It is advice only and no save depends on it.
+
 `hevc_unverified_copy` is an admin-writable boolean (default `false`). It
 allows new HEVC copy starts without configuration proof, including rolling and
 progressive playback. It can restore known color corruption. Saving it never
-depends on readiness; `hevc_header_trace_available` is a read-only nullable
-boolean reporting this node’s FFmpeg capability for the Developer advice.
+depends on readiness. The retired `hevc_header_trace_available` field is no
+longer reported: no HEVC proof reads FFmpeg's `trace_headers` any more.
 
 SDR HLS master variants carry no `CODECS`; HDR and Dolby Vision variants keep
 theirs. The retired `playback_sdr_master_codecs` field is no longer reported,
@@ -678,14 +919,25 @@ applied at startup; `encoder_selected` and `tone_map` report what its probes
 actually selected. `hwaccel_requested` is the saved node preference, and
 `hwaccel_restart_required` distinguishes a pending change from active state.
 
+`decode_probe_identity` reports the node's current FFprobe binding. Its
+`state` is `bound` or `missing`. While missing, `reason` describes the discovery
+phase or failure. The `build_digest` is present once discovery succeeds.
+
 `resource_limits` reports node-local `available_threads`, `cpu_ns_per_second`,
 `memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
 `{"state":"known","value":123}` or `{"state":"unknown","value":"reason"}`;
 unknown is never zero, idle, or permission to expand. Thread width is not measured
-CPU demand. Linux cgroup-v2 constraints include visible ancestor ceilings;
-inaccessible, hidden, unsupported or unbounded containment stays Unknown rather
-than falling back to host RAM/core counts. The read-only snapshot is cached for
-one second and does not change admission or configure the host.
+CPU demand. Linux cgroup-v2 constraints include visible ancestor ceilings.
+A limit that is not set is the machine's: with no `cpu.max` CPU is the
+scheduling width, and with no `memory.max` or `memory.high` on the cgroup path
+`memory_ceiling_bytes` is `MemTotal` (a set limit is taken only below it; swap
+is not counted). An unlimited NOFILE soft limit reports `fs.nr_open`. Each
+level's own `cgroup.controllers` decides which limits it can set; a
+controller's file that is listed but unreadable leaves only that dimension
+Unknown, as do unsupported platforms and an unreadable `/proc/meminfo`. A
+stricter limit above a private cgroup namespace's root is invisible from
+inside it and is not reported. The read-only snapshot is cached for one second
+and does not change admission or configure the host.
 
 `resource_graphs` contains at most 64 current managed graphs plus `truncated`.
 Each row reports its daemon-local `graph`, `managed_children`, sum of member CPU
@@ -1029,16 +1281,86 @@ away.
 A copy or encoded output preparation is different: Stop **cancels** the job
 running on the node that answers the request. It does not reach a preparation
 running on a peer, and the next play of that title may queue it again.
+`POST /api/v1/activity/producer/stop` with `{node_id}` does the same on the
+named node, so a peer's pass is stopped where it runs.
+`POST /api/v1/activity/producer/skip` abandons only the current title (an
+encode ends at once and its job is cancelled) and the pass continues.
 
 The admin view of `/api/v1/activity/detail` carries `retained_output`: one row
 per rolling output this node is collecting, holding or releasing (`nonce`,
 `file_id`, `title`, `bytes`, `state` — `collecting`, `retained`,
 `releasing` — and `attached`), plus `retained_output_node`. The list
-is this node's only; it is not part of the peer Activity snapshot.
+is this node's only; each peer's own list is under `nodes` (see "Activity
+controls").
 `DELETE /api/v1/activity/retained/{nonce}` abandons a collecting artifact or
 releases a retained one: `200 {"ok": true}` on success (the collector deletes
 it on its next tick), `400` for a nonce that is not a UUID, `404` for one this
 node does not hold, `409` while a session is reading the published artifact.
+
+### Activity controls
+
+Every control names the node that runs the work; the page takes the node
+from the row. A control for another node is carried there over the signed
+`/_internal/v1/activity-control` exchange and runs that node's own local
+stop, so the answer (status, `code`, `message`) is that node's. Errors are
+always `{code, message}`: `node_not_found` (404) for a node that is not a
+member, `node_unavailable` (503) when it cannot be reached or did not answer,
+`not_found` (404) when the work has already ended, `bad_request` (400) for a
+stop id of the wrong kind.
+
+Stream stop ids come from the detail response. Every `deliveries[]` row
+carries `stop_kind` and `stop_id`: `session` rows stop by their one-way
+`session_id`; `direct` rows (direct play and progressive remux) by a one-way
+`direct-<sha256>` or `remux-<sha256>` handle. A direct stop ends the bytes in
+flight (the body ends short of its length) and, when the client sent a
+playback id, answers the same player's further requests with
+`410 playback_stopped` for ten minutes (a play without one is keyed by its
+file, which a later play shares, so it is not refused); a remux stop
+kills its ffmpeg and ends the response. `live_tv[]` rows carry `stop_id`
+(`live-<sha256>` of the session capability, never the capability), stopped
+with `kind: "live"` on the row's `owner_node_id`. `kind: "shared"` takes a
+`source-s-…` or `receiver-s-…` stop id from `source_processed[]` /
+`receiver_processed[]`, or the `source-s-…` id of a `shared` row below.
+
+A stream this server serves over a share is one `deliveries[]` row, whether it
+is an HLS session, a growing copy or a direct play. Its `user` and `title` are
+the fixed words `Shared viewer` and `Shared playback`. For an admin the row
+adds `shared`: `title`, `recipient_name` (the receiving server, as the share
+names it), `viewer` (a short one-way code that is the same for every stream one
+person opens through that share; the receiving server sends no name),
+`library` when known, `open` (`false` once a direct play or growing copy has
+been quiet for a minute; `idle_seconds` says how long), `upgrade` (the reason,
+when it is a processed upgrade) and `stop_id`, with `stop_kind: "shared"`. A
+household member's shared rows carry no `shared` and no stop handle, and their
+`file_id` and `item_id` are `0`, in `sessions[]` too. Growing copies and direct
+plays carry no byte count, position or device.
+
+For an admin the detail response also carries `local_node_id`,
+`leader_node_id` (the roster's current leader, for display; null when
+unclustered or unknown) and `nodes`: one object per node keyed by node id,
+the answering node and every peer whose snapshot carried it, each
+`{processes, retained_output, producing, offline, scans}` in the same row
+shapes as the top-level lists. A household member's response omits all
+three. `producing` (top level and per node) gains `node_id`. A node's object
+also has `output_room_bytes`, the most one queued output preparation may
+reserve there now, unless the node cannot say or is building one. Peers bound
+these lists to 64 rows each and 64 KiB together.
+
+`GET /api/v1/activity` adds `{kind: "background_jobs", label: "N background
+jobs running"}` when the durable queue has running jobs anywhere in the
+cluster.
+
+`deliveries[]` rows carry `client` (the player's device from its User-Agent,
+one of `Apple TV`, `iPhone`, `iPad`, `Mac`, `Android TV`, `Android`, `Web`;
+absent when unknown). Direct and remux rows take it from each media request;
+HLS rows (VOD copy and transcode, and rolling sessions) take it from the
+session create's request, on the node that holds the session — a session
+another node runs for a peer's create, and one opened without a viewer
+request, have none. A peer's value outside the list is dropped. Live TV rows do
+not carry it. Direct and remux rows also carry `position_ms` with
+`position_age_ms` (the last progress beat's absolute position and how old it
+is; absent before a beat and once the beat is over 60 s old). HLS rows report
+position through their session instead.
 
 ---
 
@@ -1052,6 +1374,8 @@ node does not hold, `409` while a session is reading the published artifact.
 | DELETE | `/api/v1/libraries/{id}` | admin | Deletes the library |
 | PUT | `/api/v1/libraries/{id}/schedule` | admin | Sets automatic intervals without scanning |
 | POST | `/api/v1/libraries/{id}/scan` | admin | Starts a background scan |
+| POST | `/api/v1/libraries/{id}/files` | admin | Index one existing server-side file under this library |
+| GET | `/api/v1/libraries/{id}/files/requests/{request_id}` | admin | Read the result of an Add File request |
 | POST | `/api/v1/libraries/{id}/identity-repairs/preview` | admin | Builds one bounded, catalogue-only duplicate-show repair preview |
 | GET | `/api/v1/libraries/{id}/identity-repairs/{plan_id}` | admin who created the preview | Reads the node-local preview/apply status |
 | POST | `/api/v1/libraries/{id}/identity-repairs/{plan_id}/apply` | admin who created the preview | Applies the exact fingerprinted plan under the library scan lease |
@@ -1060,8 +1384,10 @@ node does not hold, `409` while a session is reading the published artifact.
 | GET | `/api/v1/libraries/{id}/items` | bearer | Paged, sorted, optionally genre-filtered grid |
 | POST | `/api/v1/scan` | scoped key: `scan:trigger` | "Index exactly this path", for another application; also the `probe_paths` connection test |
 | GET | `/api/v1/scan/requests/{id}` | scoped key: `status:read`, or the creating `scan:trigger` key | Polls one targeted-scan request |
-| GET | `/api/v1/items/{id}` | bearer | Item detail: item, ancestors, children, files, editions, reading. Each video file carries its Dolby Vision record (`dv_profile`, `dv_level`, `dv_bl_compat_id`, `dv_el_present`, and `dv_el_kind` `fel`/`mel` once the complete-title scan found it), `dv_facts` (those facts as the one line every client shows as sent, e.g. "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"). How a version plays on the caller's own device is `POST /files/{id}/picture`; the item route no longer lists every signed-in device |
+| GET | `/api/v1/items/{id}` | bearer | Item detail: item, ancestors, children, files, editions, reading. Each video file carries its Dolby Vision record (`dv_profile`, `dv_level`, `dv_bl_compat_id`, `dv_el_present`, and `dv_el_kind` `fel`/`mel` once the complete-title scan found it), `dv_facts` (those facts as the one line every client shows as sent, e.g. "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"), and `dv_levels` once the levels pass has read the title: `{levels, unknown, cm_version}` — every extension-metadata level number seen in an RPU, the subset Cinema keeps verbatim because it has no reading for it (an unknown number such as 15 or 18, or an extended L11), and `"2.9"`/`"4.0"`; numbers only, never named. How a version plays on the caller's own device is `POST /files/{id}/picture`; the item route no longer lists every signed-in device |
 | PATCH | `/api/v1/items/{id}` | admin | Hand-edits metadata — **home libraries only** |
+| GET | `/api/v1/items/{id}/fix-match` | admin | Look up TMDB candidates for a movie or series |
+| POST | `/api/v1/items/{id}/fix-match` | admin | Apply a verified TMDB match to a movie or series |
 | POST | `/api/v1/items/{id}/reanalyze` | admin | Re-runs ffprobe over every file on the item |
 | POST | `/api/v1/items/{id}/m7/reevaluate` | admin | Clears eligible settled M7 outcomes for the idle sweep. Returns 409 without M7 configuration. |
 | POST | `/api/v1/items/{id}/refresh-artwork` | admin | Forces an artwork re-fetch for the item and its ancestors |
@@ -1073,7 +1399,9 @@ node does not hold, `409` while a session is reading the published artifact.
 | GET, PUT | `/api/v1/search/settings` | bearer for GET; admin for PUT | GET returns `semantic_enabled`, classification progress and semantic status. PUT accepts `{ "semantic_enabled": true }`; readiness remains advisory |
 | GET, PUT | `/api/v1/items/{id}/classification` | bearer for GET; admin for PUT | GET returns the classification record and `pending`. PUT accepts `expected_revision`, `include` and `exclude` label arrays; returns the new revision or 409 on concurrent metadata/correction changes |
 | GET | `/api/v1/images/{filename}` | bearer | Cached artwork, materialized from a peer on miss |
-| GET | `/api/v1/files/{id}/chapters/{index}/thumb` | bearer | One 320 px JPEG for the chapter at `index` (zero-based, the item detail's `chapters` order), made by one bounded ffmpeg seek on first request and kept under the runtime cache; `ETag` + `If-None-Match`; 404 when the `chapter_thumbnails` setting is off or the frame could not be made, 503 + `Retry-After` when both extraction slots are busy |
+| GET | `/api/v1/files/{id}/chapters/{index}/thumb` | bearer | One 320 px JPEG for the chapter at `index` (zero-based, the item detail's `chapters` order), made by one bounded ffmpeg seek on first request and kept under the runtime cache; `ETag` + `If-None-Match`; 404 when the `chapter_thumbnails` setting is off or the frame could not be made, 503 + `Retry-After` when no extraction slot or CPU thread is free or a viewer needs the thread |
+| GET | `/api/v1/files/{id}/scrub-previews` | bearer or file-scoped handoff | How a position maps to a preview tile, and how many tiles exist (below). Always 200 for a known file; `ready_tiles: 0` when there are none or the setting is off |
+| GET | `/api/v1/files/{id}/scrub-previews/{generation}/{sheet}` | bearer or file-scoped handoff | One JPEG sheet of tiles. 404 for another generation or a sheet that has not been made |
 
 ### 6.1 Listing a library
 
@@ -1143,7 +1471,9 @@ its detail screen from:
 "audio_streams": [
   { "index": 1,          // index among AUDIO streams (ffmpeg a:{n}), not global
     "codec": "truehd", "channels": 8,
-    "language": "eng", "title": "Atmos", "default": true }
+    "language": "eng", "title": "Atmos", "default": true,
+    "sample_entry": "mlpa",            // ISO-BMFF files only; absent otherwise
+    "object_audio": "truehd_atmos" }   // absent when the probe did not say
 ],
 "subtitle_streams": [
   { "index": 2, "codec": "subrip", "language": "eng", "title": "English",
@@ -1158,10 +1488,26 @@ its detail screen from:
 }
 ```
 
+`audio_streams[].sample_entry` is the four-character sample-entry label an
+MP4/MOV track is stored under, exactly as the container spells it (`mp4a`,
+`ac-3`, `ec-3`, `fLaC`). It is the container's claim; `codec` is what the
+probe found in the samples. The key is absent for every other container and
+for rows whose label was never recorded, and absent means unknown, never
+"matches". The two can disagree: `"codec": "eac3"` with `"sample_entry":
+"ac-3"` is a Dolby Digital Plus track labelled by its AC-3 core, and the server
+never direct plays a file that holds one ([PLAYBACK.md](PLAYBACK.md)). A client may show the
+label beside the codec; it must not derive a codec from it.
+
+`audio_streams[].object_audio` says what object audio the probe found in the
+stream: `truehd_atmos`, `eac3_joc` (Dolby Atmos in E-AC-3), `dts_x` or `none`.
+Absent means unknown. A client marks Atmos or DTS:X from this field and never
+from `title`, which is whatever the file's author typed. The decision's
+`audio[]` tracks carry the same field, except from a shared server.
+
 `preferred_language_status` is `selected` · `available` · `missing` ·
 `unknown` · `no_tracks`. `available` is deliberately distinct from `selected`,
-because the dual-audio anime rule can pick original-language audio when the
-configured language is also present; `unknown` means an untagged track
+because the configured subtitle language can be present with subtitles off.
+`unknown` means an untagged track
 prevents the "missing" claim; `no_tracks` lets a detail screen say "no
 subtitles" instead of guessing. `playback_defaults` is computed from the
 stored stream rows plus one settings snapshot — never from a playback decision
@@ -1191,9 +1537,20 @@ clients must tolerate both absent-optional and unknown-extra keys.
 
 ### 6.3 The targeted-scan seam
 
+Cinema's **Settings → Libraries → Add File** uses the admin route
+`POST /api/v1/libraries/{id}/files` with `{"path":"/media/movies/Film.mkv"}`.
+Supply an absolute path to an existing regular file in the selected library.
+Cinema indexes that file in place and uses the library's normal naming rules.
+The response is `202` with `status: "queued"` and `request_id`, or `200` with
+`status: "scanned"` and a one-file report in `files`. A `placed` result
+includes a top-level `item_id_text` for opening the resulting item. A
+`skipped` or `missing` result means Cinema did not index the file. Poll
+`GET /api/v1/libraries/{id}/files/requests/{request_id}` for the same result.
+The optional `wait_ms` query parameter limits how long to wait for completion.
+
 `POST /api/v1/scan` is how Curator says "index exactly this path". It is
 deliberately **not** under `/libraries/{id}`: the caller knows a filesystem
-path, not a plurx library id, and plurx resolving it is one less thing for two
+path, not a Cinema library id, and Cinema resolving it is one less thing for two
 applications to keep in sync. The seam's contract is
 [PIPELINE-CONTRACT.md](features/PIPELINE-CONTRACT.md) §4–§5; this section is
 the wire as built.
@@ -1306,7 +1663,7 @@ mount point, `ENOTCONN`, `EIO`, or the path missing beneath it — is a transien
 |---|---|
 | 200 `{"status":"scanned", "request_id", "report", "items", "files", …}` | The request finished — within `wait_ms`, or before the handler re-read it, or it is a replay of a finished `request_key` |
 | 202 `{"status":"queued", "request_id", …}` | Durably accepted for an eligible cluster worker. Requests survive process restart; same-path requests share a scan while retaining each caller’s hints and result |
-| 200 `{"features", "roots", "visible", "missing", "outside_roots"}` | `probe_paths` with no `path`: which roots plurx can see, and in `features` the optional contract features this build implements (`["removed_paths", "probe_only", "offload"]`). Only a configured root or a path under one is looked at; a symlink beneath the root is found with `lstat` and listed as `outside_roots` without being followed; anything else is `outside_roots`. Nothing is scanned or queued |
+| 200 `{"features", "roots", "visible", "missing", "outside_roots"}` | `probe_paths` with no `path`: which roots plurx can see, and in `features` the optional contract features this build implements (`["removed_paths", "probe_only", "offload"]`, plus `"binge"` while every node in the cluster advertises binge plans and the Curator webhook is set). Only a configured root or a path under one is looked at; a symlink beneath the root is found with `lstat` and listed as `outside_roots` without being followed; anything else is `outside_roots`. Nothing is scanned or queued |
 | 400 | Relative path, a `removed_paths` entry that is relative, not under `path`, or over the limits, nonpositive `series.tmdb`, invalid `book` fields, a malformed `request_key` or `expected_files`, `{"code":"path_required"}` (neither `path` nor `probe_paths`), or `{"code":"probe_paths_with_path"}` (both) |
 | 500 `{"code":"scan_failed", "status":"failed", "request_id", "error"}` | The request (or the finished request a replayed `request_key` names) failed for a reason other than an unreadable root; the same `request_id` the record carries |
 | 500 `{"code":"cancelled", "status":"failed", "request_id", "error"}` | The same failed shape for a request whose job was cancelled (Activity's Cancel); send a new attempt |
@@ -1340,7 +1697,7 @@ series hint once per resolved show. A series-ID conflict does not fail or roll
 back playable placement; it is a bounded diagnostic and never overwrites the
 known provider ID. Every call increments the integration
 notification counter *before* path resolution, so a request rejected for a
-path-mapping mistake still proves the caller reached plurx with a working key;
+path-mapping mistake still proves the caller reached Cinema with a working key;
 a `probe_paths` test counts there too and never as a scan.
 
 `GET /api/v1/scan/requests/{id}` returns the record. A `status:read` key reads
@@ -1448,6 +1805,16 @@ and show items are owned by their metadata agent, and a hand edit would be
 overwritten by the next refresh. Its fields are doubly optional — absent means
 "leave alone", `null` means "clear".
 
+**Fix Match** is an admin action for TMDB-backed movie and series entries.
+`GET /api/v1/items/{id}/fix-match?query=Film&year=2021` returns up to eight
+candidates with `tmdb_id`, `title`, and `year`. The year is optional.
+`?tmdb_id=1234` looks up one candidate by ID. Apply the selection with
+`POST /api/v1/items/{id}/fix-match` and a body such as
+`{"tmdb_id":1234,"expected_tmdb_id":null}`. Set `expected_tmdb_id` to the ID
+the item currently displays, or `null` for an unmatched item. A stale ID
+returns 409. The item retains its file associations and watch history, and
+the response includes the selected match and `metadata_needs_refresh`.
+
 `POST /items/{id}/reanalyze` re-runs ffprobe over **every** file on the item,
 not only the failed ones, synchronously, and returns
 `{attempted, repaired, still_failing, gone, problems}`. One node at a time
@@ -1490,6 +1857,12 @@ materializes the file: 8 concurrent materializations process-wide, 3 peers
 raced, a 3-second total budget. Exhausting that budget is
 503 `artwork_response_capacity`; a filename absent everywhere is 404.
 
+A movie or show in `GET /api/v1/items/{id}`, and in the `continue_watching` and
+`recently_added` rows of `GET /api/v1/hubs`, may carry `logo`, a URL of the
+same form for the title's own artwork logo: a PNG with transparency, which every
+`size` keeps. The key is absent when there is none, on every other kind, and in
+every other listing.
+
 `GET /api/v1/items/{id}/photo` serves the thumbnail for `?size=thumb` and the
 original bytes with range support otherwise. When enrichment has not produced
 a thumbnail yet it falls through to the original, because a real image beats a
@@ -1499,18 +1872,44 @@ natively.
 
 ---
 
+**Scrub previews.** `GET /api/v1/files/{id}/scrub-previews` answers
+
+```json
+{"generation": "3f0c…16 hex", "interval_ms": 10000, "tile_width": 320,
+ "tile_height": 180, "columns": 5, "rows": 5, "tile_count": 720,
+ "ready_tiles": 720}
+```
+
+The tile of a position is `min(position_ms / interval_ms, tile_count - 1)`,
+rounded down. It is on sheet `tile / (columns * rows)`, at column
+`tile % columns` and row `(tile % (columns * rows)) / columns`. A tile at or
+past `ready_tiles` has not been made: show the time alone. `generation` names
+the file revision and the recipe, so a sheet's address never changes meaning;
+sheets are `private, max-age=604800, immutable` with an `ETag`, the manifest is
+`no-store`. Every sheet is a full
+grid; places in the last one past `tile_count` are black. Neither route decodes video
+or waits for it. The manifest may take up to 1.5 s when this node has no
+complete set and asks the others, a sheet up to 4 s, so load both apart from
+the seek. Design, colour and cluster behaviour:
+[SCRUB-PREVIEWS.md](server/SCRUB-PREVIEWS.md).
+
 **Chapter thumbnails.** `GET /api/v1/files/{id}/chapters/{index}/thumb` is the
 watch view's chapter rail. `index` is the zero-based position in the item
 detail's `chapters` array for that file. The first request for a chapter
 runs one ffmpeg — an input-side seek to the chapter start plus two seconds
 (never past the chapter midpoint), one decoded frame, scaled to 320 px wide,
 JPEG — and keeps the result under the node's runtime cache at
-`chapter-thumbs/<file id>-<size>-<mtime>/<index>.jpg`; later requests are a
-file read. Two extractions run at once per node, each bounded to 15 s and
-2 MiB; a request that cannot get a slot within 10 s is answered 503 with
-`Retry-After`. A failed extraction leaves a marker and the route answers 404
+`chapter-thumbs/<file id>-<size>-<mtime>-<recipe>/<index>-<seek ms>.jpg`, where
+`<recipe>` is a short digest of the extraction arguments; later requests are a
+file read. Two extractions run at once per node, each bounded to 15 s, 2 MiB
+and one CPU thread admitted as companion work beside playback. A request
+that cannot get an extraction slot within 10 s, or a CPU thread within a
+further second (background maintenance or playback fills the node, or a
+viewer is waiting for capacity), is answered 503 with `Retry-After: 5` and
+`no-store`; so is an extraction stopped to give its thread to a waiting
+viewer. None of these leaves a failure marker. A failed extraction leaves a marker and the route answers 404
 for that chapter for an hour without running ffmpeg again. The response
-carries `ETag` (file id, size, mtime, index) and `private, max-age=604800`.
+carries `ETag` (file id, size, mtime, recipe, index, effective seek) and `private, max-age=604800`.
 When Settings → Playback → Chapter thumbnails is off the route answers 404
 and runs nothing. See [clients/WATCH-VIEW-LAYOUT.md](clients/WATCH-VIEW-LAYOUT.md).
 
@@ -1568,6 +1967,8 @@ cadence.
 | PUT | `/files/{id}/audio-offset` | bearer | Deprecated. Validates and echoes `offset_ms` clamped to ±15 000; persists nothing |
 
 Both decision handlers answer the same question and return the same body.
+A direct-play decision also carries `sent_stream` (§9.7) saying the original
+file is sent unchanged.
 `POST` validates the document, marks the caps as v2, and uses the same
 decision logic.
 `force`, `audio` and `subtitle` stay on the query string in both forms,
@@ -1593,7 +1994,7 @@ Flat query keys, all optional; absent caps fall back to the named `profile`
 | `hdr` | `1` when HDR may be shown directly — a *display* fact |
 | `dv`, `dvprofile`, `dvhls` | Dolby Vision decode, probed profiles (authoritative over `dv`), and whether preserved DV needs the copy-video HLS envelope |
 | `hdr10t` | `1` **only** when the client proved HEVC Main10 → PQ presentation |
-| `capver`, `hdrtypes`, `dvdecoders`, `dvraw`, `dvstatus` | Android probe evidence; logged only |
+| `capver`, `hdrtypes`, `dvdecoders`, `dvraw`, `dvlevels`, `dvstatus` | Android probe evidence; logged only. `dvlevels` is per decoder in `dvdecoders` order, `;`-separated: `profile:level` pairs (the highest level listed for each profile, platform constants), then `\|t` when that decoder can tunnel. Read from the query string of both forms: the `POST` keeps these in its query beside the capabilities document in its body |
 | `force` | `auto` (default) · `original` · `transcode` |
 | `audio`, `subtitle` | Request-local track indices; `subtitle=-1` is Off |
 
@@ -1607,13 +2008,54 @@ best-effort read. A client sending `v: 3` knows something the server does not,
 and reading its fields as if they meant what v2's mean is how a device is
 handed a stream it never claimed. Inside: `video[]` (per codec: `profiles`,
 `max_height`, `max_bitrate_bps`, `present[]` of `sdr`/`pq`/`hlg`,
-`dv_profiles`), `audio[]`, `containers[]`, `transports[]`, `dv_transport`,
+`dv_profiles`, and optionally `packaging[]`), `audio[]`, `containers[]`,
+`transports[]`, `dv_transport`,
 `progressive_hevc_sample_entries`, `hls_hevc_sample_entries`,
 `display: {hdr, dolby_vision, max_nits}`,
 `learned_limits[]`, `max_height`.
 An unrecognized `present` value deserializes to `Unknown` and matches nothing
 rather than failing the whole document. Empty `containers` defaults to
 `mp4,webm,mov`; empty `audio` to `aac,mp3`.
+
+`video[].packaging` names the files a client reads that codec from, for a
+client whose decoder is not the limit (added 2026-12-20). A server that reads
+it lists `video_packaging_v1` in `capability_features` of `GET
+/api/v1/server`; a client claims such a codec only to a server that does,
+because an older server ignores the field and would read the codec as claimed
+for every container. Each entry is
+`{container, track}`: `container` is the file's extension as the catalogue
+stores it (`mkv`, `mp4`, `mov`), compared without case; `track` is `native`
+(the container's own mapping, the default) or `vfw` (a Matroska
+`V_MS/VFW/FOURCC` track, which is how a remux from AVI is written). Any other
+`track` value matches no file. The rules:
+
+- A file of that codec packaged any other way is transcoded. So is one whose
+  Matroska row has no stored codec tag while the catalogue's tag backfill is
+  still running, or whose row has no stored probe (the backfill reads the
+  probe, so it never looked at that row), because the row cannot say which
+  mapping it is.
+- The claim covers whole files. Such a codec is delivered as the file itself
+  or re-encoded, never copied: not into a remux and not into a copy
+  rendition of an HLS session, whose fragmented MP4 no `packaging` entry
+  names. A file that direct-plays therefore lists no copy candidate in its
+  quality catalogue. `force=original` is the exception: it never re-encodes
+  video, and the client's own error path answers a copy it cannot show.
+- The list is exhaustive only when every `video[]` entry for the codec
+  carries one. One entry without it leaves the codec to `containers[]`, as
+  for any codec. At most 16 entries per `video[]` entry are read.
+- It bounds on-demand files only. Live TV admission reads the codec list.
+
+The body may also carry `"overrides": {"compatible_hdr_base": true}`, the same
+named override HLS create accepts ([PLAYBACK.md](PLAYBACK.md)). It is a
+per-title choice to play the HDR10-compatible base instead of Dolby Vision; for
+example, a hybrid's authored HDR10+ (`source.hdr10plus_authored`). It only
+lowers the plan. A copy or direct play that would keep Dolby Vision answers
+`preserve_dolby_vision: false`, `delivered_dynamic_range: "hdr10"` (or `"hlg"`)
+and the base's `delivered_hdr10plus`, and the server still picks the method. A
+plan that was not Dolby Vision, a transcode, a title without an
+HDR10-compatible base, or a remux on a node that cannot strip Dolby Vision is
+unchanged apart from a `reasons` note. `caps` stays the device's own report. The shared-title decision
+ignores the override.
 
 `progressive_hevc_sample_entries` is an additive, bounded progressive
 packaging constraint. Missing or `null` preserves legacy behavior; `[]`
@@ -1633,6 +2075,39 @@ The new preference applies to immutable VOD/fMP4; rolling MPEG-TS and Live TV
 retain their existing codec policy. A chosen HEVC recipe keeps its promised
 codec and output grade through recovery.
 
+For a muxed fMP4 HLS copy session, `hls_audio_sample_entries` can admit the
+selected TrueHD or DTS source track. Send unique exact values from this table.
+
+| Claim value | Source audio | HLS `CODECS` value |
+|---|---|---|
+| `mlpa` | Dolby TrueHD | `mlpa` |
+| `mp4a.A9` | DTS family, including DTS core and DTS-HD Master Audio | `mp4a.A9` |
+
+The catalog records the DTS family as `dts`. This entry requires a
+DTS-family decoder claim through `dts` in `audio`. Clients whose decoder
+supports only some DTS profiles omit the `mp4a.A9` claim.
+For TrueHD, declare a `truehd` decoder in `audio` or an
+encoded receiver route through `hls_audio_sinks`. Each receiver entry uses
+the `AudioSink` shape with `passthrough: true`, `max_channels`, and nonempty
+`sample_rates_hz` in source sample rates. Receiver codec names are `truehd`,
+`dts`, and `dts-hd-ma`. The selected TrueHD track must fit the declared
+receiver channel count and sample rate.
+
+Omit these fields or send empty lists to use the existing audio conversion
+policy. Audio timing offsets and MLP use that policy as well. The fields
+apply to a muxed copy session, for example a create body with `copy: true`
+and `split_audio: false`. Dolby Vision conversion also uses the muxed audio
+contract when the session cannot start as native FEL split output. Native FEL
+needs all of: `transport: "native"`, an automatic quality start, an `hev1`
+HLS sample entry, and either a split request (`split_audio` true or omitted)
+or a client without the `hls-split-av-v1` token. A split-capable client's
+`split_audio: false` retry is therefore muxed. Send the same `transport` in
+the decision query and the create body; the decision previews the automatic
+default start and reads an omitted `transport` as `native`. When native FEL is possible, conversion keeps its established
+audio policy. Split HLS, direct
+play, progressive remux, and encoded VOD use their existing audio contracts.
+Read the session's `delivered_audio` for the selected track's actual copy or encode decision.
+
 Both wire shapes translate into one `DeviceCaps` and then one `DeviceProfile`,
 so a client upgrading from the query form to the document must get the same
 verdict for the same hardware.
@@ -1650,7 +2125,8 @@ verdict for the same hardware.
 | `preserve_dolby_vision` / `convert_dolby_vision` | Keep DV signalling on a copy; rewrite Profile 7 RPUs to 8.1 in transit. The second is only ever true beside the first |
 | `delivered_dynamic_range` | What the plan actually delivers: `dolby_vision` · `hdr10` · `hlg` · `sdr` |
 | `delivered_dolby_vision_profile` | Omitted when the delivery carries no DV at all — which is not the same as unknown |
-| `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration |
+| `delivered_hdr10plus` | What the delivery does with HDR10+ (ST 2094-40) dynamic metadata: `copied` · `carried` · `generated` · `not_carried`. An attribute of an `hdr10` delivery, as the profile is of `dolby_vision`: the grade stays `hdr10`, and a label composes HDR10+ from the two. Omitted when no HDR10+ is involved or a transcode's carriage is known only once its session starts — no answer, never `not_carried`. Shared decisions omit it |
+| `source` | Container, codec, profile, dimensions, bit depth, HDR format, DV profile, bitrate, duration. `hdr10plus_authored`: for a Dolby Vision title, whether its HDR10 base carries HDR10+ of its own (an `hdr10` delivery keeps it, reported as `delivered_hdr10plus: copied`); omitted until the server has checked the file's current version, and for non-Dolby-Vision titles, whose `hdr_format` already says HDR10+. Shared decisions omit it |
 | `audio[]`, `subtitles[]` | The selectable tracks |
 | `selection` | Present only when `audio=` or `subtitle=` was sent |
 | `markers[]` | Skippable regions |
@@ -1786,35 +2262,45 @@ qualification; the design is
 - **Advertisement.** `GET /api/v1/server` (§4.1) carries
   `display_aware_auto_protocol: "route-v1"` and `playback_display_aware_auto`
   and `playback_auto_abr`, both always `true`
-  (`crates/plurxd/src/http/system.rs`). The native clients enter their
+  (`crates/plurxd-http/src/http/system.rs`). The native clients enter their
   recovery paths only when both are true and the protocol is `route-v1`.
 - **Capabilities.** The v2 capabilities document (§7.1) may carry the
   display's `presentation_target` (`DisplayCaps`) and `audio_sinks`
   (`DeviceCaps`; at most 16 entries), in
   `crates/plurx-core/src/playback/caps.rs`. A presentation target describes
-  the display; it grants no codec capability.
+  the display; it grants no codec capability. Under `audio_sink_version: 2`
+  each sink's `evidence` may state `decode_max_channels` (1–16, only with
+  `decode` or `offload`): the most channels the client's own decoder takes
+  for that codec. `max_channels` stays the output route's channel count. The
+  server encodes for a decoding client up to its decode ceiling and leaves
+  the fold to the client; without the field an encode stops at `max_channels`
+  and a copy has no ceiling.
 - **Decision and session responses.** `DecisionResponse`
-  (`crates/plurxd/src/http/stream.rs`) and the session-create `StartResponse`
-  (`crates/plurxd/src/http/hls/session_guard.rs`) may carry
+  (`crates/plurxd-http/src/http/stream.rs`) and the session-create `StartResponse`
+  (`crates/plurxd-http/src/http/hls/session_guard.rs`) may carry
   `display_aware_auto_protocol`, `quality_candidate_id` and
   `quality_candidates` (`QualityCandidate`,
   `crates/plurx-core/src/playback/candidate.rs`); all three are omitted when
   absent. `quality_candidates` lists each candidate ID once, however many
   workers offer that recipe. Create sets the protocol only when a quality owner was negotiated
-  (`crates/plurxd/src/http/hls/create.rs`). An optional candidate
+  (`crates/plurxd-http/src/http/hls/create.rs`). An optional candidate
   `planned_codec` describes its actual immutable output contract, such as
-  `h264` or `hevc`; it is not selection authority. Absent values preserve
+  `h264`, `h264-constrained-baseline` or `hevc`; it is not selection authority. Absent values preserve
   legacy handling. Candidate lookup still requires full recipe equality,
   source binding and current capability validation before starting a producer.
 - **Session create (§9).** An Auto ask for one candidate is
   `intent.selection.quality = {"mode":"auto","candidate_id":…}`. A typed
   recovery names its
   predecessor with `previous_session_id` and `reopen_reason`, one of `stall`,
-  `link`, `encode`, `decode`, `hold` or `authority` (`ReopenReason`,
-  `crates/plurxd/src/transcode/session_request.rs`; an unknown value is
-  refused). `stall` is the legacy untyped reopen. For the other five the
+  `link`, `encode`, `decode`, `hold`, `authority` or `route` (`ReopenReason`,
+  `crates/plurxd-media-core/src/transcode/session_request.rs`; an unknown value is
+  refused). `stall` is the legacy untyped reopen. `route` replaces the session
+  because the client's audio output route changed: its `caps` carry the new
+  audio claim, it keeps position and track, it is not a failure cause, and
+  like every activation it takes the playback pointer only from the exact
+  predecessor it names, so a stale route reopen is refused. For the other five the
   server tries to authenticate the cause against the incumbent candidate
-  (`authenticate_cause`, `crates/plurxd/src/http/hls/candidate_recovery.rs`):
+  (`authenticate_cause`, `crates/plurxd-http/src/http/hls/candidate_recovery.rs`):
   `link` needs a fresh negative link proof for that incumbent, `encode` live
   producer pressure, `decode` accepted decoder evidence, and `hold` and
   `authority` must not change the candidate. A cause that cannot be
@@ -1826,10 +2312,10 @@ qualification; the design is
   (`seg*.m4s` / `seg*.ts`) for a bound session may carry
   `X-Plurx-Link-Receipt` (a UUID nonce, valid 30 s) and
   `X-Plurx-Link-Media-Duration-Ms`
-  (`crates/plurxd/src/http/hls/segment.rs`). The client may echo one nonce
+  (`crates/plurxd-http/src/http/hls/segment.rs`). The client may echo one nonce
   back as the request header `X-Plurx-Link-Receipt` on a create; a missing,
   duplicated or malformed header is treated as no receipt
-  (`requested_receipt`, `crates/plurxd/src/http/hls/link_receipts.rs`).
+  (`requested_receipt`, `crates/plurxd-http/src/http/hls/link_receipts.rs`).
 - **Samples on `POST /api/v1/client-log` (§5.5).** Two optional objects,
   each refusing unknown fields:
   - `link_sample` (`ClientLinkSample`, `link_receipts.rs`): `receipt`,
@@ -1848,7 +2334,7 @@ qualification; the design is
     IPv6 client still get no receipts, so they are never acknowledged.
     Anything else gets the ordinary `204` with no header.
   - `candidate_recovery` (`ClientRecoverySample`,
-    `crates/plurxd/src/http/hls/candidate_recovery.rs`): `cause`, `event_id`
+    `crates/plurxd-http/src/http/hls/candidate_recovery.rs`): `cause`, `event_id`
     (a UUID), `candidate_id`, `recipe_digest`, `age_ms` (at most 15 s),
     `decoder_failed`, `rendered_elapsed_ms`, `position_progress_ms`,
     `dropped_frames`, `runway_ms`. Only `cause: "decode"` is accepted, and
@@ -1858,7 +2344,7 @@ qualification; the design is
     `X-Plurx-Recovery-Accepted: <event_id>`.
 - **Control exchange (§10).** `selection.quality` may be
   `{"mode":"auto","candidate_id":…}` (`QualitySelection`,
-  `crates/plurxd/src/playback_control.rs`), and `capabilities` may carry
+  `crates/plurxd-playback/src/playback_control.rs`), and `capabilities` may carry
   `presentation_target` and `decoder_caps: {revision, video[]}`
   (`DynamicCapabilities`); a missing value keeps the previous exchange's.
 
@@ -1868,8 +2354,13 @@ qualification; the design is
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/files/{id}/direct` | bearer | Original file bytes, full HTTP range support |
+| GET | `/files/{id}/direct` | bearer | Original file bytes with HTTP range support. The optional `speaker_source` query pins the original to a speaker-render source generation. |
+| GET | `/files/{id}/speaker-atmos/{track}` | bearer or file-scoped handoff | Return the version of a prepared speaker render for the current source and zero-based audio track. Return 404 when unavailable. |
+| GET, HEAD | `/files/{id}/speaker-atmos/{track}/{version}` | bearer or file-scoped handoff | Seekable stereo WAVE for that source version, with HTTP range support. A stale version returns 404. |
+| GET | `/hls/{session}/speaker-atmos/{track}` | session capability | Return the version of the speaker render for this HLS session: the source generation its create pinned, rebased to the session's achieved origin. `{track}` must be the session's selected zero-based source soundtrack. Return 404 for another track, a split soundtrack, a replaced source, an origin not measured exactly or a missing render. Served only by the node that owns the session: a session owned by another node gets 404 (never relayed), and the player keeps ordinary audio until renders are placed with their sessions. |
+| GET, HEAD | `/hls/{session}/speaker-atmos/{track}/{version}` | session capability | Seekable 48 kHz stereo float WAVE (a synthesized 44-byte header, then the render from the session's first sample), with HTTP range support. The version is re-derived on every request; a stale one returns 404. Owner-only, like discovery. |
 | GET | `/files/{id}/download` | bearer or query token | Original file attachment, full HTTP range support; does not register playback |
+| GET | `/files/{id}/audio-window` | bearer or query token | One soundtrack window as 16 kHz mono 16-bit PCM WAV, for [captions recognized on the viewer's device](features/DEVICE-CAPTIONS.md). Query: `audio` (track ordinal, required), `from_ms` (required, inside the file), `duration_ms` (default 30000, at most 60000; clamped to the file's end). Sample 0 is film time `from_ms`. Touches no playback session; `Cache-Control: private, no-store`. `400` for a bad parameter, `404` for an unknown file or missing source, `422 audio_window_undecodable`, `503 audio_window_busy` with `Retry-After` when no CPU thread is free. |
 | GET | `/files/{id}/stream.mp4` | bearer | Progressive fragmented-MP4 remux from a live ffmpeg pipe |
 | GET | `/stream/{id}/status` | bearer, owner-checked | Progress of one progressive remux |
 
@@ -1925,7 +2416,9 @@ the requested `start` is used and a warning is logged.
 
 The remux is `-c:v copy` with
 `-movflags frag_keyframe+empty_moov+default_base_moof+delay_moov` and
-`-avoid_negative_ts make_zero`. Ordinary HEVC copies are tagged `hvc1`,
+`-avoid_negative_ts disabled` from the start of the film, which keeps film time,
+or `make_zero` after a seek. No packet is from before the film, and from the
+start a late first picture is held from zero. Ordinary HEVC copies are tagged `hvc1`,
 because an `hev1`-tagged MKV copy plays audio-only or black in Safari. A
 preserved native-DV copy instead derives `dvh1`/`dvhe` from the structured
 source facts used by admission and passes `-strict unofficial`, retaining the
@@ -1953,6 +2446,8 @@ alike.
 | `delivered_bps` | Recent delivery rate in **bits** per second, or `null` before a window closes. Bits, because that is the unit a viewer's link is sold in |
 | `delivered_idle_ms` | Age of that rate. A client with a full buffer stops fetching, which is health, not a slow link — the rate keeps its last real value and this says how old it is, so a reader can tell a measurement from a memory |
 | `readrate` | Configured input pace as a multiple of realtime, so a client can say "at its limit" rather than implying the machine is the constraint. Default 4.0, admin-settable, `0` disables pacing; the first 30 s is delivered flat out so seeks stay instant |
+
+`sent_stream` describes what the remux sends; see §9.7.
 
 Entries disappear when the response body is dropped, which is the same moment
 the ffmpeg is taken down.
@@ -2009,7 +2504,7 @@ existing cache and source budgets. The hint creates no viewer session.
 |---|---|---|---|
 | POST | `/files/{id}/hls/sessions` | bearer | Creates a session; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/startup-decision` | full bearer | Previews local playback using stored evidence; body ≤ 64 KiB |
-| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, or the setting that keeps it off), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
+| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, the setting that keeps it off, or why this title stays on the Dolby Vision 8.1 conversion), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`; `none` carries the reason in `next` when Play would decline Full FEL: the answering node's stored FEL verdict refused the recipe this device's play asks for (no `ready` stage), or, with no stages and no `prepare`, the title scan found no full enhancement layer, the node's current encoder cannot rebuild that layer (unless the media pool may place the play on a peer that advertises it), or the device's capabilities admit no such recipe, e.g. a display that lists Dolby Vision without HDR10; a play served by a peer with another encoder class follows that peer's own verdict), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
 | POST | `/files/{id}/hls/prepare-startup` | full bearer | Accepts fresh VOD create inputs for bounded copy preparation; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/continuous-candidates` | bearer | Read-only continuous-quality pair negotiation; body ≤ 64 KiB (§9.6) |
 | POST | `/files/{id}/hls/continuous-sessions` | bearer | Creates a continuous-quality family session; body ≤ 64 KiB (§9.6) |
@@ -2097,11 +2592,28 @@ and they are reported by `GET /api/v1/system`.
 The response carries `session_id`, `playlist_url`, `duration_ms`,
 `start_seconds`, `media_origin_ms`, `height`, `encoder`, `vod`, `ladder`,
 `prior_kbps`, `delivered_dynamic_range`, `delivered_dolby_vision_profile`,
-`control`, `plan_notes`, `enhancement`.
+`delivered_hdr10plus`, `control`, `plan_notes`, `enhancement`.
 
-- `media_origin_ms` is the source-timeline timestamp represented by
-  player-local zero. A copy session can start on the keyframe *before*
-  `start_seconds`; an accurate transcode starts at the request.
+- `delivered_hdr10plus` is the session's answer to the decision field of the
+  same name, derived with the `hdr10plus` Playback info row so the two agree.
+  Shared Start omits it, as it omits that row.
+
+- `media_origin_ms` is the source-timeline timestamp of the first picture,
+  which AVPlayer and Media3 call player-local zero. A copy session can start
+  on the keyframe *before* `start_seconds`; an accurate transcode starts at
+  the request.
+- hls.js instead calls the earliest packet zero. That is usually sound kept
+  from just before the first picture. The media playlist then carries the
+  difference as a comment, `#PLURX-PICTURE-LEAD-MS:<ms>`, and a client built
+  on hls.js subtracts it from `media_origin_ms`. The comment is absent when
+  there is no difference. Other players ignore the line. Every copy playlist
+  can carry it: growing, whole-film (`vod: true`) and retained.
+- A copy session from 0:00 puts film time zero some whole seconds into its
+  media timestamps, so decode times do not start at 0. Players rebase on the
+  first segment, and WebVTT segments carry the same offset in
+  `X-TIMESTAMP-MAP`. A film whose first picture comes up to six seconds after
+  its first sound shows that picture from zero. Sound that `audio_offset_ms` moves ahead of the
+  film is not sent.
 - `vod` means the whole stream already exists on disk (a pre-transcode cache
   hit), so the player treats it like direct play and does not arm the stall
   watchdog's restart.
@@ -2121,7 +2633,11 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   delivered picture carries (`crates/plurx-core/src/playback/enhancement.rs`):
   `{active: ["FEL","RPU","DYN"], details: [{badge, active, text}],
   requires_effective_processing?: true}`. `active` lists the badges of the
-  active enhancements only, in display order; `details` has one plain sentence
+  active enhancements only, in display order. A badge is active only for
+  Cinema's own work: the server applied the enhancement itself, or it reaches
+  the display because the server converted or rebuilt the stream. The source's
+  own Dolby Vision delivered unchanged (direct play or a copy) has `details`
+  that say it is delivered unchanged for the display to apply, and an empty `active`. `details` has one plain sentence
   per enhancement that applies to the source — what it is when active, why it
   is unused when not. Clients render it rather than reconstructing the route:
   one pill per `active` badge after the dynamic-range badge, and an
@@ -2131,7 +2647,8 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   current, generation-matching `effective_processing` report; they clear with
   it on seek, fallback or replacement. Omitted for non-Dolby-Vision sources. A
   tone-mapped SDR play has no `active` badges, but its `details` still say what
-  the source carries and that none of it reaches an SDR picture.
+  the source carries and that none of it reaches an SDR picture; when processed
+  SDR was declined for the play, those rows also name the decline reason.
   `dv_metadata` (omitted for a non-DV source, and for a processed HDR10 or
   SDR delivery, whose rows ride `effective_processing`) is the Playback info
   `Dolby Vision metadata` row: `{in_file: {levels, cm_version, text},
@@ -2144,6 +2661,18 @@ The response carries `session_id`, `playlist_url`, `duration_ms`,
   carries its own, in its create response and in the `prepare` control action
   that announces it. The route comes from the selected processing plan, so a
   processed-HDR10 play is described as one before its first window report.
+- `hdr10plus` (omitted for a title the scan did not find HDR10+, unless its
+  re-encode carries generated HDR10+) is the Playback info `HDR10+ metadata`
+  row: `{delivered: {carried, text}, for_display: {carried, text}}`.
+  `delivered` says whether the stream carries ST 2094-40 metadata: copied from
+  the file, carried into a re-encode (VOD encodings of the HDR10 grade),
+  generated by Cinema from a Dolby Vision title's base-layer pictures (one set
+  per shot, for a display that reported no peak), or not carried with the
+  reason.
+  `for_display` follows the client's `display.hdr10plus`, and never claims the
+  metadata reaches a display that was not sent it. Omitted for a re-encode
+  whose owner is another node, which cannot say whether it carries it.
+  Clients render each sub-row's `text` in that order.
 
 | Status | Code | When |
 |---|---|---|
@@ -2218,7 +2747,7 @@ used only when `SUPPLEMENTAL-CODECS` is declared, because advertising that
 from a version-7 master makes AVPlayer reject an otherwise valid Profile
 8.1/8.4 rendition.
 
-Before a master is published, plurx reads the exact initialization object for
+Before a master is published, Cinema reads the exact initialization object for
 that session and validates its fMP4/HEVC codec description. The inspection is
 part of the existing five-second response-publication budget and is fenced to
 the same owner as the playlist response. It never falls back to scanner-guessed
@@ -2258,19 +2787,35 @@ across an `#EXT-X-DISCONTINUITY` — and `media_owner_lost` is a 410 rather than
 another 503 so that a client understanding no code at all still reads "gone"
 and stops waiting.
 
+A rolling session whose producer fails for good while its owner is alive and
+serving (before its first publication, or later for want of capacity) is not
+an owner loss, and the owner never takes over its own route. The owner ends the
+durable route once the worker has retired, within a lease tick or two, so
+requests read `media_session_ended` instead of waiting on
+`vod_resurrection_unavailable` for a takeover; the client's fresh create is
+placed again, possibly on another node. A rolling session whose worker is gone
+for any other reason (a restart, a lost lease, lost serving authority, a
+process that is shutting down, a cancelled start) keeps a retryable 503 until a
+survivor claims it or maintenance retires the expired route; it is never
+rebuilt as VOD, because that is not the presentation it was serving.
+
 ### 9.3 `GET /hls/{session}/status`
 
 Registered outside the `{segment}` catch-all: a static path segment wins over
 a parameter regardless of registration order, and `status` is not a valid
 segment name anyway.
 
-The body is an **untagged** two-arm enum, so existing live clients see
-byte-for-byte the object they already consume. VOD is the primary
+The body is an **untagged** two-arm enum, so existing live clients see the
+object they already consume, with only additive optional keys such as
+`sent_stream`. VOD is the primary
 presentation, and its arm carries `producer_state`, `producer_hold`,
 `producer_decision`, `published_end_ms`, `ready_ahead_end_ms`,
 `fetched_end_ms`, `ahead_seconds`, `materialized_segments`/`_bytes`,
 `planned_segments`/`_bytes`, `working_set_bytes` and its budget, `admitted`,
-`delivered_bytes`, `delivered_bps`, `suspended`, `final`.
+`delivered_bytes`, `delivered_bps`, `suspended`, `final`, and `sent_stream`
+(§9.7), the session's description of what it sends. The rolling
+(`presentation: live-recovery`) arm carries the same `sent_stream` once the
+session has recorded its plan.
 
 Selected finite software producers also expose optional `resource_service`:
 `generation`, `phase`, `unit`, `completed`, `units_per_second`, `interval_ms`,
@@ -2454,6 +2999,137 @@ Nothing that may succeed on a retry answers a 4xx other than 429, because
 clients settle any other 4xx as a final refusal and would silently cancel the
 viewer's change.
 
+### 9.7 `sent_stream` — what the server sends, on every playback response
+
+One optional object, the same type everywhere, describes what the server is
+sending for one playback session. Players draw the "Sent" (or "Planned")
+column of Playback info from it and from nothing else. It is carried by:
+
+| Response | When present | `session.kind` / `session.id` |
+|---|---|---|
+| `GET /hls/{session}/status`, VOD arm (§9.3) | Every VOD session, encode or copy | `hls` / the session id |
+| `GET /hls/{session}/status`, rolling live-recovery arm | Once the session has recorded its plan (every session a start builds) | `hls` / the session id |
+| `GET /stream/{id}/status` (§8.3) | Once the remux's plan is recorded | `progressive` / the `?stream=` id (see below) |
+| `GET /live-tv/sessions/{capability}/status` (§17.4) | Once the delivery plan exists | `live_tv` / the session id |
+| `GET`/`POST /files/{id}/decision` (§7) | Only for `delivery.mode = direct` | `direct_file` / the body's `file_id` as a decimal string |
+
+A remux or transcode decision carries none: its session does not exist yet,
+and the session's status describes it. On the HLS status the rolling arm and
+the VOD arm carry the same object; the activity listing does not.
+
+```json
+"sent_stream": {
+  "session":   {"kind": "hls", "id": "…"},
+  "rendition": "…",
+  "packaging": {"value": "hls", "basis": "planned"},
+  "container": {"value": "fmp4", "basis": "planned"},
+  "video": {
+    "action":        {"value": "encode", "basis": "planned"},
+    "codec":         {"value": "hevc", "basis": "planned"},
+    "profile":       {"value": "main10", "basis": "planned"},
+    "width":         {"value": 1920, "basis": "planned"},
+    "height":        {"value": 1080, "basis": "planned"},
+    "dynamic_range": {"value": "hdr10", "basis": "planned"},
+    "dolby_vision_profile": {"value": 8, "basis": "planned"},
+    "bitrate_bps":   {"value": 8000000, "basis": "planned"},
+    "frame_rate":    {"value": {"numerator": 24000, "denominator": 1001}, "basis": "planned"}
+  },
+  "audio": {
+    "action":       {"value": "encode", "basis": "planned"},
+    "source_index": {"value": 1, "basis": "planned"},
+    "codec":        {"value": "aac", "basis": "planned"},
+    "channels":     {"value": 2, "basis": "planned"},
+    "bitrate_bps":  {"value": 192000, "basis": "planned"},
+    "language":     {"value": "eng", "basis": "planned"}
+  }
+}
+```
+
+Rules a reader can rely on:
+
+- **HDR10+ is an attribute of `dynamic_range`.** `video.hdr10plus` (`copied` ·
+  `carried` · `generated` · `not_carried`) says whether an `hdr10` picture
+  carries HDR10+ dynamic metadata, in the vocabulary of the decision's
+  `delivered_hdr10plus`. Absent is no answer: no HDR10+ involved, or a
+  re-encode whose writer has not reported yet — the start response's answer
+  then stands.
+
+- **Keyed.** `session` is always present, and `session.id` is always a JSON
+  string: a direct-play key is `"42"` while the decision's `file_id` is the
+  number `42`. A client discards a description whose `session` (or, within an
+  HLS session, `rendition`) is not the one it is playing, so a late answer
+  from a previous session is never drawn.
+- **The audio is the default soundtrack.** A split HLS presentation offers one
+  soundtrack per source track; `audio` describes the one the master marks
+  `DEFAULT=YES` (the requested track, otherwise the first). A player may
+  switch, so a client compares `audio.source_index` with the track it has
+  selected and drops `audio` when they differ.
+- **Progressive key.** A progressive remux is keyed by the client's
+  `?stream=` id, and a seek re-opens the remux under the same id, replacing
+  the description with the new remux's. A client that changes the audio track
+  or anything else about the remux opens it under a new id, or the status may
+  briefly describe the previous remux under the same key.
+- **Every value is optional and attributed.** Each value is
+  `{value, basis}`; `basis` is `planned` (what the server decided to produce)
+  or `sampled` (what it observed in its own output). **No producer sends a
+  sampled value today**, so every basis is `planned` and clients draw
+  "Planned"; `sampled` is reserved for output the server measures, and a
+  client draws "Sent" only when one appears.
+- **Unknown is absent.** A producer that does not know a value sends no key
+  for it, and never sends the source's value in its place.
+- **A copy is a fact, not a copy of values.** `action: copy` means the track
+  is sent as the file has it: draw the source track ("Original track") for
+  every value the copy leaves unchanged, and expect no codec, size, rate or
+  channel values for it. A video copy can still change its signalling — strip
+  Dolby Vision to its HDR10 base, convert Profile 7 to 8.1, refit it — so VOD,
+  rolling and progressive copies carry the planned `dynamic_range` and, when
+  Dolby Vision survives, `dolby_vision_profile`. Draw those instead of the source's.
+  `packaging: file` (direct play) means the whole file is sent unchanged;
+  there are no `video` or `audio` objects.
+- `source_index` and `language` identify the selected audio track, so they
+  appear for either action.
+- **A copy may carry another track of the same program**, such as a film's own
+  Atmos E-AC-3 in place of its TrueHD. `source_index` still names the selected
+  track; the copy then has `codec` and `channels`, and they describe what is
+  sent.
+- `audio.object_audio` (`truehd_atmos` · `eac3_joc` · `dts_x`) says the sent
+  track carries object audio. Absent means it carries none, as an encode never
+  does, or that the server does not know.
+
+Vocabularies: `packaging` `file | progressive | hls`; `container`
+`fmp4 | mpegts`; `action` `copy | encode`; codecs are ffmpeg names (`h264`,
+`hevc`, `aac`, `eac3`); `profile` is the server's encoder profile name (`main10`,
+`high`, `constrainedbaseline`); `dynamic_range` `sdr | hdr10 | hlg | dolby_vision`
+(HDR10+ reads `hdr10`, as in the decision); `dolby_vision_profile` is the
+profile number the sent bytes carry; `bitrate_bps` is a target average in bits
+per second, the encoder's target rather than a measurement (under QVBR or CRF
+too).
+
+What each producer fills today:
+
+| Producer | Values | Basis |
+|---|---|---|
+| VOD encode | video codec, profile, width, height, dynamic range (the delivered grade: a Dolby Vision plan to SDR reads `sdr`, one to Profile 8.1 reads `dolby_vision` / 8), bitrate, frame rate; audio from the typed delivery | planned |
+| VOD copy | video `copy` with dynamic range and Dolby Vision profile; audio from the typed delivery, else `copy` or `encode` with codec `aac` | planned |
+| VOD split soundtrack | the default soundtrack's own recipe: `encode` AAC with channels and bitrate, or `copy` for a prepared source or TrueHD copy | planned |
+| Rolling HLS encode | video codec (the sample-entry family the master's CODECS name), width and height (the master's planned output size), dynamic range (the delivered grade, as Start reports it); audio from the typed delivery, else `encode` AAC when the producer runs the legacy AAC arguments | planned |
+| Rolling HLS copy | container `fmp4`; video `copy` with dynamic range and Dolby Vision profile (the served copy flags, as Start's badge); audio from the typed delivery, else `copy` or `encode` AAC | planned |
+| Progressive remux | video `copy` with the decision's dynamic range and Dolby Vision profile; audio from the typed delivery, the AAC 2.0 256 kb/s fallback, or `copy`; no `audio` when the requested track does not exist | planned |
+| Live TV | container; encoded video codec, plus the profile when the encoder command pins it (`high` on the software encoder, `constrainedbaseline` for a decoder that needs it), and width and height when the plan scales; encoded audio codec | planned |
+| Direct play | `packaging: file` | planned |
+
+A rolling encode omits the video bitrate and profile (the session does not
+record them), the frame rate (the session freezes the source's rate, and a
+contract that normalizes geometry may change the output's) and the container
+(a retry may change the muxer). Its audio
+is absent when the session records neither a typed delivery nor the legacy
+AAC encode. Live TV omits an encoded track's channel count (the plan holds a ceiling the
+encoder may lower), a hardware encode's profile (the encoder's own default),
+an encode's dynamic range, the frame rate (no filter fixes it) and an unscaled
+encode's frame size (the tuner's, only probed). The older
+`stream_format` object on the VOD status stays unchanged for existing
+clients.
+
 ---
 
 ## 10. Playback — the control protocol
@@ -2510,7 +3186,9 @@ the player's stage timeline (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md).
 `stage` is `first_frame` (waiting for the first frame), `qualifying` (waiting
 for the title's quality measurement), `preparing` (the processed trial) or
 `declined`; staged is the `prepare` action and active is
-`effective_processing`, so neither repeats here. `blocking` is
+`effective_processing`, so neither repeats here. A staged successor the server
+takes back before the switch (its capacity was needed, or it expired) is
+reported as `declined` with its reason. `blocking` is
 `{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
 `{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
 private header, so an older ingress drops it and the response is what it was.
@@ -2643,7 +3321,7 @@ No user credentials are forwarded and all discovery responses are uncacheable.
 
 | Method | Path | Auth | What it does |
 |---|---|---|---|
-| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. |
+| GET | `/api/v1/files/{id}/subs/{subtitle}` | bearer | Use a numeric track index with optional `.vtt` for WebVTT. Optional `revision` reads the ready representation named by playback control. Use `stored.vtt?track_id={downloaded_subtitle_id}` for a complete saved track by stable ID. This form returns 404 for a missing ID or a track absent from the current source revision, and 400 if combined with `revision`. A track that must be extracted first and finds no CPU thread free within a few seconds answers 503 `subtitle_pending` with `Retry-After`; ask again. |
 | GET | `/api/v1/subtitle-provider` | admin bearer | Configured flags, account username, automatic mode and language codes; never the API key or password |
 | PUT | `/api/v1/subtitle-provider` | admin bearer | Update optional `api_key`, `username`, `password`, `automatic` and `languages`; omitted fields are retained, empty secrets clear them |
 | GET | `/api/v1/subtitle-transcription/jobs/{id}` | admin bearer | Safe exact-job stage, attempt, reason and successful result identity; no paths, raw payload or child stderr |
@@ -2651,6 +3329,7 @@ No user credentials are forwarded and all discovery responses are uncacheable.
 | POST | `/api/v1/files/{id}/subtitles/download` | bearer | Accept `{language, provider_file_id}`, revalidate against search results, acquire and return `{subtitle_index, already_downloaded}` |
 | GET | `/api/v1/files/{id}/subs/{index}/overlay.json` | bearer | The `pgs-v1` overlay manifest |
 | GET | `/api/v1/files/{id}/subs/{index}/overlay/{generation}/objects/{object}` | bearer | One immutable overlay PNG, addressed by content hash |
+| GET | `/api/v1/files/{id}/dv/active-area.json` | bearer | The `dv-active-area-v1` Dolby Vision Level 5 active-area timeline, a caption placement hint ([design](clients/DV-LEVEL5-CAPTION-HINT.md)). `200` with `ETag`, `304` for a matching `If-None-Match`, `202 {"state":"preparing"}` while the levels job reads the title, `404` with a typed code otherwise |
 
 The optional `revision` query is the opaque `delivery.subtitle_revision`
 from the current playback-control response. It reads cached bytes only and
@@ -2719,6 +3398,42 @@ failure was a plain 503, which both native clients read as "still preparing"
 and polled for ten minutes while showing nothing. Clients keep treating a
 codeless 503 on `overlay.json` as a wait, for older servers.
 
+The active-area route answers from the durable outcome the Dolby Vision
+levels pass records per source generation (`dv_active_area`), never from
+work done per request. A `200` body is:
+
+```json
+{"format":"dv-active-area-v1","generation":"<64 hex>",
+ "frame":{"width":3840,"height":2160},"time_base":{"num":1,"den":24000},
+ "runs":[{"start":0,"end":1950000,"step":1001,
+          "area":{"top":0.1204,"bottom":0.1204,"left":0,"right":0}},
+         {"start":1950000,"end":2316000,"step":1001,"area":null}],
+ "malformed":0}
+```
+
+Run `start` and `end` are ticks of `time_base` on the source timeline of
+`pgs-v1` cue times: raw source PTS minus the container's format start, so a
+session's `media_origin_ms` is that timeline's value at player-local zero.
+`step` is the shortest frame duration in the run, `area` the active area as
+fractions of `frame` (`null` when unknown, all zero for a run without a bar),
+and `malformed` the pictures whose Level 5 could not be trusted. `ETag` is
+the quoted `generation`, and an `If-None-Match` naming it (weakly, in a list
+or as `*`) answers `304` with no body. A miss (no outcome for the file's
+current size and mtime) asks for the levels job under its usual dedupe key
+and answers `202`; the source is read in the background, so a client asks
+again on its next bind rather than polling. A file whose probe has not run
+yet is also `202`.
+
+| Code | Status | Means |
+|---|---|---|
+| `no_active_area` | 404 | Not a Dolby Vision HEVC profile 5, 7 or 8 source with an RPU, or Level 5 is zero or unknown in every picture |
+| `unreadable` | 404 | The levels record is unreadable: no RPU, nothing parsable, or the read degraded after its attempt limit |
+| `too_variable` | 404 | The timeline's JSON is over 256 KiB |
+| `refused` | 404 | The levels were read, but the packet listing, timing, frame size or container origin cannot yield a trustworthy timeline |
+
+Each code holds for the source generation that recorded it; a changed source
+is read again. A codeless 404 means the file does not exist.
+
 ---
 
 ### Progressive English translation
@@ -2775,12 +3490,12 @@ verify automatically after an administrator enables the route.
 
 | Method | Path | Credential | Meaning |
 |---|---|---|---|
-| GET, PUT | `/api/v1/files/{id}/subtitles/{index}/timing` | bearer with `who` checked for PUT | Read or shift a stored AI track by `offset_ms` within ±15 seconds. The `track_id` query binds the action to the stable track. |
+| GET, PUT | `/api/v1/files/{id}/subtitles/{index}/timing` | bearer with `who` checked for PUT | Read or shift a stored AI track by `offset_ms` within ±15 seconds. The `track_id` query binds the action to the stable track. For a downloaded provider track, GET with `track_id=provider:<id>`, `sync_audio_index` (audio ordinal) and `original_dialogue=true` previews timing against a saved speech transcript of that file revision. Returns `track_id`, `audio_index`, `vtt_sha256` of the original subtitle, `rate`, `offset_ms` and `confidence`. Apply `cue_ms * rate + offset_ms` before manual trim. Missing or inconclusive speech returns 400. A stale track returns 409. The preview never changes shared timing. |
 | GET, PUT | `/api/v1/ai-subtitles/preferences` | bearer | Read or save the current account's subtitle `language` and `mode` (`auto`, `always`, or `off`). Accounts without a saved preference follow the server defaults. |
-| GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
+| GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. A node's `label` is its hostname for an admin and its node id for anyone else. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
 | PUT | `/api/v1/ai-subtitles/settings` | admin bearer | Replace the document; the body is every field plus `expected_revision`. A stale revision is `409 configuration_conflict`. |
 | GET | `/api/v1/files/{id}/ai-subtitles` | bearer | Describe the existing English track or the available AI route for this file. The optional `target` defaults to `en`. Pass `audio_index` for the soundtrack in the player. |
-| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. |
+| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. A text route whose source track must first be extracted answers at once with `state` `queued` and `reason` `preparing_source`, and extracts it afterwards; keep reading the operation. If that track proves unusable, an `auto` operation changes its `route` to `audio`. |
 | GET | `/api/v1/ai-subtitles/operations/{id}` | bearer | Read the current account’s exact operation, including progress and stored-track identity. |
 | GET | `/api/v1/ai-subtitles/operations/{id}/cues` | bearer | Read up to 90 seconds of accepted cues and report the contiguous coverage around the requested position. |
 | PUT, DELETE | `/api/v1/ai-subtitles/operations/{id}/viewer` | bearer | Update or release this account's playback demand. PUT takes `position_ms`, `playback_rate`, and optional `playback_id`. DELETE takes optional `playback_id` as a query parameter. |
@@ -2828,6 +3543,10 @@ existing import grant; it does not start work on the Source.
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions` | import grant | Cursor page of committed captions for shared playback. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions/{asset}/manifest` | import grant | Playback-window coverage and segment descriptors; requires `position_ms`. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/captions/{asset}/segments/{segment}` | import grant | Bounded caption segment; requires the manifest `lease` query value. |
+
+Creating or retrying a translation whose source track must first be
+extracted, and finds no CPU thread free within a few seconds, answers 503
+`subtitle_pending` with `Retry-After`; ask again.
 
 Shared caption reads are grant-bound and revalidate the Source asset authority.
 Expired snapshots require refreshing the caption page and manifest; the reads
@@ -2965,7 +3684,9 @@ non-VOD playlist is 410 `package_corrupt`. Segment names must match
 `segNNNNN.ts` exactly. The subtitle route accepts exactly two names,
 `index.m3u8` and the literal `seg00000.vtt`, and re-extracts a pruned sidecar
 only when the current file row still names the same path, size and mtime the
-package snapshotted — otherwise 410 `source_changed`.
+package snapshotted — otherwise 410 `source_changed`. When no CPU thread is
+free for that re-extraction within a few seconds it answers 503
+`subtitle_pending` with `Retry-After`; ask again.
 
 ### 12.4 How to read a package
 
@@ -3005,6 +3726,18 @@ valid URL, the only way forward is to release and start over.
 | DELETE | `/api/v1/items/{id}/reading-state?file_id=` | bearer | Clears it. 204 |
 | POST | `/api/v1/items/{id}/get-it-back` | admin | Ask Curator to download an offloaded movie, episode, season or show again (synchronous `reacquire` webhook). 200 `{matched, state, message}`; 409 `not_offloaded` / `no_external_ids` / `curator_not_configured`; 502 `curator_unreachable` / `curator_too_old` / `curator_refused_key` |
 | GET | `/api/v1/items/{id}/offload-status` | bearer | Curator's current state for an offloaded title, read through and never stored (`reacquire_status` webhook). Same answer and errors as `get-it-back`; `state` also `offloading`, `offloaded`, and an unknown state is relayed as text |
+| GET | `/api/v1/binge` | bearer | The caller's binge plans as Curator reports them (`plans`, `plan_shows`), plus joinable `open_plans`. Each `plans` or `open_plans` entry includes `show` (the local show item id matched by TMDB/IMDb id, or `null`). The response also includes `me` (the caller's user id) and `local` (`starting`, `asked`, `joined`, `leaving`, `invitations`, `invited`, `skips`). Wire ids become local user ids (`null` if unknown), `issuer` is dropped, `requested_by` only for members and admins. Off: 200 `{supported:false, reason}` (`upgrading`, `no_curator`, `unsupported`); 502 `curator_unreachable` |
+| GET | `/api/v1/binge/shows/{id}` | bearer | One show's plan, the same way, with `show`, `me` and `local` for that show. To the person whose request the owner declined in the last 7 days, `state` is `declined` with the owner's `declined_reason`; everyone else reads `none`. 404 `show`; 409 `no_external_ids` |
+| GET | `/api/v1/binge/people` | bearer | Who the caller may invite: `{supported, people:[{id, username}]}`, every other user by username (the set `start` accepts; no wire ids). Off: 200 `{supported:false, reason}` |
+| POST | `/api/v1/binge/shows/{id}/start` | bearer | Start a plan: body `{from?, invite?: [user ids]}` (deduplicated, self dropped, at most 20; an unknown user is 404). 200 `{started, invitations}`; 409 `plan_exists` / `already_starting` / `not_startable`. Every binge write: 409 `upgrading` / `no_curator` / `unsupported`, 502 `curator_unreachable`, except the consent withdrawals (leave, taking a skip back, decline, withdraw), which answer whatever Curator's state and are refused only 409 `upgrading` |
+| POST | `/api/v1/binge/shows/{id}/join` | bearer | Ask to join (or resume in) the show's open plan with the lowest id; body `{from?}`. 200 `{asked, plan_id}`; 409 `no_open_plan`, or `already_starting` while a start the caller withdrew on the show is still being taken back |
+| POST | `/api/v1/binge/shows/{id}/leave` | bearer | Leave the show's plan, or withdraw a start. 200 `{left}`; 403 `not_a_member` |
+| POST | `/api/v1/binge/shows/{id}/end` | bearer | End the show's plan: its requester, or an admin (sent with `admin: true`). 200 `{ending, plan_id}`; 403 `not_requester`; 409 `no_open_plan` |
+| POST, DELETE | `/api/v1/binge/episodes/{id}/skip` | bearer | *Skip this episode* for an active member (sent once; 200 `{skipped, new}`; 400 for a special; 403 `not_a_member`), or take it back (200 `{cleared}`; Curator is sent one `unwatched` with `skip_undone`, unless the caller has watched the episode since) |
+| GET | `/api/v1/binge/invitations` | bearer | `{received, sent}`: invitations to the caller and the pending ones they sent (invitees shown to their inviter only) |
+| POST | `/api/v1/binge/invitations/{id}/accept` | bearer | Join the invitation's plan; body `{from?}`. 200 `{done, plan_id}`; 404; 409 `no_open_plan` / `not_pending` |
+| POST | `/api/v1/binge/invitations/{id}/decline` | bearer | Turn it down (nothing sent). 200; 404; 409 `not_pending` |
+| DELETE | `/api/v1/binge/invitations/{id}` | bearer | The inviter takes back a pending invitation. 204; 404 |
 | GET | `/api/v1/items/{id}/annotations` | bearer | `{ratings, watchlist, favorite}`. `ratings` holds `{source, value, scale, votes?}` per source with a score (`imdb` /10, `rotten_tomatoes`, `metacritic`, `tmdb` /100), in that order, movies and shows only. It is fetched from TMDB and OMDb on first read and kept 14 days. `watchlist` is false once a listed movie is watched (or every episode of a listed show is) |
 | PUT / DELETE | `/api/v1/items/{id}/watchlist` | bearer | Put a movie or show on, or take it off, the reader's watchlist. 204; 400 for other kinds |
 | PUT / DELETE | `/api/v1/items/{id}/favorite` | bearer | The same for the reader's favorites |
@@ -3012,16 +3745,16 @@ valid URL, the only way forward is to release and start over.
 | GET / POST | `/api/v1/tags` | bearer | Custom tags ([CUSTOM-TAGS-PLAN.md](features/CUSTOM-TAGS-PLAN.md)). GET: `{tags, can_manage_household, colors}`, household tags plus the reader's own. POST `{name, color?, scope:"household"\|"private"}` → 201 tag; household needs the `manage_tags` grant (admins hold it); 409 when the name exists in that scope |
 | PATCH / DELETE | `/api/v1/tags/{id}` | bearer, editable | PATCH `{name?, color?, archived?, suggest_terms?}`. DELETE → 204; 409 `tag_in_use` naming the rows that use it unless `?force=1`, which drops it from those rules |
 | POST | `/api/v1/tags/{id}/merge` | bearer, editable | `{into}`: memberships, rejections and rows move; same scope only |
-| GET / POST | `/api/v1/tags/{id}/items` | bearer | GET a page of the tagged titles (`offset`, `limit`, `sort`); POST (editable) `{add, remove}` item ids, ≤ 5000 |
-| GET | `/api/v1/tags/{id}/item-ids` | bearer | `{item_ids}`: every title carrying the tag |
+| GET / POST | `/api/v1/tags/{id}/items` | bearer | GET a page of the tagged titles (`offset`, `limit`, `sort`); POST (editable) `{add, remove}` item ids (numbers or exact decimal text), ≤ 5000 |
+| GET | `/api/v1/tags/{id}/item-ids` | bearer | `{item_ids}`: every title carrying the tag; `item_ids_text` repeats them as exact decimal text when one is too large for a JavaScript number |
 | GET / POST | `/api/v1/tags/{id}/suggestions` | bearer, editable | The review queue: titles whose classifier terms match the tag's `suggest_terms`, not tagged, not rejected: `{suggestions:[{item, matched}], total}`. POST `{accept?, reject?, restore?, accept_all?}`. Nothing is tagged until accepted |
 | GET | `/api/v1/tags/{id}/rejected` | bearer, editable | `{items}`: rejected suggestions, newest first |
-| GET / PUT | `/api/v1/items/{id}/tags` | bearer | `{tags}` visible on the title. PUT `{tag_ids}` sets the caller-editable subset exactly; tags the caller cannot edit are untouched; 400 for seasons and episodes |
+| GET / PUT | `/api/v1/items/{id}/tags` | bearer | `{tags}` visible on the title. PUT `{tag_ids}` sets the caller-editable subset exactly; tags the caller cannot edit are untouched; 400 for seasons, episodes, and folders or photos inside a folder |
 | GET / POST | `/api/v1/rows` | bearer | Saved rows: `{rows, can_manage_household}`; POST `{title, spec, scope}` → 201. `spec` is `{all_of, any_of, none_of: [{tag}\|{genre}], libraries, kinds, sort, unwatched, limit}` |
 | POST | `/api/v1/rows/preview` | bearer | `{spec, limit?}` → a page and `total` before saving |
 | PATCH / DELETE | `/api/v1/rows/{id}` | bearer, editable | Edit `{title?, spec?}` or delete |
 | GET | `/api/v1/rows/{id}/items` | bearer | A row's result ("See all"): `{items, total, offset, limit}` |
-| GET | `/api/v1/home/rows` | bearer | What Home draws: `{layout:[{key, kind, row_id}], rows:{id:{title, items, total}}}`, visible entries only, empty rows left out. Built-in keys: `continue_watching`, `next_up`, `watchlist`, `favorites`, `recently_added`, `coming_soon`, `libraries` |
+| GET | `/api/v1/home/rows` | bearer | What Home draws: `{layout:[{key, kind, row_id}], rows:{id:{title, items, total}}}`, visible entries only, empty rows left out. Built-in keys: `continue_watching`, `next_up`, `binging` (the binge plans rail, drawn from `GET /binge`), `watchlist`, `favorites`, `recently_added`, `coming_soon`, `libraries` |
 | GET / PUT / DELETE | `/api/v1/home/layout` | bearer | The reader's order with hidden entries: `{entries:[{key, hidden}], source:"user"\|"household"\|"builtin", rows, can_manage_household, is_admin}`. Each of `rows` is a saved row plus `matching` (playable titles it matches now) and `empty_tags:[{id, name, editable}]` (when `matching` is 0, the tags its rule needs that no title carries), so Customize Home can say why a row is not on Home (`POST /rows` and `PATCH /rows/{id}` answer with the same shape); PUT `{entries}`; DELETE returns to the household default |
 | PUT / DELETE | `/api/v1/home/default-layout` | admin | The household default Home order (household rows only) |
 | GET / PUT | `/api/v1/users/{id}/grants` | admin | `{grants:["manage_tags"]}` |
@@ -3140,6 +3873,7 @@ It is accepted only here, and only for its currently authorized file:
 | `POST /api/v1/files/{id}/hls/sessions` | `id` is the handed-off file |
 | `GET /api/v1/files/{id}/direct` | `id` is the handed-off file |
 | `GET /api/v1/files/{id}/subs/{subtitle}` | `id` is the handed-off file |
+| `GET /api/v1/files/{id}/scrub-previews`, `…/{generation}/{sheet}` | `id` is the handed-off file |
 | `POST /api/v1/items/{id}/progress` | `id` is the handed-off file's item |
 | `POST /api/v1/client-log` | none: reports are attributed to the user |
 | `DELETE /api/v1/playback-handoffs/self` | itself |
@@ -3249,11 +3983,14 @@ The preparation status read and the enhancement Prepare request require an authe
 | GET | `/api/v1/analysis/summary` | Counters plus a queue-health verdict |
 | GET | `/api/v1/analysis/coverage` | This node's index coverage measurement: the one running (progress) and the last result |
 | POST | `/api/v1/analysis/coverage` | Starts a measurement in the background unless one is running. 202 either way; `started` says which |
+| GET | `/api/v1/analysis/shared-start` | This node's shared-start qualification: `state` (`idle` · `running` · `finished` · `yielded` · `stopped` · `rig_limited` · `failed`), progress, `next_file_id` where an unfinished run stopped, and the result `lines`. To follow one run, pass its `run_id` and the previous response's `next` as `after`. A replaced run returns 409. [the shared-start qualifier guide](playback-control/SHARED-START-QUALIFICATION.md) defines the lines |
+| POST | `/api/v1/analysis/shared-start` | Starts a qualification on this node: `{"library_id", "scope": "all"\|"hdr", "file_ids": [], "clients": [], "positions": [], "from_file_id"}`; a `library_id` or `file_ids` must select at least one file. Positions are nonnegative seconds and default to zero. 202 with its `run_id` and status. A concurrent start returns 409. It creates no session and writes nothing to the store |
+| POST | `/api/v1/analysis/shared-start/stop` | Stops the running qualification. Supply its `run_id` to fence the request against a newer run. Children are joined before it reports `stopped` |
 | GET | `/api/v1/analysis/jobs` | Keyset history page with server-side filter and search |
 | GET | `/api/v1/analysis/jobs/{id}` | One job's exact durable state and attempt history |
 | DELETE | `/api/v1/analysis/jobs/{id}` | Cooperative cancellation |
-| POST | `/api/v1/analysis/jobs/{id}/retry` | Creates a successor for one terminal job |
-| POST | `/api/v1/analysis/reopen` | Bulk reopen; **dry-run by default**; optional `last_error_code` (one of the bounded `plurx_analysis_queue_failed_by_code` codes) selects one cause |
+| POST | `/api/v1/analysis/jobs/{id}/retry` | Creates a successor for one terminal job, derived for its target: a fragment-index successor names the index engine that node reports now. `409`, queueing nothing, when the job can no longer run; a job whose target reports another engine while no reporting node runs the one it names is then also settled as `pipeline_superseded` ([JOB-SERVICE](features/JOB-SERVICE.md#what-a-retry-queues)). A failed copy-index coordinator is released for its origin node to coordinate again instead, and is itself returned; `409` when it has nothing to release ([JOB-SERVICE](features/JOB-SERVICE.md#retrying-a-copy-index-coordinator)) |
+| POST | `/api/v1/analysis/reopen` | Bulk reopen; **dry-run by default**; optional `last_error_code` (one of the bounded `plurx_analysis_queue_failed_by_code` codes) selects one cause; `released` counts the `reopened` rows that are copy-index coordinators released rather than queued again (row `released: true`, `successor_id: null`), which are not held to the headroom |
 | POST | `/api/v1/analysis/reconcile` | Preview and replace obsolete unfinished requests; **dry-run by default** |
 | PUT | `/api/v1/files/{id}/timeline-annotations/{kind}` | Writes a durable manual boundary |
 | DELETE | `/api/v1/files/{id}/timeline-annotations/{kind}` | Discards it, with explicit confirmation |
@@ -3298,9 +4035,11 @@ create-or-join and retirement. A changed request returns `changed`; a successful
 repair returns `reconciled`. Re-preview after any interrupted batch. Applying
 while content analysis is disabled returns 409.
 
-Only queued fragment-index requests without a worker result are eligible.
-Current requests, running/submitted work, live playback interests, and worker
-retry deadlines are preserved. The engine comes from the target node's current
+Queued fragment-index requests without a worker result are eligible. So is a
+submitted request whose engine no reporting worker runs, while no worker owns its
+build: that build can never be claimed, even if it was waiting to retry. Current
+requests, running builds, other submitted work and live playback interests are
+preserved. The engine comes from the target node's current
 worker report, which must be less than 30 seconds old. Peers predating this
 field are unknown. Explicit `reassign_unavailable:true` permits moving unknown
 targets to the receiving node only when that node can access the source.
@@ -3311,7 +4050,10 @@ producer's expiry ownership and report `producer_owned`; a different generation
 alone does not make a playback request obsolete.
 
 The operation retains the predecessor with `request_reconciled`, subject to
-normal history retention, and does not delete artifacts or rewrite attempts.
+normal history retention, and does not delete artifacts. Replacing a submitted
+request cancels its build unless another request waits on it, and closes the
+attempt that staged it; finished attempts are not rewritten. A replaced request
+does not use up its generation, so returning to the old engine can queue it again.
 Ordinary successors join an identical existing generation. Forced successors
 retain rebuild intent and use a deterministic identity for safe retries, joining
 an active forced rebuild on the same target when its source, engine and video
@@ -3337,13 +4079,20 @@ storage word will mislead you:
 `GET /analysis/jobs` accepts a comma-separated `state=` subset and normalizes
 the aliases (`running`→`claimed`, `ready`→`published`,
 `cancelled`→`canceled`); an unrecognized value is a 400. `filter=` is `all` ·
-`working` · `attention` · `ready` · `expected`; `q=` is capped at 120
+`working` · `attention` · `ready` · `expected` · `counted` (exactly the
+failed requests the job overview counts under its `request_only` causes: no
+job, a retry could help, not superseded by a later request); `q=` is capped at 120
 characters; `limit=` defaults to 25 and is echoed back clamped to `10..=100`;
 `cursor=` is the opaque triple from `next_cursor` and is validated on the way
 in.
 
 Each row carries, among others, `job_attempt_errors` — the code each charged
-attempt ended with, oldest first. That field exists because the terminal
+attempt ended with, oldest first. A row with an attached worker job takes it
+from the job; any other request row (one that failed before it resolved to a
+job, or an older generation) takes it from its own claims in
+`analysis_attempts`, the last claim at each attempt number, capped at the
+last 32. Uncharged waits are not listed; the detail view's `attempt_history`
+shows every claim. That field exists because the terminal
 `job_error_code` for an exhausted budget is always `attempt_limit`, which
 names no cause. Fragment-index rows may also include `index_diagnostic`,
 `index_retry_deadline_ms`, `effective_retry_at_ms`, and `terminal_reason`.
@@ -3389,7 +4138,10 @@ in four ways:
 Candidates are counted only while no request for the same source, component
 pipeline version, video identity, and target is already live, which is what
 makes it safe to press twice — a
-file repaired on Monday is not re-forced on Friday. Watch
+file repaired on Monday is not re-forced on Friday. One exception: a ready
+copy-index coordinator of another generation, made before the failure, does
+not stand for a failed coordinator, because it published the index the failed
+one was to repair. Watch
 `stopped_at_headroom` and `scan_truncated` on the response: either means more
 work is waiting and the call must be repeated.
 
@@ -3664,12 +4416,12 @@ An absent or malformed format field is omitted, not guessed from the virtual
 channel number or from whether the channel is ATSC 1.0 or 3.0.
 
 Nothing else from the device's lineup survives. In particular, these fields
-describe the broadcast source, not the stream plurx delivers. The device URL
+describe the broadcast source, not the stream Cinema delivers. The device URL
 is validated and then **discarded** — a client never receives one, and the
 server never follows a lineup-supplied URL.
 
 **DRM channels are marked, not hidden.** A household that can see channel 2.1
-on the TV should see why plurx will not play it rather than wonder where it
+on the TV should see why Cinema will not play it rather than wonder where it
 went. The DRM marker fails **closed**: `true`/`1` is protected, `false`/`0`
 and absent are not, and *anything else* — a string, a null, an unfamiliar
 number — is protected. The favorite marker uses the same parser with
@@ -3700,7 +4452,8 @@ them.
 `{state, channel, owner_node_id, encoder, output_height, media_sequence,
 age_seconds, idle_seconds, signal?, error?}`. `channel` carries the source
 format fields from §17.3; `encoder` and `output_height` describe plurx's
-H.264/AAC delivery stream.
+H.264/AAC delivery stream. Optional `delivery` is the full delivery plan, and
+optional `sent_stream` (§9.7) describes what the session sends.
 
 When the device exposes `/status.json` and names a busy tuner row for the
 session's virtual channel, `signal` is
@@ -3971,9 +4724,9 @@ it is real — but it stands on `POST /api/v1/scan` and
 accepts a scoped key, and a `plx_` key on them is a 401.
 
 That is the direction of the data, not an oversight: scan is Curator calling
-**into** plurx and needs a narrow credential Curator can hold, whereas these
-two are plurx calling **out** to Curator, holding Curator's key server-side. The
-credential that matters here is Curator's key in plurx's settings, and keeping
+**into** Cinema and needs a narrow credential Curator can hold, whereas these
+two are Cinema calling **out** to Curator, holding Curator's key server-side. The
+credential that matters here is Curator's key in Cinema's settings, and keeping
 it off the client is the whole reason both routes exist.
 
 ---
@@ -3988,22 +4741,32 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 |---|---|---|---|
 | POST | `/api/v1/cluster/join-tokens` | admin | Mints one single-use **voter** join token |
 | POST | `/api/v1/cluster/learner-join-tokens` | admin | The same, wire-distinct, for a **learner** |
-| GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`; each domain's background source readers are a setting (`storage_domain_source_readers` on `/api/v1/settings`, default 1, plus one for live demand) and two library workers per provider |
+| GET | `/api/v1/cluster/join-tokens` | admin | Outstanding (issued, unexpired) join tokens: `{fingerprint, raft_id, role, created_at, expires_at}` (milliseconds), at most 100; empty when not a cluster |
+| DELETE | `/api/v1/cluster/join-tokens/{fingerprint}` | admin | Revokes one unused join token by its eight-hex fingerprint; 404 once it is used, expired or unknown |
+| GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`. Each domain can have an aggregate background source reader limit through `storage_domain_source_readers` on `/api/v1/settings`. Without a domain limit, the per-root limits still apply. Library workers have a separate limit of two per provider. |
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
-| GET | `/api/v1/cluster/jobs` | admin | Optional `state`, `kind`, `node_id`, `limit` (1–100; default 100), and `cursor` query parameters; owner/destination filtering precedes pagination; at most 100 durable job summaries, bounded counts, next cursor and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
-| GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. `more_waiters` identifies truncation. Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
-| POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized}` on success, 404 for other work and 409 when the job cannot be prioritized |
+| GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `error_code` (exact last error code, `unknown` for none, across every retained row; failures a later run superseded are left out), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, `retry` (`null`, or a failed or cancelled job's newest later run `{job_id, state}`, `state` one of `queued`, `running`, `succeeded`, `failed`, `cancelled`: the same work started again by any path, an administrator retry included), `waiting_on` when a queued row waits on something nameable (a targeted library scan's value as in §6.3, or `output_capacity:<node>`: that node has less room than the `copy_output_prepare` or `encoded_output_prepare` job reserves, by the rule its claim uses; read from the node per request, and absent when the node does not say or is building another output), and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. `settled` is true on a failed row whose last error is a verdict about the file itself (`fragment_index_build` ended `unsupported`, `source_video_short` or `source_video_damaged`, `media_probe` ended `probe_refused`): history, not a failure to act on, with `retry_supported` false. `node_bound` is true when the job's payload names the one node it can run on; such a row carries no `suggested_node`. `waits_for_node` is the node a blocked row waits for: a `node_bound` row whose node takes no work, or a hydration whose artwork holder cannot be reached (blocked as `holder_unreachable` from its first hand-back). Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
+| GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, state_all, groups:[{id, running, queued, blocked, failed_24h, state, paused, drainable, completed_window, pace_window_ms, pace_per_min, eta_ms, churn, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, kind, code, count, retry_count, retrying, request_only, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, waiting_on_nodes:[{node_id, count, bound, unreachable, more, reason}], finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?, scan}], oldest_queued_ms:{all, <group>}, overdue_manual}`. `state` (and `state_all`) is the switch: `running`, `draining` (new work declined, queued work continues) or `paused` (nothing new claimed); `paused` stays for compatibility. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count that can start (blocked left out) at that pace (`null` at zero pace or while the group or all work is paused). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`, for all work and per group. Causes: every retained failure no later run superseded (a later run that succeeded, or that failed and is counted itself, so work that keeps failing counts once), by group and last error code, including failed analysis requests that never had a job (`request_only` of `count`, which the list cannot show) unless running them again could not help (its target node reports a different index engine and no reporting node runs the one it names, its target was removed, its source revision is gone, it was superseded, or it ended `unsupported`, `source_video_short` or `source_video_damaged`; a target that reports nothing retires nothing). A failed job whose last error is a verdict about the file (`fragment_index_build` ended `unsupported`, `source_video_short` or `source_video_damaged`, `media_probe` ended `probe_refused`) is a settled outcome, no cause and not in `failed_24h`; `kind` is the kind with most of them; `retry_count` is what `retry-cause` acts on now (retryable kinds and request-only analysis failures with no live later run) and `retryable` is `retry_count > 0`. `retrying` is how many of `count` have a queued or running later run: they are being retried, are in neither `retry_count` nor a failure nothing can retry, and a cause whose `retrying` equals its `count` is work in progress (`retryable` is then `false`). `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `waiting_on_nodes` counts the `blocked` rows that carry `waits_for_node`, per node, and exactly those: `count` rows, of which `bound` can only run on that node and `unreachable` copy artwork it holds; `more` when the node may hold more than the rows read; `reason`, why they wait (why the node takes no work, or that it cannot be reached). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. Its `scan` is `{jobs, added, updated, unchanged, removed}` summed over the library scans that finished, and is `null` for other kinds, or when any of those scans has no stored result; `unchanged` is the newest count per scanned path, not a sum over repeat scans. |
+| GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. Each attempt carries `outcome` (`succeeded`, `failed`, `cancelled`; `yielded`: requeued uncharged; `retry`: requeued and charged; `lease_expired`: its owner stopped renewing) and `error_code`, the failure or yield reason (for a yield, why the node gave the job back, such as `node_local_refusal`, `source_changed`, `foreground_preempted` or `library_turn_limit`). `more_waiters` identifies truncation. `job.retry` is the newest later run and `job.waiting_on` the `output_capacity` wait as in the list, and `job.index_diagnostic` is `null` or the bounded index diagnostic an analysis build recorded (`selected_stream`, `expectation_provenance`, `covered_ms`, `expected_ms`, `container_ms`, `fragment_count`, `output_bytes`, `elapsed_ms`, `budget_ms`, `exit_category`, `stderr_tail`, …). Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
+| POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized: true}` on success. A job that is already running answers `{id, prioritized: false, running: true}`: its claim took it off the front and nothing is kept for a later retry. 404 for other work, 409 when the job cannot be prioritized |
 | POST | `/api/v1/cluster/jobs/{id}/cancel` | admin | Idempotent cooperative cancellation; running children retain reservations until joined or expired |
-| POST | `/api/v1/cluster/jobs/{id}/retry` | admin | JSON `request_id` UUID identifies one deliberate retry; failed/cancelled core work creates a fresh admin interest or fragment analysis generation. Preserve the UUID across transport retries; active work returns conflict |
+| POST | `/api/v1/cluster/jobs/{id}/retry` | admin | JSON `request_id` UUID identifies one deliberate retry; failed/cancelled core work creates a fresh admin interest or fragment analysis generation. Optional `node_id` (a member that takes that kind of work) pins the job the retry creates to that node; a retry that joins existing work pins nothing, and a replay of the same `request_id` returns its original job without pinning again. A refusal names its cause (source changed, queue full, quota). A failure that is a verdict about the file (`settled` on its row) answers `409`: running it again would end the same way, and a changed file is analysed anew. Preserve the UUID across transport retries; active work returns conflict |
+| POST | `/api/v1/cluster/jobs/{id}/front` | admin | Empty body. Moves any queued job to the front of every node's claim order, so the next eligible node to take work of its kind claims it. Returns `{id, front}`; 409 with a plain message when the job is not queued |
+| POST | `/api/v1/cluster/jobs/{id}/run-on` | admin | JSON `{node_id}` (a committed member). A queued job is pinned so only that node claims it (`{id, outcome: "pinned", node_id}`); `{"node_id": null}` clears a queued job's pin (`{id, outcome: "unpinned"}`). A failed or cancelled one is retried pinned there: the retry response, with `node_id` only when the retry created a job now pinned there (an `existing` outcome joined queued work and pinned nothing). 409 with a plain message when the node is not a member, is in maintenance, is a learner that is not serving or cannot run that kind, the job's payload names its own node, or the job is running or succeeded |
+| POST | `/api/v1/cluster/jobs/pause` | admin | JSON `{group, paused}`; `group` is a job group or `null` for all background work. Replicated: claims of a paused group stop on every node (the analysis lane follows `analysis`); running work finishes. Playback and recordings never pause. Returns `{group, paused}` |
+| POST | `/api/v1/cluster/jobs/drain` | admin | JSON `{group, draining}`; `group` is a job group or `null` for all background work. Replicated: while draining, admission of new work of that group is declined (`409 group_draining` on the routes that ask for it; automatic producers skip), queued and running work continues, and a request a viewer waits on is still accepted. Draining ends a pause of the same scope and pausing ends a drain. Returns `{group, draining}` |
+| POST | `/api/v1/cluster/jobs/retry-cause` | admin | JSON `{group, code, node_id?, cursor?}`: retries every retained failure of that overview cause that its `retry_count` counts, at most 500 per call, optionally pinned to a member: failed jobs whose kind takes a retry and that have no live later run, newest first by `(updated_at_ms, id)`, then for `analysis` failed analysis requests that never had a job (with `node_id`, only those for that target node; a reopen keeps its request's node), oldest first, within the bulk reopen's headroom. A request's retry is derived for its target: a fragment-index retry names the index engine that node reports now (what it named, while the node reports nothing). A failed copy-index coordinator among those requests is released instead of queued again, which needs no headroom, and is counted in `released`, not `retried`: it is rebuilt when its title is next played as a copy, and `note` says so. A request whose target reports another engine while no reporting node runs the one it names is not queued again either: it is settled as `pipeline_superseded` and counted in `superseded`. A second call right after acts on none. `409 group_draining` while the group or all work is draining. Returns `{retried, released, superseded, existing, skipped, more, cursor, note}`: `existing` counts retries that joined queued work; `more` is true only when a next failure exists that this call did not reach (the cap or the headroom stopped it), and then `cursor` (an opaque string, otherwise `null`) is sent back as `cursor` to go on past the failures already acted on, so failures that cannot be retried never hold back the ones behind them; `400` for a cursor the server did not issue |
 | GET | `/api/v1/cluster/nodes` | admin | Live roster, capacity, protocol range, per-node readiness |
 | GET | `/api/v1/cluster/status` | admin (cache-only ok) | The aggregate: roster + own snapshot + cached peer observations |
+| GET | `/api/v1/cluster/features` | admin | Every cluster feature per node: setting, `state` (`cannot_admit`, `working`, `idle`, `refusing_some`, `falling_back`, `off`, `not_applicable`, `not_reporting`), counters since start and over the last hour, last success/refusal and up to 32 recent refusals; plus each node's `admission {can_admit, unknown_dimensions}`. Fans out to peers through `/internal/v1/cluster/features/local` (2 s); a peer that does not answer is `reachable: false` with no cells. Shape: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md) |
 | GET | `/api/v1/cluster/support-bundle` | admin (cache-only ok) | ZIP: the aggregate, a redacted log tail, a README, a manifest |
 | POST | `/api/v1/cluster/backups` | admin | Builds one portable, checksummed backup from this voter's published snapshot; skips with `status: skipped` when another voter holds the lease |
 | POST/DELETE | `/api/v1/cluster/nodes/{node_id}/restart-preparation` | admin | Fences and unfences new mutable media work on **this** process |
 | POST | `/api/v1/cluster/nodes/{node_id}/promote` | admin | Promotes a ready learner to voter |
 | POST/DELETE | `/api/v1/cluster/nodes/{node_id}/maintenance` | admin | Enters and clears the durable maintenance fence on **this** process |
+| POST | `/api/v1/cluster/nodes/{node_id}/intake` | admin | Body `{accepting}`. `false` enters maintenance, `true` leaves it, on the named node: this node runs it itself; another node is asked over the signed `/_internal/v1/activity-intake` exchange and prepares its own fence. Returns that node's roster; refusals keep their code (`maintenance_preflight_unsafe`, `maintenance_resume_unsafe`, …) and sentence. `node_not_found` for a non-member; `409 intake_needs_cluster` on a server that is not a replicated cluster member |
 | POST | `/api/v1/cluster/election` | admin | Forces a leadership change |
-| GET | `/api/v1/cluster/ingress` | bearer | Up to 8 reachable peer **origins** to retry a media capability against |
+| GET | `/api/v1/cluster/ingress` | bearer | Up to 8 client **origins** of this cluster's voters, the answering node first, each with a host name to show |
 | GET | `/api/v1/cluster/media` | admin | Media-pool placement diagnostics |
 | POST | `/api/v1/cluster/media/offers` | admin | Diagnostic placement offers for one file |
 | POST | `/api/v1/cluster/leave` | admin **+ body `node_id` = this backend** | Removes this process from membership, then drains and exits |
@@ -4037,8 +4800,27 @@ pipeline changed so that variant cannot be resolved, it returns conflict; use
 the media detail analysis action to request a new current generation.
 
 `GET /api/v1/cluster/ingress` is the one route here any signed-in user may
-call: it returns reachable peer **origins** a client can retry a media
-capability against, and never node ids, Raft addresses or private ports.
+call. It lists the **origins** a client can reach this cluster through:
+
+```json
+{
+  "node_urls": ["https://media1.lan:32443", "https://media2.lan:32443"],
+  "nodes": [
+    {"url": "https://media1.lan:32443", "label": "lab1"},
+    {"url": "https://media2.lan:32443", "label": "lab2"}
+  ]
+}
+```
+
+`node_urls` and `nodes` are the same list in the same order, at most 8 long.
+The answering node comes first when it is a voter; the rest are the other
+committed voters heard from recently. A learner, a node still joining, and a
+node that publishes no client origin are never listed, and a standalone server
+returns both lists empty. Each `url` is the origin that node publishes for
+clients (`cluster.client_url` in [OPERATIONS.md](OPERATIONS.md)), not the
+address other nodes use. Each `label` is the node's short host name, or the
+origin's host when the node has no name. The answer never carries node ids,
+Raft addresses or private ports.
 
 ### 19.1 Joining
 
@@ -4241,6 +5023,9 @@ proxies a second hop**: the handler reads local bytes only, so a filename
 absent everywhere is a bounded 404 instead of a fan-out cycle around the
 cluster. The user-facing image route (§6.7) is the one that races peers.
 
+A non-voting learner answers this route too: it advertises the artwork it
+prepared, and it may be the only node that holds it.
+
 The reserved `variant-{64 lowercase hex artifact key}` name serves a published
 artwork derivative under the same exact-name proof. The response must match
 the committed blob digest and byte count on the serving node. It never reads
@@ -4301,9 +5086,12 @@ of `X-Plex-Token`, `X-Plex-Client-Identifier` or `X-Plex-Product`, or an
 container; everything else gets the web app shell. (A separate User-Agent
 classifier exists for playback network priors and is not consulted here.)
 
-**The machine identifier** is the node id when the cluster advertises itself
-and the replicated instance id otherwise. It must match what GDM advertises as
-`Resource-Identifier`, because Plex clients dedupe GDM records on that field.
+**The machine identifier** is the replicated instance id, on a standalone
+server and on every node of a cluster, so a cluster is one server to a Plex
+client. `cluster.present_nodes` changes it to the node id on cluster members.
+It always matches what GDM advertises as `Resource-Identifier`, because Plex
+clients dedupe GDM records on that field; the switch reaches both without a
+restart.
 The advertised version is bare semver on purpose: several clients compare it
 numerically and a git build stamp would not parse.
 
@@ -4391,18 +5179,26 @@ streaming, and refuses a response signed for the wrong node or nonce.
 |---|---|---|---|
 | GET | `/_internal/v1/activity-snapshot` | — (signed exact member read) | Bounded node-local delivery and Source processed-work snapshot. Includes committed learners. The response is signed by the owner; an older node without this exact exchange appears as an unavailable Activity peer during the coordinated upgrade |
 | POST | `/_internal/v1/activity-source-processed-stop` | 256 B (signed exact member request) | Stops one exact Source processed operation or retained B processed successor on the named member and waits for its owner settlement or confirmed Source End. Body binds `node_id` and one-way `stop_id`; signed empty 204 means settled, 404 absent, 503 unresolved. No household credential crosses this route |
+| POST | `/_internal/v1/activity-control` | 1 KiB (signed exact member request) | Runs one admin Activity control on the named member: `{node_id, control: {action: stop_stream|stop_process|release_retained|stop_offline|skip_producer|stop_producer, …}}`. Answers a signed 200 carrying `{status, code, message, body}` so the ingress relays the member's own outcome. No household credential crosses this route |
+| POST | `/_internal/v1/activity-intake` | 1 KiB (signed exact member request) | `{node_id, accepting}`: the named member enters or leaves maintenance itself. Same signed answer shape as `activity-control` |
 | POST | `/_internal/v1/activity-starts` | — (signed exact request) | This node's own page of start-attempt rows for the fleet `activity/starts` read; response is signed by the node |
 | GET | `/_internal/v1/clock` | — (empty exact request) | Signed `{node_id, received_unix_ms, sent_unix_ms}` for four-timestamp clock observation. Any exact committed member, including a learner; unchanged 30 s auth window. The prober captures the exact signed request timestamp and bounded-body receipt before verifying the response; 1 KiB response budget and 2 s peer deadline. The route itself only measures; since 2026-10-04 (#793) the observations it supplies feed the cluster clock guard, which refuses takeover, the expired-session scan, membership changes and readiness only while the Developer switch `cluster.clock_guard_enforced` is on (default off; see OPERATIONS.md). |
 | GET | `/api/v1/internal/cluster/operations-status` | — | This node's own operations status, for the aggregate |
+| GET | `/internal/v1/cluster/features/local` | — (signed exact member read) | This node's own cluster-feature cells and admission, for `/api/v1/cluster/features`. The response is signed; an older node without the route appears `reachable: false` |
+| POST | `/internal/cluster/sharing/node/key` | 1 KiB | Exact-request member-authenticated (401 unsigned otherwise); every other answer is signed. Open on learners and in maintenance. A malformed request is 400 `sharing_handoff_invalid_request` on every node; otherwise nodes without the key answer 404 `sharing_handoff_not_holder`, and each member may make each kind of request once per 20 s (429 `sharing_handoff_rate_limited`). The node holding the saved Tailscale API key acts for the requesting member's own device: `{"op":"join","public_key":<32-byte X25519, base64>}` deletes the member's earlier recorded device and returns `{public_key, sealed}` (a single-use auth key sealed to that key); `{"op":"keep"\|"remove","device":<id>}` disables key expiry for, or deletes, a non-external device named exactly `cinema-<server>-<member>` (409 `sharing_handoff_device_mismatch` otherwise). See [SHARING-OWN-NODE.md](features/SHARING-OWN-NODE.md) |
 | POST | `/api/v1/internal/auth/cache-revocation` | 256 B | Propagates one credential-revocation phase |
 | GET | `/internal/v1/media/snapshot` | — | This node's media-pool snapshot |
 | POST | `/internal/v1/media/offers` | 64 KiB | One placement bid; starts no work |
 | POST | `/internal/v1/media/quality-candidates` | 64 KiB | Exact-request cluster authentication precedes source access. Returns this worker’s recipe-bound quality candidates for the source stamp, device capabilities, selected tracks, audio offset and presentation. Four concurrent reads and a 2 s deadline bound inspection; no encoder starts. Invalid requests return 400, exhausted read permits 429 and deadline expiry 504. The caller retains the worker identity; unavailable or older workers supply no candidate evidence. |
 | POST | `/internal/v2/media/quality-candidates` | 64 KiB | Exact-request cluster authentication precedes source access. Accepts the catalog request, remaining `budget_ms` and optional expected planning binding. Returns validated candidates, `complete` and typed `causes`; deadline expiry retains validated partial rows with incomplete status. Four read permits are shared with v1; the request bounds inspection to the shorter remaining allowance or 1.5 s. Invalid bodies return 400 and exhausted permits 429. No encoder starts. Protocol 8 workers carry dispatch bindings; v1 fallback is incomplete discovery evidence and cannot dispatch a canonical recipe. |
 | POST | `/api/v1/internal/media/shared-cache-canary` | 1 KiB | Proves shared-cache identity and generation |
-| GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
+| GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Each object is authorized as an idempotent signed read (five-second proof, the read budget), because one copy asks for hundreds in a row. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
+| GET | `/internal/media/scrub-previews/{file_id}` | — | This node's scrub preview manifest for a file, plus `idle_ms` since its last sheet was written; 404 when it holds none. Signed cluster read request; it never asks a third node |
+| POST | `/internal/media/scrub-previews/{file_id}/make` | empty | Asks this node to make a file's scrub previews because another node's viewer opened it. 202 when it is free, can open the file and puts it first; 409 when not. Signed cluster request |
+| GET | `/internal/media/scrub-previews/{file_id}/{generation}/{sheet}` | — | One of this node's sheets as JPEG. Signed cluster read request; at most four at a time per peer and eight in all, else 429 |
 | GET | `/internal/media/fragment-index/{cache_key}` | — | Streams the verified local fragment index |
 | GET | `/internal/media/copy-index-v3/{source_key}/{blob_sha256}` | — | Streams the variant a readable v3 copy-index head points at, when this node holds it, verified against its variant row by size and SHA-256. Signed cluster read request, the fragment-index read permits (four per node, two per peer) and the 32 MiB blob bound apply. A quarantined, superseded or unknown variant is a plain 404; only a 404 whose body is `copy-index-v3-variant-absent` says this node lacks the bytes, and only that lets the caller retire this node as a holder. The source video is never opened. |
+| GET | `/internal/media/soundtrack-packets/{demand}` | — | The finished soundtrack packet proof this node holds for one demand key: 64 hex characters of witness, then the proof. Verified against its receipt before it is sent. Signed cluster read request; four responses per node at a time, else 429, and a 32 MiB bound. 404 when this node holds none. The source is never opened and no work starts. |
 | GET | `/internal/media/subtitle-source/{file_id}/{ordinal}/{format}` | — | Streams a verified local subtitle-source representation (`sup`, `webvtt`, or `matroska`) named by this node's manifest. Requires a signed cluster read request and the subtitle-cluster-sources switch; returns 404 for a missing or corrupt object so the caller can try another published holder. The source video is never opened. |
 | POST | `/internal/media/subtitle-range` | Range identity (file ID, stamp, ordinal, anchor, span and sampled source attestation) | Produces one indexed Matroska text playback window. Exact signed request and response; 4 KiB request body, 8 MiB VTT bound, two workers per node and one per requesting peer, 25 s worker deadline. Source is resolved from the catalog and checked before and after extraction. Partial ranges never become whole-track publications. |
 | POST | `/_internal/v1/live-tv/snapshot` | 16 KiB | Tuner readiness and lineup for the current generation |
@@ -4419,7 +5215,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/internal/cluster/media/sessions/abort`, `/internal/cluster/media/sessions/relay` | 96 KiB | Settles an abort; relays one owned HLS resource |
 | POST | `/internal/cluster/media/sessions/control` | 20 KiB | Relays one playback-control exchange |
 | POST | `/internal/media-sessions/sharing-ingress-close` | 2 KiB | Exact-request member authentication and current durable ownership authorize closure of one registered Source/B ingress driver. Binds principal, incarnation, owner identity/epoch, ingress boot, physical driver and registration sequence. Returns an exact member-signed receipt bound to the request nonce and path only after actual accepted-driver closure; absence, restart and timeout remain unavailable. |
-| POST | `/internal/cluster/sharing/source/locate` | 16 KiB | Read-only, exact-request member-authenticated observation of an authorized file on this worker. Returns at most 8 KiB of signed file identity and actual registry boot under the inherited placement deadline (at most 9 s); creates no Source claim, factory or producer. Cold-file placement precedes g0 and cannot redirect an uncertain invocation. |
+| POST | `/internal/cluster/sharing/source/locate` | 16 KiB | Read-only, exact-request member-authenticated observation of an authorized file on this worker. Returns at most 8 KiB of signed file identity and actual registry boot under the inherited placement deadline (at most 9 s). The `x-plurx-source-locate: filesystem-v1` opt-in adds `filesystem` for a present file (`local` or `network`, from one `statfs` on the stated path). The observation reads no media and creates no Source claim, factory or producer. The ingress ranks a fresh owner local filesystem first, then lowest node ID; a live designation still answers only on its node. Cold-file placement precedes g0 and cannot redirect an uncertain invocation. |
 | POST | `/internal/cluster/sharing/source/prepare` | 1 MiB | Exact-request member authentication binds a fresh Source invocation to its eligible worker, or resolves an already pinned pending invocation. Unknown replies never authorize alternate dispatch. |
 | POST | `/internal/cluster/sharing/source/control` | 1 MiB | Forwards bounded Start/status/control/End exchanges to the retained Source worker and registry boot. Cleanup-only status cannot expose a playable envelope; response bound 64 KiB. |
 | POST | `/internal/cluster/sharing/source/forward` | 1 MiB | Streams an authorized retained Source resource or direct response after registering the actual outer ingress driver. Preserves Range, HEAD and end-to-end response headers. |
@@ -4457,6 +5253,11 @@ returns `learner_route_ineligible` (§3.2).
 | GET | `/healthz` | none | Liveness |
 | GET | `/readyz` | none | Readiness |
 | GET | `/metrics` | none | Prometheus text exposition |
+
+A live `/healthz` response includes `x-plurx-ffprobe-identity` (`bound` or
+`missing`). For a missing binding it also includes
+`x-plurx-ffprobe-identity-reason`. The response still uses liveness status and
+the `ok` body.
 
 Every asset is embedded in the binary — the single-binary, works-offline
 promise, no CDN.
@@ -4550,7 +5351,7 @@ listed in [README.md](README.md) or if any link here stops resolving; and the
 repository's rule that a change to behavior changes the docs in the same
 commit. Nothing yet asserts that every route in the router appears in a table
 here — that is the obvious next test, and until it exists, treat
-`crates/plurxd/src/http/mod.rs` as the authority and this file as its
+`crates/plurxd-http/src/http/mod.rs` as the authority and this file as its
 description.
 
 
@@ -4569,9 +5370,15 @@ including errors, carries `Cache-Control: no-store`.
 | GET / PUT | `/api/v1/sharing/settings` | Read or save the sharing enabled choice. Saving either choice succeeds independently of readiness. |
 | GET | `/api/v1/sharing/status` | Read this serving node's timestamped listener, certificate, egress and import observations. Unobserved host Serve and node-key state are `unknown`. |
 | GET / PUT | `/api/v1/sharing/endpoints` | Read or replace approved source endpoints with `expected_revision` CAS. |
-| GET / PUT | `/api/v1/sharing/network-authorization` | Inspect node-local authorization/cleanup facts or seal a verified user-owned Tailscale API key; never returns the key. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
-| POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`; never accepts provider permissions on behalf of the recipient. |
-| POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. |
+| PUT | `/api/v1/sharing/route` | Admin. Choose the Tailscale that carries this server's sharing: `{"route":"own_node"}` or `{"route":"host"}`. The host keeps carrying sharing until Cinema's own device is ready. `409 sharing_route_container` in a container, `409 sharing_own_node_unavailable` for an installation without the programs, `409 sharing_route_host_unavailable` for `host` on a computer with no Tailscale installed. |
+| POST | `/api/v1/sharing/route/retire` | Admin. After a switch, end the host's old address: unpublish it, remove Cinema's Serve rule and end its device shares. `404 sharing_route_nothing_to_retire`; `409 sharing_route_not_ready`, `sharing_route_last_address` or `sharing_route_host_unavailable`, each leaving the old address to a later try. |
+| POST | `/api/v1/sharing/exports/{id}/device-links` | Admin. Single-use Tailscale links (`shares`) for this Cinema's current devices that the recipient of an existing share has not accepted, and the names they have (`accepted`). An unaccepted earlier link is replaced. The share itself does not change. |
+| DELETE | `/api/v1/sharing/own-node` | Admin. `404 sharing_own_node_absent` where Cinema has no device of its own; `409 sharing_own_node_enabled` while sharing uses it. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
+| GET / PUT | `/api/v1/sharing/network-authorization` | Inspect the Tailscale account link and its cleanup facts, or seal a verified user-owned Tailscale API key; never returns the key. In a cluster every member gives the same answer (`scope: "cluster"`), asked of the server that keeps the key (`holder_node_id`, `holder_reachable`, `holder_in_cluster`); `last_error` is why the last pass over ended shares did not finish, with the `last_error_status` and `last_error_message` Tailscale gave; `stranded` lists records Cinema cannot finish, each with a `reason`. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
+| DELETE | `/api/v1/sharing/network-authorization/stranded/{invitation}` | Admin. Discard Cinema's record of a share it cannot finish (`reason` `other_account`, `unknown_outcome` or `unreadable`); nothing is changed at Tailscale. `404 sharing_not_found`; `409 sharing_network_not_stranded` when Cinema can act on the record again; `503 sharing_network_holder_unreachable` when the server that keeps the key does not answer. |
+| GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name`, `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
+| POST | `/api/v1/sharing/connection` | Inspect a combined invitation, return bounded Tailscale consent links, or probe pinned reachability with `probe: true`. With `accept: true`, sent only when an administrator chooses to import the invitation, also accept its Tailscale device shares with the saved API key. |
+| POST | `/api/v1/sharing/invitations` | Issue one expiring Cinema invitation including single-use Tailscale device shares for selected local movie/show libraries. `include_network: false` explicitly issues the legacy format for an existing private connection. The reply has `id`, `invitation`, `expires_at_ms` and, when it restores the same invitation exactly, `invitation_qr`: the packed text to draw as the QR code. |
 | GET | `/api/v1/sharing/invitations` | List this Source's open, unexpired invitations that nobody has used yet: `id`, `library_ids`, `created_at_ms`, `expires_at_ms`. Never returns the secret. |
 | DELETE | `/api/v1/sharing/invitations/{id}` | Cancel the invitation. |
 | GET | `/api/v1/sharing/exports` | List pending and active source grants. Ended grants are never rows; the first page also returns `ended`: grants the recipient ended, kept as notices until dismissed with DELETE. |
@@ -4579,7 +5386,7 @@ including errors, carries `Cache-Control: no-store`.
 | PUT | `/api/v1/sharing/exports/{id}/libraries` | Replace the selected library scope using the expected generation. |
 | PUT | `/api/v1/sharing/exports/{id}/name` | Rename this Source's local label for a pending or active recipient using the expected current name; advances `mutation_generation`. |
 | DELETE | `/api/v1/sharing/exports/{id}` | Delete the share (revoke the grant) or dismiss a recipient-ended notice. The hidden record keeps the old credential refused. |
-| GET / POST | `/api/v1/sharing/imports` | List claiming, pending and active imports plus `ended` notices for shares the Source ended, or begin a pinned, identity-checked invitation claim. A new invitation from a Source whose share was deleted or ended pairs into that hidden import. |
+| GET / POST | `/api/v1/sharing/imports` | List claiming, pending and active imports plus `ended` notices for shares the Source ended, or begin a pinned, identity-checked invitation claim. Once the Source approves it, the administrator who sent the request becomes a viewer of every shared library, unless viewers were chosen meanwhile. A new invitation from a Source whose share was deleted or ended pairs into that hidden import. |
 | PUT | `/api/v1/sharing/imports/{id}/name` | Rename the recipient's local share label using the expected current name. |
 | POST | `/api/v1/sharing/imports/{id}/re-pair` | Explicitly pair a replacement invitation into the selected import. |
 | POST | `/api/v1/sharing/imports/{id}/rotate` | Persist a replacement credential before the recoverable upstream rotation. |
@@ -4618,6 +5425,22 @@ of a failed connection. This route never persists an import. Probe and
 import failures log their phase, fixed code and local correlation UUIDs,
 without invitation secrets, consent URLs or peer credentials.
 
+With `accept: true` the route probes first. If the source does not answer,
+the node that keeps the saved API key accepts the invitation's Tailscale
+device shares, and `acceptance` lists one `ts_fqdn` and `outcome` per share;
+otherwise `acceptance` is null. The key is used only when Tailscale reports
+that its user also owns the device this server connects with. `accepted` and
+`already_shared` need no further consent: probe again until the source
+answers. `unexpected_device` means Tailscale accepted the link for another
+device than the invitation named; its link is used too. After
+`outcome_unknown` the link may be used. For any other outcome the share's
+`network` link is the way to accept it by hand: `no_key`, `key_refused`, `different_account`,
+`account_unconfirmed`, `not_connected`, `refused` (expired, used or meant for
+another user), `holder_unreachable`, `holder_outdated`, `rate_limited` or
+`unavailable`. Without `accept`, nothing
+is ever accepted. A release that predates the field answers
+`400 sharing_invalid_request`.
+
 A probe also returns `diagnosis`, and `GET /api/v1/sharing/imports/{id}/connection`
 returns the same object for a saved import: `connected`, a fixed `outcome`
 (`connected`, `not_shared`, `no_answer`, `peer_offline`, `blocked`, `refused`,
@@ -4648,15 +5471,28 @@ CAS writes with pin confirmation; no invitation POST is replayed.
 `state`, `message` and `checked_at_ms`. When a step failed, `detail` names
 it, quoting the host tool's own words with links removed. `tailscale` carries
 the host's `login_name`, `tailnet`, `dns_name` and `ipv4` when the host's CLI
-could be observed (native hosts; absent inside a container). Optional `tailscale_online` reports the
-host's observed Tailscale control-plane connection (`true` or `false`); absent
-means unknown, including host helper reports that omit this fact. It is independent of forwarding
+could be observed (native hosts, or Cinema's own device in Docker). Optional `tailscale_online` reports the
+observed Tailscale control-plane connection (`true` or `false`); absent
+means unknown. It is independent of forwarding
 readiness and does not prove reachability from another Cinema. States distinguish `pending`,
 `disabled`, `ready`, `tailscale_missing`, `sign_in_required`,
-`permission_required`, `port_conflict`, `host_helper_required`,
-`deployment_required`, `native_setup_required` and `unavailable`.
+`permission_required`, `port_conflict`, `node_sign_in_required`,
+`tailnet_locked`, `native_setup_required` and `unavailable`.
 `native_setup_required` describes a native installation needing its installed
-service or manual private forwarding, rather than a Docker host helper.
+service or manual private forwarding. `route` is `host`, `own_node` or `unresolved` (the saved
+choice could not be read, and nothing is dialled), `container: true` marks a
+container, which has no choice, `own_node_available: true` an installation that
+carries Cinema's own Tailscale, `own_node_kept: true` a server that went back to
+the host's Tailscale and still holds its own device's sign-in, `switching: true` a switch whose new device is
+not ready yet, and `retiring` the host's old address while it is still
+published. `own_node: true` marks
+Cinema's own Tailscale device ([own node](features/SHARING-OWN-NODE.md)):
+`node_sign_in_required` carries an optional `sign_in_url` (only
+`https://login.tailscale.com/` links) when no API key is saved,
+`tailnet_locked` means a trusted device must sign it, `key_expiry` is the
+device key's expiry while it is still set, and `legacy_host_component: true`
+reports an earlier release's host helper that `scripts/uninstall-sharing-host`
+removes.
 `ready` confirms local host
 configuration; peer access and two-home reachability still need pairing.
 Managed host reconciliation may CAS-update this node's observed address and
@@ -4667,7 +5503,7 @@ Configuration does not prove reachability. See
 for the private Serve port and trusted pin source.
 
 The separate listener mounts only the peer router in
-[sharing.rs](../crates/plurxd/src/http/sharing.rs). It accepts the dedicated
+[sharing.rs](../crates/plurxd-http/src/http/sharing.rs). It accepts the dedicated
 `CinemaShare` credential after pinned TLS, never household account tokens or
 cluster credentials. It serves no local login, web, metrics or cluster routes.
 Read the [sharing build contract](features/SHARED-LIBRARIES-IMPLEMENTATION.md)
@@ -4699,6 +5535,16 @@ extension applies to item details; catalogue pages keep their bounded summary
 records. The web detail page also renders the already-delivered year, genres,
 video, audio and subtitle facts.
 
+An episode's `item` in the Continue Watching and item detail replies carries
+`show_title`, its series' title, under the name Local episodes use. This
+server reads it from the Source as two more metadata batches (the seasons,
+then their shows) on the connection the reply came from, so any deployed
+Source supports it. The field is absent on other kinds, and on an episode
+whose season or show is missing, not shared or in another library, whose
+lookups failed or together took over 1.5 seconds, or which came after the
+reply's 200-item authority check was full. Absence never changes
+`availability`. Catalogue pages, children and `items:batch` do not carry it.
+
 Shared Auto decisions use a supported encoded plan when an HEVC remux has no
 usable HLS index: Shared playback cannot use Local's continuous progressive
 remux fallback. The Source selects the plan before initial preparation, with
@@ -4707,7 +5553,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 
 | Method | Absolute path | Operation |
 |---|---|---|
-| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names. Availability is explicitly unverified until the Source is read. |
+| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names, from this server's own active imports and assignments. No Source is contacted, so one that is away hides nothing. `availability` is always `unverified`: whether a Source is reachable is learned from its own `/shared/imports/{import}/libraries`, which answers 503 while it is away. |
 | GET | `/api/v1/shared/imports/{import}/libraries` | Read current Source libraries visible through this viewer's assignments. |
 | GET | `/api/v1/shared/imports/{import}/libraries/{library}/items` | Read a bounded catalogue page with its Source cursor. Optional `sort` (`title`, `added`, `year`, `resolution`) and `show` (`all`, `unwatched`, `inprogress`, `watched`). Rows carry `resolution` and this viewer's `watch`; the first page also returns `sorts` (the orders this Source offers) and, unfiltered, `total`. `watched` and `inprogress` come from this server's own history (at most 200, newest first). |
 | GET | `/api/v1/shared/imports/{import}/items/{item}/children` | Read a bounded page of children after authorizing the current parent item. |
@@ -4724,7 +5570,9 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/subs/{subtitle}` | One text subtitle track as WebVTT (`{n}` or `{n}.vtt`), read fresh from the pinned Source (at most 2 MiB, `text/vtt`, never cached on B). Caller: the signed-in viewer (header or `?token=`), or `?session=` naming a live Shared session that plays exactly this file revision; an account sent alongside a session must be that session's viewer. A bitmap track answers `422 sharing_asset_unsupported`. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay.json` | The track's `pgs-v1` manifest with its generation, cue geometry, source-time intervals and relative object names preserved, the file ID replaced by the canonical Source string plus the full reference (Source body at most 1 MiB). `202 {"state":"preparing","retry_after_ms":1000}` while the Source prepares it. Same callers as the subtitle route. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/subs/{index}/overlay/{generation}/objects/{object}` | One immutable overlay PNG (at most 1 MiB). A generation of another track or revision is `404 sharing_asset_not_found`. Same callers as the subtitle route. |
+| GET | `/api/v1/shared/imports/{import}/files/{locator}/dv/active-area.json` | The Source's `dv-active-area-v1` timeline (Source body at most 1 MiB), read as exactly the document the Local route serves and re-serialized, with its generation as the `ETag`; this viewer's matching `If-None-Match` answers `304`. As with every shared asset it is `Cache-Control: no-store` and never cached on B, where the Local route says `private, no-cache`. `202 {"state":"preparing"}` while the Source's levels job reads the title, and the Source's typed `404` (`no_active_area`, `unreadable`, `too_variable`, `refused`) with the same code. Same callers as the subtitle route. |
 | GET | `/api/v1/shared/imports/{import}/files/{locator}/chapters/{index}/thumb` | One chapter thumbnail JPEG (at most 1 MiB) made or read by the Source under its own chapter-thumbnail switch. Same callers as the subtitle route. |
+| GET | `/api/v1/shared/imports/{import}/files/{locator}/scrub-previews`, `/api/v1/shared/imports/{import}/files/{locator}/scrub-previews/{generation}/{sheet}` | The Source's scrub preview manifest and sheets (§6), under the Source's own switch. A Source too old to know them makes both fail, and clients show the time alone. Same callers as the subtitle route. |
 | any | `/api/v1/shared/imports/{import}/files/{locator}/stream.mp4` | Always `422 sharing_resource_unsupported`, for every method and before any import, account or Local lookup: progressive remux is not offered for shared files (Copy HLS covers it). |
 | GET/HEAD | `/api/v1/shared/imports/{import}/files/{locator}/direct` | Shared direct-play bytes. Requires exactly one `session=<B session>` query naming a live direct session bound to this file alias, login and delivery grant; account headers are optional and, when present, must name the session's viewer. Range, If-Range, 206 and 416 behave exactly as `/api/v1/files/{id}/direct`. Never admits a session; an unknown session is 404, a missing one 400. |
 
@@ -4942,9 +5790,12 @@ only.
 PlaybackInfo evaluates each direct profile independently, including bounded codec
 and container predicates, against the selected audio and coherent native probe.
 Unknown constraints refuse; missing known facts follow the pinned reference's
-required/optional rule. The stored exact probe is rechecked during admission
-and durable progress, so a rescan cannot change the negotiation's constraint
-basis while preserving size and modification time. Transcoded URLs are not
+required/optional rule. The FFprobe facts of the stored probe are rechecked
+during admission and durable progress, so a rescan cannot change the
+negotiation's constraint basis while preserving size and modification time.
+Measurements plurx adds to that document itself (its `plurx_` fields) do not
+end a play. One that also reclassifies the file, such as finding Dolby Vision
+in a file catalogued without it, does. Transcoded URLs are not
 advertised by this profile slice.
 
 Mapped artwork needs no login while the switch is on (approved 2026-10-03):
@@ -5082,6 +5933,8 @@ scope, not a general OIDC provider or a native API bearer exchange.
 | GET | `/api/v1/delegation/clients` | Local native administrator; registered active application names, IDs, exact callbacks and generations, never secrets. |
 | POST | `/api/v1/delegation/clients` | Local native administrator; JSON `name`, `redirect` (exact HTTPS URL, no query/fragment/userinfo). Returns `client`, `issuer`, and one-time `clientSecret`. |
 | DELETE | `/api/v1/delegation/clients/{id}` | Local native administrator; disconnects and advances generation, immediately invalidating its codes/grants. |
+| PATCH | `/api/v1/delegation/clients/{id}` | Local native administrator; JSON `name` (1–100 bytes). Renames an active application; its grants are unaffected. |
+| POST | `/api/v1/delegation/clients/{id}/secret` | Local native administrator; issues a new one-time `clientSecret` (with `client` and `issuer`). The old secret stops at once; people stay connected. |
 | GET | `/api/v1/delegation/info` | Public registered-client consent metadata: issuer, client and fixed `household-requests` scope. |
 | POST | `/api/v1/delegation/consent` | Native user bearer remains on Cinema's origin; JSON `clientId`, `state`, `challenge` (S256). Returns the exact registered redirect with one-use `code`, echoed state and issuer. |
 | POST | `/api/v1/delegation/exchange` | Confidential backend JSON `clientId`, `clientSecret`, `code`, `verifier`, `redirect`. Atomically claims one unexpired code and returns a separate opaque `grant`. |

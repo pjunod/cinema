@@ -248,6 +248,14 @@ fn contract_argument_vectors() {
     );
 }
 
+/// The controller follows a server that is slow to start for ten minutes
+/// after the stop; a tray that gave up sooner would report a failed restart
+/// that then succeeds.
+#[test]
+fn restart_is_allowed_the_controllers_starting_wait() {
+    assert!(Command::Restart.timeout_secs() >= Command::Stop.timeout_secs() + 630);
+}
+
 #[test]
 fn values_that_could_become_options_or_paths_are_refused() {
     for v in [
@@ -916,6 +924,30 @@ fn upgrade_results_only_request_attention_for_failures() {
 }
 
 #[test]
+fn polled_failure_is_announced_once_per_transaction() {
+    const OTHER: &str = "00000000-0000-4000-8000-000000000003";
+    let mut core = core_with(ServiceState::Running);
+    let poll = |core: &mut Core, txn: &str, state| {
+        let mut u = update(state, "0.7.1");
+        u.transaction_id = Some(txn.into());
+        let purpose = Purpose::PollUpdate(txn.into());
+        let effects = core.completed(purpose, Ok(ControlResult::Update(u)));
+        effects.contains(&Effect::ShowUpgrade)
+    };
+    assert!(!poll(&mut core, TXN, UpdateState::Installing));
+    assert!(poll(&mut core, TXN, UpdateState::Failed));
+    assert!(
+        !poll(&mut core, TXN, UpdateState::Failed),
+        "unchanged failure is not re-announced"
+    );
+    assert!(
+        poll(&mut core, OTHER, UpdateState::Failed),
+        "another transaction's failure is new"
+    );
+    assert!(!poll(&mut core, OTHER, UpdateState::Failed));
+}
+
+#[test]
 fn recovery_transaction_is_followed_and_blocks_start() {
     let mut core = Core::new("0.7.0", Management::Supported, "pjunod/cinema");
     core.poll();
@@ -936,6 +968,42 @@ fn recovery_transaction_is_followed_and_blocks_start() {
     );
     assert!(effects.contains(&Effect::ShowUpgrade));
     assert!(!find(&core.entries(), &Action::Start).unwrap().enabled);
+}
+
+#[test]
+fn superseded_transaction_releases_the_controls() {
+    let gone = || {
+        Err(ControlFailure::Controller(ControlErrorV1 {
+            code: ErrorCode::Unavailable,
+            message: "requested transaction is not the current public progress snapshot".into(),
+            retryable: false,
+        }))
+    };
+    for state in [UpdateState::RecoveryRequired, UpdateState::Restarting] {
+        let mut core = core_with(ServiceState::Running);
+        core.snapshot.update = Some(update(state, "0.7.1"));
+        assert!(!find(&core.entries(), &Action::Stop).unwrap().enabled);
+
+        // Status still names it, or could not be read: keep following.
+        core.snapshot.status.as_mut().unwrap().transaction_id = Some(TXN.into());
+        core.completed(Purpose::PollUpdate(TXN.into()), gone());
+        assert_eq!(core.snapshot.active_transaction(), Some(TXN));
+        core.snapshot.status.as_mut().unwrap().transaction_id = None;
+        core.snapshot.status_failure = Some(ControlFailure::TimedOut(5));
+        core.completed(Purpose::PollUpdate(TXN.into()), gone());
+        assert_eq!(core.snapshot.active_transaction(), Some(TXN));
+
+        core.snapshot.status_failure = None;
+        core.completed(
+            Purpose::PollUpdate(TXN.into()),
+            Err(ControlFailure::TimedOut(5)),
+        );
+        assert_eq!(core.snapshot.active_transaction(), Some(TXN));
+        let effects = core.completed(Purpose::PollUpdate(TXN.into()), gone());
+        assert_eq!(core.snapshot.active_transaction(), None);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::ShowError(_))));
+        assert!(find(&core.entries(), &Action::Stop).unwrap().enabled);
+    }
 }
 
 #[test]

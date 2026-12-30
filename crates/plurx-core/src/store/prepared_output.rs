@@ -69,6 +69,24 @@ impl PreparedOutputSeal {
             )
     }
 
+    /// Whether a route row still carries this reservation's own recipe and
+    /// response: exactly as reserved, or as its own sealed capture. Sealing
+    /// rewrites both values, so exact equality alone stops recognizing the
+    /// row the moment its capture completes. Every other value stays exact.
+    pub fn reserved_json_matches(
+        preparation: &crate::domain::MediaSessionPreparation,
+        route: &crate::domain::MediaSessionRoute,
+    ) -> bool {
+        (route.recipe_json == preparation.recipe_json
+            && route.response_json == preparation.response_json)
+            || sealed_reservation_matches(
+                &preparation.recipe_json,
+                &preparation.response_json,
+                &route.recipe_json,
+                &route.response_json,
+            )
+    }
+
     pub(crate) fn sealed_json(&self) -> Result<(String, String), StoreError> {
         let invalid = || StoreError::Task("invalid first-preparation output seal".into());
         let response: Value =
@@ -206,6 +224,23 @@ fn seal_values(
         .as_object_mut()?
         .insert("retained_output".into(), proof.unwrap_or(Value::Null));
     let fields = response.as_object_mut()?;
+    if let Some(paired) = fields.remove("prepared_paired_audio") {
+        // The response may select only the exact paired encode already
+        // frozen in this reservation. Replays reconstruct the same choice.
+        if paired != recipe["request"]["audio_delivery"]
+            || paired["action"]["kind"] != "encode"
+            || fields.get("delivered_audio")?["action"]["kind"] != "copy"
+        {
+            return None;
+        }
+        match layout? {
+            VodCopyLayout::EncodedCompanionV1 { .. } => {}
+            VodCopyLayout::EncodedSplitV1 { .. } | VodCopyLayout::EncodedMuxed => {
+                fields.insert("delivered_audio".into(), paired);
+            }
+            _ => return None,
+        }
+    }
     fields.remove("prepared_output_capture_pending");
     fields.insert("prepared_output_capture_complete".into(), Value::Bool(true));
     Some((recipe, response))
@@ -256,6 +291,72 @@ pub(crate) fn sealed_reservation_matches(
         .expect("sealed recipe object")
         .remove("retained_output");
     expected_recipe == actual_recipe && expected_response == actual_response
+}
+
+#[test]
+fn prepared_paired_audio_is_sealed_only_for_the_reserved_encode() {
+    use serde_json::json;
+    let id = uuid::Uuid::new_v4().to_string();
+    let paired = json!({"action":{"kind":"encode","codec":"aac","channels":2,"sample_rate":48000,"bitrate_kbps":160},"reason":"paired"});
+    let recipe = json!({"retained_output_receiver":1, "request":{
+        "split_audio":true,"vod_copy_layout":VodCopyLayout::PendingEncodedV1,
+        "audio_delivery":paired
+    }});
+    let response = json!({"session_id":id,"playlist_url":format!("/api/v1/hls/{id}/index.m3u8"),
+        "prepared_output_capture_pending":true, "prepared_paired_audio":paired,
+        "delivered_audio":{"action":{"kind":"copy","codec":"aac","channels":2},"reason":"source"}
+    });
+    let layout = VodCopyLayout::EncodedMuxed;
+    let (sealed, output) =
+        seal_values(recipe.clone(), response.clone(), None, Some(&layout)).expect("paired");
+    assert_eq!(output["delivered_audio"], paired);
+    assert!(output.get("prepared_paired_audio").is_none());
+    assert!(sealed_reservation_matches(
+        &recipe.to_string(),
+        &response.to_string(),
+        &sealed.to_string(),
+        &output.to_string()
+    ));
+    let mut altered = response;
+    altered["prepared_paired_audio"]["action"]["channels"] = json!(6);
+    assert!(seal_values(recipe, altered, None, Some(&layout)).is_none());
+}
+
+#[test]
+fn a_pending_reservation_is_recognized_exact_and_sealed_but_not_altered() {
+    use serde_json::json;
+    let id = uuid::Uuid::new_v4().to_string();
+    let recipe = json!({"retained_output_receiver":1, "request":{"file_id":7874}});
+    let response = json!({"session_id":id,"playlist_url":format!("/api/v1/hls/{id}/index.m3u8"),
+        "height":2160,"prepared_output_capture_pending":true});
+    let (sealed, output) =
+        seal_values(recipe.clone(), response.clone(), None, None).expect("sealed");
+    assert!(output.get("prepared_output_capture_pending").is_none());
+    assert_eq!(output["prepared_output_capture_complete"], true);
+    let (recipe, response) = (recipe.to_string(), response.to_string());
+    assert!(sealed_reservation_matches(
+        &recipe,
+        &response,
+        &sealed.to_string(),
+        &output.to_string()
+    ));
+    let mut altered = output.clone();
+    altered["height"] = json!(1080);
+    assert!(!sealed_reservation_matches(
+        &recipe,
+        &response,
+        &sealed.to_string(),
+        &altered.to_string()
+    ));
+    // A sealed row for a different request is not this reservation's seal.
+    let mut other = sealed.clone();
+    other["request"]["file_id"] = json!(7875);
+    assert!(!sealed_reservation_matches(
+        &recipe,
+        &response,
+        &other.to_string(),
+        &output.to_string()
+    ));
 }
 
 // The ownership predicate one seal must satisfy. Shared by the conditional

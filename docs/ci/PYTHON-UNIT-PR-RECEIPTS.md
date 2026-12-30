@@ -49,7 +49,7 @@ are gone. One rule covers every case.
 ## Main-lane live identity
 
 Main fast-lane jobs test the PR head, not a merge preview. The
-[workflow's reviewed head-only gate](../../.github/workflows/main-fast-lane.yml)
+[workflow's reviewed head-only gate](../../.forgejo/workflows/main-fast-lane.yml)
 records Paul's 2026-10-11 decision: a base-tip advance alone does not invalidate
 that execution. The live PR must still be open, ready, from the same head/base
 repositories, targeting `main`, and at the exact checkout/event/API-run head.
@@ -118,6 +118,11 @@ a final journal contributes nothing. On the main lane each one also prints a
 line, because the log channel above is tried for it. Transport errors also
 mean "not adopted": a connection reset, a timeout or a truncated download.
 So does a failure to list history, which leaves every test pending.
+
+A forge request that times out, is reset or is cut short is sent again, at
+most three times in all. One client spends at most six such retries, and each
+counts toward its 200 requests. Each retry prints a line to stderr. An HTTP status, an oversized body and a
+validation error are answers and are never retried.
 
 The run step re-checks the retained passes before skipping them. A pass whose
 re-check cannot complete is executed, never refused. A run that withdraws a
@@ -209,6 +214,9 @@ Python-Unit-Receipt: {"repository":1,"pr":123,"suite":"validation","sha256":"<64
 - `pending` counts the tests that actually execute.
 - `run N: journal not adopted — <reason>; its tests run again` is
   informational, not a failure.
+- `reviewed skip: <id>` is a skip that `tests/ci-image-skips.toml` lists with its
+  reason. It passes the effort lane and is never recorded as a pass.
+  `skipped without review` fails the run.
 - `Unit applicability changed: <id>` names a source-invalidated ID with its
   old and current fingerprints.
 

@@ -8,7 +8,7 @@ yours*. Building them for yourself is already covered where they live:
 those stop, at the archive, and ends at a review queue.
 
 > **The one fact that decides everything below: App Review cannot reach your
-> server.** A reviewer sits on Apple's or Google's network and opens plurx to a
+> server.** A reviewer sits on Apple's or Google's network and opens Cinema to a
 > connect screen asking for a host they can't route to. Almost every rejection
 > risk in this document is a restatement of that sentence. Solve it first
 > (§1); the build mechanics are the easy part.
@@ -18,30 +18,31 @@ turns that into a public listing, §5 does the same for Play. §4 explains the
 store-facing keys that land with this doc, so nobody deletes one later without
 knowing what it bought.
 
-## Post-merge beta channels — Forgejo submits changed mobile builds
+## Beta channels — Forgejo submits changed mobile builds every six hours
 
-[mobile-channels.yml](../.github/workflows/mobile-channels.yml) runs after a
-push to `main` on Forgejo. It compares the complete push range using the same
-release-input paths as [the mobile-version validator](../validation/mobile_versions.py).
+[mobile-channels.yml](../.forgejo/workflows/mobile-channels.yml) runs every six
+hours on Forgejo, and on demand. It compares `main` with each platform's last
+upload, using the same release-input paths as
+[the mobile-version validator](../validation/mobile_versions.py), so merges
+between two runs go out as one build.
 Apple source, resources or project metadata select iOS and tvOS TestFlight;
 Android release source or build metadata select Google Play **internal testing**.
-Docs, native test changes and server changes alone do not allocate a signing
-runner. Build numbers are derived (`scripts/build-number`), so a tree with that
-script selects platforms by changed paths alone; an older tree skips a
-platform whose client paths changed after its last counter commit. The
-controller guard applies the same rules.
+Docs, native tests and server files the apps do not bundle upload nothing.
+Build numbers are derived (`scripts/build-number`), so a tree with that script
+selects by changed paths alone; an older tree skips a platform whose client
+paths changed after its last counter commit. The controller guard agrees.
 
 The job calls `media/mobile-channels.yml` in the private Ansible repository,
 selecting `cinema` only. This channel playbook is separate from the physical
 device playbook below. It builds signed archives/AABs, validates them, and
 uploads without changing store listings or submitting production releases.
 
-**Signing runner setup.** Register a native Forgejo runner on the signing Mac
-under the account that owns the distribution signing identity, with labels
+**[Signing runner setup and recovery](ci/MOBILE-SIGNING.md).** Register a native
+Forgejo runner on the signing Mac as the distribution identity owner. Use
 `self-hosted`, `macOS`, `ARM64`, and `mobile-release`. General Apple CI runners
-do not carry this last label. Install Ansible, Xcode/XcodeGen, Java, the Android
-SDK and fastlane there. Keep a durable authenticated plurx clone available:
-the publisher fetches its `origin/main`, never its working files.
+lack the owner's Xcode session. Reserve `mobile-release` for the signing Mac.
+Install Ansible, Xcode/XcodeGen, Java, Android SDK and fastlane. Keep an
+authenticated Cinema clone. The publisher fetches its `origin/main`.
 
 Create a private shell environment file at
 `~/.config/plurx/mobile-channels.env` under that account, readable only by its
@@ -153,33 +154,31 @@ the controller.
 **Queued runs and recovery.** Workflow concurrency queues this repository's
 releases without cancelling an upload. A controller file lock also refuses
 overlapping publishers using this entry point; other apps and manual channel
-runs must honor the same lock or run separately. A queued run publishes the
-latest `origin/main` containing its triggering commit, and includes subsequent
-mobile changes in its selection. The selected revision is passed to the
-private publisher. Rewritten history and non-ancestor baselines are refused
+runs must honor the same lock or run separately. A run publishes the latest
+`origin/main`, for platforms that
+[changed since their last upload](ci/MOBILE-SIGNING.md#which-platforms-publish).
+The publisher gets that revision. Rewritten history and non-ancestor baselines are refused
 when the run selects; the playbook's pre-upload check of main reads
 `pinned-source.git`, which stays at the selection, so it no longer sees later
-merges (they publish in their own run) or a mid-build force-push, which branch
+merges (the next run publishes them) or a mid-build force-push, which branch
 protection on `main` forbids. Successful upload receipts let retries skip
 version/build/platform/track combinations already submitted. The receipt is
-not a live store query: after a crash between store acceptance and receipt
-writing, inspect the store before retrying.
+not a live store query; [the next run retries](ci/MOBILE-SIGNING.md#which-platforms-publish)
+a platform that has none.
 
 Use Forgejo's **Run workflow** action on **mobile beta channels**, from
-`main`, to retry a mobile update. Supply its original push's full before-SHA
-as `base_sha`; recovery selects only platforms changed since that baseline.
-There is no build-all override. A manual run from any other branch is skipped.
+`main`, or CI Fleet's Releases page, to publish now. No inputs
+publish what changed since the last upload. To replace a bad build,
+[name its platforms and set `rebuild`](ci/MOBILE-SIGNING.md#which-platforms-publish).
+Runs from other branches are skipped.
 The workflow is disabled on the public GitHub mirror.
-It does not require attached devices and does not install apps on them.
+It needs no devices and installs nothing.
 
 **How to read the result.** `uploaded` means the store accepted submission;
 `already uploaded; receipt exists` names a previous submission. Apple still
-processes the build before it appears in TestFlight. Apple beta uploads must
-be eligible for internal and external TestFlight. In App Store Connect, check
-the audience for each uploaded iOS and tvOS build before treating the release
-as ready for external review. Configure internal TestFlight groups to receive
-new builds and configure the Play internal test audience in the stores. External
-beta review and production release remain separate actions. The local regression is
+processes the build before it appears in TestFlight. Check both Apple
+platforms as described in [§2.4](#24-testflight). Configure the Play internal
+test audience in Google Play Console. The local regression is
 `python3 -m unittest tests.operations.test_mobile_channels`; it uses temporary
 Git repositories and a fake publisher, and performs no store upload.
 
@@ -255,8 +254,8 @@ fails the play.
 ## When the controller cannot run the play
 
 Everything above assumes Ansible works on the macOS controller. When it does
-not, `scripts/ship-physical` puts a plurx build on the attached hardware
-without it. It is deliberately narrower than the playbook: plurx only — no
+not, `scripts/ship-physical` puts a Cinema build on the attached hardware
+without it. It is deliberately narrower than the playbook: Cinema only — no
 Curator, no Runner — no controller inventory, and no App Store Connect upload.
 TestFlight remains an Ansible-only path.
 
@@ -307,14 +306,14 @@ declines to run anywhere else.
 An app whose entire function is "connect to a server you host" is testable only
 if the tester has a server. Apple's reviewers will not stand one up, and
 [Guideline 2.1](https://developer.apple.com/app-store/review/guidelines/#performance)
-lets them reject anything they can't exercise. This is the single most common
-rejection for self-hosted clients, and it is not a code problem.
+lets them reject anything they can't exercise. This is the most common
+rejection for self-hosted clients, not a code problem.
 
 Three ways out, in increasing order of effort:
 
 **Internal TestFlight only.** Testers you add by Apple ID under your own
-account (up to 100) get builds with **no review at all**. They have their own
-plurx server or access to yours, so the problem evaporates. If the audience is
+account (up to 100) get builds with **no review at all**. They use their
+own Cinema server or yours. If the audience is
 you, family, and a handful of friends, stop reading at §2 — this is the whole
 answer, and it costs one $99/yr membership.
 
@@ -327,28 +326,27 @@ listing copy and privacy disclosures matter too (§3).
 
 ### What a demo server has to be
 
+[`deploy/review-demo`](../deploy/review-demo/README.md) builds one that meets this
+table, with Terraform. `destroy` removes it.
+
 | Requirement | Why |
 |---|---|
 | Reachable from the public internet, over **HTTPS with a real certificate** | A reviewer on a corporate network can't reach `10.42.1.10`, and a self-signed cert reads as "broken app" |
-| A dedicated **demo account**, non-admin, password in the App Review notes | Never hand out an admin login; a reviewer poking Settings → Libraries on your real server is a bad day |
-| Seeded with content you have the **right to distribute** | This is the part people get wrong |
-| Up for the whole review window, and again for every resubmission | Reviews get reassigned; a server that was up on Tuesday and down on Thursday reads as a broken app |
+| A dedicated **demo account**, non-admin, password in the App Review notes | Never hand out an admin login |
+| Seeded with content you have the **right to distribute** | See below |
+| Up for the whole review window, and again for every resubmission | Reviews get reassigned, and a server that is down reads as a broken app |
 
-**On the content:** point the demo server at films that are legally yours to
-show a stranger — the Blender open movies (*Big Buck Bunny*, *Sintel*, *Tears
-of Steel*, *Cosmos Laundromat*) are the standard choice, CC-BY, and they're
-real H.264/HEVC files with proper metadata so the library actually looks like a
-library. Add a couple of large MKVs if you want the reviewer to see the
-transcode path work. Do **not** point a reviewer at your own library: plurx is
-a player for media you already have, which is fine, but a reviewer browsing a
-wall of scene releases is an invitation to a
+**On the content:** use films that are legally yours to show a stranger. The
+Blender open movies (*Big Buck Bunny*, *Sintel*, *Tears of Steel*, *Cosmos
+Laundromat*) are CC-BY and the standard choice. Do **not** point a reviewer at
+your own library: a wall of scene releases invites a
 [5.2](https://developer.apple.com/app-store/review/guidelines/#intellectual-property)
-intellectual-property rejection that no appeal will fix.
+intellectual-property rejection.
 
 **How to read a rejection here:** "we were unable to sign in" or "the app
 displayed no content" is a 2.1, not a judgement on the app. The usual fix is
 the same binary resubmitted with working credentials and a sentence in the
-review notes explaining that plurx is a client for a server the user hosts.
+review notes explaining that Cinema is a client for a server the user hosts.
 A 4.2 (minimum functionality) or 5.2 rejection is a different animal and means
 the listing or the demo content needs rethinking — Infuse, VLC, and Swiftfin
 all ship on the App Store, so the *category* is not the problem.
@@ -414,14 +412,11 @@ The supported headless path is the Ansible deployment above:
 scripts/ship --apple
 ```
 
-The playbook generates the Xcode project, archives both schemes, and exports
-each archive with `method = app-store-connect`, `destination = upload`, and
-`testFlightInternalTestingOnly = false`. Use these settings for every
-release-channel beta, including a signing retry. In Xcode Organizer, select
-**App Store Connect** to upload. Use **TestFlight Internal Only** for a build
-intentionally restricted to internal testers. Apple fixes the audience at
-upload time, so an internal-only build needs a new build number and upload
-before it can enter external review.
+For Cinema betas, use `method = app-store-connect`, `destination = upload`
+and `testFlightInternalTestingOnly = false` for both schemes. Keep these
+settings on signing retries. In Xcode Organizer, choose **App Store Connect**.
+A **TestFlight Internal Only** upload needs a new build number and a fresh
+upload before it can enter external review.
 
 The playbook does not rerun test suites at
 deployment time. The promotion lane supplies static and compilation evidence;
@@ -433,41 +428,45 @@ directory. The API key (App Store Connect → Users and Access → Integrations)
 survives 2FA prompts, which is the difference between automation and a job that
 waits for a phone.
 
-**Acceptance check.** After processing, check both the iOS and tvOS builds in
-App Store Connect. The App Store Connect API should report
-`buildAudienceType = APP_STORE_ELIGIBLE`. In the TestFlight UI, the build
-should be selectable for an external group. If Apple reports a binary error,
+**Acceptance check.** After processing, check the version and build number
+on both iOS and tvOS in App Store Connect. Verify that each build reports
+`buildAudienceType = APP_STORE_ELIGIBLE`. If Apple reports an invalid binary,
 check the required keys in §4.
 
 ### 2.4 TestFlight
 
-**Internal testing** — add testers by Apple ID under Users and Access, assign
-the build to an internal group. Available in minutes, no review, builds expire
-after 90 days.
+Cinema’s internal group receives processed builds automatically. The signing
+Mac checks every 15 minutes for the latest eligible build in internal testing
+on each platform. It assigns that same build to the configured external group
+and submits it for Beta App Review when required. Keep the reviewer demo
+server (§1) available while submissions are enabled.
 
-**External testing** — create a group, add testers by email or a public link,
-submit the build for Beta App Review. First build of each version gets
-reviewed; subsequent builds of the same version usually don't. This is where
-the demo server (§1) starts mattering.
+Check the external group in TestFlight for each platform and confirm the
+build number matches the internal group. If Apple is reviewing a build, wait
+for the result. For a rejected build or a paused release, follow the external
+TestFlight runbook in the signing repository (`media/MOBILE_CHANNEL_SIGNING.md`).
+External testing does not publish the app on the App Store.
 
 ## 3. Apple — turning that into a public listing
 
 Everything in §2 stays true; a public submission adds paperwork. Each of these
 blocks the "Submit for Review" button:
 
-**Privacy nutrition label** (App Store Connect → App Privacy). plurx collects
-nothing — no analytics, no crash reporting, no third-party SDKs — so this is
-"Data Not Collected" all the way down. Answer it honestly and it takes two
-minutes; the label is separate from, and must agree with, the privacy manifest
-in the binary (§4).
+**Privacy nutrition label** (App Store Connect → App Privacy). Do not choose
+"Data Not Collected". The label is separate from the privacy manifest in the
+binary (§4) and must agree with it. The manifest declares customer support,
+performance data, other diagnostic data, product interaction and user ID. Each
+is linked to the user, used for app functionality, and not used for tracking.
 
-**Privacy policy URL** — required even when you collect nothing. A static page
-saying "Cinema sends data to the server you configure and nowhere else" is a
-valid privacy policy. A **support URL** is required too; a GitHub issues page
-counts.
+**Privacy policy URL** — required, and TestFlight's Test Information page asks
+for one too. The published policy is
+<https://pjunod.github.io/noirr-cinema-privacy/>. Keep it in step with the app:
+besides the server you choose, artwork, push notifications and diagnostic
+reports can go to other hosts that server names. A **support URL** is required
+too; a GitHub issues page counts.
 
 **Age rating** — answer the questionnaire for the app's *own* content, not for
-what a user might load into their server. plurx ships no content.
+what a user might load into their server. Cinema ships no content.
 
 **Screenshots.** Apple's required set changes; check what App Store Connect
 asks for at upload time. As of now that's one 6.9" iPhone set (1290×2796 or
@@ -490,7 +489,7 @@ name is **Cinema**. The repository, product target, bundle identifier, URL
 scheme, service discovery type, and compatibility paths remain `plurx` until a
 separate migration can preserve existing installs. App Store Connect still
 requires availability and legal clearance before the name is reserved; the
-visual decision in [brand/BRAND.md](../brand/BRAND.md) is not clearance.
+visual decision in [docs/brand/BRAND.md](brand/BRAND.md) is not clearance.
 
 ## 4. The store-facing keys in the repo, and what each one buys
 
@@ -505,14 +504,14 @@ target had nowhere to get an icon from.
 | `NSBonjourServices` (`_plurx._tcp`) | both targets, `project.yml` | Lets the app browse for plurx and trigger the permission prompt before sign-in | Automatic discovery fails and the first login request can race the prompt |
 | `NSAppTransportSecurity` → `NSAllowsArbitraryLoads` | both targets | Plain-HTTP connections to any host | Every `http://` server fails |
 | `ITSAppUsesNonExemptEncryption: false` | both targets | Skips the export-compliance questionnaire on every upload | A manual questionnaire per build, and a build stuck in "Missing Compliance" until you answer it |
-| `Resources/PrivacyInfo.xcprivacy` | both targets | Declares no tracking, no collection, and `UserDefaults` under reason `CA92.1` | App Store Connect **rejects the upload by email** for a missing required-reason declaration |
+| `Resources/PrivacyInfo.xcprivacy` | both targets | Declares no tracking, the collected data types listed in §3, and reasons for `UserDefaults` (`CA92.1`), file timestamps (`C617.1`) and system boot time (`35F9.1`) | App Store Connect **rejects the upload by email** for a missing required-reason declaration |
 | `Resources/tvOS.xcassets/tvOS.brandassets` | tvOS target | Layered app icon (400×240, 1280×768) + Top Shelf (1920×720, 2320×720) | The tvOS archive cannot be uploaded at all |
 
 **On the ATS exception.** `NSAllowsLocalNetworking` is the narrow, no-questions
 alternative — it covers unqualified hostnames, `.local` names, RFC1918
 addresses, link-local, and IPv6 ULA. What it does not cover is Tailscale's
 `100.64/10` CGNAT range or a plain-HTTP server behind a custom domain, both
-normal plurx deployments. And the two keys are mutually exclusive in practice:
+normal Cinema deployments. And the two keys are mutually exclusive in practice:
 on iOS 10+ the presence of `NSAllowsLocalNetworking` makes
 `NSAllowsArbitraryLoads` be ignored entirely. So the broad exception stays, and
 the justification goes in the review notes (§3). Reviewers accept this for
@@ -665,7 +664,8 @@ same rule as Apple's build number and from the same script
 ### 5.3 The Play paperwork
 
 **Data safety form** — Play's equivalent of the nutrition label, and it is
-audited harder. Same honest answer: no collection, no sharing. **Content
+audited harder. Do not answer "no data collected": check what the Android app
+sends against the Apple label (§3) and the privacy policy first. **Content
 rating** questionnaire, **privacy policy URL** (required), and a **target
 audience** declaration.
 
@@ -679,7 +679,7 @@ explicitly enabled, or the app simply won't appear on TV devices.
 Ordered by what blocks a submission soonest.
 
 - [ ] **Demo server** stood up: HTTPS, CC-licensed library, `review` account
-      (§1)
+      (§1; the stack is in `deploy/review-demo`)
 - [ ] `PLURX_DEVELOPMENT_TEAM` supplied by private release configuration,
       bundle ID registered, app record created
       (§2.1)

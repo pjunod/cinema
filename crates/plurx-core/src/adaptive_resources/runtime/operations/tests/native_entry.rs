@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 #[cfg(unix)]
 #[tokio::test]
 async fn overage_fence_closes_second_role_latch_and_keeps_both_charges() {
-    let root = tempfile::tempdir().expect("durable TMPDIR");
+    let root = crate::test_tempdir().expect("durable TMPDIR");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan(), plan()], deadline()).expect("two role prepare");
     runtime
@@ -57,7 +57,7 @@ async fn overage_fence_closes_second_role_latch_and_keeps_both_charges() {
 #[cfg(unix)]
 #[tokio::test]
 async fn native_entry_refuses_old_binding_after_capacity_epoch_refresh() {
-    let root = tempfile::tempdir().expect("durable TMPDIR");
+    let root = crate::test_tempdir().expect("durable TMPDIR");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).expect("role prepare");
     runtime
@@ -101,7 +101,7 @@ async fn native_entry_refuses_old_binding_after_capacity_epoch_refresh() {
 #[cfg(unix)]
 #[tokio::test]
 async fn native_entry_refuses_after_drain_without_canceling_or_refunding_role() {
-    let root = tempfile::tempdir().expect("durable TMPDIR");
+    let root = crate::test_tempdir().expect("durable TMPDIR");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).expect("role prepare");
     runtime
@@ -140,7 +140,7 @@ async fn native_entry_refuses_after_drain_without_canceling_or_refunding_role() 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn expired_original_continuous_cutoff_closes_native_entry_and_keeps_the_charge() {
-    let root = tempfile::tempdir().expect("durable TMPDIR");
+    let root = crate::test_tempdir().expect("durable TMPDIR");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).expect("one role prepare");
     runtime
@@ -150,12 +150,16 @@ async fn expired_original_continuous_cutoff_closes_native_entry_and_keeps_the_ch
     let binding = owner.state.lock().await.roles[0].binding;
     let charged = runtime.accounting().expect("original charge").used;
     let clock = Arc::new(crate::cluster::clock::ClusterClockGuard::new(false));
+    clock.hold_boottime_for_test();
     let original = clock
         .capture_continuous()
         .expect("actual Linux clock")
         .deadline_after(std::time::Duration::from_millis(50))
         .expect("original live cutoff");
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    original
+        .entry_remaining()
+        .expect("the cutoff is live until the clock moves");
+    clock.advance_held_boottime_for_test(std::time::Duration::from_millis(50));
 
     let (enter, entered) = oneshot::channel();
     assert!(matches!(
@@ -187,7 +191,7 @@ async fn expired_original_continuous_cutoff_closes_native_entry_and_keeps_the_ch
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn roster_hiccup_keeps_an_accepted_continuous_cutoff_open_at_native_entry() {
-    let root = tempfile::tempdir().expect("durable TMPDIR");
+    let root = crate::test_tempdir().expect("durable TMPDIR");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).expect("one role prepare");
     runtime
@@ -198,6 +202,7 @@ async fn roster_hiccup_keeps_an_accepted_continuous_cutoff_open_at_native_entry(
     // A standalone node proves its own roster, so this is a genuinely
     // ACCEPTED grant, minted under the strict grant-time policy.
     let clock = Arc::new(crate::cluster::clock::ClusterClockGuard::new(false));
+    clock.hold_boottime_for_test();
     let original = clock
         .capture_continuous()
         .expect("actual Linux clock")

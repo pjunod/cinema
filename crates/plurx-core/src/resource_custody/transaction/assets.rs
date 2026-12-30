@@ -243,6 +243,21 @@ fn validate_v2_row(
     )?;
     let full = source_fold.frozen_snapshot(plan)?;
     v2::validate_retained_resources_v2(&manifest, custody, &full, retained)?;
+    if custody.indexed_output.is_some() {
+        let producer_manifest_json: String = connection.query_row(
+            "SELECT manifest_json FROM obligations WHERE obligation_id=?1 AND graph_id=?2",
+            params![
+                custody.producer_obligation_id.uuid().as_bytes(),
+                custody.producer_graph_id.uuid().as_bytes(),
+            ],
+            |row| row.get(0),
+        )?;
+        let v2::ManifestDocument::V2(producer) = v2::decode_manifest(&producer_manifest_json)?
+        else {
+            return Err(codec::invalid());
+        };
+        custody.validate_indexed_output_source(&producer)?;
+    }
     let (producer_phase, producer_graph, original, original_epoch, original_trial): ProducerResourcesRow = connection.query_row(
             "SELECT phase,graph_id,resources,allocation_epoch,trial_group_id FROM obligations WHERE obligation_id=?1",
             [custody.producer_obligation_id.uuid().as_bytes()],

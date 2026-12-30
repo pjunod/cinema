@@ -3,6 +3,7 @@ import Combine
 import CryptoKit
 import Foundation
 import MediaPlayer
+import QuartzCore
 
 /// Drives one AVPlayer and executes the server-owned delivery plan. It also
 /// supplies the controls AVPlayer withholds for a growing EVENT playlist: an
@@ -64,6 +65,15 @@ final class PlayerController: ObservableObject {
                 toleranceBefore: .zero, toleranceAfter: .zero
             )
         }
+        #if os(tvOS)
+        var display: @MainActor (AVPlayerItem, () -> Bool) async -> Void = {
+            await PlaybackDisplayCriteria.match(asset: $0.asset, isCurrent: $1)
+        }
+        /// Asks for the mode of an attached item; false until it is ready.
+        var applyDisplay: @MainActor (AVPlayerItem) -> Bool = {
+            PlaybackDisplayCriteria.apply(item: $0, itemIsCurrent: true, openIsCurrent: true)
+        }
+        #endif
     }
 
     struct SeekPreparationOwner {
@@ -83,11 +93,24 @@ final class PlayerController: ObservableObject {
         case .transcode:
             guard !forceCompatibilityTranscode else { return }
             forceCompatibilityTranscode = true
+            // The standing Auto candidate may name the bytes this device just
+            // refused. `autoCatalog` drops the copy routes from here on; the
+            // withdrawn candidate leaves the encoded route to the server.
+            // A successor already staged for a copy route is given up too: left
+            // alone it could commit beside the rescue's own reopen.
+            if standingAutoCandidate(autoDesiredCandidate, compatibilityTranscode: true) == nil {
+                preparedReplacement.abandonWithoutFallback(.aborted)
+                autoDesiredCandidate = nil
+                autoPreparing = false
+                autoUpgradeSinceMs = nil
+            }
+            autoBoundaryAttempt = nil
+            autoBoundaryReplan.clear()
         }
         recipeRevision.change()
     }
 
-    private let requestPlaybackDecision: @MainActor (AppModel, PlaybackFileContext, PrePlaySelection, PlaybackQuality) async throws -> (decision: Decision, caps: DeviceCaps)
+    private let requestPlaybackDecision: @MainActor (AppModel, PlaybackFileContext, PrePlaySelection, PlaybackQuality, CapabilitySnapshot?) async throws -> (decision: Decision, caps: DeviceCaps)
     private let requestHlsStatus: @MainActor (AppModel, String) async throws -> PlaybackSessionStatus
     private let requestHlsSession: @MainActor (AppModel, PlaybackFileContext, CreateSessionRequest) async throws -> HlsStart
     private let readControlSequence: @MainActor (PlaybackControlSession) async -> UInt64?
@@ -111,6 +134,7 @@ final class PlayerController: ObservableObject {
     /// property with a leaked transcode on the other side of it, and a test
     /// that cannot see the release cannot pin it.
     private let releaseHlsSession: @MainActor (AppModel, String) async -> Void
+    private let displayHDR: DisplayHDRSource
 
     init(
         player: AVPlayer = AVPlayer(),
@@ -156,15 +180,18 @@ final class PlayerController: ObservableObject {
         waitResumeSample: @escaping @MainActor () async -> Void = {
             try? await Task.sleep(for: PlayerController.resumeSampleDelay)
         },
-        displayWakeOwner: DisplayWakeOwner? = nil
+        displayWakeOwner: DisplayWakeOwner? = nil,
+        displayHDR: DisplayHDRSource = DisplayHDRSource()
     ) {
         self.player = player
+        self.displayHDR = displayHDR
         self.makePlayerItem = makePlayerItem
         displayWake = PlaybackDisplayWake(owner: displayWakeOwner)
-        self.requestPlaybackDecision = { model, context, selection, quality in
+        self.requestPlaybackDecision = { model, context, selection, quality, initialCapabilities in
             let id = try context.localID()
             if let requestPlaybackDecision { return try await requestPlaybackDecision(model, id, selection, quality) }
-            return try await model.playbackDecision(fileId: id, selection: selection, quality: quality, fileContext: context)
+            return try await model.playbackDecision(fileId: id, selection: selection, quality: quality,
+                                                   fileContext: context, initialCapabilities: initialCapabilities)
         }
         self.mediaSelectionPreparation = mediaSelectionPreparation
         self.itemPreparation = itemPreparation
@@ -189,8 +216,20 @@ final class PlayerController: ObservableObject {
         captionOutputObservation = progressiveCaptions.$selected.removeDuplicates().dropFirst().sink { [weak self] selected in
             guard let self else { return }
             if !selected { self.manualStoredAIChoice = nil }
-            self.player.allowsExternalPlayback = !selected && !self.pgsOverlayIsActive
+            self.player.allowsExternalPlayback = !selected && !self.deviceCaptions.selected && !self.pgsOverlayIsActive
         }
+        deviceCaptions.$selected.removeDuplicates().dropFirst().sink { [weak self] selected in
+            guard let self else { return }
+            self.player.allowsExternalPlayback = !selected && !self.progressiveCaptions.selected && !self.pgsOverlayIsActive
+        }.store(in: &deviceCaptionObservations)
+        deviceCaptions.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }.store(in: &deviceCaptionObservations)
+        // Download progress and failure, busy, thermal pause and stopping are
+        // said on the player's own notice banner.
+        deviceCaptions.$notice.removeDuplicates().compactMap { $0 }.sink { [weak self] notice in
+            self?.showPlaybackNotice(notice)
+        }.store(in: &deviceCaptionObservations)
         progressiveCaptionObservation = progressiveCaptions.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
         }
@@ -365,6 +404,14 @@ final class PlayerController: ObservableObject {
     /// Immutable facts used to obtain `decision`; every session opened by this
     /// controller repeats them even if another screen probes in the meantime.
     private var autoDesiredCandidate: QualityCandidate?
+    /// The Auto candidates this playback may still choose and name. Every
+    /// reader of the catalog goes through here, so a compatibility transcode
+    /// narrows them all at once (`autoCandidatesFor`).
+    private var autoCatalog: [QualityCandidate]? {
+        decision?.qualityCandidates.map {
+            autoCandidatesFor($0, compatibilityTranscode: forceCompatibilityTranscode)
+        }
+    }
     private var autoActiveCandidateId: String?
     private var autoRouteProtocol: String?
     private var autoNextTickMs = 0
@@ -380,6 +427,7 @@ final class PlayerController: ObservableObject {
     private var autoBlockedUntil: [String: Int] = [:]
     private var autoPreparing = false
     private var autoVoluntary = true
+    private var autoStepDown = AutoStepDownLedger()
     private var autoExposed = false
     private var autoMildSamples = 0
     private var autoTransferPressure = AutoTransferPressureEvidence()
@@ -421,6 +469,22 @@ final class PlayerController: ObservableObject {
     private var autoStagedStatusObservedMs: Int?
 
     private var decisionCaps: DeviceCaps?
+    /// The canonical audio claim the installed server session was created
+    /// with; nil for direct play and before the first session.
+    private var sessionAudioClaim: [AudioSinkClaim]?
+    private var directAudioRoute = DirectAudioRouteState()
+    private var routeReopen = AudioRouteReopenState()
+    private var routeQuietTask: Task<Void, Never>?
+    private var routeReopenTask: Task<Void, Never>?
+    /// The server's `delivered_audio` for the installed session.
+    @Published private(set) var deliveredAudio: DeliveredAudio?
+    /// The source track `deliveredAudio` describes: the one the session was
+    /// opened with. An in-master switch changes `selectedAudio` but not this.
+    private(set) var deliveredAudioIndex: Int?
+    /// `deliveredAudio` while it still describes the selected soundtrack.
+    var deliveredAudioForSelectedTrack: DeliveredAudio? {
+        DeliveredAudio.forSelection(deliveredAudio, openedWith: deliveredAudioIndex, selected: selectedAudio)
+    }
     private var presentationTarget: PresentationTarget?
     private var presentationRevision: UInt64 = 0
 
@@ -438,6 +502,11 @@ final class PlayerController: ObservableObject {
         presentationTarget = PresentationTarget(widthPx: widthPx, heightPx: heightPx, revision: presentationRevision)
     }
     @Published private(set) var sessionStatus: PlaybackSessionStatus?
+    /// The status poll as the Playback info panel sees it (design §2.7): the
+    /// last sample for this session and whether the latest poll failed.
+    /// Display only — playback's own decisions read `sessionStatus`, which a
+    /// failed poll still clears.
+    @Published private(set) var panelStatusPoll: PanelStatusPoll?
     /// Last successful status response for a stall report. The visible status
     /// is allowed to become unavailable when a poll fails, but that failure is
     /// precisely when diagnostics must retain the last server evidence and say
@@ -531,18 +600,26 @@ final class PlayerController: ObservableObject {
         }
     }
     let progressiveCaptions = ProgressiveCaptionSession()
+    /// Captions recognized on this device; see `DeviceCaptionSession`.
+    let deviceCaptions = DeviceCaptionSession()
+    private var deviceCaptionObservations: Set<AnyCancellable> = []
     let subtitleTextTranslation = SubtitleTextTranslation()
     private var textTranslationObservation: AnyCancellable?
     private var progressiveCaptionObservation: AnyCancellable?
     private var captionOutputObservation: AnyCancellable?
     private var progressiveCaptionTask: Task<Void, Never>?
+    /// Names the newest caption choice, for one still waiting on the first attach.
+    private var progressiveCaptionChoice = 0
     private var manualStoredAIChoice: (viewer: String, request: UUID)?
     // New ordinary sessions have fresh catalogs. Carry the handoff identity
     // until a different subtitle choice takes ownership.
     private var handedOffSubtitleID: String?
-    var progressiveCaptionOutputSelected: Bool { progressiveCaptions.selected || progressiveCaptionTask != nil }
+    var progressiveCaptionOutputSelected: Bool {
+        progressiveCaptions.selected || deviceCaptions.selected || progressiveCaptionTask != nil
+    }
     var captionIntent: CaptionIntent {
         if progressiveCaptions.selected { return .progressive(progressiveCaptions.assetId) }
+        if deviceCaptions.selected { return .progressive(nil) }
         return selectedSubtitle.map(CaptionIntent.source) ?? .off
     }
     @Published private(set) var selectedSubtitle: Int? {
@@ -551,10 +628,12 @@ final class PlayerController: ObservableObject {
     @Published private(set) var selectedAudio: Int?
     private var pendingSplitAudio: Int?
     @Published private var confirmedSplitAudio: (item: ObjectIdentifier, index: Int)?
-    var selectedSplitAudioRendition: String? {
+    /// The source track index of the split soundtrack the player confirmed
+    /// for the current item.
+    var selectedSplitAudioIndex: Int? {
         guard let item = player.currentItem, let confirmedSplitAudio,
               confirmedSplitAudio.item == ObjectIdentifier(item) else { return nil }
-        return "a\(confirmedSplitAudio.index)"
+        return confirmedSplitAudio.index
     }
     @Published private(set) var selectedHeight: Int?
     /// `nil` height means either Auto or Original. Keep the viewer's explicit
@@ -607,7 +686,11 @@ final class PlayerController: ObservableObject {
         processingSkip = nil
         if enhancementStatus != nil { enhancementStatus = nil }
         basePlaybackEnhancement = enhancement
+        // The HDR10+ row is the session's too; a start response sets it after.
+        hdr10PlusRows = nil
     }
+    /// This session's HDR10+ metadata row; nil for any other title.
+    @Published private(set) var hdr10PlusRows: Hdr10PlusRows?
     @Published private(set) var deliveredRange: String?
     /// Take a delivery answer, both halves at once.
     ///
@@ -627,12 +710,14 @@ final class PlayerController: ObservableObject {
         if let range = hls.deliveredDynamicRange {
             deliveredRange = range
             deliveredDolbyVisionProfile = hls.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = hls.deliveredHdr10Plus
         } else {
             effectiveProcessing = nil
             effectiveProcessingGeneration = nil
             adoptPlaybackEnhancement(nil)
             deliveredRange = decision.deliveredDynamicRange
             deliveredDolbyVisionProfile = decision.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = decision.deliveredHdr10Plus
         }
     }
 
@@ -642,6 +727,13 @@ final class PlayerController: ObservableObject {
     /// `adoptSessionDelivery`. Read together they say "Dolby Vision, and it is
     /// Profile 8"; read apart they can say "Profile 8" over an HDR10 stream.
     @Published private(set) var deliveredDolbyVisionProfile: Int?
+    /// Whether the delivered HDR10 carries HDR10+ metadata (`copied`,
+    /// `carried`, `generated`, `not_carried`; nil = no answer).
+    ///
+    /// Label-only, like the profile beside it: every control decision stays on
+    /// `deliveredRange`. Moves with it in `adoptSessionDelivery`, and a session
+    /// that reports a range but omits this clears it.
+    @Published private(set) var deliveredHDR10Plus: String?
     @Published private(set) var isVOD = false
     /// The playback surface, as one projection of the player.
     ///
@@ -659,10 +751,68 @@ final class PlayerController: ObservableObject {
     @Published private(set) var finished = false
     @Published private(set) var pgsOverlayWindow: PGSOverlayWindow?
     @Published private(set) var pgsOverlayStatus: PGSOverlayStatus = .off
+    /// How generated captions are placed: by the detector, or ahead of it
+    /// by a confirmed Dolby Vision Level 5 timeline (Playback Info,
+    /// docs/clients/DV-LEVEL5-CAPTION-HINT.md §6.5). Nil while none show.
+    @Published private(set) var captionPlacement: CaptionPlacementReport?
+    /// Timelines read for this player's files, for its lifetime (§6.4).
+    private let dvActiveAreaCache = DVActiveAreaCache()
+
+    func noteCaptionPlacement(_ report: CaptionPlacementReport?) {
+        if captionPlacement != report { captionPlacement = report }
+    }
+
+    /// The playing file's Level 5 timeline route. A downloaded copy plays
+    /// without the server, so it has none.
+    var captionHintSource: CaptionHintSource? {
+        #if os(iOS)
+        guard offlineId == nil else { return nil }
+        #endif
+        // Runs map to item time by the media origin, so only a server-exact
+        // origin may carry a hint (§6.1): never the start-seconds fallback.
+        guard baseMsExact, fileId > 0, let model, let context = fileContext,
+              (try? context.localID(expected: fileId)) != nil else { return nil }
+        let id = fileId
+        return CaptionHintSource(key: "local:\(id)", cache: dvActiveAreaCache, fetch: { tag in
+            try await model.dvActiveArea(fileId: id, fileContext: context, ifNoneMatch: tag)
+        }, distrusted: { [weak self] event in self?.reportCaptionHintDistrust(event) })
+    }
+
+    /// The client log's record of a contradicted Level 5 timeline (§6.5).
+    private func reportCaptionHintDistrust(_ distrust: CaptionHintDistrust) {
+        reportMarkerEvent("caption_hint_distrusted",
+                          detail: "key=\(distrust.key) generation=\(distrust.generation) item_ms=\(Int((distrust.itemSeconds * 1_000).rounded()))",
+                          message: distrust.reason)
+    }
     @Published private(set) var lastTTFFMs: Int?
+    /// This attachment has presented a frame (or, without a local picture,
+    /// progressed). Playback info's Starting phase reads this, not TTFF.
+    var hasPresentedFirstOutput: Bool { firstOutput.presented }
+    @Published private var firstOutput = PlaybackFirstOutputFact() {
+        // After the first picture, so asking never competes with the start.
+        didSet { if firstOutput.presented, !oldValue.presented { openScrubPreviews() } }
+    }
+    /// The seek bar's pictures. A downloaded film has none: its player makes
+    /// no requests, and shows the time alone.
+    let scrubPreviews = ScrubPreviews()
+    private func openScrubPreviews() {
+        #if os(iOS)
+        guard offlineId == nil else { return }
+        #endif
+        guard let model, let fileContext else { return }
+        scrubPreviews.open(ScrubPreviews.Source(model: model, context: fileContext))
+    }
+    /// Which sessions' first status answer was a finished, admitted encode.
+    /// Recorded with the panel's poll, which publishes in the same change.
+    private var cachedTranscodes = CachedTranscodeDecisions()
+    /// The attached session replays a finished whole-file encode (not merely
+    /// a VOD one, which may still be encoding).
+    var isCachedTranscode: Bool { cachedTranscodes.isCached(session: sessionId, isVOD: isVOD) }
     @Published private(set) var playbackControlSummary: String?
 
     private var baseMs = 0
+    /// The item is on a proved source clock, as required by the Level 5 hint.
+    private var baseMsExact = true
     private var itemId = 0
     private var fileId = 0
     private var fileContext: PlaybackFileContext?
@@ -688,6 +838,7 @@ final class PlayerController: ObservableObject {
         var selection = PrePlaySelection.none
         var quality = PlaybackQuality.auto
         var explicitHeight: Int?
+        var capabilities: CapabilitySnapshot?
     }
     /// Desired input exists before metadata does. Resolved/displayed selections
     /// below are outputs of this request, never defaults allowed to overwrite it.
@@ -812,8 +963,14 @@ final class PlayerController: ObservableObject {
     /// The whole client-side transaction: which staging is live, what is owed
     /// about it, and whether an offered one is a replay. `lazy` because it
     /// holds this controller as its host.
+    ///
+    /// Two clocks, deliberately: the readiness bounds run on the uptime clock
+    /// every other control bound uses, and the server's offer deadline runs on
+    /// `ContinuousClock`, which keeps counting while the device sleeps — as
+    /// the server's own deadline does.
     private(set) lazy var preparedReplacement = PreparedReplacementCoordinator(
-        host: self, now: PlaybackControlSession.monotonicMs)
+        host: self, now: PlaybackControlSession.monotonicMs,
+        deadlineNow: { ContinuousClock.now })
     /// A completed media-segment transaction, never an access-log average.
     struct AutoCompletedTransfer: Sendable {
         let bodyBytes: Int64
@@ -1001,7 +1158,7 @@ final class PlayerController: ObservableObject {
         let enabled = model?.displayAwareAuto == true && model?.autoAbr == true &&
             model?.displayAwareAutoProtocol == "route-v1" && decision?.displayAwareAutoProtocol == "route-v1" &&
             autoRouteProtocol == "route-v1" && selectedHeight == nil && !selectedQualityIsOriginal
-        let current = enabled ? measuredCostCatalog(decision?.qualityCandidates ?? []).first(where: {
+        let current = enabled ? measuredCostCatalog(autoCatalog ?? []).first(where: {
             $0.hasValidIdentity && $0.id == owner.candidate
         }) : nil
         let cost = current.flatMap { autoDownsideCostBps($0, sample: sample, sessionId: owner.session, nowMs: now) }
@@ -1121,7 +1278,7 @@ final class PlayerController: ObservableObject {
     }
 
     private func reportAutoRecoveryCause(_ cause: AutoRecoveryCause) {
-        guard let sessionId, let current = decision?.qualityCandidates?.first(where: {
+        guard let sessionId, let current = autoCatalog?.first(where: {
             $0.hasValidIdentity && $0.id == autoActiveCandidateId
         }) else { return }
         postClientLog(AppleCandidateRecoveryLog(session_id: sessionId, candidate_recovery: .init(
@@ -1222,6 +1379,16 @@ final class PlayerController: ObservableObject {
     /// Whether this playback has ever presented. It is the whole of the
     /// difference between the `start` and `attached` contexts.
     private var surfaceHasPresented = false
+    private struct StartupSurfaceDestination {
+        let item: ObjectIdentifier
+        let attempt: Attempt
+        let positionMs: Int
+        let expiresAt: ContinuousClock.Instant
+    }
+    private nonisolated static let startupSurfaceFrameWindow = -100...250
+    private nonisolated static let startupSurfaceClockToleranceMs = 100
+    private var startupSurfaceDestination: StartupSurfaceDestination?
+    private var startupSurfaceDisplayLink: CADisplayLink?
     /// Declared by AVKit, never inferred: a PiP window is presentation this
     /// controller cannot see in `presentationSize`.
     private var pictureInPictureIsActive = false
@@ -1247,6 +1414,8 @@ final class PlayerController: ObservableObject {
     }
     private var started = false
     private(set) var loadingTask: Task<Void, Never>?
+    /// The title's first open until it settles, a viewer's retry of it included.
+    private var firstOpen: Task<Void, Never>?
     /// A title owns its decision and all subsequent asynchronous work. A new
     /// title may reuse this controller while an old request is still waking.
     private var lifecycleGeneration = 0
@@ -1267,7 +1436,13 @@ final class PlayerController: ObservableObject {
     /// can expire the override without trusting `timeControlStatus`.
     private var controlEvidencePositionMs: Int?
     private var sessionId: String?
-    private var activeMediaPath: String?
+    private var activeMediaPath: String? {
+        // Its control channel, session and transfer measurements are bound to
+        // the API origin, so the origin stays put while a delivery is open.
+        // Media keeps its own per-stream failover.
+        didSet { originHold = activeMediaPath == nil ? nil : (originHold ?? Session.shared.holdOrigin()) }
+    }
+    private var originHold: Session.OriginHold?
     private var activeMediaAuthenticated = false
     /// The native subtitle selection the *current item* was opened with. When
     /// the viewer's choice is burned into the transcode this is nil, and a
@@ -1290,12 +1465,20 @@ final class PlayerController: ObservableObject {
     /// runs. Scoped to one attached item, exactly like `attachmentRecovery`.
     private var blackFrameWatchdog = BlackFrameWatchdog()
     private var establishedHDRRetryAttempted = false
+    private var displayHDRUpgrade = DisplayHDRUpgradeState()
+    private var displayHDRUpgradeTask: Task<Void, Never>?
+    private var displayHDRObservation: [AnyCancellable] = []
+    #if os(tvOS)
+    private var displaySwitchFailureOwner: ObjectIdentifier?
+    #endif
     private var ttffMeasurement = ApplePlaybackTTFFState()
     private var seekMeasurement = ApplePlaybackSeekMeasurement()
     private var requestedSeekGeneration: Int?
     private var ttffReason = "cold-start"
     private var diagnosticProbesEnabled = false
     private var stallObservation = PlaybackStallObservationState()
+    private var pictureLag = PictureLagMonitor()
+    private var pictureLagContext: PictureLagContext?
     /// An item that ends before its expected boundary gets one reopen. A
     /// second end at the same position finishes an otherwise uncorroborated
     /// local item, or stops a growing/known-duration stream visibly, instead
@@ -1362,6 +1545,21 @@ final class PlayerController: ObservableObject {
     }
     /// The viewer's pick is published before the overlay hears of it.
     func publishSelectedSubtitleForTesting(_ index: Int?) { selectedSubtitle = index }
+    #if DEBUG
+    func observeFirstOutputForTesting(positionMs: Int, playing: Bool, frameReady: Bool, localFrameExpected: Bool) {
+        firstOutput.observe(positionMs: positionMs, playing: playing, frameReady: frameReady,
+                            localFrameExpected: localFrameExpected)
+    }
+    /// A session attached, through the same reset a real change runs.
+    func attachSessionForTesting(_ id: String?) {
+        stopStatusPolling()
+        sessionId = id
+    }
+    /// One status poll's outcome, through the poll loop's own publisher.
+    func publishStatusPollForTesting(_ status: PlaybackSessionStatus?, session: String, now: Date) {
+        publishPanelTelemetry(status, session: session, now: now)
+    }
+    #endif
     var pgsOverlayLoadingRangeForTesting: Range<Int>? { pgsOverlayLoadingRange }
     /// Every explicit viewer command invalidates recovery work that crossed an
     /// await. Session generation alone cannot see pause/resume or native seek.
@@ -1536,6 +1734,7 @@ final class PlayerController: ObservableObject {
     private var lastMarkerSkipEndMs: Int?
     private var markerOfferLedger = MarkerOfferLedger()
     private var markerAutoSkipLedger = MarkerAutoSkipLedger()
+    private let pgsAppearance = PGSAppearance()
     private var pgsOverlayTrackIndex: Int?
     private var pgsOverlayManifest: PGSOverlayManifest?
     private var pgsOverlayPrepareTask: Task<Void, Never>?
@@ -1574,7 +1773,7 @@ final class PlayerController: ObservableObject {
     var audioTracks: [AudioTrack] { decision?.audio ?? [] }
     var qualityRungs: [QualityRung] {
         guard decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
-              let candidates = decision?.qualityCandidates else { return decision?.ladder ?? [] }
+              let candidates = autoCatalog else { return decision?.ladder ?? [] }
         return manualCatalogHeights(candidates).map { QualityRung(height: $0, totalKbps: 0, peakKbps: 0) }
     }
     var activeMarker: Marker? {
@@ -1602,9 +1801,9 @@ final class PlayerController: ObservableObject {
         return Self.onlinePlaybackMethodLabel(selectedHeight: selectedHeight,
             subtitleBurned: activeBurnedSubtitle != nil,
             fallbackMode: decision.map(Self.playbackMode) ?? "transcode",
-            isVOD: isVOD, pgsOverlay: pgsOverlayIsActive,
+            cachedTranscode: isCachedTranscode, pgsOverlay: pgsOverlayIsActive,
             activeCandidateId: autoActiveCandidateId,
-            candidates: autoRouteProtocol == "route-v1" ? decision?.qualityCandidates : nil,
+            candidates: autoRouteProtocol == "route-v1" ? autoCatalog : nil,
             sessionHeight: sessionHeight, isDirectPlayback: isDirectPlayback)
     }
 
@@ -1613,7 +1812,7 @@ final class PlayerController: ObservableObject {
     /// decision, which may still describe its original remux incumbent.
     nonisolated static func onlinePlaybackMethodLabel(
         selectedHeight: Int?, subtitleBurned: Bool, fallbackMode: String,
-        isVOD: Bool, pgsOverlay: Bool, activeCandidateId: String?,
+        cachedTranscode: Bool, pgsOverlay: Bool, activeCandidateId: String?,
         candidates: [QualityCandidate]?, sessionHeight: Int?, isDirectPlayback: Bool
     ) -> String {
         if subtitleBurned { return "Transcode · subtitle burn-in" }
@@ -1633,7 +1832,7 @@ final class PlayerController: ObservableObject {
         switch mode {
         case "direct": return "Direct play\(overlay)"
         case "remux": return "Remux · HLS\(overlay)"
-        default: return (isVOD ? "Transcode · cached" : "Transcode") + overlay
+        default: return (cachedTranscode ? "Transcode · cached" : "Transcode") + overlay
         }
     }
 
@@ -1805,7 +2004,8 @@ final class PlayerController: ObservableObject {
         title: String,
         selection: PrePlaySelection = .none,
         initialHeight: Int? = nil,
-        diagnosticProbesEnabled: Bool = false
+        diagnosticProbesEnabled: Bool = false,
+        initialCapabilities: CapabilitySnapshot? = nil
     ) {
         guard !started else { return }
         started = true
@@ -1833,7 +2033,8 @@ final class PlayerController: ObservableObject {
         initialDecisionRequest = InitialDecisionRequest(
             selection: selection,
             quality: explicitHeight.map { Self.initialQuality(height: $0) } ?? model.playbackQuality,
-            explicitHeight: explicitHeight
+            explicitHeight: explicitHeight,
+            capabilities: initialCapabilities
         )
         selectedAudio = selection.audioIndex
         selectedSubtitle = selection.subtitleIndex.flatMap { $0 >= 0 ? $0 : nil }
@@ -1854,11 +2055,14 @@ final class PlayerController: ObservableObject {
         forceCompatibilityTranscode = false
         ttffReason = currentMs > 0 ? "resume" : "cold-start"
         lastTTFFMs = nil
+        firstOutput = PlaybackFirstOutputFact()
+        cachedTranscodes = CachedTranscodeDecisions()
         playbackControlSummary = nil
         ttffMeasurement.opened(at: currentMs)
         attachmentRecovery.opened(at: startMs)
         blackFrameWatchdog.opened()
         establishedHDRRetryAttempted = false
+        startDisplayHDRObservation()
         stallObservation.reset()
         lastUncorroboratedEndMs = nil
         sameDeliveryStallRecovery.reset()
@@ -1932,6 +2136,7 @@ final class PlayerController: ObservableObject {
         effectiveProcessingGeneration = nil
         adoptPlaybackEnhancement(nil)
         deliveredRange = "sdr"
+        deliveredHDR10Plus = nil
         encoder = "offline"
         isVOD = true
         usesDirectTimeline = true
@@ -2040,6 +2245,7 @@ final class PlayerController: ObservableObject {
         latestAutoCompletedTransfer = nil
         autoMildSamples = 0
         baseMs = 0
+        baseMsExact = true
         player.play()
         if !wantsPlayback { player.pause() }
         if startMs > 0 {
@@ -2478,6 +2684,55 @@ final class PlayerController: ObservableObject {
         return displayTime.seconds
     }
 
+    /// Log how far the picture runs behind the clock. Read only: a device that
+    /// cannot keep up shows every frame late instead of dropping any, so the
+    /// access log's dropped count does not show it.
+    private func samplePictureLag(item: AVPlayerItem, playing: Bool) {
+        let attachment = ObjectIdentifier(item)
+        if !pictureLag.follows(attachment) {
+            finishPictureLag()
+            pictureLag.attach(attachment)
+        }
+        #if os(iOS)
+        if offlineId != nil { return }
+        #endif
+        let nowMs = PlaybackControlSession.monotonicMs()
+        // Each excluded state has another reader of the same video output, or
+        // no picture of ours on this device to measure.
+        let eligible = playing && surface.presenting && decision?.source?.videoCodec != nil
+            && seekState.pendingMs == nil && resumeAttempt == nil && startupSurfaceDestination == nil
+            && !isChangingStream && !player.isExternalPlaybackActive && !pictureInPictureIsActive
+            && UIApplication.shared.applicationState == .active
+        guard pictureLag.isDue(nowMs: nowMs, eligible: eligible),
+              let output = seekVideoOutput, item.outputs.contains(where: { $0 === output }) else { return }
+        let clock = output.itemTime(forHostTime: resumeNow())
+        let shown = sampleResumeVideoDisplaySeconds()
+        let sent = sessionStatus.flatMap { $0.id == sessionId ? $0.sentStream : nil }
+        let track = item.tracks.first { $0.assetTrack?.mediaType == .video }
+        let dropped = accessLogSample(for: item)?.values.numberOfDroppedVideoFrames
+        pictureLagContext = PictureLagContext(method: clientLogMethod, fileId: fileId,
+            vcodec: decision?.source?.videoCodec, encoder: encoder, sessionId: sessionId, attempt: playbackAttemptId)
+        let report = pictureLag.observe(PictureLagSample(
+            lagMs: shown.flatMap {
+                PictureLagSample.lagMs(clockSeconds: clock.seconds, shownSeconds: $0, rate: Double(player.rate))
+            },
+            framesPerSecond: track.map { Double($0.currentVideoFrameRate) },
+            expectedFramesPerSecond: sent?.video?.frameRate?.value.framesPerSecond,
+            droppedFrames: dropped.flatMap { $0 >= 0 ? $0 : nil },
+            rate: Double(player.rate)), nowMs: nowMs)
+        postPictureLag(report)
+    }
+
+    private func finishPictureLag() {
+        postPictureLag(pictureLag.finish())
+        pictureLagContext = nil
+    }
+
+    private func postPictureLag(_ report: PictureLagMonitor.Report?) {
+        guard let report, let context = pictureLagContext else { return }
+        postClientLog(ApplePictureLagLog(report, context: context))
+    }
+
     /// Spend the single repair admission without choosing its route. Timer
     /// stalls call `admitResumeRepair`; item failures claim here and then keep
     /// their already-classified transport/HDR/compatibility path.
@@ -2660,10 +2915,13 @@ final class PlayerController: ObservableObject {
             return
         }
         #endif
-        Task {
+        let isFirstOpen = recipeRevision.attached == nil
+        let retry = Task {
             guard isCurrentLifecycle(lifecycle) else { return }
             await reopen(at: position)
+            if isFirstOpen, isCurrentLifecycle(lifecycle) { firstOpen = nil }
         }
+        if isFirstOpen { firstOpen = retry }
     }
 
     /// Whether the blocking surface on screen offers another attempt.
@@ -2802,6 +3060,7 @@ final class PlayerController: ObservableObject {
         // Every viewer, relative and marker discontinuity revokes the old
         // caption traversal. Ordinary item/quality attachments keep it alive.
         progressiveCaptions.mediaChanged(seek: true, positionMs: target)
+        deviceCaptions.mediaChanged(seek: true, positionMs: target)
         playbackRecoveryMonitor.reset()
         deliveryStarvation.reset()
         interactiveSeekTask?.cancel()
@@ -2977,6 +3236,7 @@ final class PlayerController: ObservableObject {
         // Only an admitted subtitle choice can displace generated captions.
         retireProgressiveCaptionSelection()
         progressiveCaptions.deselect()
+        deviceCaptions.deselect()
         player.allowsExternalPlayback = !pgsOverlayIsActive
         // The refused notice is not cleared here: a retirement reason is a
         // property of the class, and `degraded` retires on its own five-second
@@ -3464,16 +3724,18 @@ final class PlayerController: ObservableObject {
             preparation: playbackControl.latestPreparation
         )
         switch step {
-        case .offered(let prepared):
+        case .offered(let prepared, let sentAt):
             // Idempotent against the reporter's own return path, which offers
             // the same staging from `onPreparedReplacement`: whichever arrives
-            // second is a replay and builds nothing. The offer decides whether
+            // second is a replay and builds nothing. Both carry the answer's
+            // send instant, so the deadline is set by whichever opens the
+            // staging, before anything is fetched. The offer decides whether
             // the prepared path actually took the change — a staging this
             // client has already settled, or one offered while a switch is in
             // flight, changes nothing, and returning true for those would drop
             // the viewer's tap.
             return preparedReplacement.offer(
-                prepared, filmPositionMs: positionForPlaybackIntent()
+                prepared, filmPositionMs: positionForPlaybackIntent(), sentAt: sentAt
             ).ownsTheChange
         case .reopen(let reason):
             noteSurfaceLogOnly("prepared_offer_ended:reason=\(Self.preparedOfferOutcome(reason)):seek_pending=\(seekState.pendingMs != nil)")
@@ -3610,11 +3872,321 @@ final class PlayerController: ObservableObject {
         case .interruption(.ignore):
             break
         case .routeChange(let revokesIntent):
+            noteAudioRouteChange()
             guard revokesIntent else { return }
             systemPaused = false
             present(.systemPaused(false))
             setPlaybackRequested(false, viewerOrigin: false)
         }
+    }
+
+    // MARK: - Audio route reopen (AUDIO-TRANSPORT-PARITY-PLAN.md §3.5)
+
+    /// A route notification: restart the quiet period. Only the newest
+    /// generation is read once the route has been quiet, so a burst of HDMI or
+    /// Bluetooth notifications is one decision.
+    private func noteAudioRouteChange() {
+        let generation = routeReopen.noteRouteChange()
+        armAudioRouteQuietTimer(generation)
+    }
+
+    private func armAudioRouteQuietTimer(_ generation: UInt64) {
+        routeQuietTask?.cancel()
+        routeQuietTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(AudioRouteReopenState.quietMs))
+            guard let self, !Task.isCancelled, self.routeReopen.isCurrent(generation) else { return }
+            self.routeQuietTask = nil
+            self.evaluateAudioRoute(generation)
+        }
+    }
+
+    /// Compare the route's canonical claim with the installed session's and
+    /// start a route reopen when they differ. A stream change already running
+    /// will install a session of its own, so the comparison waits for it.
+    private func evaluateAudioRoute(_ generation: UInt64) {
+        guard started, decision != nil else { return }
+        if isChangingStream {
+            armAudioRouteQuietTimer(generation)
+            return
+        }
+        let claim = Caps.audioSinks(route: AudioRouteFacts.current())
+        if isDirectPlayback, sessionId == nil {
+            guard let item = player.currentItem, let model, let context = fileContext,
+                  !player.isExternalPlaybackActive, directAudioRoute.begin(claim) else { return }
+            let lifecycle = lifecycleGeneration
+            routeReopenTask = Task { @MainActor [weak self] in
+                guard let self, self.isCurrentLifecycle(lifecycle), self.player.currentItem === item else { return }
+                await self.refreshDirectAudio(claim, item: item, model: model, context: context,
+                                              generation: generation, lifecycle: lifecycle)
+            }
+            return
+        }
+        guard let attempt = routeReopen.decide(
+            session: sessionId, installed: sessionAudioClaim, current: claim
+        ) else { return }
+        startRouteReopen(attempt)
+    }
+
+    /// Direct playback has no session to renegotiate. Ask for the selected
+    /// programme again before deciding whether AVPlayer needs a new item.
+    private func refreshDirectAudio(_ claim: [AudioSinkClaim], item: AVPlayerItem,
+                                    model: AppModel, context: PlaybackFileContext,
+                                    generation: UInt64, lifecycle: Int) async {
+        let decisionAttempt = snapshotAttempt()
+        let principal = Session.shared.playbackAuthorization.generation
+        let selection = PrePlaySelection(audioIndex: selectedAudio,
+                                         subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff)
+        let quality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
+        func ownsDecision() -> Bool {
+            !Task.isCancelled && isCurrentLifecycle(lifecycle) && routeReopen.isCurrent(generation)
+                && player.currentItem === item && sessionId == nil && isDirectPlayback && !isChangingStream
+                && !player.isExternalPlaybackActive && attemptStillCurrent(decisionAttempt, fence: .directAudioDecision)
+                && Session.shared.playbackAuthorization.generation == principal
+                && Caps.audioSinks(route: AudioRouteFacts.current()) == claim
+        }
+        var refused = false
+        defer {
+            if isCurrentLifecycle(lifecycle), player.currentItem === item {
+                directAudioRoute.finish(refusal: refused)
+                armAudioRouteQuietTimer(routeReopen.generation)
+            }
+        }
+        guard ownsDecision() else { return }
+        do {
+            let target = presentationTarget
+            let fresh = try await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display) {
+                try await Caps.PresentationContext.$target.withValue(target) {
+                    try await requestPlaybackDecision(model, context, selection, quality, nil)
+                }
+            }
+            guard ownsDecision() else { return }
+            guard fresh.decision.fileId == fileId, fresh.caps.audioSinks == claim else {
+                refused = true
+                return
+            }
+            let previous = decision, previousCaps = decisionCaps
+            let candidate = autoDesiredCandidate, active = autoActiveCandidateId, policy = autoRouteProtocol
+            decision = fresh.decision
+            decisionCaps = fresh.caps
+            autoActiveCandidateId = fresh.decision.qualityCandidateId
+            autoRouteProtocol = fresh.decision.displayAwareAutoProtocol
+            autoDesiredCandidate = quality == .auto && model.displayAwareAuto &&
+                model.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
+                ? Self.initialAutoCandidate(fresh.decision, compatibilityTranscode: forceCompatibilityTranscode) : nil
+            if Self.playbackMode(fresh.decision) == "direct" {
+                directAudioRoute.install(claim)
+                return
+            }
+            let ticket = RouteReopenTicket(previousSessionId: nil, requestId: UUID().uuidString, claim: claim)
+            var attached = false
+            await reopen(at: positionForPlaybackIntent(), intent: .routeReopen(ticket), applied: { attached = $0 })
+            if !attached, isCurrentLifecycle(lifecycle), player.currentItem === item, sessionId == nil {
+                decision = previous
+                decisionCaps = previousCaps
+                autoDesiredCandidate = standingAutoCandidate(
+                    candidate, compatibilityTranscode: forceCompatibilityTranscode)
+                autoActiveCandidateId = active
+                autoRouteProtocol = policy
+                refused = !Task.isCancelled && !player.isExternalPlaybackActive &&
+                    routeReopen.isCurrent(generation) && attemptStillCurrent(decisionAttempt, fence: .directAudioRefusal) &&
+                    Session.shared.playbackAuthorization.generation == principal &&
+                    Caps.audioSinks(route: AudioRouteFacts.current()) == claim
+                if !isChangingStream, let next = reopenQueue.takePending() {
+                    await reopen(at: next.positionMs, intent: next.intent)
+                }
+            }
+        } catch {
+            refused = ownsDecision()
+        }
+    }
+
+    /// One route reopen on the ordinary typed-reopen path: same position,
+    /// same tracks, fresh caps, make-before-break. When it settles — attached
+    /// or refused — the claims are compared again.
+    private func startRouteReopen(_ attempt: AudioRouteReopenState.Attempt) {
+        // Every later open (a seek, a track change) describes this route too.
+        decisionCaps = decisionCaps?.withAudioClaim(attempt.claim)
+        let ticket = RouteReopenTicket(
+            previousSessionId: attempt.session, requestId: UUID().uuidString, claim: attempt.claim
+        )
+        let lifecycle = lifecycleGeneration
+        NSLog("plurx audio_route_reopen claim_changed")
+        routeReopenTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var attached = false
+            await self.reopen(at: self.positionForPlaybackIntent(), intent: .routeReopen(ticket),
+                              applied: { attached = $0 })
+            guard self.isCurrentLifecycle(lifecycle) else { return }
+            self.routeReopenTask = nil
+            let claim = Caps.audioSinks(route: AudioRouteFacts.current())
+            guard let next = self.routeReopen.settle(
+                attached: attached, session: self.sessionId,
+                installed: self.sessionAudioClaim, current: claim
+            ) else { return }
+            self.startRouteReopen(next)
+        }
+    }
+
+    /// Playback stopped or changed title: no route decision survives it.
+    private func resetAudioRouteReopen() {
+        routeQuietTask?.cancel()
+        routeQuietTask = nil
+        routeReopenTask = nil
+        routeReopen.reset()
+        directAudioRoute.install(nil)
+        sessionAudioClaim = nil
+        deliveredAudio = nil
+        deliveredAudioIndex = nil
+    }
+
+    // MARK: - Display HDR upgrade
+
+    /// An Apple TV that has just woken can report no HDR for a while, and a
+    /// title opened then is tone-mapped to SDR. Follow the display's answer so
+    /// that title gets its HDR picture once the television is ready.
+    private func startDisplayHDRObservation() {
+        stopDisplayHDRObservation()
+        guard displayHDR.enabled else { return }
+        displayHDRObservation = [
+            AVPlayer.eligibleForHDRPlaybackDidChangeNotification,
+            .AVPlayerAvailableHDRModesDidChange,
+        ].map { name in
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated { self?.considerDisplayHDRUpgrade() }
+                }
+        }
+    }
+
+    private func stopDisplayHDRObservation() {
+        displayHDRObservation.removeAll()
+        displayHDRUpgradeTask?.cancel()
+        displayHDRUpgradeTask = nil
+        displayHDRUpgrade = DisplayHDRUpgradeState()
+    }
+
+    /// The choices a fresh decision has to be asked with.
+    private func displayHDRUpgradeRequest() -> DisplayHDRUpgradeState.Request {
+        .init(
+            selection: PrePlaySelection(audioIndex: selectedAudio,
+                                        subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff),
+            quality: selectedHeight.map(Self.initialQuality(height:))
+                ?? (selectedQualityIsOriginal ? .original : .auto)
+        )
+    }
+
+    /// Only ever from an SDR picture of an HDR source, and only when the SDR
+    /// came from the display's answer: a compatibility fallback stays put.
+    private func canUpgradeToDisplayHDR() -> Bool {
+        displayHDR.enabled && started && !displayHDRUpgrade.attempted
+            && DynamicRange.source(hdr: decision?.source?.hdr, hdrFormat: decision?.source?.hdrFormat) != nil
+            && !Self.isHDRDelivery(deliveredRange)
+            && decisionCaps?.display.hdr == false
+            && !forceCompatibilityTranscode && !forceCompatibleHDRBase
+            && player.currentItem != nil && !player.isExternalPlaybackActive && !isPlaybackBlocked
+            && displayHDR.claim().hdr
+    }
+
+    /// Asked when the display's answer changes and whenever a stream change
+    /// settles, so an answer that arrived during an open is not lost.
+    private func considerDisplayHDRUpgrade() {
+        guard displayHDRUpgradeTask == nil, !isChangingStream, canUpgradeToDisplayHDR(),
+              displayHDRUpgrade.mayAsk(displayHDRUpgradeRequest(), claim: displayHDR.claim()),
+              let model, let context = fileContext else { return }
+        let lifecycle = lifecycleGeneration
+        displayHDRUpgradeTask = Task { @MainActor [weak self] in
+            await self?.upgradeToDisplayHDR(model: model, context: context, lifecycle: lifecycle)
+            guard let self, self.isCurrentLifecycle(lifecycle), !Task.isCancelled else { return }
+            self.displayHDRUpgradeTask = nil
+            // A choice, a stream change or a further display answer may have
+            // overtaken that decision, or the request may have failed.
+            self.considerDisplayHDRUpgrade()
+        }
+    }
+
+    /// Ask again with the display's present answer and, only if that delivers
+    /// HDR, replace the stream once at the viewer's position. A refused
+    /// replacement leaves the SDR picture playing.
+    private func upgradeToDisplayHDR(model: AppModel, context: PlaybackFileContext, lifecycle: Int) async {
+        // HDR and Dolby Vision are announced separately. Ask for both at once,
+        // and wait longer each time so a server fault cannot spend every ask.
+        do { try await Task.sleep(for: displayHDR.quiet * (1 << displayHDRUpgrade.asks)) } catch { return }
+        guard isCurrentLifecycle(lifecycle), !isChangingStream, canUpgradeToDisplayHDR() else { return }
+        let principal = Session.shared.playbackAuthorization.generation
+        let asked = displayHDRUpgradeRequest(), attempt = snapshotAttempt()
+        let target = presentationTarget
+        displayHDRUpgrade.asks += 1
+        guard let fresh = try? await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display, operation: {
+            try await Caps.PresentationContext.$target.withValue(target) {
+                try await requestPlaybackDecision(model, context, asked.selection, asked.quality, nil)
+            }
+        }) else { return }
+        await waitForDisplaySwitch()
+        guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
+              Session.shared.playbackAuthorization.generation == principal,
+              !isChangingStream, canUpgradeToDisplayHDR(), asked == displayHDRUpgradeRequest(),
+              attemptStillCurrent(attempt, fence: .displayHDRDecision),
+              fresh.decision.fileId == fileId else { return }
+        guard fresh.caps.display.hdr, Self.isHDRDelivery(fresh.decision.deliveredDynamicRange),
+              !Self.subtitleBurnWouldDiscardHDR(
+                  selectedSubtitle, tracks: fresh.decision.subtitles ?? [],
+                  deliveredRange: fresh.decision.deliveredDynamicRange
+              ) else {
+            displayHDRUpgrade.answered = .init(
+                request: asked,
+                claim: .init(hdr: fresh.caps.display.hdr, dolbyVision: fresh.caps.display.dolbyVision)
+            )
+            return
+        }
+        // Its own task: `stop()` cancels this one, and a half-made replacement
+        // must still settle through the open's own ownership checks.
+        await Task { @MainActor in
+            await installDisplayHDRDecision(fresh, asked: asked, model: model, lifecycle: lifecycle)
+        }.value
+    }
+
+    private func installDisplayHDRDecision(
+        _ fresh: (decision: Decision, caps: DeviceCaps), asked: DisplayHDRUpgradeState.Request,
+        model: AppModel, lifecycle: Int
+    ) async {
+        guard isCurrentLifecycle(lifecycle), !isChangingStream, canUpgradeToDisplayHDR(),
+              asked == displayHDRUpgradeRequest(), let incumbent = player.currentItem else { return }
+        displayHDRUpgrade.attempted = true
+        noteSurfaceLogOnly("display_hdr_upgrade")
+        let previous = decision, previousCaps = decisionCaps
+        let candidate = autoDesiredCandidate, active = autoActiveCandidateId, policy = autoRouteProtocol
+        decision = fresh.decision
+        decisionCaps = fresh.caps
+        autoActiveCandidateId = fresh.decision.qualityCandidateId
+        autoRouteProtocol = fresh.decision.displayAwareAutoProtocol
+        autoDesiredCandidate = asked.quality == .auto && model.displayAwareAuto &&
+            model.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
+            ? Self.initialAutoCandidate(fresh.decision, compatibilityTranscode: forceCompatibilityTranscode) : nil
+        await reopen(at: positionForPlaybackIntent(), captionIncumbent: incumbent, provisionalDecision: true)
+        guard isCurrentLifecycle(lifecycle), player.currentItem === incumbent, !isChangingStream else { return }
+        decision = previous
+        decisionCaps = previousCaps
+        autoDesiredCandidate = standingAutoCandidate(candidate, compatibilityTranscode: forceCompatibilityTranscode)
+        autoActiveCandidateId = active
+        autoRouteProtocol = policy
+        // A seek or quality change queued during the refused create still owns
+        // its turn, against the decision the picture was opened with.
+        if let next = reopenQueue.takePending() {
+            await reopen(at: next.positionMs, intent: next.intent)
+        }
+    }
+
+    /// An item attached during a Match Content switch fails like one the
+    /// television cannot show. Bounded like `PlaybackDisplayCriteria.match`.
+    private func waitForDisplaySwitch() async {
+        #if os(tvOS)
+        let deadline = ContinuousClock.now + .seconds(6)
+        while PlaybackDisplayCriteria.activeManager()?.isDisplayModeSwitchInProgress == true,
+              ContinuousClock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+        #endif
     }
 
     /// A system hold is over and the transport is still paused: make the
@@ -3656,12 +4228,8 @@ final class PlayerController: ObservableObject {
 
     private func applyDisplayCriteria(for item: AVPlayerItem, generation: Int) {
         #if os(tvOS)
-        let applied = PlaybackDisplayCriteria.apply(
-            item: item,
-            itemIsCurrent: player.currentItem === item,
-            openIsCurrent: !isSuperseded(generation)
-        )
-        if applied {
+        guard player.currentItem === item, !isSuperseded(generation) else { return }
+        if itemPreparation.applyDisplay(item) {
             NSLog("plurx display_criteria_applied %@", String(describing: item.asset.preferredDisplayCriteria))
         }
         #endif
@@ -3671,11 +4239,15 @@ final class PlayerController: ObservableObject {
         handedOffSubtitleID = nil
         progressiveCaptionTask?.cancel(); progressiveCaptionTask = nil
         progressiveCaptions.retire()
+        deviceCaptions.retire()
         subtitleTextTranslation.retire()
         let position = positionForPlaybackStop()
         recordDiagnosticPlayback("terminal", action: "stop")
+        finishPictureLag()
         diagnosticAuthorizationGeneration = nil
         cancelAutoCostCatalogRefresh()
+        resetAudioRouteReopen()
+        stopDisplayHDRObservation()
         accessLogSampler.invalidate()
         lastPreparedAccessLogSequence = nil
         effectiveProcessing = nil
@@ -3686,6 +4258,7 @@ final class PlayerController: ObservableObject {
         requestedSeekGeneration = nil
         resetSurface()
         surfaceLifecycleObservation.removeAll()
+        scrubPreviews.close()
         let wasStarted = started
         manualQualityRetention.clear()
         qualityChangeRetained = false
@@ -3696,6 +4269,7 @@ final class PlayerController: ObservableObject {
         lifecycleGeneration &+= 1
         loadingTask?.cancel()
         loadingTask = nil
+        firstOpen = nil
         initialDecisionGeneration &+= 1
         initialDecisionDeadlineTask?.cancel()
         initialDecisionDeadlineTask = nil
@@ -3780,6 +4354,7 @@ final class PlayerController: ObservableObject {
         isChangingStream = false
         finished = false
         sessionStatus = nil
+        panelStatusPoll = nil
         diagnosticSessionStatus = nil
         diagnosticSessionStatusObservedAt = nil
         preparationSample = nil
@@ -3901,14 +4476,16 @@ final class PlayerController: ObservableObject {
         loadingTask?.cancel()
         initialDecisionDeadlineTask?.cancel()
         initialDecisionGeneration &+= 1
-        let generation = initialDecisionGeneration
+        let generation = initialDecisionGeneration, opening = snapshotAttempt()
         let request = initialDecisionRequest
         let file = fileId
         let start = positionForPlaybackIntent()
         loadingTask = Task {
             await load(startMs: start, lifecycle: lifecycle, generation: generation,
                        file: file, request: request)
+            if isCurrentLifecycle(lifecycle), attemptStillCurrent(opening, fence: .firstOpenSettled) { firstOpen = nil }
         }
+        firstOpen = loadingTask
         initialDecisionDeadlineTask = Task {
             guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
                   initialDecisionGeneration == generation, decision == nil else { return }
@@ -4054,7 +4631,7 @@ final class PlayerController: ObservableObject {
         )
         if routeV1, decision.displayAwareAutoProtocol == "route-v1" {
             guard let target = caps.display.presentationTarget else { return nil }
-            let candidate = quality == .auto ? initialAutoCandidate(decision) : nil
+            let candidate = quality == .auto ? initialAutoCandidate(decision, compatibilityTranscode: false) : nil
             let intentQuality: QualitySelection
             if original {
                 intentQuality = .original
@@ -4064,9 +4641,7 @@ final class PlayerController: ObservableObject {
                 // An unnamed Auto decision is still ordinary Create input.
                 // The server resolves and verifies the actual copy recipe.
             }
-            let mode: SubtitleMode = subtitle.index.map {
-                subtitleUsesOverlay($0, in: decision.subtitles ?? []) ? .overlay : .native
-            } ?? .off
+            let mode = subtitleIntentMode(selected: subtitle.index, tracks: decision.subtitles ?? [])
             let envelope = MediaIntentEnvelope(lifetimeId: playbackId, recipeRevision: 1,
                 destinationRevision: 1, transportRevision: 1,
                 selection: nativeIntentSelection(sessionControlSelection(
@@ -4079,8 +4654,9 @@ final class PlayerController: ObservableObject {
     }
     #endif
 
-    private static func initialAutoCandidate(_ decision: Decision) -> QualityCandidate? {
-        decision.qualityCandidates?.first { $0.hasValidIdentity && $0.id == decision.qualityCandidateId }
+    private static func initialAutoCandidate(_ decision: Decision, compatibilityTranscode: Bool) -> QualityCandidate? {
+        autoCandidatesFor(decision.qualityCandidates ?? [], compatibilityTranscode: compatibilityTranscode)
+            .first { $0.hasValidIdentity && $0.id == decision.qualityCandidateId }
     }
 
     private func load(
@@ -4090,6 +4666,7 @@ final class PlayerController: ObservableObject {
         guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
               initialDecisionGeneration == generation, let model else { return }
         cancelAutoCostCatalogRefresh()
+        resetAudioRouteReopen()
         accessLogSampler.invalidate()
         lastPreparedAccessLogSequence = nil
         let layoutAttempt = snapshotAttempt()
@@ -4106,7 +4683,8 @@ final class PlayerController: ObservableObject {
             let target = presentationTarget
             let playbackDecision = try await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display) {
                 try await Caps.PresentationContext.$target.withValue(target) {
-                    try await requestPlaybackDecision(model, try contextForFile(file), request.selection, request.quality)
+                    try await requestPlaybackDecision(model, try contextForFile(file), request.selection,
+                                                      request.quality, request.capabilities)
                 }
             }
             let decision = playbackDecision.decision
@@ -4114,6 +4692,7 @@ final class PlayerController: ObservableObject {
                   initialDecisionGeneration == generation else { return }
             initialDecisionDeadlineTask?.cancel()
             initialDecisionDeadlineTask = nil
+            initialDecisionRequest.capabilities = nil
             decisionCaps = playbackDecision.caps
             self.decision = decision
             autoActiveCandidateId = decision.qualityCandidateId
@@ -4130,7 +4709,8 @@ final class PlayerController: ObservableObject {
             if request.quality == .auto, selectedHeight == nil,
                model.displayAwareAuto, model.displayAwareAutoProtocol == "route-v1",
                decision.displayAwareAutoProtocol == "route-v1" {
-                autoDesiredCandidate = Self.initialAutoCandidate(decision)
+                autoDesiredCandidate = Self.initialAutoCandidate(
+                    decision, compatibilityTranscode: forceCompatibilityTranscode)
             }
             // `default` on a decision track is the server's own shared-policy
             // pick, not the muxer's flag (crates/plurxd http/stream.rs
@@ -4170,7 +4750,8 @@ final class PlayerController: ObservableObject {
     }
 
     private func reopen(at position: Int, intent: PlayerOpenIntent = .normal,
-                        captionIncumbent: AVPlayerItem? = nil, applied: ((Bool) -> Void)? = nil) async {
+                        captionIncumbent: AVPlayerItem? = nil, provisionalDecision: Bool = false,
+                        applied: ((Bool) -> Void)? = nil) async {
         var attached = false
         defer { applied?(attached) }
         #if os(iOS)
@@ -4188,6 +4769,9 @@ final class PlayerController: ObservableObject {
         // mid-change is remembered and replayed as the single trailing reopen.
         guard let decision, started else { return }
         let lifecycle = lifecycleGeneration, incumbentSession = sessionId
+        // A route reopen is not a failure: if it is refused (a lost
+        // predecessor CAS answers 409) the restored incumbent keeps playing.
+        let incumbent = captionIncumbent ?? (intent.isRouteReopen ? player.currentItem : nil)
         guard let next = reopenQueue.request(
             position,
             intent: intent,
@@ -4201,10 +4785,14 @@ final class PlayerController: ObservableObject {
                 && !isChangingStream && !recipeRevision.needsReopen
         } catch {
             guard isCurrentLifecycle(lifecycle) else { return }
-            if let captionIncumbent, player.currentItem === captionIncumbent,
+            if let incumbent, player.currentItem === incumbent,
                sessionId == incumbentSession, !isChangingStream,
                Self.refusalSurfaceOutcome(for: error)?.source != "auth_401_403",
                Self.refusalSurfaceOutcome(for: error)?.source != "media_owner_lost_410" {
+                // A provisional decision must be rolled back before the
+                // viewer's queued request can consult it.
+                if provisionalDecision { return }
+                if case .routeReopen(let ticket) = intent, ticket.previousSessionId == nil { return }
                 // The failed caption refresh restored the playable incumbent. A
                 // seek or quality change queued during create still owns its turn.
                 if let next = reopenQueue.takePending() {
@@ -4255,6 +4843,7 @@ final class PlayerController: ObservableObject {
                 if seekState.markExecuted(generation: seekGeneration, targetMs: next) {
                     beginSeekPresentationMonitor(generation: seekGeneration, targetMs: next)
                 }
+                considerDisplayHDRUpgrade()
                 return
             }
             request = trailing
@@ -4338,12 +4927,25 @@ final class PlayerController: ObservableObject {
             && requestedAudioOverride == nil
         canRetryCurrentItemWithHDRBase = false
         let direct = route.direct
+        // A direct item has no server predecessor CAS. Keep its response
+        // private through playlist preparation until it still owns the item.
+        let localPromotion: Bool
+        if case .routeReopen(let ticket) = intent {
+            localPromotion = ticket.previousSessionId == nil
+        } else {
+            localPromotion = false
+        }
+        let routeGeneration = routeReopen.generation, routeAttempt = snapshotAttempt()
+        let priorItem = player.currentItem
+        let principal = Session.shared.playbackAuthorization.generation
+        var preparedURL: URL?
         let url: URL?
         var seekAfterAttach: Int?
         #if os(tvOS)
         var startupSeekReady = false
         #endif
         var nextBaseMs = 0
+        var nextBaseExact = true
 
         // Only automatic stall recovery is bounded. Every other open — a seek,
         // a quality/audio/subtitle change, a compatibility retry — is fresh
@@ -4354,8 +4956,12 @@ final class PlayerController: ObservableObject {
         if direct {
             activeBurnedSubtitle = nil
             isDirectPlayback = true
-            // Direct play has no session and therefore no rung.
+            // Direct play has no server rung or session delivery. The item
+            // owns the decision claim once attached.
             sessionHeight = nil
+            sessionAudioClaim = nil
+            deliveredAudio = nil
+            deliveredAudioIndex = nil
             nextBaseMs = 0
             usesDirectTimeline = true
             isVOD = true
@@ -4368,6 +4974,7 @@ final class PlayerController: ObservableObject {
             adoptPlaybackEnhancement(nil)
             deliveredRange = decision.deliveredDynamicRange
             deliveredDolbyVisionProfile = decision.deliveredDolbyVisionProfile
+            deliveredHDR10Plus = decision.deliveredHdr10Plus
             let deliveryPath = try contextForFile(fileId).translatedDeliveryPath(decision.delivery?.url ?? decision.playUrl)
             activeMediaPath = clusterRelativeMediaPath(deliveryPath)
             activeMediaAuthenticated = true
@@ -4409,7 +5016,7 @@ final class PlayerController: ObservableObject {
                 selectedHeight: requestedHeight,
                 qualityIsOriginal: requestedOriginal
             )
-            if let recoveryCause, autoRecoveryCause?.observedAtMs == recoveryCause.observedAtMs,
+            if !intent.isRouteReopen, let recoveryCause, autoRecoveryCause?.observedAtMs == recoveryCause.observedAtMs,
                recoveryCause.isCurrent(session: superseded, attachment: player.currentItem.map(ObjectIdentifier.init),
                    candidate: autoActiveCandidateId, proposed: autoDesiredCandidate?.id,
                    nowMs: PlaybackControlSession.monotonicMs()) {
@@ -4430,7 +5037,9 @@ final class PlayerController: ObservableObject {
                     recipeRevision: autoRecipeRevision, destinationRevision: autoDestinationRevision,
                     transportRevision: autoTransportRevision, selection: envelopeSelection)
                 Self.applyNativeRoute(to: &body, target: presentationTarget, envelope: envelope,
-                    candidate: autoDesiredCandidate, selectedHeight: selectedHeight, original: selectedQualityIsOriginal)
+                    candidate: standingAutoCandidate(
+                        autoDesiredCandidate, compatibilityTranscode: forceCompatibilityTranscode),
+                    selectedHeight: selectedHeight, original: selectedQualityIsOriginal)
             }
             // The rung this open is stepping down *from*, read before the
             // successor overwrites it. Only a strictly lower answer proves the
@@ -4463,21 +5072,47 @@ final class PlayerController: ObservableObject {
                     // on the refused claim. Exactly one retry, only for a bound
                     // attempt, and only for the status that means "that
                     // predecessor is not a thing I can step down from".
-                    guard let unbound = Self.unboundStallRetry(
-                        for: body,
-                        after: createError
-                    ) else { throw createError }
-                    // The unbound re-post is a create like any other, so it
-                    // gets the same "still building" ladder: a predecessor that
-                    // went away and a node that is still starting are two
-                    // different answers and the second one is worth waiting for.
-                    hls = try await createRetryingNotYet(
-                        model: model,
-                        file: requestedFile,
-                        body: unbound,
-                        lifecycle: lifecycle,
-                        generation: generation
-                    )
+                    if var stale = Self.staleCandidateRetry(for: body, after: createError,
+                                                             routeReopen: intent.isRouteReopen) {
+                        // The server no longer has the candidate this reopen
+                        // named (its build or catalog changed under the
+                        // playback). Ask once more as unnamed Auto, which the
+                        // server plans from the source: one retry, never a raw
+                        // 409. The client's Auto state changes only once that
+                        // create succeeds, so a failed retry restores exactly
+                        // what was there.
+                        let revision = min(autoRecipeRevision + 1, 9_007_199_254_740_991)
+                        stale.intent?.recipeRevision = revision
+                        hls = try await createRetryingNotYet(
+                            model: model,
+                            file: requestedFile,
+                            body: stale,
+                            lifecycle: lifecycle,
+                            generation: generation,
+                            recoveryLinkReceipt: recoveryCause?.receiptForRequest(
+                                previous: stale.previousSessionId, candidate: nil, cause: stale.reopenReason)
+                        )
+                        autoRecipeRevision = revision
+                        autoEnvelopeSelection = stale.intent?.selection
+                        autoActiveCandidateId = nil
+                        refreshAutoCatalogForViewerRecipe()
+                    } else {
+                        guard let unbound = Self.unboundStallRetry(
+                            for: body,
+                            after: createError
+                        ) else { throw createError }
+                        // The unbound re-post is a create like any other, so it
+                        // gets the same "still building" ladder: a predecessor that
+                        // went away and a node that is still starting are two
+                        // different answers and the second one is worth waiting for.
+                        hls = try await createRetryingNotYet(
+                            model: model,
+                            file: requestedFile,
+                            body: unbound,
+                            lifecycle: lifecycle,
+                            generation: generation
+                        )
+                    }
                 }
             } catch {
                 // A superseded attempt must not report its own failure over
@@ -4499,6 +5134,26 @@ final class PlayerController: ObservableObject {
                 await release(session: hls.sessionId)
                 isChangingStream = false
                 return
+            }
+            if localPromotion {
+                do {
+                    guard let candidate = Session.shared.url(hls.playlistUrl) else { throw APIError.badURL }
+                    if hls.vod != true { try await prepareGrowingPlaylist(candidate) }
+                    guard !Task.isCancelled, started, !isSuperseded(generation),
+                          isCurrentLifecycle(lifecycle), routeReopen.isCurrent(routeGeneration),
+                          attemptStillCurrent(routeAttempt, fence: .directAudioCreate), recipeRevision.desired == requestedRecipeRevision,
+                          principal == Session.shared.playbackAuthorization.generation,
+                          player.currentItem === priorItem, !player.isExternalPlaybackActive,
+                          isDirectPlayback, sessionId == nil,
+                          body.caps?.audioSinks == Caps.audioSinks(route: AudioRouteFacts.current())
+                    else { throw CancellationError() }
+                    preparedURL = candidate
+                } catch {
+                    await release(session: hls.sessionId)
+                    guard !isSuperseded(generation), isCurrentLifecycle(lifecycle) else { return }
+                    restoreAfterFailedChange(session: superseded)
+                    throw error
+                }
             }
             // Spend the floor budget on what the server actually answered, in
             // lockstep with the `sessionHeight` it is measured against. An
@@ -4523,6 +5178,9 @@ final class PlayerController: ObservableObject {
                 )
             }
             sessionId = hls.sessionId
+            sessionAudioClaim = body.caps?.audioSinks
+            deliveredAudio = hls.deliveredAudio
+            deliveredAudioIndex = body.audio ?? selectedAudio
             beginPlaybackControl(hls, origin: model.origin)
             activeMediaPath = clusterRelativeMediaPath(hls.playlistUrl)
             activeMediaAuthenticated = false
@@ -4544,6 +5202,7 @@ final class PlayerController: ObservableObject {
             usesDirectTimeline = isVOD
             if knownDurationMs <= 0 { knownDurationMs = hls.durationMs ?? 0 }
             nextBaseMs = Self.sessionMediaOriginMs(hls, requestedStartMs: startMs)
+            nextBaseExact = Self.sessionMediaOriginIsExact(hls)
             if isVOD {
                 if startMs > 0 { seekAfterAttach = startMs }
                 #if os(tvOS)
@@ -4560,7 +5219,7 @@ final class PlayerController: ObservableObject {
                 // requested film position.
                 seekAfterAttach = itemPosition
             }
-            url = Session.shared.url(hls.playlistUrl)
+            url = preparedURL ?? Session.shared.url(hls.playlistUrl)
             startRecoveryEvidencePoll()
         }
 
@@ -4575,7 +5234,7 @@ final class PlayerController: ObservableObject {
         // supersession has already retired it (the create carried the same
         // `playback_id`); this DELETE just hands the encoder slot back at once
         // rather than at the idle reaper's convenience.
-        await release(session: superseded)
+        if !localPromotion { await release(session: superseded) }
         guard !isSuperseded(generation) else { return }
         // That DELETE is a network round trip, so the viewer can leave during
         // it. Attaching an item and calling `play()` after `stop()` has run
@@ -4586,7 +5245,7 @@ final class PlayerController: ObservableObject {
             isChangingStream = false
             return
         }
-        if sessionId != nil && !isVOD {
+        if sessionId != nil && !isVOD && preparedURL == nil {
             while true {
                 do {
                     try await prepareGrowingPlaylist(url)
@@ -4602,8 +5261,9 @@ final class PlayerController: ObservableObject {
                     guard Self.isTransportPlaybackFailure(error: error as NSError,
                               eventDomain: nil, eventStatus: httpStatus),
                           let path = activeMediaPath,
-                          let successor = Session.shared.nextMediaFailoverURL(path,
+                          let successor = await ClusterFailover.nextMediaURL(path,
                               authenticated: activeMediaAuthenticated) else { throw error }
+                    guard !isSuperseded(generation), started, !Task.isCancelled else { return }
                     url = successor
                 }
             }
@@ -4643,6 +5303,18 @@ final class PlayerController: ObservableObject {
         // player chrome and does not need item-level external metadata.
         item.externalMetadata = [titleMetadata(title)]
         #endif
+        #if os(tvOS)
+        // Nothing drives a Match Content switch for a paused item, so the
+        // display has to be ready before a paused reopen attaches one.
+        if !wantsPlayback {
+            await itemPreparation.display(item) { [self] in started && !isSuperseded(generation) }
+            guard !isSuperseded(generation) else { return }
+            guard started else {
+                isChangingStream = false
+                return
+            }
+        }
+        #endif
         retireItemObserver()
         pgsOverlayItemGeneration &+= 1
         pgsOverlayWindowTask?.cancel()
@@ -4651,6 +5323,10 @@ final class PlayerController: ObservableObject {
         pgsOverlayWindow = nil
         stallObservation.reset()
         player.replaceCurrentItem(with: item)
+        directAudioRoute.install(direct ? decisionCaps?.audioSinks : nil)
+        if routeReopen.generation > 0 || (direct && decisionCaps?.audioSinks.isEmpty == false) {
+            armAudioRouteQuietTimer(routeReopen.generation)
+        }
         // The authoritative direct/session delivery now exists. A seek issued
         // during the initial decision must not inherit the default label.
         seekMeasurement.bindDelivery(generation: seekState.generation, method: clientLogMethod)
@@ -4672,7 +5348,9 @@ final class PlayerController: ObservableObject {
         // creation mixed the predecessor's local time into the successor's
         // base and was the source of the apparently random seek jumps.
         baseMs = nextBaseMs
+        baseMsExact = nextBaseExact
         progressiveCaptions.mediaChanged()
+        deviceCaptions.mediaChanged()
         if seekAfterAttach == nil {
             ttffMeasurement.rebasePosition(at: realPositionMs())
         }
@@ -4766,6 +5444,10 @@ final class PlayerController: ObservableObject {
         // The destination this open was asked for has landed.
         present(.intentSettled(viewerActionEpoch))
         isChangingStream = false
+        if case .normal = intent, !surfaceHasPresented, isVOD, sessionId != nil,
+           startMs > 0, seekAfterAttach != nil, wantsPlayback, decision.source?.videoCodec != nil {
+            observeStartupSurface(item: item, positionMs: startMs)
+        }
         updateNowPlaying()
         // The status observer holds its fire while `isChangingStream` is up,
         // so a replacement that failed during its own attach is caught here.
@@ -4800,6 +5482,7 @@ final class PlayerController: ObservableObject {
         statusTask?.cancel()
         statusTask = nil
         sessionStatus = nil
+        panelStatusPoll = nil
         diagnosticSessionStatus = nil
         diagnosticSessionStatusObservedAt = nil
         preparationSample = nil
@@ -4840,12 +5523,87 @@ final class PlayerController: ObservableObject {
                 guard let self else { return (0, 0, 1, true) }
                 return (self.realPositionMs(), self.baseMs, Double(self.preferredRate), !self.wantsPlayback)
             }, current: { [weak self] in self?.isCurrentLifecycle(lifecycle) == true })
+        configureDeviceCaptions()
+    }
+
+    /// The soundtrack on-device captions would transcribe. Only this account's
+    /// own files: a shared library's audio is not offered.
+    private func configureDeviceCaptions() {
+        guard started, let model,
+              Self.deviceCaptionsEligible(fileId: fileId, decisionMethod: decision?.method,
+                                          shared: fileContext?.reference != nil),
+              let track = audioTracks.first(where: { $0.index == selectedAudio })
+                  ?? audioTracks.first(where: \.default) ?? audioTracks.first
+        else {
+            deviceCaptions.retire()
+            return
+        }
+        let lifecycle = lifecycleGeneration
+        deviceCaptions.configure(DeviceCaptionSession.Source(
+            fileId: fileId, audioIndex: track.index,
+            language: DeviceCaptionLanguage.normalized(track.language),
+            durationMs: { [weak self] in self?.knownDurationMs ?? 0 },
+            sample: { [weak self] in
+                guard let self else { return .init(position: 0, base: 0, rate: 1, audioOffsetMs: 0) }
+                return .init(position: self.positionForPlaybackIntent(), base: self.baseMs,
+                             rate: Double(self.preferredRate),
+                             audioOffsetMs: Self.deviceCaptionOffsetMs(direct: self.isDirectPlayback,
+                                                                       decided: self.decision?.audioOffsetMs))
+            },
+            current: { [weak self] in self?.isCurrentLifecycle(lifecycle) == true },
+            backend: .live(api: model.requireAPI())))
+    }
+
+    /// This account's own files, played from the server: not a shared
+    /// library's, and not a downloaded copy.
+    nonisolated static func deviceCaptionsEligible(fileId: Int, decisionMethod: String?, shared: Bool) -> Bool {
+        fileId > 0 && !shared && decisionMethod != nil && decisionMethod != "offline"
+    }
+
+    /// The audio offset the viewer hears. Direct play is the file's own bytes,
+    /// so no server offset is in them.
+    nonisolated static func deviceCaptionOffsetMs(direct: Bool, decided: Int?) -> Int {
+        direct ? 0 : decided ?? 0
+    }
+
+    /// Device captions are offered only when no stored or server-generated
+    /// track serves this viewer; those are always preferred.
+    var offersDeviceCaptions: Bool {
+        if deviceCaptions.selected { return true }
+        guard deviceCaptions.source != nil, !progressiveCaptions.selected,
+              progressiveCaptions.aiOptions?.existingIndex == nil else { return false }
+        let usable = subtitles.filter {
+            !Self.subtitleBurnWouldDiscardHDR($0.index, tracks: subtitles, deliveredRange: deliveredRange)
+        }
+        return !DeviceCaptionLanguage.storedTrackFits(usable, spoken: deviceCaptions.language,
+                                                      preferred: model?.subLang)
+    }
+
+    func selectDeviceCaptions(language: String? = nil) {
+        if deviceCaptions.selected && language == nil { selectSubtitle(nil); return }
+        if case .unavailable(let reason) = deviceCaptions.support {
+            let server = progressiveCaptions.aiOptions?.canStart == true
+                ? " AI subtitles from the server are still available." : ""
+            showPlaybackNotice(reason + server)
+            return
+        }
+        guard language != nil || deviceCaptions.language != nil else {
+            deviceCaptions.choosingLanguage.toggle()
+            if deviceCaptions.choosingLanguage { deviceCaptions.start() }
+            return
+        }
+        deviceCaptions.choosingLanguage = false
+        prepareProgressiveCaptionSelection(replacingAI: true) { [deviceCaptions] in
+            deviceCaptions.start(language: language)
+            return deviceCaptions.selected
+        }
     }
 
     private func retireProgressiveCaptionSelection() {
         // An attached stream replacement owns the reopen queue until it drains.
         // Retire caption intent through viewerActionEpoch without cancelling
         // that physical owner and stranding its queued newer subtitle change.
+        progressiveCaptionChoice &+= 1
         if !isChangingStream { progressiveCaptionTask?.cancel() }
         progressiveCaptionTask = nil
     }
@@ -4870,13 +5628,59 @@ final class PlayerController: ObservableObject {
     }
 
     private func prepareProgressiveCaptionSelection(replacingAI: Bool = false, _ select: @escaping () -> Bool) {
-        guard started, !player.isExternalPlaybackActive else {
-            showPlaybackNotice("Return playback to this device to show progressive captions.")
-            return
-        }
+        guard progressiveCaptionsCanPlayHere() else { return }
         retireProgressiveCaptionSelection()
         if replacingAI { progressiveCaptions.deselect() }
-        let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
+        deviceCaptions.deselect()
+        let actionEpoch = beginViewerAction()
+        guard let opening = firstOpen else {
+            applyProgressiveCaptionSelection(actionEpoch: actionEpoch, select)
+            return
+        }
+        // Until the title's first stream attaches there is no item to take
+        // subtitles off, and until its open settles a default subtitle it
+        // burned in cannot be removed. Wait for the whole open. A seek or quality change meanwhile
+        // moves the viewer epoch without withdrawing this choice, so only its
+        // own token, released by a newer caption or subtitle choice, ends it.
+        selectedSubtitle = nil
+        let lifecycle = lifecycleGeneration, choice = progressiveCaptionChoice
+        let principal = Session.shared.playbackAuthorization.generation
+        progressiveCaptionTask = Task {
+            await opening.value
+            guard isCurrentLifecycle(lifecycle), choice == progressiveCaptionChoice else { return }
+            progressiveCaptionTask = nil
+            guard principal == Session.shared.playbackAuthorization.generation else {
+                objectWillChange.send()
+                return
+            }
+            // A failed open keeps its own message on screen.
+            guard recipeRevision.attached != nil else {
+                if !isPlaybackBlocked { showPlaybackNotice("Captions could not start. Choose them again.") }
+                objectWillChange.send()
+                return
+            }
+            guard progressiveCaptionsCanPlayHere() else {
+                objectWillChange.send()
+                return
+            }
+            applyProgressiveCaptionSelection(actionEpoch: viewerActionEpoch) { [weak self] in
+                if select() { return true }
+                self?.showPlaybackNotice("Captions could not start. Choose them again.")
+                return false
+            }
+        }
+    }
+
+    private func progressiveCaptionsCanPlayHere() -> Bool {
+        guard started, !player.isExternalPlaybackActive else {
+            showPlaybackNotice("Return playback to this device to show progressive captions.")
+            return false
+        }
+        return true
+    }
+
+    private func applyProgressiveCaptionSelection(actionEpoch: Int, _ select: @escaping () -> Bool) {
+        let lifecycle = lifecycleGeneration
         let captionAttempt = snapshotAttempt()
         let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
             activeBurn: activeBurnedSubtitle, isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex)
@@ -4913,7 +5717,8 @@ final class PlayerController: ObservableObject {
             let quality: PlaybackQuality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
             let refreshed = try await Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display) {
                 try await requestPlaybackDecision(model, context,
-                    PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: PrePlaySelection.subtitleOff), quality)
+                    PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: PrePlaySelection.subtitleOff),
+                    quality, nil)
             }
             guard ownsSelection(), !isChangingStream, player.currentItem === incumbent,
                   refreshed.decision.fileId == fileId, let tracks = refreshed.decision.subtitles else { return false }
@@ -4974,29 +5779,9 @@ final class PlayerController: ObservableObject {
     }
 
     func selectProgressiveAsset(_ asset: CaptionAsset) {
-        guard started, !player.isExternalPlaybackActive else {
-            showPlaybackNotice("Return playback to this device to show progressive captions.")
-            return
-        }
-        retireProgressiveCaptionSelection()
-        let actionEpoch = beginViewerAction(), lifecycle = lifecycleGeneration
-        let captionAttempt = snapshotAttempt()
-        let route = Self.subtitleSelectionRoute(for: nil, tracks: subtitles,
-            activeBurn: activeBurnedSubtitle, isDirectPlayback: isDirectPlayback, activeOverlay: pgsOverlayTrackIndex)
-        if route == .reopen { recipeRevision.change() }
-        selectedSubtitle = nil
-        progressiveCaptionTask = Task {
-            defer { if attemptStillCurrent(captionAttempt, fence: .progressiveAssetCleanup) { progressiveCaptionTask = nil; objectWillChange.send() } }
-            retainControlSequence(await playbackControl.reportIntent())
-            guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .progressiveAssetAfterControl) else { return }
-            let applied = await applySubtitleSelection(nil, route: route, expectedActionEpoch: actionEpoch)
-            guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .progressiveAssetAfterSubtitleRemoval), !player.isExternalPlaybackActive else { return }
-            guard applied, activeBurnedSubtitle == nil, !recipeRevision.needsReopen else {
-                showPlaybackNotice("Captions were not selected because subtitle removal did not attach. Try again after the stream change finishes.")
-                return
-            }
-            player.allowsExternalPlayback = false
-            progressiveCaptions.read(asset)
+        prepareProgressiveCaptionSelection {
+            self.progressiveCaptions.read(asset)
+            return true
         }
     }
 
@@ -5019,7 +5804,8 @@ final class PlayerController: ObservableObject {
                 let quality: PlaybackQuality = selectedHeight.map(Self.initialQuality(height:)) ?? (selectedQualityIsOriginal ? .original : .auto)
                 let refreshed = try await Caps.PresentationContext.$admittedDisplay.withValue(admitted) {
                     try await requestPlaybackDecision(model, context,
-                        PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff), quality)
+                        PrePlaySelection(audioIndex: selectedAudio, subtitleIndex: selectedSubtitle ?? PrePlaySelection.subtitleOff),
+                        quality, nil)
                 }
                 guard !Task.isCancelled, isCurrentLifecycle(lifecycle), attemptStillCurrent(captionAttempt, fence: .translatedCaptionDecision),
                       refreshed.decision.fileId == fileId else { return }
@@ -5138,7 +5924,7 @@ final class PlayerController: ObservableObject {
         pgsOverlayImageCache.removeAll(keepingCapacity: false)
         pgsOverlayImageBytes.removeAll(keepingCapacity: false)
         pgsOverlayImageLRU.removeAll(keepingCapacity: false)
-        player.allowsExternalPlayback = !progressiveCaptions.selected
+        player.allowsExternalPlayback = !progressiveCaptions.selected && !deviceCaptions.selected
     }
 
     /// Why a window refresh was asked for. Only `.force` skips the policy.
@@ -5238,8 +6024,9 @@ final class PlayerController: ObservableObject {
                                   decoded.width == object.width,
                                   decoded.height == object.height
                             else { throw PGSOverlayError.invalidImage }
-                            try self.storePGSOverlayImage(decoded, for: object.image)
-                            image = decoded
+                            image = try await self.pgsAppearance.adjusted(decoded)
+                            try Task.checkCancellation()
+                            try self.storePGSOverlayImage(image, for: object.image)
                         }
                         if decodedWindowPaths.insert(object.image).inserted {
                             let (bytes, overflow) = image.bytesPerRow
@@ -5270,7 +6057,10 @@ final class PlayerController: ObservableObject {
                     generation: generation,
                     baseMs: itemBaseMs,
                     sourceRange: sourceRange,
-                    cues: rendered
+                    cues: rendered,
+                    appearance: self.pgsAppearance.layout(
+                        for: self.subtitles.first { $0.index == trackIndex }, cues: manifest.cues
+                    )
                 )
                 self.pgsOverlayWindowFailures = 0
                 self.pgsOverlayStatus = .ready
@@ -5354,7 +6144,13 @@ final class PlayerController: ObservableObject {
             while !Task.isCancelled {
                 guard let self, let model = self.model else { return }
                 let requestedAtMs = PlaybackControlSession.monotonicMs()
-                let status = try? await self.requestHlsStatus(model, polledSessionId)
+                var sessionIsGone = false
+                let status: PlaybackSessionStatus?
+                do { status = try await self.requestHlsStatus(model, polledSessionId) }
+                catch {
+                    status = nil
+                    sessionIsGone = Self.sessionIsGone(error)
+                }
                 let observedAtMs = PlaybackControlSession.monotonicMs()
                 guard !Task.isCancelled,
                       self.started,
@@ -5392,21 +6188,37 @@ final class PlayerController: ObservableObject {
                     self.preparationSample = PlayerItemReadiness.Sample(
                         status: status, requestedAtMs: requestedAtMs, observedAtMs: observedAtMs
                     )
-                    self.publishPanelTelemetry(status)
+                    self.publishPanelTelemetry(status, session: polledSessionId)
                     if recovered { return }
                 } else {
                     self.preparationSample = nil
-                    self.publishPanelTelemetry(nil)
+                    self.publishPanelTelemetry(nil, session: polledSessionId)
+                    // 410 is final for this session. Buffered media may still
+                    // be playing, and its item's failure owns recovery; the
+                    // replacement session starts its own poll.
+                    if sessionIsGone { return }
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
     }
 
+    nonisolated static func sessionIsGone(_ error: Error) -> Bool {
+        switch error as? APIError {
+        case .http(410), .refused(status: 410, _, _, _): return true
+        default: return false
+        }
+    }
+
     /// Presentation state from the same response used by recovery; no second
     /// request and no influence on the recovery clock.
-    private func publishPanelTelemetry(_ status: PlaybackSessionStatus?) {
+    private func publishPanelTelemetry(_ status: PlaybackSessionStatus?, session: String, now: Date = Date()) {
         sessionStatus = status
+        // The panel takes only answers for the attached session.
+        if session == sessionId {
+            if let status { cachedTranscodes.answered(session: session, status: status) }
+            panelStatusPoll = PanelStatusPoll.next(panelStatusPoll, session: session, status: status, now: now)
+        }
         if let status {
             diagnosticSessionStatus = status
             diagnosticSessionStatusObservedAt = Date()
@@ -5652,6 +6464,7 @@ final class PlayerController: ObservableObject {
                 return
             }
             #endif
+            selectRefusedStepDownForStall()
             await reopen(
                 at: event.positionMs,
                 intent: .sameDeliveryRepair
@@ -6055,18 +6868,30 @@ final class PlayerController: ObservableObject {
     ) -> CreateSessionRequest {
         var body = body
         body.qualityAuto = selectedHeight == nil && !qualityIsOriginal
-        guard case .stallReopen(let ticket) = intent,
-              let currentSessionId,
-              ticket.previousSessionId == currentSessionId
-        else { return body }
-        body.previousSessionId = ticket.previousSessionId
-        body.reopenReason = Self.stallReopenReason
-        body.requestId = ticket.requestId
+        switch intent {
+        case .stallReopen(let ticket):
+            guard let currentSessionId, ticket.previousSessionId == currentSessionId else { return body }
+            body.previousSessionId = ticket.previousSessionId
+            body.reopenReason = Self.stallReopenReason
+            body.requestId = ticket.requestId
+        case .routeReopen(let ticket):
+            // The successor carries the route's new claim whether or not the
+            // binding survives: an unbound open is still for this route.
+            body.caps = body.caps?.withAudioClaim(ticket.claim)
+            guard let currentSessionId, ticket.previousSessionId == currentSessionId else { return body }
+            body.previousSessionId = ticket.previousSessionId
+            body.reopenReason = Self.routeReopenReason
+            body.requestId = ticket.requestId
+        case .normal, .sameDeliveryRepair, .resumeRepair:
+            break
+        }
         return body
     }
 
-    /// The wire value for a typed stall recovery. The server accepts no other.
+    /// The wire value for a typed stall recovery.
     nonisolated static let stallReopenReason = "stall"
+    /// The wire value for a route reopen (AUDIO-TRANSPORT-PARITY-PLAN.md §3.5).
+    nonisolated static let routeReopenReason = "route"
 
     /// The document says whether HDR10 output is allowed; this echo says the
     /// session create actually requests an HDR10 transcode. Manual quality
@@ -6112,6 +6937,41 @@ final class PlayerController: ObservableObject {
         retry.reopenReason = nil
         // The refused claim consumed the old identity: replaying it returns
         // the same refusal rather than a session.
+        retry.requestId = UUID().uuidString
+        return retry
+    }
+
+    /// Refusals that mean "the candidate you named is not one I have", which a
+    /// server answers when its catalog changed under a playback (a new build,
+    /// or a node that restarted with different encoders).
+    nonisolated static let staleCandidateCodes: Set<String> = [
+        "candidate_identity_absent", "candidate_recipe_unavailable", "candidate_decoder_incompatible",
+    ]
+
+    /// The unnamed-Auto body to re-post when the server refuses a named Auto
+    /// candidate as stale, or `nil` when this failure is not that case. Only
+    /// a named Auto choice is replanned: Original and manual qualities are
+    /// the viewer's own and stay with the existing restore-and-surface path.
+    /// An Auto route switch is never replanned here either: its incumbent is
+    /// still playing, and swapping to a rung the Auto policy did not choose
+    /// would be a change of its own. Keeping the incumbent is the answer there.
+    /// The retry keeps any stall binding; a refused binding after it surfaces
+    /// through the existing path rather than chaining a second retry.
+    nonisolated static func staleCandidateRetry(
+        for body: CreateSessionRequest,
+        after error: Error,
+        routeReopen: Bool
+    ) -> CreateSessionRequest? {
+        guard !routeReopen,
+              case .autoCandidate? = body.intent?.selection.quality,
+              let failure = error as? APIError, failure.httpStatus == 409,
+              let code = failure.refusalCode, staleCandidateCodes.contains(code)
+        else { return nil }
+        var retry = body
+        retry.intent?.selection.quality = .auto
+        // The height came from the named candidate; unnamed Auto lets the
+        // server resolve it again from the source.
+        retry.height = nil
         retry.requestId = UUID().uuidString
         return retry
     }
@@ -6448,6 +7308,7 @@ final class PlayerController: ObservableObject {
         lastSurfaceSampleMs = nil
         lastSurfaceSampleAtMs = nil
         surfaceHasPresented = false
+        retireStartupSurfaceObservation()
         streamChangePreparingIntent = nil
         surfaceLogOnlyReasons.removeAll()
         // The last playback's wait reading is not this one's.
@@ -6907,10 +7768,11 @@ final class PlayerController: ObservableObject {
         raiseSurfaceNotice(source: "degraded_notice", context: surfaceContext, detail: message)
     }
 
-    /// One evidence sample from the client's existing presentation proof. No
-    /// detector and no timer of its own: the periodic observer supplies the
-    /// same current-layer snapshot used by TTFF and the black-frame watchdog.
-    private func sampleSurfacePresentation(at observedPosition: Int, evidence: LocalVideoEvidence) {
+    /// Publish a current-layer sample from the playback clock or a verified
+    /// frame at the settled startup destination.
+    private func sampleSurfacePresentation(
+        at observedPosition: Int, evidence: LocalVideoEvidence, firstVideoFrame: Bool = false
+    ) {
         // Nothing attached is nothing to prove.
         guard let attached = surface.attached else { return }
         let hasVideoSource = decision?.source?.videoCodec != nil
@@ -6924,13 +7786,92 @@ final class PlayerController: ObservableObject {
             lastSampleMs: lastSurfaceSampleMs,
             isChangingStream: isChangingStream,
             rate: player.rate,
-            picture: picture
+            picture: picture,
+            firstVideoFrame: firstVideoFrame
         )
         lastSurfaceSampleMs = observedPosition
         lastSurfaceSampleAtMs = PlaybackControlSession.monotonicMs()
-        if presenting { surfaceHasPresented = true }
+        if presenting {
+            surfaceHasPresented = true
+            retireStartupSurfaceObservation()
+        }
         present(.presenting(presenting, attached: attached))
         endSystemHoldIfPlaying()
+    }
+
+    private final class StartupSurfaceDisplayTarget: NSObject {
+        weak var controller: PlayerController?
+
+        @MainActor
+        @objc func refresh(_ link: CADisplayLink) {
+            guard let controller else {
+                link.invalidate()
+                return
+            }
+            controller.sampleStartupSurfaceFrame()
+        }
+    }
+
+    private func observeStartupSurface(item: AVPlayerItem, positionMs: Int) {
+        retireStartupSurfaceObservation()
+        startupSurfaceDestination = StartupSurfaceDestination(
+            item: ObjectIdentifier(item), attempt: snapshotAttempt(),
+            positionMs: positionMs, expiresAt: ContinuousClock.now + .seconds(2)
+        )
+        let target = StartupSurfaceDisplayTarget()
+        target.controller = self
+        let link = CADisplayLink(target: target, selector: #selector(StartupSurfaceDisplayTarget.refresh(_:)))
+        startupSurfaceDisplayLink = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    private func retireStartupSurfaceObservation() {
+        startupSurfaceDisplayLink?.invalidate()
+        startupSurfaceDisplayLink = nil
+        startupSurfaceDestination = nil
+    }
+
+    /// A decoded frame can reach the saved position between ordinary samples.
+    /// Unsuccessful display probes leave the presenter's clock untouched.
+    private func sampleStartupSurfaceFrame() {
+        guard let destination = startupSurfaceDestination,
+              ContinuousClock.now < destination.expiresAt,
+              let item = player.currentItem,
+              destination.item == ObjectIdentifier(item),
+              destination.attempt.open == surface.attached,
+              attemptStillCurrent(destination.attempt, fence: .startupSurfaceFrame),
+              started, wantsPlayback, !surfaceHasPresented, !isChangingStream, !isPlaybackBlocked,
+              seekState.pendingMs == nil, seekPresentationTask == nil, resumeAttempt == nil,
+              !player.isExternalPlaybackActive, !pictureInPictureIsActive,
+              UIApplication.shared.applicationState != .background
+        else {
+            retireStartupSurfaceObservation()
+            return
+        }
+        let observedPosition = realPositionMs()
+        let (offset, overflow) = observedPosition.subtractingReportingOverflow(destination.positionMs)
+        guard !overflow,
+              offset <= Self.startupSurfaceFrameWindow.upperBound + Self.startupSurfaceClockToleranceMs
+        else {
+            retireStartupSurfaceObservation()
+            return
+        }
+        let evidence = currentLocalVideoEvidence()
+        guard player.rate > 0, evidence.frameReady, let seconds = sampleResumeVideoDisplaySeconds()
+        else { return }
+        let framePositionMs = baseMs + max(0, Int(seconds * 1_000))
+        guard Self.startupVideoFrameMatches(
+            positionMs: framePositionMs, clockMs: observedPosition, destinationMs: destination.positionMs
+        ) else { return }
+        sampleSurfacePresentation(at: observedPosition, evidence: evidence, firstVideoFrame: true)
+    }
+
+    nonisolated static func startupVideoFrameMatches(positionMs: Int, clockMs: Int, destinationMs: Int) -> Bool {
+        let (fromDestination, destinationOverflow) = positionMs.subtractingReportingOverflow(destinationMs)
+        let (fromClock, clockOverflow) = positionMs.subtractingReportingOverflow(clockMs)
+        return !destinationOverflow && !clockOverflow
+            && startupSurfaceFrameWindow.contains(fromDestination)
+            && (-startupSurfaceClockToleranceMs...startupSurfaceClockToleranceMs).contains(fromClock)
     }
 
     #if DEBUG
@@ -6976,21 +7917,23 @@ final class PlayerController: ObservableObject {
     /// is otherwise reachable only from a periodic observer over a decoding
     /// `AVPlayer` no headless test has.
     ///
-    /// The film position must have ADVANCED since the previous sample. A
-    /// transport that reports itself as playing over a frozen position is
-    /// precisely the disagreement this exists to find, so a rate — or a
+    /// After first presentation, the film position must advance between
+    /// samples. A transport that reports itself as playing over a frozen
+    /// position is the disagreement this exists to find, so a rate — or a
     /// `timeControlStatus`, or the published `isPlaying` — is necessary and
     /// can never be sufficient. The first sample of an attachment has no
-    /// predecessor to beat and counts as movement.
+    /// predecessor to beat and counts as movement. A fresh decoded startup
+    /// frame at the settled destination can establish presentation once.
     nonisolated static func surfaceIsPresenting(
         observedPosition: Int,
         lastSampleMs: Int?,
         isChangingStream: Bool,
         rate: Float,
-        picture: Bool
+        picture: Bool,
+        firstVideoFrame: Bool = false
     ) -> Bool {
         let moved = observedPosition > (lastSampleMs ?? observedPosition - 1)
-        return !isChangingStream && rate > 0 && moved && picture
+        return !isChangingStream && rate > 0 && (moved || firstVideoFrame) && picture
     }
 
     #if DEBUG
@@ -7241,7 +8184,10 @@ final class PlayerController: ObservableObject {
                 // Keep an interactive target on screen while its item is being
                 // prepared. Reading the predecessor here was the visible snap
                 // back after a progress-bar or skip-button command.
-                if self.seekState.pendingMs == nil && !self.isChangingStream {
+                // A failed item's clock is not a film position either: one that
+                // failed before its seek reads zero, and recovery reopens at
+                // `currentMs`.
+                if self.seekState.pendingMs == nil && !self.isChangingStream && item.status != .failed {
                     self.currentMs = self.realPositionMs()
                 }
                 // On the same clock that reveals the marker button, so an
@@ -7251,6 +8197,7 @@ final class PlayerController: ObservableObject {
                 self.playbackControlPlayerChanged()
                 self.pgsOverlayPeriodicTick(currentMs: self.currentMs)
                 self.progressiveCaptions.mediaChanged()
+                self.deviceCaptions.mediaChanged()
                 // The last rate the viewer was genuinely playing at, so a
                 // pause at 1.5× is restored as 1.5× and not as the 0 the
                 // transport reports while paused (P2-5).
@@ -7313,6 +8260,7 @@ final class PlayerController: ObservableObject {
                     self.report(self.currentMs)
                     self.reportObservedPlaybackStalls(at: self.currentMs)
                 }
+                self.samplePictureLag(item: item, playing: isActuallyPlaying)
         }
     }
 
@@ -7401,7 +8349,7 @@ final class PlayerController: ObservableObject {
         lastItemFailureDetail = nil
     }
 
-    private func installItemObserver(for item: AVPlayerItem) {
+    func installItemObserver(for item: AVPlayerItem) {
         installAutoTransferMetrics(for: item)
         let observer = AVPlayerItemObserver(item: item, player: player)
         itemObserver = observer
@@ -7412,20 +8360,39 @@ final class PlayerController: ObservableObject {
                       self.player.currentItem === item else { return }
                 switch event {
                 case .status(.failed):
-                    await self.handleItemFailure(item)
+                    await self.runItemRecovery { await self.handleItemFailure(item) }
                 case .failedToPlayToEnd(let error):
-                    await self.handleItemFailure(item, fatalError: error)
+                    await self.runItemRecovery { await self.handleItemFailure(item, fatalError: error) }
                 case .playedToEnd:
-                    await self.handleObservedEnd(item)
+                    await self.runItemRecovery { await self.handleObservedEnd(item) }
                 case .playbackStalled:
                     // The existing recovery evidence poll owns the stall
                     // policy; this notification is never a terminal rung.
                     break
+                case .status(.readyToPlay):
+                    // A growing session that starts at zero attaches and plays
+                    // without waiting for readiness, so its open asked for the
+                    // display mode too early and got nothing. While a newer
+                    // open prepares its successor, this item no longer decides
+                    // the mode.
+                    guard !self.isChangingStream || !self.isSuperseded(self.surfaceAttachedGeneration)
+                    else { break }
+                    self.applyDisplayCriteria(for: item, generation: self.openGeneration)
                 case .newErrorLogEntry, .timeControl, .interruption, .routeLost, .status:
                     break
                 }
             }
         }
+    }
+
+    /// Recovery replaces the item, and attaching the replacement retires this
+    /// item's observer and cancels the task that delivers its events. Run in
+    /// that task, a recovery cancels itself halfway: the replacement never
+    /// seeks, and its readiness wait throws `CancellationError` over a healthy
+    /// stream. So recovery gets a task of its own. Its fences are the item,
+    /// open and lifecycle checks every recovery already makes.
+    private func runItemRecovery(_ recover: @escaping @MainActor () async -> Void) async {
+        await Task { @MainActor in await recover() }.value
     }
 
     private func handleObservedEnd(_ item: AVPlayerItem) async {
@@ -7467,6 +8434,81 @@ final class PlayerController: ObservableObject {
         }
     }
 
+    #if os(tvOS)
+    nonisolated static func isExternalDisplayFailure(_ error: NSError?) -> Bool {
+        var next = error
+        for _ in 0..<8 {
+            guard let current = next else { return false }
+            if current.domain == AVFoundationErrorDomain,
+               current.code == AVError.Code.noCompatibleAlternatesForExternalDisplay.rawValue {
+                return true
+            }
+            next = current.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    struct DisplaySwitchState {
+        let manager: AnyObject
+        let switching: Bool
+        let supportsDolbyVision: Bool
+    }
+
+    #if DEBUG
+    var displaySwitchStateForTesting: (() -> DisplaySwitchState?)?
+    #endif
+
+    private func localDisplaySwitchState() -> DisplaySwitchState? {
+        guard !player.isExternalPlaybackActive, !pictureInPictureIsActive,
+              currentLocalVideoEvidence().bindingMatches else { return nil }
+        #if DEBUG
+        if let displaySwitchStateForTesting { return displaySwitchStateForTesting() }
+        #endif
+        guard UIApplication.shared.applicationState == .active,
+              let manager = PlaybackDisplayCriteria.activeManager() else { return nil }
+        return DisplaySwitchState(
+            manager: manager, switching: manager.isDisplayModeSwitchInProgress,
+            supportsDolbyVision: Caps.displayIsHDR && AVPlayer.availableHDRModes.contains(.dolbyVision)
+        )
+    }
+
+    private func switchingDisplay(for failure: NSError?, isCompatibilityFailure: Bool) -> AnyObject? {
+        guard !isCompatibilityFailure, Self.isExternalDisplayFailure(failure),
+              started, wantsPlayback, isVOD, sessionId != nil, resumeAttempt == nil,
+              !establishedHDRRetryAttempted,
+              deliveredRange?.lowercased() == "dolby_vision",
+              decisionCaps?.display.dolbyVision == true,
+              let attached = surface.attached, !isSuperseded(attached),
+              let display = localDisplaySwitchState(), display.switching else { return nil }
+        return display.manager
+    }
+
+    /// An external display can temporarily lose its modes during Match Content.
+    /// Use the existing unchanged HDR retry only after the same output is ready.
+    private func recoverDolbyVisionAfterDisplaySwitch(
+        manager: AnyObject, item: AVPlayerItem, attempt: Attempt, session: String,
+        deadline: ContinuousClock.Instant, position: Int
+    ) async -> Bool {
+        noteSurfaceLogOnly("display_match_switch")
+        while ContinuousClock.now < deadline {
+            guard !Task.isCancelled, attemptStillCurrent(attempt, fence: .displaySwitchObservation),
+                  player.currentItem === item, sessionId == session, !isChangingStream else { return true }
+            guard wantsPlayback, resumeAttempt == nil,
+                  !establishedHDRRetryAttempted,
+                  let display = localDisplaySwitchState(), display.manager === manager,
+                  !unchangedRetryRuledOut(isTransportFailure: false) else { return false }
+            if !display.switching, display.supportsDolbyVision {
+                establishedHDRRetryAttempted = true
+                noteSurfaceLogOnly("display_match_retry")
+                await reopen(at: position, intent: .sameDeliveryRepair)
+                return true
+            }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return true }
+        }
+        return false
+    }
+    #endif
+
     /// A failed item advances the recovery ladder — unless a stream change is
     /// already replacing it. The predecessor's failure during a seek or track
     /// change is expected noise: server-side supersession deletes its playlist
@@ -7488,13 +8530,26 @@ final class PlayerController: ObservableObject {
             } ?? [],
             failedURI: Self.failedResourceURI(item: item, error: fatalError ?? itemError)
         )
-        lastItemFailureDetail = detail.map { (item, $0) }
         let isCompatibilityFailure = Self.isCompatibilityPlaybackFailure(
             error: detail?.error,
             eventDomain: detail?.eventDomain,
             eventStatus: detail?.eventStatus,
             eventComment: detail?.eventComment
         )
+        #if os(tvOS)
+        let failureOwner = ObjectIdentifier(item)
+        guard displaySwitchFailureOwner != failureOwner else { return }
+        let displayManager = switchingDisplay(for: detail?.error, isCompatibilityFailure: isCompatibilityFailure)
+        let displaySession = sessionId
+        let displayDeadline = displayManager.map { _ in ContinuousClock.now + .seconds(3) }
+        if displayManager != nil { displaySwitchFailureOwner = failureOwner }
+        defer {
+            if displayManager != nil, displaySwitchFailureOwner == failureOwner {
+                displaySwitchFailureOwner = nil
+            }
+        }
+        #endif
+        lastItemFailureDetail = detail.map { (item, $0) }
         let decoderAttempt = snapshotAttempt()
         let autoDecodeRecovery = isCompatibilityFailure ? await noteAutoDecodeFailure() : false
         guard player.currentItem === item,
@@ -7576,6 +8631,17 @@ final class PlayerController: ObservableObject {
         guard attemptStillCurrent(failureAttempt, fence: .itemFailureLadder),
               player.currentItem === item,
               !isChangingStream else { return }
+        #if os(tvOS)
+        if let displayManager, let displaySession, let displayDeadline {
+            if await recoverDolbyVisionAfterDisplaySwitch(
+                manager: displayManager, item: item, attempt: failureAttempt, session: displaySession,
+                deadline: displayDeadline, position: Self.compatibilityRetryPositionMs(lastObservedMs: currentMs)
+            ) { return }
+            guard !Task.isCancelled, player.currentItem === item, sessionId == displaySession,
+                  attemptStillCurrent(failureAttempt, fence: .displaySwitchFallback),
+                  !isChangingStream else { return }
+        }
+        #endif
         var reportedFailure = false
         if autoDecodeRecovery, started {
             await reopen(at: Self.compatibilityRetryPositionMs(lastObservedMs: currentMs), intent: .sameDeliveryRepair)
@@ -7597,6 +8663,12 @@ final class PlayerController: ObservableObject {
             )
             reportedFailure = true
             if await retryMediaOnNextNode(item) { return }
+            // Asking a node who it is may have suspended. "No other node" and
+            // "this failure is no longer ours" both answer false, and only
+            // the first may go on to replace or blame the player's item.
+            guard attemptStillCurrent(failureAttempt, fence: .itemFailureAfterNodeRetry),
+                  player.currentItem === item,
+                  !isChangingStream else { return }
         }
         // Evaluated before anything recovers, because the log has to go out
         // before the ladder's own reopen replaces this item. An established
@@ -7677,12 +8749,17 @@ final class PlayerController: ObservableObject {
         #if os(iOS)
         if offlineId != nil { return false }
         #endif
+        let attempt = snapshotAttempt()
         guard player.currentItem === failedItem,
               let path = activeMediaPath,
-              let url = Session.shared.nextMediaFailoverURL(
+              let url = await ClusterFailover.nextMediaURL(
                 path,
                 authenticated: activeMediaAuthenticated
-              ) else { return false }
+              ),
+              // Verifying a node may have suspended; a stop or another open
+              // that happened meanwhile owns the player now.
+              attemptStillCurrent(attempt, fence: .mediaNodeRetryVerified),
+              player.currentItem === failedItem, activeMediaPath == path else { return false }
         openGeneration &+= 1
         let generation = openGeneration
         // A growing session's playlist cannot be resumed by seeking to a film
@@ -7930,14 +9007,19 @@ final class PlayerController: ObservableObject {
     }
 
     private func reportPlaybackTTFFIfNeeded(at positionMs: Int, playing: Bool, evidence: LocalVideoEvidence) {
+        if !firstOutput.presented {
+            let localFrame = decision?.source?.videoCodec != nil && localVideoTargetExpected(evidence)
+            firstOutput.observe(positionMs: positionMs, playing: playing, frameReady: evidence.frameReady,
+                                localFrameExpected: localFrame)
+        }
         #if os(iOS)
         if offlineId != nil { return }
         #endif
-        let firstOutput = PlaybackFirstOutputEvidence.observed(
+        let outputEvidence = PlaybackFirstOutputEvidence.observed(
             hasVideoSource: decision?.source.map { $0.videoCodec != nil },
             localTargetExpected: localVideoTargetExpected(evidence), evidence: evidence)
         guard let ms = ttffMeasurement.observe(positionMs: positionMs, playing: playing,
-            evidence: firstOutput, seekPending: seekState.pendingMs != nil) else {
+            evidence: outputEvidence, seekPending: seekState.pendingMs != nil) else {
             return
         }
         lastTTFFMs = ms
@@ -7956,7 +9038,7 @@ final class PlayerController: ObservableObject {
             sessionId: sessionId,
             attempt: playbackAttemptId,
             reason: ttffReason,
-            evidence: firstOutput.label
+            evidence: outputEvidence.label
         ))
     }
 
@@ -8759,7 +9841,7 @@ final class PlayerController: ObservableObject {
         let name = quotedAttributeValue(names[ordinal])
         let tag = languageCode(subtitleLanguageTag(track.language))
         let named = options.indices.filter {
-            options[$0].displayName == name && languageCode(options[$0].languageTag) == tag
+            options[$0].renditionName == name && languageCode(options[$0].languageTag) == tag
         }
         // A saved track retains its identity after the AI viewer releases its
         // overlay. A same-language fallback during a later prepared replacement
@@ -8952,14 +10034,13 @@ final class PlayerController: ObservableObject {
         )
     }
 
-    /// The same rule over a raw origin rather than an `HlsStart`.
-    ///
-    /// A prepared successor arrives as four fields on a control action, not as
-    /// a create response, and it still has to be aligned by exactly the
-    /// arithmetic a created session is. Generalising rather than writing a
-    /// second copy is the whole point: two alignment implementations that
-    /// disagree produce a handoff that lands a few hundred milliseconds off
-    /// and looks like a stutter nobody can attribute.
+    /// Local create publishes a numeric origin even when the probe falls
+    /// back to the requested position. Whole-title VOD proves source zero.
+    nonisolated static func sessionMediaOriginIsExact(_ hls: HlsStart) -> Bool {
+        hls.vod == true
+    }
+
+    /// Use the same alignment for a create response and a prepared successor.
     nonisolated static func sessionMediaOriginMs(
         vod: Bool,
         mediaOriginMs: Int?,
@@ -9050,7 +10131,9 @@ final class PlayerController: ObservableObject {
         let descriptors = options.map {
             SubtitleRenditionOption(
                 languageTag: $0.extendedLanguageTag,
-                displayName: $0.displayName
+                displayName: $0.displayName,
+                authoredTitles: $0.commonMetadata.filter { $0.commonKey == .commonKeyTitle }
+                    .map { $0.stringValue ?? "" }
             )
         }
         var resolved = false
@@ -9710,6 +10793,7 @@ extension PlayerController {
         // The enhancement answer belongs to this response, controllable or
         // not; a report-gated one stays hidden without a matching report.
         adoptPlaybackEnhancement(hls.enhancement)
+        hdr10PlusRows = hls.hdr10plus
         guard let bootstrap = hls.control, bootstrap.isValid else { return }
         effectiveProcessingGeneration = bootstrap.generation
         if let report = hls.effectiveProcessing,
@@ -9779,10 +10863,15 @@ extension PlayerController {
             // viewer-initiated path cannot disagree. A refusal here still
             // settles the staging: an unanswered one holds the server's only
             // preparation slot for 330 seconds.
-            onPreparedReplacement: { [weak self] action in
+            //
+            // Every answer carrying a `prepare` comes through here, replays
+            // included, with its request's send instant: this is where the
+            // offer deadline is set, and where a replay's smaller value
+            // shortens it before the replay is recognised as `.alreadyOpen`.
+            onPreparedReplacement: { [weak self] action, sentAt in
                 guard let self else { return }
                 self.preparedReplacement.offer(
-                    action, filmPositionMs: self.positionForPlaybackIntent()
+                    action, filmPositionMs: self.positionForPlaybackIntent(), sentAt: sentAt
                 )
             },
             onAcknowledgementDelivered: { [weak self] acknowledgement in
@@ -9928,12 +11017,13 @@ extension PlayerController {
 
     func playbackControlSelection() -> ClientSelection {
         Self.sessionControlSelection(
-            quality: manualQualityRetention.retained?.incumbent ?? selectedHeight.map { .manual(height: $0) }
-                ?? (selectedQualityIsOriginal ? .original :
-                    (model?.displayAwareAuto == true &&
-                     model?.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1"
-                        ? autoControlQualitySelection(desired: autoDesiredCandidate,
-                            installedId: autoActiveCandidateId, candidates: decision?.qualityCandidates) : .auto)),
+            quality: sessionQualitySelection(
+                retained: manualQualityRetention.retained?.incumbent, selectedHeight: selectedHeight,
+                original: selectedQualityIsOriginal,
+                namesCandidates: model?.displayAwareAuto == true &&
+                    model?.displayAwareAutoProtocol == "route-v1" && autoRouteProtocol == "route-v1",
+                desired: autoDesiredCandidate, installedId: autoActiveCandidateId,
+                catalog: decision?.qualityCandidates, compatibilityTranscode: forceCompatibilityTranscode),
             audio: selectedAudio, subtitleMode: playbackControlSubtitleMode(), subtitle: selectedSubtitle
         )
     }
@@ -9952,10 +11042,23 @@ extension PlayerController {
     }
 
     func playbackControlSubtitleMode() -> SubtitleMode {
-        if activeBurnedSubtitle != nil { return .burn }
-        if pgsOverlayIsActive { return .overlay }
-        if selectedSubtitle != nil { return .native }
-        return .off
+        Self.subtitleIntentMode(selected: selectedSubtitle, tracks: subtitles)
+    }
+
+    /// The mode an intent names for the viewer's selected subtitle. It is the
+    /// selected track's own route — the classifier `sessionSubtitleFields` and
+    /// `subtitleSelectionRoute` use — and never the applied presentation
+    /// (`activeBurnedSubtitle`, `pgsOverlayTrackIndex`): a selection reports
+    /// its intent *before* it is applied, so applied state still describes the
+    /// previous choice. Read from it, a PGS overlay picked mid-playback was
+    /// reported as `native`, which the server correctly refuses for a bitmap
+    /// track ("the selected subtitle requires burn-in"), and a burn picked
+    /// over native text was reported the same way.
+    static func subtitleIntentMode(selected: Int?, tracks: [SubtitleTrack]) -> SubtitleMode {
+        guard let selected else { return .off }
+        if subtitleUsesOverlay(selected, in: tracks) { return .overlay }
+        if subtitleRequiresBurn(selected, in: tracks) { return .burn }
+        return .native
     }
 
     /// Called wherever the player's state moves. The reporter coalesces, so
@@ -9997,6 +11100,7 @@ extension PlayerController {
     }
 
     private func resetAutoQualityBudgetForViewer() {
+        autoStepDown.reset()
         autoSwitchTimes.removeAll()
         autoLastSwitchMs = nil
         autoUpgradeSinceMs = nil
@@ -10035,7 +11139,7 @@ extension PlayerController {
               let owner = autoCostCatalogOwner(), let context = fileContext,
               (try? context.localID(expected: owner.file)) != nil,
               let item = player.currentItem,
-              autoNeedsEncodedCostRefresh(decision?.qualityCandidates ?? [],
+              autoNeedsEncodedCostRefresh(autoCatalog ?? [],
                   outputs: decision?.measuredCandidateOutputs, current: owner.candidate) else { return }
         autoCostRefreshNextMs = now + 30_000
         autoCostRefreshGeneration &+= 1
@@ -10103,7 +11207,7 @@ extension PlayerController {
               let sessionId, currentLinkReceipt() != nil,
               let sample = latestAutoCompletedTransfer,
               let link = autoCompletedTransferBps(sample, nowMs: now, maximumAgeMs: 15_000),
-              let offered = decision?.qualityCandidates,
+              let offered = autoCatalog,
               let current = measuredCostCatalog(offered).first(where: { $0.id == autoActiveCandidateId })
         else { return nil }
         // Only a fresh body's actual negative can veto a boundary. The old
@@ -10128,6 +11232,7 @@ extension PlayerController {
             sessionId: sessionId, candidateId: chosen.id, previous: autoDesiredCandidate)
         autoBoundaryAttempt = boundary
         autoDesiredCandidate = chosen
+        autoStepDown.began(nil)
         autoPreparing = true
         autoVoluntary = true
         autoExposed = false
@@ -10159,7 +11264,7 @@ extension PlayerController {
         guard model?.displayAwareAuto == true, model?.autoAbr == true,
               model?.displayAwareAutoProtocol == "route-v1", decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
               selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback,
-              seekState.pendingMs == nil, let offered = decision?.qualityCandidates,
+              seekState.pendingMs == nil, let offered = autoCatalog,
               case let candidates = measuredCostCatalog(offered),
               let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId })
         else { return }
@@ -10222,7 +11327,7 @@ extension PlayerController {
         guard model?.displayAwareAuto == true, model?.autoAbr == true,
               model?.displayAwareAutoProtocol == "route-v1", decision?.displayAwareAutoProtocol == "route-v1", autoRouteProtocol == "route-v1",
               selectedHeight == nil, !selectedQualityIsOriginal,
-              let candidates = decision?.qualityCandidates,
+              let candidates = autoCatalog,
               let current = candidates.first(where: { $0.id == autoActiveCandidateId }),
               let sessionId, let item = player.currentItem else { return false }
         let observedAt = PlaybackControlSession.monotonicMs()
@@ -10285,7 +11390,7 @@ extension PlayerController {
                 && sample.producerPaced == false && sample.ageMs(nowMs: now) <= 15_000
                 && (sample.bodyDurationSeconds ?? 0) > 0 && sample.bodyBytes > 0
         }
-        let costed = measuredCostCatalog(decision?.qualityCandidates ?? [])
+        let costed = measuredCostCatalog(autoCatalog ?? [])
             .first(where: { $0.id == desired.id && $0.recipeDigest == desired.recipeDigest }) ?? desired
         if autoUnknownOriginalTrial(costed, outputs: decision?.measuredCandidateOutputs) {
             guard let intervals = observation.intervals else { return false }
@@ -10334,7 +11439,7 @@ extension PlayerController {
               player.rate > 0, surface.presenting, seekState.pendingMs == nil, !autoPreparing,
               preparedPlayer == nil, preparedReplacement.shouldAskForPreparation,
               let target = presentationTarget,
-              let offered = decision?.qualityCandidates,
+              let offered = autoCatalog,
               case let candidates = measuredCostCatalog(offered),
               let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId })
         else { if !pressureOnly { autoUpgradeSinceMs = nil }; return }
@@ -10365,13 +11470,14 @@ extension PlayerController {
         // whatever the runway: an original is costed by its declared source
         // rate, and a link below it is draining the buffer whether or not it
         // has reached ten seconds yet.
+        let producerPressure = autoActiveProductionPressure(status: sessionStatus,
+            observedAtMs: sessionStatusAgeMs.map { now - $0 }, nowMs: now,
+            sessionId: sessionId, candidateId: current.id, runwaySeconds: bufferedRunwaySeconds())
         guard let verdict = autoLinkPressureVerdict(current: current, eligible: eligible,
             transfer: transfer,
             transferCurrent: autoTransferPressureOwnerCurrent && transfer.map(autoTransferOriginCurrent) == true,
             sessionId: sessionId, candidateId: autoActiveCandidateId, mildSamples: autoMildSamples,
-            producerPressure: autoActiveProductionPressure(status: sessionStatus,
-                observedAtMs: sessionStatusAgeMs.map { now - $0 }, nowMs: now,
-                sessionId: sessionId, candidateId: current.id, runwaySeconds: bufferedRunwaySeconds()),
+            producerPressure: producerPressure,
             runwaySeconds: bufferedRunwaySeconds(), playbackRate: Double(player.rate),
             rejected: autoDecoderRejected, pressureOnly: pressureOnly, nowMs: now)
         else { return }
@@ -10380,6 +11486,7 @@ extension PlayerController {
         if severe, let transfer {
             autoUpgradeEvidence.cliff(completedAtMs: transfer.completedAtMs, nowMs: now)
         }
+        if reopenForRefusedStepDown(current: current, candidates: candidates, now: now) { return }
         let currentArea = Int64(current.width) * Int64(current.height)
         let aspect = Double(current.width) / Double(current.height)
         let neededWidth = min(Double(target.widthPx), Double(target.heightPx) * aspect)
@@ -10412,6 +11519,9 @@ extension PlayerController {
             autoLastEvaluation = (ObjectIdentifier(item), playbackAttemptId, now)
         }
         autoVoluntary = !pressure
+        let ask = pressure ? stepDownAsk(chosen, current: current, verdict: verdict,
+                                         producerPressure: producerPressure, now: now) : nil
+        autoStepDown.began(ask)
         autoPreparing = true
         autoExposed = false
         autoPreparedTargetRevision = target.revision
@@ -10423,6 +11533,7 @@ extension PlayerController {
             let offered = await self.offerPreparedQualityChange()
             guard self.attemptStillCurrent(offerAttempt, fence: .autoQualityOffer) else {
                 // The newer intent owns its flags; an old offer cannot clear them.
+                self.autoStepDown.withdrew(ask)
                 return
             }
             if !offered {
@@ -10431,8 +11542,120 @@ extension PlayerController {
                 self.autoPreparing = false
                 self.autoUpgradeSinceMs = nil
                 self.playbackControl.reportEvidence()
+                self.keepRefusedStepDown()
             }
         }
+    }
+
+    /// The evidence a refused step-down was asked on can expire during the
+    /// stall it predicted. Reopening the same delivery then repeats it, so the
+    /// step-down stands in when the stall's own evidence named no rung. Runs
+    /// in the caller's turn, behind the caller's own fence, and only once a
+    /// reopen is certain: a recovery that stops must not spend it.
+    private func selectRefusedStepDownForStall() {
+        let now = PlaybackControlSession.monotonicMs()
+        guard autoDesiredCandidate == nil || autoDesiredCandidate?.id == autoActiveCandidateId,
+              model?.displayAwareAuto == true, model?.autoAbr == true, autoRouteProtocol == "route-v1",
+              selectedHeight == nil, !selectedQualityIsOriginal, wantsPlayback, seekState.pendingMs == nil,
+              let refused = autoStepDown.refused, isCurrentStepDown(refused, now: now), let offered = autoCatalog,
+              case let candidates = measuredCostCatalog(offered),
+              let current = candidates.first(where: { $0.hasValidIdentity && $0.id == autoActiveCandidateId }),
+              // Decided on the real buffer: a stall with film still loaded is
+              // not this step-down's, and must not lower Auto.
+              case .reopen(let next) = refusedStepDownAction(refused, current: current, candidates: candidates, stalled: true, now: now)
+        else { return }
+        adoptRefusedStepDown(next)
+        noteSurfaceLogOnly("auto_quality_recovery:refused_step_down:\(next.id)")
+    }
+
+    private func stepDownAsk(_ chosen: QualityCandidate, current: QualityCandidate,
+                             verdict: AutoLinkPressureVerdict, producerPressure: Bool, now: Int) -> AutoRefusedStepDown? {
+        guard let sessionId, let item = player.currentItem,
+              let cause = autoStepDownFallbackCause(verdict, producerPressure: producerPressure) else { return nil }
+        return AutoRefusedStepDown(session: sessionId, attachment: ObjectIdentifier(item),
+            incumbentCandidate: current.id, candidate: chosen,
+            cause: cause, severe: verdict.severe, askedAtMs: now, viewerEpoch: viewerActionEpoch)
+    }
+
+    private func isCurrentStepDown(_ stepDown: AutoRefusedStepDown, now: Int) -> Bool {
+        stepDown.isCurrent(session: sessionId, attachment: player.currentItem.map(ObjectIdentifier.init),
+                           candidate: autoActiveCandidateId, nowMs: now)
+    }
+
+    /// An Auto preparation ended without a successor.
+    private func keepRefusedStepDown() {
+        let now = PlaybackControlSession.monotonicMs()
+        guard autoStepDown.failed(voluntary: autoVoluntary, exposed: autoExposed,
+                                  isCurrent: { isCurrentStepDown($0, now: now) }) != nil,
+              let kept = autoStepDown.refused else { return }
+        noteSurfaceLogOnly("auto_step_down_refused:\(kept.cause.rawValue):severe=\(kept.severe):runway=\(Int(bufferedRunwaySeconds() ?? -1)):\(kept.candidate.id)")
+        // The next player update decides, not this call: a failed successor is
+        // still attached here, and it is discarded right after.
+        autoNextTickMs = 0
+    }
+
+    private func refusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityCandidate,
+                                       candidates: [QualityCandidate], stalled: Bool, now: Int) -> AutoRefusedStepDownAction {
+        let runwaySeconds = bufferedRunwaySeconds()
+        let playbackRate = Double(player.rate)
+        let transfer = latestAutoCompletedTransfer
+        let producer = autoActiveProductionPressure(status: sessionStatus,
+            observedAtMs: sessionStatusAgeMs.map { now - $0 }, nowMs: now,
+            sessionId: sessionId, candidateId: current.id, runwaySeconds: runwaySeconds)
+        let verdict = autoLinkPressureVerdict(current: current, eligible: candidates, transfer: transfer,
+            transferCurrent: autoTransferPressureOwnerCurrent && transfer.map(autoTransferOriginCurrent) == true,
+            sessionId: sessionId, candidateId: autoActiveCandidateId,
+            mildSamples: autoTransferPressure.mildSamples(nowMs: now), producerPressure: producer,
+            runwaySeconds: runwaySeconds, playbackRate: playbackRate, rejected: autoDecoderRejected,
+            pressureOnly: false, nowMs: now)
+        return autoRefusedStepDownAction(refused, current: current, candidates: candidates, verdict: verdict,
+            producerPressure: producer, runwaySeconds: runwaySeconds, playbackRate: playbackRate,
+            rejected: autoDecoderRejected,
+            switchBudgetOpen: autoSwitchTimes.count < 6 && (autoLastSwitchMs.map { now - $0 >= 60_000 } ?? true),
+            needsFreshLink: !stalled && refused.viewerActed(since: viewerActionEpoch))
+    }
+
+    /// Runs only from the tick, whose guards already hold: Auto owns quality,
+    /// the picture is presenting, no seek is pending and nothing is staged.
+    /// True when a reopen was started, so the tick asks for nothing else.
+    private func reopenForRefusedStepDown(current: QualityCandidate, candidates: [QualityCandidate], now: Int) -> Bool {
+        guard let refused = autoStepDown.refused else { return false }
+        guard isCurrentStepDown(refused, now: now) else { autoStepDown.settled(); return false }
+        guard !isChangingStream else { return false }
+        switch refusedStepDownAction(refused, current: current, candidates: candidates, stalled: false, now: now) {
+        case .keepPlaying: return false
+        case .recovered: autoStepDown.settled(); return false
+        case .reopen(let next):
+            let attempt = snapshotAttempt()
+            Task { @MainActor [weak self] in
+                // Nothing is changed before this: whatever took the player
+                // during the hop keeps it, and the step-down stays owed.
+                guard let self, self.attemptStillCurrent(attempt, fence: .autoStepDownReopen),
+                      self.autoStepDown.refused == refused,
+                      self.isCurrentStepDown(refused, now: PlaybackControlSession.monotonicMs()),
+                      self.selectedHeight == nil, !self.selectedQualityIsOriginal, self.wantsPlayback,
+                      self.surface.presenting, self.seekState.pendingMs == nil, !self.isChangingStream,
+                      !self.autoPreparing, self.preparedPlayer == nil else { return }
+                self.adoptRefusedStepDown(next)
+                self.noteSurfaceLogOnly("auto_step_down_reopen:\(refused.cause.rawValue):\(next.id)")
+                await self.reopen(at: self.positionForPlaybackIntent())
+            }
+            return true
+        }
+    }
+
+    /// The caller reopens in the same turn. A reopen is a switch like any
+    /// other: it is charged to the hourly budget, and Auto may not climb
+    /// straight back into the rung it just left.
+    private func adoptRefusedStepDown(_ next: QualityCandidate) {
+        let now = PlaybackControlSession.monotonicMs()
+        autoStepDown.settled()
+        autoLastSwitchMs = now
+        autoSwitchTimes.append(now)
+        autoDesiredCandidate = next
+        autoPreparing = false
+        autoUpgradeSinceMs = nil
+        recipeRevision.change()
     }
 
     func playbackControlPlayerChanged() {
@@ -10507,9 +11730,10 @@ extension PlayerController {
 extension PlayerController: PreparedSuccessorHost {
     func acceptsPreparedSuccessor(_ action: PreparedReplacementAction) -> Bool {
         let matches = autoPreparedCandidateMatches(selection: playbackControlSelection().quality,
-            effective: action.effectiveSelection)
+            effective: action.effectiveSelection, processedTransition: action.processedTransition,
+            installedCandidateId: autoActiveCandidateId)
         let safeCandidate = { (id: String?) -> String in
-            guard let id, let candidate = self.decision?.qualityCandidates?.first(where: {
+            guard let id, let candidate = self.autoCatalog?.first(where: {
                 $0.hasValidIdentity && $0.id == id
             }) else { return "unknown" }
             return candidate.id
@@ -10517,7 +11741,7 @@ extension PlayerController: PreparedSuccessorHost {
         let fingerprint = { (value: String) in
             SHA256.hash(data: Data(value.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
         }
-        let response = decision?.qualityCandidates?.first {
+        let response = autoCatalog?.first {
             $0.hasValidIdentity && $0.id == action.effectiveSelection.candidateId
         }
         let recipe = response?.recipeDigest.map { String(format: "%02x", $0) }.joined() ?? "unknown"
@@ -10535,7 +11759,8 @@ extension PlayerController: PreparedSuccessorHost {
         filmPositionMs: Int
     ) -> Bool {
         guard autoPreparedCandidateMatches(selection: playbackControlSelection().quality,
-            effective: action.effectiveSelection) else { return false }
+            effective: action.effectiveSelection, processedTransition: action.processedTransition,
+            installedCandidateId: autoActiveCandidateId) else { return false }
         discardPreparedSuccessor()
         let capturedFilmPositionMs = max(0, filmPositionMs)
         guard let incumbentItem = player.currentItem else { return false }
@@ -10627,6 +11852,17 @@ extension PlayerController: PreparedSuccessorHost {
                     MainActor.assumeIsolated {
                         self?.preparedReplacement.abandonWithoutFallback(.aborted)
                     }
+                },
+            // An interruption that never backgrounds (a lock that only went
+            // inactive, a system sheet) still lets the offer deadline run on.
+            // Recheck it the moment the app is active again, before the
+            // monitor's next step.
+            NotificationCenter.default
+                .publisher(for: UIApplication.didBecomeActiveNotification)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        _ = self?.preparedReplacement.expireIfDeadlineElapsed()
+                    }
                 }
         ]
     }
@@ -10651,6 +11887,7 @@ extension PlayerController: PreparedSuccessorHost {
             autoDesiredCandidate = nil
             autoPreparing = false
             autoUpgradeSinceMs = nil
+            if reason == .failed { keepRefusedStepDown() } else { autoStepDown.began(nil) }
         }
         if reason == .failed {
             let itemError = preparedSuccessorErrorDetail(preparedItem?.error as NSError?)
@@ -10659,14 +11896,15 @@ extension PlayerController: PreparedSuccessorHost {
             let readiness = remaining.map(String.init) ?? "unknown"
             let itemStatus = preparedItem?.status.rawValue.description ?? "missing"
             let playerStatus = preparedPlayer?.status.rawValue.description ?? "missing"
-            let candidate = decision?.qualityCandidates?.first {
+            let candidate = autoCatalog?.first {
                 $0.hasValidIdentity && $0.id == preparedReplacement.activeAction?.effectiveSelection.candidateId
             }
             let route = candidate.map { ["original", "remux", "encode"].contains($0.route) ? $0.route : "unknown" } ?? "unknown"
             let elapsed = preparedOverlapStartedAtMs.map {
                 max(0, Int(ProcessInfo.processInfo.systemUptime * 1_000) - $0)
             }.map(String.init) ?? "unknown"
-            let cause = preparedItem?.status == .failed ? "item_failed"
+            let cause = preparedReplacement.reversibleDeadlineElapsed() ? "offer_deadline"
+                : preparedItem?.status == .failed ? "item_failed"
                 : preparedOverlapStartedAtMs != nil && preparedOverlapRemainingMs == 0 ? "overlap_deadline"
                 : remaining == 0 ? (preparedReplacement.phase == .building ? "metadata_deadline" : "readiness_deadline")
                 : "unclassified"
@@ -10735,9 +11973,11 @@ extension PlayerController: PreparedSuccessorHost {
             defer { observer.cancel() }
             // Subscribe before the initial status read. The timer uses the
             // coordinator's original open clock, not a fresh six seconds.
+            if self.preparedReplacement.expireIfDeadlineElapsed() { return }
             if item.status == .unknown {
                 let remaining = min(self.preparedReplacement.readinessRemainingMs() ?? 0,
-                                    self.preparedOverlapRemainingMs)
+                                    self.preparedOverlapRemainingMs,
+                                    self.preparedReplacement.reversibleDeadlineRemainingMs() ?? .max)
                 let ready = await withTaskGroup(of: Bool.self) { group in
                     group.addTask { @MainActor in
                         for await event in observer.events {
@@ -10756,6 +11996,7 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 guard !Task.isCancelled, self.preparedItem === item,
                       self.preparedPlayer === successor else { return }
+                if self.preparedReplacement.expireIfDeadlineElapsed() { return }
                 if !ready {
                     self.preparedReplacement.abandon(.failed)
                     return
@@ -10765,6 +12006,11 @@ extension PlayerController: PreparedSuccessorHost {
                 self.restorePreparedIncumbentBufferPreferenceIfOwnerMoved()
                 guard self.preparedItem === item,
                       self.preparedPlayer === successor else { return }
+                // Each staging step rechecks the server's offer deadline
+                // before it is dispatched, on the sleep-inclusive clock, so a
+                // wake after suspension withdraws at once rather than starting
+                // fresh work on a successor the server may have reaped.
+                if self.preparedReplacement.expireIfDeadlineElapsed() { return }
                 // A boundary preparation whose owner moved on is withdrawn,
                 // not failed.
                 if let boundary = self.autoBoundaryAttempt, !self.autoBoundaryIsCurrent(boundary) {
@@ -10773,7 +12019,7 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 if self.autoPreparing && self.autoVoluntary {
                     let now = PlaybackControlSession.monotonicMs()
-                    let current = self.measuredCostCatalog(self.decision?.qualityCandidates ?? [])
+                    let current = self.measuredCostCatalog(self.autoCatalog ?? [])
                         .first { $0.id == self.autoActiveCandidateId }
                     let pressure = current.map { autoActiveProductionPressure(status: self.sessionStatus,
                         observedAtMs: self.sessionStatusAgeMs.map { now - $0 }, nowMs: now,
@@ -10855,7 +12101,8 @@ extension PlayerController: PreparedSuccessorHost {
                 }
                 let delayMs = min(
                     PreparedReplacementBounds.pollMs,
-                    self.preparedReplacement.readinessRemainingMs() ?? PreparedReplacementBounds.pollMs
+                    self.preparedReplacement.readinessRemainingMs() ?? PreparedReplacementBounds.pollMs,
+                    self.preparedReplacement.reversibleDeadlineRemainingMs() ?? PreparedReplacementBounds.pollMs
                 )
                 if delayMs > 0 {
                     try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
@@ -11242,6 +12489,15 @@ extension PlayerController: PreparedSuccessorHost {
         guard Double(abs(realPositionMs() - rendezvous.filmPositionMs)) <= frameDurationSeconds * 1_000 else {
             return preparedCommitFailure(at: "boundary", deltaMs: realPositionMs() - rendezvous.filmPositionMs)
         }
+        // The last reversible point: the incumbent is still the picture. Past
+        // the server's offer deadline nothing is exposed; the coordinator
+        // settles `failed`. From the promotion below, the deadline no longer
+        // applies and the reveal and settlement owners decide.
+        if preparedReplacement.reversibleDeadlineElapsed(for: action) {
+            noteSurfaceLogOnly("prepared_commit_failed:checkpoint=offer-deadline:delta_ms=unknown")
+            return .expiredBeforeExposure
+        }
+        preparedReplacement.noteExposing(action)
         restorePreparedIncumbentBufferPreference()
         let incumbentPlayer = player
         let incumbentVolume = incumbentPlayer.volume
@@ -11289,10 +12545,11 @@ extension PlayerController: PreparedSuccessorHost {
         let boundaryMs = rendezvous.filmPositionMs
         let incumbent = player.currentItem
         let incumbentState = (sessionId: sessionId, candidateId: autoActiveCandidateId,
-            baseMs: baseMs, path: activeMediaPath,
+            baseMs: baseMs, baseExact: baseMsExact, path: activeMediaPath,
             authenticated: activeMediaAuthenticated, height: sessionHeight, direct: isDirectPlayback,
             vod: isVOD, directTimeline: usesDirectTimeline,
-            status: sessionStatus, diagnostic: diagnosticSessionStatus, observedAt: diagnosticSessionStatusObservedAt)
+            status: sessionStatus, diagnostic: diagnosticSessionStatus, observedAt: diagnosticSessionStatusObservedAt,
+            hdr10PlusRows: hdr10PlusRows)
         let exposureAttempt = snapshotAttempt()
         sampleThePreparedSwitch()
         guard playbackSurface?.promote(successor) == true else { return .failedWithoutReopen }
@@ -11326,7 +12583,10 @@ extension PlayerController: PreparedSuccessorHost {
         sessionId = action.sessionId
         autoActiveCandidateId = action.effectiveSelection.candidateId
         baseMs = action.mediaOriginMs
+        // The prepare action can carry the requested resume point.
+        baseMsExact = false
         progressiveCaptions.mediaChanged()
+        deviceCaptions.mediaChanged()
         isVOD = stagedFilmLocalVOD
         usesDirectTimeline = stagedFilmLocalVOD
         activeMediaPath = clusterRelativeMediaPath(action.playlistUrl)
@@ -11334,6 +12594,13 @@ extension PlayerController: PreparedSuccessorHost {
         if action.effectiveSelection.height > 0 {
             sessionHeight = action.effectiveSelection.height
         }
+        // The successor's burn is the server's description of the session
+        // now playing, exactly as `open()` records its own create's burn. A
+        // burn successor the server staged for the viewer's pick (its intent
+        // now names the burn), or a no-burn one replacing it, must not leave
+        // the previous session's answer behind: the next selection's route
+        // reads this to decide whether leaving a burn needs a reopen.
+        activeBurnedSubtitle = action.effectiveSelection.subtitleBurn
         isDirectPlayback = false
         // Metrics capture their installed session/candidate once. Bind every
         // successor, including manual-to-Auto, before installing observation;
@@ -11378,7 +12645,9 @@ extension PlayerController: PreparedSuccessorHost {
                 sessionId = incumbentState.sessionId
                 autoActiveCandidateId = incumbentState.candidateId
                 baseMs = incumbentState.baseMs
+                baseMsExact = incumbentState.baseExact
                 progressiveCaptions.mediaChanged()
+                deviceCaptions.mediaChanged()
                 activeMediaPath = incumbentState.path
                 activeMediaAuthenticated = incumbentState.authenticated
                 sessionHeight = incumbentState.height
@@ -11388,6 +12657,10 @@ extension PlayerController: PreparedSuccessorHost {
                 sessionStatus = incumbentState.status
                 diagnosticSessionStatus = incumbentState.diagnostic
                 diagnosticSessionStatusObservedAt = incumbentState.observedAt
+                panelStatusPoll = PanelStatusPoll.restored(
+                    session: incumbentState.sessionId, latest: incumbentState.status,
+                    lastSample: incumbentState.diagnostic, sampledAt: incumbentState.observedAt)
+                hdr10PlusRows = incumbentState.hdr10PlusRows
                 installSeekVideoOutput(on: incumbent)
                 installItemObserver(for: incumbent)
                 applyDisplayCriteria(for: incumbent, generation: openGeneration)
@@ -11399,6 +12672,17 @@ extension PlayerController: PreparedSuccessorHost {
             }
             autoExposed = false
             return .failedWithoutReopen
+        }
+        if let transition = action.processedTransition,
+           transition.successorCandidate.id == action.effectiveSelection.candidateId,
+           transition.successorCandidate.hasValidIdentity, transition.successorCandidate.decoderCompatible,
+           transition.successorCandidate.processedHdr10 == true {
+            let settled = committedProcessedAutoSelection(transition,
+                catalog: decision?.qualityCandidates ?? [], desired: autoDesiredCandidate)
+            decision?.qualityCandidates = settled.catalog
+            autoDesiredCandidate = settled.desired
+            autoActiveCandidateId = transition.successorCandidate.id
+            installAutoTransferMetrics(for: item)
         }
         if let requested = autoDesiredCandidate, action.effectiveSelection.candidateId == requested.id {
             let now = PlaybackControlSession.monotonicMs()
@@ -11798,6 +13082,14 @@ extension PlayerController: PreparedSuccessorHost {
 
     func preparedSuccessorOwesAnExchange() {
         playbackControl.reportEvidence()
+    }
+
+    /// Local trace only. The server receives the ordinary `failed`; this line
+    /// is what tells a client-side expiry from any other failure in the log.
+    func notePreparedDeadlineExpired(_ action: PreparedReplacementAction, overdueMs: Int) {
+        let phase = String(describing: preparedReplacement.phase)
+        noteSurfaceLogOnly("prepared_successor_expired:reason=expired:stage=\(phase):overdue_ms=\(overdueMs)"
+            + ":automatic=\(autoPreparing)")
     }
 
     /// How long the viewer's picture was interrupted by a fallback.

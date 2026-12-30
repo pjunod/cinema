@@ -190,6 +190,10 @@ final class ReadAfterHTTPTests: XCTestCase {
         let body = try await send("cluster/ingress")
         XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("node_urls"), "body remains available to the API decoder")
         XCTAssertEqual(Session.shared.readAfterAuthorization.peers, ["https://b.test"])
+        // Being listed is not proof: the bearer needs the node's own answer.
+        Session.shared.configureCluster(id: "cluster-a")
+        defer { Session.shared.configureCluster(id: nil) }
+        XCTAssertTrue(Session.shared.recordProof("https://b.test", instanceId: "cluster-a", clusterId: "cluster-a"))
         fixture.enqueue(.ok(204, "41")); _ = try await send("https://b.test/api/v1/items/7/progress", method: "POST")
         fixture.enqueue(.ok(200, nil)); _ = try await send("libraries")
         XCTAssertEqual(fixture.captured.last?.value(forHTTPHeaderField: "X-Plurx-Read-After"), "41")
@@ -216,5 +220,60 @@ final class ReadAfterHTTPTests: XCTestCase {
         // The older media registry is deliberately not receipt authority.
         Session.shared.configureNodeOrigins(["https://b.test"], primary: "https://a.test")
         XCTAssertEqual(Session.shared.readAfterAuthorization.peers, [])
+    }
+
+    private func properties(of request: URLRequest) -> [String: Any] {
+        // The only request property the app sets.
+        let key = "tv.plurx.read-after.authorization"
+        return URLProtocol.property(forKey: key, in: request).map { [key: $0] } ?? [:]
+    }
+
+    func testABoundRequestCarriesAPropertyListValueWithoutTheToken() throws {
+        let bound = properties(of: request("libraries"))
+        XCTAssertEqual(bound.count, 1)
+        XCTAssertTrue(PropertyListSerialization.propertyList(bound, isValidFor: .binary), "CFNetwork prints a property it cannot store")
+        let stored = try PropertyListSerialization.data(fromPropertyList: bound, format: .xml, options: 0)
+        for text in [String(decoding: stored, as: UTF8.self), String(describing: bound), String(reflecting: bound)] {
+            XCTAssertFalse(text.contains("fixture-a"), "the token must not be readable from request properties")
+            XCTAssertFalse(text.contains("a.test"))
+        }
+    }
+
+    func testABindingKeepsTheAuthorizationOfItsOwnMoment() {
+        let old = request("libraries"), before = fixture.authorization()
+        fixture.changeAccount()
+        let new = request("libraries", bearer: "fixture-new")
+        XCTAssertEqual(ReadAfterHTTP.captured(by: old), before)
+        XCTAssertEqual(ReadAfterHTTP.captured(by: new), fixture.authorization())
+        var copy = old; copy.url = URL(string: "https://b.test/api/v1/libraries")
+        XCTAssertEqual(ReadAfterHTTP.captured(by: copy), before, "a copied or redirected request keeps its binding")
+        XCTAssertNil(ReadAfterHTTP.captured(by: URLRequest(url: old.url!)))
+    }
+
+    func testTheAuthorizationTableIsSharedPerSignInAndBounded() {
+        let table = ReadAfterHTTP.AuthorizationTable(limit: 3)
+        func auth(_ generation: UInt64, peers: [String] = []) -> ReadAfterHTTP.Authorization {
+            .init(origin: "https://a.test", token: "fixture-a", generation: generation, peers: peers)
+        }
+        let first = table.identifier(for: auth(1))
+        for _ in 0..<100 { XCTAssertEqual(table.identifier(for: auth(1)), first) }
+        XCTAssertEqual(table.count, 1)
+        let peered = table.identifier(for: auth(1, peers: ["https://b.test"]))
+        XCTAssertNotEqual(peered, first, "different peers are a different authorization")
+        _ = table.identifier(for: auth(2))
+        XCTAssertEqual(table.authorization(for: first), auth(1))
+        _ = table.identifier(for: auth(3))
+        XCTAssertEqual(table.count, 3)
+        XCTAssertNil(table.authorization(for: peered), "the least recently used entry goes first")
+        XCTAssertEqual(table.authorization(for: first), auth(1))
+    }
+
+    func testPrintingAnAuthorizationNeverShowsItsToken() {
+        let auth = fixture.authorization()
+        var dumped = ""; dump(auth, to: &dumped)
+        for text in [String(describing: auth), String(reflecting: auth), "\(Optional(auth) as Any)", "\([auth])", dumped] {
+            XCTAssertFalse(text.contains("fixture-a"), text)
+            XCTAssertTrue(text.contains("<redacted>"), text)
+        }
     }
 }

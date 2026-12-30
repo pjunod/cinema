@@ -165,17 +165,143 @@ pub(super) fn selected_keys(keys: &[&str]) -> Result<String, StoreError> {
     super::selected_planning_keys_json(&all)
 }
 
-/// Exactly two full statement templates. The fallback mentions NO optional
-/// table, not even in a CASE subquery (SQLite resolves all names at prepare).
-/// FILE_COLS comes from each backend's fixed source projection, never a caller.
+pub(super) fn bounded_key_sizes_fit(keys: &[&str]) -> bool {
+    keys.len() <= super::PLANNING_SNAPSHOT_KEYS_MAX && keys.iter().all(|key| key.len() <= 256)
+}
+
+// SQLite's byte count includes NUL and measures UTF-8 rather than characters.
+// These bound the projected payload, before Store-owned JSON decode. SQLite and
+// replication may also allocate for execution and transport.
+const SOURCE_BYTES_MAX: usize = 2 * 1024 * 1024;
+const STREAM_JSON_BYTES_MAX: usize = 256 * 1024;
+const DOWNLOADED_BYTES_MAX: usize = 1024 * 1024;
+const SHORT_FIELD_BYTES_MAX: usize = 16 * 1024;
+const STORED_TRACKS_MAX: usize = 32;
+const STORED_TRACK_BYTES_MAX: usize = 64 * 1024;
+const SETTING_VALUE_BYTES_MAX: usize = 32 * 1024;
+const SETTINGS_JSON_BYTES_MAX: usize = 512 * 1024;
+
+const SELECTED_SETTINGS: &str =
+    "settings WHERE key IN (SELECT value FROM json_each((SELECT keys FROM input)))";
+const ITEM_TITLE: &str = "(SELECT title FROM items WHERE items.id=files.item_id)";
+
+/// The fallback mentions no optional table, including inside CASE expressions
+/// that SQLite still resolves at prepare time.
 pub(super) fn statement(file_cols: &str, fallback: bool) -> String {
-    let evidence = evidence_projection(fallback);
+    planning_statement(file_cols, fallback, false)
+}
+
+pub(super) fn bounded_statement(file_cols: &str, fallback: bool) -> String {
+    planning_statement(file_cols, fallback, true)
+}
+
+fn planning_statement(file_cols: &str, fallback: bool, bounded: bool) -> String {
+    let (checks, source, accepted) = if bounded {
+        (
+            bounded_checks(),
+            "checked LEFT JOIN files ON files.id=checked.source_id AND checked.capacity_ok=1",
+            "checked.capacity_ok",
+        )
+    } else {
+        (
+            String::new(),
+            "files WHERE id=(SELECT file_id FROM input)",
+            "1",
+        )
+    };
+    // Refused rows carry the discriminator, with the guarded LEFT JOIN and
+    // lazy CASE arms suppressing all large fields and aggregates.
+    let guarded = |expression: &str| {
+        if bounded {
+            format!("CASE WHEN {accepted}=1 THEN {expression} END")
+        } else {
+            expression.to_owned()
+        }
+    };
+    let evidence = evidence_projection_guarded(fallback, bounded, guarded);
+    let settings = guarded(&format!(
+        "(SELECT json_group_object(key,value) FROM {SELECTED_SETTINGS})"
+    ));
     format!(
-        "WITH input AS (SELECT $1 AS file_id,$2 AS keys) SELECT {file_cols}, probe_json AS planning_probe, \
-         (SELECT generation FROM playback_input_generation WHERE singleton=1) AS planning_generation, \
-         (SELECT json_group_object(key,value) FROM settings WHERE key IN (SELECT value FROM json_each((SELECT keys FROM input)))) AS planning_settings, \
-         (SELECT title FROM items WHERE items.id=files.item_id) AS planning_item_title, \
-         {evidence} FROM files WHERE id=(SELECT file_id FROM input)"
+        "WITH input AS (SELECT $1 AS file_id,$2 AS keys){checks}
+         SELECT {file_cols}, probe_json AS planning_probe,
+         (SELECT generation FROM playback_input_generation WHERE singleton=1) AS planning_generation,
+         {settings} AS planning_settings,
+         {ITEM_TITLE} AS planning_item_title,
+         {evidence},
+         {accepted} AS planning_capacity_ok
+         FROM {source}"
+    )
+}
+
+fn bounded_checks() -> String {
+    // Every variable-width FILE_COLS field except the merged captions is in
+    // this list. The remaining fields are fixed-width in the strict schema.
+    let fields = [
+        ("path", SHORT_FIELD_BYTES_MAX),
+        ("container", SHORT_FIELD_BYTES_MAX),
+        ("video_codec", SHORT_FIELD_BYTES_MAX),
+        ("video_profile", SHORT_FIELD_BYTES_MAX),
+        ("hdr", SHORT_FIELD_BYTES_MAX),
+        ("audio_streams", STREAM_JSON_BYTES_MAX),
+        ("subtitle_streams", STREAM_JSON_BYTES_MAX),
+        ("hdr_format", SHORT_FIELD_BYTES_MAX),
+        ("video_codec_tag", SHORT_FIELD_BYTES_MAX),
+        ("field_order", SHORT_FIELD_BYTES_MAX),
+        ("luminance_source", SHORT_FIELD_BYTES_MAX),
+        ("probe_json", SOURCE_BYTES_MAX),
+    ];
+    let mut field_checks = Vec::new();
+    let mut source_bytes = Vec::new();
+    for (column, limit) in fields {
+        let bytes = format!("COALESCE(octet_length(files.{column}),0)");
+        field_checks.push(format!("{bytes}<={limit}"));
+        source_bytes.push(bytes);
+    }
+    let title_bytes =
+        "COALESCE((SELECT octet_length(title) FROM items WHERE items.id=files.item_id),0)"
+            .to_owned();
+    field_checks.push(format!("{title_bytes}<={SHORT_FIELD_BYTES_MAX}"));
+    source_bytes.push(title_bytes);
+    let field_checks = field_checks.join(" AND ");
+    let source_bytes = source_bytes.join("+");
+    let settings_limit = super::PLANNING_SNAPSHOT_KEYS_MAX + 1;
+    let track_limit = STORED_TRACKS_MAX + 1;
+    format!(
+        ", checked AS MATERIALIZED (
+            SELECT files.id AS source_id, CASE WHEN {field_checks}
+              AND octet_length(files.downloaded_subtitles)<={DOWNLOADED_BYTES_MAX}
+              AND (
+                SELECT count(*)<={STORED_TRACKS_MAX}
+                  AND COALESCE(max(track_bytes),0)<={STORED_TRACK_BYTES_MAX}
+                  AND {source_bytes} + CASE WHEN count(*)=0
+                    THEN octet_length(files.downloaded_subtitles)
+                    -- json()/json_each() can normalize JSON5 and escape
+                    -- characters. Allow six output bytes per raw byte and
+                    -- one separator per input byte plus track delimiters.
+                    ELSE 7*(octet_length(files.downloaded_subtitles)+COALESCE(sum(track_bytes),0))+2
+                    END <= {SOURCE_BYTES_MAX}
+                FROM (
+                  SELECT octet_length(track.caption_json)+octet_length(track.asset_id)+1 AS track_bytes
+                  FROM subtitle_translation_stored_tracks track
+                  WHERE track.file_id=files.id AND track.source_size=files.size AND track.source_mtime=files.mtime
+                  LIMIT {track_limit}
+                )
+              )
+              AND (
+                SELECT count(*)<{settings_limit}
+                  AND COALESCE(max(value_bytes),0)<={SETTING_VALUE_BYTES_MAX}
+                  -- Each byte could encode as a six-byte escape. Reserve
+                  -- object and key/value punctuation separately.
+                  AND 2+COALESCE(sum(6*(key_bytes+value_bytes)+6),0)<={SETTINGS_JSON_BYTES_MAX}
+                FROM (
+                  SELECT octet_length(key) AS key_bytes,octet_length(value) AS value_bytes
+                  FROM {SELECTED_SETTINGS} LIMIT {settings_limit}
+                )
+              )
+              THEN 1 ELSE 0 END AS capacity_ok
+            FROM files WHERE id=(SELECT file_id FROM input)
+        )"
     )
 }
 
@@ -204,6 +330,14 @@ pub(super) fn verified_snapshot(
 }
 
 fn evidence_projection(fallback: bool) -> String {
+    evidence_projection_guarded(fallback, false, str::to_owned)
+}
+
+fn evidence_projection_guarded(
+    fallback: bool,
+    bounded: bool,
+    guarded: impl Fn(&str) -> String,
+) -> String {
     let catalog_limit = OBJECTS.len() + 1;
     let marker = if fallback {
         "NULL".to_owned()
@@ -222,14 +356,17 @@ fn evidence_projection(fallback: bool) -> String {
             json(CASE WHEN capacity_marker.write_claim IS NULL THEN 'true' ELSE 'false' END))) \
           FROM (SELECT resource_marker.singleton,resource_marker.version,resource_marker.revision,resource_marker.write_claim FROM main.resource_settings_schema AS resource_marker LIMIT 2) AS capacity_marker) ELSE NULL END")
     };
-    format!(
-        "(SELECT json_group_array(json_array(\
-            CASE WHEN length(name)<=128 THEN name END,type,\
-            CASE WHEN length(tbl_name)<=128 THEN tbl_name END,\
-            CASE WHEN length(sql)<=4096 THEN sql END)) FROM \
-          (SELECT name,type,tbl_name,sql FROM sqlite_master WHERE name GLOB 'resource_settings_*' ORDER BY name,type,tbl_name,sql LIMIT {catalog_limit})) AS planning_capacity_catalog, \
-         {marker} AS planning_capacity_marker"
-    )
+    let length = if bounded { "octet_length" } else { "length" };
+    let catalog = format!(
+        "(SELECT json_group_array(json_array(
+            CASE WHEN {length}(name)<=128 THEN name END,type,
+            CASE WHEN {length}(tbl_name)<=128 THEN tbl_name END,
+            CASE WHEN {length}(sql)<=4096 THEN sql END)) FROM
+          (SELECT name,type,tbl_name,sql FROM sqlite_master WHERE name GLOB 'resource_settings_*' ORDER BY name,type,tbl_name,sql LIMIT {catalog_limit}))"
+    );
+    let catalog = guarded(&catalog);
+    let marker = guarded(&marker);
+    format!("{catalog} AS planning_capacity_catalog, {marker} AS planning_capacity_marker")
 }
 
 /// Restrict recovery to optional-marker name-resolution failures. In

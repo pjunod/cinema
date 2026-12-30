@@ -39,6 +39,228 @@ impl AssetChangedV3 {
     }
 }
 
+pub(in crate::resource_custody::transaction) fn reader_extinction_fingerprint(
+    obligation: Uuid,
+    graph: Uuid,
+    change: &AssetChangeV3,
+) -> serde_json::Value {
+    serde_json::json!({"close_previous_rolling_copy_readers_v1": {
+        "obligation": obligation, "graph": graph, "change": change,
+    }})
+}
+
+fn validate_reader_extinction_audit(
+    connection: &Connection,
+    record: &AssetChangedV3,
+) -> Result<(), CustodyError> {
+    let AssetEventV3::RollingCopyReadersExtinctV1 {
+        owner_id,
+        witness_owner_id,
+        closing_owner_id,
+        ..
+    } = &record.change.event
+    else {
+        return Ok(());
+    };
+    let (manifest, trial): (String, Option<Vec<u8>>) = connection.query_row(
+        "SELECT manifest_json,trial_group_id FROM obligations WHERE obligation_id=?1",
+        [record.ack.obligation_id.as_bytes()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let manifest: v2::Manifest = codec::decode(&manifest)?;
+    if trial.is_some()
+        || manifest.owner_id != *owner_id
+        || manifest.graph_id.uuid() != record.ack.graph_id
+        || rolling_copy_scratch(&manifest).map(|(member, _)| member)
+            != Some(record.change.scratch_member_id)
+    {
+        return Err(codec::invalid());
+    }
+    let old = super::super::direct_exit::owner_for_audit(connection, owner_id.uuid())?;
+    let witness = super::super::direct_exit::owner_for_audit(connection, witness_owner_id.uuid())?;
+    let closing = super::super::direct_exit::owner_for_audit(connection, closing_owner_id.uuid())?;
+    use crate::resource_custody::planning_exit::{previous_init_exited, registration_rank};
+    let old_rank = registration_rank(connection, old.owner_id)?;
+    let witness_rank = registration_rank(connection, witness.owner_id)?;
+    let closing_rank = registration_rank(connection, closing.owner_id)?;
+    if !previous_init_exited(&old, &witness)
+        || old_rank >= witness_rank
+        || witness_rank > closing_rank
+        || old.node_id != closing.node_id
+        || old.cluster_id != closing.cluster_id
+    {
+        return Err(codec::invalid());
+    }
+    let expected = reader_extinction_fingerprint(
+        record.ack.obligation_id,
+        record.ack.graph_id,
+        &record.change,
+    );
+    let digest = hex::encode(Sha256::digest(
+        serde_json::to_vec(&expected).map_err(|_| codec::invalid())?,
+    ));
+    let encoded: String = connection.query_row(
+        "SELECT request_json FROM operations WHERE operation_id=?1",
+        [record.ack.operation_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    if codec::decode::<String>(&encoded)? != digest {
+        return Err(codec::invalid());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::resource_custody::transaction) fn close_previous_readers(
+    tx: &Transaction<'_>,
+    witness: &storage::Witness,
+    current: Uuid,
+    operation: Uuid,
+    claim: &crate::resource_custody::rolling_copy_reader_exit::Claim,
+    proof: &crate::resource_custody::recovery::PositivePreviousNamespaceExtinction,
+) -> Result<DiskResult, CustodyError> {
+    let recovered = super::super::snapshot(tx, witness)?;
+    let current_owner = super::super::load_owner(tx, current, witness)?;
+    let record = recovered
+        .obligations
+        .iter()
+        .find(|record| record.obligation_id == claim.obligation)
+        .ok_or_else(codec::invalid)?;
+    let ObligationInventory::TypedV2 { manifest, .. } = &record.inventory else {
+        return Err(codec::invalid());
+    };
+    let AssetEventV3::RollingCopyReadersExtinctV1 {
+        owner_id,
+        witness_owner_id,
+        closing_owner_id,
+        ..
+    } = &claim.change.event
+    else {
+        return Err(codec::invalid());
+    };
+    if record.graph_id != claim.graph
+        || record.sequence != claim.prior_sequence
+        || record.trial_group_id.is_some()
+        || owner_id.uuid() != record.owner_id
+        || witness_owner_id.uuid() != proof.witness_owner_id()
+        || closing_owner_id.uuid() != current
+        || !proof.matches(tx, &recovered, &current_owner, record.owner_id)
+        || rolling_copy_scratch(manifest).map(|(member, _)| member)
+            != Some(claim.change.scratch_member_id)
+        || recovered
+            .recovered_r_holders
+            .iter()
+            .any(|holder| holder.obligation_id == claim.obligation)
+        || recovered
+            .recovered_s_holders
+            .iter()
+            .any(|holder| holder.obligation_id == claim.obligation)
+    {
+        return Err(codec::invalid());
+    }
+    change_for_obligation(
+        tx,
+        claim.obligation,
+        claim.graph,
+        operation,
+        record.phase,
+        manifest,
+        &claim.change,
+    )
+}
+
+/// The old allocation stays durable. Only its eligibility to block live
+/// producers can change, and only at the immutable reader-extinction head of
+/// a wholly local graph that has never been transferred or adopted.
+#[cfg(target_os = "linux")]
+pub(in crate::resource_custody) fn extinct_rolling_copy_admission_path(
+    connection: &Connection,
+    obligation: Uuid,
+) -> Result<Option<PathBuf>, CustodyError> {
+    let row = connection.query_row(
+        "SELECT o.owner_id,o.graph_id,o.manifest_json,o.phase,o.sequence,o.last_operation_id,p.result_json,o.resources
+         FROM obligations o JOIN operations p ON p.operation_id=o.last_operation_id
+         WHERE o.obligation_id=?1 AND o.phase IN ('acquisition_possible','sealed','unknown_held')
+           AND o.trial_group_id IS NULL AND o.memory_claim='unknown_producer'",
+        [obligation.as_bytes()],
+        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, i64>(4)?,
+            row.get::<_, Vec<u8>>(5)?, row.get::<_, String>(6)?,
+            row.get::<_, Vec<u8>>(7)?)),
+    ).optional()?;
+    let Some((owner, graph, manifest, phase, sequence, operation, result, resources)) = row else {
+        return Ok(None);
+    };
+    let DiskResult::AssetChangedV3(record) = codec::decode(&result)? else {
+        return Ok(None);
+    };
+    let AssetEventV3::RollingCopyReadersExtinctV1 { .. } = record.change.event else {
+        return Ok(None);
+    };
+    if extinct_rolling_copy_capacity(codec::vector_from_bytes(&resources)?).is_none() {
+        return Ok(None);
+    }
+    let owner = codec::uuid_from_bytes(&owner)?;
+    let graph = codec::uuid_from_bytes(&graph)?;
+    let operation = codec::uuid_from_bytes(&operation)?;
+    if record.ack.obligation_id != obligation
+        || record.ack.graph_id != graph
+        || record.ack.operation_id != operation
+        || record.ack.sequence != sequence
+        || record.ack.phase != Phase::parse(&phase)?
+    {
+        return Err(codec::invalid());
+    }
+    // This event follows the same-owner read only. An import or transfer
+    // would confer new authority and invalidate the projection.
+    let reowned: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recovered_r_holders WHERE obligation_id=?1)
+             OR EXISTS(SELECT 1 FROM recovered_s_holders WHERE obligation_id=?1)
+             OR EXISTS(SELECT 1 FROM retained_asset_owners WHERE obligation_id=?1)",
+        [obligation.as_bytes()],
+        |row| row.get(0),
+    )?;
+    if reowned {
+        return Ok(None);
+    }
+    let v2::ManifestDocument::V2(manifest) = v2::decode_manifest(&manifest)? else {
+        return Ok(None);
+    };
+    let old = super::super::direct_exit::owner_for_audit(connection, owner)?;
+    let installation: Vec<u8> = connection.query_row(
+        "SELECT installation_id FROM journal_meta WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let Some(path) = crate::resource_custody::recovery::rolling_copy_local_output(
+        &manifest,
+        &old,
+        graph,
+        codec::uuid_from_bytes(&installation)?,
+    ) else {
+        return Ok(None);
+    };
+    let (member, plan) = rolling_copy_scratch(&manifest).ok_or_else(codec::invalid)?;
+    validate_record_binding(connection, &record)?;
+    let restored = restore(
+        connection,
+        obligation,
+        graph,
+        member,
+        plan,
+        Some(&record.after),
+    )?;
+    let (asset, bootstrap) = restored.state_ref();
+    if asset.lifecycle != ScratchLifecycleV1::Open
+        || bootstrap.phase != BootstrapPhase::SinkReady
+        || asset.totals.readers != 0
+        || asset.totals.pending_jobs != 0
+    {
+        return Err(codec::invalid());
+    }
+    Ok(Some(path.to_owned()))
+}
+
 pub(in crate::resource_custody::transaction) fn validate_record_binding(
     connection: &Connection,
     record: &AssetChangedV3,
@@ -62,6 +284,7 @@ pub(in crate::resource_custody::transaction) fn validate_record_binding(
     {
         return Err(codec::invalid());
     }
+    validate_reader_extinction_audit(connection, record)?;
     validate_projection(plan, &record.after)
 }
 
@@ -77,6 +300,8 @@ pub(in crate::resource_custody) fn restore(
     plan: &ScratchPlanV3,
     expected: Option<&ScratchStateV3>,
 ) -> Result<BootstrapFold, CustodyError> {
+    #[cfg(test)]
+    HISTORY_REPLAYS.with(|replays| replays.set(replays.get() + 1));
     let retained_json: Option<String> = connection
         .query_row(
             "SELECT custody_json FROM retained_asset_owners WHERE asset_id=?1",
@@ -142,12 +367,18 @@ pub(in crate::resource_custody) fn restore(
     Ok(fold)
 }
 
-/// The fold this worker thread committed last for one non-transferred asset.
-/// It is reused only when its complete state equals the member envelope's
-/// recorded state (same head operation and revision), so any other writer,
-/// rolled-back transaction or transfer falls back to the verified replay.
+/// The fold this worker thread committed last for one asset. It is reused
+/// only when its complete state equals the member envelope's recorded state
+/// (same head operation and revision) under the same transfer row, so any
+/// other writer, rolled-back transaction or new transfer falls back to the
+/// verified replay.
 struct CommittedFold {
     plan: ScratchPlanV3,
+    /// The asset's `retained_asset_owners` document when the fold was
+    /// committed; `None` before a transfer. Finished output is read for as
+    /// long as it is kept, and every read appends to its history, so it needs
+    /// this reuse more than output that is still being produced.
+    custody_json: Option<String>,
     state: ScratchStateV3,
     fold: BootstrapFold,
 }
@@ -159,6 +390,12 @@ thread_local! {
         const { std::cell::RefCell::new(BTreeMap::new()) };
     static STAGED: std::cell::RefCell<Option<(FoldKey, CommittedFold)>> =
         const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+thread_local! {
+    /// How often this thread rebuilt an asset from its whole history.
+    pub(in crate::resource_custody::transaction) static HISTORY_REPLAYS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Start of every journal transaction: nothing staged by an earlier,
@@ -176,6 +413,9 @@ pub(in crate::resource_custody::transaction) fn promote_staged_fold() {
                 committed.remove(&key);
                 return;
             }
+            // A transferred asset's producer can commit nothing more.
+            committed
+                .retain(|other, held| *other == key || held.plan.asset_id != entry.plan.asset_id);
             if committed.len() >= COMMITTED_FOLD_LIMIT && !committed.contains_key(&key) {
                 committed.clear();
             }
@@ -194,19 +434,15 @@ fn restore_for_change(
     member: v2::Id,
     plan: &ScratchPlanV3,
     expected: Option<&ScratchStateV3>,
+    custody_json: Option<&str>,
 ) -> Result<BootstrapFold, CustodyError> {
     let key = (obligation, graph, member);
     let cached = COMMITTED.with(|committed| committed.borrow_mut().remove(&key));
     if let (Some(entry), Some(expected)) = (cached, expected) {
-        let transferred = connection
-            .query_row(
-                "SELECT 1 FROM retained_asset_owners WHERE asset_id=?1",
-                [plan.asset_id.uuid().as_bytes()],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if !transferred && entry.plan == *plan && entry.state == *expected {
+        if entry.custody_json.as_deref() == custody_json
+            && entry.plan == *plan
+            && entry.state == *expected
+        {
             return Ok(entry.fold);
         }
     }
@@ -216,6 +452,32 @@ fn restore_for_change(
 pub(in crate::resource_custody::transaction) fn change(
     tx: &Transaction<'_>,
     key: &TransitionKey,
+    prior: Phase,
+    manifest: &v2::Manifest,
+    change: &AssetChangeV3,
+) -> Result<DiskResult, CustodyError> {
+    if matches!(
+        change.event,
+        AssetEventV3::RollingCopyReadersExtinctV1 { .. }
+    ) {
+        return Err(codec::invalid());
+    }
+    change_for_obligation(
+        tx,
+        key.handle.obligation_id,
+        key.handle.graph_id,
+        key.operation_id,
+        prior,
+        manifest,
+        change,
+    )
+}
+
+pub(in crate::resource_custody::transaction) fn change_for_obligation(
+    tx: &Transaction<'_>,
+    obligation: Uuid,
+    graph: Uuid,
+    operation: Uuid,
     prior: Phase,
     manifest: &v2::Manifest,
     change: &AssetChangeV3,
@@ -258,7 +520,7 @@ pub(in crate::resource_custody::transaction) fn change(
     let (phase, json): (String, String) = tx.query_row(
         "SELECT phase,identity_json FROM members WHERE obligation_id=?1 AND member_id=?2",
         params![
-            key.handle.obligation_id.as_bytes(),
+            obligation.as_bytes(),
             change.scratch_member_id.uuid().as_bytes()
         ],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -274,16 +536,6 @@ pub(in crate::resource_custody::transaction) fn change(
         None => None,
         _ => return Err(codec::invalid()),
     };
-    let fold = restore_for_change(
-        tx,
-        key.handle.obligation_id,
-        key.handle.graph_id,
-        change.scratch_member_id,
-        plan,
-        expected,
-    )?
-    .apply(plan, v2::Id::new(key.operation_id)?, change)?;
-    let after = fold.state();
     let retained_json: Option<String> = tx
         .query_row(
             "SELECT custody_json FROM retained_asset_owners WHERE asset_id=?1",
@@ -291,19 +543,30 @@ pub(in crate::resource_custody::transaction) fn change(
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(json) = retained_json {
-        let v2::RetainedAssetsDocument::V2(custody) = v2::decode_retained_assets(&json)? else {
+    let fold = restore_for_change(
+        tx,
+        obligation,
+        graph,
+        change.scratch_member_id,
+        plan,
+        expected,
+        retained_json.as_deref(),
+    )?
+    .apply(plan, v2::Id::new(operation)?, change)?;
+    let after = fold.state();
+    if let Some(json) = &retained_json {
+        let v2::RetainedAssetsDocument::V2(custody) = v2::decode_retained_assets(json)? else {
             return Err(codec::invalid());
         };
-        if custody.target_obligation_id.uuid() != key.handle.obligation_id
-            || custody.target_graph_id.uuid() != key.handle.graph_id
+        if custody.target_obligation_id.uuid() != obligation
+            || custody.target_graph_id.uuid() != graph
             || custody.transfer.target_member_id != change.scratch_member_id
         {
             return Err(codec::invalid());
         }
         let resources: Vec<u8> = tx.query_row(
             "SELECT resources FROM obligations WHERE obligation_id=?1",
-            [key.handle.obligation_id.as_bytes()],
+            [obligation.as_bytes()],
             |row| row.get(0),
         )?;
         super::super::assets::validate_v2_current_totals(
@@ -319,9 +582,9 @@ pub(in crate::resource_custody::transaction) fn change(
     let record = AssetChangedV3 {
         version: 3,
         ack: CommitAck {
-            operation_id: key.operation_id,
-            obligation_id: key.handle.obligation_id,
-            graph_id: key.handle.graph_id,
+            operation_id: operation,
+            obligation_id: obligation,
+            graph_id: graph,
             sequence,
             phase: prior,
         },
@@ -331,24 +594,17 @@ pub(in crate::resource_custody::transaction) fn change(
     record.validate()?;
     // execute() inserts the exact result before committing this SAME transaction.
     tx.execute("UPDATE members SET phase='acquired',identity_json=?3 WHERE obligation_id=?1 AND member_id=?2",
-        params![key.handle.obligation_id.as_bytes(), change.scratch_member_id.uuid().as_bytes(), codec::encode(&envelope)?])?;
+        params![obligation.as_bytes(), change.scratch_member_id.uuid().as_bytes(), codec::encode(&envelope)?])?;
     tx.execute(
         "UPDATE obligations SET sequence=?2,last_operation_id=?3 WHERE obligation_id=?1",
-        params![
-            key.handle.obligation_id.as_bytes(),
-            sequence,
-            key.operation_id.as_bytes()
-        ],
+        params![obligation.as_bytes(), sequence, operation.as_bytes()],
     )?;
     STAGED.with(|staged| {
         *staged.borrow_mut() = Some((
-            (
-                key.handle.obligation_id,
-                key.handle.graph_id,
-                change.scratch_member_id,
-            ),
+            (obligation, graph, change.scratch_member_id),
             CommittedFold {
                 plan: plan.clone(),
+                custody_json: retained_json,
                 state: record.after.clone(),
                 fold,
             },

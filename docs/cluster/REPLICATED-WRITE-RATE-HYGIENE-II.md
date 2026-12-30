@@ -50,7 +50,7 @@ Line numbers are at `7b7c11f35`.
 
 ### 2.1 The classification worker
 
-- `library_search::worker` ([library_search.rs:46-78](../../crates/plurxd/src/library_search.rs))
+- `library_search::worker` ([library_search.rs:46-78](../../crates/plurxd-app/src/library_search.rs))
   runs on every node. Per iteration: the voter gate (`:51`), then
   `store.acquire_lease("metadata-classification", <random uuid>, now, now+120 s)`
   (`:55-58`), one 32-entry `classify_page` (`:62`), then `release_lease`
@@ -65,7 +65,7 @@ Line numbers are at `7b7c11f35`.
   (`:71`, `:84`). `release_lease` is `execute` (`:160`), a second proposal.
   So an idle library costs up to 2 proposals a second from the winner plus
   one per loser — the readout's 23.7% acquire + 17.9% renew/release.
-- `classify_page` ([library_search.rs:79-171](../../crates/plurxd/src/library_search.rs))
+- `classify_page` ([library_search.rs:79-171](../../crates/plurxd-app/src/library_search.rs))
   writes an entry only when it is not `unchanged` (`:138-143`): unindexed, no
   record, source JSON or `classification::VERSION` changed, or a provider
   check was made. A provider check is made when TMDB is configured, the kind

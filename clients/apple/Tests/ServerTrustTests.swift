@@ -73,6 +73,21 @@ final class ServerTrustTests: XCTestCase {
             previousFailureCount: 0, failureResponse: nil, error: nil, sender: TrustTestChallengeSender())
     }
 
+    func testAuthenticatedSessionsNeverCacheToDisk() throws {
+        let configurations: [URLSessionConfiguration] = [.default, .ephemeral]
+        for configuration in configurations {
+            let session = ServerTrust.session(configuration: configuration)
+            defer { session.invalidateAndCancel() }
+            XCTAssertEqual(try XCTUnwrap(session.configuration.urlCache).diskCapacity, 0,
+                           "a cached request is stored with its bearer header")
+        }
+        XCTAssertEqual(ServerTrust.session.configuration.urlCache?.diskCapacity, 0)
+        let uncached = URLSessionConfiguration.default; uncached.urlCache = nil
+        let session = ServerTrust.session(configuration: uncached)
+        defer { session.invalidateAndCancel() }
+        XCTAssertNil(session.configuration.urlCache, "a session that opted out of caching stays that way")
+    }
+
     func testSelectedSelfSignedServerEnrollsWithoutMatchingDNSName() throws {
         let storage = TrustTestVault()
         var origins: [String] = []

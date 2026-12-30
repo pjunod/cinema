@@ -196,7 +196,7 @@ WITH input AS (SELECT json($1) AS body), observation AS (
    WHEN NOT matches_artifact OR NOT has_capacity THEN 'artifact_conflict'
    ELSE 'published' END AS outcome FROM observation
 )
-INSERT INTO background_job_commands(id, operation, request_json, result_json)
+INSERT INTO background_job_artwork_commands(id, operation, request_json, result_json)
 SELECT json_extract(body, '$.token.claim_id'), 'publish_artwork', body,
  CASE WHEN outcome IN ('published','already_published') THEN json_object('outcome',outcome,'job_id',id,'result_ref',output || '')
  ELSE json_object('outcome',outcome) END FROM verdict RETURNING result_json

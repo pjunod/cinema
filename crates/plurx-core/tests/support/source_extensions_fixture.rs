@@ -75,8 +75,12 @@ pub(crate) const SOURCE_FIXTURE_SCHEMA: &str = concat!(
     include_str!("../../src/store/background_jobs_source_service.sql"),
 );
 
+// These two receipt triggers attach to a Source table but belong to the
+// command dispatch catalogue, which its own exact rewind checks separately.
 pub(crate) const SOURCE_TAIL_SHAPE: &str = "SELECT type,name,sql FROM sqlite_master
- WHERE sql IS NOT NULL AND (
+ WHERE sql IS NOT NULL AND name NOT IN (
+ 'job_dispatch_source_lease_receipt_insert', 'job_dispatch_source_lease_receipt_update'
+ ) AND (
  name GLOB 'foreground_source_*' OR name GLOB 'background_source_*'
  OR name GLOB 'playback_analysis_*' OR name='analysis_source_checkpoints'
  OR name='source_io_occupancy' OR name GLOB 'dispatch_turn_*'
@@ -967,8 +971,10 @@ fn published_statement(migration: &str, opening: &str) -> String {
 // Inventory every lease-owned object (including foreign-named indexes/triggers)
 // and every existing object the rewind replaces. Validate before any DROP can
 // hide hostile drift from the older extensions' own strict validators.
+// The reader turns charge from two triggers on `source_leases` and are
+// rewound on their own.
 pub(crate) const SOURCE_LEASE_REWIND_SHAPE_SQL: &str = "SELECT type,name,sql FROM sqlite_master
- WHERE sql IS NOT NULL AND (
+ WHERE sql IS NOT NULL AND name NOT GLOB 'reader_turn_*' AND (
  name GLOB 'source_lease*' OR tbl_name GLOB 'source_lease*'
  OR name IN (
  'background_job_required_resources','analysis_required_resources',
@@ -1291,6 +1297,605 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
+pub(crate) const DISPATCH_FIXTURE_SHAPE_SQL: &str =
+    "SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND ( \
+     name GLOB 'job_dispatch_*' OR name GLOB 'background_job_*_commands' \
+     OR name IN ('background_analysis_cancelled','background_prediction_retired', \
+                 'background_artifact_repair_stopped','background_transcode_producer_recorded')) ORDER BY name";
+
+fn dispatch_fixture_shape(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    conn.prepare(DISPATCH_FIXTURE_SHAPE_SQL)
+        .expect("command family fixture catalog")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("command family fixture query")
+        .collect::<Result<_, _>>()
+        .expect("command family fixture rows")
+}
+
+pub(crate) fn dispatch_fixture_empty_queries(shape: &[(String, String)]) -> Vec<String> {
+    shape
+        .iter()
+        .filter(|(_, ddl)| ddl.starts_with("CREATE TABLE"))
+        .map(|(name, _)| {
+            if name == "job_dispatch_schema" {
+                "SELECT 1 - count(*) AS value FROM job_dispatch_schema WHERE singleton=1 AND version=1"
+                    .to_owned()
+            } else {
+                assert!(name.starts_with("background_job_") && name.ends_with("_commands"));
+                assert!(name.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
+                format!("SELECT count(*) AS value FROM {name}")
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn dispatch_fixture_rewind(shape: &[(String, String)]) -> Vec<String> {
+    let witness = rusqlite::Connection::open_in_memory().expect("dispatch fixture");
+    witness
+        .execute_batch(
+            "CREATE TABLE analysis_requests(id);
+         CREATE TABLE background_predictions(id);
+         CREATE TABLE background_artifact_repairs(id);
+         CREATE TABLE background_job_waiters(id);
+         CREATE TABLE background_transcode_artifacts(id);
+         CREATE TABLE background_library_requests(id);
+         CREATE TABLE background_source_service_grants(id);",
+        )
+        .expect("dispatch dependencies");
+    let legacy = [
+        (
+            "background_analysis_cancelled",
+            "analysis_requests",
+            include_str!("../../src/store/background_jobs_schema.sql"),
+        ),
+        (
+            "background_prediction_retired",
+            "background_predictions",
+            include_str!("../../src/store/background_jobs_predictions.sql"),
+        ),
+        (
+            "background_artifact_repair_stopped",
+            "background_artifact_repairs",
+            include_str!("../../src/store/background_jobs_integrity.sql"),
+        ),
+        (
+            "background_transcode_producer_recorded",
+            "background_transcode_artifacts",
+            include_str!("../../src/store/background_jobs_integrity.sql"),
+        ),
+    ];
+    for (name, table, _) in legacy {
+        witness
+            .execute_batch(&format!(
+                "CREATE TRIGGER {name} AFTER UPDATE ON {table} BEGIN SELECT 1; END;"
+            ))
+            .expect("legacy trigger fixture");
+    }
+    witness
+        .execute_batch(include_str!(
+            "../../src/store/background_job_dispatch_expand.sql"
+        ))
+        .expect("expanded dispatch fixture");
+    assert_eq!(shape, dispatch_fixture_shape(&witness));
+    let mut statements = Vec::new();
+    for kind in ["TRIGGER", "VIEW", "TABLE"] {
+        let prefix = format!("CREATE {kind} ");
+        for (name, ddl) in shape {
+            if ddl.starts_with(&prefix) {
+                statements.push(format!("DROP {kind} {name};"));
+            }
+        }
+    }
+    for (name, _, sql) in legacy {
+        let create = format!("CREATE TRIGGER IF NOT EXISTS {name}");
+        let start = sql.find(&create).expect("published legacy trigger");
+        let end = sql[start..].find("\nEND;").expect("legacy trigger end") + "\nEND;".len();
+        statements.push(sql[start..start + end].to_owned());
+    }
+    statements
+}
+
+pub(super) fn rewind_dispatch_to_v159(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("dispatch ordinal");
+    if !matches!(version, 160 | 161) {
+        return;
+    }
+    let shape = dispatch_fixture_shape(conn);
+    let mut plan = dispatch_fixture_rewind(&shape);
+    for query in dispatch_fixture_empty_queries(&shape) {
+        let count: i64 = conn
+            .query_row(&query, [], |row| row.get(0))
+            .expect("dispatch envelope inventory");
+        assert_eq!(count, 0, "dispatch family must be empty: {query}");
+    }
+    if version == 161 {
+        plan.push("DROP INDEX dvr_recordings_airing_page;".to_owned());
+    }
+    plan.push("PRAGMA user_version=159;".to_owned());
+    conn.execute_batch(&plan.join("\n"))
+        .expect("rewind empty dispatch fixture");
+}
+
+/// Remove the v169 watch signals (binge phase 1): four triggers, three outbox
+/// indexes, the empty per-(user, show) counter, the object-set marker and
+/// eight additive columns.
+/// The columns' values are derived markers and outbox bookkeeping; a counter
+/// row would be Curator ordering state, so the counter must be empty.
+pub(super) fn rewind_watch_signals_to_v168(conn: &rusqlite::Connection) {
+    rewind_binge_to_v169(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("watch signal ordinal");
+    if version != 169 {
+        return;
+    }
+    let counters: i64 = conn
+        .query_row("SELECT count(*) FROM watched_seq", [], |r| r.get(0))
+        .expect("watch signal counter inventory");
+    assert_eq!(counters, 0, "watch signal counters cannot be discarded");
+    // `IF EXISTS`: the v171 step removed the three changed triggers.
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS watch_signal_insert; \
+         DROP TRIGGER IF EXISTS watch_signal_update; \
+         DROP TRIGGER IF EXISTS watch_signal_user_delete; \
+         DROP TRIGGER watched_outbox_purge; \
+         DROP INDEX watched_outbox_head; \
+         DROP INDEX watched_outbox_seq; \
+         DROP INDEX watched_outbox_done; \
+         DROP TABLE watched_seq; \
+         DROP TABLE watch_signal_schema; \
+         ALTER TABLE watch_state DROP COLUMN signal_phase; \
+         ALTER TABLE watch_state DROP COLUMN signal_watched; \
+         ALTER TABLE watch_state DROP COLUMN signal_source; \
+         ALTER TABLE watched_outbox DROP COLUMN event; \
+         ALTER TABLE watched_outbox DROP COLUMN user_ref; \
+         ALTER TABLE watched_outbox DROP COLUMN show_ref; \
+         ALTER TABLE watched_outbox DROP COLUMN seq; \
+         ALTER TABLE watched_outbox DROP COLUMN plan_show; \
+         PRAGMA user_version=168;",
+    )
+    .expect("remove watch signals");
+}
+
+/// Drop the v177 nearby-prompt opt-ins, which must be empty.
+fn rewind_device_sign_in_nearby_to_v176(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("nearby ordinal");
+    if version != 177 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM device_sign_in_nearby", [], |r| {
+            r.get(0)
+        })
+        .expect("nearby inventory");
+    assert_eq!(rows, 0, "nearby opt-ins cannot be discarded");
+    conn.execute_batch("DROP TABLE device_sign_in_nearby; PRAGMA user_version=176;")
+        .expect("remove nearby opt-ins");
+}
+
+/// Drop the v176 device sign-in requests, which must be empty.
+fn rewind_device_sign_ins_to_v175(conn: &rusqlite::Connection) {
+    rewind_device_sign_in_nearby_to_v176(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("device sign-in ordinal");
+    if version != 176 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM device_sign_ins", [], |r| r.get(0))
+        .expect("device sign-in inventory");
+    assert_eq!(rows, 0, "device sign-ins cannot be discarded");
+    conn.execute_batch(
+        "DROP TABLE device_sign_ins; \
+         DROP TABLE device_sign_ins_schema; \
+         PRAGMA user_version=175;",
+    )
+    .expect("remove device sign-ins");
+}
+
+/// Step the v174 watch-signal object set (version 3) back: its insert and
+/// update triggers go and the marker returns to version 2. The version-2
+/// bodies are not restored, because every caller continues past v171, whose
+/// rewind drops them; triggers hold no data.
+fn rewind_watch_signal_v3_to_v173(conn: &rusqlite::Connection) {
+    rewind_history_sweep_v3_to_v174(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("watch signal v3 ordinal");
+    if version != 174 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER watch_signal_insert; \
+         DROP TRIGGER watch_signal_update; \
+         UPDATE watch_signal_schema SET version=2; \
+         PRAGMA user_version=173;",
+    )
+    .expect("remove watch signal version 3");
+}
+
+/// Step the v173 binge object set (version 3) back to version 2: the start
+/// intents (which must be empty: they record what Curator was told), their
+/// triggers and index go and the v172 user-delete trigger returns.
+fn rewind_binge_v3_to_v172(conn: &rusqlite::Connection) {
+    rewind_watch_signal_v3_to_v173(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("binge v3 ordinal");
+    if version != 173 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM binge_start_intent", [], |r| r.get(0))
+        .expect("start intent inventory");
+    assert_eq!(rows, 0, "started plans cannot be discarded");
+    conn.execute_batch(
+        "DROP TRIGGER binge_user_delete; \
+         DROP TRIGGER binge_user_start_leave; \
+         DROP TRIGGER binge_start_failed; \
+         DROP TRIGGER binge_start_settled; \
+         DROP INDEX binge_start_intent_user; \
+         DROP TABLE binge_start_intent; \
+         CREATE TRIGGER binge_user_delete AFTER DELETE ON users BEGIN \
+         DELETE FROM binge_member WHERE user_id=OLD.id; \
+         DELETE FROM binge_join_queued WHERE user_id=OLD.id; \
+         DELETE FROM binge_invitation WHERE invitee=OLD.id OR inviter=OLD.id; \
+         DELETE FROM binge_skip WHERE user_id=OLD.id; \
+         DELETE FROM binge_holder_ref WHERE user_id=OLD.id; \
+         DELETE FROM binge_holder_sent WHERE user_id=OLD.id; \
+         END; \
+         UPDATE binge_schema SET version=2; \
+         PRAGMA user_version=172;",
+    )
+    .expect("remove binge version 3");
+}
+
+/// Step the v172 binge object set (version 2) back to version 1: the
+/// queued-join table (which must be empty: it records what Curator was told)
+/// goes and the published user-delete trigger returns.
+fn rewind_binge_v2_to_v171(conn: &rusqlite::Connection) {
+    rewind_binge_v3_to_v172(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("binge v2 ordinal");
+    if version != 172 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM binge_join_queued", [], |r| r.get(0))
+        .expect("queued join inventory");
+    assert_eq!(rows, 0, "queued plan joins cannot be discarded");
+    conn.execute_batch(
+        "DROP TRIGGER binge_user_delete; \
+         DROP TRIGGER binge_join_delivered; \
+         DROP TABLE binge_join_queued; \
+         CREATE TRIGGER binge_user_delete AFTER DELETE ON users BEGIN \
+         DELETE FROM binge_member WHERE user_id=OLD.id; \
+         DELETE FROM binge_invitation WHERE invitee=OLD.id OR inviter=OLD.id; \
+         DELETE FROM binge_skip WHERE user_id=OLD.id; \
+         DELETE FROM binge_holder_ref WHERE user_id=OLD.id; \
+         DELETE FROM binge_holder_sent WHERE user_id=OLD.id; \
+         END; \
+         UPDATE binge_schema SET version=1; \
+         PRAGMA user_version=171;",
+    )
+    .expect("remove binge version 2");
+}
+
+/// Step the v171 watch-signal object set (version 2) back: its four
+/// triggers and the `anon_user` lane key go, the published lane index
+/// returns, and the marker returns to version 1. The version-1 trigger
+/// bodies are not restored, because every caller continues past v169, whose
+/// rewind drops them; triggers hold no data. `IF EXISTS`: the v174 rewind
+/// already removed the insert and update triggers.
+fn rewind_watch_signal_v2_to_v170(conn: &rusqlite::Connection) {
+    rewind_binge_v2_to_v171(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("watch signal v2 ordinal");
+    if version != 171 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS watch_signal_insert; \
+         DROP TRIGGER IF EXISTS watch_signal_update; \
+         DROP TRIGGER watch_signal_user_delete; \
+         DROP TRIGGER watch_signal_user_leave; \
+         DROP INDEX watched_outbox_head; \
+         ALTER TABLE watched_outbox DROP COLUMN anon_user; \
+         CREATE INDEX watched_outbox_head ON watched_outbox(user_ref, show_ref, id) \
+         WHERE status = 'pending'; \
+         UPDATE watch_signal_schema SET version=1; \
+         PRAGMA user_version=170;",
+    )
+    .expect("remove watch signal version 2");
+}
+
+/// Remove the v170 binge-plan tables (binge phase 2): six tables, the
+/// invitee index, the user-delete trigger, the object-set marker and the two
+/// additive outbox columns. Every table must be empty: members, invitations
+/// and skips are people's choices, and the mirror and holder rows are
+/// rebuilt only by a running server.
+fn rewind_binge_to_v169(conn: &rusqlite::Connection) {
+    rewind_watch_signal_v2_to_v170(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("binge ordinal");
+    if version != 170 {
+        return;
+    }
+    let rows: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM binge_plan_show) + (SELECT count(*) FROM binge_member) \
+             + (SELECT count(*) FROM binge_invitation) + (SELECT count(*) FROM binge_skip) \
+             + (SELECT count(*) FROM binge_holder_ref) + (SELECT count(*) FROM binge_holder_sent)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("binge inventory");
+    assert_eq!(rows, 0, "binge plan rows cannot be discarded");
+    conn.execute_batch(
+        "DROP TRIGGER binge_user_delete; \
+         DROP INDEX binge_invitation_invitee; \
+         DROP TABLE binge_plan_show; \
+         DROP TABLE binge_member; \
+         DROP TABLE binge_invitation; \
+         DROP TABLE binge_skip; \
+         DROP TABLE binge_holder_ref; \
+         DROP TABLE binge_holder_sent; \
+         DROP TABLE binge_schema; \
+         ALTER TABLE watched_outbox DROP COLUMN plan_ref; \
+         ALTER TABLE watched_outbox DROP COLUMN consent; \
+         PRAGMA user_version=169;",
+    )
+    .expect("remove binge plans");
+}
+
+/// Remove the v159 Activity later-run indexes: two indexes over tables that
+/// stay, with no marker of their own. Indexes hold no data.
+fn rewind_later_run_indexes_to_v158(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("later-run index ordinal");
+    if version != 159 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP INDEX background_jobs_later_run; \
+         DROP INDEX analysis_requests_later_run; \
+         PRAGMA user_version=158;",
+    )
+    .expect("remove later-run indexes");
+}
+
+/// Step v158 (terminal history sweep version 2) back to the published
+/// version-1 trigger and marker. The index and the insert trim hold no data
+/// of their own; requests and the cursor stay.
+fn rewind_history_sweep_v2_to_v157(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("history sweep v2 ordinal");
+    if version != 158 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM analysis_history_sweep_schema WHERE singleton=1 AND version=2",
+            [],
+            |r| r.get(0),
+        )
+        .expect("history sweep v2 marker");
+    assert_eq!(marker, 1, "exact history sweep v2 marker required");
+    const V1: &str = include_str!("../../src/store/analysis_history_sweep.sql");
+    let published = |needle: &str| {
+        V1.split("-- next statement")
+            .find(|sql| sql.contains(needle))
+            .unwrap_or_else(|| panic!("published history sweep statement {needle}"))
+            .trim()
+            .to_owned()
+    };
+    let plan = [
+        "DROP TRIGGER analysis_requests_bound_terminal_generations;".to_owned(),
+        "DROP TRIGGER analysis_requests_bound_terminal_history;".to_owned(),
+        "DROP INDEX analysis_requests_terminal_generation;".to_owned(),
+        published("CREATE TRIGGER analysis_requests_bound_terminal_history\n"),
+        "DROP TABLE analysis_history_sweep_schema;".to_owned(),
+        published("CREATE TABLE IF NOT EXISTS analysis_history_sweep_schema"),
+        "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 1);".to_owned(),
+        "PRAGMA user_version=157;".to_owned(),
+    ];
+    conn.execute_batch(&plan.join("\n"))
+        .expect("restore history sweep v1 trigger and marker");
+}
+
+/// Step v157 (provisional AI subtitle source proofs) back to v156. Only an
+/// empty or full-digest catalogue can rewind: a local proof has no v156 form.
+fn rewind_empty_provisional_proof_to_v156(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("provisional proof ordinal");
+    if version != 157 {
+        return;
+    }
+    let local: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM subtitle_translation_assets WHERE source_proof_kind!='sha256')
+             +(SELECT count(*) FROM subtitle_translation_source_bindings WHERE source_proof_kind!='sha256')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("provisional proof rows");
+    assert_eq!(local, 0, "provisional source proofs cannot be discarded");
+    // promoted_sha256's CHECK names source_proof_kind, so it goes first.
+    conn.execute_batch(
+        "ALTER TABLE subtitle_translation_assets DROP COLUMN promoted_sha256;
+         ALTER TABLE subtitle_translation_assets DROP COLUMN source_proof_kind;
+         ALTER TABLE subtitle_translation_source_bindings DROP COLUMN source_proof_kind;
+         PRAGMA user_version=156;",
+    )
+    .expect("rewind provisional source proof schema");
+}
+
+/// Step v156 (F+ curve retention by key) back to the published version-1
+/// publish and prune triggers and marker. Stored fits stay: only trigger
+/// text and the marker generation change.
+fn rewind_dv_refit_v2_to_v155(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("F+ v2 ordinal");
+    if version != 156 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM background_dv_refit_schema WHERE singleton=1 AND version=2",
+            [],
+            |r| r.get(0),
+        )
+        .expect("F+ v2 marker");
+    assert_eq!(marker, 1, "exact F+ v2 marker required");
+    const V1: &str = include_str!("../../src/store/dv_refit_jobs.sql");
+    let marker_table = V1
+        .split("-- next statement")
+        .find(|sql| sql.contains("CREATE TABLE IF NOT EXISTS background_dv_refit_schema"))
+        .expect("published F+ marker table")
+        .trim()
+        .to_owned();
+    let mut plan = Vec::new();
+    for trigger in ["background_dv_refit_publish", "background_dv_refit_prune"] {
+        plan.push(format!("DROP TRIGGER {trigger};"));
+        plan.push(published_trigger(V1, trigger));
+    }
+    plan.push("DROP TABLE background_dv_refit_schema;".to_owned());
+    plan.push(marker_table);
+    plan.push("INSERT INTO background_dv_refit_schema VALUES (1, 1);".to_owned());
+    plan.push("PRAGMA user_version=155;".to_owned());
+    conn.execute_batch(&plan.join("\n"))
+        .expect("restore F+ v1 triggers and marker");
+}
+
+/// Step v155 (the terminal history sweep) back to the trigger v67 published
+/// under the same name. The cursor and marker hold no request data.
+fn rewind_history_sweep_to_v154(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("history sweep ordinal");
+    if version != 155 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM analysis_history_sweep_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("history sweep marker");
+    assert_eq!(marker, 1, "exact history sweep marker required");
+    conn.execute_batch(&format!(
+        "DROP TRIGGER analysis_requests_bound_terminal_history;\n{}\n\
+         DROP TABLE analysis_history_sweep;\n\
+         DROP TABLE analysis_history_sweep_schema;\n\
+         PRAGMA user_version=154;",
+        published_terminal_history_trigger()
+    ))
+    .expect("restore published terminal history trigger");
+}
+
+/// The terminal-history trigger as SQLite v67 (the subtitle-source request
+/// rebuild) last published it.
+#[allow(dead_code)]
+pub(crate) fn published_terminal_history_trigger() -> String {
+    const SOURCE: &str = include_str!("../../src/store/fragment_index_cluster.rs");
+    let start = SOURCE
+        .rfind("CREATE TRIGGER analysis_requests_bound_terminal_history\n")
+        .expect("published terminal history trigger");
+    let end = start + SOURCE[start..].find("\nEND;").expect("trigger end") + "\nEND;".len();
+    SOURCE[start..end].to_owned()
+}
+
+/// Remove the v154 apply-path index extension: three indexes over tables
+/// that stay, and the marker. Indexes hold no data of their own; the exact
+/// marker must be present, as for every other extension.
+fn rewind_apply_indexes_to_v153(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("apply index ordinal");
+    if version != 154 {
+        return;
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM apply_indexes_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("apply index marker");
+    assert_eq!(marker, 1, "exact apply index marker required");
+    conn.execute_batch(
+        "DROP INDEX analysis_requests_source_identity; \
+         DROP INDEX cluster_fragment_index_heads_generation; \
+         DROP INDEX cluster_fragment_index_jobs_file; \
+         DROP TABLE apply_indexes_schema; \
+         PRAGMA user_version=153;",
+    )
+    .expect("remove apply index extension");
+}
+
+/// Step the v153 per-job required-resources overlay back to v152. The view
+/// holds no data; like the v148 AI overlay it stays in place until the lease
+/// rewind, which checks the exact current catalogue (per-job view included)
+/// and restores the published view by name.
+fn rewind_job_resources_to_v152(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("per-job resources ordinal");
+    if version != 153 {
+        return;
+    }
+    conn.pragma_update(None, "user_version", 152)
+        .expect("step back the per-job resources ordinal");
+}
+
+/// Remove the v152 access-token extension. Personal access tokens and key
+/// end dates cannot be rewound, so the fixture must hold none; the exact
+/// marker must be present, as for every other extension.
+fn rewind_empty_access_tokens_to_v151(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("access token ordinal");
+    if version != 152 {
+        return;
+    }
+    for table in ["access_tokens_personal", "access_tokens_key_expiry"] {
+        let rows: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("access token fixture data");
+        assert_eq!(rows, 0, "historical fixture must not discard {table} rows");
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM access_tokens_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("access token marker");
+    assert_eq!(marker, 1, "exact access token marker required");
+    within_fixture_savepoint(conn, || {
+        conn.execute_batch(
+            "DROP TABLE access_tokens_key_expiry; \
+             DROP TABLE access_tokens_personal; \
+             DROP TABLE access_tokens_schema; \
+             PRAGMA user_version=151;",
+        )
+        .expect("remove access token extension");
+    });
+}
+
 /// Rewind the v151 Prepare request column to the v3 title extension, keeping
 /// every demand row and the AUTOINCREMENT sequence. A standing request would
 /// be lost, so the fixture must hold none.
@@ -1353,7 +1958,7 @@ pub(crate) const TRANSLATION_FIXTURE_SHAPE_SQL: &str = "SELECT name,sql FROM sql
 
 pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)> {
     assert!(
-        version <= 4,
+        version <= 6,
         "only published translation shapes are recognized"
     );
     let expected = rusqlite::Connection::open_in_memory().expect("translation shape witness");
@@ -1389,6 +1994,20 @@ pub(crate) fn translation_fixture_shape_at(version: u8) -> Vec<(String, String)>
                 "../../src/store/subtitle_translation_finish.sql"
             ))
             .expect("published translation finish extension");
+    }
+    if version >= 5 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_provisional.sql"
+            ))
+            .expect("published translation provisional proof extension");
+    }
+    if version >= 6 {
+        expected
+            .execute_batch(include_str!(
+                "../../src/store/subtitle_translation_unconfirmed.sql"
+            ))
+            .expect("published translation unconfirmed binding extension");
     }
     translation_shape(&expected)
 }
@@ -1522,13 +2141,274 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
         .expect("published AI authority rewind");
 }
 
+/// Remove the v180 queue upkeep command. Its table keeps no rows, and dropping
+/// it drops its triggers.
+fn rewind_queue_upkeep_to_v179(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("queue upkeep ordinal");
+    if version != 180 {
+        return;
+    }
+    conn.execute_batch("DROP TABLE queue_upkeep_commands; PRAGMA user_version=179;")
+        .expect("remove the queue upkeep command");
+}
+
+/// Remove the v179 reader turns. A want lasts a minute and a charge only as
+/// long as wants do, so the rewind discards no durable state.
+fn rewind_reader_turns_to_v178(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("reader turn ordinal");
+    if version != 179 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP TRIGGER reader_turn_charge;
+         DROP TRIGGER reader_turn_start;
+         DROP TABLE reader_turn_wants;
+         DROP TABLE reader_turn_service;
+         PRAGMA user_version=178;",
+    )
+    .expect("rewind the reader turns");
+}
+
+/// Step v175 (terminal history sweep version 3) back to the version-2
+/// trigger and marker. Requests and the cursor stay.
+fn rewind_history_sweep_v3_to_v174(conn: &rusqlite::Connection) {
+    rewind_queue_upkeep_to_v179(conn);
+    rewind_reader_turns_to_v178(conn);
+    rewind_empty_engine_receipts_to_v177(conn);
+    rewind_device_sign_ins_to_v175(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("history sweep v3 ordinal");
+    if version != 175 {
+        return;
+    }
+    let mut plan = history_sweep_v3_rewind();
+    plan.push("PRAGMA user_version=174".to_owned());
+    conn.execute_batch(&plan.join(";\n"))
+        .expect("restore history sweep v2 trigger and marker");
+}
+
+/// The statements that turn history sweep version 3 into version 2.
+pub(crate) fn history_sweep_v3_rewind() -> Vec<String> {
+    const V2: &str = include_str!("../../src/store/analysis_history_sweep_v2.sql");
+    let published = |needle: &str| {
+        V2.split("-- next statement")
+            .find(|sql| sql.contains(needle))
+            .unwrap_or_else(|| panic!("published history sweep statement {needle}"))
+            .trim()
+            .trim_end_matches(';')
+            .to_owned()
+    };
+    vec![
+        "DROP TRIGGER analysis_requests_bound_terminal_history".to_owned(),
+        published("CREATE TRIGGER analysis_requests_bound_terminal_history\n"),
+        "DROP TABLE analysis_history_sweep_schema".to_owned(),
+        published("CREATE TABLE analysis_history_sweep_schema"),
+        "INSERT INTO analysis_history_sweep_schema (singleton, version) VALUES (1, 2)".to_owned(),
+    ]
+}
+
+/// Remove the v168 queue maintenance indexes. Indexes hold no data, so the
+/// rewind discards nothing.
+fn rewind_maintenance_indexes_to_v167(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("maintenance index ordinal");
+    if version != 168 {
+        return;
+    }
+    conn.execute_batch(
+        "DROP INDEX background_job_waiters_retry_due;
+         DROP INDEX background_job_waiters_receipt_due;
+         DROP INDEX background_job_waiters_settled_at;
+         DROP INDEX background_job_waiters_delivery;
+         DROP INDEX background_jobs_retry_due;
+         DROP INDEX background_jobs_settled_at;
+         PRAGMA user_version=167;",
+    )
+    .expect("rewind the queue maintenance indexes");
+}
+
+/// Step v178 (speech engine receipts) back to v177. Only the empty tables can
+/// be discarded.
+fn rewind_empty_engine_receipts_to_v177(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("engine receipt ordinal");
+    if version != 178 {
+        return;
+    }
+    let receipts: i64 = conn
+        .query_row("SELECT count(*) FROM subtitle_engine_receipts", [], |r| {
+            r.get(0)
+        })
+        .expect("engine receipt rows");
+    assert_eq!(receipts, 0, "engine receipts cannot be discarded");
+    conn.execute_batch(
+        "DROP TABLE subtitle_engine_receipts;
+         DROP TABLE subtitle_engine_receipts_schema;
+         PRAGMA user_version=177;",
+    )
+    .expect("rewind engine receipt schema");
+}
+
+/// Step v167 (unconfirmed AI subtitle source bindings) back to v166. Only a
+/// catalogue whose every binding and core is confirmed can rewind: neither an
+/// unconfirmed binding nor an unproved core has a v166 form.
+fn rewind_confirmed_bindings_to_v166(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("unconfirmed binding ordinal");
+    if version != 167 {
+        return;
+    }
+    let unconfirmed: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_source_bindings WHERE unconfirmed IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("unconfirmed binding rows");
+    assert_eq!(
+        unconfirmed, 0,
+        "unconfirmed source bindings cannot be discarded"
+    );
+    let unproved: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM subtitle_translation_segments WHERE unproved_boot IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("unproved core rows");
+    assert_eq!(unproved, 0, "unproved cores cannot be discarded");
+    conn.execute_batch(
+        "DROP INDEX subtitle_translation_segments_unproved;
+         ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_boot;
+         ALTER TABLE subtitle_translation_segments DROP COLUMN unproved_node;
+         ALTER TABLE subtitle_translation_source_bindings DROP COLUMN unconfirmed;
+         PRAGMA user_version=166;",
+    )
+    .expect("rewind unconfirmed source binding schema");
+}
+
+/// Remove the v166 Dolby Vision active-area table and its file trigger from a
+/// historical Store fixture. An outcome cannot be rewound, so the fixture
+/// must hold none.
+fn rewind_empty_dv_active_area_to_v165(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("active-area ordinal");
+    if version != 166 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let outcomes: i64 = conn
+            .query_row("SELECT count(*) FROM dv_active_area", [], |r| r.get(0))
+            .expect("active-area row count");
+        assert_eq!(
+            outcomes, 0,
+            "historical fixture must not discard an active-area outcome"
+        );
+        conn.execute_batch(
+            "DROP TRIGGER dv_active_area_file_delete; \
+             DROP TABLE dv_active_area; \
+             PRAGMA user_version=165;",
+        )
+        .expect("rewind the empty active-area extension");
+    });
+}
+
+/// Remove the v163 and v164 subtitle scheduling indexes and the v165 waiter
+/// consumer index. Indexes hold no data, so the rewind discards nothing.
+fn rewind_subtitle_indexes_to_v162(conn: &rusqlite::Connection) {
+    rewind_empty_dv_active_area_to_v165(conn);
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("subtitle index ordinal");
+    let plan = match version {
+        165 => {
+            "DROP INDEX background_job_waiters_consumer;
+                DROP INDEX background_jobs_subtitle_operation;
+                DROP INDEX live_subtitle_translation_operations;
+                PRAGMA user_version=162;"
+        }
+        164 => {
+            "DROP INDEX background_jobs_subtitle_operation;
+                DROP INDEX live_subtitle_translation_operations;
+                PRAGMA user_version=162;"
+        }
+        163 => "DROP INDEX live_subtitle_translation_operations; PRAGMA user_version=162;",
+        _ => return,
+    };
+    conn.execute_batch(plan)
+        .expect("rewind the subtitle scheduling indexes");
+}
+
+/// Remove the empty native identity extension from a historical Store
+/// fixture, after the newer unconfirmed binding columns and subtitle indexes.
+pub(super) fn rewind_empty_native_identity_to_v161(conn: &rusqlite::Connection) {
+    within_fixture_savepoint(conn, || {
+        rewind_watch_signals_to_v168(conn);
+        rewind_maintenance_indexes_to_v167(conn);
+        rewind_confirmed_bindings_to_v166(conn);
+        rewind_empty_dv_active_area_to_v165(conn);
+        rewind_subtitle_indexes_to_v162(conn);
+    });
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("native identity ordinal");
+    if version != 162 {
+        return;
+    }
+    within_fixture_savepoint(conn, || {
+        let identities: i64 = conn
+            .query_row("SELECT count(*) FROM storage_identity", [], |r| r.get(0))
+            .expect("native identity row count");
+        assert_eq!(
+            identities, 0,
+            "historical fixture must not discard a native identity"
+        );
+        conn.execute_batch("DROP TABLE storage_identity; PRAGMA user_version=161;")
+            .expect("rewind the unused native identity extension");
+    });
+}
+
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the title Prepare request
-    // (v151) is the newest, then the AI authority overlay and older ones.
-    rewind_title_v4_to_v150(conn);
+    // Rewind appended extensions in reverse order: queue upkeep (v180), reader turns (v179),
+    // speech engine receipts (v178), device sign-ins and their nearby opt-ins
+    // (v177, v176), terminal history sweep version 3 (v175), binge and watch
+    // signals (v174 through v169), the queue maintenance indexes (v168),
+    // unconfirmed bindings (v167), the DV
+    // active-area table (v166), the waiter consumer index (v165), the subtitle
+    // scheduling indexes (v164, v163), native identity (v162), then DVR paging
+    // (v161) and dispatch (v160), the Activity
+    // later-run indexes (v159), then terminal history sweep version 2 (v158),
+    // then provisional subtitle source proofs (v157), then F+ retention by key
+    // (v156), then the terminal history sweep (v155), then the apply-path
+    // indexes (v154), then per-job required resources (v153), then access
+    // tokens (v152), then the title Prepare request (v151), then the AI
+    // authority overlay and older ones. Keep the lease rewind inside the same
+    // savepoint.
+    // The v152 ordinal with the per-job view exists only inside this
+    // transaction, so a refused later step leaves the fixture unchanged.
     within_fixture_savepoint(conn, || {
+        rewind_empty_native_identity_to_v161(conn);
+        rewind_dispatch_to_v159(conn);
+        rewind_later_run_indexes_to_v158(conn);
+        rewind_history_sweep_v2_to_v157(conn);
+        rewind_empty_provisional_proof_to_v156(conn);
+        rewind_dv_refit_v2_to_v155(conn);
+        rewind_history_sweep_to_v154(conn);
+        rewind_apply_indexes_to_v153(conn);
+        rewind_job_resources_to_v152(conn);
+        rewind_empty_access_tokens_to_v151(conn);
+        rewind_title_v4_to_v150(conn);
         // The lease rewind also removes the v148 AI overlay. Keep the
         // intermediate ordinals inside this transaction.
         rewind_ai_authority_to_v144(conn);

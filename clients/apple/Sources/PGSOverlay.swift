@@ -363,4 +363,5 @@ struct PGSOverlayWindow {
     let baseMs: Int
     let sourceRange: Range<Int>
     let cues: [PGSOverlayRenderableCue]
+    var appearance = PGSAppearance()
 }

@@ -13,7 +13,8 @@ use std::time::Duration;
 #[cfg(feature = "hiqlite-store")]
 use std::borrow::Cow;
 #[cfg(feature = "hiqlite-store")]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 #[cfg(feature = "hiqlite-store")]
 use std::io::Seek;
 #[cfg(feature = "hiqlite-store")]
@@ -37,8 +38,12 @@ use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
-use crate::store::SQLITE_SCHEMA_VERSION;
+use crate::store::{
+    SqliteImportTableDigest, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    SQLITE_SCHEMA_VERSION,
+};
 
+use super::membership_types::ClusterRole;
 #[cfg(feature = "hiqlite-store")]
 use crate::config::{
     Config, DEFAULT_INSTALL_SNAPSHOT_TIMEOUT_SECS, DEFAULT_SNAPSHOT_CHUNK_TIMEOUT_SECS,
@@ -49,22 +54,19 @@ use crate::secrets::{self, CredentialKey, SealedRowCensus};
 #[cfg(feature = "hiqlite-store")]
 use crate::store::{
     AppliedView, CatalogueReader, HiqliteAuthStore, SettingsStore, SharingStore,
-    SqliteImportReport, SqliteImportTableDigest, SqliteStore, Store, TraktStore,
-    AUTH_SCHEMA_BASELINE_VERSION, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    SqliteImportReport, SqliteStore, Store, TraktStore, AUTH_SCHEMA_BASELINE_VERSION,
 };
 #[cfg(feature = "hiqlite-store")]
 use hiqlite::tls::ServerTlsConfig;
 #[cfg(feature = "hiqlite-store")]
 use hiqlite::{Client, LocalSnapshotTransportStatus, Node, NodeConfig};
-#[cfg(feature = "hiqlite-store")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "hiqlite-store")]
 use super::membership::{
     decode_join_token, join_token_digest, local_membership_version,
-    local_membership_version_matches_role, ActivitySigningKey, ClusterPeer, ClusterRole,
-    FinalizeJoinRequest, JoinSecrets, JoinToken, LocalMembership, MembershipManager,
-    RedeemJoinRequest,
+    local_membership_version_matches_role, ActivitySigningKey, ClusterPeer, FinalizeJoinRequest,
+    JoinSecrets, JoinToken, LocalMembership, MembershipManager, RedeemJoinRequest,
 };
 
 pub const SQLITE_FILENAME: &str = "plurx.db";
@@ -193,7 +195,6 @@ const HIQLITE_WAL_SEGMENT_RESERVED_BYTES: usize = 34;
 #[cfg(feature = "hiqlite-store")]
 pub const HIQLITE_WAL_USABLE_PAYLOAD_BYTES: usize =
     HIQLITE_WAL_SIZE_BYTES as usize - HIQLITE_WAL_SEGMENT_RESERVED_BYTES;
-#[cfg(feature = "hiqlite-store")]
 const ACTIVATION_MARKER_VERSION: u32 = 1;
 #[cfg(feature = "hiqlite-store")]
 const ACTIVATION_FAILPOINT_ENV: &str = "PLURX_CLUSTER_ACTIVATION_FAILPOINT";
@@ -218,7 +219,6 @@ pub struct PreparedSqliteImport {
 /// treats the presence of Hiqlite files alone as activation: a missing,
 /// malformed, or identity-mismatched marker is an ambiguous target and fails
 /// closed instead of silently falling back to stale SQLite state.
-#[cfg(feature = "hiqlite-store")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationMarker {
     pub marker_version: u32,
@@ -260,7 +260,6 @@ struct ReaddressRecord {
 /// would re-import the stale source and silently discard every write since
 /// activation. It is written after the rename that made the target authoritative
 /// and re-asserted on every later boot that opens one.
-#[cfg(feature = "hiqlite-store")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivatedSourceRecord {
     pub cluster_id: String,
@@ -312,32 +311,22 @@ impl SelectedStore {
             ));
         }
         self.resource_custody_startup_consumed = true;
-        let held = crate::media_io::identity_in_place(&self._daemon_lock).map_err(|_| {
-            StoreError::Migration("resource custody lock identity unavailable".into())
-        })?;
-        let expected = crate::fs_secure::regular_file_identity_nofollow_blocking(
-            &data_dir.join(DAEMON_LOCK_FILENAME),
-        )
-        .map_err(|_| StoreError::Migration("resource custody lock path unavailable".into()))?;
-        if !held.same_inode(expected) {
-            return Err(StoreError::Migration(
-                "resource custody data root does not match retained daemon lock".into(),
-            ));
-        }
-        let file = self._daemon_lock.try_clone().map_err(|_| {
-            StoreError::Migration("resource custody daemon lock retention failed".into())
-        })?;
-        Ok(crate::resource_custody::OpenOptions {
+        crate::resource_custody::OpenOptions::from_daemon_startup(
             data_dir,
             excluded_roots,
             installation,
-            owner: crate::adaptive_resources::runtime::daemon_owner(
+            crate::adaptive_resources::runtime::daemon_owner(
                 self.identity.node_id.clone(),
                 self.identity.cluster_id.clone(),
             ),
-            daemon_lock: crate::resource_custody::DaemonLockGuard::from_held_lock(file),
-            queue_capacity: 64,
-        })
+            &self._daemon_lock,
+        )
+    }
+
+    /// Keep the installation locked until this process exits, even after this
+    /// store is shut down and dropped. For the daemon only.
+    pub fn retain_daemon_lock_until_process_exit(&self) -> Result<(), StoreError> {
+        crate::storage::native::retain_lock_until_process_exit(&self._daemon_lock)
     }
 
     /// Read-only watch-state replication projection for the server API.
@@ -678,7 +667,7 @@ pub async fn select_daemon_store_observing(
     config: &Config,
     observer: Option<&dyn StartupClockObserver>,
 ) -> Result<SelectedStore, StoreError> {
-    select_daemon_store_inner(config, observer, None).await
+    select_daemon_store_inner(config, observer, None, None).await
 }
 
 /// Select through the ordinary admission path while retaining exact listener custody.
@@ -691,7 +680,24 @@ pub async fn select_daemon_store_observing_with_listeners(
     observer: Option<&dyn StartupClockObserver>,
     listeners: StartupListeners,
 ) -> Result<SelectedStore, StoreError> {
-    select_daemon_store_inner(config, observer, Some(listeners)).await
+    select_daemon_store_inner(config, observer, Some(listeners), None).await
+}
+
+/// Select after daemon startup has classified the directory under its lease.
+#[cfg(feature = "hiqlite-store")]
+pub async fn select_daemon_store_observing_locked(
+    config: &Config,
+    observer: Option<&dyn StartupClockObserver>,
+    lock: crate::storage::NativeDirectoryLock,
+) -> Result<SelectedStore, StoreError> {
+    let root = std::fs::canonicalize(&config.storage.data_dir)
+        .map_err(|error| migration_io("resolving", &config.storage.data_dir, error))?;
+    if root != lock.data_dir() {
+        return Err(StoreError::Identity(
+            "cluster startup received a different directory's lock".into(),
+        ));
+    }
+    select_daemon_store_inner(config, observer, None, Some(lock.into_locked_file()?)).await
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -699,7 +705,11 @@ async fn select_daemon_store_inner(
     config: &Config,
     observer: Option<&dyn StartupClockObserver>,
     listeners: Option<StartupListeners>,
+    daemon_lock: Option<File>,
 ) -> Result<SelectedStore, StoreError> {
+    config.validate_cluster_runtime().map_err(|error| {
+        StoreError::Migration(format!("invalid cluster configuration: {error}"))
+    })?;
     const UNSUPPORTED_SINGLETON_LISTENERS: &str =
         "fresh singleton import requires owned Raft and API listeners on loopback; its temporary voter must not serve cleartext on a wildcard or non-loopback interface";
     let owned_non_loopback = listeners.is_some()
@@ -722,7 +732,16 @@ async fn select_daemon_store_inner(
     install_default_crypto_provider();
     std::fs::create_dir_all(&config.storage.data_dir)
         .map_err(|error| migration_io("creating", &config.storage.data_dir, error))?;
-    let daemon_lock = acquire_daemon_lock(&config.storage.data_dir).await?;
+    let daemon_lock = match daemon_lock {
+        Some(lock) => lock,
+        None => acquire_daemon_lock(&config.storage.data_dir).await?,
+    };
+    if crate::storage::native::legacy_retirement_in_progress(data_dir)? {
+        return Err(StoreError::Migration(
+            "legacy private singleton retirement is in progress; finish a standalone startup first"
+                .to_owned(),
+        ));
+    }
     recover_interrupted_readdress(&config.storage.data_dir)?;
 
     if path_exists(&active)? {
@@ -771,6 +790,13 @@ async fn select_daemon_store_inner(
                 .join(ACTIVATED_SOURCE_FILENAME)
                 .display(),
         )));
+    }
+
+    if crate::storage::mode::has_native_selection_evidence(data_dir)? {
+        return Err(StoreError::Migration(
+            "this directory has native SQLite authority; finish or recover native startup before continuing"
+                .to_owned(),
+        ));
     }
 
     if !config.cluster.join_token_file.as_os_str().is_empty() {
@@ -1059,7 +1085,7 @@ async fn join_fresh_store(
             identity.clone(),
             local,
             configured_join_url(config)?,
-            configured_artwork_url(config)?,
+            configured_http_origins(config)?,
             JoinSecrets {
                 raft: secrets.raft,
                 api: secrets.api,
@@ -1720,8 +1746,8 @@ async fn activate_fresh_store(
     Ok(selected)
 }
 
-#[cfg(feature = "hiqlite-store")]
 impl ActivationMarker {
+    #[cfg(feature = "hiqlite-store")]
     fn from_report(cluster_id: &str, report: SqliteImportReport) -> Self {
         Self {
             marker_version: ACTIVATION_MARKER_VERSION,
@@ -1735,7 +1761,7 @@ impl ActivationMarker {
         }
     }
 
-    fn validate(&self) -> Result<(), StoreError> {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
         if self.marker_version == 0 || self.marker_version > ACTIVATION_MARKER_VERSION {
             return Err(StoreError::Migration(format!(
                 "unsupported Hiqlite activation marker version {}",
@@ -1813,6 +1839,19 @@ fn install_default_crypto_provider() {
 /// it, so the discarded log tail holds nothing a client was told was durable.
 /// A node with peers is left to Hiqlite, whose catch-up from the leader is the
 /// correct recovery there and does not fork membership.
+///
+/// **Condemned state machine.** Hiqlite marks a database it found damaged, or
+/// left with half of an entry applied, beside its lock file. Preserving that
+/// image would keep the damage and discard the snapshot and log that repair
+/// it, so with an intact local snapshot recovery is left to Hiqlite here too.
+/// Without one, the image is the only copy of the activated data and is preserved.
+///
+/// **Missing state machine.** If the database is already gone (auto-heal
+/// deleted it and a crash landed before the rebuild wrote it back), there is
+/// nothing to preserve and the peer count is unknown. With the address
+/// unchanged and a local snapshot present, recovery is left to Hiqlite's
+/// start-up restore; with no snapshot, or with an address change, startup
+/// refuses and says why.
 #[cfg(feature = "hiqlite-store")]
 fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     let active = config.storage.data_dir.join(HIQLITE_ACTIVE_DIRNAME);
@@ -1850,6 +1889,30 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
         return Ok(());
     }
 
+    if ungraceful_shutdown && path_exists(&active.join("state_machine").join("lock.rebuild"))? {
+        if has_intact_state_machine_snapshot(&active)? {
+            if address_changed {
+                return Err(StoreError::Migration(
+                    "cluster.advertise_host changed, but this node's database is damaged or \
+                     half-applied and must be rebuilt first; start once with the previous \
+                     advertise_host (or without one, if none was set), then change the address"
+                        .to_owned(),
+                ));
+            }
+            tracing::warn!(
+                "this node's database is damaged or half-applied; Hiqlite rebuilds it from the \
+                 latest local snapshot and the local Raft log, and catches up from the leader if \
+                 this node has peers"
+            );
+            return Ok(());
+        }
+        tracing::error!(
+            "this node's database is damaged or half-applied and there is no intact local \
+             snapshot to rebuild it from; a sole voter keeps it as it is, because it is the only copy. \
+             Restore this node from a backup"
+        );
+    }
+
     let marker = read_activation_marker(&active)?;
     let mut identity = super::initialize_identity(&config.storage.data_dir, &marker.cluster_id)?;
     if let Some(membership) = &existing_membership {
@@ -1866,7 +1929,60 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     // the bootstrap list once and is never refreshed, so a coordinator that has
     // since admitted a peer still reads as a lone voter and would rebuild
     // one-node Raft metadata that silently ejects it.
-    let admitted_peers = admitted_peer_count(&active, identity.raft_id)?;
+    //
+    // A missing state machine says nothing about peers, and leaves nothing for
+    // this rebuild to preserve. Hiqlite's auto-heal deletes the database when
+    // it finds its own lock and a crash can land before the rebuild writes it
+    // back, so the next boot finds the lock and no database. Reading that as
+    // "no admitted peers" sent a voter of a live cluster down the sole-voter
+    // snapshot below, which cannot open the missing file and failed every boot.
+    // Hiqlite's own recovery for an absent database restores the latest local
+    // snapshot and catches up from the cluster; that is the only recovery
+    // there is, for a sole voter as much as for a voter with peers.
+    let Some(admitted_peers) = admitted_peer_count(&active, identity.raft_id)? else {
+        let database = active
+            .join("state_machine")
+            .join("db")
+            .join(HIQLITE_DATABASE_FILENAME);
+        if address_changed {
+            return Err(StoreError::Migration(match existing_membership {
+                Some(_) => format!(
+                    "cluster.advertise_host changed, but the state machine database {} is \
+                     missing, so there is no committed membership to carry to the new address; \
+                     start once with the previous advertise_host so the node restores its state \
+                     machine, then change the address",
+                    database.display()
+                ),
+                None => format!(
+                    "cluster.advertise_host is set on a node with no recorded membership, and \
+                     the state machine database {} is missing, so there is nothing to advertise; \
+                     start once without advertise_host so the node restores its state machine, \
+                     then set it",
+                    database.display()
+                ),
+            }));
+        }
+        // Activation imports the operator's data straight into the state
+        // machine rather than through Raft, so replaying the log rebuilds none
+        // of it, and a node whose own log is intact is never sent a snapshot by
+        // a leader. Without a local snapshot to restore, Hiqlite would open an
+        // empty database; refuse here, where the cause can still be named.
+        if !has_local_state_machine_snapshot(&active)? {
+            return Err(StoreError::Migration(format!(
+                "the state machine database {} is missing and there is no local snapshot to \
+                 restore it from; starting would bring the node up without its activated data. \
+                 Restore this node from a backup, or remove it from the cluster and join it again",
+                database.display()
+            )));
+        }
+        tracing::warn!(
+            database = %database.display(),
+            "the state machine database is missing after an ungraceful shutdown; Hiqlite \
+             restores it from the latest local snapshot, replays the local Raft log, and catches \
+             up from the leader if this node has peers"
+        );
+        return Ok(());
+    };
     if admitted_peers > 0 {
         if address_changed {
             return Err(StoreError::Migration(format!(
@@ -1971,14 +2087,17 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
 /// before answering the joining node, and `remove_voter` tombstones it with
 /// `removed_at`. A store activated before the membership schema existed has no
 /// such table, which means no peer was ever admitted.
+///
+/// `None` means the state machine database is absent: the count is unknown,
+/// not zero, and the caller must not treat the node as a sole voter.
 #[cfg(feature = "hiqlite-store")]
-fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
+fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<Option<u64>, StoreError> {
     let database = active
         .join("state_machine")
         .join("db")
         .join(HIQLITE_DATABASE_FILENAME);
     if !path_exists(&database)? {
-        return Ok(0);
+        return Ok(None);
     }
     let connection = Connection::open_with_flags(
         &database,
@@ -2000,7 +2119,7 @@ fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
             StoreError::Migration(format!("inspecting replicated membership schema: {error}"))
         })?;
     if table_exists == 0 {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let peers = connection
         .query_row(
@@ -2011,7 +2130,72 @@ fn admitted_peer_count(active: &Path, raft_id: u64) -> Result<u64, StoreError> {
         .map_err(|error| {
             StoreError::Migration(format!("reading replicated cluster node records: {error}"))
         })?;
-    Ok(peers.max(0) as u64)
+    Ok(Some(peers.max(0) as u64))
+}
+
+/// Whether Hiqlite can rebuild a missing state machine database at startup
+/// from a local image: a pending snapshot it will recover, or a `current`
+/// pointer naming a snapshot file that exists. Mirrors the order
+/// `StateMachineSqlite::new` in vendor/hiqlite follows; a pointer of `none`
+/// means no snapshot has been taken yet.
+#[cfg(feature = "hiqlite-store")]
+fn has_local_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
+    let snapshots = active.join("state_machine").join("snapshots");
+    if path_exists(&snapshots.join("pending"))? {
+        return Ok(true);
+    }
+    let pointer = snapshots.join("current");
+    let value = match std::fs::read_to_string(&pointer) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(migration_io("reading", &pointer, error)),
+    };
+    let Ok(id) = uuid::Uuid::parse_str(value.trim()) else {
+        return Ok(false);
+    };
+    path_exists(&snapshots.join(id.to_string()))
+}
+
+/// Whether the snapshot Hiqlite would restore can be read from end to end.
+/// Hiqlite deletes the database before it opens that snapshot, so a sole voter
+/// must not give up a damaged database for a snapshot that is damaged too.
+#[cfg(feature = "hiqlite-store")]
+fn has_intact_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
+    if !has_local_state_machine_snapshot(active)? {
+        return Ok(false);
+    }
+    let snapshots = active.join("state_machine").join("snapshots");
+    let pending = snapshots.join("pending");
+    let pointer = if path_exists(&pending)? {
+        pending
+    } else {
+        snapshots.join("current")
+    };
+    let value = std::fs::read_to_string(&pointer)
+        .map_err(|error| migration_io("reading", &pointer, error))?;
+    let Ok(id) = uuid::Uuid::parse_str(value.trim()) else {
+        return Ok(false);
+    };
+    let snapshot = snapshots.join(id.to_string());
+    let verdict = Connection::open_with_flags(
+        &snapshot,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|connection| {
+        connection.query_row("SELECT data FROM _metadata WHERE key = 'meta'", [], |_| {
+            Ok(())
+        })?;
+        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+    });
+    let intact = matches!(&verdict, Ok(verdict) if verdict == "ok");
+    if !intact {
+        tracing::error!(
+            snapshot = %snapshot.display(),
+            ?verdict,
+            "the local state-machine snapshot is damaged"
+        );
+    }
+    Ok(intact)
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -2833,6 +3017,94 @@ fn verify_backup_key(
     Ok(())
 }
 
+/// Empty the tables that fence or coordinate work between the nodes of the
+/// cluster the archive came from: its members, their lifecycle operations,
+/// the join tokens it issued, and its playback and job leases.
+///
+/// Replicated delete guards protect some of these rows from old coordinators
+/// by silently ignoring the delete, so the order matters and every table is
+/// checked afterwards: a row that survives here would outlive the node it
+/// names and fence the restored cluster for good.
+#[cfg(feature = "hiqlite-store")]
+fn clear_restored_coordination(transaction: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let exists = |table: &str| {
+        transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| {
+                StoreError::Migration(format!("checking restore table {table}: {error}"))
+            })
+    };
+    // `cluster_operation_lease_delete_intent_guard` accepts a delete only with
+    // the claim's transaction-local intent; the loop clears both.
+    if exists("cluster_operation_leases")? && exists("cluster_operation_lease_intents")? {
+        transaction
+            .execute(
+                "INSERT INTO cluster_operation_lease_intents(claim_id)
+                 SELECT claim_id FROM cluster_operation_leases WHERE 1
+                 ON CONFLICT(claim_id) DO NOTHING",
+                (),
+            )
+            .map_err(|error| {
+                StoreError::Migration(format!("releasing restored operation lease: {error}"))
+            })?;
+    }
+    for table in [
+        "media_session_requests",
+        "media_session_preparations",
+        "media_session_terminal_acks",
+        "quality_cancellation_receipts",
+        "continuous_quality_ledgers",
+        "quality_preparation_owners",
+        "media_session_producer_recovery",
+        "media_playback_pointers",
+        "media_sessions",
+        "job_leases",
+        "cluster_operation_leases",
+        "cluster_operation_lease_intents",
+        // Attempts before removals: `cluster_node_removal_attempt_delete_guard`
+        // ignores the delete of a removal while an attempt references it. The
+        // same references arm `cluster_node_removal_owner_delete_guard` on
+        // `settings`; those owner fences are kept, because restored work rows
+        // can still name the dead owner.
+        "cluster_node_removal_attempts",
+        "cluster_node_removals",
+        "cluster_node_removal_intents",
+        // Each of these also refuses lifecycle work until its node finishes
+        // or leaves, which a node of the source cluster never can.
+        "cluster_node_maintenance",
+        "cluster_node_promotions",
+        "cluster_node_join_staging",
+        "cluster_join_tokens",
+        "cluster_node_capabilities",
+        "cluster_nodes",
+    ] {
+        if !exists(table)? {
+            continue;
+        }
+        transaction
+            .execute(&format!("DELETE FROM {table}"), ())
+            .map_err(|error| {
+                StoreError::Migration(format!("clearing restored {table}: {error}"))
+            })?;
+        let kept: i64 = transaction
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), (), |row| {
+                row.get(0)
+            })
+            .map_err(|error| StoreError::Migration(format!("checking cleared {table}: {error}")))?;
+        if kept != 0 {
+            return Err(StoreError::Migration(format!(
+                "clearing restored {table}: {table} still holds {kept} row(s) of the source \
+                 cluster after the delete"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "hiqlite-store")]
 fn apply_restore_image_changes(
     connection: &mut Connection,
@@ -2965,41 +3237,7 @@ fn apply_restore_image_changes(
             }
         }
     }
-    for table in [
-        "media_session_requests",
-        "media_session_preparations",
-        "media_session_terminal_acks",
-        "quality_cancellation_receipts",
-        "continuous_quality_ledgers",
-        "quality_preparation_owners",
-        "media_session_producer_recovery",
-        "media_playback_pointers",
-        "media_sessions",
-        "job_leases",
-        "cluster_operation_leases",
-        "cluster_node_removals",
-        "cluster_node_removal_attempts",
-        "cluster_node_removal_intents",
-        "cluster_node_capabilities",
-        "cluster_nodes",
-    ] {
-        let exists: i64 = transaction
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                [table],
-                |row| row.get(0),
-            )
-            .map_err(|error| {
-                StoreError::Migration(format!("checking restore table {table}: {error}"))
-            })?;
-        if exists != 0 {
-            transaction
-                .execute(&format!("DELETE FROM {table}"), ())
-                .map_err(|error| {
-                    StoreError::Migration(format!("clearing restored {table}: {error}"))
-                })?;
-        }
-    }
+    clear_restored_coordination(&transaction)?;
     // Published DVR paths and their manifest must move together. An unchanged
     // old absolute manifest path would hide a valid restored recording.
     let has_tuner_authority: i64 = transaction.query_row(
@@ -3290,7 +3528,7 @@ async fn open_active_store_with_key(
             identity.clone(),
             membership_file.local,
             configured_join_url(config)?,
-            configured_artwork_url(config)?,
+            configured_http_origins(config)?,
             JoinSecrets {
                 raft: secrets.raft,
                 api: secrets.api,
@@ -4959,6 +5197,29 @@ fn configured_artwork_url(config: &Config) -> Result<String, StoreError> {
     ))
 }
 
+/// Both HTTP origins this node publishes at startup. HTTPS settings apply
+/// only at a restart, so the client origin holds for the whole process.
+#[cfg(feature = "hiqlite-store")]
+fn configured_http_origins(
+    config: &Config,
+) -> Result<super::membership::NodeHttpOrigins, StoreError> {
+    let client = config
+        .published_client_origin(std::env::var(crate::config::https::HTTPS_REDIRECT_PORT_ENV))
+        .map_err(|error| StoreError::Migration(error.to_string()))?;
+    let advertise_host = config.cluster.advertise_host.trim();
+    if client.is_none() && !advertise_host.is_empty() {
+        tracing::warn!(
+            advertise_host,
+            "cluster.advertise_host does not form an http(s) origin, so clients are not told \
+             about this node; correct it or set cluster.client_url"
+        );
+    }
+    Ok(super::membership::NodeHttpOrigins {
+        artwork: configured_artwork_url(config)?,
+        client,
+    })
+}
+
 #[cfg(feature = "hiqlite-store")]
 fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -5575,7 +5836,6 @@ fn require_real_directory(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(feature = "hiqlite-store")]
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -5934,13 +6194,9 @@ pub mod status {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use serde::{Deserialize, Serialize};
-
     pub use hiqlite::{
-        BoundedWalError, DbSnapshotHistogram, DbSnapshotLastOutcome, DbSnapshotMetricsSnapshot,
-        SnapshotTransportObservation, SnapshotTransportPhase, SnapshotTransportStatus,
-        WalRecoveryObservation, WalRuntimeState, WalStatusSnapshot,
-        DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
+        BoundedWalError, SnapshotTransportObservation, SnapshotTransportPhase,
+        SnapshotTransportStatus, WalRecoveryObservation, WalRuntimeState, WalStatusSnapshot,
     };
     use hiqlite::{
         Client, DbQuorumWatermark, LocalDbRaftMetrics, LocalDbRaftSnapshot, LocalDbSnapshotMetrics,
@@ -5988,52 +6244,12 @@ pub mod status {
     /// eligibility, never grant it.
     const QUORUM_CONFIRMATIONS: usize = 6;
 
-    /// The durable backend serving this daemon process.
-    #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum ReplicationBackend {
-        Sqlite,
-        Replicated,
-    }
-
-    /// The conclusion an operator should act on, not a raw Raft server state.
-    #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum ReplicationHealth {
-        /// SQLite has no replication peer and must not be labelled "synced".
-        SingleNode,
-        InSync,
-        Degraded,
-    }
-
-    /// Safe, user-visible watch-state replication status.
-    ///
-    /// It carries no node address, media path, account, token, or library data.
-    #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    pub struct ReplicationStatus {
-        pub backend: ReplicationBackend,
-        pub health: ReplicationHealth,
-        /// More than one voter is present. The membership roster belongs to M3.
-        pub clustered: bool,
-        /// Raft term/index of the last entry applied to this node.
-        pub last_applied_term: Option<u64>,
-        pub last_applied_index: Option<u64>,
-        /// Largest observed gap, or a conservative upper bound for a missing peer.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub behind_by: Option<u64>,
-        /// Unix seconds when this process last positively observed convergence.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub last_converged_at: Option<i64>,
-        /// Process-local applied-index baseline retained across degraded samples.
-        ///
-        /// This is classifier state, not part of the public JSON contract.
-        #[serde(skip)]
-        last_converged_index: Option<u64>,
-        /// Unix seconds when this projection was sampled.
-        pub checked_at: i64,
-        /// Plain-language interpretation for clients that do not speak Raft.
-        pub explanation: String,
-    }
+    pub use crate::cluster::replication_status::{
+        DbSnapshotHistogram, DbSnapshotLastOutcome, DbSnapshotMetricsSnapshot,
+        PassiveRaftMetricsView, PassiveRaftSample, QuorumWatermarkSample, ReplicationBackend,
+        ReplicationHealth, ReplicationStatus, StateMachineBytes,
+        DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
+    };
 
     /// Backend-neutral facts needed to classify one replicated-store sample.
     ///
@@ -6053,60 +6269,6 @@ pub mod status {
         /// Leader-known match index for every other voter. `None` means the leader
         /// has not observed that voter at any index yet. Followers have no map.
         pub peer_matched_indexes: Option<Vec<Option<u64>>>,
-    }
-
-    /// One coherent local Raft sample. `last_applied_index` is intentionally
-    /// not described as a commit index: OpenRaft's local watch does not prove a
-    /// quorum watermark on a follower.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct PassiveRaftSample {
-        pub node_id: u64,
-        pub current_term: u64,
-        pub leader_id: Option<u64>,
-        pub last_applied_index: Option<u64>,
-        pub leader_known: bool,
-        pub is_leader: bool,
-    }
-
-    /// Privacy-safe projection of the latest quorum-confirmed commit proof.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct QuorumWatermarkSample {
-        pub committed_index: u64,
-        pub apply_lag_entries: Option<u64>,
-    }
-
-    /// Fixed-cardinality sizes sampled from this process's local Hiqlite tree.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct StateMachineBytes {
-        pub db: u64,
-        pub wal: u64,
-        pub snapshots: u64,
-        pub logs: u64,
-    }
-
-    /// Store-free view consumed by the Prometheus handler.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct PassiveRaftMetricsView {
-        pub local_source: bool,
-        pub sample: Option<PassiveRaftSample>,
-        pub age_seconds: Option<u64>,
-        pub valid: bool,
-        pub errors: u64,
-        pub leader_changes: u64,
-        pub watermark_source: bool,
-        /// `true` only when this proof is bound to this process's local Raft
-        /// term, leader observation, epoch, and applied index. A remote
-        /// authority-only proof must never be used for a bounded replica read.
-        pub watermark_requires_local_binding: bool,
-        pub watermark: Option<QuorumWatermarkSample>,
-        pub watermark_age_millis: Option<u64>,
-        pub watermark_valid: bool,
-        /// The current watermark source implements this binary's bounded
-        /// local-read protocol. False keeps rolling upgrades on Authority.
-        pub watermark_local_reads_supported: bool,
-        pub watermark_errors: u64,
-        pub snapshot_metrics: Option<DbSnapshotMetricsSnapshot>,
-        pub state_machine_bytes: Option<StateMachineBytes>,
     }
 
     /// One quorum proof, captured while this node was eligible to serve on it.
@@ -7009,7 +7171,9 @@ pub mod status {
                             && watermark_local_read_protocol_version
                                 == hiqlite::DB_LOCAL_READ_PROTOCOL_VERSION,
                         watermark_errors,
-                        snapshot_metrics: self.snapshot_metrics.map(|metrics| metrics.snapshot()),
+                        snapshot_metrics: self
+                            .snapshot_metrics
+                            .map(|metrics| metrics.snapshot().into()),
                         state_machine_bytes: state_machine_bytes_present.then_some(
                             StateMachineBytes {
                                 db: state_machine_db_bytes,
@@ -7747,19 +7911,7 @@ pub mod status {
         pub async fn status(&self) -> ReplicationStatus {
             let checked_at = unix_seconds();
             if self.backend == ReplicationBackend::Sqlite {
-                return ReplicationStatus {
-                    backend: self.backend,
-                    health: ReplicationHealth::SingleNode,
-                    clustered: false,
-                    last_applied_term: None,
-                    last_applied_index: None,
-                    behind_by: None,
-                    last_converged_at: None,
-                    last_converged_index: None,
-                    checked_at,
-                    explanation: "Watch progress is stored only on this server; this SQLite node is not clustered."
-                        .to_owned(),
-                };
+                return ReplicationStatus::single_node(checked_at);
             }
 
             let read = self.reads.fetch_add(1, Ordering::Relaxed);
@@ -9695,7 +9847,7 @@ pub mod status {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn idle_observer_republishes_and_stops_on_cancellation() {
             let (_sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9729,7 +9881,7 @@ pub mod status {
                 .expect("observer task");
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watch_change_publishes_without_waiting_for_the_fallback_tick() {
             let (sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9749,7 +9901,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while snapshots.load(Ordering::Relaxed) < 1 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9760,7 +9912,7 @@ pub mod status {
                 .expect("publish watch change");
             tokio::time::timeout(Duration::from_millis(100), async {
                 while snapshots.load(Ordering::Relaxed) < 2 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9775,7 +9927,7 @@ pub mod status {
                 .expect("observer task");
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn closed_watch_records_one_error_and_exits_without_spinning() {
             let (sender, receiver) =
                 tokio::sync::watch::channel(local_sample(7, Some(42), Some(1)));
@@ -9790,14 +9942,17 @@ pub mod status {
                 std::future::pending(),
                 Duration::from_millis(1),
             ));
-            tokio::time::timeout(Duration::from_millis(100), task)
-                .await
-                .expect("closed watch must not spin")
-                .expect("observer task");
+            // Counted in scheduler turns: a loop that spins keeps the runtime
+            // busy, so a paused clock would never reach a timeout.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(task.is_finished(), "closed watch must not spin");
+            task.await.expect("observer task");
             assert_eq!(metrics.snapshot().errors, 1);
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watermark_sampler_cancellation_publishes_neither_value_nor_error() {
             let metrics = PassiveRaftMetrics::new(true);
             assert!(metrics.publish(&local_sample(7, Some(42), Some(1))));
@@ -9819,7 +9974,7 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while calls.load(Ordering::Relaxed) == 0 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
@@ -9832,6 +9987,8 @@ pub mod status {
             let view = metrics.snapshot();
             assert_eq!(view.watermark, None);
             assert_eq!(view.watermark_errors, 0);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.quorum_attempt().latest_outcome, Some("cancelled"));
         }
 
         #[tokio::test(start_paused = true)]
@@ -9901,7 +10058,7 @@ pub mod status {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn watermark_sampler_timeout_keeps_the_source_absent() {
             let metrics = PassiveRaftMetrics::new(true);
             assert!(metrics.publish(&local_sample(7, Some(42), Some(1))));
@@ -9922,13 +10079,16 @@ pub mod status {
             ));
             tokio::time::timeout(Duration::from_millis(100), async {
                 while metrics.snapshot().watermark_errors == 0 {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             })
             .await
             .expect("sampler timeout recorded");
             cancel.send(()).expect("cancel sampler");
-            task.await.expect("sampler task");
+            tokio::time::timeout(Duration::from_millis(100), task)
+                .await
+                .expect("sampler cancellation timeout")
+                .expect("sampler task");
             let view = metrics.snapshot();
             assert_eq!(view.watermark, None);
             assert!(view.watermark_errors >= 1);

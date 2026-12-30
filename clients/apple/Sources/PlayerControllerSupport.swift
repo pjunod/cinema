@@ -648,6 +648,51 @@ func autoDownsideCostBps(_ candidate: QualityCandidate, sample: PlayerController
     }
 }
 
+/// The Auto candidates a playback may still choose and name.
+///
+/// A compatibility transcode exists because this device refused the source's
+/// own bytes, and it lasts for the rest of the playback. `original` and `remux`
+/// rows deliver exactly those bytes, so from then on they are not candidates:
+/// Auto must not move back to one, and no create may name one. The server
+/// refuses a create whose transcode carrier names a copy-route identity
+/// (`candidate_copy_no_longer_compatible`), which would end the rescue the
+/// device needed.
+func autoCandidatesFor(_ candidates: [QualityCandidate], compatibilityTranscode: Bool) -> [QualityCandidate] {
+    compatibilityTranscode ? candidates.filter { $0.route == "encode" } : candidates
+}
+
+/// `quality` as a create or control exchange may carry it. An Auto identity
+/// that `candidates` no longer holds (see `autoCandidatesFor`) describes a
+/// route this playback gave up, so it is sent as plain Auto and the server
+/// picks among the routes the request can execute.
+func executableQuality(_ quality: QualitySelection, candidates: [QualityCandidate]?,
+                       compatibilityTranscode: Bool) -> QualitySelection {
+    guard compatibilityTranscode, case .autoCandidate(_, let id) = quality,
+          !(candidates ?? []).contains(where: { $0.id == id && $0.route == "encode" }) else { return quality }
+    return .auto
+}
+
+/// The standing Auto candidate, if the playback may still name it. A
+/// compatibility transcode withdraws one that is not an encoded route.
+func standingAutoCandidate(_ desired: QualityCandidate?, compatibilityTranscode: Bool) -> QualityCandidate? {
+    desired.flatMap { autoCandidatesFor([$0], compatibilityTranscode: compatibilityTranscode).first }
+}
+
+/// The quality every create and control exchange carries: the viewer's own
+/// choice first, then Auto, named by candidate only where the route protocol
+/// names candidates. No selection leaves the player naming a route the
+/// playback gave up, wherever its identity came from.
+func sessionQualitySelection(retained: QualitySelection?, selectedHeight: Int?, original: Bool,
+                             namesCandidates: Bool, desired: QualityCandidate?, installedId: String?,
+                             catalog: [QualityCandidate]?, compatibilityTranscode: Bool) -> QualitySelection {
+    let candidates = catalog.map { autoCandidatesFor($0, compatibilityTranscode: compatibilityTranscode) }
+    let chosen = retained ?? selectedHeight.map { .manual(height: $0) } ?? (original ? .original :
+        (namesCandidates ? autoControlQualitySelection(
+            desired: standingAutoCandidate(desired, compatibilityTranscode: compatibilityTranscode),
+            installedId: installedId, candidates: candidates) : .auto))
+    return executableQuality(chosen, candidates: candidates, compatibilityTranscode: compatibilityTranscode)
+}
+
 /// A settled or abandoned proposal leaves the installed Auto route in force.
 /// Sending unnamed Auto here asks the server to plan again from the source.
 func autoControlQualitySelection(desired: QualityCandidate?, installedId: String?,
@@ -666,9 +711,28 @@ func autoControlQualitySelection(desired: QualityCandidate?, installedId: String
 
 /// Reject a superseded named Auto recipe before it allocates another player.
 /// An unnamed bootstrap and manual/compound transitions keep their own rules.
-func autoPreparedCandidateMatches(selection: QualitySelection, effective: EffectiveSelection) -> Bool {
+func autoPreparedCandidateMatches(selection: QualitySelection, effective: EffectiveSelection,
+                                  processedTransition: ProcessedCandidateTransition? = nil,
+                                  installedCandidateId: String? = nil) -> Bool {
     guard case .autoCandidate(_, let expected) = selection else { return true }
-    return effective.qualityAuto && effective.candidateId == expected
+    guard effective.qualityAuto else { return false }
+    guard let transition = processedTransition else { return effective.candidateId == expected }
+    let successor = transition.successorCandidate
+    return transition.predecessorCandidateId == expected && installedCandidateId == expected
+        && successor.id != expected && successor.id == effective.candidateId
+        && successor.hasValidIdentity && successor.decoderCompatible && successor.processedHdr10 == true
+        && effective.isServerSelected && effective.dynamicRange == "dolby_vision"
+        && (effective.height == successor.height || effective.height == successor.targetHeight)
+}
+
+/// Keep a newer Auto request. After this exact transition is proved, the
+/// predecessor's formerly selected recipe must no longer drive the next ask.
+func committedProcessedAutoSelection(_ transition: ProcessedCandidateTransition,
+                                     catalog: [QualityCandidate], desired: QualityCandidate?)
+    -> (catalog: [QualityCandidate], desired: QualityCandidate?) {
+    let successor = transition.successorCandidate
+    return (catalog.filter { $0.id != successor.id } + [successor],
+            desired?.id == transition.predecessorCandidateId ? nil : desired)
 }
 
 /// The pressure half of an Auto evaluation, decided from evidence alone so a
@@ -766,6 +830,125 @@ func autoStallRecoveryVerdict(current: QualityCandidate, candidates: [QualityCan
     let next = autoRecoveryCandidate(candidates, current: current, rejected: rejected,
                                      linkCeiling: severe || mild ? link : nil, currentCost: downsideCost)
     return AutoStallRecoveryVerdict(severe: severe, mild: mild, producer: producerPressure, next: next)
+}
+
+/// A step-down Auto needed and the prepared path could not deliver: the server
+/// refused the stage, no offer came, or the staged successor failed. The
+/// incumbent still costs more than the link or the producer carries, so the
+/// need outlives the attempt. It belongs to the exact stream that asked, and
+/// outlives a pause or a seek inside it: neither changes what the link must
+/// carry, and the refused rung stays blocked for prepared asks through both.
+struct AutoRefusedStepDown: Equatable {
+    let session: String
+    let attachment: ObjectIdentifier
+    let incumbentCandidate: String
+    let candidate: QualityCandidate
+    /// `.link` or `.encode`: which evidence can say the need is over.
+    let cause: AutoRecoveryCause
+    let severe: Bool
+    let askedAtMs: Int
+    /// The viewer action it was asked under. Not identity: it only says
+    /// whether low runway since then is the link's doing or a seek's.
+    let viewerEpoch: Int
+
+    /// As long as the refused candidate stays blocked from another ask.
+    static let validityMs = 300_000
+
+    /// Evidence, not a fence: no continuation is admitted or refused on it.
+    func viewerActed(since current: Int) -> Bool { viewerEpoch != current }
+
+    func isCurrent(session: String?, attachment: ObjectIdentifier?, candidate: String?, nowMs: Int) -> Bool {
+        self.session == session && self.attachment == attachment && incumbentCandidate == candidate &&
+            nowMs >= askedAtMs && nowMs - askedAtMs <= Self.validityMs
+    }
+}
+
+/// The step-down in flight and the one that could not be prepared. Only a
+/// forced step-down enters, and only the attempt it belongs to may keep it, so
+/// a voluntary upgrade that fails can never reopen on an older attempt's need.
+struct AutoStepDownLedger {
+    private(set) var ask: AutoRefusedStepDown?
+    private(set) var refused: AutoRefusedStepDown?
+
+    /// Every prepared Auto ask replaces the last; `nil` for a voluntary one.
+    mutating func began(_ ask: AutoRefusedStepDown?) { self.ask = ask }
+
+    /// The attempt ended for a reason that is not a refusal.
+    mutating func withdrew(_ ended: AutoRefusedStepDown?) {
+        if ask == ended { ask = nil }
+    }
+
+    /// The attempt ended without a successor. A successor that already reached
+    /// the screen is not kept: its own fallback reopens, and a rung that failed
+    /// on screen is not one to reopen into. The first refusal named the rung
+    /// the link carries; later asks go lower only because that one is blocked,
+    /// so they do not replace it while it is still current.
+    mutating func failed(voluntary: Bool, exposed: Bool,
+                         isCurrent: (AutoRefusedStepDown) -> Bool) -> AutoRefusedStepDown? {
+        let ended = ask
+        ask = nil
+        if refused.map(isCurrent) != true { refused = nil }
+        guard let ended, !voluntary, !exposed, isCurrent(ended) else { return nil }
+        if refused == nil { refused = ended }
+        return ended
+    }
+
+    mutating func settled() { refused = nil }
+
+    /// The viewer chose a quality: whatever Auto owed before is void.
+    mutating func reset() { ask = nil; refused = nil }
+}
+
+/// What makes a forced step-down worth an interruption: a link below the
+/// incumbent's own cost, or a producer that cannot keep up. The headroom
+/// margin above that cost is reason to ask for a prepared switch, but the
+/// buffer still fills there, so it is no reason to stop the picture.
+func autoStepDownFallbackCause(_ verdict: AutoLinkPressureVerdict, producerPressure: Bool) -> AutoRecoveryCause? {
+    guard verdict.pressure else { return nil }
+    if let link = verdict.link, let cost = verdict.downsideCost, link < cost { return .link }
+    return producerPressure ? .encode : nil
+}
+
+enum AutoRefusedStepDownAction: Equatable {
+    /// The need stands, but the buffer still leaves room for a prepared switch
+    /// or for the link to recover.
+    case keepPlaying
+    /// Newer evidence says the incumbent fits after all.
+    case recovered
+    case reopen(QualityCandidate)
+}
+
+/// What Auto does about a step-down it could not prepare. A reopen interrupts
+/// the picture whenever it runs, so it waits until the buffer is below the ten
+/// seconds every Auto handoff needs; past that point the alternative is the
+/// stall itself, followed by a reopen of the delivery that caused it. Silence
+/// is not recovery: link evidence expires while a large body is still
+/// arriving, so only a fresh body that fits the incumbent's cost ends the need.
+/// After a viewer action the buffer is low because it was emptied, not because
+/// the link drained it, and a full buffer before it hid any recovery: then only
+/// a fresh deficit, or a stall, is worth the interruption.
+func autoRefusedStepDownAction(_ refused: AutoRefusedStepDown, current: QualityCandidate,
+                               candidates: [QualityCandidate], verdict: AutoLinkPressureVerdict?,
+                               producerPressure: Bool, runwaySeconds: Double?, playbackRate: Double,
+                               rejected: Set<String>, switchBudgetOpen: Bool,
+                               needsFreshLink: Bool = false) -> AutoRefusedStepDownAction {
+    let link = refused.cause == .link ? verdict?.link : nil
+    if let link, let cost = verdict?.downsideCost, link >= cost { return .recovered }
+    guard refused.cause == .link || producerPressure else { return .keepPlaying }
+    if refused.cause == .link, needsFreshLink, link == nil { return .keepPlaying }
+    guard refused.severe || verdict?.severe == true || switchBudgetOpen else { return .keepPlaying }
+    guard let runwaySeconds, runwaySeconds.isFinite, playbackRate.isFinite,
+          runwaySeconds < 10 * max(1, playbackRate) else { return .keepPlaying }
+    // A fresh measurement picks the rung again; the block a refusal left only
+    // stops another prepared ask, never this.
+    if let link, let next = autoRecoveryCandidate(candidates, current: current, rejected: rejected,
+                                                  linkCeiling: link, currentCost: verdict?.downsideCost) {
+        return .reopen(next)
+    }
+    guard !rejected.contains(refused.candidate.id),
+          let standing = candidates.first(where: { $0.id == refused.candidate.id && $0.hasValidIdentity })
+    else { return .keepPlaying }
+    return .reopen(standing)
 }
 
 /// A fragment cadence proof is valid only inside the inspected interval.
@@ -1188,6 +1371,31 @@ enum PlaybackFirstOutputEvidence {
         case .audioProgress: return "audio-progress"
         case .videoFrameReady: return "video-frame-ready"
         }
+    }
+}
+
+/// Whether this attachment has presented anything yet: the one fact the
+/// Starting phase is decided from (design §2.1). Unlike the TTFF metric,
+/// which a failure resets and a pending seek defers, it only ever becomes
+/// true, and only a new attachment starts it over.
+struct PlaybackFirstOutputFact: Equatable {
+    private(set) var presented = false
+    private var advancedMs = 0
+    private var lastPlayingPositionMs: Int?
+
+    /// `localFrameExpected`: a video source drawn on this device, where only
+    /// a ready frame counts. Otherwise (audio only, or a picture on AirPlay)
+    /// the film clock advancing while playing is the evidence.
+    mutating func observe(positionMs: Int, playing: Bool, frameReady: Bool, localFrameExpected: Bool) {
+        guard !presented else { return }
+        if frameReady && localFrameExpected { presented = true; return }
+        guard !localFrameExpected, playing else { lastPlayingPositionMs = nil; return }
+        // A jump (a seek) is not progress; only small forward steps add up.
+        if let last = lastPlayingPositionMs, positionMs > last, positionMs - last <= 2_000 {
+            advancedMs += positionMs - last
+            if advancedMs >= 250 { presented = true }
+        }
+        lastPlayingPositionMs = positionMs
     }
 }
 
@@ -1734,6 +1942,50 @@ enum PlayerOpenIntent: Equatable {
     /// viewer action it inherits the resume attempt's absolute deadline.
     case resumeRepair
     case stallReopen(StallReopenTicket)
+    /// The audio route's canonical claim no longer matches the installed
+    /// session's (`AudioRouteReopenState`). Not a failure: it spends no stall
+    /// budget and a refusal leaves the incumbent playing.
+    case routeReopen(RouteReopenTicket)
+
+    var isRouteReopen: Bool {
+        if case .routeReopen = self { return true }
+        return false
+    }
+}
+
+/// One title's chance to move from SDR to HDR after its display gains HDR.
+struct DisplayHDRUpgradeState: Equatable {
+    struct Request: Equatable {
+        let selection: PrePlaySelection
+        let quality: PlaybackQuality
+    }
+    struct Answer: Equatable {
+        let request: Request
+        let claim: DisplayHDRSource.Claim
+    }
+    /// Bounds a display or a server that never settles on one answer.
+    static let askLimit = 6
+    /// A replacement was started. There is one per title, whatever became of it.
+    var attempted = false
+    var asks = 0
+    /// What the server last answered with SDR. The same choices are worth
+    /// asking again once the display claims more, such as Dolby Vision.
+    var answered: Answer?
+
+    func mayAsk(_ request: Request, claim: DisplayHDRSource.Claim) -> Bool {
+        asks < Self.askLimit && answered != Answer(request: request, claim: claim)
+    }
+}
+
+/// Where the player reads the display's HDR answer, so a test can change it.
+struct DisplayHDRSource {
+    struct Claim: Equatable {
+        let hdr: Bool
+        let dolbyVision: Bool
+    }
+    var claim: @MainActor () -> Claim = { Caps.displayHDRClaim }
+    var enabled = Caps.isTVOS
+    var quiet: Duration = .milliseconds(AudioRouteReopenState.quietMs)
 }
 
 /// The bound half of a same-session stall reopen: the exact predecessor the
@@ -2625,6 +2877,14 @@ struct PlaybackRecoveryMonitor: Equatable {
 struct SubtitleRenditionOption: Equatable {
     var languageTag: String?
     var displayName: String
+    var authoredTitles: [String] = []
+
+    // AVFoundation can localize displayName and omit the identifying suffix.
+    // An ambiguous authored name cannot prove a saved track's identity.
+    var renditionName: String? {
+        if authoredTitles.isEmpty { return displayName }
+        return authoredTitles.count == 1 ? authoredTitles.first : nil
+    }
 }
 
 /// What one subtitle selection costs: media selection inside the current item,

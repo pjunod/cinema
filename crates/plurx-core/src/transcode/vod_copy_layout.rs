@@ -6,6 +6,14 @@ pub enum VodCopyLayout {
     Muxed,
     PendingEncodedV1,
     EncodedMuxed,
+    /// Project the parent's video only. The audio identity refers to a
+    /// separately indexed and verified source rendition on the video grid.
+    EncodedCompanionV1 {
+        producer_id: String,
+        video_rendition_id: String,
+        video_init_id: String,
+        soundtrack: VodSoundtrackIdentity,
+    },
     EncodedSplitV1 {
         /// The admitted producer continues to own the encoded window.
         producer_id: String,
@@ -49,13 +57,19 @@ impl VodCopyLayout {
     }
 
     pub fn split(&self) -> bool {
-        matches!(self, Self::SplitV1 { .. } | Self::EncodedSplitV1 { .. })
+        matches!(
+            self,
+            Self::SplitV1 { .. } | Self::EncodedSplitV1 { .. } | Self::EncodedCompanionV1 { .. }
+        )
     }
 
     pub fn encoded(&self) -> bool {
         matches!(
             self,
-            Self::PendingEncodedV1 | Self::EncodedMuxed | Self::EncodedSplitV1 { .. }
+            Self::PendingEncodedV1
+                | Self::EncodedMuxed
+                | Self::EncodedSplitV1 { .. }
+                | Self::EncodedCompanionV1 { .. }
         )
     }
 
@@ -70,7 +84,18 @@ impl VodCopyLayout {
                     .bytes()
                     .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
         };
-        if let Self::EncodedSplitV1 {
+        if let Self::EncodedCompanionV1 { soundtrack, .. } = self {
+            if !soundtrack.source_copy {
+                return false;
+            }
+        }
+        if let Self::EncodedCompanionV1 {
+            producer_id,
+            video_rendition_id,
+            video_init_id,
+            soundtrack,
+        }
+        | Self::EncodedSplitV1 {
             producer_id,
             video_rendition_id,
             video_init_id,

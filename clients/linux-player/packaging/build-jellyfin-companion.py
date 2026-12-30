@@ -14,7 +14,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 NAME = "plurx-cinema-jellyfin-runtime"
-VERSION = "8.1.3-1+plurx3"
+VERSION = "8.1.3-1+plurx4"
 TESTED_MPV_VERSION = "0.42.0-0ubuntu0+rogdv5.10+apt1"
 SOURCE_SHA256 = "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140"
 MAT_SHA256 = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
@@ -61,6 +61,16 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
     if (source["archive_sha256"] != SOURCE_SHA256 or source["mat_eof_patch_sha256"] != MAT_SHA256
             or source["hls_seek_patch_sha256"] != HLS_SEEK_SHA256):
         raise ValueError("the package must use the pinned Jellyfin MAT and HLS seek source")
+    split_patches = lock["dovi_split_patch_sha256"]
+    expected_split_patches = {
+        "0004-backport-dovi-split-bitstream-filter.patch",
+        "0005-check-length-of-split-NAL-units.patch",
+        "0006-use-upstream-HEVC-configuration-packet-side-data.patch",
+    }
+    if set(split_patches) != expected_split_patches or source.get("dovi_split_patch_sha256") != split_patches:
+        raise ValueError("the package must use the reviewed Dolby Vision Profile 7 splitter source")
+    if "CONFIG_DOVI_SPLIT_BSF=yes" not in (provenance / "config.mak").read_text().splitlines():
+        raise ValueError("the audited Jellyfin build did not enable the Dolby Vision splitter")
     if set(lock["elf_sha256"]) != set(MEDIA + ABI_LEAVES):
         raise ValueError("the reviewed companion lock has the wrong library inventory")
     parser_manifest = provenance / "sealed-parser/manifest.json"
@@ -83,8 +93,12 @@ def build(package, leaves, source_offer, source_archive, output, epoch):
     recipe["sealed-parser/prepare-linux-dolby-ffmpeg"] = prepared["preparer_sha256"]
     patches = parser_manifest.parent / "source-offer"
     for name in ("0001-require-current-dolby-state.patch", "0002-preserve-pending-truehd-mat.patch",
-                 "0003-anchor-hls-seeks-to-first-output-packet.patch"):
+                 "0003-anchor-hls-seeks-to-first-output-packet.patch", *split_patches):
         recipe[f"sealed-parser/linux-video-ffmpeg-patches/{name}"] = sha(patches / name)
+    for name, digest in split_patches.items():
+        recipe[f"source-offer/{name}"] = digest
+        if recipe[f"sealed-parser/linux-video-ffmpeg-patches/{name}"] != digest:
+            raise ValueError(f"the sealed parser patch differs from the reviewed producer: {name}")
     with tarfile.open(source_archive, "r|gz") as bundle:
         for member in bundle:
             if member.name in recipe:

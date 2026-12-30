@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 
+const NOT_LISTENING: &str =
+    "the daemon is running but its control socket is not open; it is starting or shutting down, so wait and retry";
+
 pub struct BoundDaemon {
     stream: UnixStream,
     peer: KernelProcess,
@@ -23,7 +26,13 @@ pub struct BoundDaemon {
 }
 impl BoundDaemon {
     pub fn connect(i: &InstallationV1) -> Result<Self> {
-        let before = supervisor::observe(i)?;
+        Self::connect_observed(i, supervisor::observe(i)?)
+    }
+    /// Bind the daemon that `before`, the caller's own fresh observation, names.
+    pub(crate) fn connect_observed(
+        i: &InstallationV1,
+        before: supervisor::Observation,
+    ) -> Result<Self> {
         let expected = before.process.ok_or_else(|| {
             Error::new(
                 ErrorCode::IdentityMismatch,
@@ -37,7 +46,13 @@ impl BoundDaemon {
             .ok_or_else(|| Error::new(ErrorCode::InvalidInstallation, "socket parent"))?;
         // Ancestor protection is independent of the record. No desktop-writable Linux socket parent.
         crate::secure_fs::open_dir(parent, i.service_uid)?;
-        let m = std::fs::symlink_metadata(&i.paths.socket)?;
+        let m = std::fs::symlink_metadata(&i.paths.socket).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Error::new(ErrorCode::Unavailable, NOT_LISTENING)
+            } else {
+                e.into()
+            }
+        })?;
         if !m.file_type().is_socket()
             || m.uid() != i.service_uid
             || (cfg!(target_os = "macos") && m.mode() & 0o077 != 0)
@@ -47,7 +62,14 @@ impl BoundDaemon {
                 "socket ownership/type/permissions mismatch",
             ));
         }
-        let stream = UnixStream::connect(&i.paths.socket)?;
+        // A crashed daemon leaves its socket file behind until the next bind.
+        let stream = UnixStream::connect(&i.paths.socket).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                Error::new(ErrorCode::Unavailable, NOT_LISTENING)
+            } else {
+                e.into()
+            }
+        })?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let peer = process::socket_peer(&stream)?;
@@ -150,16 +172,16 @@ impl BoundDaemon {
         }
         Ok(p)
     }
-    pub fn commit(&mut self, p: ShutdownPreparedV1) -> Result<ShutdownCommittedV1> {
+    pub fn commit(&mut self, p: &ShutdownPreparedV1) -> Result<ShutdownCommittedV1> {
         self.revalidate()?;
         self.stream
             .set_read_timeout(Some(Duration::from_secs(75)))?;
         let request = ShutdownCommitRequestV1 {
             schema_version: 1,
-            operation_id: p.operation_id,
-            process_nonce: p.process_nonce,
-            generation: p.generation,
-            owner_capability: p.owner_capability,
+            operation_id: p.operation_id.clone(),
+            process_nonce: p.process_nonce.clone(),
+            generation: p.generation.clone(),
+            owner_capability: p.owner_capability.clone(),
         };
         let committed: ShutdownCommittedV1 = self.post(COMMIT_PATH, &request)?;
         if committed.schema_version != 1

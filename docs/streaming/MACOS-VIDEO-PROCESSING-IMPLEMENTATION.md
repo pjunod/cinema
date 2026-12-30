@@ -164,7 +164,7 @@ unjustified alternative. The status ledger records that outcome explicitly.
 | [encoder.rs](../../crates/plurx-core/src/transcode/encoder.rs): `encode_args_for`, `video_codec_for` | Preserve rate control and H.264 output initially; Main10 is E4 |
 | [vod.rs](../../crates/plurx-core/src/transcode/vod.rs) | Carry the same plan into independently produced VOD segments |
 | [recipe.rs](../../crates/plurx-core/src/transcode/recipe.rs): `Recipe::hash`, `PipelineDigest` | Bind effective processing identity, preserving unaffected hashes |
-| [pipeprobe.rs](../../crates/plurxd/src/pipeprobe.rs) | Existing HDR10 probe; add a distinct Mac compatibility report without inheriting speed gating |
+| [pipeprobe.rs](../../crates/plurxd-media/src/pipeprobe.rs) | Existing HDR10 probe; add a distinct Mac compatibility report without inheriting speed gating |
 | [ffmpeg.rs](../../crates/plurxd/src/ffmpeg.rs) | Executable resolution/attestation and bounded child lifecycle |
 | [main.rs](../../crates/plurxd/src/main.rs) | Startup wiring and retained capability snapshot |
 | [manager plan](../../crates/plurxd/src/transcode/manager/plan.rs) | Per-session choice and effective recipe |
@@ -173,7 +173,7 @@ unjustified alternative. The status ledger records that outcome explicitly.
 | [system.rs](../../crates/plurxd/src/http/system.rs), [developer.rs](../../crates/plurxd/src/http/developer.rs) | Saved preference round trip and advisory readiness |
 | [Developer UI](../../crates/plurxd/src/web/pages/settings-developer.js) | Switch, actual state and graduation line |
 | [media_pool.rs](../../crates/plurxd/src/media_pool.rs) | Worker-specific compatible offers and mixed-version behavior |
-| [live_tv.rs](../../crates/plurxd/src/live_tv.rs), [live_tv_delivery.rs](../../crates/plurxd/src/live_tv_delivery.rs) | Separate live graph, cadence/bitrate and caption contracts |
+| [live_tv.rs](../../crates/plurxd/src/live_tv.rs), [live_tv_delivery.rs](../../crates/plurxd-base/src/live_tv_delivery.rs) | Separate live graph, cadence/bitrate and caption contracts |
 
 Read the [web file map](../clients/WEB-SHELL-LAYOUT.md) before UI work. Use
 existing scripts where possible; a new web file also needs its asset table,

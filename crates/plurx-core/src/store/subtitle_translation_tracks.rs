@@ -21,7 +21,12 @@ pub(super) const RENDER_VTT: &str = r#"('WEBVTT'||char(10,10)||COALESCE((
  )
 ),''))"#;
 
-const COMPLETED: &str = r#"WITH completed AS MATERIALIZED (
+// A provisional asset becomes a stored track only once promotion records its
+// complete digest; the promotion itself is one of the completing events. No
+// asset becomes one while it carries a core published under an unconfirmed
+// binding; the re-proof that confirms the last such binding completes it.
+const COMPLETED: &str = concat!(
+    r#"WITH completed AS MATERIALIZED (
  SELECT a.id,a.file_id,a.audio_index,a.profile_id,a.profile_json,
    CASE WHEN json_extract(a.profile_json,'$.task')='transcribe' THEN a.spoken_language ELSE 'en' END AS language,
    f.size,f.mtime,
@@ -32,8 +37,13 @@ const COMPLETED: &str = r#"WITH completed AS MATERIALIZED (
  JOIN files f ON f.id=a.file_id AND f.size=json_extract(a.source_json,'$.source_size')
     AND f.mtime=json_extract(a.source_json,'$.source_mtime') AND f.probe_json IS NOT NULL
  WHERE a.id=json_extract($1,'$.recipe.asset_id') AND op.state='complete' AND op.stopped=0
- AND op.operation_epoch=json_extract($1,'$.recipe.operation_epoch') AND a.retired_at_ms IS NULL
+ AND a.retired_at_ms IS NULL
+ AND (a.source_proof_kind='sha256' OR a.promoted_sha256 IS NOT NULL)
+ AND "#,
+    crate::store::subtitle_translation_publication::no_unproved_cores!(),
+    r#"
  AND (
+   (op.operation_epoch=json_extract($1,'$.recipe.operation_epoch') AND (
    EXISTS(SELECT 1 FROM subtitle_translation_segments s WHERE s.asset_id=a.id
      AND s.core_index=json_extract($1,'$.recipe.core_index') AND s.publication_id=json_extract($1,'$.publication_id'))
    OR (json_extract($1,'$.source.kind')='subtitle_translation_prepare'
@@ -42,9 +52,12 @@ const COMPLETED: &str = r#"WITH completed AS MATERIALIZED (
        AND j.state='succeeded' AND j.result_ref=a.id AND j.fence=json_extract($1,'$.token.fence')
        AND attempt.claim_id=json_extract($1,'$.token.claim_id')
        AND attempt.owner_node_id=json_extract($1,'$.token.node_id')
-       AND attempt.owner_boot_id=json_extract($1,'$.token.boot_id')))
+       AND attempt.owner_boot_id=json_extract($1,'$.token.boot_id')))))
+   OR (json_extract($1,'$.kind') IN ('promotion','confirmation')
+     AND CASE a.source_proof_kind WHEN 'sha256' THEN a.source_sha256 ELSE a.promoted_sha256 END=json_extract($1,'$.sha256'))
  )
-)"#;
+)"#
+);
 
 const TRACK_PRESENT: &str = r#"EXISTS(SELECT 1 FROM json_each(file.downloaded_subtitles) existing
  WHERE json_extract(existing.value,'$.transcription.artifact_key')=a.id

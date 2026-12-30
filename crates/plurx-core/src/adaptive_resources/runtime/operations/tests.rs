@@ -113,7 +113,7 @@ fn prepare(
 #[cfg(unix)]
 #[tokio::test]
 async fn dropped_prepare_selection_retains_whole_charge_then_durable_cancel_refunds_once() {
-    let root = tempfile::tempdir().expect("durable TMPDIR");
+    let root = crate::test_tempdir().expect("durable TMPDIR");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan(), plan()], deadline()).expect("queued together");
     assert_eq!(
@@ -163,7 +163,7 @@ async fn dropped_prepare_selection_retains_whole_charge_then_durable_cancel_refu
 #[cfg(unix)]
 #[tokio::test]
 async fn late_prepare_commit_rechecks_epoch_and_cancels_without_returning_launch_owner() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan(), plan()], deadline()).expect("prepare accepted");
     runtime
@@ -209,7 +209,7 @@ async fn late_prepare_commit_rechecks_epoch_and_cancels_without_returning_launch
 #[cfg(unix)]
 #[tokio::test]
 async fn drain_after_prepare_acceptance_cancels_all_members_and_refuses_new_families() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).expect("accepted");
     runtime.begin_drain().expect("draining");
@@ -232,7 +232,7 @@ async fn drain_after_prepare_acceptance_cancels_all_members_and_refuses_new_fami
 #[cfg(unix)]
 #[tokio::test]
 async fn definite_prepare_rejection_refunds_but_keeps_exact_diagnostic_until_acknowledged() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     let owner = prepare(
         &runtime,
@@ -254,10 +254,59 @@ async fn definite_prepare_rejection_refunds_but_keeps_exact_diagnostic_until_ack
     runtime.drain().expect("drain");
 }
 
+/// The journal refuses every prepare behind an uncertain one, whichever
+/// producer it belongs to and whether or not its caller ever comes back.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_resolves_an_uncertain_prepare_nobody_is_waiting_for() {
+    let root = crate::test_tempdir().expect("fixture");
+    let runtime = runtime(root.path());
+    runtime
+        .journal
+        .fail_next_commit_for_test(crate::resource_custody::CommitFault::LostAcknowledgement);
+    // No caller ever polls this one: its result is still in the receiver.
+    drop(prepare(&runtime, vec![plan()], deadline()).expect("queued"));
+    let charged = runtime.accounting().expect("charged").used;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while runtime.journal.uncertain_prepares().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the journal records the uncertain commit");
+    runtime.maintain_planning_cleanup(deadline()).await;
+    assert!(runtime.journal.uncertain_prepares().is_empty());
+    assert_eq!(
+        runtime.accounting().expect("still owned").used,
+        charged,
+        "resolving the outcome is not a refund and not a second charge"
+    );
+
+    let retained = runtime
+        .retained_preparations()
+        .expect("same owner book")
+        .pop()
+        .expect("retained owner");
+    runtime
+        .resolve_preparation(&retained, deadline())
+        .await
+        .expect("the original commit is acknowledged");
+    runtime
+        .cancel_preparation(&retained, deadline())
+        .await
+        .expect("durable cancel");
+    assert_eq!(runtime.accounting().expect("refunded once").held, 0);
+    runtime
+        .forget_preparation(retained)
+        .await
+        .expect("forget settled bundle");
+    runtime.drain().expect("drain");
+}
+
 #[cfg(unix)]
 #[test]
 fn expired_enqueue_never_leaves_a_durable_charge_or_owned_queue_command() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     assert!(prepare(&runtime, vec![plan()], Instant::now()).is_err());
     assert_eq!(runtime.accounting().expect("no accepted command").held, 0);
@@ -271,7 +320,7 @@ fn expired_enqueue_never_leaves_a_durable_charge_or_owned_queue_command() {
 #[cfg(unix)]
 #[tokio::test]
 async fn durable_graph_drop_and_public_cleanup_cannot_bypass_journal_settlement() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).expect("accepted");
     runtime
@@ -321,7 +370,7 @@ async fn durable_graph_drop_and_public_cleanup_cannot_bypass_journal_settlement(
 #[cfg(unix)]
 #[tokio::test]
 async fn proof_is_retained_synchronously_on_queue_rejection_and_busy_owner_returns_original() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).expect("accepted");
     runtime
@@ -372,7 +421,7 @@ async fn proof_is_retained_synchronously_on_queue_rejection_and_busy_owner_retur
 #[cfg(unix)]
 #[tokio::test]
 async fn retained_successor_pins_prevent_original_refund_until_candidate_is_retired() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     let original = prepare(&runtime, vec![plan(), plan()], deadline()).expect("original family");
     runtime
@@ -481,7 +530,7 @@ async fn retained_successor_pins_prevent_original_refund_until_candidate_is_reti
 #[tokio::test]
 async fn corrected_definite_settlement_retains_original_proof_and_refunds_after_exact_commit_only()
 {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     let owner = prepare(&runtime, vec![plan()], deadline()).expect("accepted");
     runtime
@@ -554,7 +603,7 @@ async fn corrected_definite_settlement_retains_original_proof_and_refunds_after_
 #[cfg(unix)]
 #[tokio::test]
 async fn ambiguous_launcher_error_keeps_armed_member_and_charge_and_cannot_reinvoke_slot() {
-    let root = tempfile::tempdir().expect("fixture");
+    let root = crate::test_tempdir().expect("fixture");
     let runtime = runtime(root.path());
     let plan = plan();
     let member = plan.members[0].member_id;

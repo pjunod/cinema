@@ -464,7 +464,7 @@ class DecoderSelectionInventoryTests(unittest.TestCase):
                 self.assertTrue(surface["obligation"])
 
     def test_every_shipping_hls_builder_is_in_the_m0_inventory(self) -> None:
-        transcode = module_source("crates/plurxd/src/transcode.rs")
+        transcode = module_source("crates/plurxd-media-core/src/transcode.rs")
         self.assertEqual(
             transcode.count("transcode::hls_args("),
             5,
@@ -479,7 +479,7 @@ class DecoderSelectionInventoryTests(unittest.TestCase):
         # The shipping region ends where the first test module begins. A
         # `#[cfg(test)]` field or seam inside a production item is not that
         # boundary, so split on the module declaration, not on the attribute.
-        live_tv_source = (ROOT / "crates/plurxd/src/live_tv.rs").read_text(
+        live_tv_source = (ROOT / "crates/plurxd-media-core/src/live_tv.rs").read_text(
             encoding="utf-8"
         )
         test_module = re.search(r"^#\[cfg\(test\)\]\nmod \w+", live_tv_source, re.M)

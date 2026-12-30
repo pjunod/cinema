@@ -93,7 +93,7 @@ impl BoundedFragmentReader {
         if let Some(err) = &self.failed {
             return Err(err.clone());
         }
-        match self.inner.next_unit_with_bounds(Some(&self.bounds)) {
+        match self.inner.next_unit_with_bounds(Some(&self.bounds), None) {
             Ok(unit) => Ok(unit),
             Err(err) => {
                 self.failed = Some(err.clone());

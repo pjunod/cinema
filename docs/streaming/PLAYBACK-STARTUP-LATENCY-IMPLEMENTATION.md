@@ -144,7 +144,7 @@ claim implementation, deployment or production repair has happened.
 | [Session routing](../../crates/plurxd/src/transcode/manager/create.rs) | Immutable VOD first; typed prerequisite refusal permits configured rolling recovery |
 | [VOD creation](../../crates/plurxd/src/vod/serve/create.rs) | Exact local index/artifact lookup, preparation request and typed refusal |
 | [Preparation workers](../../crates/plurxd/src/state.rs) | `enqueue_copy_preparation`, discovery, cluster index execution and local hydration |
-| [Durable job lifetime](../../crates/plurxd/src/background_jobs.rs) | Claims, renewal, fenced publication and cleanup; queue work must use this owner |
+| [Durable job lifetime](../../crates/plurxd-admission/src/background_jobs.rs) | Claims, renewal, fenced publication and cleanup; queue work must use this owner |
 | [Store contracts](../../crates/plurx-core/src/store/background_jobs_tests.rs) | Both backends' job lifetime/priority regression anchors |
 | [Web creation and attach](../../crates/plurxd/src/web/player/decode-tiers.js) | `startCopyHls`, capability-driven native/MSE choice, cancellation and fallback |
 | [Web timing](../../crates/plurxd/src/web/player/measurements.js) | Click-to-presentation measurements; keep their origin intact |

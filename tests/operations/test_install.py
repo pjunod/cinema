@@ -27,6 +27,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -132,8 +133,10 @@ class Host:
         )
         # The source-parser builder (`python3 BUILDER --output DIR ...`) writes a
         # module that starts with the WebAssembly magic, as the real one does.
+        # The build-variant decision is real: it is the installer's own logic.
         self.stub(
             "python3",
+            f'case "$1" in */scripts/plurxd-variant) exec "{sys.executable}" "$@" ;; esac\n'
             'out=; prev=; for a in "$@"; do [ "$prev" = --output ] && out=$a; prev=$a; done\n'
             '[ -n "$out" ] || exit 2\n'
             'mkdir -p "$out/bin"; printf \'\\000asm\\001\\000\\000\\000built\' > "$out/bin/plurx-source-parser.wasm"\n',
@@ -349,6 +352,61 @@ class InstallerCase(unittest.TestCase):
             self.assertIn("did not become ready within 2s", result.stderr, mode)
             self.assertIn(log, result.stderr, mode)
             self.assertNotIn("ready:", result.stdout, mode)
+
+    def slow_macos_start(self, *, answers_after: int | None, pids: str, env: dict[str, str]):
+        """A fresh macOS install whose /readyz fails `answers_after - 1` times
+        (always, when None) while launchd reports `pids`, a shell expression
+        over `$n`, the count of `launchctl print` calls so far."""
+        count = self.tmp / "readyz-count"
+        ready = f'[ "$n" -ge {answers_after} ] && exit 0\n' if answers_after else ""
+        self.host.stub(
+            "curl",
+            'case "$*" in *readyz*) ;; *api/v1/server*) echo \'{"version":"0.0.0-test"}\'; exit 0 ;; *) exit 7 ;; esac\n'
+            f'n=$(cat "{count}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{count}"\n'
+            + ready
+            + "exit 7\n",
+        )
+        prints = self.tmp / "print-count"
+        self.host.stub(
+            "launchctl",
+            '[ "$1" = print ] || exit 0\n'
+            f'n=$(cat "{prints}" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "{prints}"\n'
+            f'printf \'\\tstate = running\\n\\tpid = %s\\n\' "{pids}"\n',
+        )
+        return self.host.run(
+            "macos", "--binary", str(self.host.fake_binary), "--prefix", str(self.tmp / "macos"),
+            "--ffmpeg-archive", str(self.host.fake_binary), env={"PLURX_INSTALL_READY_TIMEOUT": "2", **env},
+        )
+
+    def test_a_macos_start_slower_than_the_ordinary_wait_completes_while_its_process_lives(self):
+        result = self.slow_macos_start(answers_after=5, pids="4242", env={})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"the server is still starting \(process 4242, \d+s so far\)")
+        self.assertIn("ready:", result.stdout)
+        self.assertNotIn("did not become ready", result.stderr)
+
+    def test_a_followed_macos_start_fails_when_its_process_is_replaced(self):
+        result = self.slow_macos_start(answers_after=None, pids="$((4241 + (n > 1 ? 2 : 1)))", env={})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("server process 4242 ended before it became ready", result.stderr)
+        self.assertIn("Library/Logs/plurxd.log", result.stderr)
+
+    def test_a_macos_start_that_never_answers_ends_at_the_longer_limit(self):
+        result = self.slow_macos_start(answers_after=None, pids="4242", env={"PLURX_INSTALL_STARTING_TIMEOUT": "4"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("server was still starting after 4s", result.stderr)
+        self.assertNotIn("ready:", result.stdout)
+
+    def test_a_macos_start_whose_job_launchd_does_not_know_still_names_the_log(self):
+        self.host.stub("curl", "exit 7\n")
+        self.host.stub("launchctl", '[ "$1" = print ] && exit 113; exit 0\n')
+        result = self.host.run(
+            "macos", "--binary", str(self.host.fake_binary), "--prefix", str(self.tmp / "macos"),
+            "--ffmpeg-archive", str(self.host.fake_binary), env={"PLURX_INSTALL_READY_TIMEOUT": "2"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not become ready within 2s", result.stderr)
+        self.assertIn("Library/Logs/plurxd.log", result.stderr)
 
     def test_linux_uninstall_removes_the_service_and_keeps_the_data(self):
         self.host.stub("systemctl", "")
@@ -831,6 +889,7 @@ class InstallerCase(unittest.TestCase):
         shutil.copytree(ROOT / "deploy", checkout / "deploy")
         (checkout / "scripts").mkdir()
         shutil.copy2(ROOT / "scripts/build-macos-source-parser", checkout / "scripts")
+        shutil.copy2(ROOT / "scripts/plurxd-variant", checkout / "scripts")
         target = checkout / "target"
         (target / "release").mkdir(parents=True)
         self.host.stub("cargo", f'cp "{self.host.fake_binary}" "{target}/release/plurxd"\n')
@@ -1051,6 +1110,28 @@ class InstallerCase(unittest.TestCase):
         self.assertIn("cargo build --locked --release -p plurxd", calls)
         self.assertTrue(installed.exists())
 
+    def test_a_cluster_build_is_chosen_only_when_asked_or_configured(self):
+        self.host.stub(
+            "cargo",
+            'mkdir -p "$CARGO_TARGET_DIR/release"\n'
+            "printf '#!/bin/sh\\necho plurxd 0.0.0-test\\n' > \"$CARGO_TARGET_DIR/release/plurxd\"\n"
+            'chmod 755 "$CARGO_TARGET_DIR/release/plurxd"\n',
+        )
+        prefix = self.tmp / "local"
+        env = {"CARGO_TARGET_DIR": str(self.tmp / "target")}
+        result = self.host.run("binary", "--variant", "cluster", "--prefix", str(prefix), env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cargo build --locked --release -p plurxd --features cluster", self.host.calls())
+        self.assertIn("plurxd-variant: cluster: PLURXD_VARIANT=cluster", result.stderr)
+        self.host.log.write_text("")
+        result = self.host.run("binary", "--prefix", str(prefix), env={**env, "PLURX_CLUSTER_READ_POOL_SIZE": "4"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cargo build --locked --release -p plurxd --features cluster", self.host.calls())
+        self.host.log.write_text("")
+        result = self.host.run("binary", "--variant", "raft", "--prefix", str(prefix), env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse([c for c in self.host.calls() if c.startswith("cargo build")])
+
     def test_windows_mode_hands_every_flag_to_the_powershell_installer(self):
         self.host.stub("pwsh", "")
         result = self.host.run("windows", "--uninstall", "--dry-run", "--binary", str(self.host.fake_binary), "--prefix", "C:/plurx")
@@ -1063,7 +1144,9 @@ class InstallerCase(unittest.TestCase):
     def test_windows_installer_carries_the_runbook_recipe(self):
         script = INSTALL_PS1.read_text(encoding="utf-8")
         for needle in (
-            "cargo' @('build', '--locked', '--release', '-p', 'plurxd')",
+            "Invoke-Step 'cargo' (@('build', '--locked', '--release', '-p', 'plurxd') + $features)",
+            "$features = @('--features', 'cluster')",
+            "scripts\\plurxd-variant",
             "'service', 'install', '--config', $config",
             "'service', 'uninstall'",
             "protocol=$($rule[1])",
@@ -1142,7 +1225,6 @@ class InstallerCase(unittest.TestCase):
     # ---- the make targets and the docs --------------------------------------
 
     def test_make_targets_route_to_the_installer(self):
-        makefile = read("Makefile")
         expected = {
             "install": "auto",
             "install-linux": "linux",
@@ -1150,15 +1232,19 @@ class InstallerCase(unittest.TestCase):
             "install-windows": "windows",
             "install-docker": "docker",
             "install-binary": "binary",
+            "uninstall": "auto --uninstall",
+            "uninstall-docker": "docker --uninstall",
         }
-        for target, mode in expected.items():
-            self.assertRegex(
-                makefile,
-                re.compile(rf"^{re.escape(target)}: ## .*\n\t@deploy/install {mode} \$\(INSTALL_FLAGS\)\n", re.M),
-                f"`make {target}` must run `deploy/install {mode}`",
-            )
-        self.assertRegex(makefile, re.compile(r"^uninstall: ## .*\n\t@deploy/install auto --uninstall \$\(INSTALL_FLAGS\)\n", re.M))
-        self.assertRegex(makefile, re.compile(r"^uninstall-docker: ## .*\n\t@deploy/install docker --uninstall \$\(INSTALL_FLAGS\)\n", re.M))
+        for target, arguments in expected.items():
+            with self.subTest(target=target):
+                result = subprocess.run(
+                    ["make", "--no-print-directory", "-n", target, "INSTALL_FLAGS=--dry-run"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(result.stdout.strip(), f"deploy/install {arguments} --dry-run")
         self.assertTrue(os.access(INSTALL, os.X_OK), "deploy/install must be executable")
         subprocess.run(["bash", "-n", str(INSTALL)], check=True)
 

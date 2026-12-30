@@ -125,7 +125,7 @@ this document proves that session preserved its aspect or frame size.
 prefix from the tuner feed, recording dimensions, field order, rational
 frame rate, SAR, codecs, color and audio facts. The same retained bytes are
 replayed into the producer. The
-[delivery resolver](../../crates/plurxd/src/live_tv_delivery.rs) combines
+[delivery resolver](../../crates/plurxd-base/src/live_tv_delivery.rs) combines
 source facts with client codec/packaging, size, frame-rate and interlace
 claims. It resolves video and audio separately and records reasons.
 
@@ -310,7 +310,7 @@ Re-verify these symbols on the intended implementation base.
 
 | Surface | Existing contract | Work required |
 |---|---|---|
-| [Server](../../crates/plurxd/src/live_tv_delivery.rs) | `LiveDeliveryPlan.source`, `.output`, `.video_action`, `.audio_action`, `.reasons`, `.deinterlace`, `.deinterlace_output` | Read-only reference; these are delivery facts, not a new API design. |
+| [Server](../../crates/plurxd-base/src/live_tv_delivery.rs) | `LiveDeliveryPlan.source`, `.output`, `.video_action`, `.audio_action`, `.reasons`, `.deinterlace`, `.deinterlace_output` | Read-only reference; these are delivery facts, not a new API design. |
 | Server source | Width/height, codec, `field_order`, `frame_rate`, `sample_aspect_ratio` | Normalize independently; optional fields may be absent. |
 | Server output | Planned width/height, codecs, `frame_rate`, audio channels | Never label this object measured. It contains no output SAR or explicit measured scan field. |
 | [Web](../../crates/plurxd/src/web/pages/live-tv.js), `liveTvStatsTelemetry` | Delivery available from status/current lease; browser dimensions; channel source details | Prefer matching delivery source; forward reasons; distinguish the three dimension types. |

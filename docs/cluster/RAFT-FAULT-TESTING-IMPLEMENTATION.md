@@ -539,7 +539,7 @@ failure earns one named regression, not an unbounded campaign.
 
 The [development pipeline](../DEVELOPMENT_PIPELINE.md) has amendments dated
 2026-09-10/13 and 2026-09-20. The current
-[main fast lane](../../.github/workflows/main-fast-lane.yml) runs on ready
+[main fast lane](../../.forgejo/workflows/main-fast-lane.yml) runs on ready
 main-bound PRs, cancels superseded work, and includes Clippy and `make unit`.
 Full CI is manual or release-triggered; routine runtime schedules were
 removed. Preserve that arrangement. Do not resurrect older automatic

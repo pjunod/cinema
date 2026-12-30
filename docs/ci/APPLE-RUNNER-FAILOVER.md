@@ -41,7 +41,10 @@ On 2026-11-01, Paul approved two concurrent fast-lane Apple jobs on the
 jobs have no repository-wide heavy-work lock: each owns its checkout,
 DerivedData, newly created simulator UUID and run/attempt evidence directory.
 The per-PR workflow lock still orders updates to the same pull request.
-Full CI and Lima ARM64 packaging retain `plurx-apple-silicon-heavy`; full Apple
+Full CI's Apple job and Lima ARM64 packaging are not serialized either: the
+job-level `plurx-apple-silicon-heavy` group they named was never enforced by
+Forgejo and was removed on 2026-12-13
+([RUST-TOOLCHAIN-IMAGE.md](RUST-TOOLCHAIN-IMAGE.md)). Full Apple
 unit tests still use shared named simulator destinations. The source scheduling
 change neither updates runner services nor proves concurrent hardware execution.
 

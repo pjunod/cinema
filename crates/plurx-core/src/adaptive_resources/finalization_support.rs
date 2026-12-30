@@ -9,7 +9,7 @@
 )]
 use super::*;
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(super) const FRESH_FOR: Duration = Duration::from_secs(1);
 
@@ -198,11 +198,28 @@ impl State {
             || self.attempt_support.is_some()
             || self.native_factory_support.is_some()
     }
+    /// A trial of a boot that has ended keeps its group, so that no second
+    /// trial starts, but it has only files. Support cannot disturb it, and every
+    /// contained producer needs the native factory's support.
+    fn trial_may_run(&self) -> bool {
+        self.trial.as_ref().is_some_and(|members| {
+            members.iter().any(|id| {
+                self.entries.get(id).is_none_or(|entry| {
+                    let files =
+                        crate::resource_custody::rebooted_producer_capacity(entry.resources);
+                    entry.durable.is_none()
+                        || entry.state != ReservationState::UnknownHeld
+                        || entry.memory_claim.is_active_producer()
+                        || entry.resources != files
+                })
+            })
+        })
+    }
+
     fn support_preflight(
         &self,
         profile: FinalizationSupportProfile,
         epoch: u64,
-        now: Instant,
     ) -> Result<ResourceVector, AdmissionRefusal> {
         if self.invalid || self.draining || self.native_overage_fenced {
             return Err(AdmissionRefusal::Unavailable);
@@ -213,11 +230,12 @@ impl State {
         if self.support_entry(profile.kind).is_some() {
             return Err(AdmissionRefusal::InvalidTransition);
         }
-        if self.trial.is_some() {
+        if self.trial_may_run() {
             return Err(AdmissionRefusal::TrialAlreadyHeld);
         }
         if !self.capacity_observed_at.is_some_and(|at| {
-            now.checked_duration_since(at)
+            self.evidence_now()
+                .checked_duration_since(at)
                 .is_some_and(|age| age <= FRESH_FOR)
         }) || !matches!(self.cap.memory_bytes, Metric::Known(_))
         {
@@ -232,11 +250,15 @@ impl State {
             return Err(AdmissionRefusal::InvalidBundle);
         }
         // Installation must itself preserve the unknown-cohort invariant.
-        // A direct-I/O producer can have zero OS roots and still counts here.
+        // A processless known role (a direct read) has no native peak and
+        // does not count; its bytes are still charged in `used`.
         if self
             .entries
             .values()
-            .filter(|entry| entry.memory_claim.is_active_producer())
+            .filter(|entry| {
+                entry.memory_claim.is_active_producer()
+                    && !super::processless_known(entry.memory_claim, entry.task_claim)
+            })
             .count()
             > 1
         {
@@ -279,7 +301,7 @@ impl ResourceLedger {
             .inner
             .lock()
             .map_err(|_| AdmissionRefusal::Unavailable)?;
-        let used = state.support_preflight(profile, epoch, Instant::now())?;
+        let used = state.support_preflight(profile, epoch)?;
         if owner.is_nil() || original.is_nil() {
             return Err(AdmissionRefusal::ReceiptMismatch);
         }

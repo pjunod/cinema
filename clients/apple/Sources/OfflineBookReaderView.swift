@@ -156,7 +156,7 @@ struct OfflineBookReaderView: View {
                 } description: {
                     Text(errorMessage)
                 } actions: {
-                    Button("Close") { dismiss() }.buttonStyle(.borderedProminent)
+                    Button("Close") { dismiss() }.buttonStyle(.accentProminent)
                 }
                 .padding(24).background(.ultraThinMaterial)
             }

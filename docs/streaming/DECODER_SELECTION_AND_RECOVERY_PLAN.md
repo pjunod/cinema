@@ -85,7 +85,7 @@ The baseline contains the following relevant interfaces and behavior.
 | [Process execution](../../crates/plurxd/src/transcode.rs) | `spawn_ffmpeg` separately drains progress and logs stderr | Return owned observer completion and feed typed health observations |
 | [Retry recipe](../../crates/plurxd/src/transcode.rs) | `PrepublicationTranscodeRetry::build` freezes one alternative | Freeze reason-specific alternatives that share one recovery budget |
 | [Actor](../../crates/plurxd/src/playback_control.rs) | `RollingProducerEvent` contains progress, exit, and flow observations | Add durable-in-ingress health fault and diagnostic completion events |
-| [Resource admission](../../crates/plurxd/src/admission.rs) | Hardware slots and software permits exist; `LiveAdmission` can hold both fields | Make joint ownership and transition explicit; stop using encoder family as the resource decision |
+| [Resource admission](../../crates/plurxd-admission/src/admission.rs) | Hardware slots and software permits exist; `LiveAdmission` can hold both fields | Make joint ownership and transition explicit; stop using encoder family as the resource decision |
 | [Durable replacement](../../crates/plurx-core/src/store/mod.rs) | Preparation is keyed by `(user_id, playback_id)`; commit fences the expected predecessor | Carry the recovery reservation and frozen alternative through preparation and commit |
 | [Replacement delivery](../../crates/plurxd/src/http/hls.rs) | Prepares `PreparedSuccessorAction` for control exchanges | Connect decoder failure to preparation; qualify acknowledgment and commit paths on the implementation base |
 | [Offline production](../../crates/plurxd/src/transcode.rs) | Produces and resumes content-addressed parts | Require health evidence per retained part and assembled generation |
@@ -453,7 +453,7 @@ protections and requires an explicit operational decision.
 
 ### 7.1 Own the observer lifecycle with the child
 
-Create `crates/plurxd/src/decoder_health.rs` for the diagnostic grammar,
+Create `crates/plurxd-media/src/decoder_health.rs` for the diagnostic grammar,
 bounded accumulator, and receipt construction. Change the subprocess wrapper
 to return a proposed `ObservedFfmpeg` handle that owns the child, progress
 reader, stderr reader, health accumulator, and final diagnostic completion.
@@ -1143,7 +1143,7 @@ baseline code to adapt; do not assume this document has created the Rust files.
 | [manifest.rs](../../crates/plurx-core/src/transcode/manifest.rs) and cache readers | Authenticate health evidence and enforce receipt compatibility |
 | New daemon `decoder_health.rs` | Grammar, accumulator, observer result, completion receipt |
 | [Daemon transcode](../../crates/plurxd/src/transcode.rs) | Owned subprocess observation, frozen alternatives, mixed permits, offline integration |
-| [admission.rs](../../crates/plurxd/src/admission.rs) | Combined resources, bounded acquisition/transfer, plan-aware classifications |
+| [admission.rs](../../crates/plurxd-admission/src/admission.rs) | Combined resources, bounded acquisition/transfer, plan-aware classifications |
 | [playback_control.rs](../../crates/plurxd/src/playback_control.rs) | Non-lossy fault ingress, typed decisions, one-shot budget and publication ordering |
 | [domain.rs](../../crates/plurx-core/src/domain.rs), [store interface](../../crates/plurx-core/src/store/mod.rs), SQLite/Hiqlite session implementations | Epoch propagation, durable reservation, fenced preparation result |
 | [HTTP HLS](../../crates/plurxd/src/http/hls.rs) | Failure proposal to qualified successor preparation and client action |
@@ -1299,7 +1299,7 @@ test names. They must actually run matching tests and report nonzero counts.
 ```bash
 rustc +1.97.1 --version
 cargo +1.97.1 test -p plurx-core --test decoder_selection
-cargo +1.97.1 test -p plurxd --bin plurxd decoder_health
+cargo +1.97.1 test -p plurxd-media --lib decoder_health
 cargo +1.97.1 test -p plurxd --bin plurxd decoder_recovery
 ```
 

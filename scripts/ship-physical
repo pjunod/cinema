@@ -333,6 +333,9 @@ if [[ $DO_ANDROID -eq 1 ]]; then
     run env ANDROID_HOME="$ANDROID_HOME_DIR" python3 "$WORKTREE/scripts/sign-android-release"
   fi
 
+  log "checking the APK requires only features Google TVs advertise"
+  run env ANDROID_HOME="$ANDROID_HOME_DIR" python3 "$WORKTREE/scripts/android-tv-feature-gate" "$APK"
+
   if [[ $DRY_RUN -eq 0 ]]; then
     if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
       log "verifying the APK signature"

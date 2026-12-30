@@ -1,5 +1,7 @@
 package tv.plurx.app.player
 
+import tv.plurx.app.data.EnhancementBadge
+import tv.plurx.app.data.PlaybackEnhancement
 import tv.plurx.app.data.PlaybackQuality
 
 /**
@@ -86,7 +88,40 @@ internal data class ControlAnswer(
     val action: ControlAction?,
     /** `delivery.preparation`, null on a server or relay that never sends it. */
     val preparation: String?,
+    /** Sleep-inclusive send instant of the request this answered; null when unstamped. */
+    val requestSentAtMs: Long? = null,
 )
+
+/**
+ * Held back from the server's `expires_in_ms` so the client stops reversible
+ * work while there is still time for a `committed` to reach the owner and win
+ * its compare-and-swap before the staging is reaped.
+ *
+ * A tunable heuristic, not a measurement: it covers one control round trip
+ * plus the switch's own first-frame proof on the slow measured devices, and is
+ * tiny beside the server's 330 s staging life. The server subtracts nothing
+ * (`PREPARATION-DEADLINE-ON-THE-WIRE.md`, resolved question 1).
+ */
+internal const val PREPARATION_COMMIT_RESERVE_MS = 3_000L
+
+/**
+ * The local reversible-phase deadline for one response carrying a `prepare`:
+ * the send instant of the request it answered, plus the server's remaining
+ * time, less [reserveMs]. Both instants are on the same sleep-inclusive clock
+ * (`SystemClock.elapsedRealtime`), because the server's deadline keeps running
+ * while the device sleeps. Null when either is unknown — no deadline, today's
+ * behaviour.
+ */
+internal fun preparationLocalDeadlineMs(
+    sentAtMs: Long?,
+    expiresInMs: Long?,
+    reserveMs: Long = PREPARATION_COMMIT_RESERVE_MS,
+): Long? {
+    if (sentAtMs == null || expiresInMs == null) return null
+    val budget = expiresInMs.coerceAtLeast(0) - reserveMs
+    // Saturate rather than wrap: a u64 on the wire can exceed what fits.
+    return if (budget > 0 && sentAtMs > Long.MAX_VALUE - budget) Long.MAX_VALUE else sentAtMs + budget
+}
 
 /**
  * The viewer tapped a different rung; wait for the server to offer a successor.
@@ -117,8 +152,11 @@ internal class PreparedOfferWait(
         /** Nothing decided yet. [nextExchangeMs] is how long to wait before looking again. */
         data class KeepWaiting(val nextExchangeMs: Long) : Step
 
-        /** The server named a successor. */
-        data class Offered(val action: ControlAction) : Step
+        /**
+         * The server named a successor. [requestSentAtMs] is the send instant
+         * of the request whose response carried it, the deadline's anchor.
+         */
+        data class Offered(val action: ControlAction, val requestSentAtMs: Long? = null) : Step
 
         /** Take the ordinary reopen. [reason] is `declined` or `timed_out`. */
         data class Reopen(val reason: String) : Step
@@ -154,7 +192,7 @@ internal class PreparedOfferWait(
         // advice about a decision; a `prepare` action *is* the decision.
         if (action != null && action.type == PlaybackControl.PREPARE_ACTION_TYPE) {
             lastPreparation = answer.preparation ?: PREPARATION_OFFERED
-            return Step.Offered(action)
+            return Step.Offered(action, answer.requestSentAtMs)
         }
         lastPreparation = answer.preparation
         val first = !sawAcceptedAnswer
@@ -241,6 +279,24 @@ internal class DirectedChange(
  * two pipelines at the same rate keep whatever gap the seek landed with.
  */
 internal const val RENDEZVOUS_LEAD_MS = 1_500L
+/** The private VOD seek also needs time to fetch and decode its first picture. */
+internal const val PROCESSED_VOD_INITIAL_LEAD_MS = 5_000L
+
+/**
+ * Identifies an optional processed offer that can wait for the next retry's
+ * runway without delaying an outstanding quality change. Reconstructed
+ * Profile 8.1 names FEL directly. Processed HDR10 and SDR can also mark
+ * their enhancement as requiring an execution report.
+ */
+internal fun shouldWaitForPreparedRetryRunway(
+    action: ControlAction,
+    autoPreparing: Boolean,
+    directedChange: DirectedChange?,
+): Boolean {
+    if (autoPreparing || directedChangeOutstanding(directedChange)) return false
+    val enhancement = PlaybackEnhancement.fromJson(action.enhancement) ?: return false
+    return EnhancementBadge.FEL in enhancement.active || enhancement.requiresEffectiveProcessing
+}
 
 /** How often the hold looks again while the incumbent is not advancing. */
 internal const val RENDEZVOUS_PAUSED_POLL_MS = 500L
@@ -325,8 +381,8 @@ internal class RendezvousHold(
     private var seekReadyObserved = false
 
     /** Pick the first rendezvous and send the successor to it, parked. */
-    fun park(nowMs: Long, incumbentFilmMs: Long, speed: Double = 1.0): Park =
-        repark(nowMs, incumbentFilmMs, speed)
+    fun park(nowMs: Long, incumbentFilmMs: Long, speed: Double = 1.0, initialLeadMs: Long = leadMs): Park =
+        repark(nowMs, parkTarget(incumbentFilmMs, speed, initialLeadMs))
 
     /** First owner-fenced native READY at this park; later buffer waits do not overwrite it. */
     fun seekReady(nowMs: Long) {
@@ -375,8 +431,9 @@ internal class RendezvousHold(
         successorReady: Boolean,
         speed: Double,
         alignmentWindowMs: Double = slackMs.toDouble(),
+        bufferedThroughForRetryMs: Long? = null,
     ): Step {
-        val target = rendezvousFilmMs ?: return Step.Repark(repark(nowMs, incumbentFilmMs, speed))
+        val target = rendezvousFilmMs ?: return Step.Repark(park(nowMs, incumbentFilmMs, speed))
         // Short of the rendezvous: the incumbent is still on its way, or it is
         // paused and will resume. Neither is a miss; recompute and wait.
         val window = alignmentWindowMs.takeIf { it.isFinite() && it > 0 }
@@ -389,19 +446,31 @@ internal class RendezvousHold(
         // At or past the rendezvous without a successor waiting there: a seek
         // that took longer than the lead, a forward seek, or a rate change.
         if (reparks >= maxReparks) return Step.Abandon("rendezvous_missed")
-        return Step.Repark(repark(nowMs, incumbentFilmMs, speed))
+        val retryTarget = parkTarget(incumbentFilmMs, speed)
+        // Repeated seeks discard the warmed frame. When this is an optional
+        // enhancement, wait for the current successor to cover the next
+        // target and its runway before spending another seek within the
+        // controller's existing overlap bound.
+        if (bufferedThroughForRetryMs != null &&
+            !successorIsBuffered(bufferedThroughForRetryMs, retryTarget)) {
+            return Step.Wait(RENDEZVOUS_READY_POLL_MS)
+        }
+        return Step.Repark(repark(nowMs, retryTarget))
     }
 
-    private fun repark(nowMs: Long, incumbentFilmMs: Long, speed: Double): Park {
-        if (rendezvousFilmMs != null) reparks += 1
+    private fun parkTarget(incumbentFilmMs: Long, speed: Double, minimumLeadMs: Long = leadMs): Long {
         // Seek latency is wall time. Convert the larger of the estimate and
         // observed latency plus margin to film time at the incumbent's rate.
         // Retain the physical overlap deadline in the controller.
         val measuredWallLead = observedSeekMs.coerceAtMost(Long.MAX_VALUE - slackMs) + slackMs
-        val wallLead = maxOf(leadMs, measuredWallLead)
+        val wallLead = maxOf(minimumLeadMs, measuredWallLead)
         val rate = speed.takeIf { it.isFinite() && it > 0 }?.coerceAtMost(16.0) ?: 1.0
         val filmLead = kotlin.math.ceil(wallLead.toDouble() * rate).toLong().coerceAtLeast(1)
-        val target = maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)
+        return maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)
+    }
+
+    private fun repark(nowMs: Long, target: Long): Park {
+        if (rendezvousFilmMs != null) reparks += 1
         rendezvousFilmMs = target
         parkIssuedAtMs = nowMs
         readyAtMs = null
@@ -514,6 +583,13 @@ internal enum class PreparedFailureReason {
     UNSPECIFIED, CONSTRUCTION_OVERLAP, OVERLAP_WATCHDOG, PLAYER_ERROR,
     AUTO_READINESS_REVOKED, READINESS_OVERLAP, RENDEZVOUS_OVERLAP,
     RENDEZVOUS_EXHAUSTED, COMMIT_OVERLAP, AUTO_COMMIT_REVOKED,
+
+    /**
+     * The server's preparation deadline (less the commit reserve) passed while
+     * the handoff was still reversible. Local only: the wire carries the
+     * ordinary `failed`, and this name reaches only the client log.
+     */
+    EXPIRED,
 }
 
 /** A failure snapshot describes the observed wait gate, not an inferred decoder fault. */
@@ -642,7 +718,57 @@ internal class PreparedReplacementLedger {
     val isSwitched: Boolean
         get() = phase == PreparationPhase.SWITCHED
 
-    fun offer(inbound: ControlAction): PreparationOffer {
+    /**
+     * The live preparation's local reversible-phase deadline, on the caller's
+     * sleep-inclusive clock, or null when the server sent no `expires_in_ms`
+     * (or the offer was not stamped). Only ever shortened while reversible.
+     */
+    var deadlineMs: Long? = null
+        private set
+
+    /**
+     * Whether the reversible phase of [forActionId] has run out of server
+     * budget at [nowMs]. False once the preparation is switched or terminal:
+     * the deadline governs only staging, never exposure or settlement, so a
+     * stale timer that asks after the switch is told no.
+     */
+    fun reversibleDeadlinePassed(nowMs: Long, forActionId: String? = actionId): Boolean {
+        if (forActionId == null || forActionId != actionId) return false
+        if (!isLive || isSwitched) return false
+        val deadline = deadlineMs ?: return false
+        return nowMs >= deadline
+    }
+
+    /** Time left before [deadlineMs] while reversible; null when there is none to keep. */
+    fun reversibleRemainingMs(nowMs: Long): Long? {
+        if (!isLive || isSwitched) return null
+        val deadline = deadlineMs ?: return null
+        return (deadline - nowMs).coerceAtLeast(0)
+    }
+
+    /**
+     * A later response for the live preparation's own `action_id` recomputes
+     * the deadline and keeps the earlier one: shorten, never lengthen. A
+     * response without `expires_in_ms` (a replayed stored body, an older
+     * relay) changes nothing. Returns whether the deadline moved.
+     */
+    fun tighten(inbound: ControlAction, sentAtMs: Long?): Boolean {
+        if (inbound.type != PlaybackControl.PREPARE_ACTION_TYPE) return false
+        if (inbound.actionId == null || inbound.actionId != actionId) return false
+        if (!isLive || isSwitched) return false
+        val candidate = preparationLocalDeadlineMs(sentAtMs, inbound.expiresInMs) ?: return false
+        val current = deadlineMs
+        if (current != null && current <= candidate) return false
+        deadlineMs = candidate
+        return true
+    }
+
+    /**
+     * [sentAtMs] is the sleep-inclusive send instant of the request whose
+     * response carried [inbound]; with its `expires_in_ms` it sets (for a new
+     * preparation) or shortens (for the same one) [deadlineMs].
+     */
+    fun offer(inbound: ControlAction, sentAtMs: Long? = null): PreparationOffer {
         if (!inbound.preparedPayloadIsValid) return PreparationOffer.Refuse
         // Nothing replaces a preparation the viewer is already watching. Without
         // this the switched-but-unsettled window takes the "supersedes" branch,
@@ -657,7 +783,14 @@ internal class PreparedReplacementLedger {
         // preparation and builds a third pipeline over the one the viewer is
         // watching. A repeat of an id this ledger has seen is the same
         // preparation whatever became of it.
-        if (inbound.actionId == actionId) return PreparationOffer.Same
+        //
+        // The same id still shortens a running deadline before returning:
+        // otherwise a duplicate offer with less time left would be dropped
+        // here and the timer would outlive the server's staging.
+        if (inbound.actionId == actionId) {
+            tighten(inbound, sentAtMs)
+            return PreparationOffer.Same
+        }
         // A live preparation the viewer never got is abandoned explicitly.
         // Leaving it to the 330 s deadline holds this session's one preparation
         // slot for the rest of the session, so it gets exactly one, ever.
@@ -665,6 +798,7 @@ internal class PreparedReplacementLedger {
         actionId = inbound.actionId
         action = inbound
         phase = PreparationPhase.STAGED
+        deadlineMs = preparationLocalDeadlineMs(sentAtMs, inbound.expiresInMs)
         return PreparationOffer.Start(inbound, owed)
     }
 
@@ -924,11 +1058,13 @@ internal fun preparedReplacementRequirements(
  *
  * An [EffectiveSelection] carries no profile field, so when the grade moves the
  * only honest profile is "no answer". When the successor names no grade,
- * neither half moves.
+ * neither half moves. The HDR10+ attribute travels with the profile: it is
+ * the predecessor's answer, so a grade that moves clears it too.
  */
 internal data class DeliveredGrade(
     val range: String?,
     val dolbyVisionProfile: Int?,
+    val hdr10plus: String? = null,
 )
 
 internal fun adoptedGrade(
@@ -936,7 +1072,7 @@ internal fun adoptedGrade(
     successor: EffectiveSelection?,
 ): DeliveredGrade {
     val range = successor?.dynamicRange ?: return current
-    return DeliveredGrade(range, null)
+    return DeliveredGrade(range, null, null)
 }
 
 /**
@@ -954,13 +1090,33 @@ internal fun adoptedGrade(
  * field still saying what the player is doing goes on saying it.
  */
 internal fun settlingSnapshot(snapshot: PlaybackControlSnapshot): PlaybackControlSnapshot {
-    if (snapshot.acknowledgement?.state != AcknowledgementState.COMMITTED) return snapshot
+    val state = snapshot.acknowledgement?.state
+    if (state != AcknowledgementState.COMMITTED && state != AcknowledgementState.SWITCHED) return snapshot
     if (snapshot.demand != PlaybackDemand.END) return snapshot
     return snapshot.copy(
         demand = PlaybackDemand.ACTIVE,
         playbackRate = maxOf(PlaybackControlMapping.MIN_ACTIVE_RATE, snapshot.playbackRate),
     )
 }
+
+/**
+ * The last exchange a predecessor is sent once its server accepted [committed]:
+ * the viewer is on the successor, so the predecessor need not run out its drain.
+ *
+ * Until it does, the server keeps the successor's own control channel closed
+ * (`425 owner_transition`) and holds the predecessor's encoder: ten seconds on
+ * every prepared switch.
+ */
+internal fun switchedSnapshot(
+    snapshot: PlaybackControlSnapshot,
+    committed: ActionAcknowledgement,
+): PlaybackControlSnapshot = snapshot.copy(
+    acknowledgement = ActionAcknowledgement(
+        actionId = committed.actionId,
+        state = AcknowledgementState.SWITCHED,
+        firstFrameUnixMs = committed.firstFrameUnixMs,
+    ),
+)
 
 /** The terminal exchange owed after an ending commit is accepted. */
 internal fun endingSnapshotAfterSettlement(

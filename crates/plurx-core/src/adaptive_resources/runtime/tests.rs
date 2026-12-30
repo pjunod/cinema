@@ -306,73 +306,157 @@ pub(super) fn options(
     }
 }
 
+/// A drained journal left by a former daemon instance. Its one prepared trial
+/// obligation has no positive recovery backend, so no startup can settle it.
+#[cfg(unix)]
+pub(super) struct UnreconcilableCustody {
+    pub(super) root: tempfile::TempDir,
+    pub(super) former_owner: Uuid,
+    pub(super) protected: PathBuf,
+}
+
+#[cfg(unix)]
+impl UnreconcilableCustody {
+    pub(super) async fn prepare() -> Self {
+        let root = tempfile::tempdir().expect("durable TMPDIR fixture");
+        let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        // Model a former instance. Reusing this process's real singleton UUID on
+        // reopen must conflict: only actual daemon restart creates a new instance.
+        owner.owner_id = Uuid::new_v4();
+        let (journal, _) = CustodyJournal::open(options(
+            root.path(),
+            owner.clone(),
+            InstallationContext::FirstInstallation,
+        ))
+        .expect("real journal");
+        let ledger = ResourceLedger::new(1, Metric::Known(vector(100))).expect("fixture ledger");
+        let (reservation, _) = ledger
+            .reserve(WorkloadDemand {
+                resources: Metric::Known(vector(2)),
+                limit_epoch: 1,
+                trial: true,
+            })
+            .expect("fixture binding");
+        let protected = root.path().join("pending-source-scratch");
+        let mut manifest = manifest(owner.owner_id);
+        manifest.members[0]
+            .protected_paths
+            .push(protected.to_str().expect("fixture path").into());
+        let operation = Uuid::new_v4();
+        let result = journal
+            .prepare(
+                operation,
+                PrepareBatch {
+                    obligations: vec![NewObligation {
+                        runtime_binding: reservation.custody_binding(),
+                        allocation_epoch: 1,
+                        resources: vector(2),
+                        manifest,
+                    }],
+                    families: vec![FamilyRequest {
+                        family: journal.new_family(),
+                        roles: vec![(Role::Video, RoleTarget::New(0))],
+                    }],
+                    trial: true,
+                },
+                Instant::now() + Duration::from_secs(30),
+            )
+            .expect("prepare enqueued")
+            .wait()
+            .await
+            .expect("prepare committed");
+        assert!(matches!(result, OperationResult::Prepared(_)));
+        journal.acknowledge(operation).expect("ack");
+        journal
+            .drain()
+            .expect("actual DB owner joined before reopen");
+        Self {
+            root,
+            former_owner: owner.owner_id,
+            protected,
+        }
+    }
+
+    /// The next daemon, opened the way the daemon's own startup opens it.
+    pub(super) fn reopen_as_daemon(&self) -> NodeResourceRuntime {
+        let renditions = self.root.path().join("renditions");
+        std::fs::create_dir_all(&renditions).expect("configured rendition root");
+        NodeResourceRuntime::open_with_rendition_root(
+            options(
+                self.root.path(),
+                daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+                InstallationContext::Existing,
+            ),
+            renditions,
+        )
+        .expect("daemon reopens the former journal")
+    }
+
+    /// Nothing about the former job was freed, undercounted or unprotected.
+    pub(super) fn assert_still_held(&self, runtime: &NodeResourceRuntime) {
+        assert!(runtime.has_unreconciled_custody());
+        let accounting = runtime.accounting().expect("held accounting");
+        assert_eq!(accounting.used, vector(2), "the full charge stays");
+        assert_eq!(accounting.held, 1);
+        assert_eq!(accounting.unknown_held, 1);
+        assert!(accounting.trial_held, "the trial latch stays");
+        assert!(runtime.protects_output_path(&self.protected));
+        assert!(runtime.protects_output_path(&self.protected.join("segment")));
+        assert!(
+            !runtime.protects_output_path(&self.root.path().join("unrelated")),
+            "only the held job's own paths are withheld"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data() {
-    let root = tempfile::tempdir().expect("durable TMPDIR fixture");
-    let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
-    // Model a former instance. Reusing this process's real singleton UUID on
-    // reopen must conflict: only actual daemon restart creates a new instance.
-    owner.owner_id = Uuid::new_v4();
-    let (journal, _) = CustodyJournal::open(options(
-        root.path(),
-        owner.clone(),
-        InstallationContext::FirstInstallation,
-    ))
-    .expect("real journal");
-    let ledger = ResourceLedger::new(1, Metric::Known(vector(100))).expect("fixture ledger");
-    let (reservation, _) = ledger
-        .reserve(WorkloadDemand {
-            resources: Metric::Known(vector(2)),
-            limit_epoch: 1,
-            trial: true,
-        })
-        .expect("fixture binding");
-    let protected = root.path().join("pending-source-scratch");
-    let mut manifest = manifest(owner.owner_id);
-    manifest.members[0]
-        .protected_paths
-        .push(protected.to_str().expect("fixture path").into());
-    let operation = Uuid::new_v4();
-    let result = journal
-        .prepare(
-            operation,
-            PrepareBatch {
-                obligations: vec![NewObligation {
-                    runtime_binding: reservation.custody_binding(),
-                    allocation_epoch: 1,
-                    resources: vector(2),
-                    manifest,
-                }],
-                families: vec![FamilyRequest {
-                    family: journal.new_family(),
-                    roles: vec![(Role::Video, RoleTarget::New(0))],
-                }],
-                trial: true,
-            },
-            Instant::now() + Duration::from_secs(30),
-        )
-        .expect("prepare enqueued")
-        .wait()
-        .await
-        .expect("prepare committed");
-    assert!(matches!(result, OperationResult::Prepared(_)));
-    journal.acknowledge(operation).expect("ack");
-    journal
-        .drain()
-        .expect("actual DB owner joined before reopen");
-    let runtime = NodeResourceRuntime::open(options(
+    let fixture = UnreconcilableCustody::prepare().await;
+    let UnreconcilableCustody {
+        root,
+        former_owner,
+        protected,
+    } = &fixture;
+    let mut runtime = NodeResourceRuntime::open(options(
         root.path(),
         daemon_owner("fixture-node".into(), "fixture-cluster".into()),
         InstallationContext::Existing,
     ))
     .expect("composed real reconstruction");
     assert!(runtime.has_recovered_obligations());
+    assert!(runtime.has_unreconciled_custody());
+    assert!(
+        runtime.has_unreconciled_custody_outside_rolling_copy_quarantine(),
+        "a prepared legacy owner cannot be classified as extinct rolling copy"
+    );
     let census = runtime
         .affected_owner_inventory()
         .snapshot()
         .expect("restored before native imports");
     let obligation = runtime.recovery().obligations[0].obligation_id;
+    // A row that nothing holds any more is no reason to refuse to start over a
+    // failure that would only withhold recovered work.
+    let failure = |kind| {
+        super::RuntimeOpenError::from(crate::resource_custody::CustodyError {
+            kind,
+            operation_id: None,
+            obligations: Vec::new(),
+            certainty: crate::resource_custody::CommitCertainty::NotStarted,
+            message: "fixture reconciliation failure",
+        })
+    };
+    for ended in [false, true] {
+        if ended {
+            runtime.ended_obligations.insert(obligation);
+        }
+        assert_eq!(runtime.has_recovered_obligations(), !ended);
+        assert_eq!(runtime.ended_custody().unsettled, usize::from(ended));
+        assert!(runtime.serves_despite(&failure(crate::resource_custody::ErrorKind::Conflict)));
+        assert!(!runtime.serves_despite(&failure(crate::resource_custody::ErrorKind::Storage)));
+    }
+    assert_eq!(runtime.ended_custody().active_limit, 1024);
+    runtime.ended_obligations.clear();
     assert_eq!(census.records().count(), 1);
     assert_eq!(
         census.records().next().unwrap().identity,
@@ -402,8 +486,8 @@ async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data(
         vec![protected.as_path()]
     );
     assert_eq!(runtime.recovery().owners.len(), 1);
-    assert_eq!(runtime.recovery().owners[0].owner_id, owner.owner_id);
-    assert_ne!(runtime.owner().owner_id, owner.owner_id);
+    assert_eq!(runtime.recovery().owners[0].owner_id, *former_owner);
+    assert_ne!(runtime.owner().owner_id, *former_owner);
     runtime.drain().expect("actual composed DB owner joined");
     std::fs::remove_file(root.path().join("resource-custody/installation.json"))
         .expect("fault fixture only");
@@ -417,6 +501,63 @@ async fn actual_journal_reopen_retains_prepared_trial_cost_paths_and_owner_data(
         .path()
         .join("resource-custody/obligations.sqlite3")
         .exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn daemon_startup_serves_while_an_unreconcilable_job_stays_held_and_charged() {
+    let fixture = UnreconcilableCustody::prepare().await;
+    let runtime = fixture.reopen_as_daemon();
+    fixture.assert_still_held(&runtime);
+    runtime
+        .finish_daemon_startup()
+        .await
+        .expect("one unreconcilable job never stops the daemon");
+    fixture.assert_still_held(&runtime);
+    runtime.drain().expect("runtime DB owner joined");
+}
+
+#[test]
+fn only_one_jobs_reconciliation_failure_may_retain_custody_and_serve() {
+    use crate::resource_custody::{CommitCertainty, ErrorKind};
+
+    assert!(RuntimeOpenError::Accounting(AdmissionRefusal::Unavailable).can_retain_custody());
+    for kind in [
+        ErrorKind::UnsupportedStorage,
+        ErrorKind::UnreadableAuthority,
+        ErrorKind::IdentityMismatch,
+        ErrorKind::InvalidCommand,
+        ErrorKind::Conflict,
+        ErrorKind::ProducerBusy,
+        ErrorKind::Exhausted,
+        ErrorKind::QueueFull,
+        ErrorKind::Deadline,
+        ErrorKind::WorkerStopped,
+        ErrorKind::Storage,
+    ] {
+        // Exhaustive on purpose: a new kind must choose a side here.
+        let retained = match kind {
+            ErrorKind::Conflict
+            | ErrorKind::ProducerBusy
+            | ErrorKind::QueueFull
+            | ErrorKind::Deadline
+            | ErrorKind::IdentityMismatch => true,
+            ErrorKind::UnsupportedStorage
+            | ErrorKind::UnreadableAuthority
+            | ErrorKind::InvalidCommand
+            | ErrorKind::Exhausted
+            | ErrorKind::WorkerStopped
+            | ErrorKind::Storage => false,
+        };
+        let error = RuntimeOpenError::Custody(CustodyError {
+            kind,
+            operation_id: None,
+            obligations: Vec::new(),
+            certainty: CommitCertainty::NotStarted,
+            message: "fixture",
+        });
+        assert_eq!(error.can_retain_custody(), retained, "{kind:?}");
+    }
 }
 
 #[test]
@@ -448,12 +589,371 @@ fn recovered_unknown_peak_keeps_full_charge_and_excludes_new_producers() {
     );
 }
 
+/// Two producers of an earlier boot would exclude each other, and every new one.
+#[test]
+fn rebooted_producers_are_charged_for_their_files_and_admit_a_new_producer() {
+    let unknown = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let mut recovered = snapshot(&[Phase::Sealed, Phase::UnknownHeld], false);
+    for record in &mut recovered.obligations {
+        record.memory_claim = unknown;
+    }
+    let rebooted: BTreeSet<_> = recovered
+        .obligations
+        .iter()
+        .map(|record| record.obligation_id)
+        .collect();
+    let restore = |rebooted: &BTreeSet<Uuid>| {
+        let cap = Metric::Known(vector(100));
+        restore_accounting_after_exits(2, cap, &recovered, |_| false, &BTreeSet::new(), rebooted)
+            .expect("restored")
+            .0
+    };
+    let demand = || WorkloadDemand {
+        resources: Metric::Known(vector(1)),
+        limit_epoch: 2,
+        trial: false,
+    };
+    assert!(restore(&BTreeSet::new()).reserve(demand()).is_err());
+
+    let ledger = restore(&rebooted);
+    let accounting = ledger.snapshot().expect("restored accounting");
+    assert_eq!(
+        accounting.used,
+        ResourceVector {
+            scratch_bytes: recovered.total.scratch_bytes,
+            ..ResourceVector::default()
+        }
+    );
+    assert_eq!(accounting.unknown_held, 2);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(accounting.unknown_task_peak_producers, 0);
+    let _new_work = ledger.reserve(demand()).expect("a new producer");
+}
+
+/// Every contained producer needs the native factory, whose support a running
+/// trial refuses. A trial that a reboot ended must not.
+#[test]
+fn a_rebooted_trial_refuses_only_another_trial() {
+    use crate::adaptive_resources::finalization_support::FinalizationSupportProfile;
+    let mut recovered = snapshot(&[Phase::UnknownHeld], true);
+    recovered.obligations[0].memory_claim =
+        crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let id = recovered.obligations[0].obligation_id;
+    let demand = |trial| WorkloadDemand {
+        resources: Metric::Known(vector(1)),
+        limit_epoch: 2,
+        trial,
+    };
+    for rebooted in [BTreeSet::new(), BTreeSet::from([id])] {
+        let cap = Metric::Known(vector(1 << 30));
+        let (ledger, _) = restore_accounting_after_exits(
+            2,
+            cap,
+            &recovered,
+            |_| false,
+            &BTreeSet::new(),
+            &rebooted,
+        )
+        .expect("restored");
+        ledger
+            .observe_pinned_capacity(cap.into())
+            .expect("fresh capacity");
+        assert!(ledger.snapshot().expect("accounting").trial_held);
+        let support = || {
+            ledger
+                .reserve_finalization_support(
+                    FinalizationSupportProfile::fixture(),
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    2,
+                    |_| Ok(()),
+                )
+                .err()
+        };
+        if rebooted.is_empty() {
+            assert_eq!(support(), Some(AdmissionRefusal::TrialAlreadyHeld));
+            assert!(ledger.reserve(demand(false)).is_err());
+        } else {
+            // Without a permit the request uses ordinary admission.
+            assert_eq!(
+                ledger.contained_incumbents(None),
+                Err(AdmissionRefusal::TrialAlreadyHeld)
+            );
+            assert_eq!(
+                ledger.reserve(demand(true)).err(),
+                Some(AdmissionRefusal::TrialAlreadyHeld)
+            );
+            assert_eq!(support(), None);
+            let _new_work = ledger.reserve(demand(false)).expect("a new producer");
+        }
+    }
+}
+
+/// The proof about the copy itself is the narrower one, so it decides.
+#[test]
+fn a_rebooted_copy_that_is_also_proven_extinct_keeps_the_extinct_charge() {
+    let mut recovered = snapshot(&[Phase::Sealed], false);
+    let old = &mut recovered.obligations[0];
+    old.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    old.resources.processes = 1;
+    old.resources.hardware_slots = 0;
+    old.resources.tuner_slots = 0;
+    let (id, original) = (old.obligation_id, old.resources);
+    recovered.total = original;
+    let (ledger, _) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| true,
+        &BTreeSet::new(),
+        &BTreeSet::from([id]),
+    )
+    .expect("restored");
+    let used = ledger.snapshot().expect("accounting").used;
+    assert_eq!(used.peak_memory_bytes, original.peak_memory_bytes);
+    assert_eq!(used.handles, original.handles);
+    assert_eq!(used.scratch_bytes, original.scratch_bytes);
+    assert_eq!(used.processes, 0);
+}
+
+#[test]
+fn proven_extinct_copy_releases_producer_capacity_but_retains_scratch_and_other_holds() {
+    let mut recovered = snapshot(&[Phase::Sealed], false);
+    let old = &mut recovered.obligations[0];
+    old.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    old.resources.processes = 1;
+    old.resources.hardware_slots = 0;
+    old.resources.tuner_slots = 0;
+    let extinct_id = old.obligation_id;
+    let original = old.resources;
+    recovered.total = original;
+    let capacity = Metric::Known(ResourceVector {
+        cpu_ns_per_second: 1,
+        processes: 1,
+        ..vector(100)
+    });
+    let (ledger, bindings) =
+        restore_accounting_with_extinct_copies(2, capacity, &recovered, |id| id == extinct_id)
+            .expect("restore an extinct producer's original scratch hold");
+    let accounting = ledger.snapshot().expect("effective capacity");
+    assert_eq!(accounting.held, 1);
+    assert_eq!(accounting.unknown_held, 1);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(accounting.unknown_task_peak_producers, 0);
+    assert_eq!(accounting.used.cpu_ns_per_second, 0);
+    assert_eq!(accounting.used.processes, 0);
+    assert_eq!(accounting.used.scratch_bytes, original.scratch_bytes);
+    assert_eq!(
+        accounting.used.peak_memory_bytes,
+        original.peak_memory_bytes
+    );
+    assert_eq!(accounting.used.handles, original.handles);
+    assert_eq!(recovered.obligations[0].resources, original);
+    assert_eq!(recovered.total, original);
+    {
+        let state = ledger.inner.lock().expect("private accounting");
+        let entry = &state.entries[&bindings[&extinct_id].reservation];
+        assert_eq!(entry.durable, Some(extinct_id));
+        assert_eq!(entry.binding, bindings[&extinct_id]);
+    }
+    let demand = WorkloadDemand {
+        resources: Metric::Known(vector(1)),
+        limit_epoch: 2,
+        trial: false,
+    };
+    let _new_work = ledger.reserve(demand).expect("available producer capacity");
+
+    let mut mixed = snapshot(&[Phase::Sealed, Phase::UnknownHeld], false);
+    let [extinct, unknown] = mixed.obligations.as_mut_slice() else {
+        unreachable!();
+    };
+    extinct.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    extinct.resources = original;
+    unknown.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let extinct_id = extinct.obligation_id;
+    let unknown_id = unknown.obligation_id;
+    let unknown_cost = unknown.resources;
+    mixed.total = original.checked_add(unknown_cost).unwrap();
+    let (ledger, bindings) =
+        restore_accounting_with_extinct_copies(2, Metric::Known(vector(100)), &mixed, |id| {
+            id == extinct_id
+        })
+        .expect("restore exact proof beside an unrelated unresolved producer");
+    let accounting = ledger.snapshot().expect("mixed hold summary");
+    assert_eq!(accounting.unknown_held, 2);
+    assert_eq!(accounting.unknown_peak_producers, 1);
+    assert_eq!(accounting.unknown_task_peak_producers, 1);
+    assert_eq!(
+        accounting.used.scratch_bytes,
+        original.scratch_bytes + unknown_cost.scratch_bytes
+    );
+    {
+        let mut state = ledger.inner.lock().expect("private accounting");
+        let unchanged = &state.entries[&bindings[&unknown_id].reservation];
+        assert_eq!(unchanged.resources, unknown_cost);
+        assert_eq!(unchanged.durable, Some(unknown_id));
+        assert_eq!(
+            quarantined_extinct_copy_count(&state, &mixed, &bindings, |id| id == extinct_id),
+            1
+        );
+        assert_eq!(
+            quarantined_extinct_copy_count(&state, &mixed, &bindings, |_| false),
+            0
+        );
+        let reservation = bindings[&extinct_id].reservation;
+        state.entries.get_mut(&reservation).unwrap().state = ReservationState::Reaping;
+        assert_eq!(
+            quarantined_extinct_copy_count(&state, &mixed, &bindings, |id| id == extinct_id),
+            0
+        );
+        state.entries.get_mut(&reservation).unwrap().state = ReservationState::UnknownHeld;
+    }
+    assert!(matches!(
+        ledger.reserve(demand),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+
+    let (unsupported, unsupported_bindings) =
+        restore_accounting_with_extinct_copies(2, Metric::Known(vector(100)), &mixed, |id| {
+            id == unknown_id
+        })
+        .expect("an unsupported shape still restores with its original charge");
+    assert_eq!(unsupported.snapshot().unwrap().used, mixed.total);
+    let state = unsupported.inner.lock().expect("private accounting");
+    assert_eq!(
+        quarantined_extinct_copy_count(&state, &mixed, &unsupported_bindings, |id| {
+            id == unknown_id
+        }),
+        0
+    );
+}
+
+/// What only an ended daemon held keeps its binding, so that nothing takes it
+/// for unknown custody, but it has no charge. The others keep theirs in full.
+#[test]
+fn an_ended_obligation_restores_without_a_charge_and_leaves_the_others_held() {
+    let mut recovered = snapshot(&[Phase::AcquisitionPossible, Phase::UnknownHeld], false);
+    recovered.obligations[0].memory_claim =
+        crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    let (ended, held) = (
+        recovered.obligations[0].obligation_id,
+        recovered.obligations[1].obligation_id,
+    );
+    let (ledger, bindings) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| false,
+        &BTreeSet::from([ended]),
+        &BTreeSet::new(),
+    )
+    .expect("restore beside an unrelated hold");
+    let accounting = ledger.snapshot().expect("effective capacity");
+    assert_eq!(accounting.used, vector(2));
+    assert_eq!(accounting.held, 1);
+    assert_eq!(accounting.unknown_held, 1);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert_eq!(bindings.len(), 2);
+    {
+        let state = ledger.inner.lock().expect("private accounting");
+        assert!(!state.entries.contains_key(&bindings[&ended].reservation));
+        assert!(state.entries.contains_key(&bindings[&held].reservation));
+    }
+    let (ledger, _) = restore_accounting_after_exits(
+        2,
+        Metric::Known(vector(100)),
+        &recovered,
+        |_| false,
+        &BTreeSet::from([ended, held]),
+        &BTreeSet::new(),
+    )
+    .expect("restore when nothing is held");
+    let _new_work = ledger
+        .reserve(WorkloadDemand {
+            resources: Metric::Known(vector(100)),
+            limit_epoch: 2,
+            trial: false,
+        })
+        .expect("the whole charge is available again");
+}
+
+/// A joined copy's live demotion writes no journal transition, so restart
+/// reads the same full-R unknown-peak record it would have read before. With
+/// the extinction proof it restores exactly the live demoted charge and
+/// claims; without it, full R as before.
+#[test]
+fn a_live_demoted_copy_restarts_from_its_unchanged_full_r_record() {
+    use crate::adaptive_resources::{FamilyDemand, FamilyRole, FamilyRoleDemand, MemoryClaim};
+    let full = ResourceVector {
+        processes: 1,
+        hardware_slots: 0,
+        tuner_slots: 0,
+        ..vector(2)
+    };
+    let capacity = Metric::Known(vector(100));
+    let live = ResourceLedger::new(2, capacity).expect("live ledger");
+    let roles = [FamilyRoleDemand {
+        role: FamilyRole::Video,
+        demand: WorkloadDemand {
+            resources: Metric::Known(full),
+            limit_epoch: 2,
+            trial: false,
+        },
+        retained: None,
+    }];
+    let held = live
+        .reserve_families_claiming(
+            &[FamilyDemand {
+                identity: live.new_family().expect("copy family"),
+                roles: &roles,
+            }],
+            Some(&[MemoryClaim::UnknownProducerPeak]),
+        )
+        .expect("live copy R");
+    let binding = held[0].0.custody_binding();
+    let demoted = {
+        let mut state = live.inner.lock().expect("live accounting");
+        assert!(state.demote_extinct_copy(binding));
+        let entry = &state.entries[&binding.reservation];
+        (entry.resources, entry.memory_claim, entry.task_claim)
+    };
+
+    let mut recovered = snapshot(&[Phase::Sealed], false);
+    let record = &mut recovered.obligations[0];
+    record.memory_claim = MemoryClaim::UnknownProducerPeak;
+    record.resources = full;
+    let id = record.obligation_id;
+    recovered.total = full;
+    let (proven, bindings) =
+        restore_accounting_with_extinct_copies(3, capacity, &recovered, |candidate| {
+            candidate == id
+        })
+        .expect("restore the extinct copy");
+    {
+        let state = proven.inner.lock().expect("restored accounting");
+        let entry = &state.entries[&bindings[&id].reservation];
+        assert_eq!(
+            (entry.resources, entry.memory_claim, entry.task_claim),
+            demoted
+        );
+        assert_eq!(state.used, demoted.0);
+    }
+    let (unproven, bindings) =
+        restore_accounting_with_extinct_copies(3, capacity, &recovered, |_| false)
+            .expect("restore full R without a proof");
+    let state = unproven.inner.lock().expect("restored accounting");
+    let entry = &state.entries[&bindings[&id].reservation];
+    assert_eq!(entry.resources, full);
+    assert_eq!(entry.memory_claim, MemoryClaim::UnknownProducerPeak);
+    assert_eq!(state.used, full);
+}
+
 #[test]
 fn conflicting_recovered_claims_keep_every_hold_and_fence_new_work() {
     let mut recovered = snapshot(&[Phase::Sealed, Phase::Prepared], false);
     recovered.obligations[0].memory_claim =
         crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
-    let (ledger, _) = restore_accounting(2, Metric::Known(vector(100)), &recovered)
+    let (ledger, bindings) = restore_accounting(2, Metric::Known(vector(100)), &recovered)
         .expect("preserve inconsistent accounting without empty authority");
     let current = ledger
         .snapshot()
@@ -461,18 +961,36 @@ fn conflicting_recovered_claims_keep_every_hold_and_fence_new_work() {
     assert_eq!(current.used, vector(4));
     assert_eq!(current.held, 2);
     assert_eq!(current.unknown_held, 2);
-    assert!(matches!(
+    let reserve = || {
         ledger.reserve(WorkloadDemand {
             resources: Metric::Known(vector(1)),
             limit_epoch: 2,
             trial: false,
-        }),
-        Err(AdmissionRefusal::Unavailable)
+        })
+    };
+    assert!(matches!(
+        reserve(),
+        Err(AdmissionRefusal::InsufficientEvidence)
     ));
     assert_eq!(
         ledger.snapshot().expect("conservative holds").used,
         vector(4)
     );
+    // Reconciliation settles the old rows one at a time. The fence lasts as
+    // long as an unknown peak is held, not for the life of the process.
+    let settle = |obligation: Uuid| {
+        let reservation = bindings[&obligation].reservation;
+        let mut state = ledger.inner.lock().unwrap();
+        state.entries.get_mut(&reservation).unwrap().durable = None;
+        state.release(reservation).expect("settled recovered row");
+    };
+    settle(recovered.obligations[1].obligation_id);
+    assert!(matches!(
+        reserve(),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    settle(recovered.obligations[0].obligation_id);
+    drop(reserve().expect("nothing recovered is held any more"));
 }
 
 fn contained_video_reservation(
@@ -562,4 +1080,176 @@ fn restored_bounded_active_root_has_an_unknown_task_peak_and_serializes_containe
         Err(AdmissionRefusal::InsufficientEvidence)
     );
     assert_eq!(ledger.snapshot().expect("unchanged").used, vector(2));
+}
+
+/// In a container the daemon is the init of its PID namespace. On the same
+/// boot, a later init in another namespace proves that an earlier one ended.
+/// It proves nothing about a daemon that was not an init.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_earlier_container_init_has_exited_once_a_later_one_registered() {
+    let root = tempfile::tempdir().expect("durable TMPDIR fixture");
+    let earlier = |pid: u32, namespace: &str, marker: u64| {
+        let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        owner.owner_id = Uuid::new_v4();
+        owner.daemon_process.pid = pid;
+        owner.daemon_process.creation_marker = Some(marker);
+        owner.platform_domain.namespace = Some(namespace.into());
+        owner.platform_domain.continuity_provider =
+            Some(crate::resource_custody::recovery::PID_NAMESPACE_PROVIDER.into());
+        owner
+    };
+    let first = earlier(1, "7:4026532757", 1);
+    let shimmed = earlier(7, "7:4026532774", 2);
+    let second = earlier(1, "7:4026532811", 3);
+    let mut installation = InstallationContext::FirstInstallation;
+    for owner in [&first, &shimmed, &second] {
+        CustodyJournal::open(options(root.path(), owner.clone(), installation))
+            .expect("earlier instance")
+            .0
+            .drain()
+            .expect("earlier instance closed");
+        installation = InstallationContext::Existing;
+    }
+    let runtime = NodeResourceRuntime::open(options(
+        root.path(),
+        daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+        InstallationContext::Existing,
+    ))
+    .expect("this instance");
+    assert!(
+        runtime.previous_instance_settled(first.owner_id),
+        "the second init registered after the first one ended"
+    );
+    assert!(
+        !runtime.previous_instance_settled(shimmed.owner_id),
+        "a daemon under an init shim may leave children behind"
+    );
+    assert_eq!(
+        runtime.previous_instance_settled(second.owner_id),
+        std::process::id() == 1,
+        "only this instance came later, and it proves this only as an init"
+    );
+}
+
+/// An earlier instance is settled only when a reboot ended its processes and
+/// nothing it recorded is still charged. A same-boot crash outside a container
+/// proves neither.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_earlier_instance_settles_only_after_its_processes_and_charges_are_gone() {
+    let root = tempfile::tempdir().expect("durable TMPDIR fixture");
+    let earlier = |rebooted: bool| {
+        let mut owner = daemon_owner("fixture-node".into(), "fixture-cluster".into());
+        owner.owner_id = Uuid::new_v4();
+        // Not the init of a PID namespace, even when the tests run as one.
+        owner.daemon_process.pid = 4_242;
+        if rebooted {
+            owner.os_boot = BootIdentity::Known {
+                value: Uuid::new_v4(),
+                provider: "linux_kernel_boot_id".into(),
+                version: 1,
+            };
+        }
+        owner
+    };
+    let (charged, clean, crashed) = (earlier(true), earlier(true), earlier(false));
+    let (journal, _) = CustodyJournal::open(options(
+        root.path(),
+        charged.clone(),
+        InstallationContext::FirstInstallation,
+    ))
+    .expect("first instance");
+    let ledger = ResourceLedger::new(1, Metric::Known(vector(100))).expect("fixture ledger");
+    let (reservation, _) = ledger
+        .reserve(WorkloadDemand {
+            resources: Metric::Known(vector(2)),
+            limit_epoch: 1,
+            trial: false,
+        })
+        .expect("fixture binding");
+    let operation = Uuid::new_v4();
+    journal
+        .prepare(
+            operation,
+            PrepareBatch {
+                obligations: vec![NewObligation {
+                    runtime_binding: reservation.custody_binding(),
+                    allocation_epoch: 1,
+                    resources: vector(2),
+                    manifest: manifest(charged.owner_id),
+                }],
+                families: vec![FamilyRequest {
+                    family: journal.new_family(),
+                    roles: vec![(Role::Video, RoleTarget::New(0))],
+                }],
+                trial: false,
+            },
+            Instant::now() + Duration::from_secs(30),
+        )
+        .expect("prepare enqueued")
+        .wait()
+        .await
+        .expect("prepare committed");
+    journal.acknowledge(operation).expect("ack");
+    journal.drain().expect("first instance closed");
+    for owner in [&clean, &crashed] {
+        CustodyJournal::open(options(
+            root.path(),
+            owner.clone(),
+            InstallationContext::Existing,
+        ))
+        .expect("later instance")
+        .0
+        .drain()
+        .expect("later instance closed");
+    }
+    let mut runtime = NodeResourceRuntime::open(options(
+        root.path(),
+        daemon_owner("fixture-node".into(), "fixture-cluster".into()),
+        InstallationContext::Existing,
+    ))
+    .expect("this instance");
+    assert_eq!(runtime.accounting().expect("restored").used, vector(2));
+    assert!(runtime.previous_instance_settled(clean.owner_id));
+    assert!(
+        !runtime.previous_instance_settled(charged.owner_id),
+        "its restored custody is still charged"
+    );
+    assert!(
+        !runtime.previous_instance_settled(crashed.owner_id),
+        "its children may still run"
+    );
+    assert!(!runtime.previous_instance_settled(runtime.owner().owner_id));
+    assert!(
+        !runtime.previous_instance_settled(Uuid::new_v4()),
+        "never recorded here"
+    );
+
+    // The restart check exempts a quarantined extinct copy under the canonical
+    // rendition root, and only there. This proof has to agree with it.
+    let renditions = std::fs::canonicalize(root.path())
+        .expect("canonical fixture")
+        .join("renditions");
+    let obligation = runtime.recovery().obligations[0].obligation_id;
+    runtime
+        .journal
+        .quarantine_extinct_copy_for_test(obligation, renditions.join("copy"));
+    runtime.rendition_root = Some(renditions);
+    for canonical in [false, true] {
+        runtime.rendition_root_is_canonical = canonical;
+        assert_eq!(
+            runtime.previous_instance_settled(charged.owner_id),
+            canonical
+        );
+        assert_eq!(
+            runtime.has_unreconciled_custody_outside_rolling_copy_quarantine(),
+            !canonical
+        );
+    }
+    assert_eq!(
+        runtime.accounting().expect("restored").used,
+        vector(2),
+        "the exemption refunds nothing"
+    );
 }

@@ -18,14 +18,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DOC = ROOT / "docs" / "INTEGRATION.md"
-SCAN = ROOT / "crates" / "plurxd" / "src" / "http" / "scan.rs"
+SCAN = ROOT / "crates" / "plurxd-http" / "src" / "http" / "scan.rs"
 SIDECAR = ROOT / "crates" / "plurx-core" / "src" / "store" / "scan_request_v2.rs"
 JOBS_SQL = ROOT / "crates" / "plurx-core" / "src" / "store" / "background_jobs.rs"
-LIBRARY_WORK = ROOT / "crates" / "plurxd" / "src" / "library_work.rs"
+LIBRARY_WORK = ROOT / "crates" / "plurxd-app" / "src" / "library_work.rs"
 WAIT_WRITERS = [
-    ROOT / "crates" / "plurxd" / "src" / "library_work.rs",
-    ROOT / "crates" / "plurxd" / "src" / "library_work" / "env.rs",
-    ROOT / "crates" / "plurxd" / "src" / "background_jobs.rs",
+    LIBRARY_WORK,
+    ROOT / "crates" / "plurxd-app" / "src" / "library_work" / "env.rs",
+    ROOT / "crates" / "plurxd-admission" / "src" / "background_jobs.rs",
 ]
 
 

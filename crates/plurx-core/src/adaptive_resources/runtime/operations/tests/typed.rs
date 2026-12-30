@@ -42,7 +42,7 @@ pub(super) fn prepare_typed(
 
 #[tokio::test]
 async fn typed_prepare_uses_actual_graph_identity_and_one_retained_runtime_charge() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let plan = typed_plan();
     let members: Vec<_> = plan
@@ -83,7 +83,7 @@ async fn typed_prepare_uses_actual_graph_identity_and_one_retained_runtime_charg
 
 #[tokio::test]
 async fn dropped_typed_prepare_selection_preserves_every_role_until_cancel_commit() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     drop(prepare_typed(
         &runtime,
@@ -120,7 +120,7 @@ async fn dropped_typed_prepare_selection_preserves_every_role_until_cancel_commi
 
 #[tokio::test]
 async fn typed_prepare_rollback_and_epoch_change_use_the_same_no_acquisition_refund_path() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let owner = prepare_typed(
         &runtime,
@@ -150,7 +150,7 @@ async fn typed_prepare_rollback_and_epoch_change_use_the_same_no_acquisition_ref
 
 #[tokio::test]
 async fn typed_acquisition_enrichment_cannot_use_legacy_dto_or_early_all_closed_settlement() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::test_tempdir().unwrap();
     let runtime = runtime(root.path());
     let owner = prepare_typed(&runtime, vec![typed_plan()], false);
     runtime

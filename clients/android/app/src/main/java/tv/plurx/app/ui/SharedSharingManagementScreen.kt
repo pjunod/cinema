@@ -28,6 +28,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     val draft = remember(draftRevision) { secrets.snapshot() }
     var libraries by remember { mutableStateOf<List<SharedSharingLocalLibrary>>(emptyList()) }
     var imports by remember { mutableStateOf<List<SharedSharingImport>>(emptyList()) }
+    var unmanagedImports by remember { mutableStateOf<List<SharedSharingUnmanagedImport>>(emptyList()) }
     var exports by remember { mutableStateOf<List<SharedSharingExport>>(emptyList()) }
     var manifest by remember { mutableStateOf<SharedSharingEndpointManifest?>(null) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -46,6 +47,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     val networkDraft = remember(networkDraftRevision) { networkSecrets.snapshot() }
     val uriHandler = LocalUriHandler.current
     var networkLinks by remember { mutableStateOf<List<SharedSharingManagementClient.NetworkShare>>(emptyList()) }
+    var networkReasons by remember { mutableStateOf<List<String>>(emptyList()) }
     var networkWaiting by remember { mutableStateOf(false) }
     suspend fun run(operation: suspend (SharedSharingManagementClient) -> Unit) {
         if (secrets.snapshot() == null || busy) return
@@ -54,33 +56,40 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
         catch (failure: Exception) { if (failure is CancellationException) throw failure; message = "${failure.message ?: "Management request failed"}. Refresh current generations before retrying explicitly." }
         finally { networkWaiting = false; networkLinks = emptyList(); busy = false }
     }
-    suspend fun connect(client: SharedSharingManagementClient, value: String, revision: Long): Boolean {
+    // `accept` only for the administrator's own Import: it lets Cinema accept
+    // the invitation's Tailscale shares with the saved key.
+    suspend fun connect(client: SharedSharingManagementClient, value: String, revision: Long, accept: Boolean = false): Boolean {
         if (!value.startsWith("cinema-connect-v1:")) return true
-        var connection = client.connection(value)
+        val first = if (accept) client.acceptConnection(value) else client.connection(value)
+        var connection = first
         if (!secrets.accepts(revision)) return false
         if (!connection.connected && connection.shares.isNotEmpty()) {
-            networkLinks = connection.shares; networkWaiting = true
-            message = "Authorize the private connection using the importing Cinema server's Tailscale account. Import continues automatically."
-            repeat(100) {
+            val authorize = "Authorize the private connection using the importing Cinema server's Tailscale account. Import continues automatically."
+            networkLinks = first.links; networkReasons = first.reasons(late = false); networkWaiting = true
+            message = if (networkLinks.isEmpty()) "Connecting to the other Cinema. Import continues automatically." else authorize
+            repeat(100) { attempt ->
+                // An accepted share connects within seconds. After that, say
+                // what to check.
+                if (attempt == 10) networkReasons = first.reasons(late = true)
                 delay(3000)
                 if (!networkWaiting || !secrets.accepts(revision)) return false
                 connection = client.connection(value, probe = true)
                 if (connection.connected) { networkWaiting = false; networkLinks = emptyList(); return true }
             }
             networkWaiting = false; networkLinks = emptyList()
-            error("Private connection is not ready. Finish Tailscale authorization and retry this invitation.")
+            error(if (first.links.isEmpty()) "The other Cinema did not answer. Check that it is running, then retry this invitation" else "Private connection is not ready. Finish Tailscale authorization and retry this invitation.")
         }
         return secrets.accepts(revision)
     }
     suspend fun load() = run { client ->
         val local = client.libraries(); val imported = client.imports(); val page = client.exports(); val endpoints = client.endpoints()
         client.requireCurrent(); if (secrets.snapshot() != null) {
-            libraries = local; imports = imported; exports = page.rows; nextExport = page.next; cursors.clear(); manifest = endpoints; message = "Current management snapshot loaded."
+            libraries = local; imports = imported.managed; unmanagedImports = imported.unmanaged; exports = page.rows; nextExport = page.next; cursors.clear(); manifest = endpoints; message = "Current management snapshot loaded."
         }
     }
     DisposableEffect(secrets) { onDispose { networkWaiting = false; networkLinks = emptyList(); networkSecrets.leave(); secrets.leave() } }
     LaunchedEffect(draftRevision) {
-        if (secrets.snapshot() == null) { networkWaiting = false; networkLinks = emptyList(); imports = emptyList(); exports = emptyList(); invitationId = null; editingExport = null; editingImport = null; editingEndpoints = null; confirmation = null }
+        if (secrets.snapshot() == null) { networkWaiting = false; networkLinks = emptyList(); imports = emptyList(); unmanagedImports = emptyList(); exports = emptyList(); invitationId = null; editingExport = null; editingImport = null; editingEndpoints = null; confirmation = null }
     }
     LaunchedEffect(Unit) { load() }
     BackHandler { secrets.leave(); onBack() }
@@ -99,7 +108,8 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 run { client -> client.authorizeNetwork(requested.invitation); client.requireCurrent(); message = "Tailscale account connected on this Cinema server." }
             } }) { Text("Connect Tailscale account") }
             if (networkWaiting) {
-                Text("Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically.")
+                networkReasons.forEach { Text(it) }
+                Text(if (networkLinks.isEmpty()) (if (networkReasons.isEmpty()) "Cinema authorized the Tailscale connection with the saved API key. " else "") + "Import continues automatically when it can connect." else "Authorize with the Tailscale account used by the importing Cinema server. Import continues automatically.")
                 networkLinks.forEach { share -> TextButton(onClick = { uriHandler.openUri(share.url) }) { Text("Authorize connection to ${share.fqdn}") } }
                 TextButton(onClick = { networkWaiting = false; networkLinks = emptyList() }) { Text("Cancel connection") }
             }
@@ -119,7 +129,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                     val result = client.invite(selection); client.requireCurrent()
                     if (secrets.snapshot() != null) {
                         invitationId = result.id
-                        if (secrets.accepts(requested.revision)) secrets.edit(invitation = result.invitation)
+                        if (secrets.accepts(requested.revision)) secrets.edit(invitation = result.invitation, packedQr = result.invitation_qr)
                         message = "Invitation created. Compare recipient pairing codes before approval. A newer edit is preserved."
                     }
                 }
@@ -130,7 +140,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
             Button(enabled = !busy && draft.invitation.isNotEmpty(), onClick = { scope.launch {
                 val requested = secrets.snapshot() ?: return@launch
                 run { client ->
-                    if (!connect(client, requested.invitation, requested.revision)) return@run
+                    if (!connect(client, requested.invitation, requested.revision, accept = true)) return@run
                     val result = client.importSource(requested.invitation); client.requireCurrent()
                     if (secrets.snapshot() != null) { imports = imports.filterNot { it.`import`.id == result.`import`.id } + result; secrets.clear(requested.revision); message = "Source imported. Compare pairing code with the exporting server." }
                 }
@@ -158,7 +168,15 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 TextButton(enabled = !busy && row.`import`.state == "active", onClick = { editingImport = row }) { Text("Manage B viewer assignments") }
                 TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Disconnect Source") }
             }
-            if (imports.isEmpty()) Text("No imported Sources.")
+            // Read-only: the app shows that the import exists, so it is neither
+            // mistaken for lost nor imported twice, but offers no action it
+            // could not check first.
+            unmanagedImports.forEach { row ->
+                Text(row.sourceName ?: "Imported Source", style = MaterialTheme.typography.titleMedium)
+                row.state?.let { Text(it) }
+                Text("This app can’t manage this imported Source. Manage it from the web app. Your other Sources are unaffected.")
+            }
+            if (imports.isEmpty() && unmanagedImports.isEmpty()) Text("No imported Sources.")
             Text("Exports", style = MaterialTheme.typography.titleLarge)
             exports.forEach { row ->
                 TextButton(onClick = { editingExport = row }) { Text("${row.recipient_name} · ${row.grant.state}") }
@@ -241,7 +259,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
         val requested = authority.snapshot() ?: return; if (busy) return; busy = true; readCurrent = false
         try {
             val client = SharedSharingManagementClient.create()
-            val row = client.imports().firstOrNull { it.`import`.id == source.id }?.`import`
+            val row = client.imports().managed.firstOrNull { it.`import`.id == source.id }?.`import`
             require(row != null && row.source_server_id == source.source_server_id && row.catalogue_epoch == source.catalogue_epoch && row.state == "active")
             val assignments = client.assignments(row); val sourceScope = client.sourceLibraries(row); val viewers = client.viewers()
             val result = SharedSharingAssignmentMatrix(row, assignments, sourceScope, viewers)
@@ -330,7 +348,7 @@ private sealed interface SharedSharingEndpointTarget {
                     revision = manifest?.revision ?: 0; fields = manifest?.endpoints?.map(::SharedSharingEndpointFields) ?: listOf(SharedSharingEndpointFields())
                 }
                 is SharedSharingEndpointTarget.Source -> {
-                    val row = client.imports().firstOrNull { it.`import`.id == target.row.id }?.`import`
+                    val row = client.imports().managed.firstOrNull { it.`import`.id == target.row.id }?.`import`
                     require(row != null && row.source_server_id == target.row.source_server_id && row.catalogue_epoch == target.row.catalogue_epoch && row.state in listOf("claiming", "pending", "active"))
                     client.requireCurrent(); if (!authority.accepts(request.revision)) return
                     source = row; fields = row.endpoints.map(::SharedSharingEndpointFields)

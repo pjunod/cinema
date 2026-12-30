@@ -522,6 +522,101 @@ async fn foreground_startup_reprojects_after_nested_root_is_added() {
     );
 }
 
+#[tokio::test]
+async fn playback_startup_blocks_title_scan_and_fragment_index_on_the_storage_domain() {
+    use super::super::background_jobs_resources::{
+        register_foreground, ForegroundSourceOwner, ForegroundSourcePolicy,
+    };
+
+    let store = roots_store(
+        &["/movies", "/analysis"],
+        &[(1, "/movies/playback.mkv"), (2, "/analysis/background.mkv")],
+    )
+    .await;
+    map_domain(&store, "/movies", "shared-disk").await;
+    map_domain(&store, "/analysis", "shared-disk").await;
+    let scanner_digest = "a".repeat(64);
+    sql(
+        &store,
+        &format!(
+            "INSERT INTO dv_title_jobs_demand(revision,file_id,scanner_digest) VALUES(1,2,'{scanner_digest}')"
+        ),
+    )
+    .await;
+    let mut title_scan = job(0, false, 2, 1_000);
+    title_scan.payload = JobPayload::DvTitleScan {
+        file_id: 2,
+        source_size: 100,
+        source_mtime: 1,
+        probe_revision: 1,
+        scanner_digest,
+    };
+    title_scan.dedupe_key = "dv-title:startup-source-test".into();
+    title_scan.request.scope = "dv-title".into();
+    title_scan.request.consumer_kind = "dv_title_scan".into();
+    title_scan.request.consumer_ref = "2".into();
+    let title_scan_id = title_scan.id.clone();
+    let outcome = store
+        .enqueue_job(title_scan)
+        .await
+        .expect("enqueue title scan");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    let fragment_index_id = enqueue_file(&store, 1, 2, false, 1_000).await;
+    let owner = ForegroundSourceOwner {
+        owner_id: uuid::Uuid::new_v4().to_string(),
+        lifetime_id: "startup-playback".into(),
+        session_incarnation: uuid::Uuid::new_v4().to_string(),
+        producer_attempt: "producer-1".into(),
+        node_id: "node-a".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 1,
+        source_generation: "source:1".into(),
+        policy: ForegroundSourcePolicy::Rolling,
+    };
+    register_foreground(&store, owner, 1_000, 2_000)
+        .await
+        .expect("register playback")
+        .expect("foreground lease");
+
+    let jobs = [
+        (title_scan_id, JobKind::DvTitleScan),
+        (fragment_index_id, JobKind::FragmentIndexBuild),
+    ];
+    for (id, kind) in &jobs {
+        let mut active = claim_on(id, 0, "node-b", 1_001);
+        active.kind = *kind;
+        let verdict = store
+            .explain_job_claim(active.clone())
+            .await
+            .expect("explain claim")
+            .expect("job exists");
+        assert_eq!(
+            verdict.block,
+            Some(ClaimBlock::ForegroundWindow),
+            "{kind:?}"
+        );
+        assert!(
+            claimed(&store, active).await.is_none(),
+            "{kind:?} must yield to startup on another root and node sharing the disk"
+        );
+    }
+
+    for (id, kind) in jobs {
+        // An expired, non-quiescent lease still protects the disk for 60 s.
+        let mut expired = claim_on(&id, 0, "node-b", 62_001);
+        expired.kind = kind;
+        assert!(
+            claimed(&store, expired).await.is_some(),
+            "{kind:?} must be eligible after the startup lease and its grace period"
+        );
+    }
+}
+
 /// The raw v1 resume command is subject to the same root maintenance cap as
 /// the new Rust API. A paused live job may use the third, live-only slot.
 #[tokio::test]
@@ -990,6 +1085,139 @@ async fn source_resource_point_lookups_do_not_scan_owner_catalogs() {
     }
 }
 
+/// Background-job writes correlate the required-resources view on an outer
+/// `job.id`. SQLite pushes only a subquery-constant term into a compound
+/// view, so a compound view is rebuilt for every job on each such write.
+/// The plan of every correlated shape, and of the batch lease renewal, must
+/// search the one job instead.
+#[tokio::test]
+async fn correlated_job_resource_checks_search_one_job() {
+    let store = roots_store(&["/media"], &[(1, "/media/movie.mkv")]).await;
+    let renew = super::super::background_jobs::RENEW_SQL;
+    let plans = store
+        .with_read(move |connection| {
+            let queries = [
+                ("single-row update", "EXPLAIN QUERY PLAN UPDATE background_jobs AS job SET priority=priority WHERE job.id=json_extract(?1,'$.job_id') AND NOT EXISTS(SELECT 1 FROM background_job_required_resources required WHERE required.job_id=job.id AND NOT EXISTS(SELECT 1 FROM background_job_reservations held WHERE held.job_id=job.id AND held.resource_key=required.resource_key))".to_owned()),
+                ("batch", "EXPLAIN QUERY PLAN SELECT job.id FROM json_each(?1,'$.tokens') token JOIN background_jobs job ON job.id=json_extract(token.value,'$.job_id') WHERE NOT EXISTS(SELECT 1 FROM background_job_required_resources required WHERE required.job_id=job.id)".to_owned()),
+                ("in", "EXPLAIN QUERY PLAN SELECT job.id FROM background_jobs job WHERE job.id IN (SELECT value FROM json_each(?1)) AND EXISTS(SELECT 1 FROM background_job_required_resources required WHERE required.job_id=job.id)".to_owned()),
+                ("join", "EXPLAIN QUERY PLAN SELECT required.resource_key FROM json_each(?1) token JOIN background_jobs job ON job.id=token.value JOIN background_job_required_resources required ON required.job_id=job.id".to_owned()),
+                ("renew", format!("EXPLAIN QUERY PLAN {renew}")),
+            ];
+            let mut plans = Vec::new();
+            for (name, query) in queries {
+                let mut statement = connection.prepare(&query)?;
+                let details = statement
+                    .query_map([rusqlite::types::Null], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                plans.push((name, details.join("\n")));
+            }
+            Ok(plans)
+        })
+        .await
+        .expect("explain correlated job resource checks");
+
+    for (name, plan) in &plans {
+        for forbidden in [
+            "SCAN job",
+            "SCAN background_jobs",
+            // A job reaches its file and item by primary key, never by a
+            // scan of the catalogue.
+            "SCAN file",
+            "SCAN source_file",
+            "SCAN item",
+            "CO-ROUTINE background_job_required_resources",
+            "MATERIALIZE background_job_required_resources",
+        ] {
+            assert!(
+                !plan.contains(forbidden),
+                "{name} check rebuilds job resources (`{forbidden}`):\n{plan}"
+            );
+        }
+    }
+}
+
+/// The per-job view returns exactly the rows of the view it replaces, on a
+/// fixture that reaches every arm: file and library jobs, rooted and
+/// unrooted libraries, a storage domain, providers, excluded kinds and a
+/// subtitle model job without a target (a NULL key nothing can satisfy).
+#[test]
+fn per_job_resources_match_their_predecessor() {
+    // The predecessor stays at v152 as later migrations are appended.
+    let conn = SqliteStore::open_migrated_through(
+        super::super::sqlite::JOB_RESOURCES_VERSION as usize - 1,
+    )
+    .expect("store before per-job resources");
+    conn.execute_batch(
+        "INSERT INTO libraries(id,name,kind,paths) VALUES(1,'rooted','movies','[\"/media/a\",\"/media/b/\"]'),(2,'bare','movies','[]');
+         INSERT INTO background_storage_domains(library_id,root_path,domain_id) VALUES(1,'/media/a','nas');
+         INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','A','A'),(2,2,'movie','B','B'),(3,1,'movie','C','C');
+         INSERT INTO files(id,item_id,path,size,mtime) VALUES(1,1,'/media/a/one.mkv',1,1),(2,2,'/elsewhere/two.mkv',1,1),(3,3,'/outside/three.mkv',1,1);",
+    )
+    .expect("catalogue fixture");
+    for (id, kind, payload, target) in [
+        ("file-rooted", "media_probe", r#"{"file_id":1}"#, None),
+        ("file-bare", "media_probe", r#"{"file_id":2}"#, None),
+        ("file-outside", "media_probe", r#"{"file_id":3}"#, None),
+        (
+            "file-missing",
+            "media_probe",
+            r#"{"file_id":99,"item_id":1}"#,
+            None,
+        ),
+        ("item", "metadata_refresh", r#"{"item_id":3}"#, None),
+        ("scan", "library_scan", r#"{"library_id":1}"#, None),
+        ("scan-bare", "library_scan", r#"{"library_id":2}"#, None),
+        (
+            "scan-targeted",
+            "library_scan",
+            r#"{"library_id":1,"generation":"library-targeted-v1"}"#,
+            None,
+        ),
+        ("embedding", "semantic_embedding", r#"{"file_id":1}"#, None),
+        ("model", "subtitle_model_operation", "{}", Some("node-a")),
+        ("model-untargeted", "subtitle_model_operation", "{}", None),
+        ("orphan", "media_probe", "{}", None),
+    ] {
+        conn.execute(
+            "INSERT INTO background_jobs(id,kind,payload_version,payload_json,dedupe_key,priority,state,not_before_ms,created_at_ms,updated_at_ms,target_node_id) VALUES(?1,?2,1,?3,?1,0,'queued',1,1,1,?4)",
+            rusqlite::params![id, kind, payload, target],
+        )
+        .expect("job fixture");
+    }
+    let rows = |conn: &rusqlite::Connection| {
+        let mut statement = conn
+            .prepare("SELECT job_id,resource_key FROM background_job_required_resources ORDER BY job_id,resource_key")
+            .expect("required resources");
+        statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
+            .expect("rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("required resource rows")
+    };
+    let before = rows(&conn);
+    assert!(
+        before
+            .iter()
+            .any(|(job, key)| job == "model-untargeted" && key.is_none())
+            && before
+                .iter()
+                .any(|(_, key)| key.as_deref() == Some("source_io:nas"))
+            && before
+                .iter()
+                .any(|(job, key)| job == "scan-bare" && key.as_deref() == Some("source_io")),
+        "the fixture reaches the NULL, domain and unrooted arms: {before:#?}"
+    );
+    conn.execute_batch(super::super::source_leases::JOB_RESOURCES_MIGRATION)
+        .expect("per-job resources");
+    assert_eq!(rows(&conn), before);
+    assert!(super::super::source_leases::job_resources_installed(
+        &super::super::sqlite::catalogue(&conn).expect("catalogue")
+    )
+    .expect("classified per-job layout"));
+}
+
 fn dispatch_contenders_view(sql: &str) -> &str {
     sql.split("-- next statement")
         .map(str::trim)
@@ -1149,5 +1377,218 @@ fn v1_playback_without_file_metadata_protects_new_roots_through_its_window() {
             admitted, 1,
             "the post-window proposal creates a real source lease"
         );
+    }
+}
+
+/// Both classes of the preview sweep, on the real catalogue with root keys.
+/// A job a viewer waits for keeps them off its own root, claimed or not, and
+/// queued maintenance keeps them off none.
+#[tokio::test]
+async fn the_preview_sweep_makes_way_only_on_the_root_a_viewer_waits_for() {
+    use super::super::background_jobs_resources::{
+        background_may_continue, register_background_custody, BackgroundSourceOwner,
+    };
+
+    let store = roots_store(
+        &["/media/a", "/media/b"],
+        &[
+            (1, "/media/a/film.mkv"),
+            (2, "/media/b/film.mkv"),
+            (3, "/media/a/other.mkv"),
+            (4, "/media/b/other.mkv"),
+        ],
+    )
+    .await;
+    enqueue_file(&store, 0, 3, false, 1_000).await;
+    enqueue_file(&store, 1, 4, false, 1_000).await;
+
+    let mut readers = Vec::new();
+    for (class, slot, file_id) in [
+        ("scrub-read", 0, 1_i64),
+        ("scrub-read", 1, 2),
+        ("idle-read", 0, 1),
+        ("idle-read", 1, 2),
+    ] {
+        let resource = format!("{class}:node-a:{slot}");
+        sql(
+            &store,
+            &format!("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES('{resource}','node-a',1,1,60000,1000)"),
+        )
+        .await;
+        let lease = crate::cluster::coordination::Lease {
+            resource,
+            owner_node_id: "node-a".into(),
+            fence: 1,
+            revision: 1,
+            expires_at_unix_ms: 60_000,
+        };
+        let (source_size, source_mtime) = (100, 1);
+        readers.push(if class == "scrub-read" {
+            BackgroundSourceOwner::ReadAttestation {
+                lease,
+                file_id,
+                source_size,
+                source_mtime,
+            }
+        } else {
+            BackgroundSourceOwner::IdleReader {
+                lease,
+                file_id,
+                source_size,
+                source_mtime,
+            }
+        });
+    }
+    // The idle class first: it does not go beside viewer preparation.
+    for reader in [&readers[2], &readers[3]] {
+        let receipt = register_background_custody(&store, reader.clone(), 1_001)
+            .await
+            .expect("idle admission")
+            .expect("queued maintenance refuses nothing");
+        assert!(
+            super::super::background_jobs_resources::release_background_custody(
+                &store, receipt, 1_002
+            )
+            .await
+            .expect("idle release")
+        );
+    }
+    for reader in [&readers[0], &readers[1]] {
+        assert!(register_background_custody(&store, reader.clone(), 1_003)
+            .await
+            .expect("pictures admission")
+            .is_some());
+    }
+
+    let awaited = enqueue_file(&store, 2, 3, true, 1_004).await;
+    sql(
+        &store,
+        &format!("UPDATE background_job_waiters SET consumer_kind='playback_fragment',state='pending',deadline_ms=5000 WHERE job_id='{awaited}'"),
+    )
+    .await;
+    assert!(
+        !background_may_continue(&store, readers[0].clone(), 1_005)
+            .await
+            .expect("pictures authority"),
+        "a viewer waits for this root"
+    );
+    assert!(
+        background_may_continue(&store, readers[1].clone(), 1_005)
+            .await
+            .expect("pictures authority"),
+        "nobody waits for the other root"
+    );
+    assert!(
+        background_may_continue(&store, readers[0].clone(), 5_001)
+            .await
+            .expect("pictures authority"),
+        "the viewer's deadline passed"
+    );
+
+    // The same for an analysis, on the other root.
+    sql(
+        &store,
+        "INSERT INTO analysis_requests(request_id,file_id,source_size,source_mtime,component,video_identity,pipeline_version,requested_generation,force_rebuild,target_node_id,state,fence,not_before_ms,created_at_ms,updated_at_ms)
+         VALUES('awaited-analysis',4,100,1,'fragment_index','video:4:identity','contract:1','generation',0,'node-a','queued',0,0,5001,5001)",
+    )
+    .await;
+    sql(
+        &store,
+        "INSERT INTO background_job_waiters(request_scope,request_id,request_digest,job_id,consumer_kind,consumer_ref,priority,state,receipt_expires_ms,created_at_ms,updated_at_ms,deadline_ms)
+         VALUES('playback-analysis','viewer','digest','awaited-analysis','playback_fragment','awaited-analysis',3,'pending',90000,5001,5001,9000)",
+    )
+    .await;
+    assert!(!background_may_continue(&store, readers[1].clone(), 5_002)
+        .await
+        .expect("pictures authority"));
+    assert!(background_may_continue(&store, readers[0].clone(), 5_002)
+        .await
+        .expect("pictures authority"));
+}
+
+/// The pictures of an opened film are read while its stream is well ahead, and
+/// not while it is not. Everything else keeps waiting for a proven pause.
+#[tokio::test]
+async fn pictures_are_read_beside_a_stream_that_is_well_ahead() {
+    use super::super::background_jobs_resources::{
+        background_may_continue, register_background_custody, release_background_custody,
+        BackgroundSourceOwner,
+    };
+
+    let store = roots_store(&["/media/a"], &[(1, "/media/a/film.mkv")]).await;
+    let reader = |class: &str| {
+        let resource = format!("{class}:node-a:0");
+        let lease = crate::cluster::coordination::Lease {
+            resource: resource.clone(),
+            owner_node_id: "node-a".into(),
+            fence: 1,
+            revision: 1,
+            expires_at_unix_ms: 60_000,
+        };
+        let owner = BackgroundSourceOwner::ReadAttestation {
+            lease,
+            file_id: 1,
+            source_size: 100,
+            source_mtime: 1,
+        };
+        (resource, owner)
+    };
+    let (pictures_lease, pictures) = reader("scrub-read");
+    let (other_lease, other) = reader("subtitle-read-attest");
+    for resource in [pictures_lease, other_lease] {
+        sql(
+            &store,
+            &format!("INSERT INTO job_leases(resource,owner_node_id,fence,revision,expires_at_ms,updated_at_ms) VALUES('{resource}','node-a',1,1,60000,1000)"),
+        )
+        .await;
+    }
+    sql(
+        &store,
+        "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,projection_json,started_at_ms,renewed_at_ms,expires_at_ms)
+         VALUES('stream','playback','stream',1,'node-a','{}',(SELECT json_group_array(resource_key) FROM source_lease_file_resources WHERE file_id=1),'startup','{}',1000,1000,40000)",
+    )
+    .await;
+    let stream = |phase: &str, lead: &str, observed: i64| {
+        format!("UPDATE source_leases SET phase='{phase}',projection_json='{{\"source_quiescent\":false,\"contiguous_lead_ms\":{lead},\"low_ms\":48000,\"high_ms\":80000,\"observed_at_ms\":{observed}}}' WHERE lease_id='stream'")
+    };
+    for (phase, lead, observed, now, may) in [
+        ("startup", "null", 1_000, 1_001, false),
+        ("refill", "null", 1_000, 1_001, false),
+        ("refill", "48000", 1_000, 1_001, false),
+        ("refill", "48001", 1_000, 1_001, true),
+        ("refill", "90000", 1_000, 15_999, true),
+        // Nobody looked for a while, so the buffer may be gone.
+        ("refill", "90000", 1_000, 16_000, false),
+        ("cleanup_pending", "90000", 1_000, 1_001, false),
+        // The stream's server went away without saying that it stopped.
+        ("refill", "90000", 39_999, 40_001, false),
+    ] {
+        let case = format!("{phase}, {lead} ahead, seen {observed}, now {now}");
+        sql(&store, &stream(phase, lead, observed)).await;
+        let registered = register_background_custody(&store, pictures.clone(), now)
+            .await
+            .expect("pictures admission");
+        assert_eq!(registered.is_some(), may, "{case}");
+        assert!(
+            register_background_custody(&store, other.clone(), now)
+                .await
+                .expect("admission")
+                .is_none(),
+            "{case}: no other read"
+        );
+        let Some(registered) = registered else {
+            continue;
+        };
+        // A run that began beside it ends when the buffer runs low.
+        assert!(background_may_continue(&store, pictures.clone(), now)
+            .await
+            .expect("pictures authority"));
+        sql(&store, &stream(phase, "47999", now)).await;
+        assert!(!background_may_continue(&store, pictures.clone(), now)
+            .await
+            .expect("pictures authority"));
+        assert!(release_background_custody(&store, registered, now)
+            .await
+            .expect("release"));
     }
 }

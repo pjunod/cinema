@@ -14,7 +14,14 @@ function pbTotalSec(){ const v=document.getElementById("video");
   // none: pbTick draws an indeterminate bar and seekTo refuses fraction seeks.
   if(PLAYER&&PLAYER.method&&PLAYER.method!=='direct_play') return 0;
   return (v&&isFinite(v.duration)&&v.duration>0)?((PLAYER&&PLAYER.offset)||0)+v.duration:0; }
-function pbPosSec(){ const v=document.getElementById("video"); if(PLAYER?.mediaAttachment?.nativePositionPending)return ((PLAYER.bookOffset||0)/1000)+(PLAYER.controlPositionHintSec||0); return Math.max(0,((PLAYER&&PLAYER.bookOffset)||0)/1000+((PLAYER&&PLAYER.offset)||0)+((v&&v.currentTime)||0)); }
+function pbPosSec(){
+  const v=document.getElementById("video");
+  const bookOffset=(PLAYER?.bookOffset||0)/1000;
+  const attachment=PLAYER?.mediaAttachment;
+  if(attachment?.naturalEndMs!=null) return bookOffset+attachment.naturalEndMs/1000;
+  if(attachment?.nativePositionPending) return bookOffset+(PLAYER.controlPositionHintSec||0);
+  return Math.max(0,bookOffset+(PLAYER?.offset||0)+(v?.currentTime||0));
+}
 // A stream-changing command issued while a seek is still landing belongs at
 // the seek destination, not at the predecessor element's last observed clock.
 // The committed target is the playback intent; currentTime is only evidence
@@ -338,7 +345,8 @@ function playbackProgressTick(v,p,frameSample=false){
   // measured from.
   if(!frameSample) samplePreparedSwitchFrames(p,v);
   const pending=p.controlSeek;
-  const active=(p.wantsPlayback??!v.paused)&&!v.ended&&!document.hidden
+  const active=p.mediaAttachment?.naturalEndMs==null
+    &&(p.wantsPlayback??!v.paused)&&!v.ended&&!document.hidden
     &&(p.started||pending?.executed);
   if(!active){
     if(frameSample) return;
@@ -537,6 +545,8 @@ function settlePlaybackControlSeek(v,p,presentedMediaTime,presentedFrameSequence
   pending.localVodSeekCleanup?.();
   finishPlaybackSeekTelemetry(p,pending,provenance==="positioned"?"seek_positioned":"seek_resumed");
   p.controlSeek=null;
+  if(!p.sessionId&&!p.sharedDirect&&!p.copyHls&&typeof scheduleAudioRouteCheck==="function")
+    scheduleAudioRouteCheck();
   // Only the proven destination (or explicit paused positioning above) ends
   // this intent. Predecessor movement and currentTime assignment cannot.
   playbackSurfaceStep({intent_settled:pending.sequence});
@@ -560,6 +570,7 @@ function pbTick(){
     :(PLAYER._seekPreview!=null?PLAYER._seekPreview
     :(desired!=null?(desired>0&&tot>0?Math.min(desired,tot):desired):pbShownSec()));
   const f=tot>0?Math.min(1,Math.max(0,pos/tot)):0;
+  if(typeof scrubPreviewRender==="function") scrubPreviewRender(PLAYER,PLAYER._seekPending??PLAYER._seekPreview,tot);
   const fill=document.getElementById("pseekfill"), thumb=document.getElementById("pseekthumb"), buf=document.getElementById("pseekbuf");
   if(fill) fill.style.width=(f*100)+"%";
   if(thumb) thumb.style.left=(f*100)+"%";
@@ -587,7 +598,8 @@ function replayEnded(){
   p.wantsPlayback=true;
   PENDING_ATTEMPT_REASON="replay";
   const opening=Promise.resolve(
-    play(p.fileId,p.title||"",0,p.knownDur||p.durMs||0,p.meta,openAttempt));
+    play(p.fileId,p.title||"",0,p.knownDur||p.durMs||0,p.meta,openAttempt,
+      {wantsPlayback:true,freshControl:true}));
   opening.catch(()=>{}).finally(()=>{
     PLAY_OPEN_GATE.finish(openAttempt);
   });
@@ -602,7 +614,7 @@ function replayEnded(){
 function playerWantsPlayback(v){
   const pending=typeof play==='function'&&play.pendingIntent;
   if(pending&&PLAY_OPEN_GATE.current(pending.attempt)) return !!pending.wantsPlayback;
-  if(!v||v.ended) return false;
+  if(!v||v.ended||PLAYER?.mediaAttachment?.naturalEndMs!=null) return false;
   if(PLAYER&&typeof PLAYER.wantsPlayback==="boolean") return PLAYER.wantsPlayback;
   return !v.paused;
 }
@@ -660,7 +672,7 @@ function togglePlay(origin="viewer_control"){
   if(pending&&PLAY_OPEN_GATE.current(pending.attempt)){
     pending.wantsPlayback=!pending.wantsPlayback;
     if(PLAYER){PLAYER.wantsPlayback=pending.wantsPlayback;applyPlaybackTransportIntent(v,PLAYER);}
-  }else if(v.ended) replayEnded();
+  }else if(v.ended||PLAYER?.mediaAttachment?.naturalEndMs!=null) replayEnded();
   else if(PLAYER){
     rememberPlaybackTransportIntent(v,PLAYER);
     PLAYER.wantsPlayback=!PLAYER.wantsPlayback;
@@ -721,8 +733,10 @@ function commitPendingSeek(){
 }
 function cancelPendingSeek(){
   const me=PLAYER; if(!me) return;
+  const hadPreview=me._seekPending!=null||me._seekPreview!=null;
   clearPendingSeekTimer();
   me._seekPending=null; me._seekPreview=null;
+  if(hadPreview&&!me.sessionId&&typeof scheduleAudioRouteCheck==="function") scheduleAudioRouteCheck();
   pbTick();
 }
 function nudge(d){
@@ -812,7 +826,11 @@ function pbWireSeek(){
     // it behind froze the clock at a preview nobody could see any more.
     clearPendingSeekTimer(); PLAYER._seekPending=null; PLAYER._seekDragging=true;
     PLAYER._seekPreview=frac(e)*pbTotalSec(); pbTick(); playerActivity(); });
-  seek.addEventListener("pointermove",e=>{ if(!drag)return; PLAYER._seekPreview=frac(e)*pbTotalSec(); pbTick(); playerActivity(); });
+  // A mouse over the bar considers a place without choosing it: the tip says
+  // what is there, and the thumb, the clock and the pending seek stay put.
+  seek.addEventListener("pointerleave",()=>scrubPreviewHover(PLAYER,null));
+  seek.addEventListener("pointermove",e=>{ if(!drag){ if(e.pointerType==="mouse") scrubPreviewHover(PLAYER,frac(e)*pbTotalSec()); return; }
+    PLAYER._seekPreview=frac(e)*pbTotalSec(); pbTick(); playerActivity(); });
   // With no trustworthy total (see pbTotalSec) a fraction means nothing — drop
   // the drag rather than seeking to a number we made up.
   const done=e=>{ if(!drag)return; drag=false; const tot=pbTotalSec(); const t=frac(e)*tot;
@@ -833,6 +851,10 @@ function handlePlaybackPlaying(v,p){
   if(!playbackOwnsAttachedMedia(p)) return;
   const first=!p.started, needsProgress=playbackWaitNeedsProgress(p);
   p.started=true;
+  // A device notification may have preceded the first playable attachment.
+  if(first&&!p.sessionId&&!p.sharedDirect&&!p.copyHls&&typeof scheduleAudioRouteCheck==="function")
+    scheduleAudioRouteCheck();
+  if(first&&typeof scrubPreviewOpen==="function") void scrubPreviewOpen(p);
   // A decoder may emit playing without producing another frame or clock
   // advance. Only the independent progress monitor can retire its wait.
   if(!needsProgress&&!hlsStartupIncomplete(p)){
@@ -869,7 +891,11 @@ function wirePlayer(){
   // second answer to what a key does, and it made every `ignore` row in the
   // routing table have an effect anyway. The adapter reveals where the
   // contract says to.
-  ["mousemove","pointerdown","touchstart"].forEach(ev=>window.addEventListener(ev,()=>{
+  //
+  // Bound to the player, not the window: beside a compact picture the pointer
+  // is using the page, and that must leave the picture's chrome hidden. Menus
+  // and panels that hang past the picture are its descendants and still count.
+  ["mousemove","pointerdown","touchstart"].forEach(ev=>p.addEventListener(ev,()=>{
     const modal=document.getElementById("modal"); if(modal&&modal.classList.contains("open")) playerActivity();
   }));
   // Page-level, and therefore bound once here rather than per element: they
@@ -884,6 +910,16 @@ function wirePlayer(){
     try{ hidden=document.hidden; }catch(e){}
     playbackSurfaceStep({hidden});
   });
+  // Coming back may hide elapsed time from the preparation deadline's clock.
+  // Bound before the control notification below, so the exchange it starts is
+  // sent in the new epoch.
+  document.addEventListener("visibilitychange",()=>{
+    let hidden=false;
+    try{ hidden=document.hidden; }catch(e){}
+    if(!hidden) notePlaybackClockDiscontinuity("visible");
+  });
+  window.addEventListener("pageshow",event=>{ if(event&&event.persisted) notePlaybackClockDiscontinuity("pageshow"); });
+  document.addEventListener("resume",()=>notePlaybackClockDiscontinuity("resume"));
   document.addEventListener("visibilitychange",notifyPlaybackControl);
   pbWireSeek();
   if(document.pictureInPictureEnabled){ const pip=document.getElementById("pbpip"); if(pip) pip.style.display=""; }
@@ -921,7 +957,7 @@ function wirePlayerMedia(v){
   v.addEventListener("waiting",()=>{
     const p=PLAYER;
     if(!playbackOwnsAttachedMedia(p)||document.getElementById("video")!==v
-      ||v.paused||p.wantsPlayback===false) return;
+      ||v.paused||p.wantsPlayback===false||p.mediaAttachment?.naturalEndMs!=null) return;
     const action=PlaybackPolicy.waitingOverlayAction({
       started:p.started, promptUp:playbackSurfacePromptUp()
     });
@@ -965,7 +1001,8 @@ function wirePlayerMedia(v){
     const nativePlayer=PLAYER,episode=nativePlayer?.hlsStartup;
     const sourceOwner=episode?.transport==='native'
       ?nativeHlsSourceOwner(v,nativePlayer,episode,episode.native.execution,true):null;
-    if(sourceOwner?!sourceOwner.current():!playbackOwnsAttachedMedia(nativePlayer)) return;
+    if((sourceOwner?!sourceOwner.current():!playbackOwnsAttachedMedia(nativePlayer))
+      ||nativePlayer?.mediaAttachment?.naturalEndMs!=null) return;
     // Detaching the source on purpose (the reset a remux seek does before
     // handing over the next stream) can raise an error event with no source
     // attached. That is us, not a broken file — never rescue-transcode on it.
@@ -976,7 +1013,8 @@ function wirePlayerMedia(v){
     if(nativePlayer.sessionTerminal&&recoverServingFencedAttachment(v,nativePlayer,sourceOwner)) return;
     if(nativePlayer?.hlsStartup?.transport==='native'&&!playbackIsReal()
       &&await classifyNativeHlsError(v,nativePlayer,code,msg,sourceOwner)) return;
-    if(PLAYER!==nativePlayer||(sourceOwner&&!sourceOwner.current())||!playbackOwnsAttachedMedia(nativePlayer)) return;
+    if(PLAYER!==nativePlayer||(sourceOwner&&!sourceOwner.current())||!playbackOwnsAttachedMedia(nativePlayer)
+      ||nativePlayer.mediaAttachment?.naturalEndMs!=null) return;
     const controlTrigger=notifyPlaybackControl("failed");
     clearStall();
     const src=(v.currentSrc||"").split("?")[0];
@@ -1087,7 +1125,7 @@ function markerAutoSkipEligible(m){
   return m.chapter!==false;
 }
 function playbackMarkersUsable(p){
-  if(p&&p.libraryChannel)return false;
+  if(p?.libraryChannel||p?.mediaAttachment?.naturalEndMs!=null)return false;
   return playbackOwnsAttachedMedia(p)&&!p.controlSeek;
 }
 function checkMarkers(){
@@ -1199,6 +1237,8 @@ async function seekTo(targetSec, forceReopen=false, autoHeightOverride=null, vie
   // The element at the press. Only the synchronous routes below use it; the
   // media route re-reads #video once the awaits are behind it.
   const pressed=document.getElementById("video"); if(!pressed||!PLAYER) return;
+  const endedSession=PLAYER.mediaAttachment?.naturalEndMs!=null;
+  if(endedSession&&!viewerInitiated) return;
   if(viewerInitiated&&PLAYER.abr) PLAYER.abr.switchBudgetTimes=[];
   targetSec=Math.max(0,targetSec);
   const markerEnd=Number(PLAYER._lastMarkerSkipEndMs)||0;
@@ -1233,6 +1273,14 @@ async function seekTo(targetSec, forceReopen=false, autoHeightOverride=null, vie
         {wantsPlayback:PLAYER.wantsPlayback,audioOffsetMs:PLAYER.aoffset,controlSeek:pending});
     }
     targetSec=local;
+  }
+  if(endedSession){
+    // The session ended even if Safari reset the element's clock. Start a
+    // fresh presentation at this viewer-selected position.
+    const p=PLAYER;
+    PENDING_ATTEMPT_REASON="seek";
+    return play(p.fileId,p.title,Math.round(targetSec*1000),p.knownDur||p.durMs,p.meta,null,
+      {wantsPlayback:p.wantsPlayback,audioOffsetMs:p.aoffset,freshControl:true});
   }
   // An identical request whose create is still open is the same command, not
   // a new one. Checked here rather than at the top of the function because

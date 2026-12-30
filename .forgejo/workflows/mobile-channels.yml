@@ -1,0 +1,56 @@
+name: mobile beta channels
+
+# Every six hours, or on demand. Each run compares main with the last upload of
+# each platform and publishes only the platforms that changed, so merges between
+# two runs go out together and a run with nothing new uploads nothing.
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: Leave empty for every platform, or name some of ios, tvos and android
+        required: false
+        type: string
+      rebuild:
+        description: Set to true to build the named platforms although nothing in them changed
+        required: false
+        type: string
+      base_sha:
+        description: Leave empty to publish what changed since the last upload. To replace a bad build, give the full SHA to compare with
+        required: false
+        type: string
+
+concurrency:
+  group: mobile-beta-channels
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: upload TestFlight and Google Play internal builds
+    if: github.server_url != 'https://github.com' && github.ref == 'refs/heads/main'
+    # A signing identity is an extra capability, not a general Apple CI label.
+    runs-on: [self-hosted, macOS, ARM64, mobile-release]
+    timeout-minutes: 120
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Publish affected Cinema platforms through the signing controller
+        env:
+          MOBILE_SHA: ${{ github.sha }}
+          MOBILE_BASE: ${{ inputs.base_sha }}
+          MOBILE_PLATFORMS: ${{ inputs.platforms }}
+          MOBILE_REBUILD: ${{ inputs.rebuild }}
+          MOBILE_RELEASE_ENV: ${{ vars.MOBILE_RELEASE_ENV }}
+        run: |
+          set -euo pipefail
+          set +x
+          release_env="${MOBILE_RELEASE_ENV:-$HOME/.config/plurx/mobile-channels.env}"
+          test -f "$release_env" || { echo "Missing signing-runner environment: $release_env" >&2; exit 1; }
+          set -a
+          source "$release_env"
+          set +a
+          python3 -m validation.mobile_channels release

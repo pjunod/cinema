@@ -49,6 +49,8 @@ import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.TvOutlinedButton
 import tv.plurx.app.ui.components.TvTextButton
 import tv.plurx.app.ui.theme.Muted
+import tv.plurx.app.ui.theme.OnBg
+import tv.plurx.app.ui.theme.Palette
 
 /** One tag as a small coloured chip; a private tag carries a lock. */
 @Composable
@@ -60,7 +62,8 @@ internal fun TagChip(tag: Tag) {
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         if (tag.isPrivate) Icon(Icons.Filled.Lock, contentDescription = "Private tag", tint = color, modifier = Modifier.size(12.dp))
-        Text(tag.name, color = color, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+        // The viewer picks the colour, so Marquee keeps it on the outline and lock only.
+        Text(tag.name, color = if (Palette.isMarquee) OnBg else color, style = MaterialTheme.typography.labelMedium, maxLines = 1)
     }
 }
 
@@ -77,11 +80,13 @@ internal fun ItemTagsSection(vm: AppViewModel, itemId: Long) {
         tags = catchingUnlessCancelled { vm.itemTags(itemId) }.getOrDefault(emptyList())
     }
     if (tags.isNotEmpty()) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(if (LocalEncoreTouch.current) Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp) else Modifier, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             tags.forEach { TagChip(it) }
         }
     }
-    TvOutlinedButton(onClick = { editing = true }) { Text("Tags…") }
+    // In Encore's sheet it is one more of the sheet's lines.
+    if (LocalEncoreTouch.current) EncoreSheetRow("Tags…", null, chosen = false) { editing = true }
+    else TvOutlinedButton(onClick = { editing = true }) { Text("Tags…") }
     if (editing) TagChecklistDialog(vm, itemId, tags, onTags = { tags = it }, onDismiss = { editing = false })
 }
 

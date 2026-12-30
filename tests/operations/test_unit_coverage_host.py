@@ -35,15 +35,22 @@ def prepare_cache(root):
 
 
 class HostCoverageGuards(unittest.TestCase):
+    def test_fixture_avoids_both_host_and_docker_routes(self):
+        select = WRAPPER["select_fixture_subnet"]
+        self.assertEqual(str(select([], [BRIDGE])), "100.127.250.0/24")
+        self.assertEqual(str(select([{"dst": "100.127.250.0/24"}], [BRIDGE])), "100.127.251.0/24")
+        used = {"IPAM": {"Config": [{"Subnet": "100.127.250.128/25"}]}}
+        self.assertEqual(str(select([], [BRIDGE, used])), "100.127.251.0/24")
+
     def test_network_overlap_and_nonprivate_default_bridge_are_refused(self):
-        WRAPPER["assert_network_space"]([{"dst": "default"}], [BRIDGE])
+        WRAPPER["select_fixture_subnet"]([{"dst": "default"}], [BRIDGE])
         for routes, networks in (
             ([{"dst": "100.64.0.0/10"}], [BRIDGE]),
-            ([], [BRIDGE, {"IPAM": {"Config": [{"Subnet": "100.127.250.0/24"}]}}]),
+            ([{"dst": "100.127.251.2/32"}], [BRIDGE, {"IPAM": {"Config": [{"Subnet": "100.127.250.0/24"}]}}]),
             ([], [{"Name": "bridge", "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}}]),
         ):
             with self.subTest(routes=routes, networks=networks), self.assertRaises(ValueError):
-                WRAPPER["assert_network_space"](routes, networks)
+                WRAPPER["select_fixture_subnet"](routes, networks)
 
     def test_standard_docker_bounds_and_isolation_cannot_be_relaxed(self):
         mounts = {"/workspace/noirr/plurx": "/owned/source", "/opt/coverage-cache": "/owned/cache", "/opt/coverage-output": "/owned/output"}
@@ -110,7 +117,7 @@ class OfflineDocker:
         if args[:3] == ["git", "show", "-s"]:
             return "1700000000"
         if args[0] == "ip":
-            return json.dumps([{"dst": "default"}])
+            return json.dumps([{"dst": "default"}, {"dst": "100.127.250.0/24"}])
         if args[0] != "docker":
             if Path(args[0]).name not in ("ci-cargo-cache-refresh", "ci-cache-prune"):
                 raise AssertionError(args)
@@ -132,6 +139,9 @@ class OfflineDocker:
             return ""
         if command[0] == "create":
             self.container = True
+            self.policy = dict(POLICY)
+            for option, field in (("--memory", "Memory"), ("--memory-swap", "MemorySwap")):
+                self.policy[field] = int(command[command.index(option) + 1].removesuffix("g")) * GIB
             self.mounts = {}
             for index, value in enumerate(command):
                 if value == "--mount":
@@ -141,7 +151,7 @@ class OfflineDocker:
                 raise AssertionError("Docker configuration must stay outside child binds")
             return "owned-container"
         if command[0] == "inspect":
-            return json.dumps([{"HostConfig": POLICY, "Config": {"Labels": self.labels}, "Mounts": [{"Type": "bind", "Destination": k, "Source": v} for k, v in self.mounts.items()]}])
+            return json.dumps([{"HostConfig": self.policy, "Config": {"Labels": self.labels}, "Mounts": [{"Type": "bind", "Destination": k, "Source": v} for k, v in self.mounts.items()]}])
         if command[:2] == ["rm", "--force"]:
             self.container = False
         elif command[:2] == ["network", "rm"]:
@@ -163,6 +173,7 @@ class OfflineDocker:
         return subprocess.CompletedProcess(args, 0)
 
     def logged(self, args, *, env, log):
+        self.commands.append(list(args))
         if args[:2] != ["docker", "exec"] or args[3:5] != ["/usr/bin/env", "-i"]:
             raise AssertionError("campaign must use a fresh child environment")
         log.write_text("synthetic command trace; no Docker executed\n")
@@ -188,6 +199,30 @@ class OfflineDocker:
 
 
 class HostCoverageOrchestration(unittest.TestCase):
+    def test_qualification_uses_heavy_memory_without_swap(self):
+        for qualification, native, memory, combined in (
+            (True, False, 20, 20), (False, False, 16, 18), (False, True, 16, 18),
+        ):
+            with self.subTest(qualification=qualification, native=native), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                fake = OfflineDocker(root, "success")
+                args = types.SimpleNamespace(cache_root=prepare_cache(root), output=root / "output",
+                                             image="fixture", native=native, qualification=qualification)
+                with patch.dict(GLOBALS, {"call": fake.call, "logged": fake.logged,
+                                          "require_space": lambda path: None, "sys": types.SimpleNamespace(platform="linux")}), \
+                     patch.object(GLOBALS["subprocess"], "run", fake.archive), contextlib.redirect_stdout(io.StringIO()):
+                    WRAPPER["execute"](args)
+                command, = [c for c in fake.commands if c[:2] == ["docker", "create"]]
+                host = json.loads(next(args.output.glob("run-*/host.json")).read_text())
+                for option, field, bound in (("--memory", "Memory", memory), ("--memory-swap", "MemorySwap", combined)):
+                    self.assertEqual(command.count(option), 1)
+                    self.assertEqual(command[command.index(option) + 1], f"{bound}g")
+                    self.assertEqual(host["container_policy"][field], bound * GIB)
+                self.assertEqual(host["cleanup_errors"], [])
+                with self.assertRaisesRegex(ValueError, "container policy mismatch"):
+                    WRAPPER["assert_container_policy"]({"HostConfig": fake.policy}, fake.mounts,
+                                                       qualification=not qualification)
+
     def test_stale_owned_container_fails_closed_before_cache_or_source_work(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -245,6 +280,16 @@ class HostCoverageOrchestration(unittest.TestCase):
                 self.assertEqual(set(fake.mounts), {"/workspace/noirr/plurx", "/opt/coverage-cache", "/opt/coverage-output"})
                 if outcome == "success":
                     self.assertEqual(host["status"], "complete")
+                    self.assertEqual(host["fixture_ip"], "100.127.251.2")
+                    create = next(c for c in commands if c[:3] == ["docker", "network", "create"])
+                    self.assertEqual(create[create.index("--subnet") + 1], "100.127.251.0/24")
+                    self.assertEqual(create[create.index("--gateway") + 1], "100.127.251.1")
+                    connect = next(c for c in commands if c[:3] == ["docker", "network", "connect"])
+                    self.assertEqual(connect[connect.index("--ip") + 1], host["fixture_ip"])
+                    self.assertTrue(any("PLURX_SHARING_FIXTURE_IP=100.127.251.2" in c for c in commands))
+                    bootstrap = next(output.glob("run-*/bootstrap.sh")).read_text()
+                    self.assertIn("--fixture-ip 100.127.251.2", bootstrap)
+                    self.assertIn("== '100.127.251.2'", bootstrap)
                     measured = json.loads((output / "receipt.json").read_text())
                     self.assertEqual(measured["report_sha256"], WRAPPER["file_sha256"](output / "cov.json"))
                 else:

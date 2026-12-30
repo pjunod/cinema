@@ -101,7 +101,7 @@ def executed_suites(root: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
     Returns (files, directories).
     """
 
-    lane = (root / ".github/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
+    lane = (root / ".forgejo/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
     commands = [_job_block(lane, "preflight")]
     makefile = (root / "Makefile").read_text(encoding="utf-8")
     for target in set(_MAKE_TARGET_RE.findall(commands[0])):

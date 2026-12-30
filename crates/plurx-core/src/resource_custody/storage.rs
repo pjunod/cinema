@@ -20,8 +20,34 @@ pub(super) struct StorageIdentity {
     version: u32,
     platform: String,
     canonical_directory: String,
+    /// The device number when the record was written, for diagnosis only.
     device: u64,
     inode: u64,
+    /// Version 2: the filesystem's own identity, which a reboot keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filesystem: Option<String>,
+}
+
+impl StorageIdentity {
+    /// Whether `self`, read from a stored witness, names the directory
+    /// `current` describes. The device number never decides: macOS assigns it
+    /// at mount, and Linux assigns it when it probes NVMe partitions, activates
+    /// LVM volumes or mounts btrfs and ZFS, so a reboot can change it.
+    ///
+    /// Version 2 names the filesystem itself. Version 1 recorded nothing that
+    /// does, so only its path and inode can be compared; on Linux `open`
+    /// replaces it with version 2 once the journal binding is verified.
+    fn names_same_directory(&self, current: &Self) -> bool {
+        let same_filesystem = match (self.version, &self.filesystem) {
+            (1, None) => true,
+            (2, Some(recorded)) => current.filesystem.as_ref() == Some(recorded),
+            _ => false,
+        };
+        same_filesystem
+            && self.platform == current.platform
+            && self.canonical_directory == current.canonical_directory
+            && self.inode == current.inode
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,8 +65,16 @@ pub(super) struct Witness {
 pub(super) struct Storage {
     pub connection: Connection,
     pub witness: Witness,
+    pub live_extinct_copies: super::LiveExtinctCopies,
+    /// Earlier daemons' obligations that have no producer any more, as proven
+    /// by this open (`ended_processes`): those that hold nothing, and those of
+    /// which a reboot left only files. Never written to the journal.
+    pub ended_obligations: std::collections::BTreeSet<Uuid>,
     #[cfg(test)]
     pub fail_after_commit_once: bool,
+    /// COMMIT reports an error and stored nothing.
+    #[cfg(test)]
+    pub fail_commit_once: bool,
     #[cfg(unix)]
     guard: UnixGuard,
 }
@@ -120,19 +154,28 @@ fn publish(
     witness: &Witness,
     initial: bool,
 ) -> Result<(), CustodyError> {
+    let encoded = codec::encode(witness)?;
     let pending = directory.join(format!("installation-{}.pending", Uuid::new_v4()));
     let mut file = secure_file(&pending, true)?;
-    file.write_all(codec::encode(witness)?.as_bytes())?;
-    sync(&file)?;
     let destination = directory.join("installation.json");
-    if initial {
-        // Atomic no-clobber publication. Incomplete crash leftovers are preserved
-        // on reopen; they never authorize an empty replacement journal.
-        std::fs::hard_link(&pending, &destination)?;
-        std::fs::remove_file(&pending)?;
-    } else {
-        std::fs::rename(&pending, &destination)?;
+    let published = (|| -> Result<(), CustodyError> {
+        file.write_all(encoded.as_bytes())?;
+        sync(&file)?;
+        if initial {
+            // Atomic no-clobber publication. Incomplete crash leftovers are preserved
+            // on reopen; they never authorize an empty replacement journal.
+            std::fs::hard_link(&pending, &destination)?;
+            std::fs::remove_file(&pending)?;
+        } else {
+            std::fs::rename(&pending, &destination)?;
+        }
+        Ok(())
+    })();
+    if published.is_err() {
+        // A full disk must not gain one unpublished file per restart.
+        let _ = std::fs::remove_file(&pending);
     }
+    published?;
     sync(parent)
 }
 
@@ -167,7 +210,7 @@ fn configure(connection: &Connection) -> Result<(), CustodyError> {
 }
 
 #[cfg(unix)]
-fn validate_filesystem(directory: &File) -> Result<(), CustodyError> {
+fn validate_filesystem(directory: &File) -> Result<libc::statfs, CustodyError> {
     use std::os::fd::AsRawFd;
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(directory.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
@@ -195,6 +238,218 @@ fn validate_filesystem(directory: &File) -> Result<(), CustodyError> {
             "custody requires supported local durable filesystem",
         ));
     }
+    Ok(stat)
+}
+
+#[cfg(target_os = "linux")]
+const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+
+/// The identity the filesystem carries on disk. `f_fsid` comes from the UUID on
+/// ext4, from the UUID and subvolume on btrfs, and from the dataset on ZFS. XFS
+/// puts its device number there instead, so its UUID is read separately.
+#[cfg(target_os = "linux")]
+fn filesystem_identity(directory: &File, stat: &libc::statfs) -> Result<String, CustodyError> {
+    let unavailable = || {
+        CustodyError::new(
+            ErrorKind::UnsupportedStorage,
+            "custody filesystem identity unavailable",
+        )
+    };
+    let magic = stat.f_type as u64;
+    if magic == XFS_SUPER_MAGIC {
+        let uuid = xfs_uuid(directory).filter(|uuid| !uuid.is_nil());
+        return Ok(format!("xfs:{}", uuid.ok_or_else(unavailable)?));
+    }
+    const { assert!(std::mem::size_of::<libc::fsid_t>() == std::mem::size_of::<[u32; 2]>()) };
+    // SAFETY: fsid_t is a plain pair of C ints whose field libc keeps private;
+    // the size is asserted above and the read needs no alignment.
+    let id: [u32; 2] = unsafe {
+        std::ptr::from_ref(&stat.f_fsid)
+            .cast::<[u32; 2]>()
+            .read_unaligned()
+    };
+    if id == [0, 0] {
+        return Err(unavailable());
+    }
+    let name = match magic {
+        0xef53 => "ext",
+        0x9123_683e => "btrfs",
+        0x2fc1_2fc1 => "zfs",
+        _ => return Err(unavailable()),
+    };
+    Ok(format!("{name}:{:08x}{:08x}", id[0], id[1]))
+}
+
+/// `XFS_IOC_FSGEOMETRY_V1`, which every kernel answers without privilege.
+#[cfg(target_os = "linux")]
+fn xfs_uuid(directory: &File) -> Option<Uuid> {
+    use std::os::fd::AsRawFd;
+    /// `struct xfs_fsop_geom_v1`: eight u32 and four u64, then the UUID.
+    #[repr(C, align(8))]
+    struct Geometry([u8; 112]);
+    const XFS_IOC_FSGEOMETRY_V1: u32 = 0x8070_5864;
+    let mut geometry = Geometry([0; 112]);
+    // SAFETY: the descriptor stays open, and the kernel writes at most the 112
+    // bytes encoded in the request number.
+    let status = unsafe {
+        libc::ioctl(
+            directory.as_raw_fd(),
+            XFS_IOC_FSGEOMETRY_V1 as _,
+            std::ptr::from_mut(&mut geometry),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    Uuid::from_slice(&geometry.0[64..80]).ok()
+}
+
+/// A replacement record that a crash inside `publish` left unpublished. It has
+/// no authority beside a published `installation.json`; without one, `open`
+/// still refuses the directory.
+#[cfg(unix)]
+fn is_pending_witness(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix("installation-")?.strip_suffix(".pending"))
+        .is_some_and(|id| Uuid::try_parse(id).is_ok())
+}
+
+#[cfg(unix)]
+fn read_storage_identity(path: &Path, directory: &File) -> Result<StorageIdentity, CustodyError> {
+    use std::os::unix::fs::MetadataExt;
+    let stat = validate_filesystem(directory)?;
+    #[cfg(target_os = "linux")]
+    let (version, filesystem) = (2, Some(filesystem_identity(directory, &stat)?));
+    #[cfg(not(target_os = "linux"))]
+    let (version, filesystem) = {
+        let _ = stat;
+        (1, None)
+    };
+    let dm = directory.metadata()?;
+    if dm.uid() != unsafe { libc::geteuid() } || dm.mode() & 0o777 != 0o700 {
+        return Err(CustodyError::new(
+            ErrorKind::UnsupportedStorage,
+            "custody directory is not private",
+        ));
+    }
+    let canonical_directory = path.to_str().ok_or_else(|| {
+        CustodyError::new(
+            ErrorKind::UnsupportedStorage,
+            "custody path has no identity codec",
+        )
+    })?;
+    codec::long_text(canonical_directory)?;
+    Ok(StorageIdentity {
+        version,
+        platform: std::env::consts::OS.into(),
+        canonical_directory: canonical_directory.into(),
+        device: dm.dev(),
+        inode: dm.ino(),
+        filesystem,
+    })
+}
+
+/// Inspect a closed installation under the daemon directory lock. Opening the
+/// live journal here would let SQLite or the custody runtime change the old root.
+#[cfg(unix)]
+pub(crate) fn verify_settled_legacy_installation(
+    path: &Path,
+    node_id: &str,
+    cluster_id: &str,
+) -> Result<(), CustodyError> {
+    let directory = crate::fs_secure::open_directory_nofollow_blocking(path)?;
+    let storage_identity = read_storage_identity(path, &directory)?;
+    let mut encoded = String::new();
+    secure_file(&path.join("installation.json"), false)?
+        .take((codec::JSON_LIMIT + 1) as u64)
+        .read_to_string(&mut encoded)?;
+    let witness: Witness = codec::decode(&encoded)?;
+    if witness.version != 1
+        || witness.state != "ready"
+        || witness.node_id != node_id
+        || witness.cluster_id != cluster_id
+        || !witness
+            .storage_identity
+            .names_same_directory(&storage_identity)
+    {
+        return Err(CustodyError::new(
+            ErrorKind::IdentityMismatch,
+            "legacy custody installation binding differs",
+        ));
+    }
+
+    let parent = path.parent().ok_or_else(codec::invalid)?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".legacy-custody-")
+        .tempdir_in(parent)?;
+    for entry in std::fs::read_dir(path)? {
+        let name = entry?.file_name();
+        let mut source = secure_file(&path.join(&name), false)?;
+        if name == "obligations.sqlite3" || name == "obligations.sqlite3-wal" {
+            std::io::copy(
+                &mut source,
+                &mut secure_file(&scratch.path().join(&name), true)?,
+            )?;
+        } else if name != "installation.json"
+            && name != "obligations.sqlite3-shm"
+            && !is_pending_witness(&name)
+        {
+            return Err(CustodyError::new(
+                ErrorKind::UnreadableAuthority,
+                "legacy custody contains an unknown or hot rollback file",
+            ));
+        }
+    }
+    let db = Connection::open_with_flags(
+        scratch.path().join("obligations.sqlite3"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    schema::validate(&db)?;
+    validate_witness_binding(&db, &witness)?;
+    let snapshot = super::transaction::snapshot(&db, &witness)?;
+    if !snapshot.obligations.is_empty()
+        || !snapshot.retained_assets.is_empty()
+        || !snapshot.protected_paths.is_empty()
+    {
+        return Err(CustodyError::new(
+            ErrorKind::UnreadableAuthority,
+            "legacy resource custody must be reconciled by the clustered runtime before retirement",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn verify_settled_legacy_installation(
+    _path: &Path,
+    _node_id: &str,
+    _cluster_id: &str,
+) -> Result<(), CustodyError> {
+    Err(CustodyError::new(
+        ErrorKind::UnsupportedStorage,
+        "legacy resource custody cannot be verified on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn validate_witness_binding(
+    connection: &Connection,
+    witness: &Witness,
+) -> Result<(), CustodyError> {
+    codec::nonnil(witness.journal_id)?;
+    codec::nonnil(witness.installation_id)?;
+    let meta: (Vec<u8>, Vec<u8>, String, String) = connection.query_row(
+        "SELECT journal_id,installation_id,node_id,cluster_id FROM journal_meta WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if codec::uuid_from_bytes(&meta.0)? != witness.journal_id
+        || codec::uuid_from_bytes(&meta.1)? != witness.installation_id
+        || meta.2 != witness.node_id
+        || meta.3 != witness.cluster_id
+    {
+        return Err(codec::invalid());
+    }
     Ok(())
 }
 
@@ -209,7 +464,7 @@ impl Storage {
 
     #[cfg(unix)]
     pub(super) fn open(options: &OpenOptions) -> Result<Self, CustodyError> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::DirBuilderExt;
         // Every component is no-follow. Retain ancestry identities and refuse
         // aliases to configured scratch/shared roots before creating anything.
         let data = crate::fs_secure::open_directory_nofollow_blocking(&options.data_dir)?;
@@ -248,28 +503,7 @@ impl Storage {
                 ));
             }
         }
-        validate_filesystem(&directory)?;
-        let dm = directory.metadata()?;
-        if dm.uid() != unsafe { libc::geteuid() } || dm.mode() & 0o777 != 0o700 {
-            return Err(CustodyError::new(
-                ErrorKind::UnsupportedStorage,
-                "custody directory is not private",
-            ));
-        }
-        let canonical_directory = path.to_str().ok_or_else(|| {
-            CustodyError::new(
-                ErrorKind::UnsupportedStorage,
-                "custody path has no v1 identity codec",
-            )
-        })?;
-        codec::long_text(canonical_directory)?;
-        let storage_identity = StorageIdentity {
-            version: 1,
-            platform: std::env::consts::OS.into(),
-            canonical_directory: canonical_directory.into(),
-            device: dm.dev(),
-            inode: dm.ino(),
-        };
+        let storage_identity = read_storage_identity(&path, &directory)?;
         // Nonprivileged other users must not be able to replace an ancestor.
         // Sticky shared ancestors are allowed only above the trusted data root;
         // same-UID/privileged hostile replacement is not an OS-enforced boundary.
@@ -302,6 +536,7 @@ impl Storage {
             ]
             .iter()
             .any(|expected| name == *expected)
+                && !is_pending_witness(name)
             {
                 return Err(CustodyError::new(
                     ErrorKind::UnreadableAuthority,
@@ -349,7 +584,9 @@ impl Storage {
         codec::nonnil(witness.installation_id)?;
         if witness.node_id != options.owner.node_id
             || witness.cluster_id != options.owner.cluster_id
-            || witness.storage_identity != storage_identity
+            || !witness
+                .storage_identity
+                .names_same_directory(&storage_identity)
         {
             return Err(CustodyError::new(
                 ErrorKind::IdentityMismatch,
@@ -394,14 +631,7 @@ impl Storage {
             configure(&connection)?;
         }
         schema::validate(&connection)?;
-        let meta: (Vec<u8>, Vec<u8>, String, String) = connection.query_row("SELECT journal_id,installation_id,node_id,cluster_id FROM journal_meta WHERE singleton=1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        if codec::uuid_from_bytes(&meta.0)? != witness.journal_id
-            || codec::uuid_from_bytes(&meta.1)? != witness.installation_id
-            || meta.2 != witness.node_id
-            || meta.3 != witness.cluster_id
-        {
-            return Err(codec::invalid());
-        }
+        validate_witness_binding(&connection, &witness)?;
         if installing {
             let rows: i64 = connection.query_row("SELECT (SELECT count(*) FROM obligations)+(SELECT count(*) FROM owners)+(SELECT count(*) FROM operations)+(SELECT count(*) FROM members)+(SELECT count(*) FROM family_roles)", [], |r| r.get(0))?;
             let (seq, owner): (i64, Option<Vec<u8>>) = connection.query_row(
@@ -412,7 +642,28 @@ impl Storage {
             if rows != 0 || seq != 0 || owner.is_some() {
                 return Err(codec::invalid());
             }
+        }
+        // Everything above verified this installation, so an unpublished
+        // replacement from an earlier start is only a leftover.
+        for name in names.iter().filter(|name| is_pending_witness(name)) {
+            std::fs::remove_file(path.join(name))?;
+        }
+        if witness.storage_identity.version < storage_identity.version
+            && witness.storage_identity.device != storage_identity.device
+        {
+            tracing::warn!(
+                recorded_device = witness.storage_identity.device,
+                device = storage_identity.device,
+                filesystem = storage_identity.filesystem.as_deref(),
+                "resource custody: the data disk has another device number and the old record names no filesystem; accepted on path and inode"
+            );
+        }
+        // A version 1 identity is
+        // replaced now, while the directory is known, so that every later open
+        // can also prove the filesystem.
+        if installing || witness.storage_identity.version < storage_identity.version {
             witness.state = "ready".into();
+            witness.storage_identity = storage_identity;
             publish(&path, &directory, &witness, false)?;
         }
         let guard = UnixGuard {
@@ -425,8 +676,12 @@ impl Storage {
         let mut storage = Self {
             connection,
             witness,
+            live_extinct_copies: super::LiveExtinctCopies::default(),
+            ended_obligations: Default::default(),
             #[cfg(test)]
             fail_after_commit_once: false,
+            #[cfg(test)]
+            fail_commit_once: false,
             guard,
         };
         storage.verify()?;
