@@ -7,6 +7,7 @@ import importlib.util
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -518,7 +519,6 @@ class DeployTurnCase(unittest.TestCase):
         process = mock.Mock()
         process.poll.return_value = None
         process.wait.return_value = 0
-        process.terminate.side_effect = lambda: setattr(process.poll, "return_value", -15)
         started: list[float] = []
 
         def popen(command, **_kwargs):
@@ -530,7 +530,9 @@ class DeployTurnCase(unittest.TestCase):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        return self.script.EarlyBuild(), process, started
+        early = self.script.EarlyBuild()
+        early._signal = mock.Mock(side_effect=lambda _n: setattr(process.poll, "return_value", -15))
+        return early, process, started
 
     def claim(self, name: str, early, delay: float = 0):
         def work() -> None:
@@ -544,7 +546,7 @@ class DeployTurnCase(unittest.TestCase):
         self.hosts.run(a=self.claim("a", early))
         self.assertEqual(len(started), 1)
         self.assertGreaterEqual(self.events[0][2] - started[0], self.script.TURN_SETTLE)
-        process.terminate.assert_not_called()
+        early._signal.assert_not_called()
 
     def test_an_early_compile_stops_when_another_host_wins_the_turn(self):
         early, process, started = self.early()
@@ -553,7 +555,39 @@ class DeployTurnCase(unittest.TestCase):
             self.hosts.run(a=self.claim("a", early), b=self.deploy("b", build=60))
         self.assertEqual([name for name, what, _ in self.events if what == "start"], ["b", "a"])
         self.assertEqual(len(started), 1)  # and never again: b shared its image
-        process.terminate.assert_called_once()
+        early._signal.assert_any_call(signal.SIGTERM)
+
+    def test_stopping_a_compile_stops_what_docker_started(self):
+        """The wrapper is not the build; the build below it must still end."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            stub = directory / "docker"
+            stub.write_text('#!/bin/sh\nsleep 60 &\necho $! > "$STUB_PID.new"\n'
+                            'mv "$STUB_PID.new" "$STUB_PID"\nwait\n', encoding="utf-8")
+            stub.chmod(0o755)
+            child = directory / "pid"
+            with mock.patch.dict(os.environ, {"PATH": f"{directory}:{os.environ['PATH']}",
+                                              "STUB_PID": str(child)}), \
+                    mock.patch.object(self.script, "DEPLOY", directory), \
+                    mock.patch.object(self.script, "pull", lambda: "share " + SHA):
+                early = self.script.EarlyBuild()
+                early.check()
+                early.start()
+                deadline = time.monotonic() + 10
+                while not child.exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.02)
+                early.cancel()
+            pid = int(child.read_text())
+            while self.script.alive(pid):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+
+    def test_an_unexpected_error_in_the_early_check_keeps_the_turn(self):
+        early, _, started = self.early()
+        with mock.patch.object(self.script, "pull", side_effect=ValueError):
+            self.hosts.run(a=self.claim("a", early))
+        self.assertEqual((started, self.registry.value.split()[0]), ([], "a"))
 
     def test_a_commit_already_shared_is_not_compiled_early(self):
         early, _, started = self.early(answer="use " + IMAGE_ID)
@@ -584,7 +618,7 @@ class DeployTurnCase(unittest.TestCase):
                 mock.patch.object(self.script, "EarlyBuild", return_value=early), \
                 mock.patch.object(self.script, "take_turn", side_effect=KeyboardInterrupt):
             self.assertRaises(KeyboardInterrupt, self.script.turn, 1)
-        process.terminate.assert_called_once()
+        early._signal.assert_any_call(signal.SIGTERM)
 
     def test_a_dead_holder_is_passed_over(self):
         self.hosts.run(a=self.deploy("a", dies=True), b=self.deploy("b", delay=30))

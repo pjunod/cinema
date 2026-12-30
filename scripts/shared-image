@@ -69,6 +69,7 @@ import argparse
 import os
 import random
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -354,16 +355,18 @@ class EarlyBuild:
         """Before the claim: compile only a shareable commit that no host has shared."""
         try:
             self.needed = pull().startswith("share ")
-        except (Skip, subprocess.TimeoutExpired):
+        except Exception:  # noqa: BLE001 - only a head start is lost, never the turn
             pass  # the recipe's own `pull` reports it
 
     def start(self) -> None:
         if self.needed and self.process is None:
             note("compiling while the turn settles")
-            # Same process group as the recipe, so Ctrl-C reaches it too.
+            # Its own process group: Docker's wrapper does not reliably pass a
+            # signal on to the Compose process that owns the build.
             try:
                 self.process = subprocess.Popen(["docker", "compose", "build"], cwd=DEPLOY,
-                                                stdin=subprocess.DEVNULL, stdout=sys.stderr)
+                                                stdin=subprocess.DEVNULL, stdout=sys.stderr,
+                                                start_new_session=True)
             except OSError as error:
                 self.needed = False  # the turn still counts; the recipe builds
                 note(f"cannot compile early ({error})")
@@ -373,13 +376,20 @@ class EarlyBuild:
         self.needed = False
         if self.process is None or self.process.poll() is not None:
             return
-        note("another host won the turn; stopping this compile")
-        self.process.terminate()
+        note("stopping the early compile")
+        self._signal(signal.SIGTERM)
         try:
             self.process.wait(10)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            pass
+        self._signal(signal.SIGKILL)  # whatever outlived the wrapper
+        self.process.wait()
+
+    def _signal(self, number: int) -> None:
+        try:
+            os.killpg(self.process.pid, number)
+        except (ProcessLookupError, PermissionError):
+            pass  # the group is already gone (macOS says EPERM for one that is exiting)
 
     def finish(self) -> None:
         if self.needed and self.process is not None and self.process.wait() != 0:
@@ -424,9 +434,9 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
             if not waited:
                 # Lets a preferred builder go first, and spreads equal hosts.
                 waited = True
-                sleep(delay + random.uniform(0, TURN_JITTER))
                 if early:
-                    early.check()
+                    early.check()  # first, so nothing slow sits before the claim
+                sleep(delay + random.uniform(0, TURN_JITTER))
                 continue
             claimed, settled = looked, False
             registry.write(f"{me} 0 {host}")
@@ -510,6 +520,9 @@ def turn(pid: int) -> None:
     # Only an explicit 0 names the preferred builder. Unset means equal hosts,
     # which would all compile until the turn is settled.
     early = EarlyBuild() if setting("PLURX_DEPLOY_TURN_DELAY") and int(raw) == 0 else None
+    # A signal that ends this process must end the compile's own group too.
+    previous = {number: signal.signal(number, lambda got, _frame: sys.exit(128 + got))
+                for number in ((signal.SIGTERM, signal.SIGHUP) if early else ())}
     try:
         try:
             age = take_turn(registry, me, host, int(raw), early=early)
@@ -527,6 +540,9 @@ def turn(pid: int) -> None:
         if early:
             early.cancel()
         raise
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def settle(sleep=time.sleep, clock=time.monotonic) -> None:
