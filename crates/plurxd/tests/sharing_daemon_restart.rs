@@ -106,6 +106,14 @@ fn config(root: &Path, name: &str, sharing: &str) -> (PathBuf, u16) {
     )).expect("daemon config");
     (config, ports[0])
 }
+/// Cargo bakes the build path in; nextest runs archived tests from wherever the
+/// archive was extracted and publishes the real path at run time
+/// (docs/ci/RUST-UNIT-FANOUT.md).
+fn built_plurxd() -> PathBuf {
+    std::env::var_os("CARGO_BIN_EXE_plurxd")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_plurxd").into())
+        .into()
+}
 /// An installed Cinema: `plurxd` with Tailscale programs beside it. `tailscale`
 /// reports a joined node with its Serve rule in place. `tailscaled` becomes this
 /// test binary running [`own_node_stand_in_process`]. Its copy has the name that
@@ -121,8 +129,8 @@ fn install(directory: &Path, source_tls: u16) -> PathBuf {
     };
     std::fs::create_dir_all(directory.join("node")).expect("program directory");
     let program = directory.join("plurxd");
-    let built = env!("CARGO_BIN_EXE_plurxd");
-    if std::fs::hard_link(built, &program).is_err() {
+    let built = built_plurxd();
+    if std::fs::hard_link(&built, &program).is_err() {
         std::fs::copy(built, &program).expect("copy plurxd");
     }
     let node = directory.join("node/tailscaled");
@@ -394,7 +402,7 @@ async fn sharing_separate_daemons_preserve_pending_pairing_and_rotation_across_r
     // still open for writing.
     let program = install(&root.path().join("program"), source_tls);
     let mut source = Daemon::spawn(
-        env!("CARGO_BIN_EXE_plurxd").into(),
+        built_plurxd(),
         source_config,
         root.path().join("source.log"),
         source_port,
