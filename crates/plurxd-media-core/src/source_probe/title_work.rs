@@ -549,15 +549,15 @@ impl TitleTask {
                 (demands, None)
             }
             TitleDispatch::Maintenance => {
-                let (demands, after) = maintenance
+                let page = maintenance
                     .next_page(state.store.as_ref(), &scanner, generation, now_ms())
                     .await?;
-                (demands, Some(after))
+                if page.evaluations_ended {
+                    reopen_stale_m7_titles(state, &tools).await;
+                }
+                (page.demands, None)
             }
         };
-        if demands.is_empty() && dispatch == TitleDispatch::Maintenance {
-            reopen_stale_m7_titles(state, &tools).await;
-        }
         let deferred = if dispatch == TitleDispatch::Maintenance {
             let files: Vec<_> = demands.iter().map(|d| d.file_id).collect();
             state
@@ -570,6 +570,9 @@ impl TitleTask {
         for mut demand in demands {
             if let Some(after) = after.as_deref_mut() {
                 *after = demand.probe_revision;
+            }
+            if dispatch == TitleDispatch::Maintenance {
+                maintenance.examined(&demand, &scanner);
             }
             if deferred.contains(&demand.file_id) {
                 continue;
@@ -788,6 +791,9 @@ impl TitleTask {
             else {
                 continue;
             };
+            if dispatch == TitleDispatch::Maintenance {
+                maintenance.claimed(&demand, &scanner);
+            }
             let token = job
                 .token
                 .clone()
@@ -1107,14 +1113,15 @@ async fn eligible_file(
 
 /// A settled title's M7 outcome is recorded under the M7 identity (the M7
 /// sources this daemon was built from and the tools it runs) and the fitted
-/// F+ table it saw. While no title work waits, reopen a bounded batch of
+/// F+ table it saw. At the end of the walk over open evaluations, reopen a
+/// bounded batch of
 /// titles with no recorded outcome, or refused (`unsupported`) under another
 /// identity or table, each with a queued title job; a later maintenance turn
 /// runs them from their stored aggregate, without rescanning the title. The
 /// store marks each reopen so a title reopens at most once per identity and
-/// table. Only on an empty page, unlike the stale-FEL pass: an M7 outcome is
-/// a record of the experiment that no playback decision waits for, so it
-/// yields to every title still to be scanned or measured.
+/// table. An M7 outcome is a record of the experiment that no playback
+/// decision waits for, so the maintenance walk offers a reopened title behind
+/// the titles still to be scanned ([`TitleMaintenanceCursor`]).
 async fn reopen_stale_m7_titles(state: &ProbeDeps, tools: &ToolSet) {
     if state.m7_experiment_dir.is_none() {
         return;
