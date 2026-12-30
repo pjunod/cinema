@@ -562,26 +562,37 @@ class DeployTurnCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             stub = directory / "docker"
-            stub.write_text('#!/bin/sh\nsleep 60 &\necho $! > "$STUB_PID.new"\n'
-                            'mv "$STUB_PID.new" "$STUB_PID"\nwait\n', encoding="utf-8")
+            stub.write_text("#!/bin/sh\nsh -c 'echo up; exec sleep 60' > \"$STUB_PIPE\" &\nwait\n",
+                            encoding="utf-8")
             stub.chmod(0o755)
-            child = directory / "pid"
+            # The pipe closes when the build ends. Its PID would not say so: in
+            # a container nothing may reap it.
+            pipe = directory / "pipe"
+            os.mkfifo(pipe)
+            reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+            self.addCleanup(os.close, reader)
+
+            def wait_for(expected: bytes) -> None:
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        if os.read(reader, 16) == expected:
+                            return
+                    except BlockingIOError:
+                        pass  # open, nothing written
+                    self.assertLess(time.monotonic(), deadline, "the build is still running")
+                    time.sleep(0.02)
             with mock.patch.dict(os.environ, {"PATH": f"{directory}:{os.environ['PATH']}",
-                                              "STUB_PID": str(child)}), \
+                                              "STUB_PIPE": str(pipe)}), \
                     mock.patch.object(self.script, "DEPLOY", directory), \
                     mock.patch.object(self.script, "pull", lambda: "share " + SHA):
                 early = self.script.EarlyBuild()
                 early.check()
                 early.start()
-                deadline = time.monotonic() + 10
-                while not child.exists():
-                    self.assertLess(time.monotonic(), deadline)
-                    time.sleep(0.02)
+                self.addCleanup(early.cancel)
+                wait_for(b"up\n")
                 early.cancel()
-            pid = int(child.read_text())
-            while self.script.alive(pid):
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.02)
+                wait_for(b"")
 
     def test_an_unexpected_error_in_the_early_check_keeps_the_turn(self):
         early, _, started = self.early()
