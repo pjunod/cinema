@@ -2597,9 +2597,10 @@ impl TranscodeManager {
             .as_deref()
             .is_some_and(plurx_core::scan::dv_title::title_scan_rules_out_fel)
         {
-            return Err(
-                "the complete-title scan found no full enhancement layer to reconstruct".into(),
-            );
+            return Err(super::vod_refusal_error(
+                super::NO_FEL_CODE,
+                "The scan found no consistent full enhancement layer to add picture detail.",
+            ));
         }
         let tools = crate::vodencode::dv_runtime::ToolSet::capture()
             .await?
@@ -5168,6 +5169,7 @@ impl TranscodeManager {
                         if pending_fel_qualification(&reason).is_some()
                             || Self::is_reconstruction_slot_busy(&reason)
                             || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity"
+                                || code == super::NO_FEL_CODE
                                 || code == plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE) { return Err(reason); }
                         return Err(format!("processed window refused: {reason}"));
                     }
