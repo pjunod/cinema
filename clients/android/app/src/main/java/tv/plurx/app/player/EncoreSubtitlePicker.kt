@@ -22,7 +22,6 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -100,9 +99,7 @@ internal fun EncoreSubtitlePicker(trigger: Rect, choices: List<RemoteChoice>, on
         val shape = RoundedCornerShape(12.dp)
         Column(
             Modifier.width(312.dp).heightIn(max = available).clip(shape).background(SurfaceColor).border(1.dp, Outline, shape)
-                .testTag("encore-subtitle-picker").onPreviewKeyEvent {
-                    if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) { menu.close(); true } else false
-                },
+                .testTag("encore-subtitle-picker").playerPopupEscape(menu::close),
         ) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Subtitles", color = OnBg, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
