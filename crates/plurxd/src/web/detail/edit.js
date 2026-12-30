@@ -75,11 +75,58 @@ async function saveEdit(id){
   }catch(e){ if(err) err.textContent=e.message; }
 }
 
-function fixMatchButton(page, adminClass=""){
-  const item=page.item;
-  return ` <button type="button" class="ghost sm ${adminClass}"
-    data-item-id="${esc(exactWireId(item))}" data-tmdb-id="${esc(item.tmdb_id??"")}"
-    data-item-kind="${esc(item.kind)}" onclick="openFixMatch(this)">Fix Match</button>`;
+// ---- Manage: every admin tool for one title, behind one button -------------
+// Edit, Fix Match and Refresh artwork used to sit beside the title, and the
+// per-file repairs (Reanalyze, the M7 re-evaluation, the Dolby Vision
+// conversion offer) at the foot of the file card. All of them are things an
+// admin does to a title occasionally, so they share one menu at the end of
+// the breadcrumb row and the page itself stays about the title.
+//
+// A native disclosure, like the channel list's More menu: it opens from the
+// keyboard, Esc is the shared adapter's (nav-disclosure) and so is closing on
+// a click elsewhere. px-admin / th-admin keep it off the television surfaces.
+// Returns "" when this viewer has nothing to manage, so no empty button shows.
+function itemManageMenu(p){
+  const it=p.item, admin=!!(ME&&ME.is_admin), wireId=exactWireId(it), groups=[];
+  const title=[];
+  if(p.editable) title.push(`<button type="button" onclick='closeManageMenu(this);openEdit(${esc(JSON.stringify(it))})'>Edit details</button>`);
+  if(p.canFixMatch) title.push(`<button type="button" data-item-id="${esc(wireId)}" data-tmdb-id="${esc(it.tmdb_id??"")}"
+    data-item-kind="${esc(it.kind)}" onclick="closeManageMenu(this);openFixMatch(this)">Fix Match</button>`);
+  // Offered on every item, not only the ones that look broken: an admin who
+  // wants a different poster than the one that landed has no other way to ask
+  // for it short of refreshing the whole library.
+  if(admin) title.push(`<button type="button" title="Re-fetch this item's poster and backdrop" onclick="refreshArtwork('${wireId}',this)">Refresh artwork</button>`);
+  if(title.length) groups.push(title.join(""));
+  let offers="";
+  if(admin&&p.shape==="versions"){
+    // Reanalyze repairs a stale scan, not only a failed one. The scanner skips
+    // a file whose size and mtime are unchanged, so a probe written by an
+    // older FFprobe survives every library refresh. A file that was never
+    // read at all says so in its own card (unprobedNote) and offers the same
+    // action there.
+    const readable=(p.files||[]).filter(f=>f.available&&f.probed!==false);
+    const files=[];
+    if(readable.length) files.push(`<button type="button" onclick="reanalyze(${it.id},this)">Reanalyze</button>
+      <p class="manage-hint">Read the media details again. Use it when playback says the source no longer matches its stored probe.</p>`);
+    // M7 evaluates Profile 7 titles only. Its outcome is recorded per title
+    // and re-evaluated on its own when the M7 build or tools change; this is
+    // the way back for a change that cannot see.
+    if(readable.some(f=>Number(f.dv_profile)===7)) files.push(`<button type="button" onclick="reevaluateM7(${it.id},this)">Re-evaluate M7</button>
+      <p class="manage-hint">Runs in the background once other title work is done.</p>`);
+    if(files.length) groups.push(files.join(""));
+    offers=(p.files||[]).map(dvFileOfferMount).join("");
+  }
+  if(!groups.length) return "";
+  return `<details class="manage nav-disclosure px-admin th-admin"><summary aria-label="Manage ${esc(it.title)}"><span aria-hidden="true">⋯</span> Manage</summary>
+    <div class="manage-menu">${groups.map(g=>`<div class="manage-group">${g}</div>`).join("")}${offers}</div></details>`;
+}
+// Edit and Fix Match open a dialog, and a dialog hands focus back to whatever
+// had it. Close the menu and put focus on its button first, so that is a
+// control still on screen rather than an item inside a closed menu.
+function closeManageMenu(el){
+  const menu=el.closest("details.manage"); if(!menu) return;
+  menu.removeAttribute("open");
+  const summary=menu.querySelector("summary"); if(summary instanceof HTMLElement) summary.focus();
 }
 
 function openFixMatch(button){

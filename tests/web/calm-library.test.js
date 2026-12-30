@@ -33,7 +33,7 @@ test("episode item labels include their number across all layouts", () => {
   const vm = require("node:vm");
   const context = vm.createContext({
     ME: null, NAV_ORIGIN: null, esc: value => String(value ?? ""),
-    pageHead: () => "", artHtml: () => "", bookByline: () => "", bookEditionSection: () => "",
+    pageHead: () => "", itemManageMenu: () => "", itemPlayInfo: () => "", artHtml: () => "", bookByline: () => "", bookEditionSection: () => "",
   });
   const renderers = ["classicItemBody", "catalogItemBody", "theaterItemBody"];
   for (const name of ["itemKindLabel", "itemTitleHtml", "itemSpanText", "ratingsSlot", ...renderers]) vm.runInContext(declaration(name), context);
@@ -58,7 +58,7 @@ test("a season page shows its air dates in every layout", () => {
   const vm = require("node:vm");
   const context = vm.createContext({
     ME: null, NAV_ORIGIN: null, esc: value => String(value ?? ""),
-    pageHead: () => "", artHtml: () => "", bookByline: () => "", bookEditionSection: () => "",
+    pageHead: () => "", itemManageMenu: () => "", itemPlayInfo: () => "", artHtml: () => "", bookByline: () => "", bookEditionSection: () => "",
   });
   const renderers = ["classicItemBody", "catalogItemBody", "theaterItemBody"];
   for (const name of ["fmtDate", "itemKindLabel", "itemTitleHtml", "itemSpanText", "ratingsSlot", ...renderers]) {
