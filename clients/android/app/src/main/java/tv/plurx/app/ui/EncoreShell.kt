@@ -136,8 +136,9 @@ internal val LocalShellInsets = staticCompositionLocalOf { MarqueeInsets() }
 /** Live TV's four views, in the switcher's order. */
 enum class LiveTvView(val label: String) { OnNow("On now"), Guide("Guide"), Recordings("Recordings"), Channels("Channels") }
 
-internal fun liveTvViews(features: Features): List<LiveTvView> = buildList {
+internal fun liveTvViews(features: Features, rail: Boolean = false): List<LiveTvView> = buildList {
     if (features.live_tv) { add(LiveTvView.OnNow); add(LiveTvView.Guide) }
+    if (rail) return@buildList
     if (features.recordings) add(LiveTvView.Recordings)
     if (features.library_channels) add(LiveTvView.Channels)
 }
@@ -147,6 +148,11 @@ internal fun liveTvViews(features: Features): List<LiveTvView> = buildList {
  * itself for the first three, and the Channels page. Provided in Encore; null
  * in the other layouts.
  */
-internal class LiveTvSwitcher(val views: List<LiveTvView>, val onView: (LiveTvView) -> Unit)
+internal class LiveTvSwitcher(
+    val views: List<LiveTvView>,
+    // The tablet rail owns the Recordings route even when recording is supported.
+    val recordingsEnabled: Boolean = LiveTvView.Recordings in views,
+    val onView: (LiveTvView) -> Unit,
+)
 
 internal val LocalLiveTvSwitcher = staticCompositionLocalOf<LiveTvSwitcher?> { null }

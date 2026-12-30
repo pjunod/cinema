@@ -119,7 +119,16 @@ private val EpisodeStillWidth = 160.dp
 
 // ---- the words for tracks and versions ----
 
-/** A file by what tells it from the others: "4K Dolby Vision". */
+internal fun encoreFileStats(file: MediaFileDto): String {
+    fun value(raw: Long?, unit: Double, large: String, small: String): String {
+        if (raw == null || raw <= 0) return "—"
+        val n = raw / unit
+        return if (n >= 1) "%.1f %s".format(n, large) else "%.1f %s".format(n * 1000, small)
+    }
+    return value(file.size, 1e9, "GB", "MB") + " · " + value(file.bitrate, 1e6, "Mb/s", "kb/s")
+}
+
+/** A file by what tells it from the others: "4K DVP7". */
 internal fun encoreVersionName(file: MediaFileDto): String =
     qualityFacts(file).filter { it.kind != MediaFactKind.Audio }.joinToString(" ") { it.label }.ifEmpty { file.filename }.ifEmpty { "Original" }
 
@@ -203,7 +212,14 @@ internal fun encoreTrackChoices(
         choice("subtitle:$index", marked(encoreSubtitleName(stream), default), index == current) { onTracks(tracks.copy(subtitle = if (default) null else SubtitleChoice(index, stream.track_id))) }
     }
     val versions = files.map { version ->
-        choice("version:${version.id}", encoreVersionName(version) to listOfNotNull(if (version.sharedFile != null) sharedVersionDetail(version) else version.filename.ifEmpty { null }, version.dv_facts, "Missing on the server".takeIf { !version.available }).joinToString(" · "), version.id == file.id) { onVersion(version.id) }
+        val facts = qualityFacts(version, comparing = true).filter { version.sharedFile == null || it.kind != MediaFactKind.Audio }
+            .joinToString(" · ") { it.label }.ifEmpty { "Original" }
+        val info = listOfNotNull(
+            "Missing on the server".takeIf { !version.available }, encoreFileStats(version),
+            version.video_codec?.uppercase(), version.container?.uppercase(),
+            version.filename.takeIf { version.sharedFile == null && it.isNotBlank() }, version.dv_facts,
+        ).joinToString(" · ")
+        choice("version:${version.id}", facts to info, version.id == file.id) { onVersion(version.id) }
     }
     return Triple(audio, subtitles, versions)
 }
@@ -538,7 +554,11 @@ internal fun encoreEpisodeCard(episode: Item): String = listOfNotNull(episode.ep
 
 /** Under an episode's card: where the viewer is with it, else how long it is; its binge state when it has one. */
 internal fun encoreEpisodeState(episode: Item, binge: BingeShowState? = null): String {
-    val own = if (episode.watch?.watched == true) "Watched" else encoreRemaining(episode) ?: episode.runtime_ms?.takeIf { it > 0 }?.let(::encoreDuration) ?: episode.air_date.orEmpty()
+    val left = encoreRemaining(episode)
+    val own = when {
+        episode.watch?.watched == true -> left?.let { "Rewatching · $it" } ?: "Watched"
+        else -> left ?: episode.runtime_ms?.takeIf { it > 0 }?.let(::encoreDuration) ?: episode.air_date.orEmpty()
+    }
     val badge = binge?.let { tv.plurx.app.data.bingeBadge(it.status, episode.season_number ?: 0, episode.episode_number ?: 0, episode.id, it.people) }
     return listOfNotNull(own.ifEmpty { null }, badge?.text).joinToString(" · ")
 }
@@ -586,6 +606,7 @@ internal fun TracksPanel(
     onVersion: (Long) -> Unit,
     onReload: () -> Unit,
     onClose: () -> Unit,
+    initialTab: Int = 0,
 ) {
     val generated = remember(file.id, Session.playbackAuthorization().generation) { ItemSubtitleSelection() }
     val (audio, subtitles, versions) = encoreTrackChoices(file, files, tracks, onTracks = { generated.cancel(); onTracks(it) }, onVersion = onVersion)
@@ -604,7 +625,7 @@ internal fun TracksPanel(
             }
         },
         EncorePanelTab("Version", versions),
-    ), onClose)
+    ), onClose, initialTab)
 }
 
 /** Everything technical about the file, for whoever asks (GTV-20). */

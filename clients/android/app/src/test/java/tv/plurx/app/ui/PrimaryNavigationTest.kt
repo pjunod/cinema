@@ -152,6 +152,20 @@ class PrimaryNavigationTest {
     }
 
     @Test
+    fun cancellingUpNextReturnsToOneSeriesPageAndIgnoresStaleCallbacks() {
+        for (fromShow in listOf(false, true)) {
+            val nav = controller()
+            if (fromShow) nav.navigate("detail/90")
+            nav.navigate("player/1")
+            nav.playNextFrom(nav.currentBackStackEntry!!, 2, "player/2")
+            val player = nav.currentBackStackEntry!!
+            nav.returnToSeriesFrom(player, 90)
+            nav.returnToSeriesFrom(player, 91)
+            assertEquals(listOf("detail 90", "home"), nav.unwind())
+        }
+    }
+
+    @Test
     fun aPlayerStartedFromHomeLeavesOneEpisodePage() {
         val nav = controller()
         nav.navigate("player/1")
