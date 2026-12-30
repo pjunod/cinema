@@ -832,8 +832,8 @@ private final class SwiftUITabChromeState: ObservableObject {
 
     /// On tvOS, UITabBarController keeps reserving its tab bar's band (157 pt)
     /// at the top of every tab's safe area even while the bar is hidden.
-    /// Marquee hides that bar for good, draws its own pill, and already lays
-    /// the tab view out below the pill, so the reserved band is a second top
+    /// Marquee hides that bar for good, draws its own pill, and already
+    /// insets each page below the pill, so the reserved band is a second top
     /// inset: rows started 204 pt under the pill instead of `barGap`. For
     /// Marquee only, cancel exactly the band UIKit reserved; any other layout
     /// gets its children's insets back untouched.

@@ -73,12 +73,21 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         remote.press(.up)
         let home = app.viewerTab("Home"), live = app.viewerTab("Live TV")
         assertFocus(home, in: app, context: "Encore Home tab", captureOnSuccess: false)
-        for _ in 0..<4 where !live.hasFocus { remote.press(.right) }
-        assertFocus(live, in: app, context: "Encore Live TV tab", captureOnSuccess: false)
+        for tab in [app.viewerTab("Movies"), live] {
+            remote.press(.right)
+            assertFocus(tab, in: app, context: "Encore walks to Live TV", captureOnSuccess: false)
+        }
         remote.press(.select)
-        waitUntil("Live TV opens", app: app, timeout: 15) { app.buttons["live-view-on-now"].exists }
-        for _ in 0..<4 where !live.hasFocus { remote.press(.up) }
-        for _ in 0..<4 where !home.hasFocus { remote.press(.left) }
+        // Select moves focus into the page, and Back returns it to the tab.
+        waitUntil("Focus enters Live TV", app: app, timeout: 15) {
+            app.buttons["live-view-on-now"].exists && !live.hasFocus
+        }
+        remote.press(.menu)
+        assertFocus(live, in: app, context: "Encore Back to the Live TV tab", captureOnSuccess: false)
+        for tab in [app.viewerTab("Movies"), home] {
+            remote.press(.left)
+            assertFocus(tab, in: app, context: "Encore walks back Home", captureOnSuccess: false)
+        }
         assertFocus(home, in: app, context: "Encore back on the Home tab", captureOnSuccess: false)
         remote.press(.select)
         assertFocus(resume, in: app, context: "Encore Home after another tab", timeout: 10)
@@ -101,6 +110,34 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
             remote.press(.up)
             assertFocus(resume, in: app, context: "Encore Home Up to Resume, lap \(lap)")
         }
+    }
+
+    /// A Home that could not refresh keeps its titles and offers Retry above
+    /// them; Resume is still the next Up.
+    func testUpFromRetryReachesResume() throws {
+        let server = try TVNavigationServer(showcase: true)
+        defer { server.stop() }
+        let app = try openHome(server)
+        defer { app.terminate() }
+        let resume = app.buttons["theater-play"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 20), app.debugDescription)
+        assertFocus(resume, in: app, context: "Encore Home before it fails", captureOnSuccess: false)
+        server.setHomeFailure(true)
+        remote.press(.home)
+        waitUntil("Home leaves", app: app, timeout: 10) { app.state != .runningForeground }
+        app.activate()
+        let retry = app.buttons["home:retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 15), app.debugDescription)
+        assertFocus(resume, in: app, context: "Encore Home that could not refresh")
+        remote.press(.down)
+        assertFocus(retry, in: app, context: "Encore Home Down to Retry")
+        remote.press(.down)
+        waitUntil("Down shrinks the band", app: app, timeout: 5) { !resume.exists }
+        XCTAssertFalse(retry.hasFocus)
+        remote.press(.up)
+        assertFocus(retry, in: app, context: "Encore Home Up to Retry")
+        remote.press(.up)
+        assertFocus(resume, in: app, context: "Encore Home Up from Retry")
     }
 
     func testTheLibraryOpensOnItsFirstTitleAndReturnsToTheOpenedOne() throws {

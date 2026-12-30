@@ -334,6 +334,7 @@ struct EncoreTVHome<Recovery: View>: View {
     /// Up from the first row. It holds focus until Resume is drawn. It scrolls
     /// with the rows, so from a lower row the row above is always nearer: it
     /// needs no rule about when it may take focus, which two quick Ups outran.
+    /// It sits above all of them, a row that offers Retry included.
     @ViewBuilder private var bandReturn: some View {
         if feature != nil, small || action == .above {
             Button {} label: { Palette.bg.opacity(0.02).frame(maxWidth: .infinity).frame(height: 24) }
@@ -353,7 +354,7 @@ struct EncoreTVHome<Recovery: View>: View {
                     ForEach(rows) { row in shelf(row).id(row.id) }
                 }
                 .scrollTargetLayout()
-                .overlay(alignment: .top) { bandReturn }
+                .overlay(alignment: .top) { bandReturn.offset(y: -30) }
                 .padding(.bottom, 60)
             }
             .scrollTargetBehavior(.viewAligned)
