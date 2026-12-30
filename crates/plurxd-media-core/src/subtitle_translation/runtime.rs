@@ -19,15 +19,13 @@ use plurx_core::{
     error::StoreError,
     fs_secure::FileIdentity,
     store::subtitle_translation::{
-        RangeRecipe, SegmentDraft, SourceProofKind, SourceRevision, SpeechTask,
+        RangeRecipe, SegmentDraft, SourceProofKind, SourceRevision, SpeechTask, TranslationCue,
     },
 };
 #[cfg(unix)]
 use plurx_core::{
     fs_secure::local_file_identity,
-    store::subtitle_translation::{
-        cue_id, ExecutionProvenance, TranslationCue, MAX_TRANSLATION_CUES,
-    },
+    store::subtitle_translation::{cue_id, ExecutionProvenance, MAX_TRANSLATION_CUES},
 };
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
