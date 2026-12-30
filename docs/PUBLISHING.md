@@ -176,9 +176,8 @@ It needs no devices and installs nothing.
 
 **How to read the result.** `uploaded` means the store accepted submission;
 `already uploaded; receipt exists` names a previous submission. Apple still
-processes the build before it appears in TestFlight. Check both Apple
-platforms as described in [§2.4](#24-testflight). Configure the Play internal
-test audience in Google Play Console. The local regression is
+processes the build before it appears in [TestFlight](#24-testflight).
+Configure the Play internal test audience in Google Play Console. The local regression is
 `python3 -m unittest tests.operations.test_mobile_channels`; it uses temporary
 Git repositories and a fake publisher, and performs no store upload.
 
@@ -412,11 +411,9 @@ The supported headless path is the Ansible deployment above:
 scripts/ship --apple
 ```
 
-For Cinema betas, use `method = app-store-connect`, `destination = upload`
-and `testFlightInternalTestingOnly = false` for both schemes. Keep these
-settings on signing retries. In Xcode Organizer, choose **App Store Connect**.
-A **TestFlight Internal Only** upload needs a new build number and a fresh
-upload before it can enter external review.
+For both schemes, export with `method = app-store-connect`,
+`destination = upload` and `testFlightInternalTestingOnly = false`.
+An internal-only upload needs a fresh build number and upload.
 
 The playbook does not rerun test suites at
 deployment time. The promotion lane supplies static and compilation evidence;
@@ -428,24 +425,14 @@ directory. The API key (App Store Connect → Users and Access → Integrations)
 survives 2FA prompts, which is the difference between automation and a job that
 waits for a phone.
 
-**Acceptance check.** After processing, check the version and build number
-on both iOS and tvOS in App Store Connect. Verify that each build reports
-`buildAudienceType = APP_STORE_ELIGIBLE`. If Apple reports an invalid binary,
-check the required keys in §4.
-
 ### 2.4 TestFlight
 
-Cinema’s internal group receives processed builds automatically. The signing
-Mac checks every 15 minutes for the latest eligible build in internal testing
-on each platform. It assigns that same build to the configured external group
-and submits it for Beta App Review when required. Keep the reviewer demo
-server (§1) available while submissions are enabled.
-
-Check the external group in TestFlight for each platform and confirm the
-build number matches the internal group. If Apple is reviewing a build, wait
-for the result. For a rejected build or a paused release, follow the external
-TestFlight runbook in the signing repository (`media/MOBILE_CHANNEL_SIGNING.md`).
-External testing does not publish the app on the App Store.
+After processing, verify `buildAudienceType = APP_STORE_ELIGIBLE` on iOS and
+tvOS. Every 15 minutes the signing Mac assigns each platform’s latest eligible
+internal build to Cinema’s external group and requests Beta App Review when
+needed. Keep the demo server (§1) up. Check that both groups show the same
+build number per platform. For a pending review, wait. For a rejection or
+pause, see `media/MOBILE_CHANNEL_SIGNING.md` in the Ansible repo.
 
 ## 3. Apple — turning that into a public listing
 
