@@ -188,8 +188,16 @@ function diagnosticIncident(run) {
     if(!diagnosticCurrent(run)||!ME?.is_admin||!selection||selection.from!==utc('since')||selection.to!==utc('until'))return;
     const selected=selection.choices.filter(c=>c.input.checked);
     if(selection.choices.length&&!selected.length){status.textContent='Select at least one affected session before saving.';return;}
-    const events=selected.flatMap(s=>s.events).sort((a,b)=>a.utc.localeCompare(b.utc));
-    const context=[selection.context,selected.length+' selected sessions. Browser events describe the reporting device.',...selected.map(s=>s.line)].join('\n');
+    const events=selected.flatMap(s=>s.events).sort((a,b)=>a.utc.localeCompare(b.utc)||Number(a.sequence)-Number(b.sequence));
+    const context=[selection.context,selected.length+' selected sessions. Browser events describe the reporting device.',
+      ...selected.slice(0,8).map(s=>s.line),...(selected.length>8?['Additional sessions are listed in the server event file.']:[])].join('\n');
+    const note=diagnosticElement(run,'description').value;
+    const excess=Array.from(context+'\n\n'+note).length-4000;
+    if(excess>0){
+      status.textContent='Shorten the description by '+excess+' characters to include the incident details.';
+      diagnosticElement(run,'description').focus();
+      return;
+    }
     const result=await diagnosticBundle(run,{events,context,coverage:selection.coverage});
     if(diagnosticCurrent(run)&&ME?.is_admin){
       CinemaDiagnosticExport.save(result.blob,result.manifest.report_id);
@@ -225,7 +233,7 @@ async function diagnosticBundle(run,incident=null) {
   if(!components.some(c=>c.name==='server'))components.push({name:'server',state:'unavailable',reason:run.token&&!run.server?'connection_failed':'context_unavailable'});
   if(run.connection.length){files['connection.json']=JSON.stringify(run.connection);components.push({name:'connection',state:'complete'});}else components.push({name:'connection',state:'unavailable',reason:'not_requested'});
   const label=value=>typeof value==='string'&&/^[A-Za-z0-9._+-]{1,64}$/.test(value)?value:'unknown';
-  const manifest={version:CinemaDiagnosticWire.version,report_id:run.capture.id,captured_at:run.capture.captured_at,category,scope:run.token?(ME?.is_admin?'administrator':'viewer'):'anonymous',client:{platform:layoutId()==='theater'?'browser_tv':'web',app_version:label(SERVER?.version),build:label(SERVER?.build),os_version:label(browserLabel()),device_model:'browser'},capture:{mode:run.capture.mode||'ordinary',window_ms:run.capture.window_ms,dropped_events:run.capture.dropped,persistence:run.capture.persistence},components,privacy:{titles_included:!!title,attachments_included:false},files:[]};
+  const manifest={version:CinemaDiagnosticWire.version,report_id:incident?CinemaDiagnostics.uuid():run.capture.id,captured_at:run.capture.captured_at,category,scope:run.token?(ME?.is_admin?'administrator':'viewer'):'anonymous',client:{platform:layoutId()==='theater'?'browser_tv':'web',app_version:label(SERVER?.version),build:label(SERVER?.build),os_version:label(browserLabel()),device_model:'browser'},capture:{mode:run.capture.mode||'ordinary',window_ms:run.capture.window_ms,dropped_events:run.capture.dropped,persistence:run.capture.persistence},components,privacy:{titles_included:!!title,attachments_included:false},files:[]};
   const value=await CinemaDiagnosticExport.archive(manifest,files,run.controller.signal);if(!diagnosticCurrent(run))throw new Error('Report operation ended');return value;
 }
 async function diagnosticPersist(run) {

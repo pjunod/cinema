@@ -29,11 +29,12 @@ const server=createServer((req,res)=>{
     for(const [letter,time] of [['b','16:47:44'],['c','16:53:51'],['d','16:54:00']]){
       const label='s-'+letter.repeat(64);
       const at='2026-12-29T'+time+'Z';
-      const request={...refusal,utc:at,facts:{...refusal.facts,code:letter==='c'?'response_state_changed':refusal.facts.code,correlation:label}};
+      const seq=letter==='b'?1:letter==='c'?4:7;
+      const request={...refusal,sequence:String(seq),utc:at,facts:{...refusal.facts,code:letter==='c'?'response_state_changed':refusal.facts.code,correlation:label}};
       sessions[label]={device:letter==='d'?'Android':'Apple TV',events:[
         request,
-        {...request,sequence:'2',utc:new Date(Date.parse(at)+2000).toISOString().replace('.000Z','Z'),facts:{...request.facts,status:410,code:'media_session_ended'}},
-        {...end,sequence:'3',utc:at,facts:{...end.facts,correlation:label}}
+        {...end,sequence:String(seq+1),utc:at,facts:{...end.facts,correlation:label}},
+        {...request,sequence:String(seq+2),utc:new Date(Date.parse(at)+2000).toISOString().replace('.000Z','Z'),facts:{...request.facts,status:410,code:'media_session_ended'}}
       ]};
     }
     res.setHeader('Content-Type','application/json');
@@ -88,6 +89,10 @@ let browser;
       await matches.first().waitFor({timeout:4000});
       assert.equal(await matches.count(),2);
       for(const match of await matches.all())await match.click();
+      await page.fill('[data-diagnostic="description"]','x'.repeat(4000));
+      await page.click('[data-diagnostic="historical"]');
+      await page.locator('[data-diagnostic="result"]').filter({hasText:'Shorten the description'}).waitFor();
+      await page.fill('[data-diagnostic="description"]','Playback stopped');
       const pending=page.waitForEvent('download');
       await page.click('[data-diagnostic="historical"]');
       const zip=unzip(fs.readFileSync(await (await pending).path()));
@@ -95,6 +100,7 @@ let browser;
       assert.deepEqual(history.filter(e=>e.facts.status).map(e=>e.facts.status),[503,410,503,410]);
       assert.deepEqual(history.filter(e=>e.facts.status===503).map(e=>e.facts.code),['media_owner_transition','response_state_changed']);
       assert.equal(history.filter(e=>e.facts.terminal_cause).length,2);
+      assert.deepEqual(history.map(e=>Number(e.sequence)),[1,2,3,4,5,6]);
       assert.equal(new Set(history.map(e=>e.facts.correlation)).size,2);
       assert(!history.some(e=>e.facts.correlation==='s-'+'d'.repeat(64)));
       assert.match(zip.get('description.txt').toString(),/16:46:00.*16:55:00/);

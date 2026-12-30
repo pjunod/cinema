@@ -73,7 +73,7 @@ struct Incident {
 fn project(rows: Vec<PlaybackEvent>, window: &Window, now: i64, floor: i64) -> serde_json::Value {
     let clipped = rows.len() >= ROW_LIMIT as usize;
     let mut groups = BTreeMap::<String, Incident>::new();
-    let mut count = 0;
+    let mut pending = Vec::new();
     let mut truncated = clipped;
     let run = uuid::Uuid::new_v4().to_string();
     for row in rows.into_iter().rev() {
@@ -90,7 +90,7 @@ fn project(rows: Vec<PlaybackEvent>, window: &Window, now: i64, floor: i64) -> s
         {
             continue;
         }
-        let event = if row.event == HISTORY_EVENT {
+        let mut event = if row.event == HISTORY_EVENT {
             let Some(e) = row
                 .extra
                 .as_deref()
@@ -150,10 +150,6 @@ fn project(rows: Vec<PlaybackEvent>, window: &Window, now: i64, floor: i64) -> s
             truncated = true;
             continue;
         }
-        if count >= EVENT_LIMIT {
-            truncated = true;
-            break;
-        }
         let group = groups.entry(label.to_owned()).or_insert_with(|| Incident {
             device: "Unknown",
             ..Default::default()
@@ -167,11 +163,30 @@ fn project(rows: Vec<PlaybackEvent>, window: &Window, now: i64, floor: i64) -> s
             group.device = device(&row);
         }
         group.in_window |= (window.from_ms..window.to_ms).contains(&at);
-        group.events.push(event);
-        count += 1;
+        // A projection has its own time base. Never expose a database key or
+        // let a restart, a late batch or a same-second retry reorder a run.
+        event.run_id.clone_from(&run);
+        event.elapsed_ms = (at - window.from_ms + CONTEXT) as u32;
+        pending.push((at, row.id, label.to_owned(), event));
     }
     let conflicts = groups.values().any(|g| g.conflict);
     groups.retain(|_, g| g.in_window && !g.conflict);
+    // Resolve conflicts across the entire scan before applying the ZIP
+    // budget. Prefer in-window rows over context, then replay in time order.
+    pending.retain(|(_, _, label, _)| groups.contains_key(label));
+    if pending.len() > EVENT_LIMIT {
+        pending.sort_by_key(|(at, _, _, _)| !(window.from_ms..window.to_ms).contains(at));
+        pending.truncate(EVENT_LIMIT);
+        truncated = true;
+    }
+    pending.sort_by_key(|(at, id, _, _)| (*at, *id));
+    for (index, (_, _, label, mut event)) in pending.into_iter().enumerate() {
+        event.sequence = index.to_string();
+        if let Some(group) = groups.get_mut(&label) {
+            group.events.push(event);
+        }
+    }
+    groups.retain(|_, g| !g.events.is_empty());
     // Even a successful scan cannot prove that another node, a restart or a
     // dropped telemetry write left no gaps. Never advertise complete history.
     let coverage = if window.to_ms <= floor {
@@ -247,4 +262,60 @@ pub async fn incident_history(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     };
     Ok(private(Json(project(rows, &window, now, floor))))
+}
+
+// Context preceding a dense incident cannot consume its quota, nor can a
+// conflicting viewer hide beyond the response cap or an invalid sample.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pressure_preserves_the_incident_and_checks_all_owners_before_export() {
+        let now = unix_ms();
+        let from = now - 36_000_000;
+        let window = Window {
+            from_ms: from,
+            to_ms: from + 20_000,
+        };
+        let label = crate::session_correlation::session_log_id("archive-private-capability");
+        let query = |rows| project(rows, &window, now, now - 86_400_000);
+        let mut rows: Vec<_> = (0..=EVENT_LIMIT)
+            .map(|n| PlaybackEvent {
+                at_unix_ms: from - 50_000 + n as i64,
+                event: "stall".to_string(),
+                session_id: Some(label.clone()),
+                user_id: Some(9),
+                id: n as i64,
+                ..Default::default()
+            })
+            .collect();
+        rows.push(PlaybackEvent {
+            at_unix_ms: from + 1_000,
+            event: "session_end".into(),
+            session_id: Some(label.clone()),
+            reason: Some("CANARY".into()),
+            ..Default::default()
+        });
+        rows.reverse();
+        let archive = query(rows.clone());
+        let events = archive["sessions"][&label]["events"].as_array().unwrap();
+        assert_eq!(archive["coverage"], "overflow");
+        assert_eq!(events.len(), EVENT_LIMIT);
+        assert_eq!(events.last().unwrap()["facts"]["terminal_cause"], "unknown");
+        assert!(!archive.to_string().contains("CANARY"));
+        for (n, row) in events.iter().enumerate() {
+            assert_eq!(row["sequence"], n.to_string());
+        }
+        rows.insert(
+            0,
+            PlaybackEvent {
+                user_id: Some(10),
+                at_unix_ms: from + 2_000,
+                event: "stall".into(),
+                session_id: Some(label),
+                ..Default::default()
+            },
+        );
+        assert_eq!(query(rows)["sessions"], serde_json::json!({}));
+    }
 }
