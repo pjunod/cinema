@@ -1067,12 +1067,14 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
       &&(player.qualityCandidates||[]).find(row=>row.id===id);
     const selection=playbackControlSelection(player);
     if(candidate&&((candidate.route==='encode')===!body.copy)
-      &&(body.height==null||body.height===candidate.target_height)){
+      &&(body.height==null||body.height===candidate.target_height)
+      &&qualityCandidateNameable(player,candidate,body.caps?.audio_sinks)){
       selection.quality={mode:'auto',candidate_id:id,
         ...(candidate.route==='encode'?{height:candidate.target_height}:{})};
     }else{
       // A compatibility recovery may change route without choosing a catalog
       // recipe. Never let the incumbent's identity undo that explicit change.
+      // The server binds an unnamed copy to its own copy row.
       selection.quality={mode:'auto',...(!body.copy&&body.height>0?{height:body.height}:{})};
     }
     body.quality_auto=true;
@@ -1336,7 +1338,7 @@ function attachSession(v, t, info, wantSec){
   t.qualityProtocol=info.display_aware_auto_protocol==='route-v1'?'route-v1':null;
   if(t.abr){
     t.abr.requestedCandidateId=t.qualityCandidateId;
-    t.abr.catalogSelectionKey=qualityCatalogSelectionKey(t);
+    installQualityCatalogContext(t);
   }
   if(info.prior_kbps>0) t.priorKbps=info.prior_kbps;
   // The one site every session passes through — transcode start, startCopyHls,
