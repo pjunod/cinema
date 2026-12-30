@@ -9618,12 +9618,17 @@ pub(super) fn session_start_error(file_id: i64, error: String) -> ApiError {
             };
         }
         // What the local indexer found can carry source paths and ffmpeg's
-        // stderr. The WARN above keeps it; the client is told what the code
-        // means and nothing of the indexer's log.
+        // stderr, and an engine attestation names the server's own files and
+        // tools. The WARN above keeps it; the client is told what the code
+        // means and nothing of the server's log.
         let reason = match code {
             "vod_index_unavailable" => {
                 "this title has no fragment index on this node and will not get one \
                  until its source changes; play it through another engine"
+            }
+            "vod_engine_unattested" => {
+                "this server could not verify the media tools and fonts this start \
+                 needs; try again"
             }
             _ => reason,
         };

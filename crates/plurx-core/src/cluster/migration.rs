@@ -146,6 +146,13 @@ const MEMBERSHIP_ADMISSION_TIMEOUT: Duration =
 #[cfg(feature = "hiqlite-store")]
 const SNAPSHOT_CATCHUP_GRACE: Duration = crate::cluster::timing::startup::SNAPSHOT_CATCHUP_GRACE;
 #[cfg(feature = "hiqlite-store")]
+const CLOCK_REFUSAL_RETRY_INTERVAL: Duration =
+    crate::cluster::timing::clock::CLOCK_REFUSAL_RETRY_INTERVAL;
+#[cfg(feature = "hiqlite-store")]
+const CLOCK_PROMOTION_RESERVE: Duration = crate::cluster::timing::clock::CLOCK_PROMOTION_RESERVE;
+#[cfg(feature = "hiqlite-store")]
+const CLOCK_JOIN_FINALIZE_WAIT: Duration = crate::cluster::timing::clock::CLOCK_JOIN_FINALIZE_WAIT;
+#[cfg(feature = "hiqlite-store")]
 const JOIN_CONNECT_TIMEOUT: Duration = crate::cluster::timing::startup::JOIN_CONNECT_TIMEOUT;
 #[cfg(feature = "hiqlite-store")]
 const JOIN_TOTAL_TIMEOUT: Duration = crate::cluster::timing::startup::JOIN_TOTAL_TIMEOUT;
@@ -602,14 +609,16 @@ async fn complete_startup_observation(
         .start(membership.clone(), identity.node_id.clone())
         .await?;
     let guard = membership.clock_guard();
-    // Advisory only. The enforcement switch lives in the replicated store,
-    // which is not readable yet, so startup never waits on clock evidence.
+    // This node's own guard is advisory here: the daemon applies the stored
+    // switch once it runs. The leader's guard is not, and the leader admits
+    // the promotion, so only its answer says whether there is evidence to
+    // wait for.
     startup_clock_advisory(&guard, "observation");
     if role == ClusterRole::Voter {
-        client
-            .promote_after_clock_observation(deadline)
-            .await
-            .map_err(|error| StoreError::Database(format!("startup promotion: {error}")))?;
+        promote_once_clock_is_measured(deadline, || {
+            client.promote_after_clock_observation(deadline)
+        })
+        .await?;
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(StoreError::Database(
@@ -635,9 +644,62 @@ async fn complete_startup_observation(
         .map_err(|error| StoreError::Database(error.to_string()))
 }
 
+/// Ask the leader for this node's vote, waiting while its clock guard has no
+/// bounded measurement of the voter set and this node.
+///
+/// Admitting this node as a learner changed the leader's roster, which drops
+/// every sample it held. An enforcing leader therefore refuses until its next
+/// observation round, which this node's own first clock probe normally asks
+/// for within a second or two. That refusal is made before a membership change
+/// is proposed, so asking again cannot submit a second one. Every other
+/// failure may have been submitted and is returned at once, never repeated.
+/// The original startup deadline bounds the wait, less the reserve a late
+/// admission needs to take effect, and a leader that still refuses then
+/// refuses this start.
+#[cfg(feature = "hiqlite-store")]
+async fn promote_once_clock_is_measured<S, F>(
+    deadline: tokio::time::Instant,
+    mut submit: S,
+) -> Result<(), StoreError>
+where
+    S: FnMut() -> F,
+    F: std::future::Future<Output = Result<(), hiqlite::Error>>,
+{
+    let mut waiting = false;
+    loop {
+        let Err(error) = submit().await else {
+            return Ok(());
+        };
+        let Some(cause) = super::membership::unproposed_clock_refusal(&error) else {
+            return Err(StoreError::Database(format!("startup promotion: {error}")));
+        };
+        let retry = tokio::time::Instant::now() + CLOCK_REFUSAL_RETRY_INTERVAL;
+        if retry + CLOCK_PROMOTION_RESERVE >= deadline {
+            return Err(StoreError::Database(format!(
+                "startup promotion: {}: the cluster leader's enforced clock guard refused this \
+                 node's vote for as long as this start could wait; its last answer was: {cause}. \
+                 The leader must hold a current measurement of this node and of every voter, \
+                 each at most {} ms from its own clock. Check that every voter is up, that time \
+                 is synchronized on all of them, the leader and this node, and that the leader \
+                 can reach this node's HTTP address",
+                super::clock::CLOCK_REFUSAL_CODE,
+                super::clock::CLOCK_OFFSET_REFUSAL_MS
+            )));
+        }
+        if !waiting {
+            waiting = true;
+            tracing::info!(
+                %cause,
+                "waiting for the cluster leader to measure this node's clock before promotion"
+            );
+        }
+        tokio::time::sleep_until(retry).await;
+    }
+}
+
 /// Log what the clock guard currently observes, without waiting or refusing.
-/// Startup runs before the replicated enforcement setting is readable, so the
-/// guard stays advisory here; the activation admission that follows counts an
+/// Startup runs before the daemon applies the replicated enforcement setting,
+/// so this node's guard stays advisory here; the activation admission that follows counts an
 /// advisory refusal (`plurx_cluster_clock_advisory_refusals_total`) when the
 /// evidence is incomplete, and the daemon applies the stored setting later.
 #[cfg(feature = "hiqlite-store")]
@@ -1374,21 +1436,46 @@ async fn finalize_pending_join(
         .prepare_purpose_master(Arc::clone(&selected.credential_key))
         .await
         .map_err(|error| StoreError::Migration(format!("{}: {}", error.code(), error)))?;
-    finalize_remote_join(
-        &payload,
-        FinalizeJoinRequest {
-            token_digest,
-            raft_id: membership.raft_id,
-            node_id: selected.identity.node_id.clone(),
-        },
-    )
-    .await?;
+    let request = FinalizeJoinRequest {
+        token_digest,
+        raft_id: membership.raft_id,
+        node_id: selected.identity.node_id.clone(),
+    };
+    finalize_once_clock_is_measured(|| finalize_remote_join(&payload, request.clone())).await?;
     std::fs::remove_file(path)
         .map_err(|error| migration_io("removing redeemed token", path, error))?;
     if let Some(parent) = path.parent() {
         sync_directory(parent)?;
     }
     Ok(())
+}
+
+/// Finalize the join token, waiting while the coordinator's clock guard
+/// re-measures the voter set that this node's promotion just changed.
+///
+/// The clock refusal comes before the token is touched, and finalizing twice
+/// is idempotent. Any other failure is returned at once; the caller keeps the
+/// token file and the next start tries again.
+#[cfg(feature = "hiqlite-store")]
+async fn finalize_once_clock_is_measured<S, F>(mut submit: S) -> Result<(), StoreError>
+where
+    S: FnMut() -> F,
+    F: std::future::Future<Output = Result<(), StoreError>>,
+{
+    let until = tokio::time::Instant::now() + CLOCK_JOIN_FINALIZE_WAIT;
+    loop {
+        let outcome = submit().await;
+        let refused_for_clock = matches!(
+            &outcome,
+            Err(StoreError::Migration(message))
+                if message.split(':').next() == Some(super::clock::CLOCK_REFUSAL_CODE)
+        );
+        let retry = tokio::time::Instant::now() + CLOCK_REFUSAL_RETRY_INTERVAL;
+        if !refused_for_clock || retry >= until {
+            return outcome;
+        }
+        tokio::time::sleep_until(retry).await;
+    }
 }
 
 #[cfg(feature = "hiqlite-store")]

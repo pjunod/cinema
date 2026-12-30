@@ -2782,9 +2782,12 @@ impl TranscodeManager {
         *work = Some(super::source_preparation::start_source_probe(
             prepared.file().clone(),
             source,
-            proof,
+            super::source_preparation::SourceProbeAuthority::new(
+                Arc::clone(&owner.gate),
+                Arc::clone(&self.store),
+                proof,
+            ),
             permit,
-            Arc::clone(&self.store),
             deadline,
             Arc::clone(&self.source_workers.probe_hooks),
             burn,
