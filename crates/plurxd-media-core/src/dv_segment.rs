@@ -1890,9 +1890,10 @@ async fn drain_bounded(
 /// Every consumer of the detail is bounded -- the enhancement status keeps
 /// 512 characters -- so leading with the log hid the cause behind noise.
 /// The verdict goes first and the remaining lines follow, one per `|`, so
-/// the log is still there for whoever reads the full detail. Every `stage`
-/// goes through this; a stage without a verdict line (the FFmpeg encoder and
-/// muxer) keeps its lines in order, trimmed and joined the same way.
+/// the log is still there for whoever reads the full detail, and apart from
+/// the verdict (`with_helper_log`) because a viewer never reads it. Every
+/// `stage` goes through this; a stage without a verdict line (the FFmpeg
+/// encoder and muxer) is all log, its lines in order.
 fn helper_failure_detail(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
@@ -1903,7 +1904,10 @@ fn helper_failure_detail(stderr: &str) -> String {
         line.starts_with("Segment refused: ") || line.starts_with("Probe failed: ")
     });
     let Some(verdict) = verdict else {
-        return lines.join(" | ");
+        return match lines.is_empty() {
+            true => String::new(),
+            false => crate::transcode::with_helper_log("", Some(&lines.join(" | "))),
+        };
     };
     let log: Vec<&str> = lines
         .iter()
@@ -1914,7 +1918,7 @@ fn helper_failure_detail(stderr: &str) -> String {
     if log.is_empty() {
         lines[verdict].to_owned()
     } else {
-        format!("{}; helper log: {}", lines[verdict], log.join(" | "))
+        crate::transcode::with_helper_log(lines[verdict], Some(&log.join(" | ")))
     }
 }
 
@@ -1945,16 +1949,22 @@ fn helper_exit_error(name: &str, code: Option<i32>, stderr: &str) -> String {
     use plurx_core::transcode::dv_processing::{
         DV_HELPER_EXIT_EL_PAIRING, EL_PAIRING_REFUSAL_CODE,
     };
+    // A detail that is all log carries its own separator.
+    let detail = stderr.trim();
+    let detail = if detail.is_empty() || crate::transcode::without_helper_log(detail).is_empty() {
+        detail.to_owned()
+    } else {
+        format!(": {detail}")
+    };
     match code {
         Some(DV_HELPER_EXIT_EL_PAIRING) => crate::transcode::vod_refusal_error(
             EL_PAIRING_REFUSAL_CODE,
             format!(
-                "{name} could not pair the base and enhancement layers frame for frame: {}",
-                stderr.trim()
+                "{name} could not pair the base and enhancement layers frame for frame{detail}"
             ),
         ),
-        Some(1) => format!("{name} refused segment: {stderr}"),
-        _ => format!("{name} failed: {stderr}"),
+        Some(1) => format!("{name} refused segment{detail}"),
+        _ => format!("{name} failed{detail}"),
     }
 }
 /// [`stage`], also handing out the child's registration once it is attached,
@@ -2621,6 +2631,17 @@ mod tests {
             helper_exit_error("renderer", None, "y"),
             "renderer failed: y"
         );
+        // A helper that never reached a verdict left only its log, which can
+        // name the server's files: a viewer reads the failure alone.
+        let log = "/opt/dv/renderer: error while loading shared libraries: libva.so.2";
+        for (code, shown) in [
+            (Some(127), "renderer failed"),
+            (Some(1), "renderer refused segment"),
+        ] {
+            let error = helper_exit_error("renderer", code, &helper_failure_detail(log));
+            assert!(error.contains(log), "{error}");
+            assert_eq!(crate::transcode::without_helper_log(&error), shown);
+        }
     }
 
     #[tokio::test]
@@ -3672,7 +3693,7 @@ mod tests {
         );
         assert_eq!(
             helper_failure_detail("first\n\nsecond\n"),
-            "first | second",
+            "; helper log: first | second",
             "a log without a verdict keeps its order"
         );
     }
