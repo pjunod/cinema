@@ -646,7 +646,7 @@ struct SwiftUIViewerDestinationHost: View {
     #if os(tvOS)
     /// Marquee's top bar is on a destination's root screen only; a pushed
     /// screen takes the full height, as Standard's tabs do.
-    private var showsMarqueeBar: Bool { marqueeOwnsBar && !standardNavigationIsPushed }
+    private var marqueeBar: Bool { marqueeOwnsBar && !standardNavigationIsPushed }
 
     /// Room a tab's page leaves for the bar. Encore's Home fills the top of
     /// the screen with artwork and keeps its own controls below the bar.
@@ -654,7 +654,7 @@ struct SwiftUIViewerDestinationHost: View {
     /// as the selection changes leaves the arriving page at its old height,
     /// and Home came back from another tab with its bottom 180 pt empty.
     private func barInset(_ tab: HomeTab) -> CGFloat {
-        guard showsMarqueeBar, !(layout == .encore && tab == .home) else { return 0 }
+        guard marqueeBar, !(layout == .encore && tab == .home) else { return 0 }
         return MarqueeTVMetrics.barHeight + MarqueeTVMetrics.barGap
     }
     #endif
@@ -699,11 +699,11 @@ struct SwiftUIViewerDestinationHost: View {
                     // first page handed focus to it: nothing on screen was
                     // focused and the remote was dead. The bar the viewer
                     // sees takes the press instead (`TVRootPageExit`).
-                    .environment(\.leaveRootPage, showsMarqueeBar ? focusTopBar : nil)
+                    .environment(\.leaveRootPage, marqueeBar ? focusTopBar : nil)
                     #endif
 
                 #if os(tvOS)
-                if showsMarqueeBar {
+                if marqueeBar {
                     chrome
                         .frame(width: geometry.size.width, height: MarqueeTVMetrics.barHeight)
                 }
