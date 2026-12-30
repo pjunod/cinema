@@ -106,7 +106,8 @@ class CoverageReportCase(unittest.TestCase):
             "a different inventory": ("store", lambda receipt: receipt["default_outcomes"]["inventory"].pop()),
             "no outcomes": ("core", lambda receipt: receipt.update(default_outcomes=None)),
             "another part's receipt": ("core", lambda receipt: receipt.update(part="store")),
-            "another source": ("core", lambda receipt: receipt.update(source_sha256="e" * 64)),
+            "another commit": ("core", lambda receipt: receipt.update(source_commit="e" * 40)),
+            "another epoch": ("core", lambda receipt: receipt.update(source_epoch=1)),
             "a shorter corpus": ("store", lambda receipt: receipt["corpus"].pop()),
         }
         for label, (name, change) in changes.items():
@@ -118,6 +119,8 @@ class CoverageReportCase(unittest.TestCase):
                     self.merge()
                 self.assertFalse(self.output.exists())
                 path.write_bytes(original)
+        # Another host may compress the same commit into different bytes.
+        self.change_receipt("core", lambda receipt: receipt.update(source_sha256="e" * 64))
         self.merge()
 
     def test_does_not_publish_with_a_part_missing(self):

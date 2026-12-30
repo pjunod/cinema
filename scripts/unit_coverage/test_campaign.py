@@ -543,6 +543,21 @@ class CollectorGuards(unittest.TestCase):
         self.assertEqual([path.name for path in member.iterdir()], ['ran-plurx_core'])
         self.assertEqual([path.read_text() for path in output.glob('passed-*')], ['plurx_core@src/lib.rs'])
 
+    def test_the_lcov_export_keeps_its_line_records(self):
+        import exact_coverage
+        command = ['llvm-cov', 'export', '-format=text', '-instr-profile=p', '-object', 'o', '-summary-only']
+        self.assertEqual(exact_coverage.lcov_command(command), [
+            'llvm-cov', 'export', '-format=lcov', '-skip-functions', '-instr-profile=p', '-object', 'o'])
+
+    def test_a_failed_default_part_names_its_failed_cases_only(self):
+        collector = object.__new__(campaign.Campaign)
+        collector.output = self.directory / 'failed'
+        (collector.output / 'logs').mkdir(parents=True)
+        (collector.output / 'logs/default-tests-core.log').write_text(
+            'test a::ok ... ok\ntest a::bad ... FAILED\ntest b::loud - should panic ... FAILED\n'
+            'test secret=value printed ... FAILED\n')
+        self.assertEqual(collector.failed_cases('default-tests-core'), {'a::bad', 'b::loud'})
+
     def test_no_native_threshold_or_driver_corpus(self):
         self.assertEqual(len(campaign.NATIVE), 12)
         self.assertEqual(len(campaign.AUGMENTED), 9)

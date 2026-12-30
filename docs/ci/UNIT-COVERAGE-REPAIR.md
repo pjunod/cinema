@@ -216,7 +216,7 @@ default suite exactly like the uninstrumented official partitions; `store` also
 runs the sharing tests and `daemon-2` the VOD restart check. `augmented` runs the
 replicated feature graph and always the full core suite, because the affected
 subset is sound only beside a default pass in the same job. The report refuses
-unless all six receipts name one source archive and the default parts together
+unless all six receipts name one commit and the default parts together
 ran every compiled target and daemon case exactly once.
 
 The standalone fixed corpus preflights sharing admission and Store-result auditing, then

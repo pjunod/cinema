@@ -126,7 +126,8 @@ def merge(parts, output, store_aggregate, repository, head, run, attempt):
         measured = sources[part]
         receipts.require(measured["status"] == "passed" and measured["source_commit"] == head
                          and measured["part"] == name and measured["corpus"] == PART_CORPUS[name]
-                         and all(measured[field] == source[field] for field in ("source_sha256", "source_epoch")),
+                         # Not the archive's digest: hosts may compress one commit differently.
+                         and measured["source_epoch"] == source["source_epoch"],
                          f"Workspace coverage receipt does not match the qualification: {name}")
     try:
         partitions.verify_receipts([sources[f"workspace-{name}"]["default_outcomes"]

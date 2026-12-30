@@ -716,6 +716,12 @@ class Campaign:
         for tag, binary, selected, cwd in runs:
             self.run(tag, [binary, *sorted(selected), '--exact', '--test-threads=1'], cwd=cwd, bound=300)
 
+    def failed_cases(self, tag):
+        """Libtest names a phase's log reports as failed; no other log text."""
+        with (self.output / 'logs' / (tag + '.log')).open(errors='replace') as log:
+            return {match[1] for line in log
+                    if (match := re.fullmatch(r'test ([\w:]+)(?: - should panic)? \.\.\. FAILED', line.strip()))}
+
     def sharing(self, metadata, receipt):
         if os.environ.get('PLURX_SHARING_FIXTURE_IP') != self.env['PLURX_SHARING_FIXTURE_IP']:
             raise ValueError('host wrapper must provide the declared CGNAT fixture endpoint')
@@ -742,14 +748,7 @@ class Campaign:
             if status:
                 # Only campaign.log leaves the runner on failure. Include the
                 # selected libtest names, never fixture output or panic bodies.
-                failed = set()
-                with (self.output / 'logs' / (tag + '.log')).open(errors='replace') as log:
-                    for line in log:
-                        summary = line.strip()
-                        if summary.startswith('test ') and summary.endswith(' ... FAILED'):
-                            case = summary.removeprefix('test ').removesuffix(' ... FAILED')
-                            if case in names:
-                                failed.add(case)
+                failed = {case for case in self.failed_cases(tag) if case in names}
                 detail = ', '.join(sorted(failed)) or 'no failed case reported'
                 failures.append(f'{tag} exited {status}: {detail}')
         self.verify_normal_bins(receipt)
@@ -836,7 +835,8 @@ class Campaign:
         status = self.run('default-tests-' + self.part, self.default_command(), check=False,
                           env={**self.env, default_partition.official.workspace.RUNNER_VARIABLE: runner})
         if status:
-            raise RuntimeError('default part failed: ' + self.part)
+            detail = ', '.join(sorted(self.failed_cases('default-tests-' + self.part))) or 'no failed case reported'
+            raise RuntimeError(f'default part {self.part} exited {status}: {detail}')
         default_partition.use(directory)
         return default_partition.receipt(self.part, targets)
 
