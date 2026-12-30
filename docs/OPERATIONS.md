@@ -4974,11 +4974,9 @@ counted in `plurx_output_preparation_drained_total{kind}` and logged
 (`cancelled queued output preparation the output-preparation setting no longer admits`) with its job id. A row
 claimed meanwhile goes to `cancelling` and is settled by its executor's
 heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
-Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
-cap (`plurx_output_preparation_{oversized,superseded}_copy_drained_total`).
-So do encodes whose 2× source is over it
-(`…_oversized_encoded_drained_total`). Queued outputs wait behind the running
-job; `producer_pass` says why rows stay queued.
+Copies whose footprint, and encodes whose 2× source, is over `cache.max_gb` go
+too, as do old 2×-cap copies (`plurx_output_preparation_*_drained_total`).
+`producer_pass` says why other rows stay queued.
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not
