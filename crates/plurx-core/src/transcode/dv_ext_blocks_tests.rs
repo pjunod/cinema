@@ -545,3 +545,29 @@ fn the_synthetic_vectors_read_back_as_their_manifests_say() {
         }
     }
 }
+
+/// The RPU endings `tests/operations/dovi_rpu_samples.py` writes from the
+/// published syntax. The strict FFmpeg decoder runs the same file in
+/// `tests/operations/test_dovi_rpu_padding.py`; `ffmpeg_accepts` records where
+/// the two are meant to differ.
+#[test]
+fn rpu_padding_samples_parse_as_recorded() {
+    let document: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/playback/dv-rpu-padding.json"
+    ))
+    .expect("samples are JSON");
+    let samples = document["samples"].as_array().expect("samples");
+    assert!(!samples.is_empty());
+    let mut wrong = Vec::new();
+    for sample in samples {
+        let name = sample["name"].as_str().expect("name");
+        let nal = hex::decode(sample["nal"].as_str().expect("nal")).expect("hex");
+        let parsed = DoviRpu::parse_unspec62_nalu(&nal);
+        if parsed.is_ok() != sample["rust_accepts"].as_bool().expect("rust_accepts") {
+            wrong.push(format!("{name}: {:?}", parsed.err()));
+        } else if let Ok(rpu) = parsed {
+            assert_eq!(rpu.dovi_profile, 5, "{name}");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
