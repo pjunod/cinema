@@ -195,7 +195,8 @@ final class TVEncoreLiveNavigationTests: TVNavigationTestCase {
         press(.right, reaches: app.buttons["channel-watch"], "Encore Right from a channel reaches Watch", in: app)
         press(.right, reaches: app.buttons["channel-from-start"], "Encore Watch from start", in: app)
         press(.right, reaches: app.buttons["channel-favorite"], "Encore channel Favorite", in: app)
-        for _ in 0..<2 { remote.press(.left) }
+        press(.left, reaches: app.buttons["channel-from-start"], "Encore Left from Favorite returns to Watch from start", in: app)
+        press(.left, reaches: app.buttons["channel-watch"], "Encore Left returns to Watch", in: app)
         press(.left, reaches: row("northfield"), "Encore Left returns to the same channel", in: app)
         // Only the rows that have been on screen have asked for their titles.
         for item in [811, 812, 813] { XCTAssertEqual(server.requestCount("/api/v1/items/\(item)"), 0, "\(item) is below the screen") }
