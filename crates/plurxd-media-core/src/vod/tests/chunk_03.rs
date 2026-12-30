@@ -2827,7 +2827,7 @@ async fn vod_working_set_pressure_reclaims_space_from_other_renditions() {
     run_cross_rendition_pressure(false, false).await;
 }
 
-/// 2026-12-28, m6: a film's ahead-fill stopped at the 8 GB budget while the
+/// 2026-12-28: a film's ahead-fill stopped at the 8 GB budget while the
 /// budget was held by renditions nobody was watching, and nothing asked for
 /// that space until the player's own buffer ran down to a blocked GET.
 #[cfg(unix)]
