@@ -99,6 +99,10 @@ breaks cold builds.
 
 ## Publish a dependency update explicitly
 
+For a changed DV dependency input, first set `PLURX_DV_DEPENDENCY_INPUTS` in
+`Dockerfile` to the new identity (the ownership test prints it): the workflow's
+qualification build refuses candidates that differ from it.
+
 Run the manual **publish media runtime** workflow (`media-runtime.yml`) from
 the source revision whose media inputs you intend to ship. Its default audited amd64 option builds and verifies the Dolby package; disable
 that option only for an ordinary local-build base. It builds natively on amd64
