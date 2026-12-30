@@ -3527,7 +3527,8 @@ The GET response's `readiness` is `{"nodes":[{"node_id","label","cores",
 node's worker observation is unavailable (`worker_observation_unavailable`) or
 does not report readiness (`readiness_unreported`). `tested_at_ms` is when the
 node last passed a needed model's test in its current boot; `gpu` is `null`
-for now. A node whose settings need nothing is `ready`.
+for now. A node whose settings need nothing is `ready`. A learner is left out:
+it runs no AI subtitle work.
 
 ### Text subtitle translation and shared captions
 
