@@ -29286,6 +29286,22 @@ async fn home_places_each_library_as_a_row_a_shortcut_or_nothing() {
     assert_eq!(layout["shortcuts"], json!([library, "dest:live_tv"]));
     assert_eq!(layout["libraries"][0]["place"], "shortcut", "{layout}");
 
+    // The same client showing that library as a row moves it: the kept
+    // shortcuts are the ones still true, not a reason to refuse the save.
+    let (status, answer) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": library}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["shortcuts"], json!(["dest:live_tv"]), "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "row", "{layout}");
+
     // Off: hidden and no tile.
     let (status, _) = call(
         &app,

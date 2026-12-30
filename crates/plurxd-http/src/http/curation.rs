@@ -1489,6 +1489,7 @@ async fn validated(
     body: LayoutBody,
     household: bool,
 ) -> Result<HomeLayout, ApiError> {
+    let inherited = body.shortcuts.is_none();
     let shortcuts = match body.shortcuts {
         Some(shortcuts) => shortcuts,
         None if household => household_default(state)
@@ -1497,15 +1498,35 @@ async fn validated(
             .unwrap_or_default(),
         None => stored_layout(state, user).await?.0.shortcuts,
     };
-    let layout = HomeLayout {
+    let mut layout = HomeLayout {
         entries: body.entries,
         shortcuts,
     };
-    layout.validate().map_err(bad)?;
     let rows = state.store.visible_rows(user.id).await?;
     let libraries = home_libraries(state, user, &layout, SharedScope::Placed).await?;
     let ids = ScopeIds::new(&rows, &libraries);
     let scope = ids.scope();
+    if inherited {
+        // Shortcuts the caller did not send are kept as they would be read
+        // back, not as they were stored: one whose target is gone, or whose
+        // library this save shows as a row, is no longer a shortcut.
+        let shown: std::collections::BTreeSet<&str> = layout
+            .entries
+            .iter()
+            .filter(|e| !e.hidden)
+            .map(|e| e.key.as_str())
+            .collect();
+        let mut kept = std::collections::BTreeSet::new();
+        let shortcuts: Vec<String> = layout
+            .shortcuts
+            .iter()
+            .filter(|key| scope.has_shortcut(key) && !shown.contains(key.as_str()))
+            .filter(|key| kept.insert(key.as_str()))
+            .cloned()
+            .collect();
+        layout.shortcuts = shortcuts;
+    }
+    layout.validate().map_err(bad)?;
     let entries = layout
         .entries
         .iter()

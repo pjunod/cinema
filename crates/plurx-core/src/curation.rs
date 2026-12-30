@@ -425,8 +425,11 @@ pub const BUILTIN_HOME: [&str; 8] = [
 /// Places of the app a shortcut may open besides a library or a row.
 pub const DESTINATIONS: [&str; 3] = ["dest:live_tv", "dest:recordings", "dest:channels"];
 
-pub const MAX_HOME_ENTRIES: usize = 200;
-pub const MAX_SHORTCUTS: usize = 50;
+/// Bounds on what one save may carry. A layout names every library, share
+/// and row its owner has, and all of them may be shortcuts, so these sit far
+/// above any real household; keys must also be distinct and in scope.
+pub const MAX_HOME_ENTRIES: usize = 2000;
+pub const MAX_SHORTCUTS: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeEntry {
