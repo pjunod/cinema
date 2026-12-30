@@ -686,7 +686,7 @@ final class ProgressiveCaptionTests: XCTestCase {
     /// A saved text track chosen while a direct-play title's first open is still
     /// waiting on its item. The direct file carries no subtitle renditions, so
     /// only the stream that replaces it can show the track.
-    func testSavedSubtitleChosenDuringDirectFirstOpenSurvivesIt() async throws {
+    private func chooseSavedSubtitleDuringDirectFirstOpen(replacementRefused: Bool) async throws {
         let decoder = JSONDecoder()
         let decision = try decoder.decode(Decision.self, from: Data("""
         {"fileId":7,"method":"direct_play","playUrl":"/api/v1/files/7/stream","source":{"height":1080,"durationMs":120000},
@@ -706,7 +706,7 @@ final class ProgressiveCaptionTests: XCTestCase {
             player: player, makePlayerItem: { _ in CaptionHandoffItem(asset: AVMutableComposition()) },
             requestPlaybackDecision: { _, _, _, _ in (decision, caps) },
             mediaSelectionPreparation: .init(native: { index, _, _ in
-                let carriesTracks = !created.isEmpty
+                let carriesTracks = created.count > (replacementRefused ? 1 : 0)
                 return .init(hasSubtitleOptions: carriesTracks, apply: { index == nil || carriesTracks })
             }, audio: { _, _ in nil }),
             itemPreparation: .init(ready: { _, _ in
@@ -716,6 +716,7 @@ final class ProgressiveCaptionTests: XCTestCase {
             releaseHlsSession: { _, _ in }, prepareGrowingPlaylist: { _ in },
             requestHlsSession: { _, _, body in
                 created.append(body.subtitle)
+                if replacementRefused, created.count == 1 { throw URLError(.badServerResponse) }
                 let id = "s\(created.count)"
                 return try decoder.decode(HlsStart.self, from: Data("""
                 {"sessionId":"\(id)","playlistUrl":"/hls/\(id)/index.m3u8","mediaOriginMs":0,"durationMs":120000,"vod":true}
@@ -753,11 +754,31 @@ final class ProgressiveCaptionTests: XCTestCase {
         release.resume()
 
         await controller.loadingTask?.value
+        if replacementRefused {
+            XCTAssertEqual(created, [0])
+            XCTAssertTrue(controller.isPlaybackBlocked, "Nothing has played yet, so the refusal takes the screen")
+            XCTAssertEqual(controller.selectedSubtitle, 0, "Try again still owes the viewer this track")
+            controller.retryAfterPlaybackFailure()
+            try await eventually { created.count == 2 && !controller.isChangingStream }
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertFalse(controller.isPlaybackBlocked)
+            XCTAssertEqual(controller.selectedSubtitle, 0)
+            XCTAssertEqual(created, [0, 0], "Trying again opens once, with the chosen track")
+            return
+        }
         try await eventually { !created.isEmpty && !controller.isChangingStream }
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(controller.selectedSubtitle, 0, "Opening must not turn the viewer's choice off")
         XCTAssertEqual(created, [0], "One replacement stream carries the chosen track")
         XCTAssertNotEqual(controller.surface.surface.detail, "That subtitle track could not be turned on.")
+    }
+
+    func testSavedSubtitleChosenDuringDirectFirstOpenSurvivesIt() async throws {
+        try await chooseSavedSubtitleDuringDirectFirstOpen(replacementRefused: false)
+    }
+
+    func testSavedSubtitleChosenDuringDirectFirstOpenSurvivesARefusedReplacement() async throws {
+        try await chooseSavedSubtitleDuringDirectFirstOpen(replacementRefused: true)
     }
 
     private enum EarlyChoiceOutcome {
