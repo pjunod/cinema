@@ -4307,16 +4307,25 @@ pub const FRAGMENT_PRUNE_CANDIDATES: &str = "SELECT j.cache_key AS cache_key
 /// Production retention statement, shared by both backends and plan tests.
 ///
 /// Every node runs this on its serial apply path, so it seeks the keys in the
-/// JSON array `$2` and never reads the retained history. The array must be the
-/// whole result of `FRAGMENT_PRUNE_CANDIDATES` for the same cutoff and limit.
-/// Those are the `limit` keys with the oldest eligible job, so no other key can
-/// hold one of the `limit` oldest rows.
+/// JSON array `$1` and never reads the retained history. Each voter has its own
+/// planner statistics, which may be missing or date from a small table, so the
+/// join order and both lookups are fixed here.
+///
+/// The array must be the whole result of `FRAGMENT_PRUNE_CANDIDATES` for the
+/// same cutoff and limit. Those are the `limit` keys with the oldest eligible
+/// job, so no other key held one of the `limit` oldest rows when they were
+/// read. A candidate that became ineligible since is skipped, and other keys
+/// wait for the next pass.
 #[doc(hidden)]
 pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_index_jobs
+              INDEXED BY sqlite_autoindex_cluster_fragment_index_jobs_1
               WHERE (cache_key, target_node_id) IN (
                 SELECT terminal_job.cache_key, terminal_job.target_node_id
-                  FROM cluster_fragment_index_jobs terminal_job
-                 WHERE (terminal_job.state IN ('ready', 'cancelled') OR (
+                  FROM json_each($1) candidate
+                  CROSS JOIN cluster_fragment_index_jobs terminal_job
+                    INDEXED BY sqlite_autoindex_cluster_fragment_index_jobs_1
+                 WHERE terminal_job.cache_key = candidate.value
+                   AND (terminal_job.state IN ('ready', 'cancelled') OR (
                    terminal_job.state = 'failed' AND (
                      NOT EXISTS (SELECT 1 FROM files current_file
                        WHERE current_file.id = terminal_job.file_id
@@ -4326,8 +4335,7 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
                        WHERE request.result_cache_key = terminal_job.cache_key
                          AND request.target_node_id = terminal_job.target_node_id
                          AND request.force_rebuild = 1))))
-                   AND terminal_job.updated_at_ms < $1
-                   AND terminal_job.cache_key IN (SELECT value FROM json_each($2))
+                   AND terminal_job.updated_at_ms < $2
                    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_artifacts artifact
                      WHERE artifact.cache_key = terminal_job.cache_key)
                    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_heads head
@@ -4337,7 +4345,7 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
                    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_jobs active_job
                      WHERE active_job.cache_key = terminal_job.cache_key
                        AND (active_job.state IN ('queued', 'running')
-                         OR active_job.updated_at_ms >= $1))
+                         OR active_job.updated_at_ms >= $2))
                    AND NOT EXISTS (SELECT 1 FROM analysis_requests active_request
                      WHERE active_request.result_cache_key = terminal_job.cache_key
                        AND active_request.state IN ('queued', 'running', 'submitted'))

@@ -15,7 +15,7 @@ fn work(conn: &Connection, sql: &str, keys: Option<&str>) -> i32 {
     };
     assert_eq!(
         statement
-            .execute(params![100, keys, 128])
+            .execute(params![keys, 100, 128])
             .expect("terminal DELETE"),
         0
     );
@@ -68,11 +68,25 @@ pub fn assert_plans_and_work(conn: &Connection, candidates: &str, terminal: &str
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .expect("retained keys");
-    let steps = work(conn, terminal, Some(&one_key));
-    assert!(
-        steps < 1000,
-        "the DELETE must read its candidates' jobs, not the history: {steps}"
-    );
+    // Statistics belong to each voter: they may be representative, missing, or
+    // date from a much smaller table.
+    for statistics in [
+        "",
+        "DELETE FROM sqlite_stat1; ANALYZE sqlite_schema;",
+        "INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES
+          ('cluster_fragment_index_jobs','sqlite_autoindex_cluster_fragment_index_jobs_1','20 1 1'),
+          ('cluster_fragment_index_jobs','cluster_fragment_index_jobs_status_history','20 10 2 1 1');
+         ANALYZE sqlite_schema;",
+    ] {
+        conn.execute_batch(statistics).expect("voter statistics");
+        let steps = work(conn, terminal, Some(&one_key));
+        assert!(
+            steps < 1000,
+            "the DELETE must read its candidates' jobs, not the history: {steps} with {statistics:?}"
+        );
+    }
+    conn.execute_batch("ANALYZE")
+        .expect("representative statistics");
     let statements = [(candidates, None), (terminal, Some(every_key.as_str()))];
     let mut fixed = Vec::new();
     for (sql, keys) in statements {

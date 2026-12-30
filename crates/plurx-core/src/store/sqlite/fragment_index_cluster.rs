@@ -2849,7 +2849,7 @@ impl ClusterFragmentIndexStore for SqliteStore {
             }
             transaction.execute(
                 crate::store::fragment_index_cluster::FRAGMENT_PRUNE_TERMINAL_JOBS,
-                params![older_than_ms, candidate_keys, limit],
+                params![candidate_keys, older_than_ms, limit],
             )?;
             transaction.commit()?;
             Ok(pruned_artifacts)

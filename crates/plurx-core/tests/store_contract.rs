@@ -28818,8 +28818,7 @@ async fn fragment_prune_worst_case_keeps_three_voter_proofs_and_playback_mutatio
         }
     };
     tokio::join!(prune, foreground);
-    // With nothing to delete, only the bounded location sweep replicates. The
-    // terminal delete reads the whole retained history on every node.
+    // With nothing to delete, only the bounded location sweep replicates.
     let before_idle_prune = contract_applied_index(&client).await;
     assert!(store
         .prune_cluster_fragment_indexes(100, 128)

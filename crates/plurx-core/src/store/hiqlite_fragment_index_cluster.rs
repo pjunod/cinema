@@ -4315,7 +4315,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         }
         statements.push((
             super::fragment_index_cluster::FRAGMENT_PRUNE_TERMINAL_JOBS.to_owned(),
-            params!(older_than_ms, candidate_keys, limit),
+            params!(candidate_keys, older_than_ms, limit),
         ));
         let results = self
             .client()
