@@ -260,73 +260,20 @@ private fun SharedLibraryItems(route: SharedBrowseRoute.Library, onItem: (Shared
 @Composable
 private fun SharedLibraryDetails(route: SharedBrowseRoute.Detail, restoreParent: (String?) -> Unit, onChildren: (String) -> Boolean) {
     val vm: AppViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
-    var playbackPlan by remember { mutableStateOf<SharedPlaybackPlan?>(null) }
-    var preplayFile by rememberEntryPresentation("shared:preplayFile", route) { mutableStateOf<String?>(null) }
-    var childOpener by remember { mutableStateOf<String?>(null) }
-    var incumbent by remember { mutableStateOf<tv.plurx.app.player.SharedPlayerController?>(null) }
-    /** The full Shared reference of what is playing; next episode resolves from it. */
-    var playing by rememberEntryPresentation("shared:playing", route) { mutableStateOf(route.reference) }
-    val preferences by vm.preferences.collectAsState()
     var detail by rememberEntryPresentation("shared:detail", route) { mutableStateOf<SharedLibraryDetail?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val remoteNavigation = LocalRemoteNavigation.current
-    val remoteScope = LocalRemoteScope.current
-    val ownerToken = remember(route.reference) { UUID.randomUUID().toString() }
-    var live by remember { mutableStateOf(true) }
-    var preparation by remember { mutableLongStateOf(0) }
-    val remotePreparation = remember { RemoteOwnedAttempt() }
-    val autoplay = remember { RemoteOwnedAttempt() }
-    DisposableEffect(ownerToken) { onDispose { live = false; preparation++; remotePreparation.retire(); autoplay.retire() } }
-    fun fileEffect(fileId: String): RemoteDeferredEffect {
-        val binding = RemoteDeferredBinding(remoteScope, ownerToken, route.reference.toString() + "|" + fileId)
-        var selected: String? = null
-        fun owned() = live && remoteNavigation?.scope == remoteScope && preplayFile == null && playbackPlan == null
-        return RemoteDeferredEffect(binding, ::owned, { check ->
-            if (loading || remotePreparation.busy || !owned() || !check()) RemoteOutcome.Unavailable else {
-                val operation = ++preparation
-                val busyOwner = remotePreparation.begin()
-                try {
-                    vm.prepareSharedPlayback(route.reference, fileId) { owned() && operation == preparation && check() }
-                    if (!owned() || operation != preparation || !check()) RemoteOutcome.Unavailable
-                    else { selected = fileId; RemoteOutcome.Applied }
-                } finally { remotePreparation.finish(busyOwner) }
-            }
-        }, { outcome -> if (outcome == RemoteOutcome.Applied && owned()) { childOpener = remoteNavigation?.focusedControl; preplayFile = selected } })
-    }
+    lateinit var playback: SharedTitlePlayback
     suspend fun load() {
-        loading = true
-        try { val client = SharedLibraryClient.create(); val result = client.detail(route.reference); client.requireCurrent(); detail = result; error = null }
-        catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; error = failure.message ?: "Shared details unavailable" }
-        finally { loading = false }
+        playback.loading = true
+        try { val client = SharedLibraryClient.create(); val result = client.detail(route.reference); client.requireCurrent(); detail = result; playback.error = null }
+        catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; playback.error = failure.message ?: "Shared details unavailable" }
+        finally { playback.loading = false }
     }
+    playback = rememberSharedTitlePlayback(vm, route.reference, restoreParent, ::load)
     LaunchedEffect(route.reference) { load() }
-    playbackPlan?.let { plan ->
-        tv.plurx.app.player.PlayerScreen(vm, plan, incumbent = incumbent, onEnded = {
-            // A finished episode continues with the next one in Source order,
-            // started from fresh details under the current login.
-            if (!preferences.autoplayNext) { playbackPlan = null; incumbent = null; restoreParent(childOpener); scope.launch { load() } }
-            else scope.launch {
-                val attempt = autoplay.begin(markBusy = false)
-                val reference = playing
-                fun currentPlayer() = live && autoplay.accepts(attempt) && playbackPlan === plan && playing == reference
-                val next = try { vm.prepareNextSharedEpisode(reference, ::currentPlayer) } catch (failure: Exception) {
-                    if (failure is kotlinx.coroutines.CancellationException) throw failure
-                    if (currentPlayer()) error = failure.message ?: "The next shared episode is not available."; null
-                }
-                if (!currentPlayer()) return@launch
-                if (next == null) { playbackPlan = null; incumbent = null; restoreParent(childOpener); load() } else { incumbent = null; playing = next.first; playbackPlan = next.second }
-            }
-        }) { autoplay.retire(); playbackPlan = null; incumbent = null; restoreParent(childOpener); scope.launch { load() } }
-        return
-    }
-    preplayFile?.let { file ->
-        SharedRemotePreplay(vm, route.reference, file, onBack = { preplayFile = null; restoreParent(childOpener) }) { plan, controller ->
-            incumbent = controller; playing = route.reference; playbackPlan = plan; preplayFile = null
-        }
-        return
-    }
+    if (playback.Screen()) return
+    val loading = playback.loading
+    val error = playback.error
     val detailList = androidx.compose.foundation.lazy.rememberLazyListState()
     val fileKeys = detail?.files.orEmpty().take(16380).filter { it.file_base != null }.map { "shared-file:" + it.file_id + ":" + it.revision }
     RemoteOrder(listOf("shared:back") + (if (detail?.item?.hasChildren == true) listOf("shared:children") else emptyList()) + fileKeys + "shared:details-refresh") { key ->
@@ -357,10 +304,10 @@ private fun SharedLibraryDetails(route: SharedBrowseRoute.Detail, restoreParent:
                 val watched = value.watch?.watched == true
                 Button(enabled = !loading, onClick = {
                     scope.launch {
-                        loading = true
-                        try { val client = SharedLibraryClient.create(); client.setWatched(route.reference, !watched); client.requireCurrent(); error = null }
-                        catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; error = failure.message ?: "Shared watch state unavailable" }
-                        finally { loading = false }
+                        playback.loading = true
+                        try { val client = SharedLibraryClient.create(); client.setWatched(route.reference, !watched); client.requireCurrent(); playback.error = null }
+                        catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; playback.error = failure.message ?: "Shared watch state unavailable" }
+                        finally { playback.loading = false }
                         load()
                     }
                 }) { Text(if (watched) "Mark unwatched" else "Mark watched") }
@@ -371,16 +318,7 @@ private fun SharedLibraryDetails(route: SharedBrowseRoute.Detail, restoreParent:
                     Text(listOfNotNull(file.container, file.video_codec).joinToString(" · "))
                     if (file.width != null && file.height != null) Text("${file.width} × ${file.height}")
                     file.duration_ms?.let { Text("Duration: ${it / 1000} seconds") }
-                    if (value.delivery_status == "available" && file.file_base != null) Button(modifier = Modifier.remoteAction("shared-file:" + file.file_id + ":" + file.revision, "Prepare Shared file", enabled = value.files.indexOf(file) < 16380, deferred = { action -> if (action.type == "select") fileEffect(file.file_id) else null }) { RemoteOutcome.Unsupported }, enabled = !loading, onClick = {
-                        scope.launch {
-                            loading = true
-                            try { val operation = ++preparation
-                                val prepared = vm.prepareSharedPlayback(route.reference, file.file_id) { live && remoteNavigation?.scope == remoteScope && operation == preparation }
-                                if (live && remoteNavigation?.scope == remoteScope && operation == preparation) { incumbent = null; playbackPlan = prepared; playing = route.reference; error = null } }
-                            catch (failure: Exception) { if (failure is kotlinx.coroutines.CancellationException) throw failure; error = failure.message ?: "Shared playback unavailable" }
-                            finally { loading = false }
-                        }
-                    }) { Text("Play Shared file") }
+                    if (value.delivery_status == "available" && file.file_base != null) Button(modifier = Modifier.remoteAction("shared-file:" + file.file_id + ":" + file.revision, "Prepare Shared file", enabled = value.files.indexOf(file) < 16380, deferred = { action -> if (action.type == "select") playback.fileEffect(SharedStartRequest(route.reference, file.file_id)) else null }) { RemoteOutcome.Unsupported }, enabled = !loading, onClick = { playback.play(SharedStartRequest(route.reference, file.file_id)) }) { Text("Play Shared file") }
                 }
             }
         }

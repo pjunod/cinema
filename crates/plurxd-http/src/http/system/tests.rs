@@ -727,6 +727,9 @@ fn the_roster_reader_has_exactly_these_callers() {
             // Activity → Starts (playback start G1): admin-only, `AdminUser`
             // is extracted before the body runs, so `true` is that proof.
             ("activity_starts.rs".to_owned(), "true".to_owned()),
+            // Any signed-in household member reads the AI subtitles settings,
+            // so the permission is this reader's own admin flag.
+            ("ai_subtitles.rs".to_owned(), "user.is_admin".to_owned()),
             // Admin-only route: `AdminUser` was extracted before the body
             // ran, so `true` is that proof handed on.
             ("analysis.rs".to_owned(), "true".to_owned()),

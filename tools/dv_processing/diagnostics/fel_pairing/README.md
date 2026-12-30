@@ -23,6 +23,28 @@ an earlier generation cannot be used after a flush. No pairs are exposed
 until both decoders drain and the full window has checked out. Confirmed MEL
 skips the pairing and EL decode path.
 
+## Restart with an independently verified reference
+
+The [drift control](../fel_pair_matrix/README.md#results-on-real-decoders)
+loses a base picture and later an enhancement picture. Between the losses,
+timestamps alone admit eight wrong pairs. A one-packet delay can persist
+across multiple IDRs, and picture order counts reset at each IDR.
+
+The offline `pair_recover_late_el` control starts at two closed IDRs one AU
+apart. It requires a complete, verified receipt for the same intact group
+from an independent source. It compares the coded pictures in each layer's
+own order, checks the base timeline and the timing inherited by the delayed
+packets, then binds replay to the actual source positions and timestamps.
+The enhancement witness must cover the associated RPU and its effective
+state. A displaced IDR or a similar scene cut cannot supply this witness.
+
+The fixture supplies the reference and uses small identity tokens in place
+of digests. All 96 reconstructed samples match the aligned control. Changing
+a witness, breaking the AU sequence or changing an inherited duration
+invalidates the recovery. This experiment supplies no reference for the
+failed library title. It covers closed groups after the gap and skips the
+undecodable interval.
+
 ## Local controls
 
 Run from the repo root. Use an existing, owned external scratch directory.
@@ -99,8 +121,10 @@ for playback or a bound on a real decoder's memory.
    refusal accounting. Prove MEL skips EL decode through the production
    entry point and verify already-paired output bit for bit on actual media.
 
-Production enablement needs a measured, timing-only library candidate and
-the scan, receipt, refusal, composition and reporting proofs in
-E-6456E93403. The historical census sample had ten unmeasured FEL files and
-no assessed pairing rows. The prototype and software control leave
-production entry points and shipping FFmpeg patches untouched.
+The [December census](../fel_census/README.md#library-result-december-2026)
+found a missing base picture with surviving enhancement and late metadata.
+The prototype assumes a shared start and a complete permutation of timing
+slots. It cannot certify an orphaned picture or recover across displaced
+starts. Production recovery still needs independent evidence of both picture
+and metadata identity, verified scan receipts and pixel comparisons
+(E-6456E93403).

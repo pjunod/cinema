@@ -1282,14 +1282,24 @@ async fn a_recording_keeps_the_transport_open_past_the_last_viewer() {
     );
     let (_viewer, _feed, viewer) = attach_test_viewer(&transport, "viewer");
     let dropped = Arc::new(AtomicBool::new(false));
+    let tuner = endless_tuner(Arc::clone(&dropped));
+    let prefix_len = tuner.prefix.len();
     let worker = tokio::spawn(pump_tuner_fanout(
-        endless_tuner(Arc::clone(&dropped)),
+        tuner,
         serving,
         Arc::clone(&transport),
         None,
     ));
     viewer.cancel();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The viewer may leave before the reader first runs. Wait for a packet
+    // from the stream beyond the tuner's initial prefix before closing the window.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while written.lock().expect("written").len() <= prefix_len {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the recording receives data after the last viewer leaves");
     assert!(
         !worker.is_finished(),
         "the recording's window is still open"

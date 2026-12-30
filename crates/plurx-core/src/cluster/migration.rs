@@ -2222,8 +2222,7 @@ fn snapshot_hiqlite_state_machine(source: &Path, target: &Path) -> Result<(), St
             ))
         })?;
     drop(connection);
-    File::open(target)
-        .and_then(|file| file.sync_all())
+    crate::storage::durability::sync_regular(target)
         .map_err(|error| migration_io("syncing", target, error))
 }
 
@@ -3359,8 +3358,7 @@ fn snapshot_sqlite_file(source: &Path, target: &Path) -> Result<(), StoreError> 
             })?;
     }
     drop(target_connection);
-    File::open(target)
-        .and_then(|file| file.sync_all())
+    crate::storage::durability::sync_regular(target)
         .map_err(|error| migration_io("syncing", target, error))
 }
 
@@ -4213,6 +4211,34 @@ impl Drop for PendingStartupClient {
     }
 }
 
+/// The WAL appends "/logs" and "/meta.hql" to this string. Windows treats
+/// slashes as invalid characters under a verbatim drive prefix. Use the
+/// ordinary drive spelling only if it refers to the same existing directory.
+#[cfg(all(windows, feature = "hiqlite-store"))]
+fn voter_directory_name(target: &Path) -> Result<String, StoreError> {
+    use std::path::{Component, Prefix};
+
+    let raw = target.to_str().ok_or_else(|| {
+        StoreError::Migration("Hiqlite needs a Unicode data directory".to_owned())
+    })?;
+    if let Some(Component::Prefix(prefix)) = target.components().next() {
+        if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+            let drive_path = raw
+                .strip_prefix(r"\\?\")
+                .ok_or_else(|| StoreError::Migration("invalid Windows drive prefix".to_owned()))?;
+            let resolved = std::fs::canonicalize(drive_path)
+                .map_err(|error| migration_io("resolving voter directory", target, error))?;
+            if resolved != target {
+                return Err(StoreError::Identity(
+                    "voter directory changes under Windows path normalization".to_owned(),
+                ));
+            }
+            return Ok(drive_path.to_owned());
+        }
+    }
+    Ok(raw.to_owned())
+}
+
 #[cfg(feature = "hiqlite-store")]
 #[allow(clippy::too_many_arguments)]
 async fn start_voter(
@@ -4331,6 +4357,9 @@ async fn start_voter(
         listen_addr_api: Cow::Owned(api_bind.ip().to_string()),
         listen_addr_raft: Cow::Owned(raft_bind.ip().to_string()),
         listeners,
+        #[cfg(windows)]
+        data_dir: Cow::Owned(voter_directory_name(target)?),
+        #[cfg(not(windows))]
         data_dir: Cow::Owned(target.to_string_lossy().into_owned()),
         filename_db: Cow::Borrowed(HIQLITE_DATABASE_FILENAME),
         secret_raft: secrets.raft.clone(),
@@ -6088,8 +6117,9 @@ fn create_backup(
     }
     drop(destination);
 
-    File::open(temporary_path)
-        .and_then(|file| file.sync_all())
+    // SQLite is closed. On Windows the flush needs a write-capable file
+    // handle, and publication needs a write-through same-volume move.
+    crate::storage::durability::sync_regular(temporary_path)
         .map_err(|error| migration_io("syncing", temporary_path, error))?;
     let backup_sha256 = sha256_file(temporary_path)?;
     let backup_path = migration_dir.join(format!("plurx-v{schema_version}-{backup_sha256}.db"));
@@ -6104,7 +6134,11 @@ fn create_backup(
         }
         remove_file_if_present(temporary_path)?;
     } else {
-        match std::fs::rename(temporary_path, &backup_path) {
+        #[cfg(windows)]
+        let publish = crate::storage::durability::publish_new_file(temporary_path, &backup_path);
+        #[cfg(not(windows))]
+        let publish = std::fs::rename(temporary_path, &backup_path);
+        match publish {
             Ok(()) => {}
             Err(error) if backup_path.exists() => {
                 let existing_sha256 = sha256_file(&backup_path)?;

@@ -17,6 +17,9 @@ where C: RaftTypeConfig
     /// It does not return any value to RaftCore.
     InstallSnapshot(Option<SnapshotMeta<C::NodeId, C::Node>>),
 
+    /// Plurx patch 2: a part of an apply command is done; the command is not.
+    ApplyPart(ApplyResult<C>),
+
     /// Send back applied result to RaftCore.
     Apply(ApplyResult<C>),
 }

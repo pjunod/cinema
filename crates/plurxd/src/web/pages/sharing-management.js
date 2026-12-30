@@ -757,10 +757,16 @@ async function sharingCheckEverything(){
 // Internal identifiers live only in diagnostics, never on the page.
 async function sharingCopyDiagnostics(){
   const s=SHARING_MANAGEMENT;if(!s||!sharingCurrent(s.capture))return;
-  const text=sharingJSONString({generated_at_ms:BigInt(Date.now()),status:s.status??null,imports:s.imports.map(r=>({...r,pairing_code:"(hidden)"})),exports:s.exports.map(r=>({...r,pairing_code:"(hidden)"})),invitations:s.invitations,ended:s.ended.map(n=>({...n}))});
+  // Tailscale's free text can identify a device or account. Keep the HTTP
+  // status and error code for support without changing the on-screen answer.
+  let status=s.status??null;
+  if(status?.network_authorization?.last_error_message){
+    status={...status,network_authorization:{...status.network_authorization,last_error_message:"(hidden)"}};
+  }
+  const text=sharingJSONString({generated_at_ms:BigInt(Date.now()),status,imports:s.imports.map(r=>({...r,pairing_code:"(hidden)"})),exports:s.exports.map(r=>({...r,pairing_code:"(hidden)"})),invitations:s.invitations,ended:s.ended.map(n=>({...n}))});
   let copied=false;try{await navigator.clipboard.writeText(text);copied=true;}catch{}
   if(SHARING_MANAGEMENT!==s||!sharingCurrent(s.capture))return;
-  s.diagnosticsNotice=copied?"Diagnostics copied. They contain no secrets.":"Automatic copy is unavailable here.";sharingPaint();
+  s.diagnosticsNotice=copied?"Diagnostics copied. Review names and addresses before sharing.":"Automatic copy is unavailable here.";sharingPaint();
 }
 // Orphaned shared-playback routes this node recovers after a crash. An
 // observation of this node only; a stranded route keeps its exact lineage.

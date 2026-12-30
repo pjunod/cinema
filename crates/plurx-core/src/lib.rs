@@ -50,6 +50,7 @@ pub(crate) mod pid_namespace_fixture;
 pub mod adaptive_resources;
 pub mod annotations;
 pub mod auth;
+pub mod branded_qr;
 pub mod cluster;
 pub mod config;
 pub mod content_analysis;

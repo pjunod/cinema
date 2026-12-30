@@ -1155,14 +1155,12 @@ def discover_routes(base_url, token, args, preferred_library=None, preferred_ite
 API_ID_RE = re.compile(
     r"/(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=/|$)")
 
-# The sign-in page polls every two seconds while it is open, so a slow host can
-# fit one more into a capture. The golden records only that it polls.
-SERVER_PACED_POLLS = frozenset({
-    "POST /api/v1/auth/device-sign-ins/<id>/poll",
-})
-
 
 def api_path(path):
+    # Sign-in creates a fresh UUID on every page load. Keep the request
+    # shape in the golden without recording the device-specific challenge.
+    if re.fullmatch(r"/api/v1/auth/device-sign-ins/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/poll", path):
+        return "/api/v1/auth/device-sign-ins/<id>/poll"
     return API_ID_RE.sub("/<id>", path)
 
 
@@ -1614,7 +1612,9 @@ def counted_api_calls(name, route, api_calls):
     """Keep exact control-plane counts, except the reads named below."""
     counted = {}
     for call in api_calls:
-        if call in SERVER_PACED_POLLS:
+        # The anonymous screen polls every two seconds. Capture whether
+        # it polled, while counting every creation and signed-in lookup.
+        if name == "auth" and call == "POST /api/v1/auth/device-sign-ins/<id>/poll":
             counted[call] = 1
         elif route.get("player") and call == "POST /api/v1/items/<id>/progress":
             counted[call] = 1

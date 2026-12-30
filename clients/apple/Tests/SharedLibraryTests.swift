@@ -23,7 +23,67 @@ private final class SharedBrowseHTTP: URLProtocol {
     override func stopLoading() {}
 }
 
+/// B reads one sharing server for one request at a time: a second one that
+/// reaches it while the first is out is refused as busy. Answers take a moment,
+/// so requests sent together are seen together.
+private final class SharedBusyHTTP: URLProtocol {
+    static let lock = NSLock()
+    static var out: [String: Int] = [:]
+    static var mostAtOnce = 0, sent = 0, refuseFirst = 0
+    static func reset(refuseFirst: Int = 0) { lock.withLock { out = [:]; mostAtOnce = 0; sent = 0; Self.refuseFirst = refuseFirst } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let server = request.url!.pathComponents[5]
+        let refused: Bool = Self.lock.withLock {
+            Self.sent += 1
+            let taken = Self.out[server, default: 0] > 0 || Self.refuseFirst > 0
+            if Self.refuseFirst > 0 { Self.refuseFirst -= 1 }
+            Self.out[server, default: 0] += 1
+            Self.mostAtOnce = max(Self.mostAtOnce, Self.out.values.filter { $0 > 0 }.count)
+            return taken
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { [self] in
+            Self.lock.withLock { Self.out[server, default: 1] -= 1 }
+            let body: [String: Any] = refused ? ["code": "sharing_metadata_capacity", "message": "busy"]
+                : ["items": [], "next_cursor": NSNull(), "catalogue_revision": 1, "scope_generation": 1, "catalogue_generation": 1]
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: refused ? 429 : 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: body))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+    override func stopLoading() {}
+}
+
 final class SharedLibraryTests: XCTestCase {
+    private func busyClient() throws -> SharedLibraryClient {
+        let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [SharedBusyHTTP.self]
+        return try SharedLibraryClient(testTransport: URLSession(configuration: config))
+    }
+
+    func testOneSharingServersReadsTakeTurnsAndServersLoadSideBySide() async throws {
+        SharedBusyHTTP.reset()
+        // Two screens, each with a client of its own.
+        let one = try busyClient(), two = try busyClient()
+        let second = SharedLibraryIdentity(importId: first.importId, serverId: first.serverId, catalogueEpoch: first.catalogueEpoch, libraryId: "7")
+        async let a = one.page(first)
+        async let b = two.page(second)
+        async let c = one.page(other)
+        _ = try await (a, b, c)
+        XCTAssertEqual(SharedBusyHTTP.sent, 3, "none was refused and asked again")
+        XCTAssertEqual(SharedBusyHTTP.mostAtOnce, 2, "the other server did not wait")
+    }
+
+    func testABusyRefusalIsAskedAgainAFewTimes() async throws {
+        SharedBusyHTTP.reset(refuseFirst: 1)
+        _ = try await busyClient().page(first)
+        XCTAssertEqual(SharedBusyHTTP.sent, 2)
+        SharedBusyHTTP.reset(refuseFirst: 99)
+        do { _ = try await busyClient().page(first); XCTFail("a refusal was accepted") }
+        catch { XCTAssertEqual((error as? APIError)?.refusalCode, "sharing_metadata_capacity") }
+        XCTAssertEqual(SharedBusyHTTP.sent, 4)
+    }
+
     func testActualWatchedWritesAdvanceAndRetireTheCommonAccountReceipt() async throws {
         SharedBrowseHTTP.commitIndex = "41"
         defer { SharedBrowseHTTP.commitIndex = nil; SharedBrowseHTTP.transportFailure = nil }
@@ -257,4 +317,224 @@ final class SharedLibraryTests: XCTestCase {
         do { _ = try await api.continueItems(groups[0], assigned: assigned); XCTFail("offline stale metadata accepted") } catch {}
     }
 
+    private func pageReply(_ items: [[String: Any]], _ extra: [String: Any] = [:]) -> [String: Any] {
+        ["items": items, "next_cursor": NSNull(), "catalogue_revision": 1, "scope_generation": 1, "catalogue_generation": 1]
+            .merging(extra) { $1 }
+    }
+    private func queryItems(_ request: URLRequest) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: (URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems ?? [])
+            .map { ($0.name, $0.value ?? "") })
+    }
+    func testDefaultPageRequestIsUnchangedAndSortAndShowSendTheServersValues() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, self.pageReply([])) }
+        let api = try client()
+        _ = try await api.page(first)
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests[0]), ["q": "", "limit": "60"])
+        for (sort, show) in zip(SharedLibrarySort.allCases, SharedLibraryShow.allCases) {
+            _ = try await api.page(first, sort: sort, show: show)
+            XCTAssertEqual(queryItems(SharedBrowseHTTP.requests.last!),
+                           ["q": "", "limit": "60", "sort": sort.rawValue, "show": show.rawValue])
+        }
+        XCTAssertEqual(SharedLibrarySort.allCases.map(\.rawValue), ["title", "added", "year", "resolution"])
+        XCTAssertEqual(SharedLibraryShow.allCases.map(\.rawValue), ["all", "unwatched", "inprogress", "watched"])
+    }
+    func testNewServerPageCarriesTotalSortsResolutionSortTitleAndWatch() async throws {
+        SharedBrowseHTTP.respond = { _ in
+            var row = try self.wireItem(self.first)
+            row["sort_title"] = "distinct source title"; row["resolution"] = 2160
+            row["watch"] = ["position_ms": 5000, "duration_ms": NSNull(), "watched": false]
+            return (200, self.pageReply([row], ["total": 41, "sorts": ["title", "added", "year", "resolution", "later"]]))
+        }
+        let api = try client()
+        let page = try await api.page(first)
+        XCTAssertEqual(page.total, 41); XCTAssertEqual(page.offeredSorts, SharedLibrarySort.allCases)
+        XCTAssertEqual(page.items[0].sortTitle, "distinct source title"); XCTAssertEqual(page.items[0].resolution, 2160)
+        XCTAssertEqual(page.items[0].watch, SharedLibraryItemWatch(positionMs: 5000, durationMs: nil, watched: false))
+        var browse = SharedBrowseAccumulator()
+        try browse.append(page, requestedCursor: nil, library: first)
+        XCTAssertEqual(browse.total, 41); XCTAssertEqual(browse.offeredSorts, SharedLibrarySort.allCases)
+    }
+    func testAShowOffersItsSeasons() async throws {
+        SharedBrowseHTTP.respond = { _ in
+            (200, self.pageReply(try ["show", "season", "movie", "episode"].enumerated().map { index, kind in
+                var row = try self.wireItem(self.first, id: String(index + 1)); row["kind"] = kind; return row
+            }))
+        }
+        let page = try await client().page(first)
+        XCTAssertEqual(page.items.map(\.hasChildren), [true, true, false, false])
+    }
+    func testOldServerPageWithoutTheNewFieldsStillDecodes() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, self.pageReply([try self.wireItem(self.first)])) }
+        let api = try client()
+        let page = try await api.page(first)
+        XCTAssertNil(page.total); XCTAssertNil(page.sorts); XCTAssertNil(page.offeredSorts)
+        let item = page.items[0]
+        XCTAssertNil(item.sortTitle); XCTAssertNil(item.resolution); XCTAssertNil(item.watch); XCTAssertNil(item.presentation)
+    }
+    func testHistoryListsOmitCountersAndOtherListsMayNot() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, ["items": [], "next_cursor": NSNull(), "sorts": []]) }
+        let api = try client()
+        for show in [SharedLibraryShow.watched, .inprogress] {
+            let page = try await api.page(first, show: show)
+            XCTAssertNil(page.catalogueRevision); XCTAssertEqual(page.offeredSorts, [])
+        }
+        for show in [nil, SharedLibraryShow.all, .unwatched] {
+            do { _ = try await api.page(first, show: show); XCTFail("accepted a list without counters") } catch {}
+        }
+        SharedBrowseHTTP.respond = { _ in (200, ["items": [], "next_cursor": "more"]) }
+        do { _ = try await api.page(first, show: .watched); XCTFail("accepted a cursor without counters") } catch {}
+    }
+    func testCursorIsNotAdoptedAcrossAChangedSortShowOrSearch() async throws {
+        SharedBrowseHTTP.respond = { request in
+            (200, self.pageReply([], ["next_cursor": self.queryItems(request)["cursor"] == nil ? "c1" : "c2"]))
+        }
+        let api = try client()
+        var browse = SharedBrowseAccumulator()
+        try browse.append(try await api.page(first, sort: .year, show: .all), requestedCursor: nil, library: first)
+        let changed = [
+            try await api.page(first, sort: .added, show: .all, cursor: "c1"),
+            try await api.page(first, sort: .year, show: .unwatched, cursor: "c1"),
+            try await api.page(first, q: "x", sort: .year, show: .all, cursor: "c1"),
+            try await api.page(first, cursor: "c1"),
+        ]
+        for page in changed { XCTAssertThrowsError(try browse.append(page, requestedCursor: "c1", library: first)) }
+        try browse.append(try await api.page(first, sort: .year, show: .all, cursor: "c1"), requestedCursor: "c1", library: first)
+        XCTAssertEqual(browse.nextCursor, "c2")
+    }
+    func testNewServerDetailKeepsEveryFileFactAndPresentation() async throws {
+        SharedBrowseHTTP.respond = { _ in
+            var reply = try self.detail(self.first)
+            var item = reply["item"] as! [String: Any]
+            item["presentation"] = ["runtime_ms": 7_200_000, "air_date": "2024-06-10", "tmdb_id": "9007199254740993", "imdb_id": "tt1234567",
+                                    "ratings": [["source": "imdb", "value": 8.2, "scale": 10, "votes": 1200]]]
+            var files = reply["files"] as! [[String: Any]]
+            files[0].merge(["video_codec_tag": "dvhe", "video_profile": "Main 10", "field_order": "progressive", "width": 3840, "height": 2160,
+                "bit_depth": 10, "hdr": "dolby_vision", "hdr_format": "Dolby Vision · Profile 7", "bitrate": 60_000_000,
+                "max_cll": 1000, "max_fall": 400, "mastering_max_luminance": 4000, "luminance_source": "mastering",
+                "dolby_vision": ["profile": 7, "level": 6, "bl_compat_id": 6, "el_present": true, "rpu_present": true],
+                "audio_offset_ms": -40, "probed": true,
+                "audio_streams": [["index": 1, "codec": "truehd", "channels": 8, "sample_rate": 48000, "language": "eng", "title": NSNull(), "default": true]],
+                "subtitle_streams": [["index": 2, "codec": "subrip", "language": "eng", "title": "SDH", "default": false, "forced": false, "hearing_impaired": true]],
+                "chapters": [["index": 0, "title": "One", "start_ms": 0, "end_ms": 1000]],
+                "skip_regions": [["kind": "intro", "start_ms": 0, "end_ms": 1000]]]) { $1 }
+            reply["item"] = item; reply["files"] = files; return (200, reply)
+        }
+        let api = try client()
+        let detail = try await api.detail(first.reference(item))
+        let file = detail.files[0]
+        XCTAssertEqual(file.hdr, "dolby_vision"); XCTAssertEqual(file.hdrFormat, "Dolby Vision · Profile 7")
+        XCTAssertEqual(file.videoCodecTag, "dvhe"); XCTAssertEqual(file.videoProfile, "Main 10"); XCTAssertEqual(file.fieldOrder, "progressive")
+        XCTAssertEqual(file.bitDepth, 10); XCTAssertEqual(file.bitrate, 60_000_000)
+        XCTAssertEqual([file.maxCll, file.maxFall, file.masteringMaxLuminance], [1000, 400, 4000])
+        XCTAssertEqual(file.luminanceSource, "mastering")
+        XCTAssertEqual(file.dolbyVision, SharedLibraryDolbyVision(profile: 7, level: 6, blCompatId: 6, elPresent: true, rpuPresent: true))
+        XCTAssertEqual(file.audioOffsetMs, -40); XCTAssertEqual(file.probed, true)
+        XCTAssertEqual(file.audioStreams?.first?.codec, "truehd"); XCTAssertEqual(file.audioStreams?.first?.sampleRate, 48000)
+        XCTAssertEqual(file.subtitleStreams?.first?.hearingImpaired, true)
+        XCTAssertEqual(file.chapters?.first?.endMs, 1000); XCTAssertEqual(file.skipRegions?.first?.kind, "intro")
+        XCTAssertEqual(detail.item.presentation?.tmdbId, "9007199254740993")
+        XCTAssertEqual(detail.item.presentation?.ratings.first, Rating(source: "imdb", value: 8.2, scale: 10, votes: 1200))
+    }
+    func testOldServerDetailWithoutTheNewFileFieldsStillDecodes() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, try self.detail(self.first)) }
+        let api = try client()
+        let detail = try await api.detail(first.reference(item))
+        let file = detail.files[0]
+        XCTAssertNil(file.hdr); XCTAssertNil(file.dolbyVision); XCTAssertNil(file.audioStreams); XCTAssertNil(file.subtitleStreams)
+        XCTAssertNil(file.chapters); XCTAssertNil(file.skipRegions); XCTAssertNil(detail.item.presentation)
+    }
+
+    // MARK: The Encore grid
+
+    private func row(_ source: SharedLibraryIdentity) -> SharedLibraryRow {
+        SharedLibraryRow(identity: source, name: "Films", sourceName: "Juniper", kind: "movie")
+    }
+    private func wireTitles(_ ids: ClosedRange<Int>) throws -> [[String: Any]] {
+        try ids.map { try wireItem(first, id: String($0)) }
+    }
+
+    @MainActor
+    func testTheGridSendsItsSortAndShowAndKeepsTheFirstPagesCount() async throws {
+        SharedBrowseHTTP.respond = { request in
+            let query = self.queryItems(request)
+            if query["cursor"] != nil { return (200, self.pageReply(try self.wireTitles(3...4))) }
+            let extra: [String: Any] = query["show"] == "watched" ? [:] : ["total": 4, "sorts": ["title", "added", "year", "resolution"]]
+            return (200, self.pageReply(try self.wireTitles(1...2), extra.merging(["next_cursor": "c1"]) { $1 }))
+        }
+        let api = try client()
+        let grid = SharedLibraryGridState(library: row(first), parent: nil)
+        await grid.load(using: { api })
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests[0]), ["q": "", "limit": "60"])
+        XCTAssertEqual(grid.sortControl, .chip); XCTAssertEqual(grid.sortChoices, SharedLibrarySort.allCases)
+        XCTAssertEqual(grid.shownTotal, 4)
+        await grid.more()
+        XCTAssertEqual(grid.items.count, 4); XCTAssertEqual(grid.shownTotal, 4, "a later page has no count")
+
+        // Coming back to the page asks for nothing and keeps the list.
+        let asked = SharedBrowseHTTP.requests.count, shown = grid.items.map(\.id)
+        await grid.load(using: { api })
+        XCTAssertEqual(SharedBrowseHTTP.requests.count, asked); XCTAssertEqual(grid.items.map(\.id), shown)
+
+        grid.sort = .year; grid.show = .unwatched
+        await grid.load(using: { api })
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests.last!)["sort"], "year")
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests.last!)["show"], "unwatched")
+        XCTAssertNil(grid.shownTotal, "a filtered list has no count")
+        XCTAssertEqual(grid.sortControl, .chip)
+
+        grid.show = .watched
+        await grid.load(using: { api })
+        XCTAssertEqual(grid.sortControl, .none); XCTAssertNil(grid.shownTotal)
+    }
+
+    @MainActor
+    func testTheGridReadsPastEmptyPagesBeforeItCallsAListEmpty() async throws {
+        SharedBrowseHTTP.respond = { request in
+            switch self.queryItems(request)["cursor"] {
+            case nil: return (200, self.pageReply([], ["next_cursor": "c1"]))
+            case "c1": return (200, self.pageReply([], ["next_cursor": "c2"]))
+            default: return (200, self.pageReply(try self.wireTitles(1...1)))
+            }
+        }
+        let api = try client()
+        let grid = SharedLibraryGridState(library: row(first), parent: nil)
+        grid.show = .unwatched
+        XCTAssertTrue(grid.pending)
+        await grid.load(using: { api })
+        XCTAssertEqual(SharedBrowseHTTP.requests.count, 3); XCTAssertEqual(grid.items.count, 1); XCTAssertFalse(grid.pending)
+
+        SharedBrowseHTTP.respond = { request in
+            (200, self.pageReply([], self.queryItems(request)["cursor"] == nil ? ["next_cursor": "c1"] : [:]))
+        }
+        await grid.reload()
+        XCTAssertEqual(SharedBrowseHTTP.requests.count, 5); XCTAssertTrue(grid.items.isEmpty); XCTAssertFalse(grid.pending)
+        XCTAssertNil(grid.failure)
+    }
+
+    @MainActor
+    func testAnOlderServersOneOrderIsSaidAndSeasonsOfferNeither() async throws {
+        SharedBrowseHTTP.respond = { _ in (200, self.pageReply(try self.wireTitles(1...1), ["sorts": ["title"]])) }
+        let api = try client()
+        let older = SharedLibraryGridState(library: row(first), parent: nil)
+        await older.load(using: { api })
+        XCTAssertEqual(older.sortControl, .text)
+
+        let seasons = SharedLibraryGridState(library: row(first), parent: first.reference("5"))
+        seasons.sort = .year; seasons.show = .watched
+        await seasons.load(using: { api })
+        XCTAssertEqual(queryItems(SharedBrowseHTTP.requests.last!), ["q": "", "limit": "60"])
+        XCTAssertEqual(seasons.sortControl, .none); XCTAssertFalse(seasons.choosable)
+    }
+
+    @MainActor
+    func testAServerThatDoesNotAnswerIsToldApartAndCanBeTriedAgain() async throws {
+        SharedBrowseHTTP.respond = { _ in (503, ["code": "sharing_source_unavailable", "message": "Source unavailable"]) }
+        let api = try client()
+        let grid = SharedLibraryGridState(library: row(first), parent: nil)
+        await grid.load(using: { api })
+        XCTAssertEqual(grid.failure?.unreachable, true); XCTAssertFalse(grid.pending)
+        SharedBrowseHTTP.respond = { _ in (200, self.pageReply(try self.wireTitles(1...2))) }
+        await grid.retry()
+        XCTAssertNil(grid.failure); XCTAssertEqual(grid.items.count, 2)
+    }
 }

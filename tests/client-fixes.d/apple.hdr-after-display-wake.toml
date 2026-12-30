@@ -1,8 +1,0 @@
-# A title opened just after an Apple TV woke stayed SDR for its whole run, because the display's late HDR answer was never read again.
-[[fixes]]
-id = "apple.hdr-after-display-wake"
-commits = ["6e49b2a493adb59f5e8913c805e3841801efe672"]
-source = "clients/apple/Sources/PlayerController.swift"
-source_anchor = "private func considerDisplayHDRUpgrade() {"
-test = "clients/apple/Tests/DisplayHDRUpgradeTests.swift"
-test_anchor = "func testAnSDRPictureMovesToHDROnceWhenTheDisplayGainsHDR("

@@ -3,6 +3,8 @@ package tv.plurx.app.ui
 import android.app.Application
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import kotlinx.coroutines.MainScope
 import org.junit.Assert.assertEquals
@@ -73,6 +75,23 @@ class EncoreLibraryTest {
         refuse = false
         rig.press(Key.DirectionCenter)
         rig.await("Film 000")
+    }
+
+    @Test @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun focusOnBackKeepsToItsCircle() {
+        rig.host { EncoreLibraryToolbar("Films", "840 movies", {}, null, {}, {}, {}, androidx.compose.ui.Modifier, androidx.compose.ui.Modifier) { } }
+        fun corners(): List<Int> {
+            val root = compose.activity.window.decorView
+            val image = android.graphics.Bitmap.createBitmap(root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888).also { root.draw(android.graphics.Canvas(it)) }
+            val chip = compose.onNode(hasContentDescription("Back") and hasClickAction()).fetchSemanticsNode().boundsInWindow
+            return listOf(chip.left + 3 to chip.top + 3, chip.right - 4 to chip.top + 3, chip.left + 3 to chip.bottom - 4, chip.right - 4 to chip.bottom - 4)
+                .map { (x, y) -> image.getPixel(x.toInt(), y.toInt()) }
+        }
+        rig.focus("Find a title")
+        val before = corners()
+        rig.focus("Back")
+        assertEquals("Back", rig.focused)
+        assertEquals(before, corners())
     }
 
     @Test fun countsAreInWords() {

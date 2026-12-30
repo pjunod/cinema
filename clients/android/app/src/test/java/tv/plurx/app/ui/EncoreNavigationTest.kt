@@ -203,9 +203,10 @@ class EncoreNavigationTest {
         compose.onNodeWithTag("marquee-rail").assertExists()
         press("Channels", Role.Tab)
         assertTrue(route.startsWith("library-channels"))
-        // The rail's own, and the page's switcher under it.
+        // The rail names the page; its own switcher is between its two views.
         compose.onNode(control("Channels", Role.Tab) and hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
-        compose.onNode(control("Channels", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
+        compose.onNode(control("On now", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertIsSelected()
+        compose.onNode(control("Guide", Role.Tab) and !hasAnyAncestor(hasTestTag("marquee-rail"))).assertExists()
     }
 
     @Test @Config(qualifiers = "sw360dp-w408dp-h900dp-port-xhdpi")

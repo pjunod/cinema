@@ -165,6 +165,13 @@ class SharedLibraryTest {
             assertEquals(id, row.getValue("first_beat_sequence").jsonPrimitive.long, beat.sequence)
         }
     }
+
+    @Test fun aSharedShowAndItsSeasonsHaveChildren() {
+        fun item(kind: String) = Json.decodeFromJsonElement<SharedLibraryItem>(JsonObject(wireItem(first) + ("kind" to JsonPrimitive(kind))))
+        // The kinds the server sends (SourceItemKind): movie, show, season, episode.
+        assertEquals(listOf("show", "season"), listOf("movie", "show", "season", "episode").filter { item(it).hasChildren })
+    }
+
     @Test fun cursorAdvancesAcrossDuplicatesWithoutCrossSourceCollision() {
         var browse = SharedBrowseAccumulator()
         browse = browse.append(page(first, "opaque-1", listOf(item)), null, first)
@@ -248,4 +255,103 @@ class SharedLibraryTest {
         assertTrue(runCatching { api.continueItems(groups[0], assigned) }.isFailure)
     }
 
+
+    private fun listWire(extra: JsonObjectBuilder.() -> Unit = {}, itemExtra: JsonObjectBuilder.() -> Unit = {}) = buildJsonObject {
+        put("items", buildJsonArray { add(JsonObject(wireItem(first) + buildJsonObject(itemExtra))) })
+        put("next_cursor", JsonNull); put("catalogue_revision", 2); put("scope_generation", 3); put("catalogue_generation", 4)
+        extra()
+    }
+    @Test fun defaultsSendNothingNewAndSortAndShowUseServerValues(): Unit = runBlocking {
+        handler = { 200 to listWire() }
+        val api = client()
+        api.page(first)
+        assertEquals(setOf("q", "limit"), requests.last().url.queryParameterNames)
+        api.page(first, sort = SharedSort.TITLE, show = SharedShow.ALL, cursor = "c")
+        assertEquals(setOf("q", "limit", "cursor"), requests.last().url.queryParameterNames)
+        listOf("added", "year", "resolution").zip(listOf(SharedSort.ADDED, SharedSort.YEAR, SharedSort.RESOLUTION)).forEach { (wire, sort) ->
+            api.page(first, sort = sort, show = SharedShow.UNWATCHED)
+            assertEquals(wire, requests.last().url.queryParameter("sort")); assertEquals("unwatched", requests.last().url.queryParameter("show"))
+        }
+        assertEquals(listOf("title", "added", "year", "resolution"), SharedSort.entries.map { it.wire })
+        assertEquals(listOf("all", "unwatched", "inprogress", "watched"), SharedShow.entries.map { it.wire })
+        val sent = requests.size
+        for (refused in listOf<suspend () -> Unit>(
+            { api.page(first, parent = first.reference("1"), sort = SharedSort.YEAR) },
+            { api.page(first, show = SharedShow.WATCHED, cursor = "c") })) {
+            try { refused(); fail("sent a query the server ignores or refuses") } catch (_: IllegalArgumentException) {}
+        }
+        assertEquals(sent, requests.size)
+    }
+    @Test fun currentServerListFieldsDecode(): Unit = runBlocking {
+        handler = { 200 to listWire({ put("total", 41); put("sorts", buildJsonArray { add("title"); add("added") }) }) {
+            put("sort_title", "distinct source title"); put("resolution", 2160)
+            put("watch", buildJsonObject { put("position_ms", 5); put("duration_ms", JsonNull); put("watched", false) })
+        } }
+        val page = client().page(first)
+        assertEquals(41L, page.total); assertEquals(listOf("title", "added"), page.sorts)
+        val row = page.items.single()
+        assertEquals("distinct source title", row.sort_title); assertEquals(2160, row.resolution)
+        assertEquals(SharedListWatch(5, null, false), row.watch)
+    }
+    @Test fun olderServerListRepliesOmitTheNewFields(): Unit = runBlocking {
+        handler = { 200 to listWire() }
+        val page = client().page(first)
+        assertNull(page.total); assertNull(page.sorts)
+        val row = page.items.single()
+        assertNull(row.sort_title); assertNull(row.resolution); assertNull(row.watch); assertNull(row.presentation)
+    }
+    @Test fun onlyWatchListsMayOmitCounters(): Unit = runBlocking {
+        handler = { 200 to buildJsonObject {
+            put("items", buildJsonArray { add(wireItem(first)) }); put("next_cursor", JsonNull); put("sorts", buildJsonArray {})
+        } }
+        val api = client()
+        listOf(SharedShow.INPROGRESS, SharedShow.WATCHED).forEach {
+            val page = api.page(first, show = it)
+            assertEquals(emptyList<String>(), page.sorts); assertNull(page.catalogue_revision)
+            assertEquals(1, SharedBrowseAccumulator().append(page, null, first, show = it).items.size)
+        }
+        try { api.page(first); fail("accepted a catalogue page without counters") } catch (_: IllegalArgumentException) {}
+    }
+    @Test fun aCursorNeverCrossesSortOrShow() {
+        val head = page(first, "next", listOf("1")).copy(total = 2, sorts = listOf("title"))
+        val held = SharedBrowseAccumulator().append(head, null, first, sort = SharedSort.YEAR)
+        assertEquals("next", held.cursorFor(SharedSort.YEAR, SharedShow.ALL))
+        assertNull(held.cursorFor(SharedSort.ADDED, SharedShow.ALL)); assertNull(held.cursorFor(SharedSort.YEAR, SharedShow.UNWATCHED))
+        val tail = page(first, null, listOf("2"))
+        for ((sort, show) in listOf(SharedSort.ADDED to SharedShow.ALL, SharedSort.YEAR to SharedShow.UNWATCHED)) {
+            try { held.append(tail, "next", first, sort, show); fail("mixed two queries") } catch (_: IllegalArgumentException) {}
+        }
+        val done = held.append(tail, "next", first, sort = SharedSort.YEAR)
+        assertEquals(2, done.items.size); assertEquals(2L, done.total); assertEquals(listOf("title"), done.sorts)
+    }
+    @Test fun currentServerDetailKeepsFilePictureSoundAndPresentationFacts(): Unit = runBlocking {
+        val base = detail(first)
+        val file = JsonObject(base.getValue("files").jsonArray.single().jsonObject + Json.parseToJsonElement("""{
+            "video_codec_tag":"dvh1","video_profile":"Main 10","field_order":"progressive","width":3840,"height":2160,"bit_depth":10,
+            "hdr":"pq","hdr_format":"Dolby Vision","bitrate":60000000,"max_cll":1000,"max_fall":400,"mastering_max_luminance":1000,
+            "luminance_source":"container","dolby_vision":{"profile":7,"level":6,"bl_compat_id":6,"el_present":true,"rpu_present":null},
+            "audio_offset_ms":-40,"probed":true,
+            "audio_streams":[{"index":1,"codec":"truehd","channels":8,"sample_rate":48000,"language":"eng","title":null,"default":true}],
+            "subtitle_streams":[{"index":2,"codec":"subrip","language":"eng","title":null,"default":false,"forced":true,"hearing_impaired":true}],
+            "chapters":[{"index":0,"title":"One","start_ms":0,"end_ms":10}],
+            "skip_regions":[{"kind":"intro","start_ms":1,"end_ms":9}]}""").jsonObject)
+        val source = JsonObject(base.getValue("item").jsonObject + ("presentation" to Json.parseToJsonElement(
+            """{"runtime_ms":100,"air_date":null,"tmdb_id":"9","imdb_id":"tt1","ratings":[{"source":"imdb","value":8.1,"scale":10}]}""")))
+        handler = { 200 to JsonObject(base + mapOf("item" to source, "files" to JsonArray(listOf(file)))) }
+        val result = client().detail(first.reference(item))
+        val decoded = result.files.single()
+        assertEquals("pq", decoded.hdr); assertEquals("Dolby Vision", decoded.hdr_format); assertEquals(10, decoded.bit_depth)
+        assertEquals(SharedDolbyVision(7, 6, 6, true, null), decoded.dolby_vision)
+        assertEquals(60_000_000L, decoded.bitrate); assertEquals(-40L, decoded.audio_offset_ms); assertEquals(true, decoded.probed)
+        assertEquals(48000, decoded.audio_streams.single().sample_rate); assertEquals(8, decoded.audio_streams.single().channels)
+        assertTrue(decoded.subtitle_streams.single().hearing_impaired)
+        assertEquals("One", decoded.chapters.single().title); assertEquals("intro", decoded.skip_regions.single().kind)
+        assertEquals("tt1", result.item.presentation?.imdb_id); assertEquals(8.1, result.item.presentation!!.ratings.single().value, 0.0)
+    }
+    @Test fun olderServerDetailOmitsFileFacts(): Unit = runBlocking {
+        handler = { 200 to detail(first) }
+        val file = client().detail(first.reference(item)).files.single()
+        assertNull(file.hdr); assertNull(file.dolby_vision); assertNull(file.probed); assertNull(file.audio_offset_ms)
+        assertTrue(file.audio_streams.isEmpty() && file.subtitle_streams.isEmpty() && file.chapters.isEmpty() && file.skip_regions.isEmpty())
+    }
 }

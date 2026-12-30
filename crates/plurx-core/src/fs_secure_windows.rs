@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileRenameInformationEx, NtCreateFile, NtSetInformationFile, FILE_CREATE, FILE_DIRECTORY_FILE,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION,
+    FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS, FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
     RtlNtStatusToDosError, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
@@ -32,17 +33,17 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileBasicInfo, FileDispositionInfoEx, FileIdBothDirectoryInfo,
-    FileIdBothDirectoryRestartInfo, FileIdInfo, FileRenameInfoEx, FileStandardInfo,
-    FlushFileBuffers, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetVolumeInformationByHandleW, SetFileInformationByHandle, DELETE, FILE_APPEND_DATA,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO,
+    FileIdBothDirectoryRestartInfo, FileIdInfo, FileStandardInfo, FlushFileBuffers,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    SetFileInformationByHandle, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_ON_CLOSE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO,
     FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    OPEN_EXISTING, SYNCHRONIZE, VOLUME_NAME_DOS,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
+    READ_CONTROL, SYNCHRONIZE, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -431,7 +432,9 @@ fn open_security_path(path: &Path, directory: bool) -> io::Result<File> {
     open_relative(
         &current,
         &final_name,
-        FILE_READ_ATTRIBUTES | WRITE_DAC_ACCESS | SYNCHRONIZE,
+        // The same handle queries the scratch owner and installs a protected
+        // DACL. Windows needs READ_CONTROL for the security descriptor query.
+        FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC_ACCESS | SYNCHRONIZE,
         FILE_OPEN,
         if directory {
             FILE_DIRECTORY_FILE
@@ -1263,14 +1266,19 @@ fn rename_child_blocking(
     )?;
     let wide = destination_name.encode_wide().collect::<Vec<_>>();
     let bytes = wide.len() * 2;
-    let allocation = std::mem::size_of::<FILE_RENAME_INFO>()
+    let allocation = std::mem::size_of::<FILE_RENAME_INFORMATION>()
         .saturating_add(bytes.saturating_sub(std::mem::size_of::<u16>()));
     let mut storage = vec![0u64; allocation.div_ceil(8)];
-    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     // SAFETY: storage is aligned and sized for the header plus the complete
     // UTF-16 filename. Both source and destination handles remain live.
     unsafe {
-        (*info).Anonymous.Flags = 2 | u32::from(replace);
+        (*info).Anonymous.Flags = FILE_RENAME_POSIX_SEMANTICS
+            | if replace {
+                FILE_RENAME_REPLACE_IF_EXISTS
+            } else {
+                0
+            };
         (*info).RootDirectory = destination_parent.as_raw_handle().cast();
         (*info).FileNameLength = bytes as u32;
         std::ptr::copy_nonoverlapping(
@@ -1279,19 +1287,24 @@ fn rename_child_blocking(
             wide.len(),
         );
     }
-    // SAFETY: the variable-size record is valid for `allocation` bytes.
-    let ok = unsafe {
-        SetFileInformationByHandle(
+    // The destination is relative to the pinned directory, exactly like
+    // NtCreateFile above. The Win32 rename wrapper expects a path-based name.
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the synchronous source handle, destination directory and aligned
+    // rename record are all live until the kernel completes this request.
+    let result = unsafe {
+        NtSetInformationFile(
             source.as_raw_handle().cast(),
-            FileRenameInfoEx,
+            &raw mut status,
             info.cast(),
             allocation as u32,
+            FileRenameInformationEx,
         )
     };
-    if ok != 0 {
+    if result >= 0 {
         return Ok(true);
     }
-    let error = io::Error::last_os_error();
+    let error = nt_error(result);
     if !replace
         && (error.kind() == io::ErrorKind::AlreadyExists
             || matches!(

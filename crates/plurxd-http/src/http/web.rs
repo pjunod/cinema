@@ -19,7 +19,6 @@ use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use flate2::{write::GzEncoder, Compression};
-use qrcode::{render::svg, QrCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -171,6 +170,7 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("pages/binge.js",                         WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/binge.js")),
     ("player/up-next.js",                      WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/up-next.js")),
     ("pages/device-sign-in.js",                WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/device-sign-in.js")),
+    ("pages/qr-code.js", WebAsset::BodyScript, include_str!("../../../plurxd/src/web/pages/qr-code.js")),
     ("router.js",                              WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/router.js")),
 ];
 
@@ -529,13 +529,7 @@ fn connection_qr_svg(origin: &str) -> Result<String, ()> {
     {
         return Err(());
     }
-    let code = QrCode::new(origin.as_bytes()).map_err(|_| ())?;
-    Ok(code
-        .render::<svg::Color>()
-        .min_dimensions(240, 240)
-        .dark_color(svg::Color("#111217"))
-        .light_color(svg::Color("#ffffff"))
-        .build())
+    plurx_core::branded_qr::svg(origin, 240).ok_or(())
 }
 
 /// Serve the PWA manifest (enables install / Add-to-Home-Screen).
@@ -1089,6 +1083,7 @@ mod tests {
         assert!(svg.starts_with("<?xml"));
         assert!(svg.contains("<svg"));
         assert!(svg.contains("#111217"));
+        assert!(svg.contains("#e5484d"), "the Cinema icon");
 
         assert!(connection_qr_svg("javascript:alert(1)").is_err());
         assert!(connection_qr_svg("http://server.test/path").is_err());

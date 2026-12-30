@@ -1647,6 +1647,14 @@ pub fn file_can_convert_to_p81(file: &MediaFile) -> bool {
             .is_some_and(|level| (1..=0x3f).contains(&level))
 }
 
+/// The copy recipe strips HEVC NAL units. For AV1, a temporal unit can
+/// carry more than one Dolby Vision metadata OBU and even the dovi_rpu
+/// filter can leave some behind. A compatible base alone cannot promise
+/// the client a clean copy.
+fn has_dv_copy_filter(file: &MediaFile) -> bool {
+    matches!(file.video_codec.as_deref(), Some("hevc" | "h265"))
+}
+
 fn dv_handling(
     file: &MediaFile,
     profile: &DeviceProfile,
@@ -1660,7 +1668,7 @@ fn dv_handling(
     } else if dolby_vision_in_band_only(file) && has_compatible_dv_base(file) {
         // Nothing to strip: the compatible base is what every client decodes.
         DvHandling::None
-    } else if node.dv_strippable && has_compatible_dv_base(file) {
+    } else if node.dv_strippable && has_dv_copy_filter(file) && has_compatible_dv_base(file) {
         DvHandling::Strip
     } else {
         DvHandling::Reencode(target)
@@ -1726,10 +1734,21 @@ pub fn decide(file: &MediaFile, profile: &DeviceProfile, node: &RenderCaps) -> D
         }
         DvHandling::Reencode(grade) => {
             c.video_ok = false;
-            reasons.push(if has_compatible_dv_base(file) && !node.dv_strippable {
-                "this Dolby Vision profile is unsupported by this device and this ffmpeg \
-                 cannot expose its compatible HDR base (requires dovi_rpu in ffmpeg 7.1+)"
-                    .to_owned()
+            reasons.push(if has_compatible_dv_base(file) {
+                if !has_dv_copy_filter(file) {
+                    format!(
+                        "this device cannot play this Dolby Vision profile and the server can \
+                         only strip HEVC copies; re-encoding the {} base layer",
+                        file.video_codec
+                            .as_deref()
+                            .unwrap_or("unknown")
+                            .to_ascii_uppercase()
+                    )
+                } else {
+                    "this Dolby Vision profile is unsupported by this device and this ffmpeg \
+                     cannot expose its compatible HDR base (requires dovi_rpu in ffmpeg 7.1+)"
+                        .to_owned()
+                }
             } else {
                 "this Dolby Vision profile is unsupported by this device and has no \
                  compatible HDR base; transcoding"
