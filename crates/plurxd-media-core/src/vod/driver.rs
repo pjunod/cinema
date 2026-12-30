@@ -1138,6 +1138,28 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 .next_gap(0)
                 .map_or(Action::Idle, |next| Action::Produce { next });
         }
+        // Ahead-fill met the budget with nobody blocked yet. Waiting here
+        // would run the viewer's buffer down to a blocked GET beside bytes
+        // that are free to release: first this rendition's own media outside
+        // every reader's window, then renditions nobody is watching. Its own
+        // media has to amount to something first: when the rest of the budget
+        // is held elsewhere, one segment leaves the window per segment played,
+        // and trading each for one new segment would start and stop the
+        // encoder at that rate for the rest of the film.
+        if let Action::Suspend {
+            reason: crate::prodsched::Hold::WorkingSetFull { free_bytes },
+            ..
+        } = decision.action
+        {
+            if fills_for_viewer {
+                let worthwhile = (rendition.working_set_budget / 8).max(1);
+                if manifest.evictable_bytes(&windows) >= worthwhile {
+                    decision.action = Action::MakeRoom { wanted: free_bytes };
+                } else {
+                    shared.reclaim_dormant_space(rendition, position.working_set.release_limit());
+                }
+            }
+        }
         // Between bounded helpers there may be no child to stop. Reader
         // pacing and capacity still end the measured production episode.
         if let Some(encoding) = &rendition.recipe.encoding {
@@ -1160,23 +1182,6 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
         ) && shared.pool.blocked_on(&rendition.key).is_some()
         {
             shared.reclaim_working_set(&rendition.key, position.working_set.release_limit());
-        }
-        // Ahead-fill met the budget with nobody blocked yet. Waiting here
-        // would run the viewer's buffer down to a blocked GET beside bytes
-        // that are free to release: first this rendition's own media outside
-        // every reader's window, then renditions nobody is watching.
-        if let Action::Suspend {
-            reason: crate::prodsched::Hold::WorkingSetFull { free_bytes },
-            ..
-        } = decision.action
-        {
-            if fills_for_viewer {
-                if manifest.has_evictable(&[], &windows) {
-                    decision.action = Action::MakeRoom { wanted: free_bytes };
-                } else {
-                    shared.reclaim_dormant_space(rendition, position.working_set.release_limit());
-                }
-            }
         }
         // Record only this pass's decision. A later non-capacity decision
         // clears the reason, so the status cannot outlive the condition that

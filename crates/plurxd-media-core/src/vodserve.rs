@@ -1264,7 +1264,7 @@ pub struct SegmentReady {
 /// One rendition's pending request for node-wide working-set space.
 struct WorkingSetRequest {
     release_limit: u64,
-    /// Set when no reader was blocked: the viewer's ahead-fill met the budget.
+    /// Set once the viewer's ahead-fill met the budget with no reader blocked.
     ahead: Option<Weak<Rendition>>,
 }
 

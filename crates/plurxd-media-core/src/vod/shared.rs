@@ -3201,9 +3201,10 @@ impl Shared {
                 ahead: ahead.clone(),
             });
         request.release_limit = release_limit;
-        // A blocked reader is the stronger need and wins until the sweep has
-        // read it; otherwise the newest rendition under this key counts.
-        if request.ahead.is_some() {
+        // Whether a reader is blocked is read when the sweep runs. A blocked
+        // request therefore leaves an ahead-fill one standing, in case its GET
+        // has gone by then; the newest rendition under this key counts.
+        if ahead.is_some() {
             request.ahead = ahead;
         }
         let Ok(reclaim) = Arc::clone(&self.working_set_reclaim).try_lock_owned() else {

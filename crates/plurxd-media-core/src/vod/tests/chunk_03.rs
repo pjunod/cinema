@@ -2930,6 +2930,7 @@ async fn ahead_fill_at_the_budget_releases_only_unwatched_renditions() {
 #[cfg(unix)]
 async fn run_own_media_pressure(
     trial: bool,
+    played: usize,
 ) -> (Arc<Rendition>, Arc<VodServe>, tempfile::TempDir) {
     let base = crate::test_tempdir().expect("base");
     let serve = bare_serve(base.path());
@@ -2949,7 +2950,7 @@ async fn run_own_media_pressure(
             .nonpreemptive_trial = true;
     }
     assert!(!viewer.reader_windows().await[0].covers(0));
-    for (index, bytes) in [(0, 160), (last - 1, 32)] {
+    for (index, bytes) in [(0, played), (last - 1, 32)] {
         viewer
             .dir
             .materialize(
@@ -2983,7 +2984,7 @@ async fn run_own_media_pressure(
 #[cfg(unix)]
 #[tokio::test]
 async fn ahead_fill_at_the_budget_releases_the_films_own_played_media() {
-    let (viewer, serve, _base) = run_own_media_pressure(false).await;
+    let (viewer, serve, _base) = run_own_media_pressure(false, 160).await;
     let last = viewer.plan.len() as u32 - 1;
     {
         let manifest = viewer.manifest.lock().await;
@@ -2996,7 +2997,7 @@ async fn ahead_fill_at_the_budget_releases_the_films_own_played_media() {
         "the viewer's producer keeps its process"
     );
 
-    let (trial, serve, _base) = run_own_media_pressure(true).await;
+    let (trial, serve, _base) = run_own_media_pressure(true, 160).await;
     assert!(trial
         .manifest
         .lock()
@@ -3005,6 +3006,27 @@ async fn ahead_fill_at_the_budget_releases_the_films_own_played_media() {
         .expect("planned")
         .is_materialized());
     assert_eq!(serve.shared.working_set.load(Relaxed), 192);
+}
+
+/// Most of the budget is held where ahead-fill may not touch it. Reusing the
+/// one segment that just left the window would pay an encoder start and stop
+/// for one new segment, over and over.
+#[cfg(unix)]
+#[tokio::test]
+async fn ahead_fill_does_not_trade_single_segments_at_the_budget() {
+    let (viewer, serve, _base) = run_own_media_pressure(false, 8).await;
+    assert!(viewer
+        .manifest
+        .lock()
+        .await
+        .state(0)
+        .expect("planned")
+        .is_materialized());
+    assert_eq!(serve.shared.working_set.load(Relaxed), 192);
+    assert!(matches!(
+        viewer.slot.belief().await,
+        Producer::Absent { .. }
+    ));
 }
 
 #[tokio::test]
