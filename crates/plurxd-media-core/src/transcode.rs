@@ -207,7 +207,7 @@ const SESSION_START_CLASS: crate::process_control::ChildClass =
     crate::process_control::ChildClass::Realtime;
 
 /// The held source probe a VOD start runs under `ENGINE_PROBE_TIMEOUT`. A
-/// viewer waits on it and a miss refuses or delays the start, so it
+/// viewer waits on it and a miss answers `vod_source_rescan_required`, so it
 /// is realtime (plan P-02 §3.2.2).
 const VOD_START_HELD_PROBE: crate::process_control::ChildWork =
     crate::process_control::ChildWork::realtime("held source probe for a session start");
