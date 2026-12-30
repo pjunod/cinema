@@ -3925,11 +3925,12 @@ async fn source_encoded_probe_retains_actual_permit_after_injected_wait_failure(
     Box::pin(source_copy_preadmission_fixture(15)).await;
 }
 
-/// The legacy probe checks the proof it carries to the child, so holding it
-/// past that proof's age refuses.
+/// The legacy probe's first child, the reporter query, has five seconds of its
+/// own, so holding it that long refuses the start. An expired observation
+/// alone does not: a later child is authorized on a new one.
 #[cfg(not(target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn source_encoded_probe_refuses_expired_original_observation() {
+async fn source_encoded_probe_refuses_a_reporter_past_its_own_deadline() {
     Box::pin(source_copy_preadmission_fixture(16)).await;
 }
 
