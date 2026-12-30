@@ -66,7 +66,7 @@ internal fun DiagnosticReportHost() {
                         Button(onClick={ DiagnosticRuntime.shareOnLocalNetwork() },enabled=!state.busy,modifier=Modifier.testTag("diagnostics-export-tv")) { Text("Save TV ZIP on a phone") }
                         state.localExportURL?.let { url ->
                             val qr=remember(url) { diagnosticExportQR(url) }
-                            Image(qr.asImageBitmap(),"Scan to save this TV's diagnostic ZIP",Modifier.size(256.dp))
+                            Image(qr.asImageBitmap(),"Scan to save this TV's diagnostic ZIP",Modifier.size(256.dp),filterQuality=androidx.compose.ui.graphics.FilterQuality.High)
                             Text(url,modifier=Modifier.testTag("diagnostics-export-url"),style=MaterialTheme.typography.bodySmall)
                             Text("Your phone must be on the same local network. Save the ZIP, then attach it to an issue.")
                             Button(onClick={ DiagnosticRuntime.stopLocalExport() },modifier=Modifier.testTag("diagnostics-stop-export")) { Text("Stop local download") }

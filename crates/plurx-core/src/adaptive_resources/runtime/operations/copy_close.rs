@@ -126,7 +126,7 @@ impl NodeResourceRuntime {
         &self,
         deadline: Instant,
     ) -> Result<usize, OperationError> {
-        let selections = self.retained_preparations()?;
+        let selections = self.select_preparations(|book, id| !book.direct_only(id))?;
         let mut completed = 0usize;
         for preparation in selections {
             if Instant::now() >= deadline {

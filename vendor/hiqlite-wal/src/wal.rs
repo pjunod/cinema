@@ -423,6 +423,20 @@ impl WalFile {
         memo: &mut Option<LogReadMemo>,
         buf: &mut Vec<(u64, Vec<u8>)>,
     ) -> Result<u32, Error> {
+        self.read_logs_limited(id_from, id_until, usize::MAX, memo, buf)
+    }
+
+    /// Plurx patch 8: [`Self::read_logs`], ending early with the record that
+    /// brings the buffer to `max_bytes`. The first record is always read, so
+    /// a caller can continue behind the last one it got.
+    pub fn read_logs_limited(
+        &self,
+        id_from: u64,
+        mut id_until: u64,
+        max_bytes: usize,
+        memo: &mut Option<LogReadMemo>,
+        buf: &mut Vec<(u64, Vec<u8>)>,
+    ) -> Result<u32, Error> {
         debug_assert!(buf.is_empty());
         debug_assert!(id_until >= id_from);
         debug_assert!(self.data_start.is_some());
@@ -475,6 +489,7 @@ impl WalFile {
             debug!("LogReadMemo match, shifting start idx to: {}", idx);
         }
         let mut next_memo = None;
+        let mut read_bytes = 0_usize;
         loop {
             let record = self.read_record(idx)?;
             let record_end = idx.checked_add(record.len()).ok_or_else(|| {
@@ -508,6 +523,10 @@ impl WalFile {
                         return Err(Error::Integrity("Invalid CRC for WAL Record".into()));
                     }
                     buf.push((record.log_id, record.data.to_vec()));
+                    read_bytes = read_bytes.saturating_add(record.data.len());
+                    if read_bytes >= max_bytes {
+                        id_until = record.log_id;
+                    }
                     if expected_log_id < id_until {
                         expected_log_id = expected_log_id.checked_add(1).ok_or_else(|| {
                             Error::Integrity("expected WAL log id overflow".into())

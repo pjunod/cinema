@@ -1596,9 +1596,11 @@ pub const OBJECT_RENDER_SAMPLE_RATE: u32 = 48_000;
 /// It needs, like the lossless rank, both halves of its qualification: the
 /// player's declared `object_render_layouts` on a decoded `pcm_s24le` sink,
 /// and the server's `qualified` carrier cell. The sink must also decode 12
-/// channels and its route must reproduce at least 12: a route that folds to
-/// 7.1 or fewer would lose the heights the render exists for, so it keeps
-/// the lossless bed instead.
+/// channels and its route must take at least 12: a route that folds to 7.1 or
+/// fewer would lose the heights the render exists for, so it keeps the
+/// lossless bed instead. Safari on macOS claims 12 on any output of 8 or more:
+/// it cannot tell a display with heights from a plain 7.1 output, where macOS
+/// folds them (`browserHeightSinks`).
 fn object_render(
     source: &AudioStream,
     profile: &DeviceProfile,
@@ -3436,6 +3438,93 @@ mod tests {
             resolve_audio(Some(&truehd), &apple_flac, AudioRoute::RollingHls, 0).codec(),
             Some("eac3")
         );
+    }
+
+    /// The web player's HLS claim in Safari on macOS (`browserAudioSinks`): an
+    /// 8-channel output gets the TrueHD bed as FLAC on the muxed copy. Without
+    /// the declared layouts, or on a stereo output, it keeps the lossy ladder.
+    #[test]
+    fn safari_takes_a_truehd_bed_as_flac_on_the_muxed_copy() {
+        let claim = |channels: u8, declared: bool| {
+            let sink = |codec: &str| {
+                let mut evidence = serde_json::json!({"decode": true, "offload": false,
+                    "passthrough": false, "objects": false});
+                if codec == "flac" && declared {
+                    evidence["lossless_encode_layouts"] = serde_json::json!(["5.1(side)", "7.1"]);
+                }
+                serde_json::json!({"codec": codec, "max_channels": channels,
+                    "passthrough": false, "sample_rates_hz": [44100, 48000], "evidence": evidence})
+            };
+            let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": ["aac", "flac", "eac3"], "audio_sink_version": 2,
+                "audio_sinks": [sink("aac"), sink("flac"), sink("eac3")],
+            }))
+            .expect("capability document");
+            AudioClaim::from_caps(&caps)
+                .expect("valid caps")
+                .expect("a claim")
+        };
+        let mut truehd = source("truehd", 8);
+        truehd.channel_layout = Some("7.1".into());
+        truehd.sample_rate = Some(48_000);
+        let codec = |claim: &AudioClaim| {
+            resolve_audio(Some(&truehd), &claim.profile(), claim.muxed_copy_route(), 0)
+                .codec()
+                .map(str::to_owned)
+        };
+        assert_eq!(codec(&claim(8, true)).as_deref(), Some("flac"));
+        assert_eq!(codec(&claim(8, false)).as_deref(), Some("eac3"));
+        assert_ne!(codec(&claim(2, true)).as_deref(), Some("flac"));
+    }
+
+    /// Safari on macOS claims a 12-channel PCM sink for the object render
+    /// alone (`browserHeightSinks`): an Atmos TrueHD gets the render, and a
+    /// PCM or bed-only source keeps the FLAC it had.
+    #[test]
+    fn safari_takes_an_atmos_truehd_as_the_height_render() {
+        let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2, "audio": ["aac", "flac", "eac3"], "audio_sink_version": 2,
+            "audio_sinks": [
+                {"codec": "flac", "max_channels": 8, "passthrough": false,
+                 "sample_rates_hz": [44100, 48000],
+                 "evidence": {"decode": true, "offload": false, "passthrough": false,
+                    "objects": false, "lossless_encode_layouts": ["5.1(side)", "7.1"]}},
+                {"codec": "pcm_s24le", "max_channels": 12, "passthrough": false,
+                 "sample_rates_hz": [48000],
+                 "evidence": {"decode": true, "offload": false, "passthrough": false,
+                    "objects": false, "decode_max_channels": 12,
+                    "object_render_layouts": ["7.1.4"]}},
+            ],
+        }))
+        .expect("capability document");
+        let claim = AudioClaim::from_caps(&caps)
+            .expect("valid caps")
+            .expect("a claim");
+        let resolve = |codec: &str, profile: Option<&str>, stored: bool| {
+            let mut stream = source(codec, 8);
+            stream.channel_layout = Some("7.1".into());
+            stream.sample_rate = Some(48_000);
+            stream.profile = profile.map(str::to_owned);
+            let device = if stored {
+                claim.profile_without_object_render()
+            } else {
+                claim.profile()
+            };
+            resolve_audio(Some(&stream), &device, claim.muxed_copy_route(), 0)
+        };
+        let atmos = Some("Dolby TrueHD + Dolby Atmos");
+        assert!(resolve("truehd", atmos, false).is_object_render());
+        for delivery in [
+            resolve("truehd", atmos, true),
+            resolve("truehd", Some("Dolby TrueHD"), false),
+            resolve("pcm_s24le", None, false),
+        ] {
+            assert_eq!(
+                delivery.presentation_identity(),
+                Some(("flac", 8)),
+                "{delivery:?}"
+            );
+        }
     }
 
     /// A reworded reason must not orphan a prepared intent or a retained

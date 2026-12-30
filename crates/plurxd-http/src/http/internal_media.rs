@@ -811,6 +811,29 @@ pub(crate) async fn authorize(
     }
 }
 
+/// [`authorize`] for one of many reads in a row, such as the objects of a
+/// rendition. The exact-request class verifies 64 proofs a second for the
+/// whole node, mutations included, so a copy of small objects both met that
+/// limit and spent everyone else's. Idempotent reads have their own budget.
+pub(crate) async fn authorize_read(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+) -> Result<String, StatusCode> {
+    let auth = exact_auth_from_headers(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if state
+        .cluster
+        .authentication()
+        .authorize_read_request(&auth, "GET", path, &[])
+        .await
+        .unwrap_or(false)
+    {
+        Ok(auth.node_id)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
 pub(crate) async fn directory(
     _admin: AdminUser,
     State(state): State<AppState>,

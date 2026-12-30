@@ -5,11 +5,11 @@ tools/dv_processing/diagnostics/fel_pair_matrix runs pairing methods over
 synthetic dual-layer streams whose picture identities are known: reordered
 decode, absent timestamps, independent random access, leading pictures, late
 layers, old frames after a seek, and drain. The helper's own rule (equal PTS
-and duration at the head of each layer, a typed refusal otherwise) must come
-out of every scenario with no wrong pair and no base picture output alone.
-That rule lives in segment_decode_render.c, which needs decoders and a GPU to
-run, so the matrix carries a model of it; the second test fails when the
-helper's text stops matching the model.
+and duration at the head of each layer, a typed refusal otherwise) must
+reject or pair correctly on intact inputs. The drift control counts wrong
+pairs when the layers lose different pictures. The rule lives in
+segment_decode_render.c, which needs decoders and a GPU to run, so the matrix
+carries a model of it. A source check catches changes to that rule.
 
 The matrix also models the decoders. Where an ffmpeg with a 10-bit libx265
 and a recent enough libavcodec are installed, a third test encodes small real
@@ -153,9 +153,9 @@ class FelPairMatrixTests(unittest.TestCase):
                 '"one enhancement-layer picture per coded AU", DV_EXIT_PAIRING);',
                 'need(last_pts == AV_NOPTS_VALUE || bl->pts > last_pts, '
                 '"duplicate/out-of-order paired frame");',
-                'need_decoder(out->pts != AV_NOPTS_VALUE && '
-                'avcodec_send_packet(layer->decoder, out) >= 0, '
-                '"actual split PTS and decoder send");',
+                'need_decoder(out->pts != AV_NOPTS_VALUE, "actual split PTS and decoder send");',
+                'int sent = avcodec_send_packet(layer->decoder, out);',
+                'need_decoder(sent >= 0, "actual split PTS and decoder send");',
                 'need(packet->pts != AV_NOPTS_VALUE && packet->duration > 0, '
                 '"coded AU needs original PTS/positive duration");',
         ):
@@ -212,6 +212,7 @@ class FelPairMatrixTests(unittest.TestCase):
                             directory], check=True, timeout=120)
         rows = run(MATRIX / "test_real_decoders.c", libraries, encode)
         covered = set()
+        drift_workers = set()
         for row in rows:
             where = f'{row["case"]} / {row["workers"]} workers / {row["policy"]}'
             covered.update(part.strip() for part in row["covers"].split(";"))
@@ -220,8 +221,13 @@ class FelPairMatrixTests(unittest.TestCase):
             self.assertEqual((0, 0), (row["mislabelled_frames"],
                                       row["frames_from_before_a_flush"]), where)
             self.assertTrue(row["model_agrees"], where)
-            if row["policy"] in ("strict", "identity"):
+            if row["case"] == "layer_drift" and row["policy"] == "strict":
+                drift_workers.add(row["workers"])
+                self.assertEqual((15, 8, 0), (row["exact_pairs"], row["wrong_pairs"],
+                                              row["base_only"]), where)
+            elif row["policy"] in ("strict", "identity"):
                 self.assertEqual((0, 0), (row["wrong_pairs"], row["base_only"]), where)
+        self.assertEqual({1, 4}, drift_workers)
         self.assertLessEqual(REQUIRED_COVERAGE, covered)
         self.assertEqual({1, 4}, {row["workers"] for row in rows})
         self.assertGreater(sum(row["wrong_pairs"] for row in rows

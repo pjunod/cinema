@@ -740,6 +740,28 @@ impl TranscodeManager {
         })
     }
 
+    /// The source request of a rolling session's producer. Each producer it
+    /// opens reads `burst_secs` of film at source speed, and only then settles
+    /// to the transfer epochs. A client that has not declared film telemetry is a
+    /// transfer reader until its first control, which cannot arrive before the
+    /// first playlist does.
+    pub(super) fn rolling_source_request(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        session_id: &str,
+        source_telemetry: bool,
+        burst_secs: f64,
+    ) -> Option<crate::source_custody::SourceRequest> {
+        use plurx_core::store::background_jobs_resources::ForegroundSourcePolicy;
+        let policy = if source_telemetry {
+            ForegroundSourcePolicy::Rolling
+        } else {
+            ForegroundSourcePolicy::RollingOrTransfer
+        };
+        self.foreground_source_request(file, session_id, uuid::Uuid::new_v4(), policy)
+            .map(|request| request.with_startup_burst(burst_secs))
+    }
+
     pub fn with_subtitle_jobs(mut self, jobs: Arc<dyn SubtitleJobs>) -> Self {
         jobs.share_subtitle_admissions(self.admissions.clone());
         if let Some(identity) = &self.source_identity {

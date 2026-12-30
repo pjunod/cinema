@@ -1511,8 +1511,8 @@ impl ResourceLedger {
         Ok(())
     }
 
-    /// Advisory only, before a contained trial is attempted: `Ok(false)` when
-    /// no producer is active, `Ok(true)` when every active producer holds
+    /// Advisory only, before a contained trial is attempted: a refusal while
+    /// another trial is held, `Ok(false)` when no producer is active, `Ok(true)` when every active producer holds
     /// known contained memory and task claims and the `prospective` leaf also
     /// fits their shared delegated parent, and a refusal when any active
     /// producer would still serialize against a new one. The reservation
@@ -1529,6 +1529,11 @@ impl ResourceLedger {
             .inner
             .lock()
             .map_err(|_| AdmissionRefusal::Unavailable)?;
+        // The reservation would refuse the trial and fail the request. A trial
+        // that a reboot ended is held without being an active producer.
+        if state.trial.is_some() {
+            return Err(AdmissionRefusal::TrialAlreadyHeld);
+        }
         let mut active = false;
         for entry in state.entries.values() {
             if !entry.memory_claim.is_active_producer() && !entry.task_claim.is_active_producer() {

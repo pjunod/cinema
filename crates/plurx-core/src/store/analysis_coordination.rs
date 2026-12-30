@@ -290,7 +290,10 @@ pub(super) async fn begin_phase<T: QueueSql>(
     let owner_key = super::background_jobs_resources::background_owner_key(&owner)?;
     // One lease per physical phase, so a delayed release of an earlier
     // phase can never delete a later phase's lease.
-    let lease_id = format!("{owner_key}:{}", expected_sequence + 1);
+    let lease_id = super::background_jobs_resources::analysis_phase_lease_id(
+        &owner_key,
+        expected_sequence + 1,
+    );
     let body = encode(
         &serde_json::json!({"claim":claim,"source":source,"expected_sequence":expected_sequence,"custody_id":lease_id,"now_ms":now_ms,"owner":owner,"owner_key":owner_key}),
     )?;
@@ -306,14 +309,22 @@ pub(super) async fn begin_phase<T: QueueSql>(
     // The read uses up the want that let it in. Left to lapse, the want would
     // also let in the next play's index when this read is a short one.
     let served = format!("DELETE FROM reader_turn_wants WHERE grp={} AND resource_key IN (SELECT held_key.value FROM analysis_coordination_roles role JOIN source_leases lease ON lease.lease_id=role.active_custody_id,json_each(lease.resource_keys_json) held_key WHERE {current} AND role.phase_registered=1)", super::reader_turns::SOUNDTRACK_GROUP);
+    // Only a lease `register` will write is charged.
+    let (before, after) = super::reader_turns::play_charge(
+        &format!("SELECT held.resource_key,{} AS ms FROM analysis_coordination_roles role JOIN analysis_requests request ON request.request_id=role.request_id JOIN analysis_source_reservations held ON held.request_id=role.request_id AND held.fence=role.physical_fence WHERE {current} AND role.phase_registered=0 AND {} AND NOT EXISTS(SELECT 1 FROM source_leases lease WHERE lease.lease_id=role.active_custody_id)", super::reader_turns::START_MS, owned_request()),
+        "json_extract($1,'$.now_ms')",
+    );
     let attempt = store
-        .queue_transaction(vec![
-            (start, body.clone()),
-            (reserve, body.clone()),
-            (register, body.clone()),
-            (registered, body.clone()),
-            (served, body.clone()),
-        ])
+        .queue_transaction(
+            [start, reserve]
+                .into_iter()
+                .chain(before)
+                .chain([register])
+                .chain(after)
+                .chain([registered, served])
+                .map(|statement| (statement, body.clone()))
+                .collect(),
+        )
         .await;
     let rows=store.queue_sql(format!("SELECT json_object('custody_id',custody.lease_id,'owner',json(custody.owner_json)) AS result_json FROM analysis_coordination_roles role JOIN analysis_requests request ON request.request_id=role.request_id JOIN source_leases custody ON custody.lease_id=role.active_custody_id AND custody.lease_id=json_extract($1,'$.custody_id') WHERE {current} AND {} AND {}",source_match("role"),owned_request()),body,false,true).await?;
     if let Some(row) = rows.first() {
@@ -326,6 +337,55 @@ pub(super) async fn begin_phase<T: QueueSql>(
     }
     attempt?;
     Ok(None)
+}
+
+/// Renew a coordinator's claim to `lease_expires_ms`, and with it the lease of
+/// the phase it has open. The time since the last renewal is charged to the
+/// group the play waits in, not to `analysis` (`reader_turns::play_charge`).
+pub(super) async fn renew_claim<T: QueueSql>(
+    store: &T,
+    claim: &AnalysisCoordinationClaim,
+    now_ms: i64,
+    lease_expires_ms: i64,
+) -> Result<bool, StoreError> {
+    if !claim.valid() || now_ms < 0 || lease_expires_ms <= now_ms {
+        return Err(invalid());
+    }
+    let body = encode(
+        &serde_json::json!({"claim":claim,"now_ms":now_ms,"expires":lease_expires_ms,"pipeline":format!("{PIPELINE_PREFIX}%")}),
+    )?;
+    let owned = "request_id=json_extract($1,'$.claim.request_id') AND owner_node_id=json_extract($1,'$.claim.node_id') AND fence=json_extract($1,'$.claim.fence') AND state='running' AND component='fragment_index' AND pipeline_version LIKE json_extract($1,'$.pipeline')";
+    let (before, after) = super::reader_turns::play_charge(
+        &format!("SELECT held_key.value AS resource_key,MIN(json_extract($1,'$.now_ms')-held.renewed_at_ms,300000) AS ms FROM source_leases held,json_each(held.resource_keys_json) held_key WHERE held.owner_kind='analysis' AND held.work_id=json_extract($1,'$.claim.request_id') AND held.fence=json_extract($1,'$.claim.fence') AND held.phase='active' AND held.renewed_at_ms<json_extract($1,'$.now_ms') AND EXISTS(SELECT 1 FROM analysis_requests WHERE {owned} AND lease_expires_ms>json_extract($1,'$.now_ms') AND lease_expires_ms<json_extract($1,'$.expires'))"),
+        "json_extract($1,'$.now_ms')",
+    );
+    let renew = format!("UPDATE analysis_requests SET lease_expires_ms=json_extract($1,'$.expires'),updated_at_ms=json_extract($1,'$.now_ms') WHERE {owned} AND lease_expires_ms>json_extract($1,'$.now_ms')");
+    let renewed = format!("{owned} AND lease_expires_ms=json_extract($1,'$.expires') AND updated_at_ms=json_extract($1,'$.now_ms')");
+    let history = format!("UPDATE analysis_attempts SET claim_expires_at_ms=json_extract($1,'$.expires'),phase_updated_at_ms=json_extract($1,'$.now_ms') WHERE request_id=json_extract($1,'$.claim.request_id') AND claim_epoch=json_extract($1,'$.claim.fence') AND EXISTS(SELECT 1 FROM analysis_requests WHERE {renewed})");
+    let attempt = store
+        .queue_transaction(
+            before
+                .into_iter()
+                .chain([renew])
+                .chain(after)
+                .chain([history])
+                .map(|statement| (statement, body.clone()))
+                .collect(),
+        )
+        .await;
+    let rows = store
+        .queue_sql(
+            format!("SELECT 'true' AS result_json FROM analysis_requests WHERE {renewed}"),
+            body,
+            false,
+            true,
+        )
+        .await?;
+    if !rows.is_empty() {
+        return Ok(true);
+    }
+    attempt?;
+    Ok(false)
 }
 
 /// Close the phase in one transaction: delete the phase's own source lease

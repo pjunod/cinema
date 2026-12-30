@@ -656,6 +656,8 @@ fn frame_statistics(tags: &[u8]) -> Result<HashMap<u64, u64>> {
 /// A subtitle-only Matroska file and what it cost to build.
 #[derive(Debug)]
 pub struct Subset {
+    /// Whether the source's attachments came along.
+    pub attachments: bool,
     pub bytes: Vec<u8>,
     pub blocks: usize,
     pub reads: usize,
@@ -669,7 +671,8 @@ pub struct Subset {
 /// its demux: a fast path that has stopped being fast is not one.
 ///
 /// `attachments` copies the file's attachments too, for a styled track that
-/// is drawn with the fonts embedded beside it.
+/// is drawn with the fonts embedded beside it. With no `ordinals` the subset
+/// is those fonts alone.
 #[cfg(test)]
 fn subset<R: ReadAt + ?Sized>(
     reader: &R,
@@ -785,6 +788,7 @@ pub fn subset_cancellable<R: ReadAt + ?Sized>(
         Some(at) => source.element(index.segment_data + at, ATTACHMENTS, MAX_ATTACHMENTS)?,
         None => Vec::new(),
     };
+    let carries_attachments = !fonts.is_empty();
     // Fonts and blocks share the one bound the staged subset is reserved for.
     let copied = AtomicUsize::new(fonts.len());
     let blocks = parallel(&wanted, |(reference, number)| {
@@ -868,9 +872,15 @@ pub fn subset_cancellable<R: ReadAt + ?Sized>(
         }
         body.extend(element(CLUSTER, &content));
     }
+    if wanted.is_empty() {
+        // FFmpeg reads the header up to the first cluster and refuses a file
+        // that ends before one.
+        body.extend(element(CLUSTER, &element(CLUSTER_TIMESTAMP, &[0])));
+    }
     let mut bytes = index.ebml.clone();
     bytes.extend(element(SEGMENT, &body));
     Ok(Subset {
+        attachments: carries_attachments,
         bytes,
         blocks: wanted.len(),
         reads: source.reads.load(Ordering::Relaxed),

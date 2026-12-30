@@ -1,0 +1,8 @@
+# Android did not compile: Channels' full screen called the input adapter without its surface.
+[[fixes]]
+id = "android.channels-input-surface"
+commits = ["d4750e2c63e126021bf28d08b1fbaf8e9bb184b1"]
+source = "clients/android/app/src/main/java/tv/plurx/app/librarychannels/EncoreChannelFullscreen.kt"
+source_anchor = "surface = if (touch) LiveTvInputSurface.Touch else LiveTvInputSurface.TenFoot"
+test = "clients/android/app/src/test/java/tv/plurx/app/librarychannels/EncoreLibraryChannelsTest.kt"
+test_anchor = "fun selectingWhatIsPlayingFillsTheScreenAndBackReturnsToItsRowStillPlaying()"

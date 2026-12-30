@@ -92,7 +92,34 @@ data class AudioSinkEvidence(
     val passthrough: Boolean,
     /** The sink renders the object audio the codec carries (E-AC-3 JOC). */
     val objects: Boolean,
+    /**
+     * The most channels the decoder takes, whatever the route then plays: a
+     * phone decodes 7.1 and Android folds it to its speakers. Null (left off
+     * the wire) keeps the route's count.
+     */
+    val decode_max_channels: Int? = null,
+    /**
+     * Speaker layouts at which this player was tested with the server's own
+     * lossless encode (AUDIO-CARRIER-QUALIFICATION.md). Null declares none.
+     */
+    val lossless_encode_layouts: List<String>? = null,
 )
+
+/**
+ * What the FLAC decoder on this device may be sent. Both layouts were played
+ * in fragmented MP4, over HLS and as the progressive remux; a decoder that
+ * reports fewer channels claims only what it reports.
+ */
+internal fun flacEvidence(decoderChannels: Int?): AudioSinkEvidence {
+    val channels = decoderChannels?.coerceAtMost(8)?.takeIf { it > 0 }
+    return AudioSinkEvidence(
+        decode = true, offload = false, passthrough = false, objects = false,
+        decode_max_channels = channels,
+        lossless_encode_layouts = listOf("5.1(side)" to 6, "7.1" to 8)
+            .filter { (_, needed) -> channels != null && channels >= needed }
+            .map { it.first }.takeIf { it.isNotEmpty() },
+    )
+}
 
 /**
  * This document with its audio claim replaced by [claim], spelled as the
@@ -140,11 +167,17 @@ data class ClientInfo(
  * every container. A shared title in such a codec is re-encoded by the
  * Source, as it was before the codec could be claimed. What the viewer's own
  * server advertises ([claimableDecoderLimits]) says nothing about the Source.
+ *
+ * So do the FLAC decoder's ceiling and tested layouts ([flacEvidence]); the
+ * Source then sends the lossy sound it always did.
  */
 internal fun DeviceCaps.forSharedPlay(): DeviceCaps {
     val unpackaged = video.filter { it.packaging == null }
-    return if (client.soc.isEmpty() && unpackaged.size == video.size) this
-    else copy(client = client.copy(soc = ""), video = unpackaged)
+    val sinks = audio_sinks.map {
+        it.copy(evidence = it.evidence?.copy(decode_max_channels = null, lossless_encode_layouts = null))
+    }
+    return if (client.soc.isEmpty() && unpackaged.size == video.size && sinks == audio_sinks) this
+    else copy(client = client.copy(soc = ""), video = unpackaged, audio_sinks = sinks)
 }
 
 /**
@@ -625,6 +658,7 @@ internal fun audioSinkClaims(
     sinkEncodings: Set<Int>,
     pcmChannels: Int,
     dtsPaths: List<AudioPath> = emptyList(),
+    flacDecoderChannels: Int? = null,
 ): List<AudioSinkClaim> {
     val channels = pcmChannels.coerceIn(LiveSinkFacts.MIN_AAC_CHANNELS, 8)
     val decodedRates = listOf(44_100, 48_000, 88_200, 96_000)
@@ -636,7 +670,7 @@ internal fun audioSinkClaims(
     val claims = mutableListOf(
         AudioSinkClaim("aac", channels, false, decodedRates, decoded),
         AudioSinkClaim("mp3", minOf(2, channels), false, listOf(32_000, 44_100, 48_000), decoded),
-        AudioSinkClaim("flac", channels, false, decodedRates, decoded),
+        AudioSinkClaim("flac", channels, false, decodedRates, flacEvidence(flacDecoderChannels)),
     )
     fun dolby(codec: String, decoderMime: String, formatChannels: Int, encoding: Int, objectsEncoding: Int? = null) {
         val rates = if (codec == "truehd") listOf(48_000) else dolbyRates

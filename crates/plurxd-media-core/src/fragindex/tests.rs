@@ -473,6 +473,18 @@ fn dvh1_completeness_revision_retries_only_affected_copy_indexes() {
             "--plurx-hevc-proof={}",
             plurx_core::hevc_configuration::REVISION
         ));
+        // An index of a retaining copy built before its keyframes were
+        // checked for their PPS is not this identity.
+        if retain {
+            assert_ne!(
+                identity_for(&file, video).argv_fingerprint,
+                plurx_core::segplan::argv_fingerprint(&old_recipe)
+            );
+            old_recipe.push(format!(
+                "--plurx-hevc-entry-sets={}",
+                plurx_core::hevc_configuration::ENTRY_SETS_REVISION
+            ));
+        }
         assert_eq!(
             identity_for(&file, video).argv_fingerprint
                 != plurx_core::segplan::argv_fingerprint(&old_recipe),
@@ -2724,6 +2736,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c]],
         hdr10_sei: Vec::new(),
+        entry_sets: Default::default(),
     };
     let differing = PromotionInputs {
         indexed_hdr10_metadata: false,
@@ -2735,6 +2748,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0d]],
         hdr10_sei: Vec::new(),
+        entry_sets: Default::default(),
     };
     assert_ne!(
         canonical, differing,

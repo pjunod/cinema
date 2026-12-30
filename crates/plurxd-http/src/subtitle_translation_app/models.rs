@@ -24,7 +24,7 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, Store
             .local_observation()
             .await
             .map(|v| json!(v))
-            .unwrap_or_else(|| unknown_worker(&state.node_id, &state.server_name)),
+            .unwrap_or_else(|| unknown_worker(&state.node_id, super::node_name(state))),
     );
     if let Ok(outcomes) = state.peer_activity.snapshots().await {
         for (node_id, outcome) in outcomes.iter().take(255) {
@@ -46,7 +46,7 @@ pub(crate) async fn workers_public(state: &AppState) -> Result<Vec<Value>, Store
                             })
                     })
                     .map(|v| json!(v))
-                    .unwrap_or_else(|| unknown_worker(node_id, "Unavailable worker")),
+                    .unwrap_or_else(|| unknown_worker(node_id, node_id)),
             );
         }
     }

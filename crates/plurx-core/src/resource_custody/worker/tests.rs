@@ -238,3 +238,113 @@ fn uncertain_other_obligation_prevents_new_arm_but_preserves_cleanup_custody() {
         0
     );
 }
+
+/// Hold the journal's write lock from outside, as a slow or failing disk
+/// would: every transaction the worker starts now fails before COMMIT.
+#[cfg(unix)]
+fn blocked_journal(root: &std::path::Path) -> rusqlite::Connection {
+    let blocker = rusqlite::Connection::open(root.join("resource-custody/obligations.sqlite3"))
+        .expect("second connection");
+    blocker
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("write lock");
+    blocker
+}
+
+#[cfg(unix)]
+fn one_obligation(journal: &CustodyJournal, new: NewObligation) -> PrepareBatch {
+    PrepareBatch {
+        obligations: vec![new],
+        families: vec![FamilyRequest {
+            family: journal.new_family(),
+            roles: vec![(Role::Video, RoleTarget::New(0))],
+        }],
+        trial: false,
+    }
+}
+
+/// A storage error before COMMIT stored nothing. It used to be recorded as an
+/// uncertain commit, which refused every later prepare until restart.
+#[cfg(unix)]
+#[tokio::test]
+async fn storage_error_before_commit_is_definite_and_later_prepares_continue() {
+    let root = tempfile::tempdir().expect("fixture");
+    let identity = owner();
+    let (journal, _) = CustodyJournal::open(options(
+        root.path(),
+        identity.clone(),
+        InstallationContext::FirstInstallation,
+    ))
+    .expect("open");
+    let blocker = blocked_journal(root.path());
+    let (failed, _failed_reservation) = new_obligation(identity.owner_id, vector(1));
+    let failed_id = Uuid::new_v4();
+    let error = journal
+        .prepare(failed_id, one_obligation(&journal, failed), deadline())
+        .expect("queue")
+        .wait()
+        .await
+        .expect_err("the journal cannot be written");
+    assert_eq!(error.kind, ErrorKind::Storage);
+    blocker.execute_batch("ROLLBACK").expect("storage recovers");
+    drop(blocker);
+
+    let (next, _next_reservation) = new_obligation(identity.owner_id, vector(1));
+    let next = journal
+        .prepare(Uuid::new_v4(), one_obligation(&journal, next), deadline())
+        .expect("queue")
+        .wait()
+        .await;
+    assert!(
+        next.is_ok(),
+        "one failed prepare must not refuse the next: {next:?}"
+    );
+    assert_eq!(error.certainty, CommitCertainty::RolledBack);
+    journal
+        .acknowledge(failed_id)
+        .expect("nothing is left to resolve");
+    journal.drain().expect("drain");
+}
+
+/// Resubmitting an uncertain prepare reads whether it is stored. Once absence
+/// is read, a refusal is definite; while it cannot be read, it stays uncertain.
+#[cfg(unix)]
+#[test]
+fn only_a_reread_of_absence_ends_an_uncertain_commit() {
+    let root = tempfile::tempdir().expect("fixture");
+    let identity = owner();
+    let mut storage = storage::Storage::open(&options(
+        root.path(),
+        identity.clone(),
+        InstallationContext::FirstInstallation,
+    ))
+    .expect("storage");
+    transaction::register_owner(&mut storage.connection, &identity).expect("owner");
+    let mut unknown = CustodyError::new(ErrorKind::Storage, "fixture uncertain result");
+    unknown.certainty = CommitCertainty::Unknown;
+    let id = Uuid::new_v4();
+    let owned = Arc::new(Mutex::new(OwnedOperation {
+        operation: QueuedOperation {
+            id,
+            deadline: deadline(),
+            command: empty_command(),
+        },
+        result: Some(Err(unknown)),
+        queued: true,
+    }));
+    let book = Arc::new(Mutex::new(Book {
+        operations: BTreeMap::from([(id, owned.clone())]),
+    }));
+
+    let blocker = blocked_journal(root.path());
+    let error = run(&mut storage, identity.owner_id, &book, &owned)
+        .expect_err("the journal cannot be read for this operation");
+    assert_eq!(error.kind, ErrorKind::Storage);
+    assert_eq!(error.certainty, CommitCertainty::Unknown);
+    blocker.execute_batch("ROLLBACK").expect("storage recovers");
+
+    let error = run(&mut storage, identity.owner_id, &book, &owned)
+        .expect_err("an empty prepare is refused");
+    assert_ne!(error.kind, ErrorKind::Storage);
+    assert_eq!(error.certainty, CommitCertainty::RolledBack);
+}

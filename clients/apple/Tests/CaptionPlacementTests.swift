@@ -57,7 +57,7 @@ final class CaptionPlacementTests: XCTestCase {
         let safeArea = CGRect(x: 30, y: 0, width: 350, height: 360)
         let video = CGRect(x: 0, y: 40, width: 400, height: 270)
         func place(_ text: String, _ category: UIContentSizeCategory) {
-            CaptionPlacement.layout(node, text: text, video: video, safeArea: safeArea,
+            CaptionPlacement.layout(node, text: text, video: video, raster: video, safeArea: safeArea,
                                     traits: UITraitCollection(preferredContentSizeCategory: category), displayScale: 2)
         }
         place("Small", .large)
@@ -67,15 +67,12 @@ final class CaptionPlacementTests: XCTestCase {
         place(String(repeating: "Wrapped words ", count: 6), .large)
         XCTAssertGreaterThan(node.frame.height, single * 2)
         XCTAssertTrue(video.contains(node.frame))
-        // tvOS 26 can fit two lines in the 50-point bar even at this
-        // category. Force overflow without assuming a particular scale.
+        // Larger Text grows a caption only to its share of the picture, and
+        // this one still overflows the 50-point bar.
+        place("Standard\nCaptions\nHere", .large)
+        let standard = node.frame.height
         place("Large\nCaptions\nHere", .accessibilityExtraExtraLarge)
-        let preferred = UIFontMetrics(forTextStyle: .body).scaledFont(
-            for: .boldSystemFont(ofSize: 18),
-            compatibleWith: UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraLarge))
-        let label = node.string as? NSAttributedString
-        let font = label?.attribute(.font, at: 0, effectiveRange: nil) as? UIFont
-        XCTAssertEqual(font?.pointSize, preferred.pointSize)
+        XCTAssertLessThanOrEqual(node.frame.height, max(standard, video.height / 4))
         XCTAssertGreaterThan(node.frame.height, safeArea.maxY - video.maxY)
         XCTAssertTrue(video.contains(node.frame))
         XCTAssertTrue(safeArea.contains(node.frame))
@@ -85,7 +82,7 @@ final class CaptionPlacementTests: XCTestCase {
         let node = CATextLayer()
         let screen = CGRect(x: 0, y: 0, width: 1280, height: 720)
         for rect in [screen, CGRect.zero, .null] {
-            CaptionPlacement.layout(node, text: "Even in darkness", video: rect, safeArea: screen,
+            CaptionPlacement.layout(node, text: "Even in darkness", video: rect, raster: rect, safeArea: screen,
                                     traits: UITraitCollection(preferredContentSizeCategory: .large), displayScale: 2)
             if rect == screen {
                 XCTAssertTrue(screen.contains(node.frame))
@@ -318,40 +315,100 @@ extension CaptionPlacementTests {
 }
 
 extension CaptionPlacementTests {
-    func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {
-        let safe = CGRect(x: 20, y: 10, width: 640, height: 230)
-        let traits = UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge)
-        #if os(tvOS)
-        // Force overflow even at the smaller tvOS 26 preferred size.
-        let text = String(repeating: "The first line must remain visible. ", count: 12) + "\n" +
-                   String(repeating: "Keep the entire second line in view. ", count: 12)
-        #else
-        let text = "A long sentence needs to wrap without losing the end of the first line.\n" +
-                   "Every word of the second line must stay visible on a short screen."
-        #endif
+    private func placed(_ text: String, video: CGRect, raster: CGRect? = nil, safe: CGRect,
+                        _ category: UIContentSizeCategory) throws -> (font: CGFloat, frame: CGRect) {
         let node = CATextLayer()
         node.isWrapped = true
-        func layout(_ value: String, _ rect: CGRect) throws -> UIFont {
-            CaptionPlacement.layout(node, text: value, video: rect, safeArea: safe, traits: traits, displayScale: 2)
-            let label = try XCTUnwrap(node.string as? NSAttributedString)
-            XCTAssertEqual(label.string, value)
-            let bounds = label.boundingRect(with: CGSize(width: node.bounds.width, height: .greatestFiniteMagnitude),
-                                            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
-            XCTAssertTrue(safe.contains(node.frame))
-            XCTAssertLessThanOrEqual(ceil(bounds.height), node.bounds.height)
-            return try XCTUnwrap(label.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        CaptionPlacement.layout(node, text: text, video: video, raster: raster ?? video, safeArea: safe,
+                                traits: UITraitCollection(preferredContentSizeCategory: category), displayScale: 2)
+        let label = try XCTUnwrap(node.string as? NSAttributedString)
+        XCTAssertEqual(label.string, text)
+        let bounds = label.boundingRect(with: CGSize(width: node.bounds.width, height: .greatestFiniteMagnitude),
+                                        options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+        XCTAssertTrue(safe.contains(node.frame))
+        XCTAssertLessThanOrEqual(ceil(bounds.height), node.bounds.height)
+        let font = try XCTUnwrap(label.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+        return (font.pointSize, node.frame)
+    }
+
+    /// An iPhone Air on its side with a 16:9 picture. At this text size the
+    /// sentence used to cover half of the picture.
+    func testLargerTextNeverCoversMoreThanAQuarterOfThePicture() throws {
+        let safe = CGRect(x: 68, y: 0, width: 776, height: 399)
+        let video = CGRect(x: 83, y: 0, width: 746, height: 420)
+        let text = "It is very dark now, yet the words must remain comfortable and easy to read."
+        let standard = try placed(text, video: video, safe: safe, .large)
+        for category in [UIContentSizeCategory.accessibilityLarge, .accessibilityExtraExtraExtraLarge] {
+            for cue in [text, "Hello"] {
+                let large = try placed(cue, video: video, safe: safe, category)
+                XCTAssertLessThanOrEqual(large.frame.height, video.height / 4)
+                XCTAssertGreaterThanOrEqual(large.font, standard.font)
+                #if os(iOS)
+                XCTAssertGreaterThan(large.font, standard.font)
+                #endif
+            }
         }
-        let fitted = try layout(text, safe)
-        XCTAssertEqual(node.bounds.width, safe.width)
-        let video = safe.insetBy(dx: 0, dy: 20)
-        let withBar = try layout(text, video)
-        XCTAssertEqual(fitted.pointSize, withBar.pointSize)
-        let short = try layout("Hello", video)
+        // A size that already fits its share is used as chosen.
         let preferred = UIFontMetrics(forTextStyle: .body).scaledFont(
-            for: .boldSystemFont(ofSize: 20), compatibleWith: traits)
-        XCTAssertLessThan(fitted.pointSize, preferred.pointSize)
-        XCTAssertEqual(short.pointSize, preferred.pointSize)
-        XCTAssertLessThan(node.frame.minY, video.maxY)
+            for: .boldSystemFont(ofSize: video.width / 32),
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: .accessibilityLarge))
+        XCTAssertEqual(try placed("Hello", video: video, safe: safe, .accessibilityLarge).font, preferred.pointSize)
+    }
+
+    func testLargerTextUsesTheRealPictureHeightAndTheRoomBelowIt() throws {
+        let text = "It is very dark now, yet the words must remain comfortable and easy to read."
+        // A 2.39:1 film: a quarter of the film, not of a 16:9 frame.
+        let landscape = CGRect(x: 68, y: 0, width: 776, height: 399)
+        let scope = CGRect(x: 83, y: 54, width: 746, height: 312)
+        XCTAssertLessThanOrEqual(try placed(text, video: scope, safe: landscape, .accessibilityLarge).frame.height,
+                                 scope.height / 4)
+        // Upright, the black space below the picture has room for the chosen size.
+        let portrait = CGRect(x: 0, y: 60, width: 390, height: 750)
+        let video = CGRect(x: 0, y: 312, width: 390, height: 219)
+        let below = try placed(text, video: video, safe: portrait, .accessibilityLarge)
+        let preferred = UIFontMetrics(forTextStyle: .body).scaledFont(
+            for: .boldSystemFont(ofSize: 18),
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: .accessibilityLarge))
+        XCTAssertEqual(below.font, preferred.pointSize)
+        XCTAssertGreaterThanOrEqual(below.frame.minY, video.maxY)
+    }
+
+    /// Scheduled Level 5 runs only move a caption, so bars must not resize it.
+    func testLargerTextKeepsItsSizeWhenBarsChange() throws {
+        let screen = CGRect(x: 0, y: 0, width: 746, height: 420)
+        let text = "A long sentence needs to wrap, and it must not change size with the bars."
+        let full = try placed(text, video: screen, safe: screen, .accessibilityLarge)
+        for bar in [20.0, 54, 80] {
+            let barred = try placed(text, video: screen.insetBy(dx: 0, dy: bar), raster: screen, safe: screen, .accessibilityLarge)
+            XCTAssertEqual(barred.font, full.font)
+            XCTAssertEqual(barred.frame.size, full.frame.size)
+        }
+    }
+
+    /// Two long lines pass their share even at the standard size, which is
+    /// then the least they get, and a bar never shrinks them.
+    func testAccessibilityCaptionFitsWholeLabelOnShortScreenAndNeverShrinksForBar() throws {
+        let safe = CGRect(x: 20, y: 10, width: 640, height: 230)
+        let text = "A long sentence needs to wrap without losing the end of the first line.\n" +
+                   "Every word of the second line must stay visible on a short screen."
+        let standard = try placed(text, video: safe, safe: safe, .large)
+        XCTAssertGreaterThan(standard.frame.height, safe.height / 4)
+        let large = try placed(text, video: safe, safe: safe, .accessibilityExtraExtraExtraLarge)
+        XCTAssertGreaterThanOrEqual(large.font, standard.font)
+        XCTAssertLessThanOrEqual(large.frame.height, standard.frame.height)
+        let withBar = try placed(text, video: safe.insetBy(dx: 0, dy: 20), raster: safe, safe: safe, .accessibilityExtraExtraExtraLarge)
+        XCTAssertEqual(withBar.font, large.font)
+    }
+
+    /// Text too long for the screen even at the standard size.
+    func testOverlongCaptionUsesTheFullSafeWidthAndShrinksToFit() throws {
+        let safe = CGRect(x: 20, y: 10, width: 640, height: 230)
+        let text = String(repeating: "The whole label must stay visible. ", count: 24)
+        for category in [UIContentSizeCategory.large, .accessibilityExtraExtraExtraLarge] {
+            let long = try placed(text, video: safe, safe: safe, category)
+            XCTAssertEqual(long.frame.width, safe.width)
+            XCTAssertLessThan(long.font, 20)
+        }
     }
 }
 
@@ -424,7 +481,7 @@ extension CaptionPlacementTests {
     private func expectedPosition(_ text: String, bottom: CGFloat, in surface: PlayerSurfaceView) -> CGPoint {
         let node = CATextLayer()
         CaptionPlacement.layout(node, text: text, video: CaptionInsets(top: 0, bottom: bottom).picture(in: surface.bounds),
-                                safeArea: surface.bounds, traits: surface.traitCollection, displayScale: 2)
+                                raster: surface.bounds, safeArea: surface.bounds, traits: surface.traitCollection, displayScale: 2)
         return node.position
     }
 
