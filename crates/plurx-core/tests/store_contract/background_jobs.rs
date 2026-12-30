@@ -1421,6 +1421,7 @@ async fn an_admin_retry_is_derived_for_its_target_and_never_strands() {
 /// missing from a known one.
 #[tokio::test]
 async fn dead_analysis_failures_leave_needs_attention_everywhere() {
+    use plurx_core::store::analysis_coordination::AnalysisCoordinationSource;
     use plurx_core::store::{
         AnalysisHistoryFilter, AnalysisHistoryQuery, LiveAnalysisEngines, NewAnalysisRequest,
     };
@@ -1450,6 +1451,17 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             target_node_id: target.into(),
             not_before_ms: 0,
             created_at_ms: 0,
+        };
+        // A copy coordinator names no engine, and only its role can claim it.
+        let copy = AnalysisCoordinationSource {
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            origin_node_id: "node-removed".into(),
+            object_version: "object-version-1".into(),
+            video_identity: "0123456789abcdef".into(),
+            contract_version: 1,
+            requested_generation: "generation-fenced-copy".into(),
         };
         let live_codes = [
             "pipeline_superseded",
@@ -1482,9 +1494,12 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             // Its target moved on, but node-b runs that digest and may claim it.
             (request("elsewhere", "node-a", "node-b-engine"), REAL),
             (request("fenced", "node-removed", "live-engine"), REAL),
-            // A copy coordinator names no engine; its removed target ends it too.
+            // Its removed target ends a copy coordinator too.
             (
-                request("fenced-copy", "node-removed", "coordination-contract:1"),
+                NewAnalysisRequest {
+                    video_identity: copy.video_marker(),
+                    ..request("fenced-copy", "node-removed", &copy.pipeline_marker())
+                },
                 REAL,
             ),
             (
@@ -1508,7 +1523,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                 ..row.clone()
             };
             let id = row.request_id.as_str();
-            store
+            let queued = store
                 .enqueue_analysis_request(&row)
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: enqueue {id}: {error}"));
@@ -1517,11 +1532,27 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             } else {
                 row.target_node_id.as_str()
             };
-            let claimed = store
-                .claim_analysis_request(node, now + 1, now + 500)
-                .await
-                .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
-                .unwrap_or_else(|| panic!("{backend}: {id} is claimable"));
+            let claimed = if id == "fenced-copy" {
+                store
+                    .establish_analysis_coordination(id, copy.clone(), now)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: establish {id}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {id} has a role"));
+                store
+                    .claim_analysis_coordination(
+                        id,
+                        copy.clone(),
+                        node,
+                        queued.fence,
+                        now + 1,
+                        now + 500,
+                    )
+                    .await
+            } else {
+                store.claim_analysis_request(node, now + 1, now + 500).await
+            }
+            .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
+            .unwrap_or_else(|| panic!("{backend}: {id} is claimable"));
             assert_eq!(claimed.request_id, id, "{backend}");
             assert!(
                 store

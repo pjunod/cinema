@@ -309,6 +309,24 @@ succeeds the failure leaves Needs attention; if it fails, it is the one
 failure that is counted. A newer one that was cancelled ran nothing and is
 passed over, so it does not bring back a failure an earlier one fixed.
 
+### Work that waits for a removed server
+
+Once a server's removal is final, the voters' settle pass ends the queued work
+that waited for it. A removal that is refused and rolled back touches nothing:
+the pass reads the membership record, not the fence written when a removal
+begins.
+
+- A job that only that server could use (its prepared audio or video output, a
+  copy of an artifact to it, a speech model on it) is cancelled with
+  `node_removed`. A server that needs the same thing asks for its own.
+- A job an administrator had only pinned there loses the pin and runs on any
+  server.
+- An offline download's placement is not a pin. Removal resolves it with the
+  download itself ([OPERATIONS.md](../OPERATIONS.md)).
+
+A failed index or copy request that named the server is no longer counted,
+because running it again could not help.
+
 ### A title scan handed back as a continuation
 
 A node's stale-FEL pass gives each stale title a `Requalify` turn, which
