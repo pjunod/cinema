@@ -29224,11 +29224,17 @@ async fn home_places_each_library_as_a_row_a_shortcut_or_nothing() {
     let (status, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK, "{home}");
     let keys = layout_keys(&home);
-    let at = keys.iter().position(|k| *k == library).expect("library row");
+    let at = keys
+        .iter()
+        .position(|k| *k == library)
+        .expect("library row");
     assert_eq!(keys[at - 1], "libraries", "{home}");
     assert_eq!(home["layout"][at]["kind"], "library", "{home}");
     assert_eq!(home["layout"][at]["library_id"], seed.lib, "{home}");
-    assert!(!keys.contains(&"shortcuts".to_owned()), "an empty row: {home}");
+    assert!(
+        !keys.contains(&"shortcuts".to_owned()),
+        "an empty row: {home}"
+    );
     assert_eq!(home["shortcuts"], json!([]), "{home}");
 
     // A shortcut: the library leaves the rows and becomes a tile, beside a
@@ -29311,11 +29317,7 @@ async fn home_places_each_library_as_a_row_a_shortcut_or_nothing() {
     }
 
     // The household default places libraries the same way.
-    let (status, _) = call(
-        &app,
-        delete("/api/v1/home/layout", Some(&admin)),
-    )
-    .await;
+    let (status, _) = call(&app, delete("/api/v1/home/layout", Some(&admin))).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (status, _) = call(
         &app,

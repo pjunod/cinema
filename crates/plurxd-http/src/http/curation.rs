@@ -1287,11 +1287,7 @@ impl ScopeIds {
         Self {
             rows: rows.iter().map(|r| r.id).collect(),
             local: libraries.local.iter().map(|l| l.id).collect(),
-            shared: libraries
-                .shared
-                .iter()
-                .map(|s| s.library.clone())
-                .collect(),
+            shared: libraries.shared.iter().map(|s| s.library.clone()).collect(),
         }
     }
 
@@ -1532,10 +1528,7 @@ async fn validated(
         let private = entries
             .chain(layout.shortcuts.iter().map(String::as_str))
             .filter_map(parse_row_key)
-            .any(|id| {
-                rows.iter()
-                    .any(|r| r.id == id && r.owner_user_id.is_some())
-            });
+            .any(|id| rows.iter().any(|r| r.id == id && r.owner_user_id.is_some()));
         if private {
             return Err(bad(
                 "The household default can only place household rows.".into()

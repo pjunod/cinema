@@ -738,10 +738,7 @@ mod tests {
             shared: &[],
         };
         let shown = HomeLayout {
-            entries: vec![
-                entry("libraries", false),
-                entry("continue_watching", false),
-            ],
+            entries: vec![entry("libraries", false), entry("continue_watching", false)],
             shortcuts: Vec::new(),
         }
         .resolve(scope);
@@ -830,7 +827,10 @@ mod tests {
             "a library that is a shortcut is not also a row"
         );
         assert!(
-            resolved.entries.iter().any(|e| e.key == "row:5" && !e.hidden),
+            resolved
+                .entries
+                .iter()
+                .any(|e| e.key == "row:5" && !e.hidden),
             "a row may be on Home and a shortcut at once"
         );
     }

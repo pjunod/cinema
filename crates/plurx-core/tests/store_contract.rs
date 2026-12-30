@@ -40894,6 +40894,7 @@ async fn curation_contract_runs_through_dyn_store() {
                     hidden: true,
                 },
             ],
+            shortcuts: vec!["dest:live_tv".into()],
         };
         store
             .put_home_layout(owner.id, Some(&layout), 303)
