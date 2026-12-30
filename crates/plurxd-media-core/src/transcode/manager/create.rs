@@ -586,10 +586,15 @@ impl TranscodeManager {
                     return;
                 }
             };
-            if let Err(error) = crate::hevc_census::probe_json_for_copy(store.as_ref(), &file).await
-            {
-                tracing::warn!(target: "plurxd::transcode", file_id = file.id, %error, "recording the HEVC census after a rolling start");
-                return;
+            match crate::hevc_census::record_in_background(store.as_ref(), &file).await {
+                Ok(true) => {}
+                // Without a record the demand would name the wrong recipe; the
+                // next start measures again.
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::transcode", file_id = file.id, %error, "recording the HEVC census after a rolling start");
+                    return;
+                }
             }
             let (Some(settings), Some(identity)) = (settings, identity) else {
                 return;

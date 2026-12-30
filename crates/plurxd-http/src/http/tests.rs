@@ -23887,6 +23887,10 @@ async fn a_first_hevc_play_starts_before_its_census_and_records_it_after() {
     let (status, body) = start_recovery_copy(&app, &admin, s.file, "pb-first-hevc").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["vod"], false, "{body}");
+    assert!(
+        recorded().await.is_none(),
+        "the create must not wait for a census"
+    );
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let census = loop {
@@ -23903,6 +23907,68 @@ async fn a_first_hevc_play_starts_before_its_census_and_records_it_after() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
     assert_eq!(census.verdict, hevc_census::Verdict::Constant);
+
+    // The fixture's keyframes are bare, so sets in the first segment are the
+    // ones an unmeasured copy writes as for a title that varies.
+    let read = |url: String| {
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let response = app
+                .oneshot(get(&url, Some(&admin)))
+                .await
+                .expect("media response");
+            assert_eq!(response.status(), StatusCode::OK, "{url}");
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("media body")
+        }
+    };
+    let playlist_url = body["playlist_url"].as_str().expect("playlist url");
+    let base = playlist_url
+        .split('?')
+        .next()
+        .and_then(|path| path.rsplit_once('/'))
+        .expect("playlist path")
+        .0;
+    let resolve = |uri: &str| {
+        if uri.starts_with('/') {
+            uri.to_owned()
+        } else {
+            format!("{base}/{uri}")
+        }
+    };
+    let playlist = String::from_utf8(read(playlist_url.to_owned()).await.to_vec()).expect("utf-8");
+    let init_uri = playlist
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_else(|| panic!("no init segment in {playlist}"));
+    let segment_uri = playlist
+        .lines()
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or_else(|| panic!("no segment in {playlist}"));
+    let mut reader = plurx_core::fmp4::FragmentReader::new();
+    reader.push(&read(resolve(init_uri)).await);
+    reader.push(&read(resolve(segment_uri)).await);
+    let mut init = None;
+    let mut first = None;
+    while let Some(unit) = reader.next_unit().expect("served fragments parse") {
+        match unit {
+            plurx_core::fmp4::Unit::Init(read) => init = Some(read),
+            plurx_core::fmp4::Unit::Fragment(read) => {
+                first = Some(read);
+                break;
+            }
+            plurx_core::fmp4::Unit::Trailer => break,
+        }
+    }
+    assert!(
+        plurx_core::fmp4::carries_in_band_parameter_sets(
+            &init.expect("init"),
+            &first.expect("first fragment")
+        ),
+        "an unmeasured copy writes its sets into a bare keyframe"
+    );
 
     state
         .transcode

@@ -78,8 +78,12 @@ that holds no index for it, goes ahead without one:
   its record.
 - Once that session's first playlist is out, it measures the revision and then
   files the index demand with the measured recipe
-  (`measure_after_first_publication`). A session that never publishes
-  measures nothing; the next start does.
+  (`measure_after_first_publication`). The samples run one at a time as
+  background work, because the viewer's copy is reading the same file. A
+  session that never publishes, or a run that leaves no record, files no
+  demand; the next start measures.
+- A prepared FEL opening is compared byte for byte with the rolling copy, so
+  its preparation measures first and writes sets by the same rule.
 
 A start still waits when nothing can take over from it: a VOD-only request,
 live recovery switched off, a restored split layout. It also waits when this
