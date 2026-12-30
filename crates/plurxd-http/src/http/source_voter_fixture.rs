@@ -56,6 +56,10 @@ pub(crate) fn finish_boot(
     label: &str,
 ) -> SelectedStore {
     let Ok(case) = std::env::var(CHILD_CASE) else {
+        #[cfg(windows)]
+        if result.is_err() {
+            report_sharing_conflicts(config.storage.data_dir.as_path());
+        }
         return result.expect(label);
     };
     let root = std::env::temp_dir();
@@ -126,6 +130,17 @@ fn bind_collision(config: &Config, error: &StoreError) -> bool {
 #[cfg(windows)]
 fn report_sharing_conflicts(directory: &Path) {
     use std::os::windows::fs::OpenOptionsExt;
+    if let Err(error) = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS opens a directory.
+        .open(directory)
+    {
+        eprintln!(
+            "Post-failure exclusive read: directory {:?}",
+            error.raw_os_error()
+        );
+    }
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
