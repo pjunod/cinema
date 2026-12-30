@@ -329,9 +329,11 @@ metadata there, like the title aggregate).
   damage (owner, 2026-12-30). A window the renderer cannot decode (exit 1)
   may hold the lost base picture itself, so the next position is rendered
   too, and if its layers do not match the title is refused; otherwise the
-  attempt failed and is retried. Eight samples do not see every fault:
-  damage after the last sample, or that heals between two, is still met
-  only in playback. Each window is rendered by the
+  attempt failed and is retried. Eight samples do not see every fault.
+  Damage that no sample touches (after the last one, or healed between two)
+  is still met only in playback. A sample that holds a lost picture whose
+  layers match again by the next position is never admitted, but it is
+  measured again on every turn. Each window is rendered by the
   deployed helper (the streaming protocol: source fd 3, evidence fd 4, NUT
   fd 5) three ways: `fel` 16-bit R'G'B' (the reference), `base-rpu` 16-bit
   R'G'B' (what the plain conversion shows), and `fel` 10-bit 4:2:0 piped

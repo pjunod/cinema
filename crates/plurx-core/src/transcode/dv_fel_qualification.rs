@@ -267,8 +267,9 @@ pub struct FelVerdict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derived_from: Option<String>,
     /// Set when the FEL renderer refused this title's Dolby Vision content
-    /// (its own refusal message): a stored refusal with no windows, so the
-    /// title is not rendered again until its reconstruction identity changes.
+    /// (its own refusal message, or a pairing refusal when a sample window's
+    /// layers do not match): a stored refusal with no windows, so the title is
+    /// not rendered again until its reconstruction identity changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }

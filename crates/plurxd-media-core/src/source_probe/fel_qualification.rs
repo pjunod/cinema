@@ -304,8 +304,9 @@ pub(crate) enum WindowError {
     /// The renderer refused this title's content: a fact about the source,
     /// the reconstruction and its recipe, not about this attempt.
     Refused(&'static str),
-    /// The window's base and enhancement layers do not match: a fact about
-    /// the source.
+    /// The window's base and enhancement layers do not match. The renderer
+    /// can refuse one start in a title whose whole-title pass paired; playback
+    /// starts its windows the same way, so it would break there too.
     Unpaired,
     /// The renderer itself gave up on the window. Usually this attempt's
     /// trouble, but a window that holds a lost base picture ends the same way.
@@ -473,12 +474,16 @@ where
                     return Ok(measurement);
                 }
                 Err(WindowError::Renderer(error)) => {
-                    // The layers stay apart after a lost base picture, so the
-                    // next position tells that from a failed attempt.
+                    // The layers usually stay apart after a lost base picture,
+                    // so the next position tells that from a failed attempt.
                     let next = slots.iter().flatten().copied().find(|next| *next > at_ms);
                     if let Some(next) = next {
-                        if matches!(window(next).await, Err(WindowError::Unpaired)) {
-                            measurement.refused = Some(unpaired_at(next));
+                        measurement.refused = match window(next).await {
+                            Err(WindowError::Unpaired) => Some(unpaired_at(next)),
+                            Err(WindowError::Refused(reason)) => Some(reason.to_owned()),
+                            _ => None,
+                        };
+                        if measurement.refused.is_some() {
                             return Ok(measurement);
                         }
                     }
@@ -1820,7 +1825,10 @@ mod tests {
 
     #[test]
     fn the_renderers_exit_says_what_a_failed_window_means() {
-        let error = |status, log| window_error(status, log, "failure".into());
+        type Status = std::io::Result<std::process::ExitStatus>;
+        fn error(status: Option<&Status>, log: &str) -> WindowError {
+            window_error(status, log, "failure".into())
+        }
         assert!(matches!(error(Some(&exited(4)), ""), WindowError::Unpaired));
         assert!(matches!(
             error(Some(&exited(1)), "Probe failed: fresh P7 FEL profile\n"),
@@ -1914,6 +1922,17 @@ mod tests {
             assert_eq!(asked.last(), Some(&asked_to));
             assert!(refused(measured).is_some());
         }
+
+        // So does a content refusal there.
+        let (_, measured) = sampled(|at_ms| {
+            if at_ms == 1_000 {
+                undecodable()
+            } else {
+                Err(WindowError::Refused("fresh P7 FEL profile"))
+            }
+        })
+        .await;
+        assert_eq!(refused(measured).as_deref(), Some("fresh P7 FEL profile"));
 
         // The next window is fine, so the first one was a failed attempt,
         // which is tried again. Other failures render nothing more.
@@ -3089,13 +3108,7 @@ mod tests {
         );
     }
 
-    async fn refusal_is_stored_and_not_measured_again(
-        measurer: for<'a> fn(
-            &'a Sample<'a>,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Measurement, String>> + Send + 'a>,
-        >,
-    ) -> q::FelVerdict {
+    async fn refusal_is_stored_and_not_measured_again(measurer: Measurer) -> q::FelVerdict {
         let dir = crate::test_tempdir().expect("scratch");
         let (state, file, document) = qualification_fixture(dir.path()).await;
         let admission = Arc::new(
