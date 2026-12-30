@@ -153,6 +153,9 @@ mod playback_handoffs;
 mod reader_turns;
 #[path = "store_contract/remote.rs"]
 mod remote;
+#[cfg(feature = "hiqlite-contract-tests")]
+#[path = "store_contract/replica_checks.rs"]
+mod replica_checks;
 #[path = "store_contract/resource_settings.rs"]
 mod resource_settings;
 #[path = "store_contract/scan_request_v2.rs"]
@@ -1037,6 +1040,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "project_foreground_source",
     "release_foreground_source",
     "foreground_source_pressure",
+    "files_viewers_wait_for",
     "list_foreground_source_owners",
     "resolve_foreground_source",
     "reap_expired_source_leases",
@@ -16512,6 +16516,8 @@ const OUTSIDE_STORE_BOOTSTRAP: &[&str] = &[
     "cluster_operation_lease_intents",
     "cluster_operation_lease_releases",
     "cluster_operation_leases",
+    "cluster_replica_check_results",
+    "cluster_replica_checks",
     "cluster_cache_admin_lease_delete_intent_guard",
     "cluster_cache_admin_lease_heartbeat_expiry",
     "cluster_cache_admin_lease_insert_intent_guard",
@@ -24639,13 +24645,17 @@ fn contract_inventory_matches_every_store_method() {
     // charge and the slice of a play's copy index. Exercised by
     // reader_turns::an_index_build_does_not_pay_for_a_plays_index_on_every_backend and
     // reader_turns::a_plays_index_stops_after_its_slice_when_others_wait_on_every_backend.
+    // 727 -> 728: `files_viewers_wait_for` says which files' disks a viewer's
+    // work wants, so the subtitle promotion hash does not start beside it.
+    // Named in BACKGROUND_JOB_METHODS, covered on both backends by
+    // claim_local_verdict.rs.
     // No new trait or supertrait of `Store`.
-    // 727 -> 734: the Plex source connector's seven methods (account link,
+    // 728 -> 735: the Plex source connector's seven methods (account link,
     // import and server-epoch records), named and explained where each is
     // counted above. No new trait or supertrait of `Store`.
-    // 734 -> 735: scan_show_candidates resolves library-scoped provider matches and
+    // 735 -> 736: scan_show_candidates resolves library-scoped provider matches and
     // ambiguous titles in scan_identity_directory_contract on both backends.
-    assert_eq!(declared.len(), 735, "review the Store method count");
+    assert_eq!(declared.len(), 736, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

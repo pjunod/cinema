@@ -4956,6 +4956,16 @@ names the same node — otherwise two operators could concurrently prepare two
 different voters. The aggregator never proxies the mutation; it must be sent
 to the named node directly.
 
+`replica_check` is the latest comparison of the nodes' databases, absent
+before the first one: `{check_id, requested_at_ms, state, applied_index,
+compared_nodes[], missing_nodes[], mismatches[], undecided_tables[]}`. `state`
+is `running`, `complete` or `incomplete`. Each mismatch is `{node_id,
+check_id, tables[{table, rows, expected_rows}]}`; an older `check_id` means the
+node has not answered since; equal counts mean different content.
+Findings also appear as the warnings `replica_rows_differ`,
+`replica_rows_undecided` and `replica_check_incomplete`, never as blockers.
+The answer comes from this node's last look, up to 5 minutes old.
+
 **How to read it.** Start at `verdict`. `safe_to_restart_one: true` with a
 candidate and no blockers is the healthy shape; a `mixed_builds` warning
 beside it is expected during a rollout. Then read `nodes[]`: healthy is

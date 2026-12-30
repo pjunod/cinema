@@ -628,6 +628,9 @@ fun PlayerScreen(
     val playbackIntent = remember(itemId, fileId) {
         PlaybackIntent(initialQuality = vm.preferences.value.playbackQuality)
     }
+    // The player a quality change builds must not try again the sound output
+    // that just failed to start for this presentation.
+    val tunnelingRefusals = remember(itemId, fileId) { TunnelingRefusals() }
 
     tv.plurx.app.ui.ImmersiveSystemBars()
 
@@ -713,6 +716,7 @@ fun PlayerScreen(
                 startReason = startReason,
                 attemptOpenedAtMs = attemptOpenedAtMs,
                 playbackIntent = playbackIntent,
+                tunnelingRefusals = tunnelingRefusals,
                 presentationTarget = presentationTarget,
                 audioOffsetMs = playbackAudioOffset,
                 onAudioOffsetChanged = { playbackAudioOffset = it },
@@ -887,6 +891,7 @@ private fun PlayerContent(
     startReason: String,
     attemptOpenedAtMs: Long,
     playbackIntent: PlaybackIntent,
+    tunnelingRefusals: TunnelingRefusals,
     presentationTarget: PresentationTarget?,
     audioOffsetMs: Long,
     onAudioOffsetChanged: (Long) -> Unit,
@@ -928,7 +933,7 @@ private fun PlayerContent(
         playbackIntent.adoptQuality(plan.requestedQuality)
         Controller(
             context,
-            buildPlayer(context, vm, plan.isAudioOnly),
+            buildPlayer(context, vm, plan.isAudioOnly, tunnelingRefusals),
             plan,
             plan.legacyCaps,
             plan.decisionCaps,

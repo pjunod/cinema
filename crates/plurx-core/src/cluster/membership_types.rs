@@ -346,7 +346,7 @@ impl MembershipError {
             Self::PeerAuthenticationAdmission(PeerAuthAdmissionRefusal::ReplayCapacity) => {
                 "cluster_peer_auth_replay_capacity"
             }
-            Self::ClockUnbounded(_) => "cluster_clock_unbounded",
+            Self::ClockUnbounded(_) => super::clock::CLOCK_REFUSAL_CODE,
             Self::Unavailable => "membership_unavailable",
             Self::InvalidToken => "join_token_invalid",
             Self::ExpiredToken => "join_token_expired",

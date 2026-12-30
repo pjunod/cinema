@@ -274,6 +274,22 @@ Ordered by measured cost.
    removed, four were queued and one was pending. All ten files had current
    sources and completed probes. The nine incomplete titles still need a fresh
    index result before we can judge the read limit.
+
+   On 30 December we matched the same ten files against the individual
+   fragment requests on the serving build. Six already had work in the
+   queue. Two of those six showed a cancellation because a removed node's
+   result was newer than another node's live request. Preparation now shows
+   a running request first, then a waiting one, then the latest outcome for
+   the component. A verified index for every required route still wins, and
+   so does a refusal the serving node recorded itself. A request handed to a
+   build job reads as waiting until that build settles, even while the build
+   runs.
+
+   The three files without a live build each got a normal index request
+   through the file analysis endpoint. One published and the other two
+   joined the build queue. The two-hour-old job labelled playback had a
+   cancelled viewer and a background reader still waiting. Count pending
+   viewers from the job's waiters when measuring admission.
 3. **Titles shown as indexed can have used the rolling writer.** The initial
    reading had 14 HDR titles alternating between indexed and rolling starts.
    In the December 17 reading, 59 of 64 rolling starts recorded

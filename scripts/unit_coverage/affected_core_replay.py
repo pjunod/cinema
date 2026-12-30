@@ -299,9 +299,12 @@ def choose_names(default, augmented):
     return selected, added
 
 
-def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *, narrow=None):
+def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *, narrow=None,
+                      default_elsewhere=False):
     campaign, expanded = Path(campaign), Path(expanded)
-    if (campaign / 'test-exit-status.txt').read_text().strip() != '0':
+    # The affected subset is sound only beside a full default pass. When other
+    # jobs run the default suite, this one runs the whole augmented core instead.
+    if not default_elsewhere and (campaign / 'test-exit-status.txt').read_text().strip() != '0':
         raise ValueError('affected replay requires the full default suite to have passed')
     default_receipt = json.loads((campaign / 'objects-default/objects.json').read_text())
     augmented_receipt = json.loads((expanded / 'objects/objects.json').read_text())
@@ -338,14 +341,17 @@ def prepare_selection(campaign, expanded, metadata, env, reviewed_scope=None, *,
         from source_scope import compare_scope
         source_scope = compare_scope(metadata['workspace_root'], reviewed_scope)
         full_replay = not source_scope['matches']
-        if full_replay:
-            selected = augmented
+    if default_elsewhere:
+        full_replay = True
+    if full_replay:
+        selected = augmented
     if not selected - augmented_ignored:
         raise ValueError('affected replay selected no runnable core tests')
     record = {
         'schema': 1,
         'source_sha256': default_receipt['source_sha256'],
-        'scope': ('full augmented core run because reviewed source inputs changed' if full_replay
+        'scope': ('full augmented core run because other jobs run the default suite' if default_elsewhere
+                  else 'full augmented core run because reviewed source inputs changed' if full_replay
                   else 'affected augmented core replay after full passing default; not a full augmented core run'),
         'execution': 'full' if full_replay else 'affected',
         'prefixes': [] if full_replay else list(PREFIXES), 'feature_delta': feature_delta,
