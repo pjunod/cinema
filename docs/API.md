@@ -5505,8 +5505,10 @@ removes.
 `ready` confirms local host
 configuration; peer access and two-home reachability still need pairing.
 Managed host reconciliation may CAS-update this node's observed address and
-certificate in the endpoint manifest. Other hosts, custom ports and an existing
-four-host selection are preserved. This never creates or approves an invitation.
+certificate in the endpoint manifest. Other hosts and custom ports are
+preserved. The list has no fixed length; `PUT /api/v1/sharing/endpoints` answers
+`409 sharing_cluster_outdated` for more than four while a server in the cluster
+runs a release that reads only four. This never creates or approves an invitation.
 Configuration does not prove reachability. See
 [Cinema address setup](OPERATIONS.md#sharing-cinema-addresses--set-up-before-creating-invitations)
 for the private Serve port and trusted pin source.
