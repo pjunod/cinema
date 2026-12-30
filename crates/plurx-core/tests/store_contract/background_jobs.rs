@@ -1031,13 +1031,13 @@ async fn the_last_fragment_copy_is_kept_while_another_node_is_owed_it() {
             .await
             .expect("publish");
         assert!(matches!(published, JobPublishOutcome::Published { .. }));
-        let release = |node: &'static str, now_ms: i64| {
-            let (store, key) = (store.clone(), cache_key.clone());
+        let owed = |node: &'static str, now_ms: i64| {
+            let store = store.clone();
             async move {
                 store
-                    .release_cluster_fragment_index_location(&key, node, now_ms)
+                    .owed_cluster_fragment_index_copies(node, now_ms)
                     .await
-                    .expect("release")
+                    .expect("owed copies")
             }
         };
         let holder = |node: &str| plurx_core::store::ClusterFragmentIndexLocation {
@@ -1047,32 +1047,26 @@ async fn the_last_fragment_copy_is_kept_while_another_node_is_owed_it() {
             verified_at_ms: 1_002,
             last_seen_at_ms: 1_002,
         };
-        let holders = || async {
-            let mut nodes = store
-                .cluster_fragment_index_locations(&cache_key)
-                .await
-                .expect("holders")
-                .into_iter()
-                .map(|location| location.node_id)
-                .collect::<Vec<_>>();
-            nodes.sort();
-            nodes
-        };
-
-        assert!(!release("node-a", 2_000).await, "{backend}: last owed copy");
-        assert_eq!(holders().await, ["node-a"], "{backend}");
-        assert!(release("node-c", 2_000).await, "{backend}: no row to keep");
-
+        let kept = [cache_key.clone()];
+        assert_eq!(owed("node-a", 2_000).await, kept, "{backend}: last copy");
+        assert!(owed("node-b", 2_000).await.is_empty(), "{backend}: no copy");
+        assert!(
+            owed("node-a", 5_001).await.is_empty(),
+            "{backend}: nobody waits past the deadline"
+        );
         store
             .put_cluster_fragment_index_location(&holder("node-c"))
             .await
             .expect("second holder");
-        assert!(release("node-a", 2_000).await, "{backend}: another holder");
-        assert!(!release("node-c", 2_000).await, "{backend}: now the last");
-        assert_eq!(holders().await, ["node-c"], "{backend}");
-
-        assert!(release("node-c", 5_001).await, "{backend}: no longer owed");
-        assert!(holders().await.is_empty(), "{backend}");
+        assert!(
+            owed("node-a", 2_000).await.is_empty(),
+            "{backend}: another node can supply it"
+        );
+        store
+            .forget_cluster_fragment_index_location(&cache_key, "node-a")
+            .await
+            .expect("evicted");
+        assert_eq!(owed("node-c", 2_000).await, kept, "{backend}: now the last");
     })
     .await;
 }

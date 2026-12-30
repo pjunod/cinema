@@ -4233,32 +4233,23 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             == 1)
     }
 
-    async fn release_cluster_fragment_index_location(
+    async fn owed_cluster_fragment_index_copies(
         &self,
-        cache_key: &str,
         node_id: &str,
         now_ms: i64,
-    ) -> Result<bool, StoreError> {
-        let released = self
-            .execute(
-                "release_cluster_fragment_index_location",
-                super::fragment_index_cluster::RELEASE_FRAGMENT_LOCATION,
-                params!(cache_key, node_id, now_ms),
-            )
-            .await?;
-        if released == 1 {
-            return Ok(true);
-        }
-        let held = self
+    ) -> Result<Vec<String>, StoreError> {
+        let since = now_ms.saturating_sub(super::fragment_index_cluster::FRAGMENT_DELIVERY_HOLD_MS);
+        Ok(self
             .client()
-            .query_consistent_map::<CacheKeyRow, _>(
-                "release_cluster_fragment_index_location",
-                "SELECT cache_key FROM cluster_fragment_index_locations
-                  WHERE cache_key = $1 AND node_id = $2",
-                params!(cache_key, node_id),
+            .query_map::<CacheKeyRow, _>(
+                "owed_cluster_fragment_index_copies",
+                super::fragment_index_cluster::OWED_FRAGMENT_COPIES,
+                params!(node_id, now_ms, since),
             )
-            .await?;
-        Ok(held.is_empty())
+            .await?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
     }
 
     async fn prune_cluster_fragment_indexes(

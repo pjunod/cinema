@@ -506,7 +506,7 @@ const ACTIVITY_YIELD_REASONS={
   node_local_refusal:"This node couldn’t read the source",source_attestation_failed:"Couldn’t confirm the source file is the same",
   source_attestation_timeout:"Checking the source file took too long",awaiting_artifact_repair:"Waiting for damaged output to be repaired",
   artifact_unavailable:"No server could supply the finished file",artifact_repair_failed:"The missing file couldn’t be rebuilt",
-  artifact_superseded:"A newer version replaced this file",
+  artifact_delivery_failed:"This server couldn’t save the finished file",artifact_superseded:"A newer version replaced this file",
   cache_maintenance:"Waited for cache maintenance",source_changed:"The source file changed",
   foreground_preempted:"Gave way to someone pressing play",preempted:"Gave way to more urgent work",
   worker_interrupted:"Its worker was interrupted",worker_retired:"Its worker was replaced",

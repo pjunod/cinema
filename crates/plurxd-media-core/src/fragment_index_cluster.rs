@@ -165,6 +165,20 @@ impl crate::playback_cache::CacheOwner for FragmentCacheOwner {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
+        // A copy built for another node is never read here, so it is always
+        // among the oldest. The last one is not offered until that node has
+        // it. An unreadable Store must not fail a writer waiting for room: a
+        // repair can rebuild a copy, so every index is offered then.
+        let owed = self
+            .store
+            .owed_cluster_fragment_index_copies(&self.node, unix_ms())
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot tell which fragment indexes are still owed");
+                Vec::new()
+            })
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         let mut candidates = Vec::new();
         while let Some(prefix) = prefixes.next_entry().await? {
             let metadata = tokio::fs::symlink_metadata(prefix.path()).await?;
@@ -179,7 +193,11 @@ impl crate::playback_cache::CacheOwner for FragmentCacheOwner {
                 }
                 let name = file.file_name();
                 let name = name.to_string_lossy();
-                let is_index = name.strip_suffix(".idx").is_some_and(valid_digest);
+                let index = name.strip_suffix(".idx").filter(|key| valid_digest(key));
+                let is_index = index.is_some();
+                if index.is_some_and(|key| owed.contains(key)) {
+                    continue;
+                }
                 let stale_temporary = name.ends_with(".tmp")
                     && metadata.modified()?.elapsed().unwrap_or_default()
                         >= Duration::from_secs(60 * 60);
@@ -209,21 +227,18 @@ impl crate::playback_cache::CacheOwner for FragmentCacheOwner {
         if key.is_none() && !name.ends_with(".tmp") {
             return Ok(false);
         }
-        if let Some(key) = key {
-            // A copy built for another node is never read here, so it is
-            // always among the oldest. The last one stays until that node has
-            // it. The row goes first: an unanswered Store keeps the bytes.
-            if !self
-                .store
-                .release_cluster_fragment_index_location(key, &self.node, unix_ms())
-                .await
-                .map_err(std::io::Error::other)?
-            {
-                return Ok(false);
-            }
-        }
         match tokio::fs::remove_file(&candidate.path).await {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if let Some(key) = key {
+                    // The global artifact remains valid on other holders;
+                    // only this node's disposable local copy is retired.
+                    self.store
+                        .forget_cluster_fragment_index_location(key, &self.node)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                }
+                Ok(true)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
@@ -1296,15 +1311,24 @@ pub(crate) mod tests {
             std::fs::write(path, b"blob").expect("blob");
         }
 
-        assert!(!owner.evict(&blob(&owed)).await.expect("owed copy"));
-        assert!(blob(&owed).path.exists());
-        assert!(owner.evict(&blob(&unowed)).await.expect("unowed copy"));
-        assert!(!blob(&unowed).path.exists());
+        let offered = || async {
+            let mut paths = owner
+                .candidates()
+                .await
+                .expect("candidates")
+                .into_iter()
+                .map(|candidate| candidate.path)
+                .collect::<Vec<_>>();
+            paths.sort();
+            paths
+        };
+        assert_eq!(offered().await, [blob(&unowed).path]);
 
         // Once the receiver holds it, this copy is disposable again.
         super::publish_location(store.as_ref(), "receiver", &artifact)
             .await
             .expect("delivered");
+        assert_eq!(offered().await.len(), 2);
         assert!(owner.evict(&blob(&owed)).await.expect("delivered copy"));
         assert!(!blob(&owed).path.exists());
     }

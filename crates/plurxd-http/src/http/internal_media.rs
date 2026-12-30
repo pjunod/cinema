@@ -252,6 +252,12 @@ pub(crate) async fn fragment_index(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::NOT_FOUND)?;
     let root = crate::fragment_index_cluster::cache_root(&state.runtime_cache_dir);
+    // A copy being evicted is busy, not corrupt: the corrupt arm below would
+    // delete good bytes and this node's holder row.
+    let _pin = crate::fragment_index_cluster::cache_path(&root, &cache_key)
+        .map(|path| crate::playback_cache::pin(&path))
+        .transpose()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     match crate::fragment_index_cluster::open_verified_local_blob(&root, &artifact).await {
         Ok(Some(file)) => {
             let stream = FragmentIndexStream {

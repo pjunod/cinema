@@ -1,6 +1,7 @@
 //! What a fragment-index delivery does when no holder could supply its copy.
 
 use plurx_core::store::background_jobs::{EnqueueOutcome, JobState, FRAGMENT_REPAIR_WINDOW_MS};
+use plurx_core::store::FRAGMENT_DELIVERY_HOLD_MS;
 
 /// While a repair is queued or running.
 const REPAIR_POLL_MS: i64 = 30_000;
@@ -20,11 +21,13 @@ pub(super) enum AfterRepair {
 /// One repair is admitted per artifact and clock hour. Once it has settled,
 /// every later request that hour is answered with it, and a copy lost again
 /// has to wait for the next hour. Spending attempts on that wait ended the
-/// delivery for good within minutes. The wait is still finite: a replaced
-/// artifact, a changed source and a failed repair are all charged.
+/// delivery for good within minutes. `queued_ms` is when the delivery was
+/// asked for: past the time its copy is held, a missing one is charged again,
+/// so a holder this node can never reach does not keep it waiting for ever.
 pub(super) fn after_repair(
     outcome: &EnqueueOutcome,
     prior: Option<JobState>,
+    queued_ms: i64,
     now_ms: i64,
 ) -> AfterRepair {
     let wait = |ms: i64| AfterRepair::Wait {
@@ -41,6 +44,11 @@ pub(super) fn after_repair(
             Some(JobState::Failed) => AfterRepair::Charge {
                 code: "artifact_repair_failed",
             },
+            _ if now_ms.saturating_sub(queued_ms) >= FRAGMENT_DELIVERY_HOLD_MS => {
+                AfterRepair::Charge {
+                    code: "artifact_unavailable",
+                }
+            }
             Some(JobState::Succeeded | JobState::Cancelled) | None => {
                 let next_window = FRAGMENT_REPAIR_WINDOW_MS - now_ms % FRAGMENT_REPAIR_WINDOW_MS;
                 wait(next_window.min(HOLDER_POLL_MS))
@@ -75,7 +83,7 @@ mod tests {
         let hour = 10 * FRAGMENT_REPAIR_WINDOW_MS;
         for prior in [Some(JobState::Succeeded), Some(JobState::Cancelled), None] {
             assert_eq!(
-                after_repair(&existing(), prior, hour + 1_000),
+                after_repair(&existing(), prior, hour, hour + 1_000),
                 AfterRepair::Wait {
                     until_ms: hour + 1_000 + HOLDER_POLL_MS
                 }
@@ -86,6 +94,7 @@ mod tests {
             after_repair(
                 &existing(),
                 Some(JobState::Succeeded),
+                hour,
                 hour + FRAGMENT_REPAIR_WINDOW_MS - 1_000
             ),
             AfterRepair::Wait {
@@ -93,7 +102,7 @@ mod tests {
             }
         );
         assert_eq!(
-            after_repair(&existing(), Some(JobState::Running), hour),
+            after_repair(&existing(), Some(JobState::Running), 0, hour),
             AfterRepair::Wait {
                 until_ms: hour + REPAIR_POLL_MS
             }
@@ -113,9 +122,34 @@ mod tests {
             (EnqueueOutcome::SourceChanged, None, "artifact_unavailable"),
         ] {
             assert_eq!(
-                after_repair(&outcome, prior, 1),
+                after_repair(&outcome, prior, 1, 1),
                 AfterRepair::Charge { code }
             );
         }
+    }
+
+    #[test]
+    fn a_delivery_does_not_wait_for_an_unreachable_holder_for_ever() {
+        let asked = 1_000;
+        assert!(matches!(
+            after_repair(
+                &existing(),
+                Some(JobState::Succeeded),
+                asked,
+                asked + FRAGMENT_DELIVERY_HOLD_MS - 1
+            ),
+            AfterRepair::Wait { .. }
+        ));
+        assert_eq!(
+            after_repair(
+                &existing(),
+                Some(JobState::Succeeded),
+                asked,
+                asked + FRAGMENT_DELIVERY_HOLD_MS
+            ),
+            AfterRepair::Charge {
+                code: "artifact_unavailable"
+            }
+        );
     }
 }

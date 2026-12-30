@@ -11159,8 +11159,19 @@ impl JobManager {
                     &node_id, &worker.cache_root, artifact) => match result {
                         Ok(index) => index.is_some(),
                         Err(error) => {
-                            tracing::warn!(cache_key = job.cache_key, %error, "fragment-index delivery could not install a copy");
-                            false
+                            tracing::warn!(cache_key = job.cache_key, %error, "fragment-index copy failed on this node");
+                            // A build goes on to read the source instead.
+                            if job.target_node_id.is_empty() {
+                                false
+                            } else {
+                            // No repair elsewhere can help: a full disk or an
+                            // unreadable peer list is this node's own fault.
+                            self.fail_fragment_index_job(
+                                &fence, &job, "artifact_delivery_failed", true,
+                                clock_ms().saturating_add(retry_ms),
+                            ).await;
+                            return false;
+                            }
                         }
                     },
                 () = lost.cancelled() => false,
@@ -11217,7 +11228,7 @@ impl JobManager {
                         .unwrap_or(Some(JobState::Running)),
                     _ => None,
                 };
-                match fragment_delivery::after_repair(&repair, prior, now) {
+                match fragment_delivery::after_repair(&repair, prior, job.created_at_ms, now) {
                     fragment_delivery::AfterRepair::Wait { until_ms } => {
                         self.yield_fragment_index_job(
                             &fence,
