@@ -16,7 +16,9 @@ enum SharedSearch {
     @MainActor
     static func run(_ query: String, client: () throws -> SharedLibraryClient, answered: (Answer) -> Void) async {
         guard query.utf8.count <= 512, let client = try? client(),
-              let assigned = try? await client.assignments(), !Task.isCancelled else { return }
+              let all = try? await client.assignments(), !Task.isCancelled else { return }
+        // A server that waits for an account link is not searched; Libraries says so.
+        let assigned = SharedPlexAccountLink.split(all).readable
         await withTaskGroup(of: Answer.self) { group in
             for (id, libraries) in Dictionary(grouping: assigned, by: { $0.identity.sourceId }) {
                 group.addTask { await server(id, libraries, query: query, client: client) }

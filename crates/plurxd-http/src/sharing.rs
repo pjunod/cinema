@@ -3001,7 +3001,10 @@ impl SharingManager {
         import: &plurx_core::sharing::StoredImport,
         user: i64,
         request: &CatalogueRead,
-    ) -> Result<(CatalogueReply, Option<String>), crate::sharing_client::PeerError> {
+    ) -> Result<
+        (CatalogueReply, series_titles::SeriesTitles, Option<String>),
+        crate::sharing_client::PeerError,
+    > {
         use crate::plex_source::account::{CatalogueAccount, ViewerAccountRefusal};
         use crate::sharing_client::{PeerError, SourceCredential, SourceFailure};
         let mut refetched = false;
@@ -3043,7 +3046,7 @@ impl SharingManager {
                     }
                     refetched = true;
                 }
-                answer => return answer.map(|reply| (reply, playing)),
+                answer => return answer.map(|(reply, titles)| (reply, titles, playing)),
             }
         }
     }
@@ -3051,9 +3054,13 @@ impl SharingManager {
         state: &AppState,
         reader: &crate::plex_source::reader::PlexReader<'_>,
         request: &CatalogueRead,
-    ) -> Result<CatalogueReply, crate::sharing_client::PeerError> {
+    ) -> Result<(CatalogueReply, series_titles::SeriesTitles), crate::sharing_client::PeerError>
+    {
         Ok(match request {
-            CatalogueRead::Libraries => CatalogueReply::Libraries(reader.libraries(state).await?),
+            CatalogueRead::Libraries => (
+                CatalogueReply::Libraries(reader.libraries(state).await?),
+                series_titles::SeriesTitles::new(),
+            ),
             CatalogueRead::Page {
                 library,
                 parent,
@@ -3061,8 +3068,8 @@ impl SharingManager {
                 cursor,
                 limit,
                 sort,
-            } => CatalogueReply::Page(
-                reader
+            } => {
+                let (page, titles) = reader
                     .page(
                         state,
                         crate::plex_source::reader::PageRequest {
@@ -3074,10 +3081,17 @@ impl SharingManager {
                             sort: *sort,
                         },
                     )
-                    .await?,
-            ),
-            CatalogueRead::Item(item) => CatalogueReply::Item(reader.item(state, item).await?),
-            CatalogueRead::Batch(batch) => CatalogueReply::Batch(reader.batch(state, batch).await?),
+                    .await?;
+                (CatalogueReply::Page(page), titles)
+            }
+            CatalogueRead::Item(item) => {
+                let (details, titles) = reader.item(state, item).await?;
+                (CatalogueReply::Item(details), titles)
+            }
+            CatalogueRead::Batch(batch) => {
+                let (batch, titles) = reader.batch(state, batch).await?;
+                (CatalogueReply::Batch(batch), titles)
+            }
         })
     }
     async fn read_catalogue_inner(
@@ -3151,23 +3165,15 @@ impl SharingManager {
         let mut playing = None;
         let mut titles = series_titles::SeriesTitles::new();
         let mut reply = if import.summary.kind == plurx_core::sharing::ImportKind::Plex {
-            let (reply, account) = self
+            // Plex names an episode's series on the episode, so the titles come
+            // with the reply: same read, same account, no further request.
+            let (reply, named, account) = self
                 .read_plex_catalogue(state, &import, user, &request)
                 .await
                 .inspect_err(crate::plex_source::metrics::browse_refused)?;
             playing = account;
             if series {
-                titles = series_titles::series_titles(
-                    &mut series_titles::PlexParents {
-                        manager: self,
-                        state,
-                        import: &import,
-                        user,
-                    },
-                    &reply.items(),
-                    &assigned,
-                )
-                .await;
+                titles = named;
             }
             reply
         } else {

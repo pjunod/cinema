@@ -5,8 +5,9 @@
 //! canonical non-negative integer, or not a movie/show/season/episode, is
 //! skipped rather than invented. Text is clamped to the catalogue's limits.
 
+use crate::sharing::series_titles::{SeriesTitle, SeriesTitles};
 use plurx_core::sharing::SourceId;
-use plurx_core::sharing_catalogue::{SourceCatalogueItem, SourceItemKind};
+use plurx_core::sharing_catalogue::{SourceCatalogueItem, SourceItemKind, MAX_BATCH_ITEMS};
 use plurx_core::sharing_catalogue_details::{
     FileRevision, SourceAudioTrack, SourceChapter, SourceDolbyVision, SourceItemDetails,
     SourceItemPresentation, SourcePlayableFile, SourceSkipRegion, SourceSubtitleTrack,
@@ -14,6 +15,7 @@ use plurx_core::sharing_catalogue_details::{
 use plurx_core::store::sharing_catalogue_source::SourceLibrary;
 use plurx_plex::pms::{Metadata, Part, Section, Stream};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 
 fn clamp(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -54,6 +56,46 @@ fn kind(value: &str) -> Option<SourceItemKind> {
         "episode" => SourceItemKind::Episode,
         _ => return None,
     })
+}
+
+/// The series of each episode in one reply, as Plex names it on the episode.
+/// One scope proof covers the reply's items and the shows named with them, so
+/// a full reply leaves the shows it has no room for unnamed.
+pub(crate) fn series_titles<'a>(
+    reply: impl Iterator<Item = (&'a Metadata, &'a SourceId)>,
+) -> SeriesTitles {
+    let reply = reply.collect::<Vec<_>>();
+    let room = MAX_BATCH_ITEMS.saturating_sub(reply.len());
+    let mut shows = BTreeSet::new();
+    let mut titles = SeriesTitles::new();
+    for (m, library) in reply {
+        let Some((episode, series)) = series(m, library) else {
+            continue;
+        };
+        if !shows.contains(&series.show_id) {
+            if shows.len() == room {
+                continue;
+            }
+            shows.insert(series.show_id.clone());
+        }
+        titles.insert(episode, series);
+    }
+    titles
+}
+
+fn series(m: &Metadata, library: &SourceId) -> Option<(SourceId, SeriesTitle)> {
+    if !matches!(kind(&m.kind)?, SourceItemKind::Episode) {
+        return None;
+    }
+    let title = m.grandparent_title.as_deref().filter(|t| !t.is_empty())?;
+    Some((
+        id(&m.rating_key)?,
+        SeriesTitle {
+            library_id: library.clone(),
+            show_id: id(m.grandparent_rating_key.as_deref()?)?,
+            title: clamp(title, 512),
+        },
+    ))
 }
 
 /// A list or detail entry. `library` is the section the read was for; an
@@ -432,6 +474,31 @@ mod tests {
             (episode.season_number, episode.episode_number),
             (Some(1), Some(1))
         );
+    }
+
+    #[test]
+    fn an_episode_names_its_series_and_a_full_reply_names_none() {
+        let shows = library_id("2");
+        let mut episode = metadata("children-season")[0].clone();
+        let of = |items: &[Metadata]| series_titles(items.iter().map(|m| (m, &shows)));
+        let named = of(std::slice::from_ref(&episode));
+        assert_eq!(
+            named.get(&library_id(&episode.rating_key)),
+            Some(&SeriesTitle {
+                library_id: shows.clone(),
+                show_id: library_id("3"),
+                title: "Spike".into(),
+            })
+        );
+        assert!(of(&metadata("children-show")).is_empty(), "a season");
+
+        // The scope proof holds a batch: the reply's items, then their shows.
+        let full = vec![episode.clone(); MAX_BATCH_ITEMS];
+        assert!(of(&full).is_empty());
+        assert_eq!(of(&full[1..]).len(), 1);
+
+        episode.grandparent_title = None;
+        assert!(of(&[episode]).is_empty(), "an episode without a series");
     }
 
     #[test]

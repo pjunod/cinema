@@ -4,6 +4,7 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.data.SharedLibraryAssignment
 import tv.plurx.app.data.SharedLibraryClient
 import tv.plurx.app.data.SharedLibraryRow
+import tv.plurx.app.data.SharedPlexAccountLink
 import tv.plurx.app.data.asItem
 import tv.plurx.app.data.sharedServerName
 import kotlinx.coroutines.async
@@ -47,8 +48,10 @@ internal suspend fun readSharedContinue(
     previous: Map<String, List<Item>>,
     publish: (Map<String, List<Item>>) -> Unit,
 ) = coroutineScope {
-    val assigned = client.assignments()
-    val groups = client.continueGroups()
+    val (assigned, linkRequired) = client.assignments().partition { it.availability != SharedPlexAccountLink.AVAILABILITY }
+    // Nothing is read of a server that waits for the viewer to link an account.
+    val waiting = linkRequired.map { it.identity.sourceId }.toSet() - assigned.map { it.identity.sourceId }.toSet()
+    val groups = client.continueGroups().filter { it.id !in waiting }
     val known = LinkedHashMap<String, List<Item>>()
     groups.forEach { known[it.id] = previous[it.id].orEmpty() }
     client.requireCurrent()
@@ -80,17 +83,21 @@ class SharedShelf internal constructor(
     val items: List<Item> = emptyList(),
     val total: Int? = null,
     val offline: Boolean = false,
+    /** A Plex server the viewer must link an account for. The card stands for the server. */
+    val linkRequired: Boolean = false,
 ) {
-    internal val sourceId: String get() = row?.identity?.sourceId ?: key.removePrefix("shared:")
+    /** Nothing to open: the card says why and offers another try. */
+    val closed: Boolean get() = offline || linkRequired
+    internal val sourceId: String get() = row?.identity?.sourceId ?: key.substringAfter(":")
 
     internal fun with(items: List<Item> = this.items, total: Int? = this.total, offline: Boolean = this.offline) =
-        SharedShelf(key, name, serverName, kind, row, items, total, offline)
+        SharedShelf(key, name, serverName, kind, row, items, total, offline, linkRequired)
 }
 
 /**
  * The shared libraries, by server, published as each server answers. A server
  * keeps what [previous] held until then. One that cannot be reached keeps its
- * cards, marked offline.
+ * cards, marked offline. One that waits for a Plex account link is not read.
  */
 internal suspend fun readSharedShelves(
     client: SharedLibraryClient,
@@ -105,10 +112,13 @@ internal suspend fun readSharedShelves(
     publish(LinkedHashMap(known))
     sources.forEach { (source, assigned) ->
         launch {
-            val rows = catchingUnlessCancelled { client.libraries(assigned) }.getOrNull()
-            known[source] = if (rows == null) offlineShelves(source, assigned, previous[source].orEmpty()) else rows.map { row ->
-                async { readShelf(client, row) }
-            }.awaitAll()
+            val (readable, linkRequired) = SharedPlexAccountLink.split(assigned)
+            val shelves = if (readable.isEmpty()) emptyList() else {
+                val rows = catchingUnlessCancelled { client.libraries(readable) }.getOrNull()
+                if (rows == null) offlineShelves(source, readable, previous[source].orEmpty())
+                else rows.map { row -> async { readShelf(client, row) } }.awaitAll()
+            }
+            known[source] = if (linkRequired) shelves + linkShelf(source, assigned) else shelves
             client.requireCurrent()
             publish(LinkedHashMap(known))
         }
@@ -131,6 +141,11 @@ private fun offlineShelves(source: String, assigned: List<SharedLibraryAssignmen
     return listOf(SharedShelf("shared:$source", name, name, "", null, offline = true))
 }
 
+private fun linkShelf(source: String, assigned: List<SharedLibraryAssignment>): SharedShelf {
+    val name = sharedServerName(assigned.first().source_name)
+    return SharedShelf("shared-link:$source", name, name, "", null, linkRequired = true)
+}
+
 /** What the shared libraries have answered for [query] so far. */
 internal data class SharedSearch(
     val query: String,
@@ -144,7 +159,8 @@ internal data class SharedSearch(
 
 /** The first page of every shared library for [query], published as each answers. */
 internal suspend fun readSharedSearch(client: SharedLibraryClient, query: String, publish: (SharedSearch) -> Unit) {
-    val assigned = client.assignments()
+    // A server that waits for an account link is not searched; Libraries says so.
+    val assigned = SharedPlexAccountLink.split(client.assignments()).first
     var found = SharedSearch(query, searched = assigned.map { sharedServerName(it.source_name) }.distinct().sorted())
     coroutineScope {
         assigned.groupBy { it.identity.sourceId }.values.forEach { libraries ->

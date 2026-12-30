@@ -161,8 +161,6 @@ pub(crate) async fn serve() -> (String, Fake) {
                         "1" => answer(&f, &h, "metadata-movie-1"),
                         "2" => answer(&f, &h, "metadata-movie-2"),
                         "1,2" => answer(&f, &h, "metadata-batch"),
-                        "3" => answer_in_shows(&f, &h, "section-show-all"),
-                        "4" => answer_in_shows(&f, &h, "children-show"),
                         "5" => answer_in_shows(&f, &h, "children-season"),
                         _ => StatusCode::NOT_FOUND.into_response(),
                     }

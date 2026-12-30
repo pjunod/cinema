@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Refresh
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import tv.plurx.app.data.Item
+import tv.plurx.app.data.SharedPlexAccountLink
 import tv.plurx.app.data.Library
 import tv.plurx.app.remote.RemoteOrder
 import tv.plurx.app.remote.RemoteOutcome
@@ -113,7 +115,7 @@ internal fun librariesHeaderLine(
     shared: List<SharedShelf> = emptyList(),
 ): String {
     val count = counted(libraries.size + shared.size, "library", "libraries", locale)
-    val known = libraries.mapNotNull { totals[it.id] } + shared.mapNotNull { it.total.takeUnless { _ -> it.offline } }
+    val known = libraries.mapNotNull { totals[it.id] } + shared.mapNotNull { it.total.takeUnless { _ -> it.closed } }
     return if (known.isEmpty()) count else count + " · " + counted(known.sum(), "title", "titles", locale)
 }
 
@@ -160,10 +162,16 @@ private data class LibraryCardModel(
     val remoteName: String = shared?.row?.let { "shared-library:" + it.identity } ?: "libraries:$key"
     val name: String = shared?.name ?: library!!.name
     val kind: String = shared?.kind ?: library!!.kind
-    val offline: Boolean = shared?.offline == true
+    /** Another server's card with nothing to open: it is away, or waits for an account link. */
+    val closed: Boolean = shared?.closed == true
+    val linkRequired: Boolean = shared?.linkRequired == true
     val from: String? = shared?.let { "From ${it.serverName}" }
-    val unreachable: String? = shared?.takeIf { it.offline }?.let { "Can't reach ${it.serverName}" }
-    val phrase: String = listOfNotNull(name, unreachable ?: count, from.takeIf { !offline }, fresh?.replaceFirstChar { it.lowercase() }, "last opened".takeIf { lastOpened }).joinToString(", ")
+    val problem: String? = shared?.takeIf { it.closed }?.let { if (it.linkRequired) "Link a Plex account" else "Can't reach ${it.serverName}" }
+    val problemDetail: String? = shared?.takeIf { it.closed }?.let {
+        if (it.linkRequired) SharedPlexAccountLink.MESSAGE
+        else "Its libraries come back when ${it.serverName} is online again. Your place in every title is kept here."
+    }
+    val phrase: String = listOfNotNull(name, problem ?: count, from.takeIf { !closed }, fresh?.replaceFirstChar { it.lowercase() }, "last opened".takeIf { lastOpened }).joinToString(", ")
 }
 
 @Composable
@@ -196,13 +204,13 @@ internal fun MeridianLibraries(
         LibraryCardModel(null, shelf, shelf.items, shelf.total?.let { libraryCountLine(shelf.kind, it) }, fresh = null, lastOpened = false)
     }
     // Try again asks one server: the first of its offline cards answers to the server's name.
-    val retries = cards.filter { it.offline }.groupBy { it.shared!!.sourceId }.values
+    val retries = cards.filter { it.closed }.groupBy { it.shared!!.sourceId }.values
         .associate { it.first().key to "shared-source:" + it.first().shared!!.sourceId }
     val open: (LibraryCardModel) -> Unit = { card ->
         val shelf = card.shared
         when {
             shelf == null -> onLibrary(card.library!!)
-            shelf.offline -> onRetryShared()
+            shelf.closed -> onRetryShared()
             else -> onShared(shelf)
         }
     }
@@ -240,7 +248,7 @@ internal fun MeridianLibraries(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item(span = { GridItemSpan(maxLineSpan) }) { header(Modifier) }
-                items(cards, key = { it.key }) { card -> if (card.offline) OfflineLibraryCard(card, retries[card.key] ?: card.remoteName, onRetryShared) else LibraryCard(card, open) }
+                items(cards, key = { it.key }) { card -> if (card.closed) ClosedLibraryCard(card, retries[card.key] ?: card.remoteName, onRetryShared) else LibraryCard(card, open) }
             }
         }
     }
@@ -282,14 +290,14 @@ private fun Artwork(item: Item?, landscape: Boolean, modifier: Modifier) {
     ItemArtwork(if (landscape) item?.wideArt else item?.posterArt, modifier.background(SurfaceHi))
 }
 
-/** "312 movies · From Juniper", the share mark before "From"; "Can't reach Juniper" for a server that is away. */
+/** "312 movies · From Juniper", the share mark before "From"; "Can't reach Juniper" for a server that is away, "Link a Plex account" for one that waits for that. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CountLine(card: LibraryCardModel, style: androidx.compose.ui.text.TextStyle, stacked: Boolean = false) {
-    val unreachable = card.unreachable
+    val problem = card.problem
     val from = card.from
     when {
-        unreachable != null -> Text(unreachable, color = Muted, style = style)
+        problem != null -> Text(problem, color = Muted, style = style)
         from != null -> FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), itemVerticalAlignment = Alignment.CenterVertically) {
             // A television's card is too narrow for one line, and a line's end is no place for a dot.
             card.count?.let { Text(if (stacked) it else "$it ·", color = Muted, style = style, modifier = if (stacked) Modifier.fillMaxWidth() else Modifier) }
@@ -301,9 +309,9 @@ private fun CountLine(card: LibraryCardModel, style: androidx.compose.ui.text.Te
     }
 }
 
-/** A phone or tablet's card for a server that is away: Try again where the artwork was. */
+/** A phone or tablet's card for a server with nothing to open: Try again where the artwork was. */
 @Composable
-private fun OfflineLibraryCard(card: LibraryCardModel, remoteName: String, onRetry: () -> Unit) {
+private fun ClosedLibraryCard(card: LibraryCardModel, remoteName: String, onRetry: () -> Unit) {
     val shape = MaterialTheme.shapes.large
     Column(
         Modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surface).border(1.dp, Outline, shape).padding(16.dp),
@@ -316,6 +324,7 @@ private fun OfflineLibraryCard(card: LibraryCardModel, remoteName: String, onRet
                 CountLine(card, MaterialTheme.typography.bodyMedium)
             }
         }
+        if (card.linkRequired) Text(card.problemDetail!!, color = Muted, style = MaterialTheme.typography.bodyMedium)
         EncoreButton("Try again", onRetry, Modifier.fillMaxWidth().remoteAction(remoteName, "Try again") { onRetry(); RemoteOutcome.Applied }, icon = Icons.Filled.Refresh)
     }
 }
@@ -409,12 +418,12 @@ private fun TvLibraries(
     val returning = focusedId != null
     RequestInitialFocus(
         if (inShelf && shelfOf == shown.key) latestFocus else cardFocus.getValue(shown.key),
-        enabled = !arrived && (!inShelf || shown.items.isEmpty() && !shown.offline || shelfOf == shown.key),
+        enabled = !arrived && (!inShelf || shown.items.isEmpty() && !shown.closed || shelfOf == shown.key),
         // The second request is for the first arrival; on a return it would undo a press.
         reinforce = !returning,
         onFocusRequested = { arrived = true },
     )
-    val retryName = shown.shared?.takeIf { it.offline }?.let { "shared-source:" + it.sourceId }
+    val retryName = shown.shared?.takeIf { it.closed }?.let { "shared-source:" + it.sourceId }
     RemoteOrder(
         cards.map { it.remoteName } + listOfNotNull(retryName) +
             shown.items.map { "row:libraries-latest:item:${it.id}" },
@@ -452,24 +461,23 @@ private fun TvLibraries(
         }
         // Another server gives its first titles, not its newest.
         val title = if (shown.shared == null) "Latest in ${shown.name}" else "In ${shown.name}"
-        if (shown.offline) {
+        if (shown.closed) {
             androidx.compose.runtime.key(shown.key) {
                 androidx.compose.runtime.DisposableEffect(Unit) {
                     shelfOf = shown.key
                     onDispose { shelfOf = null }
                 }
-                val server = shown.shared!!.serverName
                 Row(
                     Modifier.padding(horizontal = side, vertical = 12.dp).fillMaxWidth()
                         .background(MaterialTheme.colorScheme.surface, MaterialTheme.shapes.large).border(1.dp, Outline, MaterialTheme.shapes.large).padding(20.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
                     Box(Modifier.size(44.dp).background(SurfaceHi, androidx.compose.foundation.shape.CircleShape), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Filled.WifiOff, contentDescription = null, tint = Muted)
+                        Icon(if (shown.linkRequired) Icons.Filled.Link else Icons.Filled.WifiOff, contentDescription = null, tint = Muted)
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Can't reach $server", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Text("Its libraries come back when $server is online again. Your place in every title is kept here.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+                        Text(shown.problem!!, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(shown.problemDetail!!, color = Muted, style = MaterialTheme.typography.bodyMedium)
                     }
                     // Its card holds focus while the answer is on its way: this button may not be here when it lands.
                     val retry = { runCatching { cardFocus.getValue(shown.key).requestFocus() }; inShelf = false; onRetry() }

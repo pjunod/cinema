@@ -265,6 +265,9 @@ pub struct Metadata {
     pub parent_rating_key: Option<String>,
     #[serde(default)]
     pub grandparent_rating_key: Option<String>,
+    /// An episode's series, which Plex names on the episode itself.
+    #[serde(default)]
+    pub grandparent_title: Option<String>,
     #[serde(default, rename = "librarySectionID")]
     pub library_section_id: Option<i64>,
     #[serde(default)]

@@ -1121,7 +1121,7 @@ private struct LibrariesDashboard: View {
         // A Cinema remote must not be offered an entry that is not on screen.
         let shared = model.features.sharedLibraries && model.layout != .encore ? ["libraries:shared"] : []
         let servers = model.layout == .encore ? model.sharedServers.flatMap { server in
-            server.offline ? ["shared:source-refresh:" + server.id] : server.shelves.map { "collection:shared:" + $0.id }
+            (server.offline || server.linkRequired ? ["shared:source-refresh:" + server.id] : []) + server.shelves.map { "collection:shared:" + $0.id }
         } : []
         remoteNavigation.setOrder(scope: "libraries", keys: grouping + shared + (model.homeError == nil ? [] : ["libraries:retry"]) + (model.libraries.isEmpty ? ["libraries:refresh"] : []) + model.libraryCollections().map { "collection:" + $0.id } + servers, columns: 1)
     }

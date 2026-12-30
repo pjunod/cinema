@@ -19,6 +19,8 @@ struct SharedServer: Identifiable, Equatable {
     let name: String
     var shelves: [SharedShelf] = []
     var offline = false
+    /// A Plex server this viewer must link an account for.
+    var linkRequired = false
     /// Library names from the last answer, for the heading while offline.
     var libraryNames: [String] = []
 
@@ -92,6 +94,8 @@ extension AppModel {
 
     /// The notice's Try again.
     func retryShared(_ id: String) {
+        // Whether an account is linked now is in the list, not in that server's own answer.
+        if sharedServers.first(where: { $0.id == id })?.linkRequired == true { loadShared(); return }
         readSharedServer(id, sharedBook.authorization)
     }
 
@@ -151,7 +155,15 @@ extension AppModel {
     }
 
     private func readShared(_ id: String, _ authorization: UInt64) async {
-        guard let assigned = sharedBook.assigned[id], let client = try? sharedLibraryClient() else { return }
+        guard let all = sharedBook.assigned[id], let client = try? sharedLibraryClient() else { return }
+        // Nothing is read of a server that waits for the viewer to link an account.
+        let (assigned, linkRequired) = SharedPlexAccountLink.split(all)
+        updateServer(id) { $0.linkRequired = linkRequired }
+        guard !assigned.isEmpty else {
+            updateServer(id) { $0.offline = false; $0.shelves = [] }
+            showRecent([], of: id)
+            return
+        }
         func current() -> Bool { sharedBook.authorization == authorization && (try? client.requireCurrent()) != nil }
         let rows: [SharedLibraryRow]
         do { rows = try await client.libraries(assigned) } catch {
@@ -257,6 +269,7 @@ struct SharedLibraryShelves: View {
             if server.offline {
                 SharedServerNotice(server: server)
             } else {
+                if server.linkRequired { SharedServerNotice(server: server) }
                 ForEach(server.shelves) { shelf in
                     MediaRow(title: shelf.row.name, items: shelf.items,
                              count: shelf.total.map { SharedShelvesCopy.count($0, kind: shelf.row.kind) },
@@ -267,15 +280,18 @@ struct SharedLibraryShelves: View {
     }
 }
 
-/// The one thing said about a server that cannot be reached.
+/// The one thing said about a server that cannot be reached, or that waits for
+/// the viewer to link a Plex account.
 private struct SharedServerNotice: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     let server: SharedServer
 
-    private var title: String { "Can't reach \(server.name)" }
+    private var linking: Bool { server.linkRequired && !server.offline }
+    private var symbol: String { linking ? "link" : "wifi.slash" }
+    private var title: String { linking ? "Link a Plex account" : "Can't reach \(server.name)" }
     private var detail: String {
-        "Its libraries come back when \(server.name) is online again. Your place in every title is kept here."
+        linking ? SharedPlexAccountLink.message : "Its libraries come back when \(server.name) is online again. Your place in every title is kept here."
     }
     private var key: String { "shared:source-refresh:" + server.id }
     private func retry() { model.retryShared(server.id) }
@@ -307,7 +323,7 @@ private struct SharedServerNotice: View {
     @ViewBuilder private var card: some View {
         #if os(tvOS)
         HStack(spacing: 32) {
-            Image(systemName: "wifi.slash")
+            Image(systemName: symbol)
                 .font(.system(size: 36))
                 .foregroundStyle(Palette.muted)
                 .frame(width: 88, height: 88)
@@ -328,7 +344,7 @@ private struct SharedServerNotice: View {
         .padding(36)
         #else
         VStack(alignment: .leading, spacing: 10) {
-            Label(title, systemImage: "wifi.slash").font(.headline).foregroundStyle(Palette.onBg)
+            Label(title, systemImage: symbol).font(.headline).foregroundStyle(Palette.onBg)
             Text(detail).font(.subheadline).foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
             Button(action: retry) { Label("Try again", systemImage: "arrow.clockwise") }

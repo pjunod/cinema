@@ -30,6 +30,7 @@ use plurx_plex::pms::{select_connection, ListQuery, ListSort, Metadata, Metadata
 use plurx_plex::{ClientInfo, PlexToken, PmsClient, PmsError, ServerTarget};
 use sha2::{Digest, Sha256};
 
+use crate::sharing::series_titles::SeriesTitles;
 use crate::sharing_client::{PeerError, SourceCredential, SourceFailure};
 use crate::state::AppState;
 
@@ -928,7 +929,7 @@ impl<'a> PlexReader<'a> {
         &self,
         state: &AppState,
         request: PageRequest<'_>,
-    ) -> Result<CataloguePeerPage, PeerError> {
+    ) -> Result<(CataloguePeerPage, SeriesTitles), PeerError> {
         let PageRequest {
             library,
             parent,
@@ -1015,7 +1016,8 @@ impl<'a> PlexReader<'a> {
             && page
                 .total_size
                 .map_or(returned >= size, |total| next < total);
-        Ok(CataloguePeerPage {
+        let titles = catalogue::series_titles(page.items.iter().map(|m| (m, library)));
+        let listing = CataloguePeerPage {
             items: page
                 .items
                 .iter()
@@ -1028,7 +1030,8 @@ impl<'a> PlexReader<'a> {
             total: (parent.is_none() && cursor_in.is_none() && honoured)
                 .then_some(page.total_size)
                 .flatten(),
-        })
+        };
+        Ok((listing, titles))
     }
 
     fn library_of(m: &Metadata, page: &MetadataPage) -> Option<SourceId> {
@@ -1039,7 +1042,7 @@ impl<'a> PlexReader<'a> {
         &self,
         state: &AppState,
         item: &SourceId,
-    ) -> Result<SourceItemDetails, PeerError> {
+    ) -> Result<(SourceItemDetails, SeriesTitles), PeerError> {
         self.admit().await?;
         let page = self
             .client
@@ -1059,7 +1062,8 @@ impl<'a> PlexReader<'a> {
         if let Some(listed) = self.listed(m, &library) {
             details.item.art = listed.art;
         }
-        Ok(details)
+        let titles = catalogue::series_titles(std::iter::once((m, &library)));
+        Ok((details, titles))
     }
 
     /// The part a Start names (playback §4): the item is read again, it must
@@ -1276,7 +1280,7 @@ impl<'a> PlexReader<'a> {
         &self,
         state: &AppState,
         batch: &MetadataBatch,
-    ) -> Result<CataloguePeerBatch, PeerError> {
+    ) -> Result<(CataloguePeerBatch, SeriesTitles), PeerError> {
         let keys: Vec<&str> = batch.item_ids.iter().map(SourceId::as_str).collect();
         self.admit().await?;
         let found = self
@@ -1287,7 +1291,14 @@ impl<'a> PlexReader<'a> {
         // Batch answers carry no section UUID per item: fold the sections in,
         // which refuses a rotated server before any item is mapped.
         self.sections(state).await?;
-        Ok(CataloguePeerBatch {
+        let found: Vec<(&Metadata, SourceId)> = found
+            .iter()
+            .filter_map(|m| {
+                let library = SourceId::parse(&m.library_section_id?.to_string()).ok()?;
+                Some((m, library))
+            })
+            .collect();
+        let reply = CataloguePeerBatch {
             items: batch
                 .item_ids
                 .iter()
@@ -1295,15 +1306,13 @@ impl<'a> PlexReader<'a> {
                     item_id: id.clone(),
                     item: found
                         .iter()
-                        .find(|m| m.rating_key == id.as_str())
-                        .and_then(|m| {
-                            let library =
-                                SourceId::parse(&m.library_section_id?.to_string()).ok()?;
-                            self.listed(m, &library)
-                        }),
+                        .find(|(m, _)| m.rating_key == id.as_str())
+                        .and_then(|(m, library)| self.listed(m, library)),
                 })
                 .collect(),
-        })
+        };
+        let titles = catalogue::series_titles(found.iter().map(|(m, library)| (*m, library)));
+        Ok((reply, titles))
     }
 
     /// The live scope check (plan §6.2): every library is still shared with

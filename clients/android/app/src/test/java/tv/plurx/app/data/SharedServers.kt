@@ -32,6 +32,8 @@ internal class SharedServers(vararg names: String) {
         var busyElsewhere = 0
         internal val reading = java.util.concurrent.atomic.AtomicBoolean()
         var offline = false
+        /** A Plex server this viewer has not linked an account for; its reads are refused. */
+        var linkRequired = false
         /** Holds this server's answers until counted down. */
         var held: java.util.concurrent.CountDownLatch? = null
         /** Null from a server that does not count. */
@@ -66,7 +68,7 @@ internal class SharedServers(vararg names: String) {
             put("libraries", buildJsonArray {
                 servers.forEach { server ->
                     listOfNotNull(server.library.library_id, "8".takeIf { server.secondLibrary != null }).forEach { library ->
-                        add(buildJsonObject { scope(server); put("library_id", library); put("source_name", server.name); put("availability", "unverified") })
+                        add(buildJsonObject { scope(server); put("library_id", library); put("source_name", server.name); put("availability", if (server.linkRequired) SharedPlexAccountLink.AVAILABILITY else "unverified") })
                     }
                 }
             })
@@ -77,6 +79,7 @@ internal class SharedServers(vararg names: String) {
             })
         }.toString()
         val server = servers.firstOrNull { it.library.import_id in path } ?: throw IOException("Unknown route $path")
+        if (server.linkRequired) return 409 to """{"code":"plex_account_link_required","message":"Link a Plex account"}"""
         if (path.endsWith("/watched")) {
             server.continuing = server.continuing.filterNot { "/items/${it.id}/" in "/$path" }
             return 200 to buildJsonObject {

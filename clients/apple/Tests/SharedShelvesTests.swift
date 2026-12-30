@@ -35,7 +35,7 @@ private final class SharedShelvesHTTP: URLProtocol {
 
 /// One shared server as the stub plays it.
 private struct Peer {
-    enum State { case online, offline, busy }
+    enum State { case online, offline, busy, linkRequired }
     let name: String
     let digit: Int
     var state = State.online
@@ -85,7 +85,8 @@ private struct Servers {
         if path == "/api/v1/shared/libraries" {
             if failAssignments { return json(["code": "x", "message": "no"], status: 500) }
             return json(["libraries": peers.flatMap { peer in peer.libraries.map { library in
-                peer.identity.merging(["library_id": library.id, "source_name": peer.name, "availability": "unverified"]) { $1 }
+                peer.identity.merging(["library_id": library.id, "source_name": peer.name,
+                                       "availability": peer.state == .linkRequired ? SharedPlexAccountLink.availability : "unverified"]) { $1 }
             } }])
         }
         if path == "/api/v1/shared/continue-watching" {
@@ -264,6 +265,32 @@ final class SharedShelvesTests: XCTestCase {
             XCTAssertEqual(model.sharedServers[0].offlineTitle, "Films and Series")
             XCTAssertEqual(model.sharedContinue, [])
         }
+    }
+
+    /// A Plex server the viewer has not linked an account for is not away, and is not asked.
+    func testAServerThatWaitsForAPlexAccountSaysToLinkOneAndIsNotRead() async throws {
+        var waiting = Self.juniper(); waiting.state = .linkRequired
+        serve(Servers(peers: [waiting, Self.lakehouse()]))
+        let screen = try show(.libraries, model: model())
+        let model = screen.model
+        try await wait("both servers are settled") {
+            model.sharedServers.first?.linkRequired == true && model.sharedServers.last?.shelves.count == 1
+        }
+        XCTAssertFalse(model.sharedServers[0].offline)
+        XCTAssertEqual(model.sharedServers[0].shelves, [])
+        XCTAssertEqual(model.sharedContinue, [])
+        let answers = await search("tide")
+        XCTAssertEqual(answers.map(\.name), ["Lakehouse"])
+        XCTAssertFalse(SharedShelvesHTTP.requests.contains { $0.contains(waiting.importId) })
+        try await wait("its notice can be reached") {
+            private_("orderedKeys", of: screen, as: [String: [String]].self)?["libraries"]?.contains { $0.hasPrefix("shared:source-refresh:") } == true
+        }
+        try snapshot(screen, "gtv-shared-link")
+
+        serve(Servers(peers: [Self.juniper(), Self.lakehouse()]))
+        model.retryShared(model.sharedServers[0].id)
+        try await wait("once linked, Try again reads it") { model.sharedServers[0].shelves.count == 2 }
+        XCTAssertFalse(model.sharedServers[0].linkRequired)
     }
 
     func testASlowServerHoldsUpNothingElse() async throws {

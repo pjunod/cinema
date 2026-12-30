@@ -1,10 +1,11 @@
 //! The series title of each shared episode in one catalogue reply.
 //!
-//! A Source describes an episode with only its season's ID, so its series is
+//! A Cinema Source describes an episode with only its season's ID, so its series is
 //! two more reads away: the seasons, then their shows. Both use the ordinary
 //! metadata batch every deployed Source answers, on the connection the reply
 //! came from. A title is an addition to a reply that is already complete, so
-//! nothing here can fail it: whatever cannot be read is left out.
+//! nothing here can fail it: whatever cannot be read is left out. A Plex server
+//! names the series on the episode (`plex_source::catalogue::series_titles`).
 use crate::sharing_client::{PeerConnection, PeerError};
 use plurx_core::{
     secrets::Secret,
@@ -46,26 +47,6 @@ pub(super) struct PeerParents<'a> {
 impl ParentRead for PeerParents<'_> {
     async fn read(&mut self, batch: MetadataBatch) -> Result<CataloguePeerBatch, PeerError> {
         self.peer.catalogue_batch(self.credential, &batch).await
-    }
-}
-/// A Plex import's own batch read, under the same account as the reply.
-pub(super) struct PlexParents<'a> {
-    pub manager: &'a super::SharingManager,
-    pub state: &'a crate::state::AppState,
-    pub import: &'a plurx_core::sharing::StoredImport,
-    pub user: i64,
-}
-impl ParentRead for PlexParents<'_> {
-    async fn read(&mut self, batch: MetadataBatch) -> Result<CataloguePeerBatch, PeerError> {
-        let request = super::CatalogueRead::Batch(batch);
-        match self
-            .manager
-            .read_plex_catalogue(self.state, self.import, self.user, &request)
-            .await?
-        {
-            (super::CatalogueReply::Batch(batch), _) => Ok(batch),
-            _ => Err(PeerError::InvalidResponse),
-        }
     }
 }
 

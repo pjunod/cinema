@@ -27,6 +27,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import tv.plurx.app.data.Library
 import tv.plurx.app.data.SharedLibraryClient
+import tv.plurx.app.data.SharedPlexAccountLink
 import tv.plurx.app.data.SharedServers
 import tv.plurx.app.data.SharedTitles
 
@@ -134,6 +135,44 @@ class EncoreSharedLibrariesTest {
         val juniper = shelves.value.values.first().single()
         assertEquals("Juniper", juniper.name)
         assertTrue(juniper.offline)
+    }
+
+    /** A Plex server the viewer has not linked an account for is not away, and is not asked. */
+    @Test fun aServerThatWaitsForAPlexAccountSaysToLinkOne() {
+        servers["Juniper"].linkRequired = true
+        servers["Juniper"].continuing = listOf(SharedServers.Title("1", "Paper Lanterns", watchedAt = 5))
+        page(touch = false)
+        val juniper = shelves.value.values.first().single()
+        assertTrue(juniper.linkRequired)
+        assertFalse(juniper.offline)
+        assertTrue(rig.shows("Juniper, Link a Plex account"))
+        rig.press(Key.DirectionRight)
+        assertTrue(rig.shows(SharedPlexAccountLink.MESSAGE))
+        assertFalse(rig.shows("Can't reach Juniper"))
+        val client = SharedLibraryClient.forTest(servers.transport)
+        var found = SharedSearch("")
+        runBlocking {
+            readSharedSearch(client, "lanterns") { found = it }
+            readSharedContinue(client, emptyMap()) { assertEquals(1, it.size) }
+        }
+        assertEquals(listOf("Lakehouse") to emptyList<String>(), found.searched to found.failed)
+        assertTrue(servers.asked.none { servers["Juniper"].library.import_id in it })
+
+        servers["Juniper"].linkRequired = false
+        rig.press(Key.DirectionDown)
+        rig.press(Key.DirectionCenter)
+        rig.await("Films, 312 movies, From Juniper")
+        assertFalse(rig.shows(SharedPlexAccountLink.MESSAGE))
+    }
+
+    @Test @Config(qualifiers = PHONE) fun aPhonesCardSaysToLinkAPlexAccount() {
+        servers["Juniper"].linkRequired = true
+        page(touch = true)
+        assertTrue(rig.shows("Link a Plex account"))
+        assertTrue(rig.shows(SharedPlexAccountLink.MESSAGE))
+        servers["Juniper"].linkRequired = false
+        rig.tap("Try again")
+        assertTrue(rig.shows("Films, 312 movies, From Juniper"))
     }
 
     @Test @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") fun aTabletsGridHasTheSharedCards() {
