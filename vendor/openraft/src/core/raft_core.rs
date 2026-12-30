@@ -34,7 +34,6 @@ use crate::core::raft_msg::ResultSender;
 use crate::core::raft_msg::VoteTx;
 use crate::core::sm;
 use crate::core::sm::handle;
-use crate::core::sm::CommandSeq;
 use crate::core::ServerState;
 use crate::display_ext::DisplayInstantExt;
 use crate::display_ext::DisplayOption;
@@ -85,7 +84,6 @@ use crate::replication::ReplicationHandle;
 use crate::replication::ReplicationSessionId;
 use crate::runtime::RaftRuntime;
 use crate::storage::LogFlushed;
-use crate::storage::RaftLogReaderExt;
 use crate::storage::RaftLogStorage;
 use crate::storage::RaftStateMachine;
 use crate::type_config::alias::InstantOf;
@@ -178,6 +176,9 @@ where
 
     /// A controlling handle to the [`RaftStateMachine`] worker.
     pub(crate) sm_handle: handle::Handle<C>,
+
+    /// Plurx patch 2: committed entries the state machine has still to apply.
+    pub(crate) apply_queue: sm::ApplyQueue<C::NodeId>,
 
     pub(crate) engine: Engine<C>,
 
@@ -730,40 +731,15 @@ where
         Ok(())
     }
 
-    #[tracing::instrument(level = "debug", skip_all)]
-    pub(crate) async fn apply_to_state_machine(
-        &mut self,
-        seq: CommandSeq,
-        since: u64,
-        upto_index: u64,
-    ) -> Result<(), StorageError<C::NodeId>> {
-        tracing::debug!(upto_index = display(upto_index), "{}", func_name!());
-
-        let end = upto_index + 1;
-
-        debug_assert!(
-            since <= end,
-            "last_applied index {} should <= committed index {}",
-            since,
-            end
-        );
-
-        if since == end {
+    /// Plurx patch 2: give the state machine worker a range of committed entries, if one is due.
+    fn send_apply(&mut self, range: Option<sm::ApplyRange<C::NodeId>>) -> Result<(), StorageError<C::NodeId>> {
+        let Some(range) = range else {
             return Ok(());
-        }
-
-        let entries = self.log_store.get_log_entries(since..end).await?;
-        tracing::debug!(
-            entries = display(DisplaySlice::<_>(entries.as_slice())),
-            "about to apply"
-        );
-
-        let last_applied = entries[entries.len() - 1].get_log_id().clone();
-
-        let cmd = sm::Command::apply(entries).with_seq(seq);
-        self.sm_handle.send(cmd).map_err(|e| StorageIOError::apply(last_applied, AnyError::error(e)))?;
-
-        Ok(())
+        };
+        let upto = range.upto.clone();
+        self.sm_handle
+            .send(sm::Command::apply(range))
+            .map_err(|e| StorageIOError::apply(upto, AnyError::error(e)).into())
     }
 
     /// When received results of applying log entries to the state machine, send back responses to
@@ -1470,6 +1446,7 @@ where
                     // BuildSnapshot is a read operation that does not have to be serialized by
                     // sm::Worker. Thus it may finish out of order.
                     sm::Response::BuildSnapshot(_) => {}
+                    sm::Response::ApplyPart(_) => {}
                     _ => {
                         debug_assert!(
                             self.command_state.finished_sm_seq < seq,
@@ -1479,7 +1456,11 @@ where
                         );
                     }
                 }
-                self.command_state.finished_sm_seq = seq;
+                // A part does not finish its command, and a late snapshot build must not take back
+                // what later commands finished.
+                if !matches!(res, sm::Response::ApplyPart(_)) {
+                    self.command_state.finished_sm_seq = self.command_state.finished_sm_seq.max(seq);
+                }
 
                 match res {
                     sm::Response::BuildSnapshot(meta) => {
@@ -1499,6 +1480,7 @@ where
                         }
                     }
                     sm::Response::InstallSnapshot(meta) => {
+                        self.apply_queue.installed(seq);
                         tracing::info!(
                             "sm::StateMachine command done: InstallSnapshot: {}: {}",
                             meta.summary(),
@@ -1511,10 +1493,18 @@ where
                             st.update_snapshot(meta.last_log_id);
                         }
                     }
+                    sm::Response::ApplyPart(res) => {
+                        self.engine.state.io_state_mut().update_applied(Some(res.last_applied.clone()));
+
+                        self.handle_apply_result(res);
+                    }
                     sm::Response::Apply(res) => {
                         self.engine.state.io_state_mut().update_applied(Some(res.last_applied.clone()));
 
                         self.handle_apply_result(res);
+
+                        let due = self.apply_queue.applied(seq);
+                        self.send_apply(due)?;
                     }
                 }
             }
@@ -1567,6 +1557,9 @@ where
             if self.engine.is_there_greater_log() {
                 election_timeout += timer_config.smaller_log_timeout;
             }
+
+            // Plurx patch 3
+            election_timeout += Duration::from_millis(self.runtime_config.elect_delay_ms.load(Ordering::Relaxed));
 
             tracing::debug!(
                 "vote utime: {:?}, current_vote: {}, now-utime:{:?}, election_timeout: {:?}",
@@ -1750,6 +1743,11 @@ where
                 });
             }
             Command::PurgeLog { upto } => {
+                // Plurx patch 2
+                if self.apply_queue.is_installing() {
+                    tracing::debug!("a snapshot is being installed, postpone purge up to {}", upto);
+                    return Ok(Some(Command::PurgeLog { upto }));
+                }
                 self.log_store.purge(upto.clone()).await?;
                 self.engine.state.io_state_mut().update_purged(Some(upto));
             }
@@ -1793,7 +1791,15 @@ where
                 ref upto,
             } => {
                 self.log_store.save_committed(Some(upto.clone())).await?;
-                self.apply_to_state_machine(seq, already_committed.next_index(), upto.index).await?;
+                let range = sm::ApplyRange {
+                    seq,
+                    since: already_committed.next_index(),
+                    upto: upto.clone(),
+                };
+                if range.since <= range.upto.index {
+                    let due = self.apply_queue.push(range);
+                    self.send_apply(due)?;
+                }
             }
             Command::Replicate { req, target } => {
                 let node = self.replications.get(&target).expect("replication to target node exists");
@@ -1822,6 +1828,11 @@ where
                 }
             }
             Command::StateMachine { command } => {
+                let due = self.apply_queue.flush();
+                self.send_apply(due)?;
+                if command.installs_snapshot() {
+                    self.apply_queue.install_sent(command.seq);
+                }
                 // Just forward a state machine command to the worker.
                 self.sm_handle.send(command).map_err(|_e| {
                     StorageIOError::write_state_machine(AnyError::error("can not send to sm::Worker".to_string()))

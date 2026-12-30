@@ -2220,6 +2220,29 @@ fn completed_general_fel_factory_and_receipt_keep_conditional_operations() {
             3
         );
         assert_eq!(receipt.counts().el_accepted, 3);
+        // FEL credit belongs to a whole served span: one frame without its
+        // enhancement layer, or without the residual applied, withdraws it.
+        let credited = |mut receipt: DvProcessingReceipt| {
+            let session = "00000000-0000-0000-0000-000000000001";
+            let shape = digest('e');
+            receipt
+                .bind_publication(session, shape.clone())
+                .expect("publication binding");
+            receipt
+                .effective_report(&DvProductionRegistry, &completed, session, &shape)
+                .expect("valid receipt")
+                .expect("published window")
+                .fel_contributed()
+        };
+        assert!(credited(receipt.clone()));
+        let mut unpaired = receipt.clone();
+        unpaired.served_frames[1].el_bound = false;
+        assert!(!credited(unpaired));
+        let mut no_residual = receipt.clone();
+        no_residual.served_frames[2]
+            .applied_operations
+            .retain(|operation| *operation != DvOperation::LinearNlqResidual);
+        assert!(!credited(no_residual));
         assert!(make(destination, &keys[..2], &rpus).is_err());
         assert!(make(destination, &keys, &rpus[..2]).is_err());
     }

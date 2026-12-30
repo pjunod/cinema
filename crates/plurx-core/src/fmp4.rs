@@ -1996,6 +1996,13 @@ pub struct PromotionInputs {
     /// deserializes as `false` and promotes exactly as it did.
     #[serde(default)]
     pub strip_dolby_vision: bool,
+
+    /// The parameter sets a generation writes into the random access samples
+    /// that lack them. Unlike the rest it changes samples, not the init, but
+    /// it is the same kind of fact: read once from the whole film, so that a
+    /// generation starting anywhere serves the same bytes.
+    #[serde(default, skip_serializing_if = "HevcEntrySets::is_empty")]
+    pub entry_sets: HevcEntrySets,
 }
 
 impl PromotionInputs {
@@ -2020,7 +2027,7 @@ impl PromotionInputs {
         if let Some(record) = &self.dolby_vision {
             bytes = bytes.checked_add(record.requested_heap_bytes()?)?;
         }
-        Some(bytes)
+        bytes.checked_add(self.entry_sets.requested_heap_bytes()?)
     }
 
     /// What promotion would copy out of this fragment.
@@ -2058,6 +2065,8 @@ impl PromotionInputs {
             // source file and the session's own copy options.
             dolby_vision: None,
             strip_dolby_vision: false,
+            // Never from one fragment: it is a fact about the whole film.
+            entry_sets: HevcEntrySets::default(),
             dvh1_parameter_sets_malformed: dvh1_parameter_sets.is_err(),
             dvh1_parameter_sets: dvh1_parameter_sets.unwrap_or_default(),
             repair_dvh1_depth: false,
@@ -2108,6 +2117,7 @@ impl PromotionInputs {
             && self.hdr10_sei.is_empty()
             && self.dolby_vision.is_none()
             && !self.strip_dolby_vision
+            && self.entry_sets.is_empty()
     }
 }
 
@@ -2754,6 +2764,10 @@ fn write_be_u32(bytes: &mut [u8], at: usize, value: u32) -> Result<(), Fmp4Error
 #[path = "fmp4/dvh1.rs"]
 mod dvh1;
 pub use dvh1::validate_rolling_dvh1_fragment;
+
+#[path = "fmp4/entry_sets.rs"]
+mod entry_sets;
+pub use entry_sets::{HevcActiveSets, HevcEntrySets, HevcEntrySetsScan};
 
 #[path = "fmp4/hdr10plus.rs"]
 mod hdr10plus;

@@ -59,6 +59,8 @@ internal fun MarqueePlayerHeading(
     television: Boolean,
     compact: Boolean,
     onClose: () -> Unit,
+    /** The server a shared title comes from: the pills' last. */
+    from: String? = null,
 ) {
     val chrome = VideoChrome
     Column(Modifier.fillMaxWidth()) {
@@ -84,7 +86,7 @@ internal fun MarqueePlayerHeading(
                     modifier = Modifier.widthIn(max = 980.dp),
                 )
             }
-            if (mediaFacts.isNotEmpty() || method != null) {
+            if (mediaFacts.isNotEmpty() || method != null || from != null) {
                 FlowRow(
                     Modifier.padding(start = if (television) 0.dp else 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -93,6 +95,7 @@ internal fun MarqueePlayerHeading(
                 ) {
                     mediaFacts.forEach { QualityPill(it, chrome.text) }
                     method?.let { PlaybackMethodBadge(it, reasons, chrome) }
+                    from?.let { EncoreFromPill(it) }
                 }
             }
         }

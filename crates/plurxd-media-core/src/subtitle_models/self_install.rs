@@ -244,7 +244,8 @@ pub(super) async fn pass_with(
         }
     }
     if settings.translate_text {
-        let (status, tested) = text_status(state).await?;
+        let (status, tested) =
+            text_status(state.store, state.subtitle_models, state.node_id).await?;
         rows.push(step(state, Target::Text, status, tested, facts, now_ms).await?);
     }
     *state.subtitle_models.self_install.observed.write().await = Some(rows.clone());
@@ -279,10 +280,14 @@ pub async fn ensure_speech(
 
 /// The text bundle's status from metadata and this boot's receipt, in the
 /// speech models' vocabulary. It never hashes the bundle.
-async fn text_status(state: &InstallDeps<'_>) -> Result<(&'static str, Option<i64>), StoreError> {
+pub(crate) async fn text_status(
+    store: &dyn plurx_core::store::Store,
+    models: &Runtime,
+    node_id: &str,
+) -> Result<(&'static str, Option<i64>), StoreError> {
     use crate::subtitle_text_translation::{artifacts, ADAPTER_CONTRACT, MODEL_ID};
-    let identity = if state.subtitle_models.root.is_absolute() {
-        artifacts::bundle_identity(&state.subtitle_models.root).await
+    let identity = if models.root.is_absolute() {
+        artifacts::bundle_identity(&models.root).await
     } else {
         Err("model_store_unavailable".into())
     };
@@ -296,12 +301,12 @@ async fn text_status(state: &InstallDeps<'_>) -> Result<(&'static str, Option<i6
     let engine = crate::subtitle_text_translation::engine_identity()
         .await
         .ok();
-    let receipts = state.store.subtitle_model_receipts(state.node_id).await?;
+    let receipts = store.subtitle_model_receipts(node_id).await?;
     let tested = receipts
         .iter()
         .find(|receipt| {
-            receipt.node_id == state.node_id
-                && receipt.boot_id == state.subtitle_models.boot_id
+            receipt.node_id == node_id
+                && receipt.boot_id == models.boot_id
                 && receipt.model_id == MODEL_ID
                 && receipt.model_sha256 == artifacts::expected_bundle_digest()
                 && receipt.model_file_identity == identity

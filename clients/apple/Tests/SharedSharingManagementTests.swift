@@ -121,7 +121,7 @@ final class SharedSharingManagementTests: XCTestCase {
             XCTAssertEqual(try SharedSharingInvitationQR.scanned(packed), scanned)
             let image = try XCTUnwrap(SharedSharingInvitationQR.image(for: packed))
             XCTAssertEqual(try SharedSharingInvitationQR.decode(XCTUnwrap(image.pngData())), scanned)
-            if row["id"] as? String == "four-nodes" { XCTAssertEqual(image.size.width, CGFloat((101 + 2) * 12)) }
+            if row["id"] as? String == "four-nodes" { XCTAssertEqual(image.size.width, CGFloat(101 * 12)) }
             XCTAssertThrowsError(try SharedSharingInvitationQR.invitation(packed))
         }
         for row in refused {
@@ -129,7 +129,7 @@ final class SharedSharingManagementTests: XCTestCase {
             XCTAssertThrowsError(try SharedSharingInvitationQR.scanned(packed), "\(row["id"] ?? "")")
             XCTAssertNil(SharedSharingInvitationQR.image(for: packed))
         }
-        XCTAssertEqual(SharedSharingInvitationQR.iconModules(93), 19)
+        XCTAssertEqual(QRCodeImage.iconModules(93), 19)
     }
     func testThePackedCodeBelongsOnlyToTheInvitationItCameWith() throws {
         Session.shared.setCredentials(origin: "https://b.test", token: "b-token")

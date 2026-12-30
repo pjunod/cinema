@@ -805,8 +805,10 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         "active_job"
     ),
     r#">=2 THEN 'user_quota'
-    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND active_job IS NULL
-      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') = 'subtitle_text_model_operation' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='subtitle_text_model_operation' AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='subtitle_transcribe_managed' AND NOT ("#,
     subtitle_managed_admission!(),
     r#") THEN 'producer_fenced'
@@ -2006,8 +2008,10 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    /// Learners may compute immutable results, but never own catalogue scans
-    /// or provider passes. Every publication still uses its typed transaction.
+    /// Immutable-result kinds: the artifact-only claim interface accepts
+    /// them, and they never own catalogue scans or provider passes. Every
+    /// publication still uses its typed transaction. Which of them a learner
+    /// may run is [`Self::permits_learner_execution`].
     pub const fn permits_artifact_execution(self) -> bool {
         match self {
             Self::TranscodePrepare
@@ -2040,6 +2044,67 @@ impl JobKind {
             // A catalogue graft, like the levels pass.
             Self::AudioEquivalenceScan => false,
         }
+    }
+
+    /// AI subtitle work: speech recognition, translation, and the model
+    /// installs and self-tests behind them. Embedded-track extraction
+    /// (`SubtitleExtract`) demuxes text the file already carries and is not
+    /// AI work.
+    pub const fn is_ai_subtitle(self) -> bool {
+        matches!(
+            self,
+            Self::SubtitleTranscribe
+                | Self::SubtitleTranscribeManaged
+                | Self::SubtitleModelOperation
+                | Self::SubtitleTranslationPrepare
+                | Self::SubtitleTranslationRange
+                | Self::SubtitleTextTranslate
+                | Self::SubtitleTextTranslateArtifact
+                | Self::SubtitleTextModelOperation
+        )
+    }
+
+    /// Whether a committed, ready learner may run this kind: an immutable
+    /// result that is not AI subtitle work. The owner ruled on 2026-12-19
+    /// that the learner, the cluster's slowest and most loaded node, does no
+    /// AI subtitle work; voters own it.
+    pub const fn permits_learner_execution(self) -> bool {
+        self.permits_artifact_execution() && !self.is_ai_subtitle()
+    }
+}
+
+/// A learner never runs AI subtitle work, but every AI subtitle kind stays
+/// claimable through the artifact-only interface on a voter, and the
+/// learner keeps its other immutable work, plain extraction included.
+#[cfg(test)]
+#[test]
+fn learner_execution_excludes_ai_subtitle_kinds_only() {
+    for kind in [
+        JobKind::SubtitleTranscribe,
+        JobKind::SubtitleTranscribeManaged,
+        JobKind::SubtitleModelOperation,
+        JobKind::SubtitleTranslationPrepare,
+        JobKind::SubtitleTranslationRange,
+        JobKind::SubtitleTextTranslate,
+        JobKind::SubtitleTextTranslateArtifact,
+        JobKind::SubtitleTextModelOperation,
+    ] {
+        assert!(kind.is_ai_subtitle(), "{kind:?}");
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
+        assert!(kind.permits_artifact_execution(), "{kind:?}");
+    }
+    for kind in [
+        JobKind::SubtitleExtract,
+        JobKind::FragmentIndexBuild,
+        JobKind::TranscodePrepare,
+        JobKind::ArtifactHydrate,
+        JobKind::MediaProbe,
+    ] {
+        assert!(!kind.is_ai_subtitle(), "{kind:?}");
+        assert!(kind.permits_learner_execution(), "{kind:?}");
+    }
+    for kind in [JobKind::LibraryScan, JobKind::MetadataRefresh] {
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
     }
 }
 
@@ -4041,6 +4106,20 @@ pub trait BackgroundJobStore: Send + Sync {
         claim: &super::analysis_coordination::AnalysisCoordinationClaim,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// Renew a coordination claim and the lease of its open phase. False when
+    /// the claim is no longer this one.
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Whether an open phase has used up its turn at a contended reader.
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     /// The code a head was quarantined with at this exact epoch and blob.
     async fn copy_index_v3_quarantine_code(
         &self,
@@ -5586,6 +5665,21 @@ impl<T: QueueSql> BackgroundJobStore for T {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::analysis_coordination::retire_claim(self, claim, now_ms).await
+    }
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::analysis_coordination::renew_claim(self, claim, now_ms, lease_expires_ms).await
+    }
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::play_slice_over(self, &phase.custody.custody_id, now_ms).await
     }
     async fn copy_index_v3_quarantine_code(
         &self,

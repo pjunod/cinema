@@ -6507,6 +6507,85 @@ async fn background_preparation_demand_expires_after_one_day_and_dormant_users_a
 }
 
 #[tokio::test]
+async fn a_hot_rendition_names_the_nodes_that_hold_another_generation_of_it() {
+    use plurx_core::store::background_jobs_transcode::artifact_key;
+    for_each_backend(|store, backend| async move {
+        let (user, file_id) = seed_file(&store, "hot-generations").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let watch = store
+            .put_progress(user, file.item_id, 1000, Some(100_000))
+            .await
+            .expect("demand");
+        let recipe = "a".repeat(64);
+        // Two nodes encode one recipe; their bytes, so their manifests, differ.
+        for (node, digest) in [("node-a", 'd'), ("node-b", 'e')] {
+            let mut request = preparation_request(&file, &uuid::Uuid::new_v4().to_string(), 1_000);
+            request.dedupe_key = format!("generation:{node}");
+            request.request.request_id = uuid::Uuid::new_v4().to_string();
+            let EnqueueOutcome::Accepted { job_id, .. } =
+                store.enqueue_job(request).await.expect("demand")
+            else {
+                panic!("{backend}: preparation refused")
+            };
+            let queued = store
+                .background_job(&job_id)
+                .await
+                .expect("job")
+                .expect("job");
+            let ClaimOutcome::Claimed { job } = store
+                .claim_job(ClaimJob {
+                    job_id,
+                    expected_revision: queued.revision,
+                    node_id: node.into(),
+                    boot_id: uuid::Uuid::new_v4().to_string(),
+                    claim_id: uuid::Uuid::new_v4().to_string(),
+                    kind: JobKind::TranscodePrepare,
+                    payload_version: 1,
+                    now_ms: 1_001,
+                    dispatched_at_ms: 1_001,
+                })
+                .await
+                .expect("claim")
+            else {
+                panic!("{backend}: {node} did not claim")
+            };
+            assert!(matches!(
+                store
+                    .publish_transcode_job(PublishTranscodeJob {
+                        token: job.token.expect("token"),
+                        output: TranscodeJobOutput {
+                            recipe_hash: recipe.clone(),
+                            recipe_version: 1,
+                            relative_dir: format!("aa/{node}"),
+                            bytes: 100,
+                            expected_previous_bytes: None,
+                            manifest_digest: digest.to_string().repeat(64),
+                        },
+                        now_ms: 1_002,
+                    })
+                    .await
+                    .expect("publish"),
+                JobPublishOutcome::Published { .. }
+            ));
+        }
+        let hot = store
+            .hot_artifacts(watch.updated_at * 1000)
+            .await
+            .expect("hot artifacts");
+        for (holder, digest, other) in [("node-a", 'd', "node-b"), ("node-b", 'e', "node-a")] {
+            let key = artifact_key(&recipe, &digest.to_string().repeat(64));
+            let artifact = hot
+                .iter()
+                .find(|artifact| artifact.artifact_key == key)
+                .unwrap_or_else(|| panic!("{backend}: {holder}'s generation is hot"));
+            assert_eq!(artifact.holders, [holder], "{backend}");
+            assert_eq!(artifact.occupied, [other], "{backend}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn background_prediction_lifecycle_cancels_only_owned_work_and_playback_adopts_subtitles() {
     use plurx_core::cluster::coordination::LeaseClaim;
     use plurx_core::store::background_jobs_predictions::SyncPredictions;

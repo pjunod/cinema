@@ -12,12 +12,31 @@ pub const SETTINGS_KEY: &str = "subtitles.ai.v1";
 /// Integer compare-and-set generation for [`SETTINGS_KEY`].
 pub const SETTINGS_GENERATION_KEY: &str = "subtitles.ai.generation.v1";
 
+/// How long a text request may wait for its source track to be extracted
+/// before it has a producer. An older one without a producer is abandoned.
+pub const TEXT_PREPARATION_MS: i64 = 900_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IntentRoute {
     Text,
     Audio,
     Download,
+}
+
+/// The node task extracting a text request's source track, and how long its
+/// claim holds without renewal.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TextPreparation {
+    pub owner: String,
+    pub until_ms: i64,
+}
+
+/// What an `auto` request uses if its subtitle turns out to be unusable.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AudioFallback {
+    pub track_index: i64,
+    pub speech_profile_id: String,
 }
 
 /// Durable receipt reserved before submitting the selected producer.
@@ -41,6 +60,31 @@ pub struct Intent {
     pub stored_track_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_input_sha256: Option<String>,
+    /// The viewer left before the text producer existed to be released.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewer_released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation: Option<TextPreparation>,
+    /// Why the text producer could not be submitted. Final until it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_failed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_fallback: Option<AudioFallback>,
+}
+
+impl Intent {
+    /// A text request nobody is preparing now, that still can be.
+    #[must_use]
+    pub fn needs_text_preparation(&self, now_ms: i64) -> bool {
+        self.route == IntentRoute::Text
+            && self.producer_id.is_none()
+            && self.preparation_failed.is_none()
+            && now_ms.saturating_sub(self.issued_at_ms) < TEXT_PREPARATION_MS
+            && self
+                .preparation
+                .as_ref()
+                .is_none_or(|preparation| preparation.until_ms <= now_ms)
+    }
 }
 
 pub enum IntentAccess {
@@ -55,14 +99,39 @@ pub enum IntentAccess {
     },
     Reserve {
         request_id: String,
-        intent: Intent,
+        intent: Box<Intent>,
+    },
+    /// Move a watching text viewer's playhead, which the worker translates
+    /// from. Only the receipt's own playback moves it, and only until that
+    /// viewer releases the work.
+    MoveTextViewer {
+        id: String,
+        playback_id: String,
+        position_ms: i64,
     },
     ReleaseTextViewer {
         id: String,
         playback_id: String,
     },
     Link {
-        request_id: String,
+        id: String,
+        producer_id: String,
+    },
+    /// Claim or renew the extraction of a text request's source track. The
+    /// returned receipt names whoever holds the claim.
+    PrepareText {
+        id: String,
+        owner: String,
+        until_ms: i64,
+    },
+    /// Record that a text request has no producer and will not get one.
+    FailText {
+        id: String,
+        code: String,
+    },
+    /// Give a text request whose subtitle is unusable the audio producer that
+    /// its fallback started.
+    FallBackToAudio {
         id: String,
         producer_id: String,
     },
@@ -260,9 +329,13 @@ pub(super) async fn intent<T: QueueSql>(
         IntentAccess::Latest { source } => {
             source.validate()?;
             body["source"] = json!(source);
+            body["text_since_ms"] = (now_ms - TEXT_PREPARATION_MS).into();
             "json_extract(outcome_json,'$.intent.source')=json(json_extract($1,'$.source'))
              AND (json_type(outcome_json,'$.intent.producer_id')='text'
-               OR json_extract(outcome_json,'$.intent.route')='download')
+               OR json_extract(outcome_json,'$.intent.route')='download'
+               OR (json_extract(outcome_json,'$.intent.route')='text'
+                 AND json_type(outcome_json,'$.intent.preparation_failed') IS NULL
+                 AND json_extract(outcome_json,'$.intent.issued_at_ms')>json_extract($1,'$.text_since_ms')))
              ORDER BY created_at_ms DESC,request_id DESC LIMIT 1"
         }
         IntentAccess::Operation { id } if uuid(&id) => {
@@ -279,6 +352,14 @@ pub(super) async fn intent<T: QueueSql>(
                 && super::subtitle_translation::valid_digest(&intent.digest)
                 && intent.issued_at_ms == now_ms
                 && intent.producer_id.is_none()
+                && !intent.viewer_released
+                && intent.preparation.is_none()
+                && intent.preparation_failed.is_none()
+                && intent.audio_fallback.as_ref().is_none_or(|fallback| {
+                    intent.route == IntentRoute::Text
+                        && (0..=255).contains(&fallback.track_index)
+                        && super::subtitle_translation::valid_digest(&fallback.speech_profile_id)
+                })
                 && intent.track_index >= 0
                 && match intent.route {
                     IntentRoute::Audio => intent.track_index <= 255,
@@ -323,9 +404,47 @@ pub(super) async fn intent<T: QueueSql>(
             ).await?;
             "request_id=json_extract($1,'$.request_id')"
         }
+        IntentAccess::MoveTextViewer {
+            id,
+            playback_id,
+            position_ms,
+        } if uuid(&id) && uuid(&playback_id) && (0..=14_400_000).contains(&position_ms) => {
+            body["id"] = id.into();
+            body["playback"] = playback_id.into();
+            body["position_ms"] = position_ms.into();
+            store.queue_sql(format!(
+                "UPDATE subtitle_translation_requests
+                 SET outcome_json=json_set(outcome_json,'$.intent.position_ms',json_extract($1,'$.position_ms'))
+                 WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
+                 AND expires_at_ms>json_extract($1,'$.now_ms')
+                 AND json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')
+                 AND json_extract(outcome_json,'$.intent.route')='text'
+                 AND json_extract(outcome_json,'$.intent.position_ms')<>json_extract($1,'$.position_ms')
+                 AND COALESCE(json_extract(outcome_json,'$.intent.playback_id'),json_extract($1,'$.id'))=json_extract($1,'$.playback')
+                 AND json_extract(outcome_json,'$.intent.viewer_released') IS NOT 1
+                 AND (json_extract(outcome_json,'$.intent.producer_id') IS NULL
+                   OR EXISTS(SELECT 1 FROM background_job_waiters w
+                   WHERE w.request_scope='subtitle-text-user:' || json_extract($1,'$.user_id')
+                     AND w.request_id=json_extract($1,'$.id')
+                     AND w.job_id=json_extract(outcome_json,'$.intent.producer_id')
+                     AND w.consumer_kind='subtitle_text_translation' AND w.state='pending'))"
+            ), encode(&body)?, true, false).await?;
+            "json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')"
+        }
         IntentAccess::ReleaseTextViewer { id, playback_id } if uuid(&id) && uuid(&playback_id) => {
             body["id"] = id.into();
             body["playback"] = playback_id.into();
+            // Before the producer exists there is no waiter to hand over; the
+            // receipt remembers the release for whoever links the producer.
+            store.queue_sql(format!(
+                "UPDATE subtitle_translation_requests
+                 SET outcome_json=json_set(outcome_json,'$.intent.viewer_released',json('true'))
+                 WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
+                 AND json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')
+                 AND json_extract(outcome_json,'$.intent.route')='text'
+                 AND json_extract(outcome_json,'$.intent.producer_id') IS NULL
+                 AND COALESCE(json_extract(outcome_json,'$.intent.playback_id'),json_extract($1,'$.id'))=json_extract($1,'$.playback')"
+            ), encode(&body)?, true, false).await?;
             // Keep the pending worker interest, its original owner and deadline. The
             // same receipt still replays the producer, but no longer holds a viewer slot.
             store.queue_sql(format!(
@@ -344,24 +463,72 @@ pub(super) async fn intent<T: QueueSql>(
             ), encode(&body)?, true, false).await?;
             "json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')"
         }
-        IntentAccess::Link {
-            request_id,
-            id,
-            producer_id,
-        } if uuid(&request_id) && uuid(&id) && uuid(&producer_id) => {
-            body["request_id"] = request_id.into();
+        IntentAccess::Link { id, producer_id } if uuid(&id) && uuid(&producer_id) => {
             body["id"] = id.into();
             body["producer_id"] = producer_id.into();
             store.queue_sql(format!(
                 "UPDATE subtitle_translation_requests
                  SET outcome_json=json_set(outcome_json,'$.intent.producer_id',json_extract($1,'$.producer_id'))
                  WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
-                 AND request_id=json_extract($1,'$.request_id')
                  AND json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')
                  AND json_extract(outcome_json,'$.intent.route') IN ('audio','text')
                  AND json_extract(outcome_json,'$.intent.producer_id') IS NULL"
             ), encode(&body)?, true, false).await?;
-            "request_id=json_extract($1,'$.request_id') AND json_extract(outcome_json,'$.intent.producer_id')=json_extract($1,'$.producer_id')"
+            "json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id') AND json_extract(outcome_json,'$.intent.producer_id')=json_extract($1,'$.producer_id')"
+        }
+        IntentAccess::PrepareText {
+            id,
+            owner,
+            until_ms,
+        } if uuid(&id) && uuid(&owner) && until_ms > now_ms => {
+            body["id"] = id.into();
+            body["preparation"] = json!(TextPreparation { owner, until_ms });
+            store.queue_sql(format!(
+                "UPDATE subtitle_translation_requests
+                 SET outcome_json=json_set(outcome_json,'$.intent.preparation',json(json_extract($1,'$.preparation')))
+                 WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
+                 AND json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')
+                 AND json_extract(outcome_json,'$.intent.route')='text'
+                 AND json_extract(outcome_json,'$.intent.producer_id') IS NULL
+                 AND json_type(outcome_json,'$.intent.preparation_failed') IS NULL
+                 AND (json_type(outcome_json,'$.intent.preparation') IS NULL
+                   OR json_extract(outcome_json,'$.intent.preparation.until_ms')<=json_extract($1,'$.now_ms')
+                   OR json_extract(outcome_json,'$.intent.preparation.owner')=json_extract($1,'$.preparation.owner'))"
+            ), encode(&body)?, true, false).await?;
+            "json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')"
+        }
+        IntentAccess::FailText { id, code }
+            if uuid(&id) && !code.is_empty() && code.len() <= 64 =>
+        {
+            body["id"] = id.into();
+            body["code"] = code.into();
+            store.queue_sql(format!(
+                "UPDATE subtitle_translation_requests
+                 SET outcome_json=json_set(outcome_json,'$.intent.preparation_failed',json_extract($1,'$.code'))
+                 WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
+                 AND json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')
+                 AND json_extract(outcome_json,'$.intent.route')='text'
+                 AND json_extract(outcome_json,'$.intent.producer_id') IS NULL"
+            ), encode(&body)?, true, false).await?;
+            "json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')"
+        }
+        IntentAccess::FallBackToAudio { id, producer_id } if uuid(&id) && uuid(&producer_id) => {
+            body["id"] = id.into();
+            body["producer_id"] = producer_id.into();
+            store.queue_sql(format!(
+                "UPDATE subtitle_translation_requests
+                 SET outcome_json=json_set(json_remove(outcome_json,'$.intent.preparation','$.intent.text_input_sha256','$.intent.preparation_failed'),
+                   '$.intent.route','audio','$.intent.language',NULL,
+                   '$.intent.track_index',json_extract(outcome_json,'$.intent.audio_fallback.track_index'),
+                   '$.intent.speech_profile_id',json_extract(outcome_json,'$.intent.audio_fallback.speech_profile_id'),
+                   '$.intent.producer_id',json_extract($1,'$.producer_id'))
+                 WHERE {INTENT_RECEIPT} AND user_id=json_extract($1,'$.user_id')
+                 AND json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id')
+                 AND json_extract(outcome_json,'$.intent.route')='text'
+                 AND json_type(outcome_json,'$.intent.audio_fallback')='object'
+                 AND json_extract(outcome_json,'$.intent.producer_id') IS NULL"
+            ), encode(&body)?, true, false).await?;
+            "json_extract(outcome_json,'$.intent.id')=json_extract($1,'$.id') AND json_extract(outcome_json,'$.intent.producer_id')=json_extract($1,'$.producer_id')"
         }
         _ => return Err(invalid()),
     };
@@ -381,8 +548,9 @@ pub enum JoiningWork<'a> {
     Text(&'a JobPayload),
 }
 
-/// Non-terminal AI work this user is waiting on. Exclude only the producer
-/// that the proposed start would actually join.
+/// Non-terminal AI work this user is waiting on, text requests still being
+/// prepared included. Exclude only the producer that the proposed start would
+/// actually join.
 pub(super) async fn active_work<T: QueueSql>(
     store: &T,
     user_id: i64,
@@ -393,7 +561,8 @@ pub(super) async fn active_work<T: QueueSql>(
     if user_id <= 0 || now_ms < 0 {
         return Err(invalid());
     }
-    let mut body = json!({"user_id":user_id,"now_ms":now_ms});
+    let mut body = json!({"user_id":user_id,"now_ms":now_ms,
+        "text_since_ms":now_ms - TEXT_PREPARATION_MS});
     let text_job = match joining {
         Some(JoiningWork::Audio(id)) if id.len() <= 128 => {
             body["audio"] = id.into();
@@ -425,7 +594,15 @@ pub(super) async fn active_work<T: QueueSql>(
             format!(
                 "WITH request(body) AS (VALUES($1)), candidate AS MATERIALIZED
                  (SELECT body,{text_job} AS text_job FROM request)
-                 SELECT json_object('count',{count}) AS result_json FROM candidate"
+                 SELECT json_object('count',{count}
+                  +(SELECT count(*) FROM subtitle_translation_requests
+                    WHERE {INTENT_RECEIPT} AND user_id=json_extract(body,'$.user_id')
+                    AND expires_at_ms>json_extract(body,'$.now_ms')
+                    AND json_extract(outcome_json,'$.intent.route')='text'
+                    AND json_extract(outcome_json,'$.intent.producer_id') IS NULL
+                    AND json_type(outcome_json,'$.intent.preparation_failed') IS NULL
+                    AND json_extract(outcome_json,'$.intent.viewer_released') IS NOT 1
+                    AND json_extract(outcome_json,'$.intent.issued_at_ms')>json_extract(body,'$.text_since_ms'))) AS result_json FROM candidate"
             ),
             encode(&body)?,
             false,

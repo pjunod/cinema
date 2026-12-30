@@ -53,6 +53,19 @@ are built.
   file's facts wait 250 ms; nothing plays.
 - **Select:** a card opens its title page. Resume and Start over play.
 - **Return:** the card, or the band action, that opened the page.
+- **Shared titles:** they sit in Continue Watching among your own and move as
+  any card. `Resume` and `Start over` on a featured shared title start it. A
+  title whose server answers late takes neither focus nor the band.
+
+### Libraries page (`LibrariesOverview.kt`)
+
+- **Arrival:** the last-opened library's card.
+- **Cards:** Left / Right walk them, your libraries then shared ones. Up goes
+  to the tab pill. Down goes to the focused card's titles underneath, or to
+  `Try again` when its server cannot be reached.
+- **Try again:** focus stays on that library's card while the answer comes.
+- **Back:** to the tab pill.
+- **Return:** the card or poster that was opened.
 
 ### Library (`EncoreLibrary.kt`, `LibraryScreen.kt`)
 
@@ -68,6 +81,10 @@ are built.
 - **Posters:** System. Up from the top row reaches the toolbar.
 - **Return:** the poster that was opened, scrolled into view. If it has gone,
   the one now in its place.
+- **A shared library:** the toolbar has no `Files`, and `Sort` only when the
+  server offers more than title order. A filter that matches nothing arrives
+  on `Show all`. There is nothing under the last row unless a later page
+  failed; then `Try again` is there, and the titles it brings take focus.
 
 ### Title page (`EncoreDetail.kt`, `DetailScreen.kt`)
 
@@ -92,6 +109,11 @@ are built.
   focus to More. File details is a second panel, and Back from it returns to
   More.
 - **Return:** the card that opened another page.
+- **A shared title:** `Resume`, `Start over`, `Mark watched`, `More`; `More`
+  holds `Mark watched` again and `Go to` the season or show. While its server
+  is away or cannot play it, the main action is `Try again` and takes focus;
+  there is no `Start over` and no selection line, and `Mark watched` is there
+  only when the page was read. Back returns to the card.
 
 ### Side panel (`EncorePanel.kt`)
 
@@ -123,6 +145,8 @@ setting's value, and the title page's tracks.
   typing. Down reaches `Try again`, which returns focus to the field.
 - **Return:** the poster that was opened, with its results. A new query
   forgets it.
+- **Shared libraries:** their results join after yours and move nothing
+  already drawn. With no results anywhere, focus stays in the field.
 
 ### `View all` rows (`RowScreen.kt`)
 
@@ -199,14 +223,45 @@ setting's value, and the title page's tracks.
 - **Back:** returns to the view it was opened from.
 - **Return:** the row that opened the page or the panel.
 
-### Live TV, Channels (`LibraryChannelsScreen.kt`)
+### Live TV, Channels (`librarychannels/EncoreLibraryChannels.kt`)
 
-- **Arrival:** `Channels` in the switcher while the list loads, then the first
-  channel.
-- **Moves:** as On now: Left from the list goes to the actions under the
-  picture, and Right from the last of them returns to the channel. Up from the
-  first channel goes to `Channels` in the switcher.
-- **Back:** returns to the view it was opened from.
+- **Arrival:** the channel being watched, else the one last left, else the
+  first that can play. While loading, and with no channels, focus stays on the
+  view switcher.
+- **Switcher line:** as On now, then `View` (On now or Guide), `Favorites` and
+  More (`Stop`, `Refresh channels`).
+- **Channels:** Up / Down walk the list; Up from the first goes to the open
+  view's name. Left goes to the buttons under the picture, and Right from the
+  last of them returns to the row. A channel that is not ready takes focus and
+  says why.
+- **Buttons:** `Watch` or `Full screen`, `Watch from start` while a channel
+  plays, `Favorite`.
+- **Select:** a row joins that channel; the channel already playing fills the
+  screen.
+- **Cannot play:** Select lands on `Try again`; Right to `Open <title>`; Down
+  to the row.
+- **Guide:** Live TV's grid and paging line. The programme being watched
+  returns to it; any other opens a panel on its first choice: `Play now` (on
+  now: `Watch <channel>`, then `Watch from start`), then `Watch <channel>` and
+  `Open <title>`. Back closes it onto the cell.
+- **A server with no live television:** there is no switcher, because Channels is
+  the only view. Up from the first channel, and Down from the tab pill, go to the
+  first of the page's actions; with no channels yet, focus arrives on `More`.
+- **Back:** returns to the view Channels was opened from.
+
+### Channels, full screen (`EncoreChannelFullscreen.kt`)
+
+- **Arrival:** `Pause`, with the controls on screen; they hide after a few
+  seconds unless paused or something is open.
+- **Controls:** `Pause` (`Resume live`) · `Watch from start` · `Guide` ·
+  `Channels` · `More`. Left / Right walk them. Up reaches the bar, which shows
+  the time and cannot be moved.
+- **Controls hidden:** Up and Down change channel, skipping those that are off
+  or not ready; Left, Right and Select only show the controls. Play/Pause works
+  throughout.
+- **More:** previous and next channel, favorite, `Stop`, `Report a problem`.
+- **Back:** closes the guide or panel, then hides the controls, then returns
+  to the page on the channel's row, still playing.
 
 ### Live TV, full screen (`EncoreLiveTv.kt`)
 
@@ -245,6 +300,9 @@ setting's value, and the title page's tracks.
   problem.
 - **A failure** arrives on its first action. Left / Right walk the actions, and
   Back leaves.
+- **A shared title:** the same controls without `Info`. A start that takes a
+  while arrives on `Stop`. A drop-out arrives on `Try again`, with `Close`
+  beside it; the place is kept. Back leaves to the title page.
 
 ## 2. Apple TV
 
@@ -324,6 +382,12 @@ the other rows      [card] [card] [card] …
 - **Select:** an action does what it says; a card opens its title. A title that
   is not in the library yet takes focus and opens nothing.
 - **Return from a title:** the control or card that opened it.
+- **Shared titles:** they are cards in Continue Watching; one that arrives
+  late moves neither the focused card nor those before it.
+
+The Libraries page shows a shelf per shared library after your own; an
+unreachable server is one notice with `Try again`, reached with Up and Down
+like any row.
 
 ### 2.4 Library
 
@@ -345,6 +409,9 @@ Movies  840 movies      (search) [Sort: Title] [Show: All] [Files: On disk] [Vie
   keeps what was typed. **On another chip:** the side panel (§2.6), on what the
   chip says. Sort also holds `Jump to`, and View holds `Poster size`.
 - **Return from a title:** its poster, where it was on the screen.
+- **A shared library:** no `Files` and no `Jump to`; `Sort` offers what the
+  server returned. A library that cannot be reached arrives on `Try again`; a
+  later page that fails adds `Try again` under the titles.
 
 ### 2.5 Title page
 
@@ -371,6 +438,10 @@ Episodes   [card] [card]* [card] …
   read, whose blocks take focus so it can scroll.
 - **Return:** a panel returns to the control that opened it, an episode's page
   to its card.
+- **A shared title:** the same path, with `Mark watched` for `Watchlist`, and
+  a row of other titles in the library below the episodes. A title that cannot
+  be read or played arrives on `Try again`. `More` offers `Technical details`,
+  `Go to season`, `Go to show` and `Go to <library>`.
 
 ### 2.6 Side panel
 
@@ -417,6 +488,7 @@ Source: `clients/apple/Sources/EncoreTVSearch.swift` and `SearchView.swift`.
 - **A search that failed:** focus stays on the field; Down reaches `Try again`.
 - **Return from a title:** its poster, with the same results. A new query
   forgets it.
+- **Shared libraries:** their results join after yours as each answers.
 
 ### 2.8 Settings
 
@@ -510,23 +582,19 @@ Fixture scheduled recording                                       [Skip]
 
 ### 2.12 Live TV, Channels
 
-Source: `LibraryChannelsView` in `clients/apple/Sources/LibraryChannels.swift`.
+Source: `clients/apple/Sources/EncoreChannels*.swift`, rows from
+`EncoreChannelRowModel` in `EncoreLive.swift`. Written while the Apple task was
+in progress; check against the finished journeys.
 
-```
-┌ picture ─────────────┐   Fixture channel        [☆]
-│                      │   [On now fixture] [Future fixture]
-└──────────────────────┘   [Watch live]
-```
-
-- **Arrival:** from the tab, the first channel's current programme. From the
-  header by Select, focus stays on the Channels name; Down enters the list.
-- **Left / Right:** a channel's programmes; the picture's actions are beside
-  the list.
-- **Up / Down:** channel by channel; Up from the first goes to the header.
-- **Select:** a current programme plays; a later one opens its details.
-- **Back:** the view Channels was opened from.
-
-Opening Channels gives the tuner back, as leaving the tab does.
+- **Arrival:** as On now: the watched channel's row, else the row last held,
+  else the first. Loading and empty keep focus in the header.
+- **Left / Right:** between a row and the buttons under the picture: `Watch` or
+  `Full screen`, `Watch from start`, `Favorite`.
+- **Up / Down:** row by row; Up from the first goes to the header. `View` there
+  switches On now and Guide; More opens its panel.
+- **Select:** a row joins; the playing channel fills the screen. A later
+  programme in the guide opens `Play now`, `Watch <channel>`, `Open <title>`.
+- **Back:** closes the panel; otherwise the view Channels was opened from.
 
 ### 2.13 Live TV, full screen
 
@@ -604,3 +672,29 @@ by `RemoteChoicePanel` in `clients/apple/Sources/RemoteNavigationViews.swift`.
 - **Select:** makes the choice and closes onto More. Playback info opens in its
   own panel, and Back from it returns to More.
 - **Back:** one press closes the panel onto More.
+
+### 2.16 Shared player
+
+Source: `clients/apple/Sources/EncoreSharedPlayer.swift`. In progress when
+written.
+
+As §2.14, without previews or `Info`. `Audio` is absent when there is one
+track; `Subtitles` groups "In this title" and "Made from the soundtrack". A
+start shows "Starting on <server>" on `Stop`; a failure or drop-out arrives on
+`Try again`, with `Close`.
+
+### 2.17 Channels, full screen
+
+Source: `clients/apple/Sources/EncoreChannelsWatch.swift`. In progress when
+written.
+
+- **Arrival:** `Pause`, with the controls shown.
+- **Controls:** `Pause` (`Resume live`) · `Watch from start` · `Guide` ·
+  `Channels` · `More`. Left / Right walk them; Up reaches the bar, which shows
+  the time and does not seek.
+- **Controls hidden:** Up and Down change channel; other presses show the
+  controls.
+- **More:** `Favorite`, `Open <title>`, `Stop watching`, `Report a problem`.
+- **Back:** closes a panel or the guide, then hides the controls, then returns
+  to Channels on the channel's row.
+

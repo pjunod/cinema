@@ -78,7 +78,7 @@ function tab(stored = new Map()) {
   };
   const run = new Function(
     "document", "window", "sessionStorage", "api", "setTimeout", "clearTimeout", "qrcodegen", "location", "SERVER", "APP_NAME", "esc",
-    `let AUTH_GENERATION=0, TOKEN=null;\n${file("pages/device-sign-in.js")}
+    `let AUTH_GENERATION=0, TOKEN=null;\n${file("pages/qr-code.js")}\n${file("pages/device-sign-in.js")}
      return {deviceSignInShow, deviceSignInStart, deviceSignInStop};`,
   );
   Object.assign(t, run(

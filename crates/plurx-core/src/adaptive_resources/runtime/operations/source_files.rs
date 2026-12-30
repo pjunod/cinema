@@ -872,6 +872,31 @@ impl NodeResourceRuntime {
         member: Uuid,
         request: &mut Option<SourceOpenSpec>,
     ) -> Result<(), OperationError> {
+        self.register_source(owner, index, member, request, true)
+    }
+
+    /// Register a source that will never open, so its retirement can record
+    /// that. Ending admitted work needs no fresh admission: the capacity epoch
+    /// may have moved on, or the runtime may be draining.
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources::runtime) fn queue_source_close(
+        &self,
+        owner: &OwnedPreparation,
+        index: usize,
+        member: Uuid,
+        request: &mut Option<SourceOpenSpec>,
+    ) -> Result<(), OperationError> {
+        self.register_source(owner, index, member, request, false)
+    }
+
+    fn register_source(
+        &self,
+        owner: &OwnedPreparation,
+        index: usize,
+        member: Uuid,
+        request: &mut Option<SourceOpenSpec>,
+        opens: bool,
+    ) -> Result<(), OperationError> {
         self.validate_preparation(owner)?;
         let spec = request.as_ref().ok_or(OperationError::State)?;
         if !cfg!(target_os = "linux")
@@ -887,7 +912,9 @@ impl NodeResourceRuntime {
         if !bundle.installed {
             return Err(OperationError::State);
         }
-        self.eligible(&bundle)?;
+        if opens {
+            self.eligible(&bundle)?;
+        }
         let role = bundle.roles.get_mut(index).ok_or(OperationError::State)?;
         if role.refunded
             || role.transition.is_some()

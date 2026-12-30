@@ -15,6 +15,14 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-12-25 · One method for shared video copies:** Claude, E-45279CB676. The bounded copy builds for Windows and the whole-film copy is deleted. Next: a first real Windows playback run ([Windows port status](WINDOWS-PORT-STATUS.md)).
 
+## 2026-12-24 · Sign in a new device from a signed-in one
+
+- **2026-12-24 · Sign in a new device from a signed-in one:** Landed 2026-12-25 (#3000), not yet run on phones or TVs. [Design](../features/DEVICE-SIGN-IN.md).
+
+## 2026-11-09 · Pipeline contract v2 integration
+
+- **2026-11-09 · Pipeline contract v2 integration:** Owner Claude (resumed 2026-11-11 from the Codex handoff); final qualification in progress. T1–T7 are integrated; review and security corrections are complete. [Promotion #1469](http://forge.lan:3000/noirr/plurx/pulls/1469) carries qualification progress, retained passing evidence and the immutable landing receipt. [Contract](../features/PIPELINE-CONTRACT.md); [historical effort ledger](../archive/PIPELINE-V2-CINEMA-STATUS.md). Paul owns deployment and post-deploy Curator handoff acceptance.
+
 ## 2026-11-07 · Pipeline contract v2 (cinema slice)
 
 Owner Claude (claude-opus-5-5, session 01BCWL9z). Built on `effort/pipeline-v2` as task PRs T1–T7 ([#1404](http://forge.lan:3000/noirr/plurx/pulls/1404)–[#1409](http://forge.lan:3000/noirr/plurx/pulls/1409) and T7 [#1463](http://forge.lan:3000/noirr/plurx/pulls/1463), the INTEGRATION.md rewrite); M0 merged to `main` as 29d61b824. The ledger is archived at [docs/archive/PIPELINE-V2-CINEMA-STATUS.md](../archive/PIPELINE-V2-CINEMA-STATUS.md); T1 is merged into the effort; what is left is review of T2–T7, the Main promotion gate and the qualification receipt.

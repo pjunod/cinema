@@ -178,7 +178,11 @@ jobs:
         run: |
           set -euo pipefail
           profile_dir="$(mktemp -d "$RUNNER_TEMP/store-coverage.XXXXXX")"
-          printf 'STORE_COVERAGE_WORK=%s\nLLVM_PROFILE_FILE=%s/%%p-%%m.profraw\n' "$profile_dir" "$profile_dir" >> "$GITHUB_ENV"
+          # The inventory, shard and its child nodes all run the same binary.
+          # LLVM merges their counters by binary signature instead of keeping a
+          # full raw profile for every process until export.
+          printf 'STORE_COVERAGE_WORK=%s\nLLVM_PROFILE_FILE=%s/%%m.profraw\n' "$profile_dir" "$profile_dir" >> "$GITHUB_ENV"
+          df -h "$profile_dir" . || true
       # `validation.store_shard run` launches the binary with RUST_MIN_STACK
       # raised to 8 MiB (TEST_THREAD_STACK_BYTES): this is a debug build, and
       # the replicated migration tests from old markers overflow libtest's
@@ -197,6 +201,11 @@ jobs:
           --log target/validation/cluster-store-shard-${{ matrix.shard_index }}.log
           --shard-count "$SHARD_COUNT"
           --shard-index ${{ matrix.shard_index }}
+      - name: Measure Store profile space before export
+        if: always() && inputs.measure-coverage && env.STORE_COVERAGE_WORK != ''
+        run: |
+          df -h "$STORE_COVERAGE_WORK" . || true
+          du -sh "$STORE_COVERAGE_WORK" || true
       - name: Record a Store binary build failure
         if: always() && steps.build_store_binary.outcome != 'success'
         run: >-

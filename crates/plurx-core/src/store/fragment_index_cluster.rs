@@ -180,14 +180,13 @@ pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
 }
 
 /// [`analysis_source_capacity_clause`] for the physical phase of a copy
-/// coordinator. Its lease is charged to the analysis group, but a viewer's
-/// start asked for it and it waits in that group (`reader_turns`), so that
-/// group's turn admits it whatever the index backlog was served. One that did
-/// not wait, such as the next start's index after this one, takes the
-/// analysis group's turn like any request.
+/// coordinator. A viewer's start asked for it, and it waits in that group and
+/// is charged to it (`reader_turns::play_charge`), so only that group's turn
+/// admits it while other work waits, ordinary index builds included.
 pub(crate) fn coordination_source_capacity_clause(now: &str, node: &str) -> String {
-    let [foreground, readers, background, turn] =
+    let [foreground, readers, background, _] =
         analysis_source_capacity_terms(now, node, false).map(|(_, term)| term);
+    let others = super::reader_turns::others_want("required.resource_key", now);
     let start = super::reader_turns::start_reads_turn("required.resource_key", now);
     format!(
         "NOT EXISTS (SELECT 1 FROM analysis_required_resources required
@@ -195,7 +194,7 @@ pub(crate) fn coordination_source_capacity_clause(now: &str, node: &str) -> Stri
         {foreground}
         OR {readers}
         OR {background}
-        OR ({turn} AND NOT {start})))"
+        OR ({others} AND NOT {start})))"
     )
 }
 

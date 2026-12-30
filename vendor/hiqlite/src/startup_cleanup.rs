@@ -15,6 +15,8 @@ pub(crate) struct SqliteStorageOwner {
     lifetime: tokio::sync::watch::Sender<()>,
     retirement: tokio::sync::watch::Sender<bool>,
     held_entries: tokio::sync::watch::Sender<bool>,
+    held: tokio::sync::watch::Sender<Option<crate::HeldEntry>>,
+    last_hold: crate::held_entry::LastHold,
 }
 
 #[cfg(feature = "sqlite")]
@@ -24,6 +26,8 @@ impl Default for SqliteStorageOwner {
             lifetime: tokio::sync::watch::channel(()).0,
             retirement: tokio::sync::watch::channel(false).0,
             held_entries: tokio::sync::watch::channel(false).0,
+            held: tokio::sync::watch::channel(None).0,
+            last_hold: Default::default(),
         }
     }
 }
@@ -35,7 +39,13 @@ impl SqliteStorageOwner {
             lifetime: self.lifetime.subscribe(),
             retirement: self.retirement.clone(),
             held_entries: self.held_entries.clone(),
+            held: self.held.subscribe(),
         }
+    }
+
+    /// Plurx patch 44: publish the entry this node's storage refuses.
+    pub(crate) fn hold(&self, entry: crate::HeldEntry) -> crate::held_entry::Holding {
+        crate::held_entry::Holding::new(&self.held, &self.last_hold, entry)
     }
 
     pub(crate) async fn retirement_requested(&self) {
@@ -65,10 +75,16 @@ pub(crate) struct SqliteStorageDrain {
     lifetime: tokio::sync::watch::Receiver<()>,
     retirement: tokio::sync::watch::Sender<bool>,
     held_entries: tokio::sync::watch::Sender<bool>,
+    held: tokio::sync::watch::Receiver<Option<crate::HeldEntry>>,
 }
 
 #[cfg(feature = "sqlite")]
 impl SqliteStorageDrain {
+    /// Plurx patch 44: the entry this node's storage refuses now, if any.
+    pub(crate) fn held(&self) -> tokio::sync::watch::Receiver<Option<crate::HeldEntry>> {
+        self.held.clone()
+    }
+
     /// Stop only work still waiting for snapshot storage admission. Accepted
     /// applies, installs, builds and publication retain their full lifetimes.
     pub(crate) fn request_retirement(&self) {
@@ -119,6 +135,9 @@ struct StorageCleanup {
 /// Actual staged listeners and their spawned connections survive Client handoff.
 #[derive(Default)]
 pub(crate) struct StartupListenerOwner {
+    // A detached split-brain check holds AppState, including the SQLite read
+    // pool and mapped logs. Even an idle one prevents activation on Windows.
+    monitors: Vec<tokio::task::JoinHandle<()>>,
     listeners: Vec<(
         tokio::task::JoinHandle<()>,
         axum_server::Handle<std::net::SocketAddr>,
@@ -126,6 +145,11 @@ pub(crate) struct StartupListenerOwner {
 }
 
 impl StartupListenerOwner {
+    #[cfg(any(feature = "sqlite", feature = "cache"))]
+    pub(crate) fn track_monitors(&mut self, tasks: [tokio::task::JoinHandle<()>; 2]) {
+        self.monitors.extend(tasks);
+    }
+
     pub(crate) fn track(
         &mut self,
         task: tokio::task::JoinHandle<()>,
@@ -135,6 +159,10 @@ impl StartupListenerOwner {
     }
 
     pub(crate) fn stop_admitting(&self) {
+        // Stop the watchdog before its worker. Neither runs durable work.
+        for task in &self.monitors {
+            task.abort();
+        }
         for (_, handle) in &self.listeners {
             handle.graceful_shutdown(None);
         }
@@ -155,6 +183,14 @@ impl StartupListenerOwner {
             }
         }
         self.listeners.clear();
+        for monitor in &mut self.monitors {
+            if let Err(error) = monitor.await
+                && !error.is_cancelled()
+            {
+                return Err(crate::Error::Error(error.to_string().into()));
+            }
+        }
+        self.monitors.clear();
         Ok(())
     }
 }
@@ -655,6 +691,27 @@ where
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
+
+    #[tokio::test]
+    async fn staged_shutdown_releases_monitor_state_before_storage_publication() {
+        let state = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&state);
+        let worker = tokio::spawn(async move {
+            let _state = state;
+            std::future::pending::<()>().await;
+        });
+        let watchdog = tokio::spawn(std::future::pending::<()>());
+        let worker_observer = worker.abort_handle();
+        let watchdog_observer = watchdog.abort_handle();
+        let mut owner = super::StartupListenerOwner::default();
+        owner.track_monitors([watchdog, worker]);
+        assert!(weak.upgrade().is_some());
+        owner.stop_admitting();
+        owner.finish().await.expect("both monitors joined");
+        assert!(worker_observer.is_finished() && watchdog_observer.is_finished());
+        assert!(weak.upgrade().is_none());
+    }
+
     async fn producer_test_state(root: &std::path::Path) -> super::SqliteState {
         super::SqliteState::new(
             &root.join("data").to_string_lossy(),
@@ -994,6 +1051,8 @@ mod tests {
         client.wait_until_healthy_db().await;
         assert!(client.has_retained_startup_resources());
         let state = client.inner.state.as_ref().unwrap();
+        let pool = state.raft_db.read_pool.clone();
+        let reader = pool.get().await.expect("hold a read lease across shutdown");
         let wal = state.raft_db.wal_status.clone();
         let membership = client
             .local_db_raft_metrics()
@@ -1067,6 +1126,18 @@ mod tests {
         );
         release.send(()).unwrap();
         drop(pending_tls);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pool.status().size > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle readers drained while the final lease is still checked out");
+        assert!(
+            probe.try_lock().is_err(),
+            "borrowed SQLite reader still owns storage"
+        );
+        drop(reader);
         tokio::time::timeout(Duration::from_secs(15), drained)
             .await
             .unwrap()
@@ -1080,6 +1151,11 @@ mod tests {
             state.raft_db.sql_writer.is_disconnected(),
             "SQL writer must be terminal before lease release"
         );
+        assert!(
+            pool.is_closed(),
+            "a retained client cannot reuse the old image"
+        );
+        assert_eq!(pool.status().size, 0, "no staged SQLite handle may survive");
         assert!(!client.has_retained_startup_resources());
         probe.try_lock().unwrap();
         let _raft = TcpListener::bind(raft).unwrap();

@@ -198,6 +198,24 @@ impl State {
             || self.attempt_support.is_some()
             || self.native_factory_support.is_some()
     }
+    /// A trial of a boot that has ended keeps its group, so that no second
+    /// trial starts, but it has only files. Support cannot disturb it, and every
+    /// contained producer needs the native factory's support.
+    fn trial_may_run(&self) -> bool {
+        self.trial.as_ref().is_some_and(|members| {
+            members.iter().any(|id| {
+                self.entries.get(id).is_none_or(|entry| {
+                    let files =
+                        crate::resource_custody::rebooted_producer_capacity(entry.resources);
+                    entry.durable.is_none()
+                        || entry.state != ReservationState::UnknownHeld
+                        || entry.memory_claim.is_active_producer()
+                        || entry.resources != files
+                })
+            })
+        })
+    }
+
     fn support_preflight(
         &self,
         profile: FinalizationSupportProfile,
@@ -212,7 +230,7 @@ impl State {
         if self.support_entry(profile.kind).is_some() {
             return Err(AdmissionRefusal::InvalidTransition);
         }
-        if self.trial.is_some() {
+        if self.trial_may_run() {
             return Err(AdmissionRefusal::TrialAlreadyHeld);
         }
         if !self.capacity_observed_at.is_some_and(|at| {

@@ -271,7 +271,7 @@ where C: RaftTypeConfig
 
         let engine = Engine::new(state, eng_config);
 
-        let sm_handle = worker::Worker::spawn(state_machine, tx_notify.clone());
+        let sm_handle = worker::Worker::spawn(state_machine, log_store.get_log_reader().await, tx_notify.clone());
 
         let core: RaftCore<C, N, LS, SM> = RaftCore {
             id: id.clone(),
@@ -280,6 +280,7 @@ where C: RaftTypeConfig
             network,
             log_store,
             sm_handle,
+            apply_queue: Default::default(),
 
             engine,
 

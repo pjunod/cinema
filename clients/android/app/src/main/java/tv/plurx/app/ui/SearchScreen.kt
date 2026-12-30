@@ -45,6 +45,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -61,6 +62,7 @@ import tv.plurx.app.ui.components.RequestInitialFocus
 import tv.plurx.app.ui.components.SafeTopRow
 import tv.plurx.app.ui.components.TvIconButton
 import tv.plurx.app.ui.theme.Muted
+import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.remote.*
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberCoroutineScope
@@ -75,6 +77,32 @@ internal fun searchCount(found: Int): String = when {
     found >= SEARCH_LIMIT -> "First $found results"
     found == 1 -> "1 result"
     else -> "$found results"
+}
+
+/** [searchCount] over both, with what the shared libraries added, or which server could not be asked. */
+internal fun searchLine(local: Int, shared: Int, failed: List<String>): String {
+    val count = if (local >= SEARCH_LIMIT) "First ${local + shared} results" else searchCount(local + shared)
+    return when {
+        failed.isNotEmpty() -> "$count · ${serverList(failed)} could not be searched"
+        shared > 0 -> "$count · $shared from shared libraries"
+        else -> count
+    }
+}
+
+/** Under "Nothing found", when other servers were asked too. */
+internal fun searchedLine(searched: List<String>, failed: List<String>): String {
+    val answered = searched - failed.toSet()
+    val where = "Searched " + serverList(listOf("your libraries") + answered) + "."
+    return if (failed.isEmpty()) where else "$where ${serverList(failed)} could not be searched."
+}
+
+/** Encore's answer when nothing anywhere matches: no button, so focus stays in the field. */
+@Composable
+private fun NothingFound(query: String, shared: SharedSearch, modifier: Modifier = Modifier) {
+    Column(modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Nothing found for \u201c$query\u201d", color = OnBg, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
+        Text(searchedLine(shared.searched, shared.failed), color = Muted, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+    }
 }
 
 /** What a result is, for a grid that mixes kinds: "Movie · 2022". An episode needs its show to mean anything. */
@@ -102,6 +130,14 @@ fun SearchScreen(
     // as it was left, and the card that was opened keeps its place.
     var answered by rememberEntryPresentation("search:answered") { mutableStateOf<String?>(null) }
     val itemFocus = rememberItemFocus()
+    // Encore searches the shared libraries too, beside this server's answer and
+    // never ahead of it. Their titles go after this server's.
+    val everywhere = LocalEncoreTv.current || LocalEncoreTouch.current
+    var others by rememberEntryPresentation("search:shared") { mutableStateOf(SharedSearch("")) }
+    val current = others.takeIf { everywhere && it.query == query && answered == query }
+    val merged = if (current == null || current.items.isEmpty()) results else results + current.items
+    val waiting = everywhere && answered == query && current?.done != true
+    val failed = current?.failed.orEmpty()
     val tabRoot = LocalTabRoot.current
     val remoteNavigation = LocalRemoteNavigation.current
     val remoteScope = LocalRemoteScope.current
@@ -121,8 +157,8 @@ fun SearchScreen(
     val searched by remember(store, profile) { profile?.let(store::recentSearches) ?: flowOf(emptyList()) }.collectAsStateWithLifecycle(emptyList())
     val recent = if (touch) searched.filterNot { it.equals(query.trim(), ignoreCase = true) } else emptyList()
     val ahead = if (recent.isEmpty()) 0 else 1
-    RemoteOrder((listOfNotNull("search:back".takeUnless { tabRoot }, "search:field", "search:clear") + recent.indices.map { "search:recent:$it" } + results.map { "item:" + it.id }).take(16384)) { key ->
-        val index = results.indexOfFirst { "item:" + it.id == key }
+    RemoteOrder((listOfNotNull("search:back".takeUnless { tabRoot }, "search:field", "search:clear") + recent.indices.map { "search:recent:$it" } + merged.map { "item:" + it.id }).take(16384)) { key ->
+        val index = merged.indexOfFirst { "item:" + it.id == key }
         if (index >= 0) coroutineScope.launch { remoteGrid.scrollToItem(if (touch) index + ahead + 1 else index) }
     }
 
@@ -163,6 +199,22 @@ fun SearchScreen(
         }
     }
 
+    LaunchedEffect(query, attempt, everywhere) {
+        if (!everywhere) return@LaunchedEffect
+        if (query.isBlank()) { others = SharedSearch(""); return@LaunchedEffect }
+        if (others.query == query && others.done) {
+            // Asked again for what was watched since: cards keep their places.
+            var latest = others
+            vm.searchShared(query) { latest = it }
+            val now = latest.items.associateBy { it.id }
+            val kept = others.items.mapNotNull { now[it.id] }
+            others = latest.copy(items = kept + latest.items.filter { item -> kept.none { it.id == item.id } })
+            return@LaunchedEffect
+        }
+        delay(300)
+        vm.searchShared(query) { others = it }
+    }
+
     // Search arrives with nothing focused, so the first D-pad press on a
     // television was spent finding something rather than doing something. Only
     // on a television: on a phone the field opens the soft keyboard on focus,
@@ -175,9 +227,9 @@ fun SearchScreen(
         if (television) runCatching { searchFieldFocus.requestFocus() }
         query = ""
     }
-    val direct = remember { television && itemFocus.returning && answered == query && results.isNotEmpty() }
+    val direct = remember { television && itemFocus.returning && answered == query && merged.isNotEmpty() }
     RequestInitialFocus(searchFieldFocus, enabled = television && !direct)
-    itemFocus.Arrive(results.map { it.id }, enabled = direct) { index ->
+    itemFocus.Arrive(merged.map { it.id }, enabled = direct) { index ->
         if (remoteGrid.layoutInfo.visibleItemsInfo.none { it.index == index }) remoteGrid.scrollToItem(index)
     }
 
@@ -213,12 +265,15 @@ fun SearchScreen(
             }
             if (!low) Field(Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = side))
             // An answer that is on its way, or none, leaves the searches before it in reach.
-            if (recent.isNotEmpty() && results.isEmpty() && !loading) Box(Modifier.padding(horizontal = side)) { Recent() }
+            if (recent.isNotEmpty() && merged.isEmpty() && !loading) Box(Modifier.padding(horizontal = side)) { Recent() }
             when {
                 loading -> LoadingBox()
                 // The viewer may still be typing, so this does not take focus.
                 error != null -> EncoreMessage(error.orEmpty(), "Try again", { attempt++ }, arrives = false)
-                results.isEmpty() -> Box(Modifier.fillMaxSize().padding(horizontal = side).padding(bottom = encoreCovered()), contentAlignment = Alignment.Center) {
+                // Nothing here, but the other servers have not all answered.
+                merged.isEmpty() && waiting -> LoadingBox()
+                merged.isEmpty() && current?.searched?.isNotEmpty() == true -> NothingFound(query, current, Modifier.padding(horizontal = side).padding(bottom = encoreCovered()))
+                merged.isEmpty() -> Box(Modifier.fillMaxSize().padding(horizontal = side).padding(bottom = encoreCovered()), contentAlignment = Alignment.Center) {
                     // Between a keystroke and its answer there is nothing to say yet.
                     if (query.isBlank()) { if (recent.isEmpty()) Text("Search your library", color = Muted) } else if (answered == query) Text("No results for “$query”", color = Muted)
                 }
@@ -233,11 +288,11 @@ fun SearchScreen(
                     item("count", span = { GridItemSpan(maxLineSpan) }) {
                         Row(Modifier.fillMaxWidth().padding(top = if (recent.isEmpty()) 8.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
                             EncoreHeading("Results", Modifier.weight(1f))
-                            Text(searchCount(results.size), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(searchLine(results.size, merged.size - results.size, failed), color = Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    itemsIndexed(results, key = { _, item -> item.id }) { index, item ->
-                        PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth, captions = listOf(searchCaption(item))) {
+                    itemsIndexed(merged, key = { _, item -> item.id }) { index, item ->
+                        PosterCard(item, modifier = itemFocus.card(item.id, index), width = posterWidth, captions = listOf(searchCaption(item)), markShared = true) {
                             keep(query.trim())
                             onOpenItem(item.id)
                         }
@@ -258,7 +313,7 @@ fun SearchScreen(
                 Modifier.width(450.dp).remoteAction("search:field", "Search") { RemoteOutcome.Unsupported }.focusRequester(searchFieldFocus),
             )
             if (query.isNotEmpty()) EncoreChip("Clear", clear, Modifier.remoteAction("search:clear", "Clear search") { clear(); RemoteOutcome.Applied }, icon = Icons.Filled.Close)
-            if (answered != null && results.isNotEmpty()) Text(searchCount(results.size), color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
+            if (answered != null && merged.isNotEmpty()) Text(searchLine(results.size, merged.size - results.size, failed), color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1)
         } else SafeTopRow(
             Modifier.fillMaxWidth().padding(start = if (tabRoot) side else side - 12.dp, end = side, top = 8.dp),
         ) {
@@ -299,7 +354,9 @@ fun SearchScreen(
             query.isBlank() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("Search your library", color = Muted)
             }
-            results.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            merged.isEmpty() && waiting -> LoadingBox()
+            merged.isEmpty() && current?.searched?.isNotEmpty() == true -> NothingFound(query, current)
+            merged.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("No results for “$query”", color = Muted)
             }
             else -> LazyVerticalGrid(
@@ -309,9 +366,9 @@ fun SearchScreen(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(22.dp),
             ) {
-                itemsIndexed(results, key = { _, item -> item.id }) { index, item ->
+                itemsIndexed(merged, key = { _, item -> item.id }) { index, item ->
                     PosterCard(
-                        item, modifier = itemFocus.card(item.id, index), width = posterWidth,
+                        item, markShared = everywhere, modifier = itemFocus.card(item.id, index), width = posterWidth,
                         // Among films and shows, an episode needs its show to mean anything.
                         captions = if (encoreTv && item.kind == "episode") listOfNotNull(encoreEpisodeNumber(item), item.show_title).joinToString(" · ").takeIf { it.isNotEmpty() }?.let(::listOf) else null,
                     ) { onOpenItem(item.id) }
