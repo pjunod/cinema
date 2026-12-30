@@ -10,6 +10,9 @@ import SwiftUI
  • Up from the first row lands on Resume and the band grows back. The band has
    no buttons while it is small, so one thin focusable line stands in for them.
  • The band follows focus only once it has rested on a card.
+ • Each row holds its own focus, and what the band shows is `EncoreTVFollower`'s:
+   a move along a row redraws that row and the band, never the page. Held by
+   the page, every press drew all of Home again, and the remote ran ahead of it.
  */
 
 /// Screen positions of Home's two states, from the approved renderings. The
@@ -52,8 +55,8 @@ struct EncoreTVSubject: Equatable {
 }
 
 /// One row of Encore's Home, already resolved to what it shows.
-struct EncoreTVHomeRow: Identifiable {
-    enum Content {
+struct EncoreTVHomeRow: Identifiable, Equatable {
+    enum Content: Equatable {
         case landscape([Item])
         case posters([Item])
         /// A custom row, whose last card opens the rest of it.
@@ -86,11 +89,49 @@ struct EncoreTVHomeRow: Identifiable {
     }
 }
 
-/// Title details the band has asked for, kept while Home is.
+/// What the band shows: the card focus rested on, and the details of the titles
+/// it has asked for. Only the band and the artwork observe it.
 @MainActor
-final class EncoreTVDetails: ObservableObject {
+final class EncoreTVFollower: ObservableObject {
+    struct Followed: Equatable {
+        let subject: EncoreTVSubject
+        let row: String
+    }
+    /// The card the band has followed focus to. Nil shows the feature.
+    @Published private(set) var followed: Followed?
     @Published private var loaded: [Int: ItemDetail] = [:]
+    /// The card with focus, whether or not the band has reached it yet.
+    private(set) var card: MarqueeCardFocus?
+    /// Home takes its first focus once.
+    var claimedFocus = false
+    private var following: Task<Void, Never>?
+
     subscript(id: Int?) -> ItemDetail? { id.flatMap { loaded[$0] } }
+
+    func rest(on card: MarqueeCardFocus, in row: EncoreTVHomeRow, model: AppModel) {
+        self.card = card
+        following?.cancel()
+        guard let subject = row.subject(card.item) else { return }
+        following = Task { [weak self] in
+            try? await Task.sleep(for: EncoreTVHomeMetrics.followDelay)
+            guard let self, !Task.isCancelled else { return }
+            let next = Followed(subject: subject, row: row.title)
+            if self.followed != next { self.followed = next }
+            if let id = subject.item?.id { await self.load(id, model: model) }
+        }
+    }
+
+    /// Focus left a row. The next row may have reported first.
+    func leave(_ card: MarqueeCardFocus) {
+        guard self.card == card else { return }
+        self.card = nil
+        following?.cancel()
+    }
+
+    func showFeature() {
+        following?.cancel()
+        if followed != nil { followed = nil }
+    }
 
     func load(_ id: Int, model: AppModel) async {
         // A shared title's page belongs to its own server, not to this number.
@@ -99,11 +140,11 @@ final class EncoreTVDetails: ObservableObject {
     }
 }
 
-struct EncoreTVHome<Recovery: View>: View {
-    private enum Action: Hashable { case play, details, startOver, above }
+/// The controls of the band, and the unseen line that leads back to them.
+private enum EncoreTVBandAction: Hashable { case play, details, startOver, above }
 
+struct EncoreTVHome<Recovery: View>: View {
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let feature: TvTheaterFeature?
     let rows: [EncoreTVHomeRow]
@@ -111,87 +152,116 @@ struct EncoreTVHome<Recovery: View>: View {
     let openBinge: (BingeRailCard) -> Void
     @ViewBuilder let recovery: Recovery
 
-    @StateObject private var details = EncoreTVDetails()
-    @FocusState private var action: Action?
-    @FocusState private var card: MarqueeCardFocus?
-    @State private var remembered: [String: Int] = [:]
+    /// Held, not observed: the page does not redraw for what the band shows.
+    @State private var follower = EncoreTVFollower()
+    @FocusState private var action: EncoreTVBandAction?
     @State private var browsing = false
-    /// The card the band has followed focus to. Nil shows the feature.
-    @State private var followed: EncoreTVSubject?
-    @State private var followedRow: String?
-    @State private var claimedFocus = false
 
     private var small: Bool { browsing || feature == nil }
-    private var subject: EncoreTVSubject? {
-        if small, let followed { return followed }
-        return feature.map { EncoreTVSubject($0.item) } ?? rows.first.flatMap { row in row.focusIDs.first.flatMap(row.subject) }
+    /// What the band shows until focus has rested on a card.
+    private var opening: EncoreTVSubject? {
+        feature.map { EncoreTVSubject($0.item) } ?? rows.first.flatMap { row in row.focusIDs.first.flatMap(row.subject) }
     }
     private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.28) }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            band
+            EncoreTVBand(follower: follower, feature: feature, opening: opening, small: small,
+                         presentation: presentation, action: $action)
             shelves
                 .padding(.top, small ? EncoreTVHomeMetrics.smallRows : EncoreTVHomeMetrics.fullRows)
         }
         .padding(.top, EncoreTVHomeMetrics.barHeight)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(alignment: .top) {
-            EncoreTVBackdrop(path: artwork, height: small ? EncoreTVHomeMetrics.smallArtwork : EncoreTVHomeMetrics.fullArtwork)
-                .marqueeProbe("home:artwork")
-                .padding(.horizontal, -MarqueeTVMetrics.safeArea.leading)
-                .padding(.top, -MarqueeTVMetrics.safeArea.top)
-        }
+        .background(alignment: .top) { EncoreTVBandArtwork(follower: follower, opening: opening, small: small) }
         .animation(motion, value: small)
-        .animation(motion, value: subject)
         .onChange(of: action) { _, value in
             guard let value else { return }
             browsing = false
-            followed = nil
+            follower.showFeature()
             guard value == .above else { return }
             Task { @MainActor in
                 await Task.yield()
                 if action == .above { action = .play }
             }
         }
-        .onChange(of: card) { _, value in
-            guard let value else { return }
-            browsing = true
-            remembered[value.shelf] = value.item
-        }
-        .task(id: card) {
-            guard let card, let next = rows.first(where: { $0.id == card.shelf })?.subject(card.item) else { return }
-            try? await Task.sleep(for: EncoreTVHomeMetrics.followDelay)
-            guard !Task.isCancelled else { return }
-            followed = next
-            followedRow = rows.first { $0.id == card.shelf }?.title
-            if let id = next.item?.id { await details.load(id, model: model) }
-        }
         .task(id: feature?.item.id) {
-            if let id = feature?.item.id { await details.load(id, model: model) }
+            if let id = feature?.item.id { await follower.load(id, model: model) }
         }
-        .task(id: feature == nil ? rows.first?.id : "feature") {
-            guard !claimedFocus else { return }
+        .task(id: feature == nil) {
+            guard feature != nil, !follower.claimedFocus else { return }
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
-            if action == nil, card == nil {
-                if feature != nil { action = .play }
-                else if let row = rows.first, let id = row.focusIDs.first { card = .init(shelf: row.id, item: id) }
-            }
-            claimedFocus = true
+            if action == nil, follower.card == nil { action = .play }
+            follower.claimedFocus = true
         }
     }
 
-    // MARK: Band
+    // MARK: Rows
 
-    private var detail: ItemDetail? { details[subject?.item?.id] }
-    private var artwork: String? { subject?.item?.backdrop ?? detail?.item.backdrop }
+    /// Up from the first row. It holds focus until Resume is drawn. It scrolls
+    /// with the rows, so from a lower row the row above is always nearer: it
+    /// needs no rule about when it may take focus, which two quick Ups outran.
+    /// It sits above all of them, a row that offers Retry included.
+    @ViewBuilder private var bandReturn: some View {
+        if feature != nil, small || action == .above {
+            Button {} label: { Palette.bg.opacity(0.02).frame(maxWidth: .infinity).frame(height: 24) }
+                .buttonStyle(EncoreTVUnseenButtonStyle())
+                .focused($action, equals: .above)
+                .focusSection()
+                .accessibilityLabel(feature?.eyebrow ?? "")
+                .accessibilityIdentifier("home-band-return")
+        }
+    }
+
+    private var shelves: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: MarqueeTVMetrics.rowSpacing) {
+                    recovery
+                    ForEach(rows) { row in
+                        EncoreTVHomeRowView(row: row, arrives: feature == nil && row.id == rows.first?.id,
+                                            follower: follower, focused: { if !browsing { browsing = true } }, openBinge: openBinge)
+                            .equatable()
+                            .id(row.id)
+                    }
+                }
+                .scrollTargetLayout()
+                .overlay(alignment: .top) { bandReturn.offset(y: -30) }
+                .padding(.bottom, 60)
+            }
+            .scrollTargetBehavior(.viewAligned)
+            .encorePageScroll()
+            // Below the fold until the viewer goes there; never the way back up.
+            .onChange(of: small) { _, small in if !small, let first = rows.first { proxy.scrollTo(first.id, anchor: .top) } }
+        }
+    }
+}
+
+/// The title, facts and actions above the rows.
+private struct EncoreTVBand: View {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var follower: EncoreTVFollower
+    let feature: TvTheaterFeature?
+    let opening: EncoreTVSubject?
+    let small: Bool
+    @ObservedObject var presentation: HomeFeaturePresentation
+    let action: FocusState<EncoreTVBandAction?>.Binding
+
+    private var subject: EncoreTVSubject? { small ? follower.followed?.subject ?? opening : opening }
+    private var detail: ItemDetail? { follower[subject?.item?.id] }
     private var file: MediaFile? { detail?.files?.first { $0.available != false } }
+
+    var body: some View {
+        band.animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: subject)
+    }
 
     @ViewBuilder private var band: some View {
         if let subject {
             VStack(alignment: .leading, spacing: 0) {
-                if let eyebrow = small ? followedRow : feature?.eyebrow {
+                if let eyebrow = small ? follower.followed?.row : feature?.eyebrow {
                     Text(eyebrow.uppercased())
                         .font(.system(size: MarqueeTVMetrics.secondary, weight: .semibold))
                         .tracking(2.8)
@@ -296,27 +366,27 @@ struct EncoreTVHome<Recovery: View>: View {
                 }
             }
             .buttonStyle(buttonStyle)
-            .focused($action, equals: .play)
+            .focused(action, equals: .play)
             .accessibilityIdentifier("theater-play")
             .remoteControl("home-feature:play", label: resumes ? "Resume" : "Play") { play(item) }
 
             NavigationLink(value: item.route) { Text("Details") }
                 .buttonStyle(buttonStyle)
-                .focused($action, equals: .details)
+                .focused(action, equals: .details)
                 .accessibilityIdentifier("theater-details")
                 .remoteControl("home-feature:details", label: "Details") { navigation.navigate(to: item.route) }
 
             if resumes {
                 Button("Start over") { play(item, fromStart: true) }
                     .buttonStyle(buttonStyle)
-                    .focused($action, equals: .startOver)
+                    .focused(action, equals: .startOver)
                     .accessibilityIdentifier("theater-start-over")
                     .remoteControl("home-feature:restart", label: "Start over") { play(item, fromStart: true) }
             }
         }
         .padding(.top, 26)
         .focusSection()
-        .defaultFocus($action, .play, priority: .userInitiated)
+        .defaultFocus(action, .play, priority: .userInitiated)
     }
 
     private var buttonStyle: MarqueeTVPillButtonStyle {
@@ -328,44 +398,63 @@ struct EncoreTVHome<Recovery: View>: View {
         // Sample the visible output before the player cover changes the route.
         presentation.requestPlay(item.id, capabilities: Caps.snapshot(displayPeak: model.hdrDisplayPeak), fromStart: fromStart)
     }
+}
 
-    // MARK: Rows
+/// The band's artwork, behind the whole page.
+private struct EncoreTVBandArtwork: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject var follower: EncoreTVFollower
+    let opening: EncoreTVSubject?
+    let small: Bool
 
-    /// Up from the first row. It holds focus until Resume is drawn. It scrolls
-    /// with the rows, so from a lower row the row above is always nearer: it
-    /// needs no rule about when it may take focus, which two quick Ups outran.
-    /// It sits above all of them, a row that offers Retry included.
-    @ViewBuilder private var bandReturn: some View {
-        if feature != nil, small || action == .above {
-            Button {} label: { Palette.bg.opacity(0.02).frame(maxWidth: .infinity).frame(height: 24) }
-                .buttonStyle(EncoreTVUnseenButtonStyle())
-                .focused($action, equals: .above)
-                .focusSection()
-                .accessibilityLabel(feature?.eyebrow ?? "")
-                .accessibilityIdentifier("home-band-return")
-        }
+    var body: some View {
+        let subject = small ? follower.followed?.subject ?? opening : opening
+        EncoreTVBackdrop(path: subject?.item?.backdrop ?? follower[subject?.item?.id]?.item.backdrop,
+                         height: small ? EncoreTVHomeMetrics.smallArtwork : EncoreTVHomeMetrics.fullArtwork)
+            .marqueeProbe("home:artwork")
+            .padding(.horizontal, -MarqueeTVMetrics.safeArea.leading)
+            .padding(.top, -MarqueeTVMetrics.safeArea.top)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.28), value: subject)
     }
+}
 
-    private var shelves: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: MarqueeTVMetrics.rowSpacing) {
-                    recovery
-                    ForEach(rows) { row in shelf(row).id(row.id) }
-                }
-                .scrollTargetLayout()
-                .overlay(alignment: .top) { bandReturn.offset(y: -30) }
-                .padding(.bottom, 60)
+/// One row, with the focus and the memory of its own cards. Equal while it
+/// shows the same titles, so the page can redraw around it.
+private struct EncoreTVHomeRowView: View, Equatable {
+    @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    let row: EncoreTVHomeRow
+    /// Home has no feature, so its first focus is this row's first card.
+    let arrives: Bool
+    let follower: EncoreTVFollower
+    let focused: () -> Void
+    let openBinge: (BingeRailCard) -> Void
+
+    @FocusState private var card: MarqueeCardFocus?
+    @State private var remembered: Int?
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.row == b.row && a.arrives == b.arrives }
+
+    var body: some View {
+        shelf
+            .onChange(of: card) { old, value in
+                if let value {
+                    focused()
+                    remembered = value.item
+                    follower.rest(on: value, in: row, model: model)
+                } else if let old { follower.leave(old) }
             }
-            .scrollTargetBehavior(.viewAligned)
-            .encorePageScroll()
-            // Below the fold until the viewer goes there; never the way back up.
-            .onChange(of: small) { _, small in if !small, let first = rows.first { proxy.scrollTo(first.id, anchor: .top) } }
-        }
+            .task(id: arrives) {
+                guard arrives, !follower.claimedFocus else { return }
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                if follower.card == nil, let id = row.focusIDs.first { card = .init(shelf: row.id, item: id) }
+                follower.claimedFocus = true
+            }
     }
 
-    @ViewBuilder private func shelf(_ row: EncoreTVHomeRow) -> some View {
-        let last = remembered[row.id].flatMap { row.focusIDs.contains($0) ? $0 : nil }
+    @ViewBuilder private var shelf: some View {
+        let last = remembered.flatMap { row.focusIDs.contains($0) ? $0 : nil }
         switch row.content {
         case .landscape(let items):
             MarqueeTVShelf(title: row.title, shelf: row.id, items: items, landscape: true, focus: $card, remembered: last)
@@ -474,7 +563,7 @@ private struct EncoreTVRail<Cards: View>: View {
                 .foregroundStyle(Palette.onBg)
                 .accessibilityAddTraits(.isHeader)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: MarqueeTVMetrics.cardSpacing) { cards }
+                LazyHStack(alignment: .top, spacing: MarqueeTVMetrics.cardSpacing) { cards }
                     .padding(.vertical, 24)
             }
             .scrollClipDisabled()

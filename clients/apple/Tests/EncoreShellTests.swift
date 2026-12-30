@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 import SwiftUI
 import UIKit
@@ -21,6 +22,34 @@ final class EncoreShellTests: XCTestCase {
         // Opening Recordings saves it as the Live TV view for the next launch.
         UserDefaults.standard.set(savedLiveView, forKey: "plurx.liveTvView")
     }
+
+    #if os(tvOS)
+    /// Holding a direction passes many cards. The band draws once, for the card
+    /// focus rests on, and not for each one on the way.
+    func testTheBandDrawsOnceForARunOfQuickMoves() async throws {
+        let model = AppModel(startServices: false)
+        // Below zero, so no details are asked for.
+        let items = (1...14).map { Item(id: -$0, kind: "movie", title: "Film \($0)") }
+        let row = EncoreTVHomeRow(id: "shelf:2", title: "Recently Added", content: .posters(items))
+        let follower = EncoreTVFollower()
+        var draws = 0
+        let watching = follower.objectWillChange.sink { draws += 1 }
+        defer { watching.cancel() }
+        for item in items {
+            if let card = follower.card { follower.leave(card) }
+            follower.rest(on: .init(shelf: row.id, item: item.id), in: row, model: model)
+        }
+        XCTAssertEqual(draws, 0)
+        try await Task.sleep(for: EncoreTVHomeMetrics.followDelay * 3)
+        XCTAssertEqual(draws, 1)
+        XCTAssertEqual(follower.followed?.subject.heading, "Film 14")
+        XCTAssertEqual(follower.followed?.row, "Recently Added")
+        // The next row reports its card before this one reports losing focus.
+        follower.rest(on: .init(shelf: "shelf:4", item: -1), in: row, model: model)
+        follower.leave(.init(shelf: row.id, item: -14))
+        XCTAssertEqual(follower.card?.shelf, "shelf:4")
+    }
+    #endif
 
     private struct Shell {
         let model: AppModel
