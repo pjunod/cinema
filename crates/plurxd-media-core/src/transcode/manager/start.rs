@@ -3721,6 +3721,9 @@ impl TranscodeManager {
             preserve,
             options.convert_dolby_vision,
         );
+        // This start's own probe of the source carries no census record.
+        #[cfg(target_os = "linux")]
+        let video_options = video_options.with_recorded_census(&file, stored_probe.as_deref());
         // Generated HDR10+ for a stripped copy on a display with no known
         // peak, from the title's current scan. Its picture clock needs a
         // timestamped container: `-copyts` passes a transport stream's

@@ -631,6 +631,19 @@ impl CopyVideoOptions {
         self.hevc_parameter_sets_vary
     }
 
+    /// Take the census verdict from the catalog's stored probe, for options
+    /// built from another probe of the same source.
+    ///
+    /// The census is grafted onto the stored probe. A start that plans from a
+    /// probe it has just taken of the source sees the media facts but not that
+    /// record, so without this it would copy a varying title as an unmeasured
+    /// one. A record for another revision of the file says nothing here.
+    pub fn with_recorded_census(mut self, source: &MediaFile, stored_probe: Option<&str>) -> Self {
+        self.hevc_parameter_sets_vary |=
+            hevc_census::in_band_parameter_sets_vary(source, stored_probe);
+        self
+    }
+
     pub const fn with_parameter_set_promotion(mut self, required: bool) -> Self {
         self.promote_hevc_parameter_sets = required;
         self

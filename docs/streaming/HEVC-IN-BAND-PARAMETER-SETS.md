@@ -260,6 +260,9 @@ whose sets never change, or whose keyframes all carry them, keeps its bytes.
   usually never changes them. Without a census, bare keyframes before the first
   change have already been served without sets, so a seek back to one after
   playing past the change decodes with the later PPS until the index exists.
+  A Linux start plans from a probe it takes of the source itself, which has no
+  census in it, so it reads the verdict from the stored probe. Until 2026-12-30
+  it did not, and copied a `varying` title as an unmeasured one.
 - **Not covered: a rolling start past the last change.** Such a copy never
   reads the definition in force, and the sample entry's may be stale. Only
   reading the film from its start would tell, which is what the index pass
