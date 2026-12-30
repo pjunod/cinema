@@ -2656,9 +2656,9 @@ mod tests {
     async fn an_auto_copy_that_names_no_row_is_bound_to_its_own_copy_row() {
         use super::super::create::{resolve_plan, CreateSession, PlanInputs};
         let (state, user, file, _root) = actual_intake_state().await;
-        let resolve = |codec: &str, quality: serde_json::Value, stalled: bool| {
+        let plan = |codec: &str, quality: serde_json::Value, stalled: bool, audio: Option<i64>| {
             let mut body: CreateSession = serde_json::from_value(serde_json::json!({
-                "playback_id": "auto-copy", "copy": true, "quality_auto": true,
+                "playback_id": "auto-copy", "copy": true, "quality_auto": true, "audio": audio,
                 "caps": {"v":2,"video":[{"codec":codec,"present":["sdr"]}],
                     "containers":["mp4"],"transports":["hls"],"audio":["aac"]},
                 "intent": {"lifetime_id":"viewer","recipe_revision":1,"destination_revision":1,
@@ -2682,6 +2682,9 @@ mod tests {
                 incumbent_receipt: None,
             };
             resolve_plan(inputs, None, body)
+        };
+        let resolve = |codec: &str, quality: serde_json::Value, stalled: bool| {
+            plan(codec, quality, stalled, None)
         };
         let auto = serde_json::json!({"mode":"auto"});
         let bound = resolve("h264", auto.clone(), false)
@@ -2718,6 +2721,14 @@ mod tests {
                 &plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id }
             )
         );
+        // A negative index names no track, bound or not.
+        assert_eq!(
+            bound.intent_fingerprint,
+            plan("h264", auto.clone(), false, Some(-1))
+                .await
+                .expect("a negative track")
+                .intent_fingerprint
+        );
         // Original is not Auto, a client that cannot decode the source has no
         // copy row, and a stall reopen is stepped down by the manager: none is
         // bound, refused, or turned into an encode.
@@ -2736,6 +2747,54 @@ mod tests {
                 crate::transcode::SessionKind::Copy { .. }
             ));
         }
+    }
+
+    /// Another audio output moves an encode row's id, so the web player cannot
+    /// name it. The picture must stay where it was, even when another height
+    /// is the one Auto would choose afresh.
+    #[tokio::test]
+    async fn a_route_reopen_that_names_no_row_keeps_its_height() {
+        use super::super::create::{resolve_plan, CreateSession, PlanInputs};
+        let (state, user, file, _root) = actual_intake_state().await;
+        let resolve = |height: i64, route: bool| {
+            let mut body: CreateSession = serde_json::from_value(serde_json::json!({
+                "playback_id": "route-reopen", "quality_auto": true, "height": height,
+                "caps": {"v":2,"video":[{"codec":"h264","present":["sdr"]}],
+                    "containers":["mp4"],"transports":["hls"],"audio":["aac"]},
+                "intent": {"lifetime_id":"viewer","recipe_revision":1,"destination_revision":1,
+                    "transport_revision":1,"selection":{"quality":{"mode":"auto","height":height},
+                    "codec":"auto","dynamic_range":"auto","audio_track":null,"audio_offset_ms":0,
+                    "subtitles":{"mode":"off"}}},
+            }))
+            .expect("web create");
+            if route {
+                body.previous_session_id = Some(uuid::Uuid::new_v4().to_string());
+                body.reopen_reason = Some(crate::transcode::ReopenReason::Route);
+            }
+            let inputs = PlanInputs {
+                snapshot: None,
+                state: &state,
+                user_id: user.id,
+                file_id: file.id,
+                source: Some(&file),
+                network_prior: None,
+                network_identity: None,
+                incumbent_receipt: None,
+            };
+            resolve_plan(inputs, None, body)
+        };
+        let picked = |plan: &crate::transcode::source_playback::ResolvedPlan| {
+            let row = plan.selected_candidate.as_ref().expect("encode row");
+            assert_eq!(row.route, CandidateRoute::Encode);
+            (row.target_height, row.recipe_digest)
+        };
+        let (high, recipe) = picked(&resolve(1080, true).await.expect("1080"));
+        assert_eq!(high, 1080);
+        state.transcode.prove_candidate_production_for_test(recipe);
+        let fresh = resolve(480, false).await.expect("fresh Auto");
+        assert_eq!(picked(&fresh).0, 1080, "Auto afresh takes the proven row");
+        let reopened = resolve(480, true).await.expect("route reopen");
+        assert_eq!(picked(&reopened).0, 480, "only the audio changed");
     }
 
     #[test]

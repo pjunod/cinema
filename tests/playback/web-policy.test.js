@@ -7716,6 +7716,8 @@ asyncTest("Safari's create names a copy row only under the audio claim that plan
   player.qualityCandidateId = "encode";
   assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", candidate_id: "encode", height: 1080 }, "an encode row is the same under both");
   // The player moved to a stereo output: the encode's AAC layout, and so its id, is another.
+  h.setOutputChannels(6);
+  assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", candidate_id: "encode", height: 1080 }, "AAC is encoded at six channels for six and eight");
   h.setOutputChannels(2);
   assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", height: 1080 }, "an output change plans another encode");
   h.setOutputChannels(8);
