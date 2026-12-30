@@ -88,6 +88,18 @@ pub(super) struct Operations {
     protections: BTreeMap<Uuid, Vec<Arc<protection::RoleProtection>>>,
 }
 
+#[cfg(target_os = "linux")]
+impl Operations {
+    // Direct sources and their read domain cannot own copy or planning work.
+    // Consult the published plan before touching the bundle: even queuing a
+    // waiter behind journal preparation can deny the opener its next try_lock.
+    fn direct_only(&self, id: &Uuid) -> bool {
+        self.protections
+            .get(id)
+            .is_some_and(|roles| !roles.is_empty() && roles.iter().all(|role| role.direct))
+    }
+}
+
 /// Data describing missing roles, in reserve_families' family/role order. The
 /// runtime supplies the ACTUAL graph generation and daemon identity itself.
 #[cfg(test)]
@@ -111,6 +123,11 @@ pub(crate) struct OwnedPreparation {
     state: Arc<AsyncMutex<Bundle>>,
 }
 impl OwnedPreparation {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) async fn hold_preparation_for_test(&self) -> impl Drop + '_ {
+        self.state.lock().await
+    }
+
     #[cfg(unix)]
     pub(in crate::adaptive_resources::runtime) fn finite_identity(
         &self,
@@ -2133,20 +2150,21 @@ impl NodeResourceRuntime {
         Ok(())
     }
 
-    /// Explicit existing-supervisor entry, not a timer/TTL task. Handles remain
-    /// process-local and permit cleanup only; requests cannot deserialize them.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(
-            dead_code,
-            reason = "Current direct/copy/planning native callers are Linux-only; preserve portable original-owner preparation and cleanup APIs for unsupported-platform refusal coverage."
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn retained_preparations(&self) -> Result<Vec<OwnedPreparation>, OperationError> {
+        self.select_preparations(|_, _| true)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn select_preparations(
+        &self,
+        include: impl Fn(&Operations, &Uuid) -> bool,
+    ) -> Result<Vec<OwnedPreparation>, OperationError> {
         let book = self.operations.lock().map_err(|_| OperationError::State)?;
         Ok(book
             .bundles
             .iter()
+            .filter(|(id, _)| include(&book, id))
             .map(|(id, state)| OwnedPreparation {
                 ledger: self.ledger.id,
                 id: *id,

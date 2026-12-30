@@ -649,6 +649,12 @@ struct LocalDirectNode {
 
 impl LocalDirectNode {
     async fn open() -> Self {
+        // A failed first range never reaches the slot-release assertion.
+        // Keep the refusal stage and capacity evidence in the test output.
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_env_filter("plurxd::transcode=warn")
+            .try_init();
         let node = crate::test_runtime::RealRuntime::open().await;
         let runtime = node.handle();
         let root = crate::test_tempdir().expect("direct play root");

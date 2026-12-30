@@ -102,6 +102,38 @@ fn assert_nothing_held(runtime: &NodeResourceRuntime) {
     assert!(runtime.direct_read_domain.lock().unwrap().is_none());
 }
 
+#[tokio::test]
+async fn copy_repair_cannot_queue_ahead_of_a_direct_open() {
+    let root = crate::test_tempdir().unwrap();
+    let path = root.path().join("source");
+    std::fs::write(&path, b"original source").unwrap();
+    let runtime = actual_runtime(root.path());
+    let first = play(&runtime, &path, 1);
+    let next = play(&runtime, &path, 2);
+
+    // Simulate the journal holding the first domain + source and a later
+    // source-only preparation. A queued Tokio waiter can take the permit
+    // before the opening task registers its file with try_lock.
+    let domain = first.owner.preparation.hold_preparation_for_test().await;
+    let range = next.owner.preparation.hold_preparation_for_test().await;
+    tokio::select! {
+        biased;
+        result = runtime.maintain_failed_copy_admissions(deadline()) => {
+            assert_eq!(result.unwrap(), 0);
+        }
+        () = tokio::task::yield_now() => panic!("copy repair waited on a direct source"),
+    }
+    drop(range);
+    drop(domain);
+    first.owner.open(deadline()).await.expect("first range");
+    next.owner.open(deadline()).await.expect("shared domain");
+    for source in [first, next] {
+        let mut ticket = source.retire().await;
+        ticket.finish_retirement(deadline()).await.unwrap();
+    }
+    assert_nothing_held(&runtime);
+}
+
 /// The journal refused the prepare, so there is no obligation to settle and
 /// no source was opened. The retirement used to ask for that prepare again
 /// forever, which kept the play's owner slot and charge until restart.
