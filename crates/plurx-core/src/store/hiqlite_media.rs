@@ -30,7 +30,7 @@ use crate::domain::{
     ProbeResult, RecentItem, WatchRollup, WatchState,
 };
 use crate::error::StoreError;
-use crate::mediafacts::standard_height_sql;
+use crate::mediafacts::{best_file_order_sql, standard_height_sql};
 use crate::mediafacts::{FactsRow, MediaFacts};
 
 const ITEM_COLS: &str = "id, library_id, kind, parent_id, title, sort_title, year, overview, \
@@ -1482,7 +1482,8 @@ impl HiqliteAuthStore {
                     "local_files_for_item",
                     format!(
                         "SELECT {FILE_COLS} FROM files WHERE item_id = $1 \
-                         ORDER BY height DESC, bitrate DESC, path"
+                         ORDER BY {}",
+                        best_file_order_sql!()
                     ),
                     params!(item_id),
                 )
@@ -1552,17 +1553,17 @@ impl HiqliteAuthStore {
         let ids = ids_json(ids)?;
         Ok(self
             .client()
-            .query_map::<FactsSqlRow, _>("local_item_media_facts", 
+            .query_map::<FactsSqlRow, _>(
+                "local_item_media_facts",
                 concat!(
                     "WITH ranked AS ( \
                          SELECT item_id, \
                                 COUNT(*) OVER (PARTITION BY item_id) AS files, \
                                 SUM(size) OVER (PARTITION BY item_id) AS bytes, \
                                 ROW_NUMBER() OVER (PARTITION BY item_id \
-                                    ORDER BY COALESCE(",
-                    standard_height_sql!(""),
-                    ", 0) DESC, \
-                                             COALESCE(bitrate, 0) DESC, size DESC, id ASC) AS pick, \
+                                    ORDER BY ",
+                    best_file_order_sql!(),
+                    ") AS pick, \
                                 container, video_codec, ",
                     standard_height_sql!(""),
                     " AS standard_height, hdr, hdr_format, audio_streams \
@@ -3811,7 +3812,8 @@ impl MediaStore for HiqliteAuthStore {
     async fn files_for_item(&self, item_id: i64) -> Result<Vec<MediaFile>, StoreError> {
         let sql = format!(
             "SELECT {FILE_COLS} FROM files WHERE item_id = $1 \
-             ORDER BY height DESC, bitrate DESC, path"
+             ORDER BY {}",
+            best_file_order_sql!()
         );
         trace_statement("files_for_item", &sql);
         files(
@@ -3873,24 +3875,23 @@ impl MediaStore for HiqliteAuthStore {
         }
         let ids = ids_json(ids)?;
         const FACTS_SQL: &str = concat!(
-                    "WITH ranked AS ( \
+            "WITH ranked AS ( \
                          SELECT item_id, \
                                 COUNT(*) OVER (PARTITION BY item_id) AS files, \
                                 SUM(size) OVER (PARTITION BY item_id) AS bytes, \
                                 ROW_NUMBER() OVER (PARTITION BY item_id \
-                                    ORDER BY COALESCE(",
-                    standard_height_sql!(""),
-                    ", 0) DESC, \
-                                             COALESCE(bitrate, 0) DESC, size DESC, id ASC) AS pick, \
+                                    ORDER BY ",
+            best_file_order_sql!(),
+            ") AS pick, \
                                 container, video_codec, ",
-                    standard_height_sql!(""),
-                    " AS standard_height, hdr, hdr_format, audio_streams \
+            standard_height_sql!(""),
+            " AS standard_height, hdr, hdr_format, audio_streams \
                          FROM files WHERE item_id IN (SELECT value FROM json_each($1)) \
                      ) \
                      SELECT item_id, files, bytes, container, video_codec, \
                             standard_height AS height, hdr, \
                             hdr_format, audio_streams FROM ranked WHERE pick = 1"
-                );
+        );
         trace_statement("item_media_facts", FACTS_SQL);
         Ok(self
             .client()

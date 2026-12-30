@@ -38455,11 +38455,8 @@ async fn media_contract_runs_through_dyn_store() {
                 .get(&movie),
             Some(&2_160)
         );
-        assert!(store
-            .item_media_facts(&[movie])
-            .await
-            .expect("facts")
-            .contains_key(&movie));
+        let facts = store.item_media_facts(&[movie]).await.expect("facts");
+        assert_eq!(facts[&movie].height, Some(2_160));
         store
             .set_file_audio_offset(movie_file, 125)
             .await
@@ -46255,8 +46252,8 @@ async fn library_sort_fixture_matches_order() {
                         .unwrap_or_else(|error| panic!("{backend}: file for {id}: {error}"));
                 }
                 // The fixture's `resolution` is the key a client merges on, so
-                // it has to be what the DTO carries: the best file height for
-                // a kind that carries one, and nothing for any other kind.
+                // it has to be what the DTO carries: the best standard file
+                // height for a kind that carries one, and nothing for any other kind.
                 let heights = store
                     .item_max_heights(&[id])
                     .await

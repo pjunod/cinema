@@ -2253,4 +2253,8 @@ async fn a_wide_4k_film_is_2160_on_its_card() {
     let facts = store.item_media_facts(&[ids[3]]).await.expect("facts");
     assert_eq!(facts[&ids[3]].height, Some(2160));
     assert_eq!(facts[&ids[3]].video.as_deref(), Some("HEVC"));
+    // And it is the version the item's own page opens on.
+    let files = store.files_for_item(ids[3]).await.expect("files");
+    assert_eq!(files[0].video_codec.as_deref(), Some("hevc"));
+    assert_eq!(files.len(), 2);
 }

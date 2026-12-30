@@ -55,6 +55,21 @@ macro_rules! standard_height_sql {
 }
 pub(crate) use standard_height_sql;
 
+/// `ORDER BY` for one item's files, best version first. The files list a client
+/// opens and plays from and the one file [`MediaFacts`] describes both use it,
+/// so a card never advertises a different version from the one its page opens.
+/// The path makes it total.
+macro_rules! best_file_order_sql {
+    () => {
+        concat!(
+            "COALESCE(",
+            $crate::mediafacts::standard_height_sql!(""),
+            ", 0) DESC, COALESCE(height, 0) DESC, COALESCE(bitrate, 0) DESC, path ASC"
+        )
+    };
+}
+pub(crate) use best_file_order_sql;
+
 /// [`standard_height_sql`] for a file already in memory.
 pub fn standard_height(width: Option<i64>, height: Option<i64>) -> Option<i64> {
     let height = height.filter(|h| *h > 0)?;
@@ -99,11 +114,11 @@ pub struct FactsRow {
 ///   Sum, not max — the question these answer is "what does this title cost me
 ///   on disk", and a two-version movie costs both versions.
 /// * `video` / `height` / `dr` / `audio` / `container` all describe **one**
-///   file: the best one. Best = greatest standard height (the
-///   `standard_height_sql` rule the `resolution` badge uses, so the two can
-///   never disagree), then greatest bitrate (a remux beats a re-encode), then
-///   greatest size, then lowest file id — the last two only so the answer is
-///   stable across page loads instead of flickering between equal versions.
+///   file: the best one, first under `best_file_order_sql`. That is greatest
+///   standard height (the rule the `resolution` badge uses, so the two can
+///   never disagree), then the taller raster, then greatest bitrate (a remux
+///   beats a re-encode at equal height), then path, so the answer is stable
+///   across page loads and is the version the item's own page opens on.
 /// * They come from one file *together*, never a per-field union across files.
 ///   A union would let the block claim "2160p · DV · TrueHD 7.1" for an item
 ///   where no single file is all three, and a client that offers to play what
