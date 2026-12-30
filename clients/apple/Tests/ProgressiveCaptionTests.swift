@@ -683,6 +683,83 @@ final class ProgressiveCaptionTests: XCTestCase {
         for outcome in ["queued","queued-failure","newer-off"] { try await burnHandoff(outcome) }
     }
 
+    /// A saved text track chosen while a direct-play title's first open is still
+    /// waiting on its item. The direct file carries no subtitle renditions, so
+    /// only the stream that replaces it can show the track.
+    func testSavedSubtitleChosenDuringDirectFirstOpenSurvivesIt() async throws {
+        let decoder = JSONDecoder()
+        let decision = try decoder.decode(Decision.self, from: Data("""
+        {"fileId":7,"method":"direct_play","playUrl":"/api/v1/files/7/stream","source":{"height":1080,"durationMs":120000},
+         "audio":[{"index":0,"codec":"aac","default":true}],
+         "subtitles":[{"index":0,"codec":"webvtt","language":"en","default":false,"forced":false,"text":true,"native":true}],"ladder":[]}
+        """.utf8))
+        let caps = Caps.snapshot(displayPeak: .auto).document
+        let player = CaptionHandoffPlayer()
+        var created: [Int?] = []
+        var held: CheckedContinuation<Void, Error>?
+        var readyCalls = 0
+        let moveClock: @MainActor (AVPlayer, Int) async -> Bool = { player, ms in
+            (player.currentItem as? CaptionHandoffItem)?.time = CMTime(value: Int64(ms), timescale: 1000)
+            return true
+        }
+        let controller = PlayerController(
+            player: player, makePlayerItem: { _ in CaptionHandoffItem(asset: AVMutableComposition()) },
+            requestPlaybackDecision: { _, _, _, _ in (decision, caps) },
+            mediaSelectionPreparation: .init(native: { index, _, _ in
+                let carriesTracks = !created.isEmpty
+                return .init(hasSubtitleOptions: carriesTracks, apply: { index == nil || carriesTracks })
+            }, audio: { _, _ in nil }),
+            itemPreparation: .init(ready: { _, _ in
+                readyCalls += 1
+                if readyCalls == 1 { try await withCheckedThrowingContinuation { held = $0 } }
+            }, seek: moveClock), nativeSeek: moveClock,
+            releaseHlsSession: { _, _ in }, prepareGrowingPlaylist: { _ in },
+            requestHlsSession: { _, _, body in
+                created.append(body.subtitle)
+                let id = "s\(created.count)"
+                return try decoder.decode(HlsStart.self, from: Data("""
+                {"sessionId":"\(id)","playlistUrl":"/hls/\(id)/index.m3u8","mediaOriginMs":0,"durationMs":120000,"vod":true}
+                """.utf8))
+            },
+            requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) }
+        )
+        captionOwners.append(controller.progressiveCaptions)
+        let playbackTransport = try XCTUnwrap(transport)
+        let model = AppModel(startServices: false, makeAPI: { _ in
+            PlurxAPI(origin: "https://captions.test", testTransport: playbackTransport)
+        })
+        // Other tests may leave the server-first setting stored on this simulator.
+        model.subtitleReadiness = .onDemand
+        addTeardownBlock { @MainActor in
+            held?.resume(throwing: CancellationError())
+            held = nil
+            (player.currentItem as? CaptionHandoffItem)?.time = .zero
+            withExtendedLifetime(model) { controller.stop() }
+        }
+        controller.start(
+            model: model, itemId: 7, fileId: 7, startMs: 0, durationMs: 120000, title: "Early saved choice",
+            selection: PrePlaySelection(audioIndex: nil, subtitleIndex: PrePlaySelection.subtitleOff)
+        )
+        try await eventually { held != nil }
+        XCTAssertNotNil(player.currentItem)
+        XCTAssertTrue(created.isEmpty, "The title must open by direct play for this case")
+
+        controller.selectSubtitle(0)
+        // Long enough for the choice's own reopen to queue behind the open.
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(controller.selectedSubtitle, 0)
+        let release = try XCTUnwrap(held)
+        held = nil
+        release.resume()
+
+        await controller.loadingTask?.value
+        try await eventually { !created.isEmpty && !controller.isChangingStream }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(controller.selectedSubtitle, 0, "Opening must not turn the viewer's choice off")
+        XCTAssertEqual(created, [0], "One replacement stream carries the chosen track")
+        XCTAssertNotEqual(controller.surface.surface.detail, "That subtitle track could not be turned on.")
+    }
+
     private enum EarlyChoiceOutcome {
         case attached, burnedDefault, attachedNotReady, retried, seek, off, stopped, failed, external, laterReopen
     }
