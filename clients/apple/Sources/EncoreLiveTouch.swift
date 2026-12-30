@@ -4,29 +4,114 @@ import SwiftUI
 // Encore's Live TV on iPhone and iPad: the pieces the pages are drawn with.
 // `LiveTvView` keeps the state and every playback path.
 
-/// How an iPad divides the page. Pure geometry.
+/// How the page divides between the picture and the guide. Pure geometry.
 enum EncoreLiveTouchMetrics {
     static let gap: CGFloat = 24
-    static let listWidth: CGFloat = 360
     static let radius: CGFloat = 14
+    /// What an expanded guide leaves of the picture: a strip that keeps playing.
+    static let strip = CGSize(width: 142, height: 80)
     /// Narrower than this, a list beside the picture leaves neither room.
     static let splitMinimumWidth: CGFloat = 850
 
     static func split(width: CGFloat) -> Bool { width >= splitMinimumWidth }
 
-    /// The picture's column beside the channel list. Large is the drawing: the
-    /// list keeps its 360 and the picture takes the rest.
-    static func pictureWidth(_ size: LiveTvPictureSize, contentWidth: CGFloat, guide: Bool) -> CGFloat {
-        if guide {
-            // A grid of times needs more room than a list of names.
-            let share: CGFloat = switch size { case .small: 0.26; case .medium: 0.34; case .large: 0.44 }
-            return (contentWidth * share).rounded()
+    /// A wide page has the programme beside its picture, a tall one beneath it.
+    static func beside(_ page: CGSize) -> Bool { page.width > page.height }
+
+    /// The picture over the guide: half a wide page, all of a tall one, and
+    /// never so high that the guide loses its rows.
+    static func picture(in page: CGSize) -> CGSize {
+        let wide = beside(page)
+        let widest = page.width * (wide ? 0.5 : 1)
+        let tallest = page.height * (wide ? 0.46 : 0.44)
+        let width = max(strip.width, min(widest, tallest * 16 / 9)).rounded(.down)
+        return CGSize(width: width, height: (width * 9 / 16).rounded(.down))
+    }
+}
+
+/// The channel the page last had, for the strip that takes the picture's place.
+struct EncoreLiveLast {
+    enum Tuner { case releasing, free, unconfirmed }
+    let channel: LiveTvChannel
+    /// When the viewer stopped it; nil when it ended some other way.
+    var stoppedAt: Int?
+    var tuner = Tuner.releasing
+
+    /// What the strip says. It claims a free tuner only once the server agreed.
+    static func line(_ last: Self?, hint: String) -> String {
+        guard let last, let at = last.stoppedAt else { return hint }
+        let stopped = "You stopped \(EncoreLiveText.station(last.channel)) at \(liveTvTime(at))."
+        let words = switch last.tuner {
+        case .releasing: [stopped, hint]
+        case .free: [stopped, "The tuner is free.", hint]
+        case .unconfirmed: [stopped, "The tuner may still be in use."]
         }
-        switch size {
-        case .large: return max(contentWidth * 0.5, contentWidth - listWidth - gap).rounded()
-        case .medium: return (contentWidth * 0.52).rounded()
-        case .small: return (contentWidth * 0.38).rounded()
+        return words.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+}
+
+struct EncoreLiveGuideSize {
+    let label: String
+    let symbol: String
+    /// Which way a drag on the bar means the same: up is negative.
+    let direction: CGFloat
+    let act: () -> Void
+
+    /// Far enough to be meant, and mostly vertical.
+    static func acts(_ translation: CGSize, direction: CGFloat) -> Bool {
+        translation.height * direction > 36 && abs(translation.height) > abs(translation.width)
+    }
+}
+
+/// The guide's own bar. Its size button is always at the right end, so no
+/// picture can push it off the page, and dragging the bar does the same thing.
+struct EncoreLiveGuideBar<Tools: View>: View {
+    let title: String?
+    let size: EncoreLiveGuideSize?
+    @ViewBuilder let tools: Tools
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let title {
+                Text(title).font(.system(size: 17, weight: .bold)).foregroundStyle(Palette.onBg)
+                    .lineLimit(1).fixedSize().accessibilityAddTraits(.isHeader).padding(.trailing, 6)
+            }
+            tools
+            Spacer(minLength: 0)
+            if let size {
+                Button(action: size.act) { Label(size.label, systemImage: size.symbol) }
+                    .buttonStyle(EncoreLiveTouchActionStyle(height: 44))
+                    .fixedSize()
+                    .accessibilityIdentifier("live-guide-size")
+            }
         }
+        .frame(minHeight: 56)
+        .overlay(alignment: .top) {
+            if size != nil {
+                Capsule().fill(Palette.muted.opacity(0.6)).frame(width: 44, height: 5).padding(.top, 4)
+                    .accessibilityHidden(true)
+            }
+        }
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded { drag in
+            if let size, EncoreLiveGuideSize.acts(drag.translation, direction: size.direction) { size.act() }
+        })
+    }
+}
+
+/// Leaves the full-screen picture. In words: a bare X read as closing the channel.
+struct EncoreTouchPillStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .labelStyle(.titleAndIcon)
+            .font(.system(size: 15, weight: .semibold))
+            .lineLimit(1).fixedSize()
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16).frame(minHeight: 44)
+            .background(Palette.playerChrome.opacity(0.78), in: Capsule())
+            .overlay { Capsule().stroke(.white.opacity(0.45), lineWidth: 1) }
+            .contentShape(Capsule())
+            .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
 
@@ -42,33 +127,6 @@ struct EncoreLiveSelection: Equatable {
         let selected = selection?.channelId == channel.id
             ? programmes.first(where: { $0.start == selection?.start }) : nil
         return (channel, selected ?? programmes.first(where: { $0.start <= now && now < $0.end }))
-    }
-}
-
-struct EncoreLiveProgrammeArt: View {
-    let address: String?
-    let channel: LiveTvChannel
-    let logo: String?
-    @State private var loaded: (String, UIImage)?
-    var body: some View {
-        Color.clear.aspectRatio(16 / 9, contentMode: .fit)
-            .overlay {
-                if let address, let loaded, loaded.0 == address {
-                    Image(uiImage: loaded.1).resizable().scaledToFill()
-                } else {
-                    ZStack {
-                        LinearGradient(colors: [Palette.surfaceHi, Palette.bg], startPoint: .topLeading, endPoint: .bottomTrailing)
-                        LiveTvStationChip(name: channel.guideName, logo: logo, width: 104, height: 76)
-                    }
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius))
-            .accessibilityHidden(true)
-            .task(id: address) {
-                guard let address, let image = await LiveTvStationLogoLoader.programmeArt.image(for: address),
-                      !Task.isCancelled else { return }
-                loaded = (address, image)
-            }
     }
 }
 
@@ -130,23 +188,31 @@ struct EncoreLiveTouchActionStyle: ButtonStyle {
     var stacked = false
     /// One of a row of buttons that share its width, however many there are.
     var fill = false
+    /// The glyph alone, for the controls everyone knows.
+    var round = false
+    var height: CGFloat = 48
     @Environment(\.isEnabled) private var isEnabled
+    private var radius: CGFloat { round ? height / 2 : 12 }
     func makeBody(configuration: Configuration) -> some View {
         Group {
             if stacked {
                 configuration.label.labelStyle(EncoreStackedLabelStyle())
                     .frame(maxWidth: .infinity, minHeight: 56)
+            } else if round {
+                configuration.label.labelStyle(.iconOnly)
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: height, height: height)
             } else {
                 configuration.label
                     .font(.system(size: 16, weight: .semibold)).lineLimit(1).minimumScaleFactor(fill ? 0.75 : 1)
                     .fixedSize(horizontal: !fill, vertical: true)
-                    .padding(.horizontal, fill ? 6 : 17).frame(minWidth: 48, maxWidth: fill ? .infinity : nil, minHeight: stacked ? 56 : 48)
+                    .padding(.horizontal, fill ? 6 : 17).frame(minWidth: 48, maxWidth: fill ? .infinity : nil, minHeight: height)
             }
         }
         .foregroundStyle(primary ? Palette.onAccent : Palette.onBg)
-        .background(primary ? Palette.accentFill : Palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay { if !primary { RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Palette.outline, lineWidth: 1) } }
-        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .background(primary ? Palette.accentFill : Palette.surface, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay { if !primary { RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(Palette.outline, lineWidth: 1) } }
+        .contentShape(RoundedRectangle(cornerRadius: radius))
         .opacity(!isEnabled ? 0.45 : configuration.isPressed ? 0.76 : 1)
     }
 }

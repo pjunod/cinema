@@ -63,12 +63,39 @@ final class EncorePlayerLiveTests: XCTestCase {
         XCTAssertEqual(widths.last, 940)
     }
     #else
-    func testTheTabletListKeepsItsDrawnWidthBesideALargePicture() {
-        XCTAssertEqual(EncoreLiveTouchMetrics.pictureWidth(.large, contentWidth: 1130, guide: false), 746)
-        for guide in [false, true] {
-            let widths = [LiveTvPictureSize.small, .medium, .large].map { EncoreLiveTouchMetrics.pictureWidth($0, contentWidth: 1130, guide: guide) }
-            XCTAssertEqual(widths, widths.sorted())
+    func testThePictureSitsOverTheGuideAndNeverTakesItsRows() {
+        // iPad 11 on its side, upright, iPad mini on its side, and a short window.
+        for page in [CGSize(width: 1146, height: 736), CGSize(width: 770, height: 1110),
+                     CGSize(width: 1069, height: 640), CGSize(width: 760, height: 420)] {
+            let picture = EncoreLiveTouchMetrics.picture(in: page)
+            XCTAssertLessThanOrEqual(picture.height, page.height * 0.46)
+            XCTAssertLessThanOrEqual(picture.width, EncoreLiveTouchMetrics.beside(page) ? page.width / 2 : page.width)
+            XCTAssertEqual(picture.width / picture.height, 16 / 9, accuracy: 0.02)
+            XCTAssertGreaterThan(picture.height, EncoreLiveTouchMetrics.strip.height)
         }
+        XCTAssertEqual(EncoreLiveTouchMetrics.picture(in: CGSize(width: 1146, height: 736)).width, 573, "Half a wide page")
+        XCTAssertEqual(EncoreLiveTouchMetrics.picture(in: CGSize(width: 770, height: 1110)).width, 770, "All of a tall one")
+    }
+
+    func testTheGuideBarActsOnADragThatIsPlainlyVertical() {
+        XCTAssertTrue(EncoreLiveGuideSize.acts(CGSize(width: 10, height: -80), direction: -1))
+        XCTAssertFalse(EncoreLiveGuideSize.acts(CGSize(width: 10, height: 80), direction: -1), "Down never expands")
+        XCTAssertTrue(EncoreLiveGuideSize.acts(CGSize(width: 0, height: 80), direction: 1))
+        XCTAssertFalse(EncoreLiveGuideSize.acts(CGSize(width: 120, height: 80), direction: 1), "A sideways drag is not one")
+        XCTAssertFalse(EncoreLiveGuideSize.acts(CGSize(width: 0, height: 20), direction: 1), "Nor is a slip")
+    }
+
+    func testTheStoppedStripClaimsAFreeTunerOnlyOnceItIs() {
+        let channel = LiveTvChannel(id: "a", guideNumber: "4", guideName: "Harbor One", favorite: false, drm: false,
+                                    support: "supported", hd: true, videoCodec: nil, audioCodec: nil)
+        func line(_ tuner: EncoreLiveLast.Tuner) -> String {
+            EncoreLiveLast.line(.init(channel: channel, stoppedAt: 0, tuner: tuner), hint: "Pick any channel.")
+        }
+        XCTAssertFalse(line(.releasing).contains("tuner"))
+        XCTAssertTrue(line(.free).contains("The tuner is free."))
+        XCTAssertTrue(line(.unconfirmed).contains("may still be in use"))
+        XCTAssertEqual(EncoreLiveLast.line(.init(channel: channel), hint: "Pick any channel."), "Pick any channel.", "It was not stopped")
+        XCTAssertEqual(EncoreLiveLast.line(nil, hint: "Pick any channel."), "Pick any channel.")
     }
 
     func testAStationWithoutALogoIsItsInitials() {
