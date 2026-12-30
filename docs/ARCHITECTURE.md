@@ -75,7 +75,7 @@ low layer cannot reach up into HTTP or the daemon:
 | `plurxd-catalog-http`, `plurxd-base`, `plurxd-version` | Catalog wire codecs, daemon-independent leaf modules, the build stamp |
 | `plurx-core` | `Store` and both backends, configuration, membership, the decision engine, transcode recipes |
 | `plurx-compat-plex`, `plurx-compat-jellyfin` | Pure protocol forms for the two façades; no I/O or media planning |
-| `plurx-plex` | Plex account linking and Plex Media Server protocol client |
+| `plurx-plex` | Plex client |
 | `plurx-pgs`, `plurx-worker-control`, `plurx-notification-broker`, `plurx-support` | PGS parsing, worker lifecycle, notifications, diagnostic upload |
 | `plurx-tray`, `plurx-desktop-control` | Linux tray; headless native controller |
 | `plurx-cluster-check` | A separate-process clustering failure harness |
@@ -562,16 +562,13 @@ Implements the endpoint set the Kodi-family clients actually use: `/identity`,
 `/library`, `/library/sections`, `/library/sections/{id}/all`,
 `/library/metadata/...`, `/photo/:/transcode`, part serving, `/:/timeline`,
 `/:/scrobble`, `/:/unscrobble`, `/search` and `/hubs/search` — and nothing
-else, so the transcode-decision, `/:/progress` and `/playlists` endpoints an
-older draft of this section listed are absent. Responses are XML
+else, not even `/:/progress` or `/playlists`. Responses are XML
 `MediaContainer`; content negotiation is not implemented. `X-Plex-Token`
 values are plurx tokens. The façade never contacts plex.tv (REQ-PLEX-3); plex.tv *emulation* for
 Infuse/official apps is deferred Tier 2 (see [CLIENTS.md](CLIENTS.md) §3).
 
-The Plex source connector (REQ-PLEX-4) links accounts via plex.tv and serves
-imported Plex servers through the Shared Libraries catalogue, decision and
-Start surfaces. Tokens stay on the server. See the
-[connector plan](features/PLEX-SOURCE-CONNECTOR-PLAN.md).
+[Plex source connector](features/PLEX-SOURCE-CONNECTOR-PLAN.md) (REQ-PLEX-4):
+Shared Libraries from Plex.
 
 **Jellyfin-compat façade** (Tier 3, off by default) — the same idea for two
 pinned clients, Infuse and Jellyfin for Android TV: a `/jellyfin` route group
@@ -608,7 +605,7 @@ playback claim per stream. Design record:
 | Discovery | mDNS `_plurx._tcp` + Plex GDM responder | LAN only |
 | Passwords / tokens | Argon2id (at rest) · SHA-256 (token lookup) | §5 |
 | Observability | `tracing` + Prometheus exporter | REQ-OPS-1 |
-| Web app | embedded static app, `` `WEB_ASSETS` = 114 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd-http/src/http/web.rs) |
+| Web app | embedded static app, `` `WEB_ASSETS` = 115 `` files, no bundler or framework | [shell layout](clients/WEB-SHELL-LAYOUT.md), [source table](../crates/plurxd-http/src/http/web.rs) |
 | Avoided | sled (stalled), rocksdb (C++ dep), external DBs, ffmpeg linking | — |
 
 The web app is a deliberate non-choice: a hand-written shell loads the checked
