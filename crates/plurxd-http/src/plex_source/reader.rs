@@ -1458,23 +1458,24 @@ mod tests {
         assert!(connections.charge_viewer("server-a"), "refilled");
     }
 
-    #[tokio::test]
-    async fn plex_imports_answer_catalogue_reads_and_disable_on_a_rebuilt_server() {
-        let receiver = super::super::test_support::receiver().await;
-        let state = receiver.state.clone();
+    /// An import of the fake Plex server with `library` assigned to a viewer:
+    /// the import, the viewer and the server.
+    async fn assigned_import(
+        state: &AppState,
+        library: &str,
+    ) -> (uuid::Uuid, i64, super::super::test_support::Fake) {
         let viewer = state
             .store
             .create_user("plex-catalogue-viewer", "fixture-hash", false)
             .await
             .expect("viewer");
-        let id = crate::http::plex_import_test_fixture(&state, viewer.id).await;
+        let id = crate::http::plex_import_test_fixture(state, viewer.id).await;
         let import = state
             .store
             .sharing_import(id)
             .await
             .expect("import")
             .expect("present");
-        let movies = SourceId::parse("1").expect("id");
         assert!(matches!(
             state
                 .store
@@ -1482,7 +1483,7 @@ mod tests {
                     id,
                     import.summary.assignment_generation,
                     vec![plurx_core::sharing::Assignment {
-                        library_id: movies.clone(),
+                        library_id: SourceId::parse(library).expect("id"),
                         user_id: viewer.id,
                     }],
                     crate::state::clock_ms(),
@@ -1507,7 +1508,61 @@ mod tests {
             },
             record.updated_at_ms,
         );
-        let read = |request| state.sharing.read_catalogue(&state, id, viewer.id, request);
+        (id, viewer.id, fake)
+    }
+
+    #[tokio::test]
+    async fn a_plex_episode_names_its_series() {
+        let receiver = super::super::test_support::receiver().await;
+        let state = receiver.state.clone();
+        let (id, viewer, _fake) = assigned_import(&state, "2").await;
+        let episode = SourceId::parse("5").expect("id");
+        let (_, reply, titles) = state
+            .sharing
+            .read_catalogue_with_series(
+                &state,
+                id,
+                viewer,
+                CatalogueRead::Batch(MetadataBatch {
+                    item_ids: vec![episode.clone()],
+                }),
+            )
+            .await
+            .expect("batch");
+        let CatalogueReply::Batch(batch) = reply else {
+            panic!("batch");
+        };
+        assert!(batch.items[0].item.is_some());
+        let series = titles.get(&episode).expect("named");
+        assert_eq!(
+            (
+                series.library_id.as_str(),
+                series.show_id.as_str(),
+                series.title.as_str()
+            ),
+            ("2", "3", "Spike")
+        );
+    }
+
+    #[tokio::test]
+    async fn plex_imports_answer_catalogue_reads_and_disable_on_a_rebuilt_server() {
+        let receiver = super::super::test_support::receiver().await;
+        let state = receiver.state.clone();
+        let movies = SourceId::parse("1").expect("id");
+        let (id, viewer, fake) = assigned_import(&state, "1").await;
+        let import = state
+            .store
+            .sharing_import(id)
+            .await
+            .expect("import")
+            .expect("present");
+        let record = state
+            .store
+            .plex_import(id)
+            .await
+            .expect("record")
+            .expect("present");
+        let read = |request| state.sharing.read_catalogue(&state, id, viewer, request);
 
         // Libraries: the server's movie and show sections, re-filtered to
         // the viewer's assignment.
@@ -1587,7 +1642,7 @@ mod tests {
                 library_id: movies.clone(),
                 item_id: SourceId::parse("1").expect("id"),
             },
-            user_id: viewer.id,
+            user_id: viewer,
             lifecycle_generation: current.summary.lifecycle_generation,
             source: poster,
         };

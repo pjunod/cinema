@@ -100,6 +100,22 @@ fn answer(f: &Fake, h: &HeaderMap, name: &str) -> Response {
     ([("content-type", "application/json")], body).into_response()
 }
 
+/// A listing capture as `/library/metadata` answers it: each item also names
+/// its section, here Shows.
+fn answer_in_shows(f: &Fake, h: &HeaderMap, name: &str) -> Response {
+    if h.get("x-plex-token").is_none_or(|v| v != "server-token") {
+        return answer(f, h, name);
+    }
+    let mut body: serde_json::Value = serde_json::from_str(&fixture(name)).expect("capture");
+    for item in body["MediaContainer"]["Metadata"]
+        .as_array_mut()
+        .expect("items")
+    {
+        item["librarySectionID"] = 2.into();
+    }
+    axum::Json(body).into_response()
+}
+
 pub(crate) async fn serve() -> (String, Fake) {
     let fake = Fake::default();
     let app = axum::Router::new()
@@ -145,6 +161,9 @@ pub(crate) async fn serve() -> (String, Fake) {
                         "1" => answer(&f, &h, "metadata-movie-1"),
                         "2" => answer(&f, &h, "metadata-movie-2"),
                         "1,2" => answer(&f, &h, "metadata-batch"),
+                        "3" => answer_in_shows(&f, &h, "section-show-all"),
+                        "4" => answer_in_shows(&f, &h, "children-show"),
+                        "5" => answer_in_shows(&f, &h, "children-season"),
                         _ => StatusCode::NOT_FOUND.into_response(),
                     }
                 },
