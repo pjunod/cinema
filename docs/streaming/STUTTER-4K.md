@@ -711,7 +711,10 @@ leaves in the log.
 
 Both divergences are closed. (Since 2026-12-26 a muxed copy alternates pictures
 and sound at each keyframe, with a `trun` for each piece and both `sidx` boxes
-kept: `PayloadOrder` in `fmp4.rs`.) Each track's
+kept: `PayloadOrder` in `fmp4.rs`. Effort E-AA7E9A5CE9, #3092: with the sound
+first, mpv lost it after every start or seek. On 2026-12-29 the builds before
+and after agreed on all 5,355 shared starts; a seek and a full film on the Linux
+player are still to be checked.) Each track's
 slices go into the merged `mdat`
 consecutively, so its whole contribution is contiguous and one `trun` with one
 data offset covers it; the `sidx` boxes are ffmpeg's shape byte for byte,
