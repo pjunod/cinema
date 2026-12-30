@@ -312,6 +312,15 @@ pub(super) async fn end(
     missing: SourceStartFailure,
 ) -> Result<SourceEndReceipt, ApiError> {
     let Some((found, _)) = named(state, hash, viewer, &input.start).await else {
+        // A Start this node was meant to own may never have reached it, or
+        // its entry has left the bounded cache. The Store decides; it settles
+        // nothing while any member holds a claim.
+        if input.known.is_none() && missing == SourceStartFailure::Unresolved {
+            let request = ingress::unadmitted_request(hash, viewer, &input.start);
+            return ingress::settle_unadmitted(state, &request, &input.start.reference)
+                .await
+                .map_err(SourceStartFailure::response);
+        }
         return Err(missing.response());
     };
     validate_known(&found, input.known.as_ref())?;

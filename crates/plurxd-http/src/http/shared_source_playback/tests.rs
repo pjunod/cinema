@@ -923,17 +923,18 @@ async fn actual_source_failed_task_stages() {
             );
         } else {
             // An errored waiter may retry the retained actual UncertainG0
-            // cleanup. The failed INSERT left no binding: removing its
-            // trigger is not physical closure or positive no-admit proof.
+            // cleanup. The failed INSERT left no binding, and its absence
+            // alone proves nothing. Once the Store writes again, the End
+            // fences the request there: that is the positive no-admit proof.
             assert!(!std::sync::Arc::ptr_eq(&end, &retry));
-            assert_eq!(
-                retry
-                    .wait(Instant::now() + Duration::from_secs(1))
-                    .await
-                    .err(),
-                Some(SourceStartFailure::Unresolved)
-            );
-            assert!(!entry.actual_finished());
+            let receipt = retry
+                .wait(Instant::now() + Duration::from_secs(1))
+                .await
+                .expect("the fence settles an unknown claim that wrote nothing");
+            assert_eq!(receipt.incarnation_id, incarnation);
+            assert!(receipt.session_id.is_none());
+            assert_eq!(fixture.held_source_bindings().await, 0);
+            assert!(entry.actual_finished());
             assert!(
                 matches!(&*entry.task.cleanup.lock().expect("retained cleanup intent"), Some(SourceUninvokedCleanup::UncertainG0 { planned_incarnation, .. }) if *planned_incarnation == incarnation)
             );
@@ -1868,6 +1869,198 @@ async fn sharing_source_end_of_a_never_admitted_start_settles_and_fences_it() {
     let _ = old_stop.send(());
     let _ = old_server.await;
     drop(restarted);
+    fixture.shutdown().await;
+}
+/// One End over an accepted connection of `state`, as a receiver sends it.
+async fn end_once(
+    fixture: &RealSourceStartFixture,
+    state: &crate::state::AppState,
+    body: &[u8],
+) -> (StatusCode, Value) {
+    let recipe: Value = serde_json::from_slice(body).expect("recipe");
+    let request = recipe["session"]["request_id"].as_str().expect("request");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::serve_http(
+        listener,
+        super::super::sharing::peer_router(state.clone()),
+        async move {
+            let _ = stopped.await;
+        },
+        crate::HTTP_TIMEOUTS,
+    ));
+    let response = actual_resource_request(
+        address,
+        true,
+        &format!(
+            "http://{address}/sharing/v1/items/{}/files/{}/sessions/{request}/end",
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str()
+        ),
+        fixture.headers.clone(),
+        body.to_vec(),
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        .await
+        .expect("End body");
+    let _ = stop.send(());
+    let _ = server.await;
+    (status, serde_json::from_slice(&bytes).expect("End JSON"))
+}
+/// The process that refused a Start before its claim is still running when the
+/// End arrives. Its entry owns nothing, and it must not say so from memory:
+/// the Store's fence settles the End, with the receipt any other process gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_end_of_a_start_refused_before_its_claim_settles_in_the_same_process() {
+    use axum::response::IntoResponse;
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+    recipe["session"]["caps"]["transports"]
+        .as_array_mut()
+        .expect("fixture transports")
+        .retain(|transport| transport != "hls-bounded-range-v1");
+    let body = serde_json::to_vec(&recipe).expect("recipe bytes");
+    let refused = fixture_start(
+        axum::extract::State((*fixture.state).clone()),
+        fixture.headers.clone(),
+        axum::extract::Path((
+            fixture.reference.item_id.as_str().to_owned(),
+            fixture.reference.file_id.as_str().to_owned(),
+        )),
+        axum::body::Body::from(body.clone()),
+    )
+    .await
+    .expect_err("refused before its claim")
+    .into_response();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let entry = fixture
+        .state
+        .source_http_starts
+        .entries
+        .lock()
+        .expect("Source HTTP starts")
+        .first()
+        .cloned()
+        .expect("retained refusal");
+    assert!(entry.failed_before_claim());
+    let owner = entry
+        .end(std::sync::Arc::clone(&fixture.state))
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(5))
+        .await
+        .expect("the entry's own End, as a forwarding ingress asks for it");
+    let owner = serde_json::to_value(owner).expect("receipt JSON");
+    assert_eq!(owner["settled"], json!(true));
+    let (status, receipt) = end_once(&fixture, &fixture.state, &body).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt, owner);
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    let (status, receipt) = end_once(&fixture, &restarted, &body).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt, owner, "one receipt on every process");
+    assert_eq!(fixture.held_source_bindings().await, 0);
+    drop(restarted);
+    fixture.shutdown().await;
+}
+/// An ingress pins a forwarded Start's candidate before it is sent. When that
+/// candidate's process is gone, or holds nothing for the request, the pin
+/// leads nowhere: the End settles from the Store and gives the pin back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_end_outlives_the_candidate_its_start_was_pinned_to() {
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    let state = &fixture.state;
+    let headers: SourceHeaders = fixture.headers.clone().into();
+    let (hash, grant) = current_reference(state, &headers, &fixture.reference)
+        .await
+        .expect("current grant");
+    let viewer = viewer_hash(&headers).expect("viewer");
+    let principal = plurx_core::playback_principal::PlaybackPrincipal::sharing(grant, &viewer)
+        .expect("principal");
+    let own_boot = state.sharing.accepted_drivers.boot_id();
+    let parse = |body: &[u8]| {
+        parse_start_request(
+            body,
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str(),
+        )
+        .expect("start")
+    };
+    let another_request = || {
+        let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+        recipe["session"]["request_id"] = json!(Uuid::new_v4());
+        serde_json::to_vec(&recipe).expect("recipe bytes")
+    };
+    for (node, boot) in [
+        (state.node_id.clone(), Uuid::new_v4()),
+        ("removed-member".to_owned(), Uuid::new_v4()),
+        (state.node_id.clone(), own_boot),
+    ] {
+        let body = another_request();
+        let input = parse(&body);
+        let forwarding = &state.source_http_starts.forwarding;
+        forwarding.pin_fixture(
+            forwarding::FreshAuthority {
+                credential_hash: hash.clone(),
+                principal: principal.clone(),
+                candidate_node_id: node.clone(),
+                expected_registry_boot: Some(boot),
+                reference: input.reference.clone(),
+                request_id: input.request_id,
+            },
+            &input.canonical_recipe,
+        );
+        let pinned = || {
+            forwarding
+                .pinned_recipe(&hash, &viewer, &input)
+                .expect("pin lookup")
+                .is_some()
+        };
+        assert!(pinned());
+        let (status, receipt) = end_once(&fixture, state, &body).await;
+        assert_eq!(status, StatusCode::OK, "{node}: {receipt}");
+        assert_eq!(receipt["settled"], json!(true));
+        assert!(!pinned(), "the settled request keeps no pin");
+    }
+    // The same End forwarded to a live candidate its Start never reached.
+    let body = another_request();
+    let input = parse(&body);
+    let response = ingress::execute_forward_unassigned_cleanup(
+        state,
+        &forwarding::FreshAuthority {
+            credential_hash: hash.clone(),
+            principal,
+            candidate_node_id: state.node_id.clone(),
+            expected_registry_boot: Some(own_boot),
+            reference: input.reference.clone(),
+            request_id: input.request_id,
+        },
+        &forwarding::ForwardIngress {
+            node_id: "ingress".into(),
+            driver: crate::sharing_connection_custody::AcceptedDriverId {
+                boot_id: Uuid::new_v4(),
+                connection_id: Uuid::new_v4(),
+                driver_sequence: 1,
+            },
+            registration_sequence: None,
+        },
+        &format!(
+            "/sharing/v1/items/{}/files/{}/sessions/{}/end",
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str(),
+            input.request_id
+        ),
+        &body,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .await;
+    let Ok(response) = response else {
+        panic!("the candidate settles the End of a Start it never saw")
+    };
+    assert_eq!(response.status(), StatusCode::OK);
     fixture.shutdown().await;
 }
 /// The production web shape on one node: range caps through a receiver that

@@ -781,12 +781,17 @@ impl ForwardingRegistry {
         true
     }
     fn unpin_assigned(&self, authority: &FreshAuthority) {
+        self.unpin_request(&authority.principal, authority.request_id);
+    }
+    #[cfg(test)]
+    pub(super) fn pin_fixture(&self, mut authority: FreshAuthority, recipe: &[u8]) {
+        assert!(self.pin(&mut authority, recipe).is_ok(), "fixture pin");
+    }
+    pub(super) fn unpin_request(&self, principal: &PlaybackPrincipal, request: Uuid) {
         self.fresh
             .lock()
             .expect("Source forwarding candidate pins")
-            .retain(|pin| {
-                pin.principal != authority.principal || pin.request != authority.request_id
-            });
+            .retain(|pin| &pin.principal != principal || pin.request != request);
     }
     fn remove(&self, held: &Arc<HeldObligation>) {
         self.held

@@ -360,6 +360,7 @@ pub enum SourceReleaseOutcome {
 /// The identity an End names when this Source holds nothing for it: no
 /// binding, assignment, custody or retained entry. Untrusted wire fields; the
 /// Store authenticates the credential and checks the absence itself.
+#[derive(Clone)]
 pub struct UnadmittedSourceRequest {
     pub credential_hash: String,
     pub viewer_key: String,

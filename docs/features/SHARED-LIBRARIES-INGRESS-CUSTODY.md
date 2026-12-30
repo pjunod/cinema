@@ -159,8 +159,18 @@ the End gets a settled receipt, the same one on every replay from any member.
 If a claim committed first, the End stays a retryable 503 and its next
 attempt finds that claim's route.
 
-- The End is authenticated by its grant credential. An ended grant or a
-  changed file does not refuse it: this is cleanup, not admission.
+- The End is authenticated by its grant credential, or by the one the grant's
+  last rotation replaced: a receiver ends with the credential it dispatched
+  with. A credential two rotations old names nothing and stays refused. An
+  ended grant or a changed file does not refuse the End, because this is
+  cleanup, not admission.
+- A process that failed the Start before its claim, or whose claim has an
+  unknown outcome and no row, settles the End through the same fence. Its own
+  memory cannot rule out a claim on another member.
+- An ingress sends the End to the candidate it pinned for the Start while that
+  candidate's boot is still published. If the boot was replaced, or the
+  candidate holds nothing for the request, the fence settles it. The ingress
+  drops the pin once the End settles.
 - An End that names a published lineage is not settled this way. A missing
   row contradicts it and proves nothing about that playback.
 - A grant holds at most 64 fences, and a fence is pruned after 24 hours, long

@@ -378,40 +378,73 @@ pub(super) async fn end_unadmitted(
     if input.known.is_some() {
         return Err(unavailable());
     }
-    let target = &input.start.reference;
-    let request = plurx_core::sharing_source_sessions::UnadmittedSourceRequest {
-        credential_hash: source_credential_hash(headers)?,
-        viewer_key: viewer_hash(headers)?,
-        request_id: input.start.request_id.to_string(),
-        request_fingerprint: fingerprint(&input.start),
-        playback_id: input.start.session.playback_id.clone(),
+    let request = unadmitted_request(
+        &source_credential_hash(headers)?,
+        &viewer_hash(headers)?,
+        &input.start,
+    );
+    tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        settle_unadmitted(state, &request, &input.start.reference),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map(|receipt| axum::Json(receipt).into_response())
+    .map_err(|_| unavailable())
+}
+
+pub(super) fn unadmitted_request(
+    credential_hash: &str,
+    viewer: &str,
+    start: &SourceStartInput,
+) -> plurx_core::sharing_source_sessions::UnadmittedSourceRequest {
+    let target = &start.reference;
+    plurx_core::sharing_source_sessions::UnadmittedSourceRequest {
+        credential_hash: credential_hash.to_owned(),
+        viewer_key: viewer.to_owned(),
+        request_id: start.request_id.to_string(),
+        request_fingerprint: fingerprint(start),
+        playback_id: start.session.playback_id.clone(),
         source_server_id: target.server_id,
         catalogue_epoch: target.catalogue_epoch,
         library_id: target.library_id.clone(),
         item_id: target.item_id.clone(),
         file_id: target.file_id.clone(),
         file_revision: target.revision.clone(),
-    };
-    let binding = tokio::time::timeout_at(
-        tokio::time::Instant::from_std(deadline),
-        state.store.fence_unadmitted_source_request(&request),
-    )
-    .await
-    .map_err(|_| unavailable())?
-    .map_err(|_| unavailable())?
-    .ok_or_else(unavailable)?;
-    tracing::info!(target: "plurx::sharing", stage = "source_unadmitted.settled", request_id = %input.start.request_id, "Source settled the End of a request it never admitted");
-    Ok(axum::Json(SourceEndReceipt {
-        reference: input.start.reference.clone(),
-        request_id: input.start.request_id,
-        incarnation_id: binding.incarnation_id(),
+    }
+}
+
+/// Fence the request in the Store and state that as its End's receipt. Every
+/// member derives the same receipt from the one fence row. Unresolved while
+/// any claim for the request exists: only that claim's owner settles it.
+pub(super) async fn settle_unadmitted(
+    state: &crate::state::AppState,
+    request: &plurx_core::sharing_source_sessions::UnadmittedSourceRequest,
+    reference: &SourcePlaybackTarget,
+) -> Result<SourceEndReceipt, SourceStartFailure> {
+    let request_id =
+        Uuid::parse_str(&request.request_id).map_err(|_| SourceStartFailure::Unresolved)?;
+    let fence = state
+        .store
+        .fence_unadmitted_source_request(request)
+        .await
+        .map_err(|_| SourceStartFailure::Unresolved)?
+        .ok_or(SourceStartFailure::Unresolved)?;
+    state
+        .source_http_starts
+        .forwarding
+        .unpin_request(fence.principal(), request_id);
+    tracing::info!(target: "plurx::sharing", stage = "source_unadmitted.settled", request_id = %request_id, "Source settled the End of a request it never admitted");
+    Ok(SourceEndReceipt {
+        reference: reference.clone(),
+        request_id,
+        incarnation_id: fence.incarnation_id(),
         session_id: None,
         control_epoch: None,
         state: "settled",
-        confirmation_id: super::superseded::unadmitted_confirmation(&binding),
+        confirmation_id: super::superseded::unadmitted_confirmation(&fence),
         settled: true,
     })
-    .into_response())
 }
 
 pub(super) async fn resolve_forward_route(
@@ -425,6 +458,7 @@ pub(super) async fn resolve_forward_route(
     let input = input(path, bytes)?;
     let hash = source_credential_hash(headers)?;
     let viewer = viewer_hash(headers)?;
+    let ends_unpublished = path.ends_with("/end") && names_no_lineage(path, bytes)?;
     if let Ok(entry) = state
         .source_http_starts
         .cleanup_entry(&hash, &viewer, &input)
@@ -435,8 +469,9 @@ pub(super) async fn resolve_forward_route(
         );
         // An affirmative no-claim result confers no ownership and leaves no
         // cleanup obligation here: every later operation, End included,
-        // follows the durable route to the owner that did claim.
-        if !unassigned_retarget {
+        // follows the durable route to the owner that did claim. So does the
+        // End of a Start that failed here before it could claim.
+        if !unassigned_retarget && !(ends_unpublished && entry.failed_before_claim()) {
             return Ok(ForwardRoute::Local);
         }
     }
@@ -511,6 +546,19 @@ pub(super) async fn resolve_forward_route(
             &input.canonical_recipe,
         )
     {
+        // The candidate process may still hold this Start, so its End goes
+        // there first. This node holds no unfinished entry for it (above), and
+        // a replaced boot never will again: both leave it to the Store.
+        if ends_unpublished
+            && (node == state.node_id
+                || !state
+                    .store
+                    .source_copy_coordination_boot_capable(&node, boot)
+                    .await
+                    .map_err(|_| unavailable())?)
+        {
+            return Ok(ForwardRoute::Unadmitted);
+        }
         if node == state.node_id {
             return Ok(ForwardRoute::Local);
         }
@@ -526,7 +574,7 @@ pub(super) async fn resolve_forward_route(
     // Before the current-file check: this End is owed even when the grant has
     // ended or the file has changed since. An End that names a published
     // lineage contradicts the missing row, so it is never settled from absence.
-    if path.ends_with("/end") && names_no_lineage(path, bytes)? {
+    if ends_unpublished {
         return Ok(ForwardRoute::Unadmitted);
     }
     // NULL/absent assignment never permits another candidate after dispatch.
@@ -830,10 +878,24 @@ pub(super) async fn execute_forward_unassigned_cleanup(
     let PlaybackPrincipal::Sharing { viewer_key, .. } = &wire.principal else {
         return Err(unavailable());
     };
-    let entry = state
-        .source_http_starts
-        .cleanup_entry(&wire.credential_hash, viewer_key.as_str(), &input)
-        .map_err(SourceStartFailure::response)?;
+    let entry = match state.source_http_starts.cleanup_entry(
+        &wire.credential_hash,
+        viewer_key.as_str(),
+        &input,
+    ) {
+        Ok(entry) => entry,
+        // The forwarded Start never reached this process, or left its cache.
+        Err(SourceStartFailure::Unresolved)
+            if path.ends_with("/end") && names_no_lineage(path, bytes)? =>
+        {
+            let request = unadmitted_request(&wire.credential_hash, viewer_key.as_str(), &input);
+            return settle_unadmitted(state, &request, &input.reference)
+                .await
+                .map(|receipt| axum::Json(receipt).into_response())
+                .map_err(SourceStartFailure::response);
+        }
+        Err(missing) => return Err(missing.response()),
+    };
     if path.ends_with("/end") {
         let owner = entry.end(Arc::new(state.clone()));
         if end_uses_registered_driver(state, &entry, std::slice::from_ref(&ingress.driver)).await? {

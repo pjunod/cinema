@@ -2502,6 +2502,12 @@ const FENCE_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 /// and a designation epoch in its own transaction, and is released later.
 const FENCE_ROW: &str = "b.reservation_state='released' AND b.dispatch_generation=0 AND b.released_at_ms=b.created_at_ms AND b.start_resolved_at_ms=b.created_at_ms AND NOT EXISTS(SELECT 1 FROM sharing_ingress_custody c WHERE c.principal_kind='source' AND c.incarnation_id=b.incarnation_id) AND NOT EXISTS(SELECT 1 FROM copy_source_designation_bindings d WHERE d.incarnation_id=b.incarnation_id) AND NOT EXISTS(SELECT 1 FROM media_session_requests q WHERE q.owner_key=b.owner_key AND q.request_id=b.request_id)";
 
+/// The grant an End's credential names. A receiver ends with the credential it
+/// dispatched with, so the one its last rotation replaced still counts. Like
+/// the credential hash a claimed row keeps, it authenticates cleanup only and
+/// does not expire with the rotation's exchange window.
+const FENCE_CREDENTIAL: &str = "state IN('active','disabled','revoked') AND (token_hash=$1 OR EXISTS(SELECT 1 FROM sharing_rotations r WHERE r.grant_id=sharing_exports.id AND r.old_hash=$1 AND r.new_hash=sharing_exports.token_hash))";
+
 async fn fence_unadmitted<T: Backend>(
     store: &T,
     request: &UnadmittedSourceRequest,
@@ -2520,7 +2526,14 @@ async fn fence_unadmitted<T: Backend>(
     }
     // Cleanup, not admission: an ended grant can never claim again but its
     // receiver still owes this End. A pending grant has never started.
-    let grants = store.sharing_read("SELECT json_quote(id) AS payload FROM sharing_exports WHERE token_hash=$1 AND state IN('active','disabled','revoked')",vec![request.credential_hash.clone().into()]).await?;
+    let grants = store
+        .sharing_read(
+            &format!(
+                "SELECT json_quote(id) AS payload FROM sharing_exports WHERE {FENCE_CREDENTIAL}"
+            ),
+            vec![request.credential_hash.clone().into()],
+        )
+        .await?;
     let [grant] = grants.as_slice() else {
         return Ok(None);
     };
@@ -2540,11 +2553,12 @@ async fn fence_unadmitted<T: Backend>(
         )
     );
     let scope = store_scope(store);
+    let authenticated = FENCE_CREDENTIAL.replace("$1", "$16");
     let prune = format!("DELETE FROM sharing_source_session_bindings WHERE incarnation_id IN(SELECT b.incarnation_id FROM sharing_source_session_bindings b WHERE {FENCE_ROW} AND b.created_at_ms<$1) AND ({scope})");
     let fence = format!("INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms,released_at_ms,release_fingerprint)
  SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'released',$14,0,$14,$14,$15
  WHERE ({scope})
- AND EXISTS(SELECT 1 FROM sharing_exports WHERE id=$3 AND token_hash=$16 AND state IN('active','disabled','revoked'))
+ AND EXISTS(SELECT 1 FROM sharing_exports WHERE id=$3 AND {authenticated})
  AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE owner_key=$2 AND request_id=$5)
  AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE owner_key=$2 AND request_id=$5)
  AND (SELECT count(*) FROM sharing_source_session_bindings)<{MAX_SOURCE_ROWS}

@@ -2043,6 +2043,58 @@ async fn sharing_source_unadmitted_end_fences_the_late_claim() {
     }
 }
 
+/// A receiver ends with the credential it dispatched with. A rotation since
+/// then, however long ago, does not strand that End; a credential the grant
+/// never had, or lost two rotations back, still names nothing.
+#[tokio::test]
+async fn sharing_source_unadmitted_end_accepts_the_credential_its_rotation_replaced() {
+    let store = SqliteStore::open_in_memory().expect("memory store");
+    let (grant, key) = setup(&store).await;
+    let late = intent(&store, grant, &key, "late").await;
+    let dispatched = unadmitted(&late);
+    let rotate = |old: String, new: String, now: i64| {
+        let store = &store;
+        async move {
+            assert!(matches!(
+                store
+                    .rotate_share(grant, Uuid::new_v4(), &old, &new, now)
+                    .await
+                    .expect("rotation"),
+                crate::sharing::MutationOutcome::Applied
+            ));
+        }
+    };
+    // Long expired by the wall clock the fence reads.
+    let first = "1".repeat(64);
+    rotate(dispatched.credential_hash.clone(), first.clone(), 2000).await;
+    let fence = store
+        .fence_unadmitted_source_request(&dispatched)
+        .await
+        .expect("fence")
+        .expect("the replaced credential still ends");
+    let mut current = dispatched.clone();
+    current.credential_hash = first.clone();
+    assert!(store
+        .fence_unadmitted_source_request(&current)
+        .await
+        .expect("current credential")
+        .expect("the same fence")
+        .same_identity(&fence));
+    rotate(
+        first,
+        "2".repeat(64),
+        2001 + crate::sharing::ROTATION_TTL_MS,
+    )
+    .await;
+    let mut older = dispatched;
+    older.request_id = "older".into();
+    assert!(store
+        .fence_unadmitted_source_request(&older)
+        .await
+        .expect("older credential")
+        .is_none());
+}
+
 /// Fences share the bounded binding table with playbacks. One grant can hold
 /// only its own allowance, and an expired fence gives its row back; rows a
 /// claim wrote are never pruned.

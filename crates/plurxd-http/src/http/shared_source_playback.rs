@@ -311,6 +311,8 @@ struct SourceStartIdentity {
     public_recipe_hash: [u8; 32],
     recipe: Vec<u8>,
     receiver_range: bool,
+    /// What an End needs to settle this request if its Start never claims.
+    unadmitted: plurx_core::sharing_source_sessions::UnadmittedSourceRequest,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceStartFailure {
@@ -359,6 +361,7 @@ impl SourceStartRegistry {
                 .map_err(|_| SourceStartFailure::Conflict)?,
             recipe: input.canonical_recipe.clone(),
             receiver_range: receiver_presentation::range_bound(input),
+            unadmitted: ingress::unadmitted_request(authenticated_hash, viewer, input),
         };
         let mut entries = self.entries.lock().expect("Source HTTP starts");
         // Bookkeeping capacity follows in-process ownership. An entry leaves
@@ -583,17 +586,48 @@ impl SourceStartEntry {
                     .lock()
                     .expect("Source cleanup confirmation")
                     .is_some()
-                    || (matches!(
-                        *self.task.joined.lock().expect("Source joined task"),
-                        Some(SourceStartTaskJoined::Returned)
-                    ) && matches!(
-                        *self.task.stage.lock().expect("Source start stage"),
-                        SourceStartTaskStage::Registered
-                            | SourceStartTaskStage::ReadingIntent { .. }
-                            | SourceStartTaskStage::IntentReady { .. }
-                    ))
+                    || self.failed_before_claim()
             }
         })
+    }
+    /// The joined Start returned without ever sending a claim. This process
+    /// owns nothing for it, which says nothing about another member: only the
+    /// Store can settle its End.
+    fn failed_before_claim(&self) -> bool {
+        matches!(
+            *self.task.joined.lock().expect("Source joined task"),
+            Some(SourceStartTaskJoined::Returned)
+        ) && matches!(
+            *self.task.stage.lock().expect("Source start stage"),
+            SourceStartTaskStage::Registered
+                | SourceStartTaskStage::ReadingIntent { .. }
+                | SourceStartTaskStage::IntentReady { .. }
+        )
+    }
+    /// End's release. A claim whose outcome is unknown may have written no row
+    /// to release; fencing the request then proves it never will. Only an End
+    /// may do that, since it also refuses every later Start of the request.
+    async fn end_uninvoked(
+        &self,
+        state: &crate::state::AppState,
+    ) -> Result<(Uuid, Uuid), SourceStartFailure> {
+        let released = self.release_uninvoked(state).await;
+        let uncertain = match &*self.task.cleanup.lock().expect("uninvoked Source custody") {
+            Some(SourceUninvokedCleanup::UncertainG0 {
+                planned_incarnation,
+                ..
+            }) if released.is_err() => *planned_incarnation,
+            _ => return released,
+        };
+        ingress::settle_unadmitted(state, &self.identity.unadmitted, &self.identity.reference)
+            .await?;
+        let confirmation = *self
+            .task
+            .cleanup_confirmation
+            .lock()
+            .expect("Source cleanup confirmation")
+            .get_or_insert_with(Uuid::new_v4);
+        Ok((uncertain, confirmation))
     }
     async fn release_uninvoked(
         &self,
@@ -712,6 +746,7 @@ impl SourceStartEntry {
             );
             if !failed
                 || (!self.actual_settled()
+                    && !self.failed_before_claim()
                     && self
                         .task
                         .cleanup
@@ -752,8 +787,15 @@ impl SourceStartEntry {
                                 .map_err(|_| SourceStartFailure::Unresolved)?;
                             entry.changed.notify_waiters();
                         }
-                        let (incarnation_id, confirmation_id) =
-                            entry.release_uninvoked(&state).await?;
+                        if entry.failed_before_claim() {
+                            return ingress::settle_unadmitted(
+                                &state,
+                                &entry.identity.unadmitted,
+                                &entry.identity.reference,
+                            )
+                            .await;
+                        }
+                        let (incarnation_id, confirmation_id) = entry.end_uninvoked(&state).await?;
                         return Ok(SourceEndReceipt {
                             reference: entry.identity.reference.clone(),
                             request_id: entry.identity.request_id,
