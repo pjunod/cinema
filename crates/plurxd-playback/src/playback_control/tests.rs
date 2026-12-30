@@ -1239,6 +1239,35 @@ fn the_serving_predicate_requires_an_active_stall_and_a_recoverable_boundary() {
 }
 
 #[test]
+fn only_a_manual_change_with_media_loaded_is_kept_through_a_wait() {
+    let mut request = accepts_everything();
+    request.render_state = RenderState::Waiting;
+    request.selection.quality = QualitySelection::Manual { height: 1080 };
+    request.seek_target_ms = None;
+    request.position_ms = 5_000;
+    request.buffered_from_ms = Some(5_000);
+    request.buffered_through_ms = 5_000 + STARVED_RUNWAY_MS;
+    assert_eq!(change_to_keep_through_wait(&request), None, "starved");
+
+    request.buffered_through_ms += 1;
+    assert_eq!(
+        change_to_keep_through_wait(&request),
+        Some(request.selection.desired().digest()),
+    );
+
+    // A range that starts ahead of the playhead is a gap, not runway.
+    request.buffered_from_ms = Some(5_001);
+    assert_eq!(change_to_keep_through_wait(&request), None, "gap");
+
+    request.buffered_from_ms = Some(5_000);
+    request.selection.quality = QualitySelection::Auto {
+        height: Some(1080),
+        candidate_id: None,
+    };
+    assert_eq!(change_to_keep_through_wait(&request), None, "Auto");
+}
+
+#[test]
 fn loaded_stall_recovery_does_not_require_decoder_failure() {
     for decoder_state in [
         None,

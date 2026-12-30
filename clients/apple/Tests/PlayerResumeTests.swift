@@ -79,10 +79,13 @@ final class PlayerResumeTests: XCTestCase {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     }
 
+    /// The controller holds its model weakly, so the test case owns it.
+    private lazy var establishedModel = AppModel(startServices: false)
+
     private func startEstablished(_ controller: PlayerController) {
         SettingsStore().boundedResumeEnabled = true
         controller.start(
-            model: AppModel(),
+            model: establishedModel,
             itemId: 1,
             fileId: 1,
             startMs: 0,
@@ -140,11 +143,12 @@ final class PlayerResumeTests: XCTestCase {
             })
         let credentials = Session.shared.credentials
         Session.shared.setCredentials(origin: "http://127.0.0.1:1", token: nil)
+        let model = AppModel(startServices: false)
         defer {
-            controller.stop()
+            withExtendedLifetime(model) { controller.stop() }
             Session.shared.setCredentials(origin: credentials.origin, token: credentials.token)
         }
-        controller.start(model: AppModel(), itemId: 1, fileId: 1, startMs: 0,
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 0,
             durationMs: 600_000, title: "Physical lease runway")
         let sessionId = "7f1d2a44-2b7e-4a1c-9f3e-2c5a7b8d9e01"
         let action = try XCTUnwrap(PreparedReplacementAction(ControlAction(
@@ -229,11 +233,12 @@ final class PlayerResumeTests: XCTestCase {
             })
         let credentials = Session.shared.credentials
         Session.shared.setCredentials(origin: "http://127.0.0.1:1", token: nil)
+        let model = AppModel(startServices: false)
         defer {
-            controller.stop()
+            withExtendedLifetime(model) { controller.stop() }
             Session.shared.setCredentials(origin: credentials.origin, token: credentials.token)
         }
-        controller.start(model: AppModel(), itemId: 1, fileId: 1, startMs: 0,
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 0,
             durationMs: 600_000, title: "Automatic physical lease")
         let sessionId = "7f1d2a44-2b7e-4a1c-9f3e-2c5a7b8d9e01"
         let action = try XCTUnwrap(PreparedReplacementAction(ControlAction(
@@ -539,7 +544,7 @@ final class PlayerResumeTests: XCTestCase {
                 throw APIError.transport("unexpected create in retained direct seek")
             },
             reportPlaybackIntent: { _ in await gate.report() })
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         let previousQuality = model.playbackQuality
         let previousCredentials = Session.shared.credentials
         model.playbackQuality = .auto

@@ -629,7 +629,7 @@ async function refreshQualityCandidates(p){
     p.measuredCandidateOutputs=Array.isArray(decision.measured_candidate_outputs)?decision.measured_candidate_outputs:null;
     p.capsSnapshot=decision._capsSnapshot||currentCapsDocument(p);
     p.abr.candidateContext=key;
-    p.abr.catalogSelectionKey=qualityCatalogSelectionKey(p);
+    installQualityCatalogContext(p);
     // Dropping this exact running recipe changes named Auto into unnamed
     // Auto on the next control exchange. Its ordinary replan can replace
     // HDR10-E with the source's HDR10 base despite no viewer selection change.
@@ -772,7 +772,7 @@ async function naturalBoundaryQualityCandidate(p,seekIntent){
     p.qualityCandidates=candidates;
     p.capsSnapshot=decision._capsSnapshot||currentCapsDocument(p);
     p.abr.candidateContext=candidateQualityContext(p);
-    p.abr.catalogSelectionKey=qualityCatalogSelectionKey(p);
+    installQualityCatalogContext(p);
     p.abr.candidateState={...(p.abr.candidateState||{}),switchTimesMs:[],upgradeSinceMs:null,mildSamples:0};
     return picked&&picked.id!==p.qualityCandidateId?picked:null;
   }catch(e){return null;}

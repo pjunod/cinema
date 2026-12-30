@@ -14,6 +14,7 @@ failures.
 
 | File | Answers | |
 |---|---|---|
+| [REPLICA-CONTENT-CHECK.md](REPLICA-CONTENT-CHECK.md) | How the cluster finds a node whose database holds different rows at zero apply lag: what is compared, when, at what cost, and what each warning means. | built |
 | [CLUSTER-IDENTITY-PRESENTATION.md](CLUSTER-IDENTITY-PRESENTATION.md) | How a cluster presents one server to clients and the web UI, with nodes shown by a reversible switch; the behaviour per surface, what each slice built and what is not proven. | built |
 | [CLUSTER-IDENTITY-OPERATIONS.md](CLUSTER-IDENTITY-OPERATIONS.md) | How to show a cluster as one server or as its nodes, what each client sees in each position, what the apps do when a node stops, how to give the web app one public address and recover from a wrong one, and what follows a rename. | built |
 | [STANDALONE-SQLITE-PORT.md](STANDALONE-SQLITE-PORT.md) | How standalone becomes native SQLite with no Raft through a Local facade backend, and the slice and file-ownership plan. | built |

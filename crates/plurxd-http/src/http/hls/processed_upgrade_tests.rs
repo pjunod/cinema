@@ -390,6 +390,28 @@ fn a_skipped_upgrade_explains_only_its_own_generation_until_release_or_replaceme
     assert!(processing_skip(&session, &generation).is_none());
 }
 
+#[test]
+fn a_scan_without_full_layer_detail_has_a_distinct_status() {
+    let (_, session, generation) = waiting(94);
+    let (_, run) = take_on_first_frame(94, &session).expect("first frame");
+    let message = "No consistent full layer";
+    run.skipped(&crate::transcode::vod_refusal_error(
+        crate::transcode::NO_FEL_CODE,
+        message,
+    ));
+    drop(run);
+    let status = enhancement_status(&session, &generation).expect("scan result");
+    assert_eq!(status.stage, "declined");
+    assert_eq!(status.reason_code.as_deref(), Some("dv_no_full_layer"));
+    assert_eq!(status.reason.as_deref(), Some(message));
+    assert_eq!(
+        processing_skip(&session, &generation)
+            .expect("the scan explains the unused layer")
+            .reason,
+        message
+    );
+}
+
 /// An EL pairing refusal reaches the viewer's status typed: its own reason
 /// code and the readable sentence, not the generic decline.
 #[test]

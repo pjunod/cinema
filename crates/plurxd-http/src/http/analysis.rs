@@ -576,7 +576,8 @@ async fn request_value(
     let mut attempt_errors = Vec::new();
     let mut updated_at_ms = request.updated_at_ms;
     let mut phase = request_phase.to_owned();
-    if request.component == "fragment_index" && !request.result_cache_key.is_empty() {
+    let removed = request.state == "cancelled" && request.last_error_code == "node_removed";
+    if request.component == "fragment_index" && !removed && !request.result_cache_key.is_empty() {
         if let Some(worker) = state
             .store
             .cluster_fragment_index_job(&request.result_cache_key, &request.target_node_id)
@@ -630,7 +631,7 @@ async fn request_value(
         }
     }
     let durable_state = durable_state(&storage_state, not_before_ms, &last_error_code, now_ms);
-    let preparation = if request.component == "fragment_index" {
+    let preparation = if request.component == "fragment_index" && !removed {
         let observation = state
             .store
             .analysis_preparation_observation(&request.request_id, now_ms)

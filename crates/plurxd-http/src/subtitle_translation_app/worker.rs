@@ -146,8 +146,8 @@ async fn text_pass(state: &AppState, lane: Lane, shutdown: &CancellationToken) -
 const PASS_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Wait between background passes: a second after work, so a title keeps
-/// moving; five while a finish waits for a disk reader, which nothing here
-/// can hurry; otherwise until the model pass is due. Newly queued work ends
+/// moving; five while a finish waits for a disk reader, or ended without
+/// progress, which nothing here can hurry; otherwise until the model pass is due. Newly queued work ends
 /// the wait (`background_wake`).
 fn background_pause(finish: FinishPass, translating_text: bool, slow: Duration) -> Duration {
     let wanted = match finish {

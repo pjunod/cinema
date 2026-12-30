@@ -23,6 +23,22 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-12-24 · Sign in a new device from a signed-in one:** Landed 2026-12-25 (#3000), not yet run on phones or TVs. [Design](../features/DEVICE-SIGN-IN.md).
 
+## 2026-11-18 · Developer tab cleanup
+
+- **2026-11-18 · Developer tab cleanup:** Owner Claude (claude-opus-5-5); [PR #1802](http://forge.lan:3000/noirr/plurx/pulls/1802), [plan](../reviews/PLAN-developer-tab-cleanup-2026-11-18.md). Developer keeps three in-development switches; the rest moved, became always on or went.
+
+## 2026-11-15 · Custom tags and tag-driven Home rows
+
+- **2026-11-15 · Custom tags and tag-driven Home rows:** Owner Claude (claude-opus-5-5, session 01BCWLA1; Sonnet sub-agents build the Apple and Android parts). Effort branch `effort/custom-tags`, PR #1660. Household/private tags on titles (grantable `manage_tags`), tag filter, `tag:` search, suggestions review queue from TMDB keywords, saved rows, and a per-user Home order where every row can be moved or hidden. Store (both backends), API and web built and tested; native clients implemented and focused tests recorded; current-main qualification pending. [Plan](../features/CUSTOM-TAGS-PLAN.md), [client contract](../features/CUSTOM-TAGS-CLIENTS.md).
+
+## 2026-11-13 · Optional Curator household login
+
+- **2026-11-13 · Optional Curator household login:** Owner Claude (claude-opus-5-5, taken over from Codex 2026-11-15). Independent account linking and household-only delegation; Astra production review cleared, local qualification passed; PR #1586 updated onto main and landing through the merge train. [Ledger](../features/CURATOR-LOGIN-STATUS.md). No deployment.
+
+## 2026-11-11 · Scan removed paths
+
+- **2026-11-11 · Scan removed paths:** Owner Claude (Opus 5.5 build, Sonnet 5.5 review fixes). Cinema side of the contract amendment `removed_paths` on branch `claude/scan-removed-paths`: probe-only `POST /api/v1/scan` reports each removed path `gone`/`unknown`/`present`/`retained`, deletes an item whose last file went, never `path_unreadable` for absence, and the connection test advertises `features`. [Wire](../INTEGRATION.md). plurx-core focused tests pass. plurxd (including its HTTP tests) could not be compiled on the 4 GB host (rustc is killed in type-check), so its changes still need a build and test run on a larger host. Not pushed; no PR yet.
+
 ## 2026-11-09 · Pipeline contract v2 integration
 
 - **2026-11-09 · Pipeline contract v2 integration:** Owner Claude (resumed 2026-11-11 from the Codex handoff); final qualification in progress. T1–T7 are integrated; review and security corrections are complete. [Promotion #1469](http://forge.lan:3000/noirr/plurx/pulls/1469) carries qualification progress, retained passing evidence and the immutable landing receipt. [Contract](../features/PIPELINE-CONTRACT.md); [historical effort ledger](../archive/PIPELINE-V2-CINEMA-STATUS.md). Paul owns deployment and post-deploy Curator handoff acceptance.

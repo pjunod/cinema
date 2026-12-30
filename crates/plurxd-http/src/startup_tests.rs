@@ -294,6 +294,21 @@ async fn pending_socket_answers_starting_not_not_found() {
 #[cfg(feature = "cluster-integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
+    Box::pin(actual_voter_join(false)).await;
+}
+
+/// The 2026-12-28 failed join: the leader enforces the clock guard and is
+/// asked for the promotion before it has measured the new member. Its first
+/// round is held until it has refused once, so the order is the incident's
+/// and not a race. The joiner must wait for that measurement, not exit.
+#[cfg(feature = "cluster-integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_joins_under_an_enforced_clock_guard_once_the_leader_has_measured_it() {
+    Box::pin(actual_voter_join(true)).await;
+}
+
+#[cfg(feature = "cluster-integration-tests")]
+async fn actual_voter_join(enforced: bool) {
     use axum::{extract::State, response::IntoResponse, Json};
     use plurx_core::cluster::membership::{
         FinalizeJoinRequest, MembershipManager, RedeemJoinRequest,
@@ -325,6 +340,13 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
                 .into_response(),
         }
     }
+    fn clock_refusals(guard: &plurx_core::cluster::clock::ClusterClockGuard) -> u64 {
+        guard
+            .refusals_by_cause()
+            .into_iter()
+            .map(|(_, count)| count)
+            .sum()
+    }
     struct AuditObserver {
         owner: Arc<StartupObservationHttp>,
         source: MembershipManager,
@@ -332,6 +354,9 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
         observed: Arc<AtomicBool>,
         standing: Arc<std::sync::Mutex<Option<crate::cluster::StandingWatch>>>,
         origin: String,
+        /// The leader's observer, whose next round waits for its first
+        /// refused promotion. None when the leader is advisory.
+        hold_leader: Option<crate::clock_offset::ClockObserver>,
     }
     impl plurx_core::cluster::migration::StartupClockObserver for AuditObserver {
         fn start(
@@ -370,6 +395,17 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
                 let standing = facade.standing_watch();
                 assert_eq!(standing.current(), crate::cluster::Standing::Learner);
                 *self.standing.lock().expect("standing slot") = Some(standing);
+                if let Some(leader) = &self.hold_leader {
+                    let gate = leader.test_gate_next_round();
+                    let guard = self.source.clock_guard();
+                    let before = clock_refusals(&guard);
+                    tokio::spawn(async move {
+                        while clock_refusals(&guard) == before {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        gate.release();
+                    });
+                }
                 crate::cluster::StartupClock::start(
                     &*self.owner,
                     crate::cluster::startup_clock(membership),
@@ -428,6 +464,8 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
     .await
     .expect("source activation");
     let manager = source.membership_manager();
+    // Serving takes the owner's tasks; the observer itself keeps running.
+    let leader_observer = source_owner.observer().await.expect("source clock owner");
     let clock = axum::Router::new()
         .route(
             http::internal_clock::PATH,
@@ -436,7 +474,7 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
         .with_state(http::internal_clock::ObservationContext {
             clock: cluster::startup_clock(manager.clone()),
             node_id: source.identity.node_id.clone(),
-            observer: source_owner.observer().await.expect("source clock owner"),
+            observer: leader_observer.clone(),
         });
     let app = axum::Router::new()
         .route("/api/v1/cluster/join/redeem", axum::routing::post(redeem))
@@ -463,16 +501,16 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
         .clock_guard()
         .acquire_owned_for(plurx_core::cluster::clock::ClockDecision::MembershipChange)
         .expect("actual singleton clock proof");
-    // A mode cycle alone must preserve the original strict ticket. The join
-    // itself uses the normal advisory startup policy; this case is not an
-    // enforced-clock finalization/convergence test.
+    // A mode cycle alone must preserve the original strict ticket.
     manager.clock_guard().set_enforced(false);
     manager.clock_guard().set_enforced(true);
     assert!(
         original.revalidate().is_ok(),
         "enforcement changes alone preserve the singleton proof"
     );
-    manager.clock_guard().set_enforced(false);
+    // The leader's mode for the join. The joiner's own guard is advisory
+    // either way: it cannot read the stored setting before it has joined.
+    manager.clock_guard().set_enforced(enforced);
     let token = manager
         .issue_token(Duration::from_secs(120))
         .await
@@ -494,7 +532,9 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
         observed: Arc::clone(&observed),
         standing: Arc::clone(&standing),
         origin: joining_config.cluster.artwork_url.clone(),
+        hold_leader: enforced.then_some(leader_observer),
     };
+    let refused_before = clock_refusals(&manager.clock_guard());
     let joined = tokio::time::timeout(
         Duration::from_secs(90),
         select_daemon_store_observing(&joining_config, Some(&observer)),
@@ -503,6 +543,11 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
     .expect("bounded actual join")
     .expect("joined voter");
     assert!(observed.load(Ordering::SeqCst));
+    assert_eq!(
+        clock_refusals(&manager.clock_guard()) > refused_before,
+        enforced,
+        "only an enforcing leader refuses, and the join outlives that refusal"
+    );
     let applied = joined
         .local_client()
         .expect("local client")

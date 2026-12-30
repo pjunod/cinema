@@ -1777,17 +1777,21 @@ catalogue, user and file ID in this response is a decimal string so IDs above
 JavaScript's exact-integer range round-trip safely.
 
 Preview is catalogue-only and reports `file_availability: "not_checked"`.
-It selects the oldest `(added_at, id)` show, retains intact disjoint seasons,
-reattaches every file version for overlapping episodes, and discloses complete
-watch-state copies and survivor-wins conflicts. Different known series IDs,
-manual classification overrides, reading/reconciliation state, artwork work,
-channel generations or recipe selectors are blockers rather than inferred
-transfers.
+It keeps the show, season and episode rows carrying the complete known
+provider IDs, preferring the existing parent and oldest row among equally
+identified candidates. Disjoint episodes retain their IDs. Files retain
+their versions. For each viewer, the repair copies progress when the surviving episode has none.
+Different watch states for the same viewer on overlapping episodes block
+the repair, even with `accept_watch_conflicts`: both entries keep their own
+progress, and no merge is offered while they differ. Conflicting provider IDs, incompatible series years, episode
+number mismatches, unsupported references and unrelated releases block
+retirement. Flat aliases without a matching folder title require a common
+verified provider ID on every selected show. A filename or folder alone
+cannot authorize a repair across different directories.
 
-Plans live only on the origin node, are associated with the authenticated
-admin, expire after 15 minutes, and occupy one of eight bounded cache slots.
-Apply requires the returned 64-character fingerprint and
-`accept_watch_conflicts: true` when the preview lists conflicts. It acquires
+Plans live on the originating node, belong to the requesting administrator,
+expire after 15 minutes and occupy one of eight bounded cache slots.
+Apply requires the returned 64-character fingerprint. It acquires
 `scan:library:{id}`, compares the complete relevant preimage inside the fenced
 transaction, performs all moves/copies/deletions atomically, and recognizes an
 already-completed mapping after an uncertain response without repeating watch
@@ -3189,7 +3193,11 @@ for the title's quality measurement), `preparing` (the processed trial) or
 `declined`; staged is the `prepare` action and active is
 `effective_processing`, so neither repeats here. A staged successor the server
 takes back before the switch (its capacity was needed, or it expired) is
-reported as `declined` with its reason. `blocking` is
+reported as `declined` with its reason. The reason code `dv_no_full_layer`
+means a complete scan ruled out full-layer reconstruction. The web player
+shows the explanation in Playback info without a decline badge. The layer
+may be minimal or inconsistent. Only `el_kind: "mel"` confirms MEL.
+`blocking` is
 `{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
 `{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
 private header, so an older ingress drops it and the response is what it was.
@@ -3528,7 +3536,8 @@ The GET response's `readiness` is `{"nodes":[{"node_id","label","cores",
 node's worker observation is unavailable (`worker_observation_unavailable`) or
 does not report readiness (`readiness_unreported`). `tested_at_ms` is when the
 node last passed a needed model's test in its current boot; `gpu` is `null`
-for now. A node whose settings need nothing is `ready`.
+for now. A node whose settings need nothing is `ready`. A learner is left out:
+it runs no AI subtitle work.
 
 ### Text subtitle translation and shared captions
 
@@ -4940,6 +4949,16 @@ from whoever served the aggregate, so every observer with the same evidence
 names the same node — otherwise two operators could concurrently prepare two
 different voters. The aggregator never proxies the mutation; it must be sent
 to the named node directly.
+
+`replica_check` is the latest comparison of the nodes' databases, absent
+before the first one: `{check_id, requested_at_ms, state, applied_index,
+compared_nodes[], missing_nodes[], mismatches[], undecided_tables[]}`. `state`
+is `running`, `complete` or `incomplete`. Each mismatch is `{node_id,
+check_id, tables[{table, rows, expected_rows}]}`; an older `check_id` means the
+node has not answered since; equal counts mean different content.
+Findings also appear as the warnings `replica_rows_differ`,
+`replica_rows_undecided` and `replica_check_incomplete`, never as blockers.
+The answer comes from this node's last look, up to 5 minutes old.
 
 **How to read it.** Start at `verdict`. `safe_to_restart_one: true` with a
 candidate and no blockers is the healthy shape; a `mixed_builds` warning

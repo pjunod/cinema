@@ -1524,7 +1524,7 @@ impl VodServe {
         if plan.is_empty() {
             return Ok(None);
         }
-        let playlist = plan.playlist().into_bytes();
+        let playlist = super::plan::recipe_playlist(recipe, &plan).into_bytes();
         let probe = crate::vodserve::RetainedAttachProbe::finite(key, &playlist, recipe);
         let Some(artifact) = self
             .capture_retained_before_build(

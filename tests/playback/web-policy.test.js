@@ -7689,6 +7689,58 @@ asyncTest("Safari's create sends the lossless layouts and the installed claim do
   }
 });
 
+asyncTest("Safari's create names a copy row only under the audio claim that planned it", async () => {
+  const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
+  const h = new PlaybackContextFunction("PlaybackPolicy", "navigator", [
+    'let PLAYER=null; const PLAYBACK_ID="play", PLAY_CAPS={acodec:"aac"};',
+    "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
+    'const window={MediaSource:{isTypeSupported:t=>/fLaC|ec-3/.test(t)}};',
+    'const document={getElementById:()=>null,createElement:()=>({canPlayType:t=>/flac|ec-3/.test(t)?"probably":""})};',
+    'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";}',
+    'function browserOutputChannelsCached(){return 8;} function qualityForce(){return "auto";} function playQuality(){return "auto";}',
+    'function selectedAudioIndex(){return 0;}',
+    'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
+    'async function api(url, {body}){return {body};}',
+    'async function openContinuousQualitySession(){return null;}',
+    ...["browserAudioCodecs", "browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "capsDocumentIsUsable",
+      "qualityCatalogSelectionKey", "qualityCatalogSelectionCurrent", "installQualityCatalogContext", "qualityCandidateNameable",
+      "playbackControlSelection", "qualityMediaIntent", "openSession"].map(shippedSource),
+    'return {set:p=>{PLAYER=p;installQualityCatalogContext(p);return p;},openSession,installQualityCatalogContext,browserAudioCodecs,browserAudioSinks};',
+  ].join("\n"))(policy, navigator);
+  const planned = h.browserAudioSinks(h.browserAudioCodecs(), 8);
+  const player = h.set({ fileId: 7, source: { video_codec: "hevc" }, curSub: -1, burnedSub: null, aoffset: 0,
+    capsSnapshot: { ...USABLE_CAPS_DOCUMENT, audio_sinks: planned }, abr: {}, qualityCandidateId: "copy",
+    qualityCandidates: [{ id: "copy", route: "remux", target_height: 2160 }, { id: "encode", route: "encode", target_height: 1080 }] });
+  const quality = async body => (await h.openSession(7, body)).body.intent.selection.quality;
+  assert.deepEqual(await quality({ copy: true }), { mode: "auto" }, "the decision's copy is another recipe under the HLS claim");
+  player.qualityCandidateId = "encode";
+  assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", candidate_id: "encode", height: 1080 }, "an encode row is the same under both");
+  // What attaching a response installs: its rows were planned under the create's claim.
+  player.qualityCandidateId = "copy";
+  const response = await h.openSession(7, { copy: true });
+  player.capsSnapshot = { ...player.capsSnapshot, ...player.sessionAudioClaims.get(response) };
+  h.installQualityCatalogContext(player);
+  // A later route check may replace the snapshot; the catalogue's own claim stands.
+  player.capsSnapshot = { ...player.capsSnapshot, audio_sinks: planned };
+  assert.deepEqual(await quality({ copy: true }), { mode: "auto", candidate_id: "copy" }, "the same claim keeps the identity");
+});
+
+test("an HLS session re-asks its catalogue under the claim its engine made", () => {
+  const caps = new PlaybackContextFunction([
+    'const SERVER={}, PLAY_CAPS={acodec:"aac"}; function measuredPresentationTarget(){return null;}',
+    'function decodeLimits(){return {};} function hdrDisplayPeakCaps(){return {};}',
+    'function browserOutputChannelsCached(){return 2;} function browserAudioSinks(){return [{codec:"aac",max_channels:2}];}',
+    'function capsDocument(play){return {v:2,display:{},audio:["aac"],audio_sinks:play.audioSinks,audio_sink_version:2};}',
+    shippedSource("currentCapsDocument"), "return currentCapsDocument;"].join("\n"))();
+  const installed = { display: { hdr: false }, audio: ["aac", "flac"], audio_sinks: [{ codec: "flac", max_channels: 8 }], audio_sink_version: 2 };
+  const asked = incumbent => { const { audio, audio_sinks } = caps(incumbent); return { audio, audio_sinks }; };
+  assert.deepEqual(asked({ capsSnapshot: installed, audioClaimTransport: "native" }),
+    { audio: installed.audio, audio_sinks: installed.audio_sinks });
+  const current = { audio: ["aac"], audio_sinks: [{ codec: "aac", max_channels: 2 }] };
+  assert.deepEqual(asked({ capsSnapshot: installed, audioClaimTransport: null }), current, "a file played directly has no engine claim");
+  assert.deepEqual(asked(null), current);
+});
+
 asyncTest("a failed height render reopens once with the lossless bed and keeps heights off for that film", async () => {
   const navigator = { maxTouchPoints: 0, userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Safari/605.1.15" };
   const render = { kind: "encode", codec: "pcm_s24le", channels: 12, layout: "7.1.4" };

@@ -112,7 +112,7 @@ struct EncoreValueChip: View {
         Button(action: action) {
             HStack(spacing: 6) {
                 if active { Image(systemName: "checkmark").font(.footnote.weight(.bold)) }
-                else { Text(name + ":").foregroundStyle(Palette.muted) }
+                else if !name.isEmpty { Text(name + ":").foregroundStyle(Palette.muted) }
                 Text(value).fontWeight(.semibold)
                 Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(Palette.muted)
             }
@@ -132,6 +132,93 @@ struct EncoreValueChip: View {
         .accessibilityLabel(name)
         .accessibilityValue(value)
         .accessibilityAddTraits(.isButton)
+    }
+}
+
+/// Rows already loads every page. Use exactly its filtered groups, including
+/// the server's own sort titles, for both the strip and Jump.
+struct EncoreRowIndex: View {
+    struct Entry: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let available: Bool
+    }
+
+    static func entries(_ groups: [LibraryGroup], sort: LibrarySort) -> [Entry] {
+        guard sort == .title else {
+            return groups.map { Entry(id: $0.id, label: $0.label, available: true) }
+        }
+        let present = Set(groups.map(\.id))
+        return EncoreLetterScrubber.all.map { Entry(id: $0, label: $0, available: present.contains($0)) }
+    }
+
+    let groups: [LibraryGroup]
+    let sort: LibrarySort
+    let selected: String?
+    let jump: (String) -> Void
+    @ScaledMetric(relativeTo: .subheadline) private var cell: CGFloat = 32
+
+    var body: some View {
+        let entries = Self.entries(groups, sort: sort)
+        let active = selected.flatMap { id in groups.contains { $0.id == id } ? id : nil } ?? groups.first?.id
+        ViewThatFits(in: .horizontal) {
+            if sort == .title {
+                HStack(spacing: 0) {
+                    ForEach(entries) { entry in
+                        key(entry, active: active).frame(minWidth: cell, maxWidth: .infinity)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                ScrollViewReader { letters in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(entries) { entry in
+                                key(entry, active: active).frame(minWidth: 44).id(entry.id)
+                            }
+                        }
+                    }
+                    .onChange(of: active, initial: true) { _, id in
+                        if let id { letters.scrollTo(id, anchor: .center) }
+                    }
+                }
+                Menu {
+                    ForEach(entries) { entry in
+                        Button { jump(entry.id) } label: {
+                            if active == entry.id { Label(entry.label, systemImage: "checkmark") }
+                            else { Text(entry.label) }
+                        }
+                        .disabled(!entry.available)
+                    }
+                } label: {
+                    Label("Jump", systemImage: "chevron.down").font(.subheadline.bold())
+                        .foregroundStyle(Palette.onBg).fixedSize().frame(minHeight: 44)
+                }
+                .accessibilityIdentifier("library:jump")
+            }
+        }
+        .pageMargin()
+        .padding(.vertical, 4)
+        .overlay(alignment: .bottom) { Palette.outline.frame(height: 1) }
+        .accessibilityIdentifier("library-row-index")
+    }
+
+    private func key(_ entry: Entry, active: String?) -> some View {
+        let on = active == entry.id
+        return Button { jump(entry.id) } label: {
+            Text(entry.label)
+                .font(.subheadline.bold()).fixedSize()
+                .foregroundStyle(on ? Palette.onAccent : entry.available ? Palette.onBg : Palette.muted.opacity(0.55))
+                .padding(.horizontal, sort == .title ? 0 : 14)
+                .frame(minWidth: cell, minHeight: cell)
+                .background(on ? Palette.accentFill : Color.clear, in: Capsule())
+                .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!entry.available)
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityLabel("Jump to \(entry.label)")
+        .accessibilityIdentifier("library-jump-\(entry.id)")
     }
 }
 

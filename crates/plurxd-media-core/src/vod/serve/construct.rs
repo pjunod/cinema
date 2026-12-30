@@ -277,7 +277,7 @@ impl VodServe {
                 encoding: None,
             },
             source: None,
-            playlist: plan.playlist().into_bytes(),
+            playlist: plan.muxed_copy_playlist().into_bytes(),
             timescale: plan.timescale,
             seconds_per_segment: plan.duration_ticks() as f64
                 / f64::from(plan.timescale)

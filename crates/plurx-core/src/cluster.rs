@@ -27,6 +27,7 @@ pub mod coordination;
 pub mod membership;
 pub mod membership_types;
 pub mod migration;
+pub mod replica_check;
 pub mod replication_status;
 pub mod timing;
 

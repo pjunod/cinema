@@ -5465,6 +5465,13 @@ final class PlayerController: ObservableObject {
             activeBurn: activeBurnedSubtitle,
             isDirectPlayback: isDirectPlayback
         ) {
+            if route == .reopen, recipeRevision.needsReopen {
+                // `openAndDrain` owes this recipe a replacement and opens it
+                // with the current choice. Reopening here as well would build
+                // the same stream twice.
+                updatePGSOverlaySelection(selectedSubtitle)
+                return
+            }
             let actionEpoch = viewerActionEpoch
             await applySubtitleSelection(selectedSubtitle, route: route, expectedActionEpoch: actionEpoch)
         }
@@ -10203,6 +10210,17 @@ final class PlayerController: ObservableObject {
         apply?()
     }
 
+    /// A direct-play file carries no subtitle renditions. A track chosen while
+    /// it was opening belongs to the session already owed for that choice:
+    /// trying it on this item can only fail, and that failure clears the choice
+    /// before the session is created. A download holds its own renditions.
+    private var directItemAwaitsSubtitleSession: Bool {
+        #if os(iOS)
+        guard offlineId == nil else { return false }
+        #endif
+        return isDirectPlayback && recipeRevision.needsReopen
+    }
+
     /// Open, failover, and offline attachment share the same selection owner.
     /// Capture the choice and epoch together, never an old choice with a new
     /// epoch. An intervening command requires a fresh preparation; item
@@ -10213,7 +10231,8 @@ final class PlayerController: ObservableObject {
             let fields = Self.sessionSubtitleFields(
                 selected: selectedSubtitle, tracks: subtitles
             )
-            let nativeSubtitle = pgsOverlayIsActive || activeBurnedSubtitle != nil ? nil : fields.native
+            let nativeSubtitle = pgsOverlayIsActive || activeBurnedSubtitle != nil || directItemAwaitsSubtitleSession
+                ? nil : fields.native
             await applyPreferredAudioSelection(to: item, expectedActionEpoch: actionEpoch)
             guard !Task.isCancelled, started, player.currentItem === item else { return }
             if actionEpoch != viewerActionEpoch { continue }

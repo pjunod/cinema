@@ -397,6 +397,7 @@ fun LiveTvGuideGrid(
     onToolbarBoundary: () -> Unit = {},
     modifier: Modifier = Modifier,
     extraRemoteKeys: List<String> = emptyList(),
+    inspected: LiveTvGuideFocusTarget? = null,
     /** The channels' own scroll; a caller passes one to know which are on screen. */
     rows: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     pagingFocus: FocusRequester = remember { FocusRequester() },
@@ -655,6 +656,7 @@ fun LiveTvGuideGrid(
                                 cell.left.dp, cell.width.dp, dimensions, cell.programme.title, liveTvTileStyle(cell.airing, past, playing),
                                 elapsed = layout.nowX?.takeIf { cell.airing }?.let { (it - cell.left) / cell.width }, mark = mark,
                                 onSelect = { onFuture(row.channel, cell.programme) }, modifier = cellModifier,
+                                inspected = inspected?.let { it == target },
                             ) else LiveTvGridCellButton(
                                 cell = cell,
                                 channel = row.channel,

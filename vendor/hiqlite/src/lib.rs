@@ -64,6 +64,8 @@ pub use crate::client::{
 #[cfg(feature = "sqlite")]
 pub type DbRaftMetrics = openraft::RaftMetrics<u64, Node>;
 #[cfg(feature = "sqlite")]
+pub use crate::applied_cut::{AppliedCut, AppliedCutReceiver};
+#[cfg(feature = "sqlite")]
 pub use crate::applied_mark::{
     APPLIED_MARK_MAX_TABLES, AppliedMarkHandle, AppliedMarkObservation, AppliedSlot, AppliedWatch,
     DB_READ_POOL_WAIT_BOUNDS_NANOS, DbReadPoolWait, db_read_pool_wait,
@@ -137,6 +139,8 @@ mod startup_cleanup;
 #[cfg(any(feature = "sqlite", feature = "cache"))]
 mod store;
 
+#[cfg(feature = "sqlite")]
+mod applied_cut;
 #[cfg(feature = "sqlite")]
 mod applied_mark;
 #[cfg(feature = "sqlite")]

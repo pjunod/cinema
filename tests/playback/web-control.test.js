@@ -8780,16 +8780,16 @@ function processedCatalogRefreshFixture(){
     qualityProtocol:"route-v1",qualityCandidateId:processed.id,qualityCandidates:[processed],
     curSub:-1,burnedSub:null,aoffset:0,audio:0,
     abr:{requestedCandidateId:processed.id,catalogSelectionKey:JSON.stringify([0,-1,null,0])}};
-  const h=new Function("PLAYER",[
+  const h=new Function("PLAYER","PlaybackPolicy",[
     "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
     "let answer={quality_candidates:PLAYER.qualityCandidates.map(row=>({...row,recipe_digest:[...row.recipe_digest]}))},quality='auto';",
     "function currentCapsDocument(){return {video:[],display:{}};}function selectedAudioIndex(p){return p.audio;}",
     "function playQuality(){return quality;}function qualityForce(){return quality;}function playbackFileContextForPlayer(){return {};}",
     "async function askDecision(){return answer;}function continuousQualityBoundCatalog(rows){return rows;}",
-    ...["qualityCatalogSelectionKey","qualityCatalogSelectionCurrent","playbackControlSelection",
+    ...["qualityCatalogSelectionKey","qualityCatalogSelectionCurrent","installQualityCatalogContext","playbackControlSelection",
       "candidateQualityContext","refreshQualityCandidates"].map(shippedSource),
     "return {player:PLAYER,answer,refresh:()=>refreshQualityCandidates(PLAYER),selection:()=>playbackControlSelection(PLAYER,true),setQuality:value=>quality=value};",
-  ].join("\n"))(player);
+  ].join("\n"))(player,require("../../crates/plurxd/src/web/playback-policy.js"));
   return {...h,processed};
 }
 
