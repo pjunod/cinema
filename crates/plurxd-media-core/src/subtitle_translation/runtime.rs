@@ -1109,18 +1109,20 @@ impl crate::source_budget::SourceBudget for TranslationBudget {
     }
 }
 
-/// How long playback may keep one caption read stopped before the job gives
-/// its turn back and starts over.
+/// How long one caption read may be stopped in all before the job gives its
+/// turn back and starts over. The node's one viewer lane waits meanwhile, so
+/// this is short; but a film of a high bitrate, sharing its disk with playback,
+/// stops for its byte quota many times in a single window.
 #[cfg(target_os = "linux")]
-const MAX_READ_PAUSED: Duration = Duration::from_secs(5 * 60);
+const MAX_READ_PAUSED: Duration = Duration::from_secs(2 * 60);
 
 /// Run one read of the title, stopping while playback reads the same disk.
 ///
 /// Playback fills its buffer every few seconds. Ending the read each time made
 /// the job start again from nothing, so a first caption took minutes while
 /// anything else was playing. The child is stopped instead, its reader is given
-/// back, and it goes on from the same byte; the stop does not count against its
-/// time limit.
+/// back, and it goes on from the same byte. Time proved stopped does not count
+/// against its time limit.
 #[cfg(target_os = "linux")]
 async fn read_between_playback<T>(
     cancel: &CancellationToken,
@@ -3311,19 +3313,16 @@ mod tests {
     /// Returns its path and the file it writes one line to per start.
     #[cfg(target_os = "linux")]
     fn slow_decoder(root: &Path) -> (String, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let program = root.join("decoder");
         let starts = root.join("starts");
-        std::fs::write(
+        crate::write_test_executable(
             &program,
             format!(
                 "#!/bin/sh\necho start >> '{0}'\n/bin/sleep 2\necho end >> '{0}'\nexit 3\n",
                 starts.display()
             ),
-        )
-        .expect("write decoder");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
-            .expect("executable decoder");
+            0o700,
+        );
         (program.to_str().expect("decoder path").to_owned(), starts)
     }
 
@@ -3398,6 +3397,29 @@ mod tests {
         .expect("the decoder reaches this point");
     }
 
+    /// The job gave its disk reader back, which it does only once its child is
+    /// proved stopped.
+    #[cfg(target_os = "linux")]
+    async fn until_reader_given_back(store: &Arc<dyn Store>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let holders = store
+                    .source_io_holders(crate::clock::clock_ms())
+                    .await
+                    .expect("holders");
+                if holders
+                    .iter()
+                    .any(|held| held.phase.as_deref() == Some("source_paused"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the job gives its reader back");
+    }
+
     /// Playback that needs the disk used to end the decoder, and the job began
     /// again from nothing at every buffer fill.
     #[cfg(target_os = "linux")]
@@ -3416,6 +3438,7 @@ mod tests {
         let viewer = async {
             until_written(&starts, "start").await;
             let watching = start_watching(&store, &job).await;
+            until_reader_given_back(&store).await;
             // Twice the decoder's own run time.
             tokio::time::sleep(Duration::from_secs(4)).await;
             assert_eq!(
@@ -3468,7 +3491,7 @@ mod tests {
         let viewer = async {
             until_written(&starts, "start").await;
             let _watching = start_watching(&store, &job).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            until_reader_given_back(&store).await;
             cancel.cancel();
         };
         let (decoded, ()) = tokio::time::timeout(Duration::from_secs(30), async {
@@ -3480,6 +3503,18 @@ mod tests {
         assert!(error.to_string().contains("worker_interrupted"), "{error}");
         assert_eq!(std::fs::read_to_string(&starts).expect("starts"), "start\n");
         assert!(!active.fence().loss_token().is_cancelled());
+        assert!(
+            active
+                .fence()
+                .settle(plurx_core::store::background_jobs::JobSettlement::Yield {
+                    error_code: Some("worker_interrupted".into()),
+                    checkpoint: None,
+                    not_before_ms: crate::clock::clock_ms(),
+                })
+                .await
+                .expect("settle"),
+            "the job is queued again at once"
+        );
         active.finish().await;
     }
 
