@@ -78,8 +78,8 @@ internal fun liveTvCapacityChoice(
     return liveTvWatchableChoices(current, channels).firstOrNull { it.first == row }?.second
 }
 
-/** The channel the viewer stopped, and when. [released] once the server has confirmed that its tuner is free. */
-data class LiveTvStopped(val channel: LiveTvChannel, val at: Long, val released: Boolean = false)
+/** The channel that was stopped, and when if it was the viewer who did. [released] once the server has confirmed that its tuner is free. */
+data class LiveTvStopped(val channel: LiveTvChannel, val at: Long?, val released: Boolean = false)
 
 data class LiveTvPlayerState(
     val channels: List<LiveTvChannel> = emptyList(),
@@ -555,9 +555,9 @@ class LiveTvPlayer private constructor(context: Context) {
         output.volume = if (muted) 0f else 1f
         mutableState.value = mutableState.value.copy(muted = muted)
     }
-    fun stop(clearProfile: Boolean = false) {
+    fun stop(clearProfile: Boolean = false, byViewer: Boolean = true) {
         mutableState.value.watching?.let { channel ->
-            mutableState.value = mutableState.value.copy(stopped = LiveTvStopped(channel, System.currentTimeMillis() / 1000))
+            mutableState.value = mutableState.value.copy(stopped = LiveTvStopped(channel, (System.currentTimeMillis() / 1000).takeIf { byViewer }))
         }
         stopWithMessage("Live TV stopped. Select a channel to resume.", clearProfile)
     }
@@ -681,7 +681,7 @@ class LiveTvPlayer private constructor(context: Context) {
 
     /** Stop, unless something is still showing the picture. */
     fun stopUnlessRetained() {
-        if (mayRelease()) stop()
+        if (mayRelease()) stop(byViewer = false)
     }
 
     /**

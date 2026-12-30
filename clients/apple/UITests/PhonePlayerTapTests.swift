@@ -404,8 +404,13 @@ final class PhonePlayerTapTests: XCTestCase {
         if !exit.exists { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap() }
         app.buttons["live-player-guide"].tap()
         let hide = app.buttons["Hide guide"]
-        reachable([hide], "full-screen-guide")
-        hide.tap()
+        reachable([hide, exit, stop], "full-screen-guide")
+        // Dragging the bar down closes the guide, and only the guide.
+        let bar = hide.coordinate(withNormalizedOffset: CGVector(dx: -0.6, dy: 0.5))
+        bar.press(forDuration: 0.05, thenDragTo: bar.withOffset(CGVector(dx: 0, dy: 200)))
+        XCTAssertTrue(hide.waitForNonExistence(timeout: 5), "The bar hides the guide")
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertFalse(full.exists && full.isHittable, "Closing the guide does not leave full screen")
         if !exit.waitForExistence(timeout: 2) { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4)).tap() }
         exit.tap()
         XCTAssertTrue(size.waitForExistence(timeout: 10), app.debugDescription)
@@ -432,7 +437,16 @@ final class PhonePlayerTapTests: XCTestCase {
         let started = server.requests.filter { $0.contains("POST") && $0.hasSuffix("/sessions") && $0.contains("/live-tv/channels/") }
         XCTAssertEqual(started.reduce(0) { $0 + server.requestCount($1) }, 1, "No layout retunes: \(server.requests)")
 
-        if !phone {
+        if phone {
+            XCUIDevice.shared.orientation = .landscapeLeft
+            Thread.sleep(forTimeInterval: 2)
+            app.buttons["live-view-on-now"].tap()
+            reachable([pause, stop, full, app.buttons["live-tv-channel-4"]], "on-its-side")
+            XCTAssertLessThanOrEqual(stop.frame.maxY, live.frame.minY, "The tab bar covers none of the controls")
+            XCUIDevice.shared.orientation = .portrait
+            Thread.sleep(forTimeInterval: 2)
+            guideView.tap()
+        } else {
             // Another channel's later programme is read beside the picture.
             cell("two").tap()
             reachable([app.buttons["live-show-playing"], app.buttons["live-watch-programme"], pause, stop, full], "reading-another")

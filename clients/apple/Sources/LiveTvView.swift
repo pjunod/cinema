@@ -36,6 +36,11 @@ final class LiveTvPlayerController: ObservableObject {
     /// A channel change from a playing picture: the page keeps the
     /// picture's place until the new channel plays or the change fails.
     @Published private(set) var retuning = false
+    /// The channel on its way to the picture; nil once it plays or fails.
+    @Published private(set) var tuning: LiveTvChannel?
+    /// What became of the last session's tuner. `message` cannot say: a pause,
+    /// a refresh or a refused start writes over it.
+    @Published private(set) var release = LiveTvRelease.none
     @Published private(set) var paused = false
     @Published private(set) var systemPaused = false
     /// True only for a sustained mid-stream stall. AVPlayer's ordinary
@@ -155,7 +160,8 @@ final class LiveTvPlayerController: ObservableObject {
                        expected: expected, compatibilityRetry: false)
         } catch {
             message = error.localizedDescription
-            do { try await lease.stop() } catch { message += " Cleanup is unconfirmed; use Stop to retry." }
+            do { try await lease.stop(); release = .confirmed }
+            catch { release = .unconfirmed; message += " Cleanup is unconfirmed; use Stop to retry." }
             endAudioSession()
         }
     }
@@ -171,6 +177,8 @@ final class LiveTvPlayerController: ObservableObject {
         let expected = serial
         let held = playing || retuning
         detach()
+        tuning = channel
+        release = .none
         busy = true
         retuning = held
         message = "Starting \(channel.title)…"
@@ -187,16 +195,18 @@ final class LiveTvPlayerController: ObservableObject {
             do {
                 try await lease.stop()
                 guard serial == expected else { return }
+                release = .confirmed
                 if let failure = error as? LiveTvFailure {
                     capacityOffers = LiveTvCapacityOffer.resolve(failure, lineup: channels, generation: expected)
                 }
             } catch {
                 guard serial == expected else { return }
+                release = .unconfirmed
                 message += " Cleanup is unconfirmed; use Stop to retry."
             }
             endAudioSession()
         }
-        if serial == expected { busy = false; retuning = false }
+        if serial == expected { busy = false; retuning = false; tuning = nil }
     }
 
     /// Only a current, explicit offer can invoke the normal start path. The
@@ -234,6 +244,8 @@ final class LiveTvPlayerController: ObservableObject {
         startAudioSessionObservation()
         title = channel.title
         watching = info.channel
+        tuning = nil
+        release = .none
         delivery = info.delivery
         sessionId = info.sessionId
         captions.attach(item: item, player: player,
@@ -606,14 +618,18 @@ final class LiveTvPlayerController: ObservableObject {
         detach()
         busy = false; retuning = false
         endAudioSession()
+        release = .pending
         Task {
             guard serial == expected else { return }
-            do { try await lease?.stop() }
-            catch { if serial == expected { message = "Cleanup is unconfirmed. Retry Stop before starting another channel." } }
+            do { try await lease?.stop(); if serial == expected { release = .confirmed } }
+            catch { if serial == expected { release = .unconfirmed; message = "Cleanup is unconfirmed. Retry Stop before starting another channel." } }
         }
     }
 
-    func stop(clearProfile: Bool = false) async {
+    /// `saying` replaces a message about the channel that is being stopped;
+    /// without it the reason the caller gave stands.
+    func stop(clearProfile: Bool = false, saying: String? = nil) async {
+        if let saying { message = saying }
         if clearProfile { loadId = UUID(); channels = [] }
         do { try await stopChecked() }
         catch { message = "Cleanup is unconfirmed. Retry Stop before starting another channel." }
@@ -621,10 +637,18 @@ final class LiveTvPlayerController: ObservableObject {
 
     private func stopChecked() async throws {
         serial += 1
+        let expected = serial
         detach()
         busy = false; retuning = false
         endAudioSession()
-        try await lease?.stop()
+        release = .pending
+        do {
+            try await lease?.stop()
+            if serial == expected { release = .confirmed }
+        } catch {
+            if serial == expected { release = .unconfirmed }
+            throw error
+        }
     }
 
     private func beginAudioSession() {
@@ -707,6 +731,7 @@ final class LiveTvPlayerController: ObservableObject {
         pausedAt = nil
         attachedAt = nil
         watching = nil
+        tuning = nil
         status = nil
         delivery = nil
         sessionId = nil
@@ -720,6 +745,9 @@ final class LiveTvPlayerController: ObservableObject {
         paused = false
     }
 }
+
+/// Whether the server took the last session's tuner back.
+enum LiveTvRelease { case none, pending, confirmed, unconfirmed }
 
 /// How the browse region is drawn. Persisted, because the choice between
 /// surfing a list and planning off a grid is a habit rather than a mode.
@@ -2191,7 +2219,8 @@ struct LiveTvView: View {
     /// Whether the guide has the room the picture had. Kept on this device.
     @AppStorage("plurx.liveTvGuideExpanded") private var guideExpanded = false
     /// The channel being tuned, named before the server has answered.
-    @State private var encoreTuning: LiveTvChannel?
+    /// The swipe under way, and whether it began where it may leave full screen.
+    @State private var encoreExitDrag: (start: CGPoint, allowed: Bool)?
     @State private var encoreLast: EncoreLiveLast?
     @State private var watchAfterProgrammeSheet: String?
     #endif
@@ -2655,11 +2684,11 @@ struct LiveTvView: View {
             #else
             if encoreLayout {
                 encoreTouchPage(in: geometry)
-                    .onChange(of: horizontalSizeClass == .regular && EncoreLiveTouchMetrics.beside(geometry.size), initial: true) { _, beside in
+                    .onChange(of: horizontalSizeClass == .regular && EncoreLiveTouchMetrics.beside(geometry.size) && !EncoreLiveTouchMetrics.low(geometry.size), initial: true) { _, beside in
                         encoreBeside = beside
                     }
-                    .onChange(of: live.watching, initial: true) { _, watching in
-                        if let watching { encoreLast = EncoreLiveLast(channel: watching) }
+                    .onChange(of: encoreCurrent, initial: true) { _, current in
+                        if let current { encoreLast = EncoreLiveLast(channel: current) }
                     }
             } else if horizontalSizeClass == .regular {
                 liveToolbar
@@ -3059,6 +3088,15 @@ struct LiveTvView: View {
     }
 
     static func lineupMessage(_ count: Int) -> String { "\(count) channels. DRM-protected channels cannot be played." }
+
+    /// Controls that leave by themselves cannot be found again without sight.
+    private var keepsControlsForVoiceOver: Bool {
+        #if os(iOS)
+        return encoreLayout && UIAccessibility.isVoiceOverRunning
+        #else
+        return false
+        #endif
+    }
 
     /// Both lines when both are true. A recording refusal and an unconfirmed
     /// tuner cleanup are different facts about different things, and hiding
@@ -4057,6 +4095,16 @@ struct LiveTvView: View {
                 LibraryChannelsView(embedded: true,
                                     switcher: horizontalSizeClass == .regular ? nil : AnyView(encoreTouchSwitcher))
             }
+        } else if encoreHoldsPicture, EncoreLiveTouchMetrics.beside(geometry.size),
+                  horizontalSizeClass != .regular || EncoreLiveTouchMetrics.low(geometry.size) {
+            // A phone on its side: under the picture there is no room for a list.
+            HStack(alignment: .top, spacing: 16) {
+                encorePhonePicture(strip: false).frame(width: EncoreLiveTouchMetrics.sidewaysPicture(in: geometry.size))
+                VStack(spacing: 10) {
+                    if showingSearch { encorePhoneFind } else { encoreTouchSwitcher }
+                    encorePhoneContent(size: nil)
+                }
+            }
         } else if horizontalSizeClass == .regular {
             VStack(spacing: 20) {
                 encoreTabletHeader(width: geometry.size.width)
@@ -4064,20 +4112,11 @@ struct LiveTvView: View {
             }
             .pageMargin()
             .padding(.top, 8)
-        } else if geometry.size.width > geometry.size.height, encoreHoldsPicture {
-            // A phone on its side: under the picture there is no room for a list.
-            HStack(alignment: .top, spacing: 16) {
-                encorePhonePicture(strip: false).frame(width: geometry.size.width * 0.44)
-                VStack(spacing: 10) {
-                    if showingSearch { encorePhoneFind } else { encoreTouchSwitcher }
-                    encorePhoneContent(size: nil)
-                }
-            }
         } else {
             VStack(spacing: 0) {
                 if encoreHoldsPicture {
                     encorePhonePicture(strip: guideExpanded)
-                } else if encoreLast?.stoppedAt != nil, browse == .list || browse == .guide {
+                } else if live.release == .unconfirmed || encoreLast?.stoppedAt != nil && browse != .recordings {
                     encoreStoppedStrip.pageMargin().padding(.top, 8)
                 }
                 Group { if showingSearch { encorePhoneFind } else { encoreTouchSwitcher } }
@@ -4152,19 +4191,14 @@ struct LiveTvView: View {
 
     private func stopWatching() {
         encoreLast = encoreCurrent.map { EncoreLiveLast(channel: $0, stoppedAt: Int(Date().timeIntervalSince1970)) }
-        encoreTuning = nil
         encoreSelection = nil
         leaveFullScreen()
-        Task {
-            await live.stop()
-            // A channel chosen while the tuner was being released has its own strip.
-            guard encoreLast?.stoppedAt != nil else { return }
-            encoreLast?.tuner = live.message.contains("Cleanup is unconfirmed") ? .unconfirmed : .free
-        }
+        // The strip says what was stopped; "Paused" or "Starting" no longer holds.
+        Task { await live.stop(saying: "") }
     }
 
     /// The channel in the picture, or the one on its way there.
-    private var encoreCurrent: LiveTvChannel? { live.watching ?? (live.busy ? encoreTuning : nil) }
+    private var encoreCurrent: LiveTvChannel? { live.watching ?? live.tuning }
 
     /// The page keeps the picture's place from the press that starts a channel.
     private var encoreHoldsPicture: Bool { holdsPicture || live.busy }
@@ -4232,31 +4266,25 @@ struct LiveTvView: View {
         let title = programme?.title ?? live.title ?? "Live television"
         let line = channel.map { $0.guideNumber + " " + EncoreLiveText.line($0, programme) } ?? ""
         VStack(spacing: 12) {
-            if !strip {
+            // One picture for both sizes, so the player's view is never made again.
+            let layout = strip ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(ZStackLayout(alignment: .bottomLeading))
+            layout {
                 encoreTouchSurface
                     .aspectRatio(16 / 9, contentMode: .fit)
+                    .frame(width: strip ? 160 : nil)
                     .fixedSize(horizontal: false, vertical: true)
-                    .overlay(alignment: .bottomLeading) {
-                        encorePictureCaption(title, line)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, EncoreMetrics.pageMargin).padding(.top, 40).padding(.bottom, 12)
-                            .background { LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom) }
-                            .foregroundStyle(.white)
-                            .allowsHitTesting(false)
-                    }
-                    .overlay(alignment: .topLeading) { if live.playing { EncoreLiveTouchBadge(paused: live.paused).padding(16) } }
+                    .clipShape(RoundedRectangle(cornerRadius: strip ? 10 : 0, style: .continuous))
+                    .overlay(alignment: .topLeading) { if live.playing, !strip { EncoreLiveTouchBadge(paused: live.paused).padding(16) } }
                     .contentShape(Rectangle())
                     .onTapGesture(perform: enterFullScreen)
-            } else {
-                HStack(spacing: 12) {
-                    encoreTouchSurface.frame(width: 160, height: 90)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .onTapGesture(perform: enterFullScreen)
-                    encorePictureCaption(title, line).foregroundStyle(Palette.onBg)
-                    Spacer(minLength: 0)
-                }
-                .pageMargin().padding(.top, 8)
+                encorePictureCaption(title, line)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, strip ? 0 : EncoreMetrics.pageMargin).padding(.top, strip ? 0 : 40).padding(.bottom, strip ? 0 : 12)
+                    .background { if !strip { LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .top, endPoint: .bottom) } }
+                    .foregroundStyle(strip ? Palette.onBg : .white)
+                    .allowsHitTesting(false)
             }
+            .padding(.horizontal, strip ? EncoreMetrics.pageMargin : 0).padding(.top, strip ? 8 : 0)
             let style = EncoreLiveTouchActionStyle(stacked: true)
             HStack(spacing: 8) {
                 encorePauseButton(style)
@@ -4327,8 +4355,8 @@ struct LiveTvView: View {
         guard channel.watchable else { return }
         encoreSelection = nil
         if fullscreen { temporaryGuide = false; overlayVisible = true; overlayGeneration &+= 1 }
-        guard !(live.playing && live.watching?.id == channel.id) else { return }
-        encoreTuning = channel
+        // Playing, or already on its way: a second press must not tune it again.
+        guard encoreCurrent?.id != channel.id else { return }
         Task { await live.watch(channel) }
     }
 
@@ -4464,7 +4492,7 @@ struct LiveTvView: View {
         VStack(spacing: 16) {
             if encoreHoldsPicture {
                 encoreTabletStage(in: page, strip: guideExpanded || browse == .recordings)
-            } else if browse != .recordings {
+            } else if browse != .recordings || live.release == .unconfirmed {
                 encoreStoppedStrip
             }
             switch browse {
@@ -4742,8 +4770,8 @@ struct LiveTvView: View {
     private var encoreStoppedStrip: some View {
         // A phone has room for what happened, or for what to do.
         let wide = horizontalSizeClass == .regular
+        let unconfirmed = live.release == .unconfirmed
         let hint = !wide && encoreLast?.stoppedAt != nil ? "" : browse == .guide ? "Pick any channel below to watch." : "Press play beside any channel to watch."
-        let unconfirmed = encoreLast?.stoppedAt != nil && encoreLast?.tuner == .unconfirmed
         return HStack(spacing: 14) {
             if wide {
                 Image(systemName: "tv").font(.system(size: 20, weight: .semibold)).foregroundStyle(Palette.onBg)
@@ -4751,14 +4779,16 @@ struct LiveTvView: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text("Nothing is playing").font(.system(size: 17, weight: .bold)).foregroundStyle(Palette.onBg)
-                Text(EncoreLiveLast.line(encoreLast, hint: hint))
+                Text(EncoreLiveLast.line(encoreLast, release: live.release, hint: hint))
                     .font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("live-nothing-playing")
             Spacer(minLength: 0)
             if unconfirmed {
-                Button("Retry stop", action: retryStop).buttonStyle(EncoreLiveTouchActionStyle())
+                Button("Retry stop") { Task { await live.stop(saying: "") } }
+                    .buttonStyle(EncoreLiveTouchActionStyle())
+                    .accessibilityIdentifier("live-retry-stop")
             } else if let last = encoreLast {
                 Button { watchEncoreStation(last.channel) } label: {
                     Label(wide ? "Watch \(last.channel.guideName) again" : "Watch again", systemImage: "play.fill")
@@ -4773,13 +4803,6 @@ struct LiveTvView: View {
         .frame(minHeight: EncoreLiveTouchMetrics.strip.height)
         .background(Palette.surface, in: RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius, style: .continuous))
         .overlay { RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius, style: .continuous).stroke(Palette.outline, lineWidth: 1).allowsHitTesting(false) }
-    }
-
-    private func retryStop() {
-        Task {
-            await live.stop()
-            encoreLast?.tuner = live.message.contains("Cleanup is unconfirmed") ? .unconfirmed : .free
-        }
     }
 
     /// Full screen: the player's own controls, for a channel.
@@ -4797,9 +4820,7 @@ struct LiveTvView: View {
             },
             subtitles: upright ? nil : AnyView(HStack(spacing: 14) { encoreSurfaceButtons })
         ) {
-            Button(action: leaveFullScreen) { Label("Exit full screen", systemImage: "arrow.down.right.and.arrow.up.left") }
-                .buttonStyle(EncoreTouchPillStyle())
-                .accessibilityIdentifier("live-exit-full-screen")
+            encoreExitButton
         } transport: {
             if upright { HStack(spacing: 14) { encoreSurfaceButtons } }
         } marker: {
@@ -4817,6 +4838,23 @@ struct LiveTvView: View {
             .buttonStyle(EncoreTouchLabelStyle())
         }
         .background { LinearGradient(colors: [.black.opacity(0.6), .clear, .clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom).ignoresSafeArea().allowsHitTesting(false) }
+    }
+
+    private var encoreExitButton: some View {
+        Button(action: leaveFullScreen) { Label("Exit full screen", systemImage: "arrow.down.right.and.arrow.up.left") }
+            .buttonStyle(EncoreTouchPillStyle())
+            .accessibilityIdentifier("live-exit-full-screen")
+    }
+
+    /// Over the guide in full screen: the way out and Stop stay where they can be seen.
+    private var encoreGuideTopBar: some View {
+        HStack {
+            encoreExitButton
+            Spacer(minLength: 12)
+            encoreStopButton(EncoreTouchPillStyle())
+        }
+        .padding(.horizontal, 16).padding(.vertical, 6)
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     @ViewBuilder private var encoreSurfaceButtons: some View {
@@ -4844,17 +4882,17 @@ struct LiveTvView: View {
     /// Pinching in, or a swipe down that is plainly vertical, leaves full screen.
     private var leavesFullScreen: some Gesture {
         SimultaneousGesture(
-            DragGesture(minimumDistance: 40).onEnded { drag in
-                guard drag.translation.height > 120, drag.translation.height > 2 * abs(drag.translation.width) else { return }
-                exitByGesture()
+            DragGesture(minimumDistance: 40).onChanged { drag in
+                // Asked as the swipe begins: one that closes the guide ends with it closed.
+                if encoreExitDrag?.start != drag.startLocation { encoreExitDrag = (drag.startLocation, encoreMayExitByGesture) }
+            }.onEnded { drag in
+                guard encoreExitDrag?.allowed == true, drag.translation.height > 120, drag.translation.height > 2 * abs(drag.translation.width) else { return }
+                leaveFullScreen()
             },
-            MagnifyGesture().onEnded { if $0.magnification < 0.8 { exitByGesture() } })
+            MagnifyGesture().onEnded { if $0.magnification < 0.8, encoreMayExitByGesture { leaveFullScreen() } })
     }
 
-    private func exitByGesture() {
-        guard encoreLayout, !temporaryGuide, !showingInfo else { return }
-        leaveFullScreen()
-    }
+    private var encoreMayExitByGesture: Bool { encoreLayout && !temporaryGuide && !showingInfo }
 
     private var touchChannelList: some View {
         List(visibleChannels) { channel in
@@ -5999,6 +6037,10 @@ struct LiveTvView: View {
     }
 
     private func selectAiring(_ channel: LiveTvChannel) {
+        #if os(iOS)
+        // A reminder or the companion remote chooses a channel like the page does.
+        if encoreLayout { watchEncoreStation(channel); return }
+        #endif
         if live.playing && live.watching?.id == channel.id {
             #if os(tvOS)
             // Selecting the playing channel in the temporary guide: the
@@ -6373,8 +6415,10 @@ struct LiveTvView: View {
                 .disabled(showingInfo)
             }
             #else
-            if overlayVisible && encoreLayout {
-                if !temporaryGuide { encoreTouchOverlay(channel: channel, airing: airing) }
+            if encoreLayout, temporaryGuide {
+                encoreGuideTopBar
+            } else if overlayVisible && encoreLayout {
+                encoreTouchOverlay(channel: channel, airing: airing)
             } else if overlayVisible {
                 VStack {
                     HStack(alignment: .top) {
@@ -6546,13 +6590,14 @@ struct LiveTvView: View {
             overlayGeneration &+= 1
         }
         .simultaneousGesture(leavesFullScreen)
+        .accessibilityAction(.escape) { if encoreLayout { leaveFullScreen() } else { fullscreen = false } }
         .animation(encoreLayout ? .easeOut(duration: 0.25) : nil, value: temporaryGuide)
         #endif
         .task(id: overlayGeneration) {
             if await PlaybackControlAutoHide.afterDelay(while: {
                 overlayVisible && !temporaryGuide && !showingInfo && !showingMore
                     && !showingLayout && !showingDvrActivity && detail == nil
-                    && (remoteMenu == nil || !encoreLayout) && live.playing && !live.paused
+                    && (remoteMenu == nil || !encoreLayout) && live.playing && !live.paused && !keepsControlsForVoiceOver
             }) { overlayVisible = false }
         }
         #if os(tvOS)

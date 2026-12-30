@@ -18,6 +18,15 @@ enum EncoreLiveTouchMetrics {
     /// A wide page has the programme beside its picture, a tall one beneath it.
     static func beside(_ page: CGSize) -> Bool { page.width > page.height }
 
+    /// No height for a heading, a picture and rows one over the other: a large
+    /// phone on its side is as wide as an iPad.
+    static func low(_ page: CGSize) -> Bool { page.height < 480 }
+
+    /// Beside the list on a phone's side, with room left for the controls under it.
+    static func sidewaysPicture(in page: CGSize) -> CGFloat {
+        max(strip.width, min(page.width * 0.44, (page.height - 12 - 56) * 16 / 9)).rounded(.down)
+    }
+
     /// The picture over the guide: half a wide page, all of a tall one, and
     /// never so high that the guide loses its rows.
     static func picture(in page: CGSize) -> CGSize {
@@ -31,19 +40,19 @@ enum EncoreLiveTouchMetrics {
 
 /// The channel the page last had, for the strip that takes the picture's place.
 struct EncoreLiveLast {
-    enum Tuner { case releasing, free, unconfirmed }
     let channel: LiveTvChannel
     /// When the viewer stopped it; nil when it ended some other way.
     var stoppedAt: Int?
-    var tuner = Tuner.releasing
 
     /// What the strip says. It claims a free tuner only once the server agreed.
-    static func line(_ last: Self?, hint: String) -> String {
-        guard let last, let at = last.stoppedAt else { return hint }
+    static func line(_ last: Self?, release: LiveTvRelease, hint: String) -> String {
+        guard let last, let at = last.stoppedAt else {
+            return release == .unconfirmed ? "The last channel's tuner may still be in use." : hint
+        }
         let stopped = "You stopped \(EncoreLiveText.station(last.channel)) at \(liveTvTime(at))."
-        let words = switch last.tuner {
-        case .releasing: [stopped, hint]
-        case .free: [stopped, "The tuner is free.", hint]
+        let words = switch release {
+        case .none, .pending: [stopped, hint]
+        case .confirmed: [stopped, "The tuner is free.", hint]
         case .unconfirmed: [stopped, "The tuner may still be in use."]
         }
         return words.filter { !$0.isEmpty }.joined(separator: " ")

@@ -243,6 +243,13 @@ class EncoreTouchTest {
         assertFalse(rig.shows("Watch Bay News again"))
     }
 
+    /** Leaving the app ends the channel too, and nobody pressed Stop. */
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aChannelThatEndedByItselfIsNotCalledStoppedByTheViewer() {
+        open(watching = null) { it.copy(stopped = LiveTvStopped(LiveTvSeed.channels[0], null, released = true), message = "Live TV stopped. Select a channel to resume.") }
+        assertFalse(rig.shows("You stopped")); assertTrue(rig.shows("Live TV stopped."))
+        shownOnScreen("Watch Bay News again", 1280.dp, 800.dp)
+    }
+
     /** No width and no text size takes a control away. */
     private fun assertEveryControl(width: Dp, height: Dp, expanded: Boolean = true) {
         listOf("Play live", "Stop", "Mute", "Full screen", "More", "Expand guide").forEach { shownOnScreen(it, width, height) }

@@ -85,17 +85,28 @@ final class EncorePlayerLiveTests: XCTestCase {
         XCTAssertFalse(EncoreLiveGuideSize.acts(CGSize(width: 0, height: 20), direction: 1), "Nor is a slip")
     }
 
+    func testAPictureOnAPhonesSideLeavesItsControlsInSight() {
+        for page in [CGSize(width: 750, height: 235), CGSize(width: 830, height: 262), CGSize(width: 667, height: 210)] {
+            let width = EncoreLiveTouchMetrics.sidewaysPicture(in: page)
+            XCTAssertLessThanOrEqual(width * 9 / 16 + 12 + 56, page.height + 1, "\(page)")
+            XCTAssertLessThanOrEqual(width, page.width * 0.44)
+        }
+        XCTAssertTrue(EncoreLiveTouchMetrics.low(CGSize(width: 932, height: 350)), "A large phone on its side")
+        XCTAssertFalse(EncoreLiveTouchMetrics.low(CGSize(width: 1133, height: 660)), "An iPad mini")
+    }
+
     func testTheStoppedStripClaimsAFreeTunerOnlyOnceItIs() {
         let channel = LiveTvChannel(id: "a", guideNumber: "4", guideName: "Harbor One", favorite: false, drm: false,
                                     support: "supported", hd: true, videoCodec: nil, audioCodec: nil)
-        func line(_ tuner: EncoreLiveLast.Tuner) -> String {
-            EncoreLiveLast.line(.init(channel: channel, stoppedAt: 0, tuner: tuner), hint: "Pick any channel.")
+        func line(_ release: LiveTvRelease) -> String {
+            EncoreLiveLast.line(.init(channel: channel, stoppedAt: 0), release: release, hint: "Pick any channel.")
         }
-        XCTAssertFalse(line(.releasing).contains("tuner"))
-        XCTAssertTrue(line(.free).contains("The tuner is free."))
+        XCTAssertFalse(line(.pending).contains("tuner"))
+        XCTAssertTrue(line(.confirmed).contains("The tuner is free."))
         XCTAssertTrue(line(.unconfirmed).contains("may still be in use"))
-        XCTAssertEqual(EncoreLiveLast.line(.init(channel: channel), hint: "Pick any channel."), "Pick any channel.", "It was not stopped")
-        XCTAssertEqual(EncoreLiveLast.line(nil, hint: "Pick any channel."), "Pick any channel.")
+        XCTAssertEqual(EncoreLiveLast.line(.init(channel: channel), release: .confirmed, hint: "Pick any channel."), "Pick any channel.", "It was not stopped")
+        XCTAssertEqual(EncoreLiveLast.line(nil, release: .none, hint: "Pick any channel."), "Pick any channel.")
+        XCTAssertTrue(EncoreLiveLast.line(.init(channel: channel), release: .unconfirmed, hint: "").contains("may still be in use"), "Nobody pressed Stop, and it still says so")
     }
 
     func testAStationWithoutALogoIsItsInitials() {

@@ -384,7 +384,7 @@ internal fun EncoreNothingPlaying(
             Column(Modifier.padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 EncoreOnAirTitle("Nothing is playing", 17)
                 Text(
-                    if (stopped == null || cleanup || state.busy) state.message
+                    if (stopped?.at == null || cleanup || state.busy) state.message
                     else listOfNotNull(
                         "You stopped ${"${stopped.channel.guide_number} ${stopped.channel.guide_name}".trim()} at ${liveTvTime(stopped.at)}.",
                         "The tuner is free.".takeIf { stopped.released }, howTo,

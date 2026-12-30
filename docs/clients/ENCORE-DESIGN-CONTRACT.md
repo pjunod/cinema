@@ -166,9 +166,9 @@ phones as far as their width goes. There are no picture sizes.
 |---|---|
 | Watching | The picture at the top left with its programme, Pause, Stop, Mute and an amber Full screen at its side (under it when the window is upright), and the guide or the list across the page below |
 | Guide expanded | The picture in a strip that keeps Pause, Stop, Mute and Full screen; the guide has the rest. `Expand guide` and `Show picture` are the same button in the same place on the guide's bar, and dragging the bar does the same. The choice is kept on the device |
-| Full screen | `Exit full screen`, in words, at the top left; Pause, Stop, Mute, Captions, Guide, Info and More along the bottom. `Guide` puts the guide over the lower part of the picture, with `Hide guide` on its bar |
+| Full screen | `Exit full screen`, in words, at the top left; Pause, Stop, Mute, Captions, Guide, Info and More along the bottom. `Guide` puts the guide over the lower part of the picture, with `Hide guide` on its bar; `Exit full screen` and Stop stay above it |
 | Reading another programme | Its details take the place of what is on; the picture plays on and `What's playing` goes back |
-| Stopped | A strip that says what was stopped and when, with `Watch … again`. It says the tuner is free only once the server has confirmed it |
+| Stopped | A strip that says what was stopped and when, with `Watch … again`. It says the tuner is free only once the server has confirmed it, and offers to retry the stop while it has not |
 
 Choosing a channel plays it where the viewer is: on the page, or in full
 screen. Only `Full screen` or a tap on the picture opens full screen. No state
