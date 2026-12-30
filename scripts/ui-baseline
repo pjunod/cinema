@@ -1150,10 +1150,8 @@ def discover_routes(base_url, token, args, preferred_library=None, preferred_ite
 
 # A numeric path segment is a row id, and a row id is a fact about this run's
 # database rather than about the app. `/api/v1/libraries/3/items` and
-# `/api/v1/libraries/1/items` are the same assertion. A UUID segment is the same
-# kind of fact: a device sign-in request gets a new one on every visit.
-API_ID_RE = re.compile(
-    r"/(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=/|$)")
+# `/api/v1/libraries/1/items` are the same assertion.
+API_ID_RE = re.compile(r"/\d+(?=/|$)")
 
 
 def api_path(path):
@@ -1609,7 +1607,7 @@ def stress_cluster_strip_containment(page, name, layout_id):
 
 
 def counted_api_calls(name, route, api_calls):
-    """Keep exact control-plane counts, except the reads named below."""
+    """Keep exact control-plane counts, including route-owned polling reads."""
     counted = {}
     for call in api_calls:
         # The anonymous screen polls every two seconds. Capture whether
