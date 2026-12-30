@@ -32,6 +32,14 @@ about whether the title and renderer can produce the enhanced interval.
   rolling segments, including two longer startup sample durations.
   The video and audio duration fields come from their respective clocks.
 
+The copied Main 10 track can set the non-packed picture flag in the first HEVC
+constraint byte (`B0`). A reconstructed x265 stream can report `90` at the same
+tier, level and frame rate. In the Profile 8.1 split, the common initialization
+leaves that bit unset before the master is advertised. Each segment carries its
+producer's own parameter sets. The new picture must still satisfy every
+published constraint, including progressive and frame-only video when signalled.
+A refusal names the first incompatible field.
+
 ## Publication contract
 
 1. Freeze an eligible native session's split rendition layout before
