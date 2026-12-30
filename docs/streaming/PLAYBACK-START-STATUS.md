@@ -557,7 +557,9 @@ task workspaces, scratch, receipts and build output use external agent
 storage. No feature gates are added.
 
 A1/B1 and later lanes remain unbuilt. S1–S3/S5–S11 join A1 rather than
-introducing a separate shared-library engine. The two remote ownership
+introducing a separate shared-library engine. (2026-12-25: the shared Start's
+whole-file cold index, part of S1, is deleted; shared copies use the growing
+copy only.) The two remote ownership
 follow-ups in the history below remain open.
 
 ## Execution history

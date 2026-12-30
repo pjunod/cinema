@@ -5,7 +5,7 @@
 //! non-API GET path.
 //!
 //! The app is not one file. `index.html` is a 97-line shell of markup and tags;
-//! the CSS and the JavaScript live in the one hundred twelve files of [`WEB_ASSETS`],
+//! the CSS and the JavaScript live in the one hundred fourteen files of [`WEB_ASSETS`],
 //! which is also their load order. There is no bundler and no build step —
 //! `docs/clients/WEB-SHELL-LAYOUT.md` is the map, and adding a file means a row
 //! there, a row here, and a tag in the shell, or the tests below say so.
@@ -19,7 +19,6 @@ use axum::extract::{Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 use flate2::{write::GzEncoder, Compression};
-use qrcode::{render::svg, QrCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -74,6 +73,7 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("core/shared-decision.js",                WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/shared-decision.js")),
     ("player/measurements.js",                 WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/measurements.js")),
     ("player/frame-drop-recorder.js",           WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/frame-drop-recorder.js")),
+    ("player/frame-drop-finding.js",            WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/frame-drop-finding.js")),
     ("core/auth.js",                           WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/auth.js")),
     ("core/keyboard-reach.js",                 WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/keyboard-reach.js")),
     ("core/chrome.js",                         WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/core/chrome.js")),
@@ -169,6 +169,7 @@ pub const WEB_ASSETS: &[(&str, WebAsset, &str)] = &[
     ("pages/binge.js",                         WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/binge.js")),
     ("player/up-next.js",                      WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/player/up-next.js")),
     ("pages/device-sign-in.js",                WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/pages/device-sign-in.js")),
+    ("pages/qr-code.js", WebAsset::BodyScript, include_str!("../../../plurxd/src/web/pages/qr-code.js")),
     ("router.js",                              WebAsset::BodyScript,  include_str!("../../../plurxd/src/web/router.js")),
 ];
 
@@ -527,13 +528,7 @@ fn connection_qr_svg(origin: &str) -> Result<String, ()> {
     {
         return Err(());
     }
-    let code = QrCode::new(origin.as_bytes()).map_err(|_| ())?;
-    Ok(code
-        .render::<svg::Color>()
-        .min_dimensions(240, 240)
-        .dark_color(svg::Color("#111217"))
-        .light_color(svg::Color("#ffffff"))
-        .build())
+    plurx_core::branded_qr::svg(origin, 240).ok_or(())
 }
 
 /// Serve the PWA manifest (enables install / Add-to-Home-Screen).
@@ -1087,6 +1082,7 @@ mod tests {
         assert!(svg.starts_with("<?xml"));
         assert!(svg.contains("<svg"));
         assert!(svg.contains("#111217"));
+        assert!(svg.contains("#e5484d"), "the Cinema icon");
 
         assert!(connection_qr_svg("javascript:alert(1)").is_err());
         assert!(connection_qr_svg("http://server.test/path").is_err());

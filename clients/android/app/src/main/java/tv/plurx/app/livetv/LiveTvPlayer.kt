@@ -5,6 +5,9 @@ package tv.plurx.app.livetv
 import android.app.Activity
 import android.content.Context
 import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -137,7 +140,8 @@ class LiveTvPlayer private constructor(context: Context) {
         // The tuned session's lease and control calls name one origin.
         scope.launch { Session.holdOriginWhile(mutableState.map { it.watching != null }) }
     }
-    var player: ExoPlayer? = null
+    /** Snapshot state: the screen's hosts follow a replaced or released player. */
+    var player: ExoPlayer? by mutableStateOf(null)
         private set
 
     fun load(origin: String, token: String) {

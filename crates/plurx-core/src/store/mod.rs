@@ -24,6 +24,7 @@ pub mod hdr10plus_authored;
 pub mod hdr10plus_generated;
 pub mod playback_device_caps;
 pub mod title_logos;
+pub(crate) mod user_identity;
 pub use playback_device_caps::PlaybackDeviceCaps;
 pub mod playback_input_keys;
 pub use copy_index_v3::{
@@ -120,6 +121,7 @@ pub(crate) mod apply_indexes;
 mod background_job_dispatch;
 mod background_job_maintenance_indexes;
 mod background_job_waiter_indexes;
+mod background_queue_upkeep;
 pub mod delegation;
 pub mod device_sign_ins;
 #[cfg(feature = "hiqlite-store")]
@@ -1810,7 +1812,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 45] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1835,6 +1837,8 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "index_source_io",
     "index_process_failed",
     "index_video_shortfall",
+    "source_video_short",
+    "source_video_damaged",
     "index_completion_unverified",
     "index_output_malformed",
     "index_retry_window_expired",
@@ -1852,6 +1856,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 42] = [
     "copy_gap_fill_retry",
     "copy_publication_retry",
     "copy_observation_refused",
+    "copy_target_exceeded",
     "other",
 ];
 pub const ANALYSIS_FAILURE_CODE_SLOTS: usize = ANALYSIS_FAILURE_CODES.len();
@@ -3152,6 +3157,9 @@ pub trait UserStore: Send + Sync + 'static {
         id: i64,
         claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<bool, StoreError>;
+    /// Whether a server still runs or has yet to release an adaptive playback
+    /// of this account. Such an account is not deleted.
+    async fn user_has_open_adaptive_playback(&self, id: i64) -> Result<bool, StoreError>;
     async fn count_admins(&self) -> Result<i64, StoreError>;
     /// Replace a user's password hash. Callers should also revoke the user's
     /// tokens so old sessions die with the old password.
@@ -3891,6 +3899,12 @@ pub trait MediaStore: Send + Sync + 'static {
     /// The artwork file of a movie or show's own logo, for its current TMDB
     /// id. `None` when it has none or has not been asked about.
     async fn title_logo(&self, item_id: i64) -> Result<Option<String>, StoreError>;
+    /// [`Self::title_logo`] for every given item in one statement. Items
+    /// without a logo are absent from the map.
+    async fn title_logos(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>, StoreError>;
     /// Matched titles whose logo TMDB has not been asked for, newest first,
     /// then those due to be asked again at `now`.
     async fn title_logo_candidates(
@@ -8276,6 +8290,23 @@ impl CatalogueReader {
             return Ok(result);
         }
         self.authority.title_logo(item_id).await
+    }
+
+    pub async fn title_logos(
+        &self,
+        ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, String>, StoreError> {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            let ids = ids.to_vec();
+            if let Some(result) = self
+                .bounded(move |store| async move { store.local_title_logos(&ids).await })
+                .await
+            {
+                return Ok(result);
+            }
+        }
+        self.authority.title_logos(ids).await
     }
 
     pub async fn get_item_children(&self, parent_id: i64) -> Result<Vec<Item>, StoreError> {

@@ -505,6 +505,25 @@ class OperationsContractCase(unittest.TestCase):
             script.index("page.wait_for_timeout(settle_ms)"),
         )
 
+    def test_ui_baseline_device_poll_is_stable_without_masking_extra_sign_ins(self):
+        contract = runpy.run_path(
+            str(ROOT / "scripts/ui-baseline"), run_name="ui_baseline_device_contract"
+        )
+        path = contract["api_path"]
+        counted = contract["counted_api_calls"]
+        create = "POST /api/v1/auth/device-sign-ins"
+        nearby = "GET /api/v1/auth/device-sign-ins/nearby"
+        poll = "POST /api/v1/auth/device-sign-ins/<id>/poll"
+        first = "/api/v1/auth/device-sign-ins/42a557a3-6672-455d-aa1f-86587b34b399/poll"
+        second = "/api/v1/auth/device-sign-ins/d25579a2-d17c-4267-836e-8272e67acb6a/poll"
+        self.assertEqual("POST " + path(first), poll)
+        self.assertEqual(path(first), path(second))
+        self.assertEqual(path(first.replace("/poll", "/claim")), first.replace("/poll", "/claim"))
+        self.assertEqual(counted("auth", {}, [create, poll]), {create: 1, poll: 1})
+        self.assertEqual(counted("auth", {}, [create, create, poll, poll]), {create: 2, poll: 1})
+        self.assertEqual(counted("auth", {}, [create]), {create: 1})
+        self.assertEqual(counted("home", {}, [nearby, nearby]), {nearby: 2})
+
     def test_ui_baseline_preserves_exact_periodic_route_request_counts(self):
         contract = runpy.run_path(
             str(ROOT / "scripts/ui-baseline"), run_name="ui_baseline_request_contract"
@@ -840,11 +859,15 @@ assert.equal(context.ACT_TIMER, null);
         (stubs / "python3").write_text(
             "#!/bin/sh\n"
             'case "$*" in\n'
+            '  *"shared-image turn"*|*"shared-image settle"*) ;;\n'
             '  *"shared-image pull"*) printf "%s" "${STUB_SHARED_IMAGE:-}" ;;\n'
             f'  *"shared-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "shared-image-push-ran"}" ;;\n'
             f'  *docker-hardware*) printf "%s" "$3" > "{directory / 'hardware-output-path'}"; '
             f'echo docker-compose.yml; exit {hardware_exit} ;;\n'
             f'  *--emit-start-period*) printf derived > "{derive_marker}"; echo 2535s ;;\n'
+            f'  *replace-server*) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{up_marker}"; '
+            f'printf "%s" "$PLURX_IMAGE" > "{image_marker}"; '
+            f'printf "%s" "$*" > "{directory / "replace-arguments"}" ;;\n'
             f'  *) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{proof_marker}"; exit {proof_exit} ;;\n'
             "esac\n",
             encoding="utf-8",
@@ -864,8 +887,9 @@ assert.equal(context.ACT_TIMER, null);
             'printf "%s\\n" "$STUB_IMAGE_REVISION" ;;\n'
             '  *"image inspect"*) '
             'echo sha256:1111111111111111111111111111111111111111111111111111111111111111 ;;\n'
-            f'  *"compose up"*) printf "%s" "$PLURX_HEALTH_START_PERIOD" > "{up_marker}"; '
-            f'printf "%s" "$PLURX_IMAGE" > "{image_marker}" ;;\n'
+            f'  *"compose build"*) test ! -e "{up_marker}" && printf built > "{directory / "compose-build-ran"}" ;;\n'
+            # Only scripts/replace-server may replace the container.
+            '  *"compose up"*) exit 87 ;;\n'
             "esac\n",
             encoding="utf-8",
         )
@@ -911,8 +935,8 @@ assert.equal(context.ACT_TIMER, null);
         from unittest.mock import patch
 
         for target, command in (
-            ("docker-up", "docker compose up -d --build"),
-            ("docker-image-up", "docker compose up -d --no-build --pull never"),
+            ("docker-up", "replace-server --no-build"),
+            ("docker-image-up", "replace-server --no-build --pull never"),
         ):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
                 # Inspect the real shell-owned overlay directory; positional
@@ -944,7 +968,7 @@ assert.equal(context.ACT_TIMER, null);
         # recipe's text catches that.
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
-                "docker-up", "docker compose up -d --build", proof_exit=2
+                "docker-up", "replace-server --no-build", proof_exit=2
             )
         )
         self.assertNotEqual(code, 0)
@@ -957,7 +981,7 @@ assert.equal(context.ACT_TIMER, null);
 
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
-                "docker-up", "docker compose up -d --build", proof_exit=0
+                "docker-up", "replace-server --no-build", proof_exit=0
             )
         )
         self.assertEqual(code, 0)
@@ -973,13 +997,20 @@ assert.equal(context.ACT_TIMER, null);
         # No node had shared this clean commit: build, then share it.
         code, _, _, _, up_marker, _ = self._run_rollout_recipe(
             "docker-up",
-            "docker compose up -d --build",
+            "replace-server --no-build",
             proof_exit=0,
             shared_image="share " + "a" * 40,
         )
         self.assertEqual(code, 0)
         self.assertTrue(up_marker.exists())
         self.assertTrue((up_marker.parent / "shared-image-push-ran").exists())
+
+    def test_no_rollout_target_replaces_the_container_without_asking_the_cluster(self):
+        for target, count in (("docker-up", 2), ("docker-image-up", 1)):
+            commands = "\n".join(make_dry_run_commands(target))
+            self.assertNotIn("docker compose up", commands)
+            self.assertEqual(commands.count("../scripts/replace-server"), count)
+        self.assertIn('LABEL tv.plurx.replacement-admission="1"', read("Dockerfile"))
 
     def test_docker_up_starts_a_shared_commit_image_without_building(self):
         # Another node already built this commit: the source deploy must not
@@ -988,7 +1019,7 @@ assert.equal(context.ACT_TIMER, null);
         rollout = [
             line
             for line in make_dry_run_commands("docker-up")
-            if "docker compose up -d --build" in line
+            if "replace-server --no-build" in line
         ][0]
         pull = rollout.index("shared-image pull")
         # After the hardware overlay, so a Pi or override image is seen; before
@@ -996,18 +1027,29 @@ assert.equal(context.ACT_TIMER, null);
         self.assertGreater(pull, rollout.index("docker-hardware"))
         self.assertLess(pull, rollout.rindex("python3 ../scripts/validate-docker-startup-budget"))
         self.assertLess(
-            rollout.index("docker compose up -d --no-build --pull never"),
-            rollout.index("docker compose up -d --build"),
+            rollout.index("replace-server --no-build --pull never"),
+            rollout.index("docker compose build"),
+        )
+        # Built before the running server is asked, never between its answer
+        # and the replacement.
+        self.assertLess(
+            rollout.index("docker compose build"),
+            rollout.rindex("replace-server --no-build"),
         )
         self.assertLess(
-            rollout.index("docker compose up -d --build"),
+            rollout.rindex("replace-server --no-build"),
             rollout.index("shared-image push"),
         )
+        # Hosts started together go one at a time: the turn covers the lookup,
+        # the build and the push, and a cluster member's return to health.
+        self.assertLess(rollout.index("shared-image turn --pid"), pull)
+        self.assertGreater(
+            rollout.index("shared-image settle"), rollout.index("shared-image push"))
 
         code, _, derive_marker, proof_marker, up_marker, image_marker = (
             self._run_rollout_recipe(
                 "docker-up",
-                "docker compose up -d --build",
+                "replace-server --no-build",
                 proof_exit=0,
                 shared_image="use " + shared,
             )
@@ -1022,7 +1064,7 @@ assert.equal(context.ACT_TIMER, null);
         # A refused proof still leaves the running container alone.
         code, _, _, _, up_marker, _ = self._run_rollout_recipe(
             "docker-up",
-            "docker compose up -d --build",
+            "replace-server --no-build",
             proof_exit=2,
             shared_image="use " + shared,
         )
@@ -1034,7 +1076,7 @@ assert.equal(context.ACT_TIMER, null);
         rollouts = [
             line
             for line in commands
-            if "docker compose up -d --no-build --pull never" in line
+            if "replace-server --no-build --pull never" in line
         ]
         self.assertEqual(len(rollouts), 1)
         rollout = rollouts[0]
@@ -1045,7 +1087,7 @@ assert.equal(context.ACT_TIMER, null);
             'PLURX_IMAGE="$image_id" PLURX_HEALTH_START_PERIOD="$period" python3 '
             "../scripts/validate-docker-startup-budget"
         )
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         self.assertIn(proof, rollout)
         self.assertLess(
             rollout.index("docker compose pull plurxd"),
@@ -1116,7 +1158,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("restore\n`deploy/.env` to `main`", operations)
 
     def test_prebuilt_image_rollout_refuses_a_missing_revision_before_proof(self):
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
                 "docker-image-up", up, proof_exit=0, image_revision=""
@@ -1130,7 +1172,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertFalse(up_marker.exists())
 
     def test_prebuilt_image_rollout_refuses_revision_mismatch_before_proof(self):
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
                 "docker-image-up",
@@ -1148,7 +1190,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertFalse(up_marker.exists())
 
     def test_prebuilt_image_rollout_refuses_dirty_source_before_proof(self):
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
                 "docker-image-up", up, proof_exit=0, tracked_dirty=True
@@ -1162,7 +1204,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertFalse(up_marker.exists())
 
     def test_prebuilt_image_rollout_refuses_divergent_discovery_image(self):
-        up = "docker compose up -d --no-build --pull never"
+        up = "replace-server --no-build --pull never"
         code, pull_marker, derive_marker, proof_marker, up_marker, _ = (
             self._run_rollout_recipe(
                 "docker-image-up",
@@ -1182,7 +1224,7 @@ assert.equal(context.ACT_TIMER, null);
         commands = make_dry_run_commands("docker-up")
         command = "\n".join(commands)
         rollouts = [
-            line for line in commands if "docker compose up -d --build" in line
+            line for line in commands if "replace-server --no-build" in line
         ]
         self.assertEqual(len(rollouts), 1)
         rollout = rollouts[0]
@@ -1199,7 +1241,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn(proof, rollout)
         self.assertLess(rollout.index("--emit-start-period"), rollout.index(proof))
         self.assertLess(
-            rollout.index(proof), rollout.index("docker compose up -d --build")
+            rollout.index(proof), rollout.index("replace-server --no-build")
         )
         self.assertIn('PLURX_HEALTH_START_PERIOD="$period" PLURX_BUILD_REF=', rollout)
         self.assertIn("PLURX_BUILD_SHA=", rollout)
@@ -1440,7 +1482,7 @@ assert.equal(context.ACT_TIMER, null);
         (rollout,) = [
             c
             for c in make_dry_run_commands("docker-up", "SOURCE_DATE_EPOCH=1234")
-            if "docker compose up -d --build" in c
+            if "replace-server --no-build" in c
         ]
         self.assertIn('SOURCE_DATE_EPOCH="1234" ', rollout)
         self.assertIn(
@@ -1614,23 +1656,21 @@ assert.equal(context.ACT_TIMER, null);
         self.assertRegex(derived, r"(?m)^# build-toolchain-image: noirr/plurx-rust-toolchain@sha256:[0-9a-f]{64}$")
 
     def test_base_image_pin_drift_is_reported_weekly_and_gates_nothing(self):
-        # A pin nobody looks at is a stale pin. The weekly dependency audit is
-        # the job that already exists to say "upstream moved", so the report
-        # rides it -- and rides it without a verdict, because updating the
-        # userland the daemon ships is a decision, not a build failure.
+        # A pin nobody looks at is a stale pin. The weekly dependency audit's
+        # workflow already exists to say "upstream moved", so the report runs
+        # there -- and without a verdict, because updating the userland the
+        # daemon ships is a decision, not a build failure.
         workflow = read(".forgejo/workflows/rust-audit.yml")
         step = workflow.split("- name: Report base-image pin drift")
         self.assertEqual(len(step), 2, "the drift report step is missing")
         body = step[1].split("- name:")[0]
         self.assertIn("continue-on-error: true", body)
-        # `continue-on-error` does not make a step run after an earlier one
-        # failed; only a status condition does. Without it the report is
-        # skipped in exactly the weeks the audit it rides on goes red.
-        self.assertRegex(
-            body,
-            r"(?m)^\s+if: \$\{\{ (!cancelled\(\)|always\(\)) \}\}\s*$",
-            "the drift report is skipped whenever an earlier audit step fails",
-        )
+        # Its own job, so no audit step or job can skip it.
+        job = workflow_job_blocks(".forgejo/workflows/rust-audit.yml")["base_image_drift"]
+        self.assertIn("- name: Report base-image pin drift", job)
+        self.assertIn("if: github.event_name == 'schedule'", job)
+        self.assertNotRegex(job, r"(?m)^    needs:")
+        self.assertNotRegex(body, r"(?m)^\s+if:")
         self.assertIn("scripts/image-base-drift Dockerfile", step[1])
         self.assertTrue((ROOT / "scripts/image-base-drift").exists())
 
@@ -2581,7 +2621,7 @@ assert.equal(context.ACT_TIMER, null);
         coverage_input = (
             "      measure_coverage:\n"
             "        type: boolean\n"
-            "        description: Measure Rust coverage during a fresh full promotion qualification\n"
+            "        description: Measure Rust coverage during a fresh full qualification of main\n"
             "        required: false\n"
             "        default: false\n"
         )
@@ -3834,7 +3874,7 @@ assert.equal(context.ACT_TIMER, null);
                            "labels": ["ci-nonvoter-compile-amd64"], "implicit_labels": False}
         store = {"name": "fixture-store", "host": "lab2", "os": "Linux", "arch": "X64",
                  "labels": ["ci-nonvoter-store"]}
-        protected = ["media1", "lab3", "lab4", "lab6"]
+        protected = ["media2", "lab3", "lab4", "lab6"]
         backup = {**lab1, "name": "fixture-release-backup", "host": "jump1",
                   "labels": [label for label in lab1["labels"] if label != "incus"]}
 
@@ -3915,10 +3955,10 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         package = jobs["package_smoke"]
         self.assertIn("timeout-minutes: ${{ matrix.timeout_minutes }}", package)
-        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +timeout_minutes: 90$")
+        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +timeout_minutes: 120$")
         self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +timeout_minutes: 150$")
-        self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
-        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_wal", 90)):
+        self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["120", "150"])
+        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_wal", 120)):
             with self.subTest(job=name):
                 self.assertRegex(jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
         unit = workflow_step_blocks(jobs["check"])
@@ -5326,10 +5366,52 @@ assert.equal(context.ACT_TIMER, null);
                 )[0]
                 self.assertIn("continue-on-error: true", reporter)
         self.assertIn("run: cargo audit", jobs["workspace"])
-        self.assertIn("run: cargo audit", jobs["fuzz"])
+        self.assertIn("run: cargo audit --file fuzz/Cargo.lock\n", jobs["fuzz"])
+        # Inside `fuzz`, rustup would download that directory's nightly.
+        self.assertNotRegex(
+            jobs["fuzz"].split("- name: Audit the fuzz lockfile", 1)[1].split("\n      -", 1)[0],
+            r"working-directory:",
+        )
         self.assertIn(
             "run: cargo audit --file target/rust-audit/Cargo.lock", scheduled
         )
+        # The CI image carries no cargo-audit. Each job puts the pinned,
+        # checksummed release binary on PATH before the reporter, which would
+        # otherwise compile the latest release from source.
+        self.assertIn('\n  CARGO_AUDIT_VERSION: "0.23.0"\n', workflow)
+        self.assertIn(
+            "\n  CARGO_AUDIT_SHA256: "
+            "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59\n",
+            workflow,
+        )
+        for name in ("workspace", "fuzz", "scheduled"):
+            with self.subTest(pinned_cargo_audit=name):
+                self.assertIn("    runs-on: [ci-fleet-plurx-light-v1]\n", jobs[name])
+                self.assertIn(
+                    "      options: --memory 4g --cpus 3 --pids-limit 4096\n", jobs[name]
+                )
+                install = jobs[name].split("- name: Install the pinned cargo-audit", 1)
+                self.assertEqual(2, len(install))
+                self.assertNotIn("rustsec/audit-check@", install[0])
+                body = install[1].split("\n      -", 1)[0]
+                self.assertNotIn("continue-on-error", body)
+                self.assertIn(
+                    "https://github.com/rustsec/rustsec/releases/download/"
+                    "cargo-audit/v$CARGO_AUDIT_VERSION/cargo-audit-x86_64-unknown-"
+                    "linux-gnu-v$CARGO_AUDIT_VERSION.tgz",
+                    body,
+                )
+                self.assertLess(
+                    body.index('"$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" '
+                               "| sha256sum --check --strict"),
+                    body.index("tar -xzf"),
+                )
+                self.assertIn(
+                    '"$dir/cargo-audit" audit --version '
+                    '| grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"',
+                    body,
+                )
+                self.assertIn('echo "$dir" >> "$GITHUB_PATH"', body)
 
     def test_ci_jobs_use_the_intended_runner_trust_boundary(self):
         def local(*labels):
@@ -5352,7 +5434,6 @@ assert.equal(context.ACT_TIMER, null);
         apple = local("macOS", "ARM64", "lab", "apple", "xcode-27.2")
         ci_store = "    runs-on: [ci-nonvoter-store]"
         ci_topology = local("Linux", "X64", "lab", "ci-topology")
-        release_general = "    runs-on: [self-hosted, Linux, X64, lab, general]"
         release_high_cpu = (
             "    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]"
         )
@@ -5416,6 +5497,8 @@ assert.equal(context.ACT_TIMER, null);
                     "cluster_transport_recovery",
                 }:
                     expected = ci_store
+                elif path == ".forgejo/workflows/lint.yml" and name == "lint":
+                    expected = heavy
                 elif path == ".forgejo/workflows/ci.yml" and name == "cluster_wal":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif (
@@ -5496,16 +5579,22 @@ assert.equal(context.ACT_TIMER, null);
                         f"{path}:{name} must verify each architecture natively",
                     )
                     continue
-                expected = release_general if name in {"resolve", "index"} else release_high_cpu
-                self.assertEqual(expected, runs_on.group(0), f"{path}:{name}")
+                # Each uses the host's Docker daemon. Plain `general` also
+                # selects container runners that have none: two media runtime
+                # publications failed there on 2026-12-26.
+                self.assertEqual(release_high_cpu, runs_on.group(0), f"{path}:{name}")
 
-        for name, block in workflow_job_blocks(
-            ".forgejo/workflows/rust-audit.yml"
-        ).items():
+        audit_jobs = workflow_job_blocks(".forgejo/workflows/rust-audit.yml")
+        # `base_image_drift` runs no Cargo (it only asks a registry for
+        # digests), so it provisions no toolchain.
+        self.assertEqual(
+            {"workspace", "fuzz", "scheduled", "base_image_drift"}, set(audit_jobs)
+        )
+        for name in ("workspace", "fuzz", "scheduled"):
             self.assertIn(
                 "uses: https://github.com/dtolnay/rust-toolchain@"
                 "4716b85f2fac3e324e64fa2810f6b5c3905760a5",
-                block,
+                audit_jobs[name],
                 f"rust-audit:{name} does not provision the pinned Cargo toolchain",
             )
 
@@ -5846,7 +5935,7 @@ assert.equal(context.ACT_TIMER, null);
         fleet = runner_fleet()
         runners = fleet["runners"]
         voters = set(fleet["voter_hosts"])
-        self.assertTrue(voters)
+        self.assertEqual(voters, {"lab4", "lab6", "media2"})
 
         names = [runner["name"] for runner in runners]
         self.assertEqual(len(names), len(set(names)), "duplicate runner name")
@@ -5856,7 +5945,7 @@ assert.equal(context.ACT_TIMER, null);
                 # runner cannot be filed under the wrong machine and quietly
                 # buy a second slot for its host.
                 # One legacy registration kept its name after moving to a
-                # voter. Pin both its physical host and its limited labels.
+                # former voter. Pin both its physical host and its limited labels.
                 if runner["name"] == "gha-lab3-effort-compile-01":
                     self.assertEqual(runner["host"], "media1")
                     self.assertEqual(runner["labels"], ["lab", "baremetal", "ubuntu-26.04"])
@@ -5955,9 +6044,9 @@ assert.equal(context.ACT_TIMER, null);
         # image; a job of the light label class runs in a one-job VM sized
         # from its own container, so it declares one of the class's tiers
         # (FIRECRACKER_LABEL_CLASSES.md in noirr/ci-fleet; tiers from measured
-        # peaks): 3 vCPUs and 7 GiB for the preflights and the jobs that
-        # compile or fuzz, 3 and 4 GiB for paperwork and landing, 2 and 2 GiB
-        # for the rest. Never swap: the VM has none, and ci-fleet's catalog
+        # peaks): 3 vCPUs and 7 GiB for the jobs that compile or fuzz, 3
+        # and 4 GiB for the preflights, the web checks, paperwork and landing,
+        # 2 and 2 GiB for the rest. Never swap: the VM has none, and ci-fleet's catalog
         # refuses it.
         self.assertEqual(
             "--memory 3072m --memory-swap 3072m --cpus 3 --cpuset-cpus 0-2 --pids-limit 4096",
@@ -5977,19 +6066,15 @@ assert.equal(context.ACT_TIMER, null);
         # it is outside. A job leaves this table by entering the image;
         # nothing is added to it without a reason of the same kind.
         outside = {
-            # Their subject is the runner host's Docker daemon (manifest
-            # push, registry copy, buildx inspect); a job container is given
-            # no daemon socket.
-            (".forgejo/workflows/media-runtime.yml", "index"),
+            # Its subject is the runner host's Docker daemon (registry copy);
+            # a job container is given no daemon socket.
             (".github/workflows/media-runtime-public.yml", "copy"),
-            (".forgejo/workflows/publish-release.yml", "resolve"),
             # Runs the image `ci-image.yml` has just published, before any
             # lane pins it, with the same options, credential and shell.
             (".forgejo/workflows/ci-image.yml", "probe"),
-            # `cargo audit`: the image carries no cargo-audit.
-            (".forgejo/workflows/rust-audit.yml", "workspace"),
-            (".forgejo/workflows/rust-audit.yml", "fuzz"),
-            (".forgejo/workflows/rust-audit.yml", "scheduled"),
+            # The drift report needs a Docker daemon and buildx; it stays on
+            # the runner until the VM class with Docker exists.
+            (".forgejo/workflows/rust-audit.yml", "base_image_drift"),
             # Asserts the distribution FFmpeg 8 of ubuntu:26.04, in that
             # container; the image carries the Jellyfin build instead.
             (".forgejo/workflows/validation-nightly.yml", "ffmpeg8-pacing"),
@@ -6169,7 +6254,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("        shell: bash\n", publish)
         probe = image_jobs["probe"]
         self.assertIn("      image: ${{ needs.publish.outputs.image }}\n", probe)
-        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096\n", probe)  # the preflights' light-class tier
+        self.assertIn("      options: --memory 7g --cpus 3 --pids-limit 4096\n", probe)  # the light class's largest tier
         self.assertIn("    defaults:\n      run:\n        shell: bash\n", probe)
         self.assertIn("          fetch-depth: 0\n", probe)
         self.assertIn("python3 scripts/provision-hiqlite-upstream", probe)

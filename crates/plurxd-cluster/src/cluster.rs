@@ -601,6 +601,9 @@ mod operations {
                 .begin_restart_preparation_until(expires_at_unix_ms)
                 .await
         }
+        pub async fn fence_until_exit(&self) {
+            self.cluster.fence.fence_until_exit().await;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         pub fn native_desktop_outage(&self) -> Option<super::NativeDesktopOutage> {
             by_backend!(&self.cluster.backend,
@@ -855,24 +858,10 @@ impl NativeDesktopOutage {
         &self,
         node_id: &str,
     ) -> Result<bool, plurx_core::error::StoreError> {
-        use plurx_core::store::adaptive_resource_attempts::{
-            AdaptiveResourceAttemptStore, AttemptInventoryQuery,
-        };
-
         let sqlite = self.sqlite.upgrade().ok_or_else(|| {
             plurx_core::error::StoreError::Task("native SQLite owner has retired".into())
         })?;
-        // An admitted claim can time out at its caller while the blocking
-        // SQLite worker still owns the write.
-        sqlite.wait_for_pending_operations().await;
-        let page = sqlite
-            .unclosed_adaptive_attempts(&AttemptInventoryQuery {
-                worker_node_id: node_id.to_owned(),
-                after_attempt_id: None,
-                limit: 1,
-            })
-            .await?;
-        Ok(page.entries.is_empty() && page.next_cursor.is_none())
+        sqlite.settled_adaptive_inventory_is_empty(node_id).await
     }
 }
 
@@ -2317,6 +2306,17 @@ impl Directory {
         Ok(Vec::new())
     }
 
+    /// Whether another node is a learner in the applied Raft membership
+    /// ([`RosterSnapshot::is_learner`]). A standalone node has none.
+    pub async fn is_learner(&self, node_id: &str) -> Result<bool, ClusterError> {
+        #[cfg(feature = "cluster")]
+        if let Some(inner) = &self.inner {
+            let snapshot = inner.snapshot().await.map_err(ClusterError)?;
+            return Ok(snapshot.is_learner(node_id));
+        }
+        Ok(false)
+    }
+
     /// The other committed voters with the voter facts of the same snapshot.
     /// A standalone node counts itself as the one voter it would be, as an
     /// unreplicated roster snapshot did, and is no committed voter.
@@ -2618,6 +2618,20 @@ mod tests {
             "an unreadable roster never hides the answering voter"
         );
         assert!(listed(None, Err(MembershipError::Unavailable)).is_empty());
+    }
+
+    /// A learner is a Raft member that is not a voter; the stored role of a
+    /// row Raft does not list does not make it one.
+    #[test]
+    fn a_learner_is_a_member_raft_lists_without_a_vote() {
+        let snapshot = roster(1);
+        assert!(snapshot.is_learner("node-5"));
+        assert!(!snapshot.is_learner("node-2"), "voter");
+        assert!(!snapshot.is_learner("node-4"), "a stale voter is a voter");
+        assert!(!snapshot.is_learner("node-6"), "not in the membership");
+        assert!(!snapshot.is_learner("node-1"), "no row for this node");
+        assert!(!snapshot.is_learner("unknown"));
+        assert!(!RosterSnapshot::standalone().is_learner("node-5"));
     }
 
     /// `Voters` carries the voter facts of the same snapshot.
@@ -2993,6 +3007,13 @@ pub mod calls {
         }
     }
 
+    /// A peer read whose sender is proven and whose membership is not yet: it
+    /// may wait, and must be confirmed before it is answered.
+    #[must_use = "an admitted read is not authorized until its peer is confirmed"]
+    pub struct AdmittedPeerRead {
+        node_id: String,
+    }
+
     /// Exact inbound authorization and response signing share the existing
     /// core algorithm, without requiring an outbound HTTP pool.
     #[derive(Clone)]
@@ -3022,6 +3043,36 @@ pub mod calls {
             observe_authorization(
                 self.signer
                     .authorize_internal_peer_read_request(auth, method, path, body)
+                    .await,
+            )
+        }
+        /// Admit a read this node may have to hold through its own loss of
+        /// quorum: who sent it, without the membership proof that needs the
+        /// quorum. [`Self::confirm_read_peer`] completes the authorization.
+        pub async fn admit_read_request(
+            &self,
+            auth: &InternalPeerAuth,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> Result<Option<AdmittedPeerRead>, MembershipError> {
+            let admitted = observe_authorization(
+                self.signer
+                    .admit_internal_peer_read_request(auth, method, path, body)
+                    .await,
+            )?;
+            Ok(admitted.then(|| AdmittedPeerRead {
+                node_id: auth.node_id.clone(),
+            }))
+        }
+        /// Whether the sender of an admitted read is a live member now.
+        pub async fn confirm_read_peer(
+            &self,
+            read: AdmittedPeerRead,
+        ) -> Result<bool, MembershipError> {
+            observe_authorization(
+                self.signer
+                    .confirm_internal_peer_reader(&read.node_id)
                     .await,
             )
         }
@@ -3195,6 +3246,35 @@ pub mod calls {
                         .authorize_internal_peer_read_request(auth, method, path, body)
                         .await
                 }
+            }
+        }
+
+        async fn admit_internal_peer_read_request(
+            &self,
+            auth: &InternalPeerAuth,
+            method: &str,
+            path: &str,
+            body: &[u8],
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => {
+                    membership
+                        .admit_internal_peer_read_request(auth, method, path, body)
+                        .await
+                }
+            }
+        }
+
+        async fn confirm_internal_peer_reader(
+            &self,
+            node_id: &str,
+        ) -> Result<bool, MembershipError> {
+            match self {
+                Self::Local(_) => Err(MembershipError::Unavailable),
+                #[cfg(feature = "cluster")]
+                Self::Raft(membership) => membership.confirm_internal_peer_reader(node_id).await,
             }
         }
 

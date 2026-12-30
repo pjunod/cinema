@@ -1128,8 +1128,12 @@ fn the_request_and_response_encoding_is_stable() {
         r#""ShutdownHandoff""#
     );
     assert_eq!(
-        serde_json::to_string(&Request::StartWriteLoad { writer: 2 }).expect("encode"),
-        r#"{"StartWriteLoad":{"writer":2}}"#
+        serde_json::to_string(&Request::StartWriteLoad {
+            writer: 2,
+            lanes: 16
+        })
+        .expect("encode"),
+        r#"{"StartWriteLoad":{"writer":2,"lanes":16}}"#
     );
     assert_eq!(
         serde_json::to_string(&Response::ShutdownHandoff {
@@ -1175,6 +1179,14 @@ async fn every_argument_rejection_names_what_was_wrong() {
         (
             vec!["harness", "leader-shutdown-load", "extra"],
             "leader-shutdown-load accepts no arguments",
+        ),
+        (
+            vec!["harness", "leader-shutdown-concurrent-load", "extra"],
+            "leader-shutdown-concurrent-load accepts no arguments",
+        ),
+        (
+            vec!["harness", "held-leader", "bogus"],
+            "unknown held-leader case bogus",
         ),
         (
             vec!["harness", "node"],

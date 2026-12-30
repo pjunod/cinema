@@ -43,6 +43,9 @@ final class RemoteNavigationCoordinator: ObservableObject {
         didSet { refreshViewerNavigationFocusRequest() }
     }
     @Published private(set) var viewerNavigationFocusRequested = false
+    /// Back on a tab's first page where the app draws its own tabs: they take focus.
+    @Published private(set) var tabFocusRevision = 0
+    func focusTabs() { tabFocusRevision += 1 }
     let activity = RemoteNavigationActivity()
     @Published private(set) var focusRequestRevision: UInt64 = 1
     @Published private(set) var contextRevision: UInt64 = 1
@@ -53,6 +56,9 @@ final class RemoteNavigationCoordinator: ObservableObject {
     @Published var paths: [HomeTab: [Route]] = [:]
     private var viewerNavigationAvailable = false
     private var destinationFocusPending = false
+    /// The side panel asked for this page's first focus itself, so the page
+    /// must not move it. Holds until the route changes.
+    private(set) var destinationFocusChosen = false
     static let viewerNavigationScope = "viewer-navigation"
     static let viewerNavigationOpener = "viewer-navigation:open"
 
@@ -66,6 +72,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
     }
     func realizeSelectedDestination() {
         destinationFocusPending = true
+        destinationFocusChosen = true
         let keys = orderedKeys[activeScope, default: []].filter { $0 != Self.viewerNavigationOpener }
         if let first = keys.first {
             destinationFocusPending = false
@@ -120,6 +127,8 @@ final class RemoteNavigationCoordinator: ObservableObject {
         case .sharedLibraries: return "library:shared"
         case .sharedLibrary(let library, let parent, _): return "library:shared:" + library.id + ":" + (parent?.itemId ?? "root")
         case .sharedItem(let reference, _): return "item:shared:" + [reference.importId, reference.serverId, reference.catalogueEpoch, reference.libraryId, reference.itemId].joined(separator: "|")
+        // The same surfaces are restricted when they are a tab's own root.
+        case .page: return "restricted"
         }
     }
     var rootScope: String {
@@ -129,10 +138,21 @@ final class RemoteNavigationCoordinator: ObservableObject {
         case .libraries: return "libraries"
         case .search: return "search"
         case .liveTv: return "live-tv"
+        case .movies, .shows: return EncoreNavigation.libraryScope(selectedTab)
         default: return "restricted"
         }
     }
+    /// A Live TV view asked for from outside the page (Encore on television
+    /// keeps Recordings and Channels there). The page takes it when it appears.
+    @Published var requestedLiveView: LiveTvBrowseView?
     var hasOwnedModal: Bool { modal != nil }
+    /// Where the control that opened the current modal was drawn, for a panel
+    /// that attaches itself to it.
+    var modalOpenerFrame: CGRect? {
+        guard let modal, let opener = modal.returnFocus,
+              let frame = entries[modal.parent]?[opener]?.frame, !frame.isEmpty else { return nil }
+        return frame
+    }
     var ownedModalIdentity: UUID? { modal?.id }
     @Published private(set) var requestedPlaybackItem: Int?
     /// Open a title and play it. The phone remote checks for a restricted
@@ -140,8 +160,27 @@ final class RemoteNavigationCoordinator: ObservableObject {
     /// screen, and may still be closing when its action runs.
     func requestPlayback(itemID: Int) {
         guard itemID > 0 else { return }
+        requestedSharedPlayback = nil
         requestedPlaybackItem = itemID
         navigate(to: .item(itemID))
+    }
+    struct SharedPlayRequest: Equatable {
+        let reference: SharedPlaybackReference
+        let fromStart: Bool
+    }
+    @Published private(set) var requestedSharedPlayback: SharedPlayRequest?
+    /// Open a card's title and play it, wherever it lives.
+    func requestPlayback(_ item: Item, fromStart: Bool = false) {
+        guard let shared = item.shared else { return requestPlayback(itemID: item.id) }
+        requestedPlaybackItem = nil
+        requestedSharedPlayback = SharedPlayRequest(reference: shared.reference, fromStart: fromStart)
+        navigate(to: item.route)
+    }
+    /// The request to play this title on arrival, once.
+    func consumePlaybackRequest(_ reference: SharedPlaybackReference) -> SharedPlayRequest? {
+        guard let request = requestedSharedPlayback, request.reference == reference else { return nil }
+        requestedSharedPlayback = nil
+        return request
     }
     /// Show a title chosen outside the app, straight from Home, so Back
     /// leads there whatever was open before.
@@ -243,6 +282,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         #endif
         observedTab = selectedTab
         observedPath = currentPath
+        destinationFocusChosen = false
         // A repeated item ID still denotes a different native route lifetime.
         // Returning destinations reattach with their surviving view token.
         destinations.removeAll()
@@ -290,6 +330,8 @@ final class RemoteNavigationCoordinator: ObservableObject {
         restoredFocus.removeAll()
         liveScopes.removeAll()
         requestedPlaybackItem = nil
+        requestedSharedPlayback = nil
+        requestedLiveView = nil
         destinations.removeAll()
         paths.removeAll()
         presentations.removeAll()
@@ -297,6 +339,7 @@ final class RemoteNavigationCoordinator: ObservableObject {
         selectedTab = .home
         // Device layout capability survives while all account-owned actions are rebuilt.
         destinationFocusPending = false
+        destinationFocusChosen = false
         scope = "home"
         observedTab = .home
         observedPath = []

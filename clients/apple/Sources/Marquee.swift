@@ -84,19 +84,21 @@ struct MarqueePillRow: View {
     let pills: [String]
     var onScrim = false
     var fontSize: CGFloat = MarqueeTVMetrics.secondary
+    /// Encore's size on a touch screen; its text follows the viewer's size.
+    var touch = false
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: touch ? 6 : 12) {
             ForEach(pills, id: \.self) { pill in
                 Text(pill)
-                    .font(.system(size: fontSize, weight: .semibold))
+                    .font(touch ? .caption.weight(.semibold) : .system(size: fontSize, weight: .semibold))
                     .lineLimit(1)
                     .fixedSize()
-                    .padding(.horizontal, 14).padding(.vertical, 6)
+                    .padding(.horizontal, touch ? 8 : 14).padding(.vertical, touch ? 3 : 6)
                     .foregroundStyle(onScrim ? Color.white : Palette.onBg)
                     .overlay {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke((onScrim ? Color.white : Palette.onBg).opacity(0.5), lineWidth: 2)
+                            .stroke((onScrim ? Color.white : Palette.onBg).opacity(0.5), lineWidth: touch ? 1.5 : 2)
                     }
             }
         }
@@ -361,6 +363,8 @@ struct MarqueeTVPillButtonStyle: ButtonStyle {
     var horizontalPadding: CGFloat = 34
     var cornerRadius: CGFloat? = nil
     var restingFill = false
+    /// The current tab's label at rest. Encore writes it in the accent.
+    var selectedInk: Color = Palette.onBg
 
     func makeBody(configuration: Configuration) -> Body {
         Body(configuration: configuration, style: self)
@@ -377,7 +381,7 @@ struct MarqueeTVPillButtonStyle: ButtonStyle {
             let shape = RoundedRectangle(cornerRadius: style.cornerRadius ?? style.height / 2, style: .continuous)
             configuration.label
                 .font(.system(size: MarqueeTVMetrics.body, weight: style.selected || isFocused ? .semibold : .medium))
-                .foregroundStyle(isFocused ? MarqueeTVFocus.ink : (style.selected ? Palette.onBg : (style.restingFill ? Palette.onBg : Palette.muted)))
+                .foregroundStyle(isFocused ? MarqueeTVFocus.ink : (style.selected ? style.selectedInk : (style.restingFill ? Palette.onBg : Palette.muted)))
                 .padding(.horizontal, style.horizontalPadding)
                 .frame(minHeight: style.height)
                 .background {
@@ -386,6 +390,8 @@ struct MarqueeTVPillButtonStyle: ButtonStyle {
                     else if style.restingFill { shape.fill(Palette.onBg.opacity(0.12)) }
                 }
                 .contentShape(shape)
+                // One picture, or the label casts its own shadow on the fill.
+                .compositingGroup()
                 .scaleEffect(reduceMotion ? 1 : (isFocused ? 1.05 : (configuration.isPressed ? 0.98 : 1)))
                 .shadow(color: .black.opacity(isFocused ? 0.5 : 0), radius: 20, y: 10)
                 .opacity(isEnabled ? 1 : 0.45)
@@ -414,8 +420,29 @@ struct MarqueeTVTopBar: View {
     let selected: HomeTab
     let attention: Int
     let select: (HomeTab) -> Void
+    /// Back: a page's root hands focus here (`tvRootPageExit`), and from here
+    /// Back opens Home. Only Home lets it leave the app.
+    var focusRequest = 0
+    var goHome: () -> Void = {}
+    @Environment(\.encoreLayout) private var encore
+    @FocusState private var focused: HomeTab?
 
-    var body: some View {
+    private var selectedInk: Color { encore ? Palette.tint : Palette.onBg }
+    /// Encore keeps Recordings inside Live TV, so its count rides there.
+    private var attentionTab: HomeTab { tabs.contains(.recordings) ? .recordings : .liveTv }
+
+    @ViewBuilder var body: some View {
+        // Up from the content lands on the tab the viewer is on (ATV-09).
+        // Marquee still takes the tab nearest above.
+        if encore { exits.defaultFocus($focused, selected, priority: .userInitiated) } else { exits }
+    }
+
+    private var exits: some View {
+        bar.onChange(of: focusRequest) { _, _ in focused = selected }
+            .tvPageExit(selected == .home ? nil : { goHome(); focused = .home })
+    }
+
+    private var bar: some View {
         ZStack {
             HStack(spacing: 12) {
                 Circle().fill(Palette.accentFill).frame(width: 14, height: 14)
@@ -428,7 +455,8 @@ struct MarqueeTVTopBar: View {
                         .font(.system(size: 30, weight: .medium))
                         .frame(width: 66, height: 66)
                 }
-                .buttonStyle(MarqueeTVPillButtonStyle(selected: selected == .settings, height: 66, horizontalPadding: 0, restingFill: true))
+                .buttonStyle(MarqueeTVPillButtonStyle(selected: selected == .settings, height: 66, horizontalPadding: 0, restingFill: true, selectedInk: selectedInk))
+                .focused($focused, equals: .settings)
                 .accessibilityLabel(HomeTab.settings.title)
                 .accessibilityIdentifier("viewer-tab-" + HomeTab.settings.title)
                 .accessibilityAddTraits(selected == .settings ? .isSelected : [])
@@ -439,7 +467,7 @@ struct MarqueeTVTopBar: View {
                         HStack(spacing: 12) {
                             if tab == .search { Image(systemName: "magnifyingglass") }
                             Text(tab.title).lineLimit(1).fixedSize()
-                            if tab == .recordings && attention > 0 {
+                            if tab == attentionTab && attention > 0 {
                                 Text(String(attention))
                                     .font(.system(size: MarqueeTVMetrics.secondary, weight: .bold))
                                     .padding(.horizontal, 8)
@@ -448,22 +476,26 @@ struct MarqueeTVTopBar: View {
                             }
                         }
                     }
-                    .buttonStyle(MarqueeTVPillButtonStyle(selected: selected == tab, height: 66, horizontalPadding: 30))
-                    .accessibilityLabel(tab == .recordings && attention > 0 ? "Recordings, \(attention) need attention" : tab.title)
+                    .buttonStyle(MarqueeTVPillButtonStyle(selected: selected == tab, height: 66, horizontalPadding: 30, selectedInk: selectedInk))
+                    .focused($focused, equals: tab)
+                    .accessibilityLabel(tab == attentionTab && attention > 0 ? "\(tab.title), \(attention) \(tab == .recordings ? "" : "recordings ")need attention" : tab.title)
                     .accessibilityIdentifier("viewer-tab-" + tab.title)
                     .accessibilityAddTraits(selected == tab ? .isSelected : [])
                 }
             }
             .padding(8)
-            .background(Palette.surface, in: Capsule())
+            .background(Palette.surface.opacity(encore ? 0.92 : 1), in: Capsule())
             .overlay { Capsule().stroke(Palette.outline, lineWidth: 1) }
             .marqueeProbe("pill")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // Rows scroll to the screen edge beneath the bar; it keeps its own
         // background so they never run under the wordmark or the pill.
-        .background(Palette.bg.ignoresSafeArea(edges: [.top, .horizontal]))
+        // Encore's Home puts its artwork there instead, and keeps its rows below.
+        .background((encore && selected == .home ? Color.clear : Palette.bg).ignoresSafeArea(edges: [.top, .horizontal]))
         .focusSection()
+        // Contain, or this name replaces every tab's own.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("marquee-top-bar")
     }
 }
@@ -471,6 +503,7 @@ struct MarqueeTVTopBar: View {
 // MARK: - Home rows (Main.html)
 
 struct MarqueeTVLandscapeCard: View {
+    @Environment(\.encoreLayout) private var encore
     let item: Item
     var width: CGFloat = MarqueeTVMetrics.landscapeWidth
 
@@ -491,6 +524,7 @@ struct MarqueeTVLandscapeCard: View {
                         .accessibilityHidden(true)
                     }
                 }
+                .encoreSharedMark(item)
             }
             MarqueeTVCardCopy(title: landscapeTitle, detail: landscapeDetail, width: width)
         }
@@ -499,7 +533,11 @@ struct MarqueeTVLandscapeCard: View {
 
     private var landscapeTitle: String { item.showTitle.flatMap { $0.isEmpty ? nil : $0 } ?? item.title }
     private var landscapeDetail: String {
-        [continueWatchingDetail(item), continueWatchingTimeRemaining(item) ?? ""]
+        if encore {
+            return [EncoreTitleFacts.caption(item), EncoreTitleFacts.timeLeft(item) ?? ""]
+                .filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        return [continueWatchingDetail(item), continueWatchingTimeRemaining(item) ?? ""]
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
             .joined(separator: " · ")
@@ -507,6 +545,7 @@ struct MarqueeTVLandscapeCard: View {
 }
 
 struct MarqueeTVPosterCard: View {
+    @Environment(\.encoreLayout) private var encore
     let item: Item
     var width: CGFloat = MarqueeTVMetrics.posterWidth
 
@@ -518,8 +557,11 @@ struct MarqueeTVPosterCard: View {
                     .frame(width: width, height: width * 1.5)
                     .clipped()
                     .opacity(item.isOffloaded ? 0.5 : 1)
+                    .encorePosterMarks(item)
+                    .encoreProgressLine(item)
+                    .encoreSharedMark(item)
             }
-            MarqueeTVCardCopy(title: item.title, detail: cardShelfMetadata(item), width: width, titleSize: MarqueeTVMetrics.secondary)
+            MarqueeTVCardCopy(title: item.title, detail: encore ? EncoreTitleFacts.caption(item) : cardShelfMetadata(item), width: width, titleSize: MarqueeTVMetrics.secondary)
         }
         .frame(width: width, alignment: .leading)
     }
@@ -582,7 +624,7 @@ struct MarqueeTVShelf: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: MarqueeTVMetrics.cardSpacing) {
                             ForEach(items) { item in
-                                NavigationLink(value: Route.item(item.id)) {
+                                NavigationLink(value: item.route) {
                                     if landscape { MarqueeTVLandscapeCard(item: item) }
                                     else { MarqueeTVPosterCard(item: item) }
                                 }
@@ -593,7 +635,7 @@ struct MarqueeTVShelf: View {
                                 .environment(\.marqueeProbeName, item.id == items.first?.id ? "copy:" + shelf : nil)
                                 .id(item.id)
                                 .remoteControl(shelf + ":item:\(item.id)", label: item.title) {
-                                    remoteNavigation.navigate(to: .item(item.id))
+                                    remoteNavigation.navigate(to: item.route)
                                 }
                             }
                         }
@@ -610,8 +652,10 @@ struct MarqueeTVShelf: View {
                 .padding(.top, -24)
                 .padding(.bottom, -24)
             }
-            .defaultFocus(focus, MarqueeCardFocus(shelf: shelf, item: remembered ?? items[0].id), priority: .userInitiated)
             .focusSection()
+            // Outside the section: a default inside it is not asked for when
+            // focus enters from another row.
+            .defaultFocus(focus, MarqueeCardFocus(shelf: shelf, item: remembered ?? items[0].id), priority: .userInitiated)
         }
     }
 }
@@ -620,18 +664,24 @@ struct MarqueeTVShelf: View {
 
 /*
  Focus map — Marquee tvOS item detail
+   Show / Season                                               ← breadcrumb links, on a season or episode (focus section)
    [ Play/Resume ]* [ Start over ] [ Watchlist ] [ More ]     ← actions row (focus section)
    [ Audio · Subtitles · Version  › ]                          ← selection line (one control, when there is a choice)
    cost notice for the chosen tracks, then the synopsis        ← read-only, first viewport
    Episodes / Other editions row                               ← Down from the selection line (or the actions)
    [ Info: media facts, file, ratings ]                        ← one focusable reading block (focus section)
    [ Picture prepare / view job ] [ Tags… ]                    ← present only when the item has them
+   A title with no playable file (a show, a season) has no media facts: Info
+   then holds only its ratings, and Tags… follows as usual.
  • * Default focus: Play / Resume (the movie or the next episode). Claimed once on
    first arrival; returning from the player keeps the viewer's place.
  • Down from any action lands on the selection line; Down again on the first
    episode (the row scrolls fully into view); Down again on the Info block, which
    scrolls fully into view; Up reverses each step. Nothing below the fold is
    unreachable: every region under it has a focusable element.
+ • Up from the actions lands on the breadcrumb when there is one, then the top
+   bar. Select on a link opens that show or season. The links join the
+   focus order only once focus has landed, so arrival is always on Play.
  • Left / Right walk the actions; each row is its own focus section so a move
    never jumps diagonally across rows.
  • Select on the selection line opens the existing pre-play picker; Back closes
@@ -645,6 +695,11 @@ struct MarqueeTVShelf: View {
    content; only the content keeps to the safe area.
  */
 struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, Notice: View, Rows: View, Info: View>: View {
+    /// The show and season above this item, as links. Drawn in place of `eyebrow`.
+    var ancestors: [Item] = []
+    /// False until the page has placed its first focus. The links are the first
+    /// focusable thing on the page, so they would take focus while Play loads.
+    var ancestorsTakeFocus = true
     let eyebrow: String?
     let title: String
     /// The title's artwork logo, shown in place of `title` once it is ready.
@@ -662,6 +717,7 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
     @ViewBuilder let notice: Notice
     @ViewBuilder let rows: Rows
     @ViewBuilder let info: Info
+    @Environment(\.pageMargin) private var pageMargin
 
     var body: some View {
         VStack(alignment: .leading, spacing: MarqueeTVMetrics.rowSpacing) {
@@ -678,7 +734,11 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
                         .padding(.leading, -MarqueeTVMetrics.safeArea.leading)
                         .padding(.trailing, -MarqueeTVMetrics.safeArea.trailing)
                 }
-            rows
+            // The shared rows inset themselves by the page margin; this page
+            // already sits inside the safe area, so take that back to keep one
+            // left edge.
+            Group { rows }
+                .padding(.horizontal, -pageMargin)
             info
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -686,7 +746,15 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let eyebrow, !eyebrow.isEmpty {
+            if !ancestors.isEmpty {
+                DetailBreadcrumb(ancestors: ancestors)
+                    .disabled(!ancestorsTakeFocus)
+                    // The first link's text, not its focus pill, meets the title's edge.
+                    .padding(.leading, -DetailBreadcrumbMetrics.horizontalPadding)
+                    .padding(.bottom, 8)
+                    .focusSection()
+                    .marqueeProbe("detail:breadcrumb")
+            } else if let eyebrow, !eyebrow.isEmpty {
                 Text(eyebrow)
                     .font(.system(size: MarqueeTVMetrics.secondary, weight: .semibold))
                     .foregroundStyle(Palette.muted)
@@ -726,7 +794,9 @@ struct MarqueeTVDetailLayout<Background: View, Actions: View, Selection: View, N
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(progress.label)
             }
-            HStack(spacing: 20) { actions }
+            // Top, not centre: a series' Play carries a caption under it, and the
+            // buttons themselves must still line up.
+            HStack(alignment: .top, spacing: 20) { actions }
                 .padding(.top, 28)
                 .focusSection()
             HStack { selection; Spacer(minLength: 0) }
@@ -779,12 +849,6 @@ struct MarqueeTVDetailBackdrop: View {
         .accessibilityHidden(true)
         .allowsHitTesting(false)
     }
-}
-
-/// The one selection line: current audio, subtitles and version on one control.
-struct MarqueeSelectionPart: Hashable {
-    let label: String
-    let value: String
 }
 
 struct MarqueeTVSelectionLine: View {
@@ -863,7 +927,7 @@ struct MarqueeTVInfoSection<Facts: View, Controls: View>: View {
 }
 
 /// A focusable read-only region: white ring, raised fill and shadow on focus.
-private struct MarqueeTVReadingBlockStyle: ButtonStyle {
+struct MarqueeTVReadingBlockStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> Body { Body(configuration: configuration) }
     struct Body: View {
         let configuration: ButtonStyle.Configuration
@@ -879,6 +943,7 @@ private struct MarqueeTVReadingBlockStyle: ButtonStyle {
                         .shadow(color: .black.opacity(0.45), radius: 3)
                         .opacity(isFocused ? 1 : 0)
                 }
+                .compositingGroup()
                 .shadow(color: .black.opacity(isFocused ? 0.4 : 0), radius: 18, y: 8)
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isFocused)
                 .remoteNativeFocus(isFocused)

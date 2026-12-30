@@ -251,7 +251,29 @@ fn lock() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, En
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The sentence a viewer reads for a recorded reason. A classified refusal is
+/// kept tagged (`vod_refusal`) so [`enhancement_status`] can name its code; the
+/// tag is the daemon's own and never part of the explanation.
+fn viewer_reason(reason: &str) -> String {
+    // The final refusal of a trial window wraps the planner's own error, so
+    // the tag can also follow the wrapper.
+    for (at, _) in reason.char_indices() {
+        if let Some((_, message)) = crate::transcode::vod_refusal(&reason[at..]) {
+            return format!("{}{message}", &reason[..at]);
+        }
+    }
+    reason.to_owned()
+}
+
 pub(in crate::http) fn processing_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
+    let recorded = recorded_skip(session, generation)?;
+    Some(ProcessingSkip {
+        reason: viewer_reason(&recorded.reason),
+        generation: recorded.generation,
+    })
+}
+
+fn recorded_skip(session: &str, generation: &str) -> Option<ProcessingSkip> {
     match lock().get(session) {
         Some(
             Entry::Skipped { report, .. }
@@ -317,7 +339,12 @@ pub(in crate::http) fn enhancement_status(
         Entry::Running {
             report: Some(report),
             ..
-        } => status("preparing", None, Some(&report.reason), None),
+        } => status(
+            "preparing",
+            None,
+            Some(&viewer_reason(&report.reason)),
+            None,
+        ),
         Entry::AwaitingQualification(wait) => status(
             "qualifying",
             Some("qualification_pending"),
@@ -336,7 +363,12 @@ pub(in crate::http) fn enhancement_status(
             // A classified refusal names its own code (an EL pairing refusal:
             // the layers did not pair, so nothing was FEL-composed).
             Some((code, message)) => status("declined", Some(code), Some(message), None),
-            None => status("declined", Some("declined"), Some(&report.reason), None),
+            None => status(
+                "declined",
+                Some("declined"),
+                Some(&viewer_reason(&report.reason)),
+                None,
+            ),
         },
         Entry::Staged { .. } => return None,
     })
@@ -795,7 +827,13 @@ pub(in crate::http) fn note_first_frame(state: &AppState, user_id: i64, session_
 /// is never sent for a resume, a seek, or a stall recovery, so a session that
 /// began any of those ways would otherwise never be offered its upgrade.
 pub(in crate::http) fn note_rendering(state: &AppState, route: &MediaSessionRoute) {
-    if route.owner_node_id != state.node_id || route.state != "active" {
+    // A draining predecessor still answers, and its last exchange reports a
+    // picture, but the viewer is on its successor: an upgrade started for it
+    // would spend the reconstruction slot on a session about to end.
+    if route.owner_node_id != state.node_id
+        || route.state != "active"
+        || route.drain_deadline_ms.is_some()
+    {
         return;
     }
     // A viewer still waiting on its title's measurement keeps that scan's

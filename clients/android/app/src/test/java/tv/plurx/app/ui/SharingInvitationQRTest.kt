@@ -39,15 +39,22 @@ class SharingInvitationQRTest {
             val random = kotlin.random.Random(seed)
             val invitation = prefix + String(CharArray(2777 - prefix.length) { alphabet.random(random) })
             val matrix = sharingInvitationQR(invitation)
-            val pixels = IntArray(matrix.width * matrix.height) { if (matrix[it % matrix.width, it / matrix.width]) 0 else 0xFFFFFF }
-            assertEquals("seed $seed", invitation, sharingInvitationQRText(RGBLuminanceSource(matrix.width, matrix.height, pixels)))
+            val side = matrix.width * 6; val icon = qrIconModules((matrix.width - 8) / 2); val first = (matrix.width - icon) / 2
+            for (cover in listOf(null, 0, 0xFFFFFF)) {
+                val pixels = IntArray(side * side) {
+                    val x = it % side / 6; val y = it / side / 6
+                    if (cover != null && x in first until first + icon && y in first until first + icon) cover else if (matrix[x, y]) 0 else 0xFFFFFF
+                }
+                assertEquals("seed $seed", invitation, sharingInvitationQRText(RGBLuminanceSource(side, side, pixels)))
+            }
         }
     }
     @Test fun uploadedInvertedInvitationsStillDecode() {
         val invitation = "cinema-share-v1:" + "abc123_-".repeat(40)
         val matrix = sharingInvitationQR(invitation)
-        val pixels = IntArray(matrix.width * matrix.height) { if (matrix[it % matrix.width, it / matrix.width]) 0xFFFFFF else 0 }
-        assertEquals(invitation, sharingInvitationQRText(RGBLuminanceSource(matrix.width, matrix.height, pixels)))
+        val side = matrix.width * 6
+        val pixels = IntArray(side * side) { if (matrix[it % side / 6, it / side / 6]) 0xFFFFFF else 0 }
+        assertEquals(invitation, sharingInvitationQRText(RGBLuminanceSource(side, side, pixels)))
     }
     /** `tests/sharing/protocol-cases.json` `invitation_qr`: the QR-only compact form restores the exact
      *  invitation text after an image round trip; a malformed or oversized one is refused. */
@@ -72,6 +79,31 @@ class SharingInvitationQRTest {
         fun sized(length: Int) = head.dropLast(1) + " ".repeat(length - small.length) + "}\n" + tail
         assertTrue(SharedSharingValidation.scannedInvitation(sized(SHARING_QR_MAX_BYTES)).startsWith("cinema-connect-v1:"))
         refused("oversized", sized(SHARING_QR_MAX_BYTES + 1))
+    }
+    /** `invitation_qr.packed`: the small code a server's text draws still decodes with the Cinema icon's square
+     *  covered, and a scan restores the invitation text; anything malformed is refused. */
+    @Test fun packedQrDecodesUnderTheIconAndRestoresTheInvitationText() {
+        val cases = Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("protocol-cases.json")).readText())
+            .jsonObject.getValue("invitation_qr").jsonObject.getValue("packed").jsonObject
+        fun rows(key: String) = cases.getValue(key).jsonArray.map { it.jsonObject }.also { assertTrue(it.isNotEmpty()) }
+        fun JsonObject.text(key: String) = getValue(key).jsonPrimitive.content
+        for (row in rows("accepted")) for (cover in listOf(0, 0xFFFFFF)) {
+            val matrix = sharingInvitationQR(row.text("qr"))
+            if (row.text("id") == "four-nodes") assertEquals(101, matrix.width)
+            val icon = qrIconModules(matrix.width - 8); val first = (matrix.width - icon) / 2; val side = matrix.width * 6
+            assertEquals(1, icon % 2); assertTrue(icon <= (matrix.width - 8) / 5 + 1)
+            val pixels = IntArray(side * side) {
+                val x = it % side / 6; val y = it / side / 6
+                if (x in first until first + icon && y in first until first + icon) cover else if (matrix[x, y]) 0 else 0xFFFFFF
+            }
+            val read = sharingInvitationQRText(RGBLuminanceSource(side, side, pixels))
+            assertEquals(row.text("id"), row.text("scanned"), SharedSharingValidation.scannedInvitation(read))
+            assertFalse(SharedSharingValidation.invitation(row.text("qr")))
+        }
+        for (row in rows("refused")) {
+            assertTrue(row.text("id"), runCatching { SharedSharingValidation.scannedInvitation(row.text("qr")) }.exceptionOrNull() is IllegalArgumentException)
+            assertNotNull(row.text("id"), runCatching { sharingInvitationQR(row.text("qr")) }.exceptionOrNull())
+        }
     }
     @Test fun oversizedAndUnrelatedQrMaterialIsRefusedWithTextFallbackAvailable() {
         for (invalid in listOf("https://example.test", "cinema-share-v1:" + "a".repeat(SHARING_QR_MAX_BYTES), "cinema-share-v1:abc\n")) {

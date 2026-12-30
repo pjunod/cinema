@@ -390,6 +390,8 @@ async fn original_copy_task(
             work.limits,
             &work.source,
             work.video,
+            // This profile's command has no seek (`CopyPipeCommand::compile`).
+            true,
             // `CopyPipeCommand` admits a start at zero and nothing else.
             crate::transcode::rolling_copy_film_zero_seconds(&work.source, 0.0),
             work.parser,

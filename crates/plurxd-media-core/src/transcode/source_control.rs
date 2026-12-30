@@ -273,6 +273,8 @@ pub(crate) struct SourceControlAuthority<'a> {
     actor: SourceViewerActor,
     source: &'a crate::fragment_index_cluster::SourceFence,
     proof: Option<Box<plurx_core::sharing_source_sessions::SourceOwnedRouteAuthority>>,
+    /// The durable recipe this control validated and will project.
+    recipe_json: &'a str,
     deadline: Instant,
 }
 impl SourceControlAuthority<'_> {
@@ -280,7 +282,8 @@ impl SourceControlAuthority<'_> {
         &self.actor.0.assignment
     }
     /// Called while the actual VOD session lifecycle gate is held. A fresh
-    /// observation and guarded write precede any sequence/activity mutation.
+    /// observation and a guarded write by this owner, both made under that
+    /// gate, precede any sequence/activity mutation.
     pub(crate) async fn refresh(
         &mut self,
         control: &LocalControlRequest<'_>,
@@ -307,6 +310,7 @@ impl SourceControlAuthority<'_> {
             || route.owner_node_id != control.owner_node_id
             || u64::try_from(route.owner_epoch).ok() != Some(control.owner_epoch)
             || route.publication_ready_at_ms != 0
+            || route.recipe_json != self.recipe_json
         {
             return Err(ControlStateError::Unavailable);
         }
@@ -385,7 +389,11 @@ impl SourceViewerActor {
         if Instant::now() >= deadline {
             return Err(SourceWorkerError::Deadline);
         }
-        let (current_response, guard) = self.open_start_response(deadline).await?;
+        // Opening the response proved this owner's authority and renewed its
+        // lease; use the route that renewal returned. The acceptance fence is
+        // the second, fresh proof `refresh` takes under the lifecycle gate.
+        let (current_response, guard, route) =
+            self.open_start_response_with_route(deadline).await?;
         if current_response.session_id != response.session_id {
             return Err(SourceWorkerError::Unavailable);
         }
@@ -394,8 +402,6 @@ impl SourceViewerActor {
             .manager
             .upgrade()
             .ok_or(SourceWorkerError::Unavailable)?;
-        let proof = self.0.gate.current_owned(&self.0.assignment).await?;
-        let route = self.0.gate.renew_with(&self.0.assignment, &proof).await?;
         let recipe: crate::transcode::SessionRequest =
             serde_json::from_str(&route.recipe_json).map_err(|_| SourceWorkerError::Unavailable)?;
         if !crate::media_sessions::source_session_request_is_valid(
@@ -413,6 +419,7 @@ impl SourceViewerActor {
                 .as_ref()
                 .ok_or(SourceWorkerError::Unavailable)?,
             proof: None,
+            recipe_json: &route.recipe_json,
             deadline,
         };
         let control = LocalControlRequest {
@@ -433,7 +440,6 @@ impl SourceViewerActor {
             )
             .unwrap_or(i64::MAX),
         );
-        #[cfg(unix)]
         let result = if let Some(backing) = self.growing_backing() {
             backing
                 .control_current(&mut authority, control, deadline_unix_ms)
@@ -445,12 +451,6 @@ impl SourceViewerActor {
                 .await
                 .ok_or(SourceWorkerError::Unavailable)?
         };
-        #[cfg(not(unix))]
-        let result = manager
-            .vod
-            .control_source(&mut authority, control, deadline_unix_ms)
-            .await
-            .ok_or(SourceWorkerError::Unavailable)?;
         drop(authority);
         // This HTTP control already runs in its detached owned factory. A
         // selected native demand uses that same counted guard while its actual
@@ -543,7 +543,6 @@ impl SourceViewerActor {
 }
 
 /// One immutable physical producer; a replacement creates a fresh backing/state.
-#[cfg(unix)]
 #[derive(Default)]
 pub(crate) struct GrowingControlState {
     pub(super) snapshot: Option<PlaybackDemandSnapshot>,
@@ -552,7 +551,6 @@ pub(crate) struct GrowingControlState {
     lease_expires_at_unix_ms: i64,
 }
 
-#[cfg(unix)]
 impl SourceGrowingBacking {
     /// Called only by authenticated media acceptance, never readiness polling.
     pub(crate) async fn note_media_served(&self) {
@@ -680,13 +678,12 @@ impl SourceGrowingBacking {
 
 /// The growing copy's control refusals all answer `Unavailable`; the Source
 /// log names which step and, for a stopped producer, its own failure code.
-#[cfg(unix)]
 fn growing_refused(stage: &'static str, reason: Option<String>) -> ControlStateError {
     tracing::warn!(target: "plurxd::transcode", stage, reason = reason.as_deref().unwrap_or(""), "Source growing control refused");
     ControlStateError::Unavailable
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod growing_control_tests {
     use super::*;
     #[test]

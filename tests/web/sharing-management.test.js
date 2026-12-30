@@ -1,7 +1,7 @@
 "use strict";
 const fs=require("node:fs"),vm=require("node:vm"),assert=require("node:assert/strict"),{test}=require("node:test");
 const source=fs.readFileSync("crates/plurxd/src/web/pages/sharing-management.js","utf8"),catalogue=fs.readFileSync("crates/plurxd/src/web/pages/shared-libraries.js","utf8");
-const qrSource=fs.readFileSync("crates/plurxd/src/web/pages/sharing-qr.js","utf8"),encoder=fs.readFileSync("crates/plurxd/src/web/vendor/qrcodegen.js","utf8"),decoder=fs.readFileSync("crates/plurxd/src/web/vendor/jsQR.js","utf8");
+const qrSource=fs.readFileSync("crates/plurxd/src/web/pages/qr-code.js","utf8")+"\n"+fs.readFileSync("crates/plurxd/src/web/pages/sharing-qr.js","utf8"),encoder=fs.readFileSync("crates/plurxd/src/web/vendor/qrcodegen.js","utf8"),decoder=fs.readFileSync("crates/plurxd/src/web/vendor/jsQR.js","utf8");
 const id="11111111-1111-4111-8111-111111111111",server="22222222-2222-4222-8222-222222222222",epoch="33333333-3333-4333-8333-333333333333",claim="44444444-4444-4444-8444-444444444444",grant="55555555-5555-4555-8555-555555555555",large=9007199254740993n;
 const endpoint={ipv4:"100.127.255.254",ipv6:"fd7a:115c:a1e0::1",ts_fqdn:"source.private.ts.net",port:8443n,spki_sha256:"a".repeat(64)};
 function imported(){return {import:{id,source_server_id:server,catalogue_epoch:epoch,claim_id:claim,remote_grant_id:grant,source_name:"Source",state:"active",assignment_generation:large,lifecycle_generation:large,endpoint_generation:large,endpoints:[{...endpoint}]},pairing_code:"0123456789abcdef"};}
@@ -14,7 +14,7 @@ function harness(fetcher=async()=>reply({updated:true})){
   SETTINGS_DATA:{},SETTINGS_LOADED:new Set(),readAfterRequest:()=>({index:"",generation:1,epoch:0}),observeReadAfter(){},forgetReadAfter(){},clearLocalSession(){c.AUTH_GENERATION++;c.TOKEN=null;},
   esc:v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),setHead:()=>"",setCard:v=>v,cardHead:()=>"",document:{getElementById(id){return id==="sharing-connection"?connectionElement:element;}},fetch:async(path,options)=>{requests.push({path,options});return fetcher(path,options,c);}});
  c.window=c;c.self=c;
- vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
+ vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrOlder:sharingQROlder,qrIcon:cinemaQRIconModules,clearInvitation:sharingClearInvitation,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
  const data={settings:{sharing_enabled:true},sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},sharingInvitations:{invitations:[]},sharingStatus:{listener:"ready",node_id:"node-a"}};
  c.m.panel(data);return {c,m:c.m,requests,element,connectionElement,data};
 }
@@ -412,9 +412,37 @@ test("a scanned compact QR code restores the exact invitation text",async()=>{
  // Only a scan reads the compact form: pasted text and every request stay v1.
  const before=h.requests.length;h.m.edit("text",F.accepted[0].qr);await h.m.save();assert.equal(h.requests.length,before);assert.match(h.m.state().editor.error,/valid Cinema invitation/);
 });
+// `invitation_qr.packed`: the small form a server draws. Rust ties each row to what it packs; every scanner restores `scanned`.
+test("a packed QR code still decodes with the Cinema icon on it and restores the invitation",async()=>{
+ const F=JSON.parse(fs.readFileSync("tests/sharing/protocol-cases.json","utf8")).invitation_qr.packed,h=harness();h.c.btoa=btoa;await h.m.open("import");
+ const scan=text=>{h.m.state().editor.error="";h.m.qrFinish(h.m.qrBegin(),text);return h.m.state().editor;};
+ for(const row of F.accepted){
+  for(const cover of [0,255]){
+   const qr=h.m.qrMatrix(row.qr),icon=h.m.qrIcon(qr.size),first=(qr.size-icon)/2,width=(qr.size+8)*4,pixels=new Uint8ClampedArray(width*width*4).fill(255);
+   assert.equal(icon%2,1);assert.ok(icon<=qr.size/5+1);
+   for(let y=0;y<width;y++)for(let x=0;x<width;x++){const mx=(x>>2)-4,my=(y>>2)-4,covered=mx>=first&&mx<first+icon&&my>=first&&my<first+icon;pixels.fill(covered?cover:qr.getModule(mx,my)?0:255,(y*width+x)*4,(y*width+x)*4+3);}
+   assert.equal(h.c.jsQR(pixels,width,width)?.data,row.qr,row.id);
+  }
+  const e=scan(row.qr);assert.equal(e.text,row.scanned,row.id);assert.equal(e.error,"");
+ }
+ for(const row of F.refused){scan("cinema-connect-v1:AAAA");const e=scan(row.qr);assert.match(e.error,/not a Cinema/,row.id);assert.equal(e.text,"cinema-connect-v1:AAAA");}
+ const four=F.accepted.find(row=>row.id==="four-nodes");assert.equal(h.m.qrMatrix(four.qr).size+8,101);assert.ok(h.m.qrMatrix(four.invitation.slice(0,2777)).size+8>=181);
+});
+test("a created invitation shows the small branded code, offers the older one and forgets both",()=>{
+ const row=JSON.parse(fs.readFileSync("tests/sharing/protocol-cases.json","utf8")).invitation_qr.packed.accepted.find(r=>r.id==="four-nodes"),h=harness();h.c.btoa=btoa;
+ let arcs=0;const ctx=new Proxy({},{get:(_,key)=>()=>{if(key==="arc")arcs++;},set:()=>true});
+ h.c.document.createElement=()=>({style:{},getContext:()=>ctx,toDataURL:()=>"data:image/png;base64,cG5n"});
+ const text=row.invitation.slice(0,2777),invitation=h.m.state().invitation={id,invitation:text,invitation_qr:row.qr};
+ h.m.paint();assert.match(h.element.innerHTML,/class="sharing-qr-image packed" style="width:min\(100%,303px\)"/);assert.equal(arcs,1);assert.match(h.element.innerHTML,/Show the larger code/);
+ h.m.qrOlder(true);assert.match(h.element.innerHTML,/class="sharing-qr-image" style="width:min\(100%,724px\)"/);assert.equal(arcs,2);assert.match(h.element.innerHTML,/Show the small code/);
+ h.m.qrOlder(false);assert.match(h.element.innerHTML,/sharing-qr-image packed/);
+ h.m.clearInvitation();assert.deepEqual([invitation.invitation,invitation.invitation_qr,invitation.qrImage],["","",""]);
+ // No packed text, or one this page cannot read back: the invitation text is drawn as before.
+ for(const qr of [undefined,"CINEMA2:AAAA"]){h.m.state().invitation={id,invitation:text,invitation_qr:qr};h.m.paint();assert.match(h.element.innerHTML,/width:min\(100%,724px\)/);assert.doesNotMatch(h.element.innerHTML,/larger code/);}
+});
 test("a large invitation shows its dense QR code at four whole pixels a module",()=>{
  const h=harness();
- h.c.document.createElement=()=>({style:{},getContext:()=>({fillRect(){}}),toDataURL:()=>"data:image/png;base64,cG5n"});
+ h.c.document.createElement=()=>({style:{},getContext:()=>new Proxy({},{get:()=>()=>{},set:()=>true}),toDataURL:()=>"data:image/png;base64,cG5n"});
  for(const [length,width] of [[600,null],[2777,181*4],[2953,185*4]]){
   const prefix="cinema-connect-v1:",text=prefix+"a".repeat(length-prefix.length);h.m.state().invitation={id,invitation:text};
   h.m.paint();const shown=/<img class="sharing-qr-image"(?: style="width:min\(100%,(\d+)px\)")? src=/.exec(h.element.innerHTML);
@@ -914,7 +942,7 @@ test("pairing approval uses the typed inline code, an exact generation and no re
  assert.equal(h.requests.some(r=>r.options.method==="POST"),false,"a wrong code sends nothing");
  vm.runInContext("sharingApproveText('"+grant+"','0123 4567 89AB cdef')",h.c);await vm.runInContext("sharingApprove(0)",h.c);await settle(h);
  const posts=h.requests.filter(r=>r.options.method==="POST");assert.equal(posts.length,1);assert.equal(posts[0].path,"/api/v1/sharing/exports/"+grant+"/approve");assert.equal(posts[0].options.body,'{"expected_mutation_generation":9007199254740993,"pairing_code":"0123456789abcdef"}');
- assert.equal(h.m.state().editor,null);assert.equal(h.m.state().flash,"Pairing approved. They choose who can watch on their own Cinema.");
+ assert.equal(h.m.state().editor,null);assert.equal(h.m.state().flash,"Pairing approved. Whoever accepted it becomes a viewer, and can add others on their own Cinema.");
 });
 
 test("delete confirms inline then sends one exact DELETE per share kind without retry",async()=>{
@@ -999,6 +1027,52 @@ test("Cinema's own Tailscale device asks for one sign-in and never for a host he
  assert.match(off.steps.join(" "),/sharingRemoveOwnNode\(\)/);
  const native=model({node_id:"node-a",host_setup:{state:"disabled",checked_at_ms:now}});
  assert.doesNotMatch(JSON.stringify(native),/sharingRemoveOwnNode/);
+});
+test("the connection choice appears only where there is one and never before a confirmation",async()=>{
+ const h=harness(async()=>reply({updated:true})),now=Date.now();
+ const card=setup=>{h.m.state().status={...readyStatus(now),host_setup:{state:"ready",tailscale_online:true,checked_at_ms:now,...setup}};return h.c.sharingRouteHTML(h.m.state());};
+ assert.equal(card({}),"","an older server has no choice to show");
+ assert.equal(card({route:"own_node",own_node:true,container:true}),"","a container has none");
+ assert.match(card({route:"host",own_node_available:true}),/Use Cinema's own device/);
+ assert.doesNotMatch(card({route:"host"}),/Use Cinema's own device/,"a build without its own Tailscale does not offer it");
+ assert.match(card({route:"own_node",own_node:true,switching:true}),/keeps using this computer's Tailscale/);
+ const during=card({route:"own_node",own_node:true,retiring:"mac.tail1.ts.net"});
+ assert.match(during,/mac\.tail1\.ts\.net/);assert.match(during,/New device link/);assert.match(during,/End old connection/);
+ assert.doesNotMatch(card({route:"own_node",own_node:true,retiring:"<img src=x>"}),/<img/);
+ card({route:"host",own_node_available:true});
+ h.c.sharingConfirm("route","own_node");
+ assert.match(h.c.sharingRouteHTML(h.m.state()),/accepts one new Tailscale link/);
+ assert.equal(h.requests.filter(r=>r.options.method==="PUT").length,0);
+ await h.c.sharingSetRoute("own_node");await settle(h);
+ const put=h.requests.find(r=>r.options.method==="PUT");
+ assert.equal(put.path,"/api/v1/sharing/route");assert.equal(put.options.body,'{"route":"own_node"}');
+});
+test("a switch in progress blocks nothing and cancelling it does not claim a lost connection",()=>{
+ const h=harness(async()=>reply({})),now=Date.now();
+ const setup={state:"node_sign_in_required",own_node:true,route:"own_node",switching:true,checked_at_ms:now};
+ const m=h.c.sharingTailscaleModel({...readyStatus(now),host_setup:setup});
+ assert.equal(m.blocked,false);assert.match(m.title,/Moving/);assert.ok(m.steps.length,"the sign-in steps stay");
+ assert.equal(h.c.sharingTailscaleModel({...readyStatus(now),host_setup:{...setup,switching:false}}).blocked,true);
+ const s=h.m.state();s.status={...readyStatus(now),host_setup:setup};h.c.sharingConfirm("route","host");
+ const html=h.c.sharingRouteHTML(s);assert.match(html,/nobody needs a new link/);assert.doesNotMatch(html,/lose the connection/);
+});
+test("a new device link is offered for Cinema's own device and only a Tailscale invite link is shown",async()=>{
+ let url="https://login.tailscale.com/admin/invite/abc123";
+ const h=harness(async path=>/device-links$/.test(path)?reply({shares:[{ts_fqdn:"cinema-own.tail1.ts.net",invite_url:url}],accepted:[]}):listReply(path)||reply({}));
+ const s=h.m.state(),id=s.exports[0].grant.id;
+ // Going back to the computer's Tailscale needs new links as well.
+ s.status={...readyStatus(),host_setup:{state:"ready",route:"host"}};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),true);
+ s.status.host_setup={state:"ready",route:"own_node",own_node:true,switching:true};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),false);
+ s.status.host_setup={state:"ready",route:"own_node",own_node:true};
+ assert.equal(h.c.sharingOffersDeviceLinks(s),true);
+ await h.c.sharingDeviceLinks(id);
+ assert.match(h.c.sharingDeviceLinksHTML(h.m.state(),id,"Friend"),/admin\/invite\/abc123/);
+ assert.equal(h.c.sharingDeviceLinksHTML(h.m.state(),"other","Friend"),"");
+ url="https://evil.example/admin/invite/abc123";
+ await h.c.sharingDeviceLinks(id);
+ assert.doesNotMatch(h.c.sharingDeviceLinksHTML(h.m.state(),id,"Friend"),/evil/);
 });
 test("Removing Cinema's Tailscale device uses only its fixed admin route",async()=>{
  const h=harness(async(path,options)=>path==="/api/v1/sharing/own-node"&&options.method==="DELETE"?reply({device_removed:true}):listReply(path)||reply({}));
@@ -1101,10 +1175,40 @@ test("a read worker's refusal of a change is readable",async()=>{
 });
 
 test("a refused or failing key is never reported as not set up",async()=>{
- for(const [patch,text] of [[{observation_error:"sharing_network_authorization_required"},/Tailscale refused the saved API key\. It may have expired\./],[{last_error:"sharing_network_unavailable"},/Removing ended Tailscale shares is failing/]]){
+ for(const [patch,text] of [[{observation_error:"sharing_network_authorization_required"},/Tailscale refused the saved API key\. It may have expired\./]]){
   const html=(await clusterPage([nodeRow("node-a","alpha")],clusterStatus("node-a",{configured:false,holder_reachable:false,...patch}))).element.innerHTML;
   assert.match(accountRow(html),text);assert.doesNotMatch(html,/Not set up\./);
  }
+});
+test("copying diagnostics keeps the Tailscale message on screen and only copies the cleanup code and status",async()=>{
+ const message="Device cinema-den belongs to viewer@example.invalid";
+ const status=clusterStatus("node-a",{pending_cleanup:1n,last_error:"sharing_network_unavailable",last_error_status:400n,last_error_message:message});
+ status.host_setup.checked_at_ms=BigInt(Date.now());
+ const h=await clusterPage([nodeRow("node-a","alpha")],status);
+ let copied;
+ h.c.navigator={clipboard:{writeText:async text=>{copied=text;}}};
+ await vm.runInContext("sharingCopyDiagnostics()",h.c);
+ const account=JSON.parse(copied).status.network_authorization;
+ assert.equal(account.last_error_status,400);
+ assert.equal(account.last_error,"sharing_network_unavailable");
+ assert.doesNotMatch(copied,/cinema-den|viewer@example/);
+ assert.ok(h.element.innerHTML.includes(message));
+ assert.match(h.element.innerHTML,/Review.*before sharing/);
+});
+test("ended shares that stay at Tailscale have their own row with its answer, never an invitation problem",async()=>{
+ const cleanupRow=html=>html.match(/<li[^>]*>(?:(?!<\/li>).)*Removing ended shares(?:(?!<\/li>).)*<\/li>/)?.[0];
+ const page=async patch=>(await clusterPage([nodeRow("node-a","alpha")],clusterStatus("node-a",patch))).element.innerHTML;
+ let html=await page({last_error:"sharing_network_unavailable",last_error_status:400n,last_error_message:"invalid <invite>."});
+ assert.match(cleanupRow(html),/“invalid &lt;invite>” \(HTTP 400\)\. New invitations are not affected/);
+ assert.match(accountRow(html),/Ready · your Tailscale account is linked/);assert.match(html,/Removing ended shares needs attention\./);
+ html=await page({last_error:"sharing_network_authorization_required",last_error_status:403n,last_error_message:"not yours"});
+ assert.match(cleanupRow(html),/“not yours” \(HTTP 403\)/);assert.doesNotMatch(cleanupRow(html),/saved API key/);
+ html=await page({last_error:"sharing_network_authorization_required",last_error_status:401n});assert.match(cleanupRow(html),/refused the saved API key/);
+ html=await page({last_error:"sharing_authority_unavailable"});assert.match(cleanupRow(html),/\(sharing authority unavailable\)/);
+ html=await page({configured:false,holder_node_id:null,holder_reachable:false,last_error:"sharing_network_authorization_required"});
+ assert.match(cleanupRow(html),/needs a Tailscale API key to remove them\..*Link account/);assert.match(accountRow(html),/Not set up\./);
+ html=await page({observation_error:"sharing_network_authorization_required",last_error:"sharing_network_authorization_required"});
+ assert.equal(cleanupRow(html),undefined);assert.match(accountRow(html),/refused the saved API key/);
 });
 test("an unreachable key keeper is named on create, discard and status without asking to link an account",async()=>{
  const stranded=[{invitation_id:id,created_at_ms:null,tailnet:null,devices:[]}];
@@ -1141,4 +1245,32 @@ test("each stranded reason says what to check, and a missing reason means anothe
 test("a rate limited discard asks for a moment",async()=>{
  const h=clusterHarness([],async(path,options)=>options.method==="DELETE"?reply({code:"sharing_handoff_rate_limited"},503):listReply(path)||reply({}));
  await vm.runInContext("sharingDiscardStranded('"+id+"')",h.c);assert.equal(h.m.state().error,"Wait a couple of seconds and try again.");
+});
+test("a new device link is made only after a confirmation that names what it cancels",async()=>{
+ const h=harness(async path=>/device-links$/.test(path)?reply({shares:[],accepted:[]}):listReply(path)||reply({}));
+ const s=h.m.state(),id=s.exports[0].grant.id;
+ s.status={...readyStatus(),host_setup:{state:"ready",route:"own_node",own_node:true}};
+ s.exports[0].grant.state="active";
+ const before=h.c.sharingExportsHTML(s);
+ assert.match(before,new RegExp(`sharingConfirm\\('links','${id}'\\)`));
+ assert.doesNotMatch(before,/sharingDeviceLinks\('/,"no click makes a link without the confirmation");
+ h.c.sharingConfirm("links",id);
+ const asking=h.c.sharingExportsHTML(h.m.state());
+ assert.match(asking,/haven't accepted stops working/);assert.match(asking,new RegExp(`sharingDeviceLinks\\('${id}'\\)`));
+ assert.equal(h.requests.filter(r=>/device-links$/.test(r.path)).length,0);
+ await h.c.sharingDeviceLinks(id);
+ assert.equal(h.m.state().confirm,null);
+ assert.equal(h.requests.filter(r=>/device-links$/.test(r.path)).length,1);
+});
+test("ending the old connection does not claim its Tailscale shares are already gone, and an unreadable choice does not claim a lost connection",async()=>{
+ const h=harness(async()=>reply({retired:true})),now=Date.now();
+ const s=h.m.state();
+ s.status={...readyStatus(now),host_setup:{state:"ready",route:"own_node",own_node:true,retiring:"mac.tail1.ts.net",checked_at_ms:now}};
+ await h.c.sharingRetireRoute();await settle(h);
+ assert.match(h.m.state().flash,/within a minute/);assert.match(h.m.state().flash,/Tailscale admin console/);
+ assert.doesNotMatch(h.m.state().flash,/was ended/);
+ h.m.state().status={...readyStatus(now),host_setup:{state:"unavailable",route:"unresolved",own_node_available:true,checked_at_ms:now}};
+ h.c.sharingConfirm("route","host");
+ const html=h.c.sharingRouteHTML(h.m.state());
+ assert.match(html,/If this server used this computer's Tailscale before, nobody needs a new link/);
 });

@@ -1,6 +1,13 @@
 package tv.plurx.app
 
+import tv.plurx.app.ui.EncoreDiagnostics
 import tv.plurx.app.ui.navigatePrimary
+import tv.plurx.app.ui.openView
+import tv.plurx.app.ui.encoreIcon
+import tv.plurx.app.ui.isTabRoot
+import tv.plurx.app.ui.backToHome
+import tv.plurx.app.ui.playNextFrom
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.unit.dp
@@ -56,6 +63,7 @@ import tv.plurx.app.ui.SharedLibrariesScreen
 import tv.plurx.app.ui.SharedSharingSettingsScreen
 import tv.plurx.app.ui.SettingsScreen
 import tv.plurx.app.ui.components.LoadingBox
+import tv.plurx.app.player.HdrWindowHost
 import tv.plurx.app.ui.theme.PlurxTheme
 import tv.plurx.app.livetv.LiveTvPlayer
 import tv.plurx.app.livetv.LiveTvScreen
@@ -120,7 +128,9 @@ class MainActivity : ComponentActivity() {
             ProvideWindowFold(this) {
                 PlurxTheme(preferences.theme, preferences.appearance) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                        AppRoot(vm, reminderChannel, { reminderChannel.value = null }, invitationId, { invitationId.value = null })
+                        HdrWindowHost(window) {
+                            AppRoot(vm, reminderChannel, { reminderChannel.value = null }, invitationId, { invitationId.value = null })
+                        }
                     }
                 }
             }
@@ -218,8 +228,8 @@ internal fun MainNav(
     val features by vm.features.collectAsStateWithLifecycle()
     val formFactor = currentFormFactor()
     val meridian = preferences.layout == tv.plurx.app.data.ViewerLayout.Meridian
-    val marquee = preferences.layout == tv.plurx.app.data.ViewerLayout.Marquee
-    // Both alternative layouts own primary destinations through selectPrimary;
+    val marquee = preferences.layout.marqueeFamily
+    // Every layout but Standard owns primary destinations through selectPrimary;
     // Standard keeps its original Home navigation.
     val primaryShell = meridian || marquee
     // A screen showing full-bleed video claims this; the chrome below hides
@@ -228,12 +238,40 @@ internal fun MainNav(
     var selectedPrimary by rememberSaveable { mutableStateOf("home") }
     var selectedSource by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceNotice by rememberSaveable { mutableStateOf<String?>(null) }
-    val destinations = meridianDestinations(features, formFactor == FormFactor.Television)
+    val encore = preferences.layout == tv.plurx.app.data.ViewerLayout.Encore
+    val television = formFactor == FormFactor.Television
+    val identity = Triple(vm.identityOrigin, vm.currentUserId, vm.serverInstanceId)
+    // Whether another Cinema shares a library with this profile, which decides
+    // a television's Movies and Shows tabs in Encore. Asked wherever the app
+    // opens and again on each return to Home, like the rest of Home; a refusal
+    // keeps the last answer. Held as the profile it is true of, and across the
+    // process, so that a page restored in it still has its tab.
+    var sharedLibraryOf by rememberSaveable { mutableStateOf<String?>(null) }
+    val sharedLibrary = sharedLibraryOf == identity.toString()
+    var sharedLibraryAsked by remember(identity) { mutableStateOf(false) }
+    val onHome = nav.currentBackStackEntryAsState().value?.destination?.route == tv.plurx.app.ui.HOME_ROUTE
+    LaunchedEffect(identity, encore && television, features.shared_libraries, onHome) {
+        if (!encore || !television || !onHome && sharedLibraryAsked) return@LaunchedEffect
+        if (!features.shared_libraries) { sharedLibraryOf = null; return@LaunchedEffect }
+        try {
+            sharedLibraryOf = identity.toString().takeIf { tv.plurx.app.data.SharedLibraryClient.create().assignments().isNotEmpty() }
+            sharedLibraryAsked = true
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+        }
+    }
+    val destinations = if (encore) tv.plurx.app.ui.encoreDestinations(features, home.libraries, sharedLibrary, television)
+        else meridianDestinations(features, television)
     // The back stack decides what a tab press does; selectedPrimary only
     // mirrors it for the tab bar's highlight.
     fun selectPrimary(destination: MeridianDestination) {
-        nav.navigatePrimary(destination.route, destinations.map { it.route })
+        nav.navigatePrimary(destination.route, destinations.map { it.route }, within = "live-tv".takeIf { encore })
         selectedPrimary = destination.id
+    }
+    // A shared library's card. One whose server has not answered has no library to open yet; it offers another try.
+    fun openSharedLibrary(shelf: tv.plurx.app.ui.SharedShelf) {
+        shelf.row?.let { nav.navigate(tv.plurx.app.ui.sharedLibraryRoute(it)) }
     }
     fun selectSource(ids: String, name: String) {
         // Already on this library's page, or on something opened from it. A
@@ -264,6 +302,18 @@ internal fun MainNav(
         }
     }
 
+    val shellFocus = remember { tv.plurx.app.ui.ShellFocus() }
+    // One Back for the system, a page's own control and the companion remote:
+    // leave the page, then from a tab root go to the shell's navigation (a
+    // television only: touch has no focus to move), then Home.
+    fun back(entry: androidx.navigation.NavBackStackEntry): Boolean = when {
+        nav.currentBackStackEntry?.id != entry.id -> false
+        nav.popBackStackFrom(entry) -> true
+        nav.currentDestination?.route == tv.plurx.app.ui.HOME_ROUTE -> false
+        formFactor == FormFactor.Television && shellFocus.take() -> true
+        else -> nav.backToHome(destinations.map { it.route })
+    }
+
     val context = LocalContext.current
     val remote = remember(context) { RemoteRuntime.get(context) }
     val invitations = remember(context) { tv.plurx.app.invitations.InvitationRuntime.get(context) }
@@ -276,9 +326,11 @@ internal fun MainNav(
     val category = tv.plurx.app.remote.RemoteRoutes.category(route)
     val selectHome by androidx.compose.runtime.rememberUpdatedState({
         if (primaryShell) selectPrimary(MeridianDestination("home", "Home", "home"))
-        else nav.navigate("home") { popUpTo("home") { inclusive = true }; launchSingleTop = true }
+        // Everything above the viewer graph, not "home" itself: after a layout
+        // change a tab root can be the bottom page, with no Home under it.
+        else nav.navigate("home") { popUpTo(nav.graph.startDestinationId); launchSingleTop = true }
     })
-    val profileIdentity = Triple(vm.identityOrigin, vm.currentUserId, vm.serverInstanceId)
+    val profileIdentity = identity
     var previousProfile by remember { mutableStateOf(profileIdentity) }
     LaunchedEffect(profileIdentity) {
         if (previousProfile != profileIdentity) {
@@ -291,13 +343,23 @@ internal fun MainNav(
             previousProfile = profileIdentity
         }
     }
-    LaunchedEffect(route) {
+    LaunchedEffect(currentEntry?.id, route, destinations) {
         val primary = tv.plurx.app.ui.primaryOf(route, destinations.map { it.route })
-        destinations.firstOrNull { it.route == primary }?.let { selectedPrimary = it.id }
+        val tab = if (encore) tv.plurx.app.ui.encoreTabOf(route, destinations, nav.isOver("live-tv")) else destinations.firstOrNull { it.route == primary }
+        tab?.let { selectedPrimary = it.id }
     }
+    // Live TV's switcher asks for one of its views from the Channels page.
+    var requestedLiveView by remember { mutableStateOf<tv.plurx.app.ui.LiveTvView?>(null) }
+    val liveTvSwitcher = if (encore) tv.plurx.app.ui.LiveTvSwitcher(tv.plurx.app.ui.liveTvViews(features)) { view ->
+        when {
+            view == tv.plurx.app.ui.LiveTvView.Channels -> nav.openView("library-channels")
+            view == tv.plurx.app.ui.LiveTvView.Recordings && !features.live_tv -> nav.openView("recordings")
+            else -> { requestedLiveView = view; nav.navigatePrimary("live-tv", destinations.map { it.route }) }
+        }
+    } else null
     DisposableEffect(entryScope, category) {
         val entry = currentEntry
-        remoteNavigation.enter(entryScope, category) { entry != null && nav.popBackStackFrom(entry) }
+        remoteNavigation.enter(entryScope, category) { entry != null && back(entry) }
         onDispose { remoteNavigation.releaseScope(entryScope) }
     }
     DisposableEffect(remoteNavigation) {
@@ -332,16 +394,32 @@ internal fun MainNav(
         nav.navigate("live-tv?channel=${Uri.encode(channel)}") { launchSingleTop = true }
         onReminderChannelUsed()
     }
+    // Composed before the NavHost, so a page's own Back handling and the
+    // NavHost's pop both come first; this answers only where they end.
+    BackHandler(enabled = currentEntry?.let { nav.isTabRoot(it) && it.destination.route != tv.plurx.app.ui.HOME_ROUTE } == true) {
+        currentEntry?.let(::back)
+    }
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
     CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
     val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
-    val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(formFactor) else MarqueeInsets()
+    val container = if (encore) tv.plurx.app.ui.encoreContainer() else formFactor
+    val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(container) else MarqueeInsets()
     val shellStart = if (marquee) marqueeInsets.start else if (chromeVisible && formFactor != FormFactor.Compact) (if (formFactor == FormFactor.Television) 88.dp else 208.dp) else 0.dp
     CompositionLocalProvider(
         tv.plurx.app.ui.components.LocalTvFocusStyle provides if (marquee) tv.plurx.app.ui.components.TvFocusStyle.Marquee else tv.plurx.app.ui.components.TvFocusStyle.Standard,
         tv.plurx.app.ui.LocalShellStartInset provides shellStart,
+        // Encore's bar and pill float over the pages, so each page steps
+        // around them itself (ViewerPage); only the rail takes room here.
+        tv.plurx.app.ui.LocalShellInsets provides if (encore) marqueeInsets.copy(start = 0.dp) else MarqueeInsets(),
+        tv.plurx.app.ui.LocalShellTabs provides primaryShell,
+        tv.plurx.app.ui.LocalLiveTvSwitcher provides liveTvSwitcher,
+        tv.plurx.app.ui.LocalEncoreTv provides (encore && television),
+        tv.plurx.app.ui.LocalEncoreTouch provides (encore && !television),
+        tv.plurx.app.ui.LocalPageEdge provides if (encore) tv.plurx.app.ui.encoreEdge(container) else null,
     ) {
-    NavHost(navController = nav, startDestination = "viewer", modifier = if (marquee) Modifier.padding(
+    // Always this wrapper, so changing layout does not rebuild the pages under it.
+    MaterialTheme(MaterialTheme.colorScheme, if (encore && television) tv.plurx.app.ui.encoreShapes(MaterialTheme.shapes) else MaterialTheme.shapes, if (encore && television) tv.plurx.app.ui.encoreType(MaterialTheme.typography) else MaterialTheme.typography) {
+    NavHost(navController = nav, startDestination = "viewer", modifier = if (encore) Modifier.padding(start = shellStart).then(if (television) tv.plurx.app.ui.encorePageFocus(shellFocus) else Modifier) else if (marquee) Modifier.padding(
         start = shellStart, top = marqueeInsets.top, bottom = marqueeInsets.bottom,
     ).then(if (chromeVisible && formFactor == FormFactor.Compact) Modifier.navigationBarsPadding() else Modifier) else Modifier.padding(
         start = shellStart,
@@ -351,35 +429,70 @@ internal fun MainNav(
         // A retained graph parent gives every primary root its own saved-state key.
         // Retaining Home itself would alias a popped foreign branch to Home.
         navigation(startDestination = "home", route = "viewer") {
-        composable("libraries") {
+        composable("libraries") { entry ->
+            ViewerPage(nav, entry, behindBar = true) {
+            // Encore lists other servers' libraries among its own.
+            LaunchedEffect(encore, features.shared_libraries) { if (encore) vm.loadSharedShelves() }
             MeridianLibraries(
                 home.libraries, sourceNotice, { selectSource(it.id.toString(), it.name) },
                 items = home.libraryItems, totals = home.libraryTotals, loading = home.loading, error = home.error,
                 lastOpened = tv.plurx.app.ui.lastOpenedIds(selectedSource),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
+                shared = if (encore) home.sharedShelves.values.flatten() else emptyList(),
+                onShared = ::openSharedLibrary,
+                onRetryShared = vm::loadSharedShelves,
             )
+            }
+        }
+        // Encore's television tabs for a server with one library of each kind.
+        listOf(tv.plurx.app.ui.MOVIES_ROUTE, tv.plurx.app.ui.SHOWS_ROUTE).forEach { tab ->
+            composable(tab) { entry ->
+                ViewerPage(nav, entry, behindBar = true) {
+                val library = tv.plurx.app.ui.libraryOfTab(tab, home.libraries)
+                if (library == null) tv.plurx.app.ui.components.LoadingBox()
+                else LibraryScreen(
+                    vm = vm,
+                    libraryIds = listOf(library.id),
+                    title = library.name,
+                    onOpenItem = { id -> nav.navigate("detail/$id") },
+                    onBack = { back(entry) },
+                )
+                }
+            }
         }
         composable("home") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            // Plays the featured title from where it was left, or from its start.
+            fun playFeatured(id: Long, startOver: Boolean) {
+                // Another server's title is started by its own page.
+                if (tv.plurx.app.data.SharedItems.isShared(id)) {
+                    vm.startSharedOnArrival(id, startOver)
+                    nav.navigate("detail/$id")
+                    return
+                }
+                val owner = entry.id
+                val authorization = Session.playbackAuthorization()
+                dvrScope.launch {
+                    val target = try { vm.homePlayback(id, startOver) } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled } catch (_: Exception) { null }
+                    if (nav.currentBackStackEntry?.id == owner && Session.playbackAuthorization() == authorization) {
+                        if (target != null) nav.navigate("player/${target.itemId}/${target.fileId}/${target.startMs}")
+                        else nav.navigate("detail/$id")
+                    }
+                }
+            }
+            ViewerPage(nav, entry, behindBar = true, behindPill = true) {
             HomeScreen(
                 vm = vm,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenCollection = { title, libraries ->
-                    if (primaryShell) selectSource(libraries.joinToString(",") { it.id.toString() }, title) else nav.navigate("library/${libraries.joinToString(",") { it.id.toString() }}/${Uri.encode(title)}")
+                    // The library whose own tab it is, when it has one.
+                    val tab = if (libraries.size != 1) null else destinations.firstOrNull { tv.plurx.app.ui.libraryOfTab(it.route, libraries) != null }
+                    if (tab != null) selectPrimary(tab)
+                    else if (primaryShell && destinations.any { it.id == "libraries" }) selectSource(libraries.joinToString(",") { it.id.toString() }, title) else nav.navigate("library/${libraries.joinToString(",") { it.id.toString() }}/${Uri.encode(title)}")
                 },
                 onOpenRow = { id, title -> nav.navigate("row/$id/${Uri.encode(title)}") },
                 onSearch = { nav.navigate("search") },
-                onPlayFeatured = { id ->
-                    val owner = entry.id
-                    val authorization = Session.playbackAuthorization()
-                    dvrScope.launch {
-                        val target = try { vm.homePlayback(id) } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled } catch (_: Exception) { null }
-                        if (nav.currentBackStackEntry?.id == owner && Session.playbackAuthorization() == authorization) {
-                            if (target != null) nav.navigate("player/${target.itemId}/${target.fileId}/${target.startMs}")
-                            else nav.navigate("detail/$id")
-                        }
-                    }
-                },
+                onPlayFeatured = { id -> playFeatured(id, startOver = false) },
+                onStartOverFeatured = { id -> playFeatured(id, startOver = true) },
                 onOpenDownloads = { nav.navigate("downloads") },
                 onOpenSettings = { nav.navigate("settings") },
                 onOpenLiveTv = { nav.navigate("live-tv") },
@@ -396,13 +509,13 @@ internal fun MainNav(
                 navArgument("name") { type = NavType.StringType },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry, behindBar = true) {
             LibraryScreen(
                 vm = vm,
                 libraryIds = entry.arguments!!.getString("ids").orEmpty().split(',').mapNotNull(String::toLongOrNull),
                 title = entry.arguments!!.getString("name").orEmpty(),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -413,30 +526,30 @@ internal fun MainNav(
                 navArgument("name") { type = NavType.StringType },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry, behindBar = true) {
             RowScreen(
                 vm = vm,
                 rowId = entry.arguments!!.getLong("id"),
                 title = entry.arguments!!.getString("name").orEmpty(),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
         composable("search") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry, behindBar = true) {
             SearchScreen(
                 vm = vm,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
         composable(
-            "detail/{id}",
+            tv.plurx.app.ui.DETAIL_ROUTE,
             arguments = listOf(navArgument("id") { type = NavType.LongType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry, behindBar = true, behindPill = encore && television) {
             DetailScreen(
                 vm = vm,
                 itemId = entry.arguments!!.getLong("id"),
@@ -450,7 +563,7 @@ internal fun MainNav(
                 onMakeChannel = { item ->
                     nav.navigate("library-channels?seedId=${item.id}&seedKind=${Uri.encode(item.kind)}&seedTitle=${Uri.encode(item.title)}")
                 },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -461,7 +574,7 @@ internal fun MainNav(
                 navArgument("fileId") { type = NavType.LongType },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             ReaderScreen(
                 itemId = entry.arguments!!.getLong("itemId"),
                 fileId = entry.arguments!!.getLong("fileId"),
@@ -476,7 +589,7 @@ internal fun MainNav(
                 navArgument("expectedSize") { type = NavType.LongType },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             PdfReaderScreen(
                 fileId = entry.arguments!!.getLong("fileId"),
                 expectedSize = entry.arguments!!.getLong("expectedSize"),
@@ -488,32 +601,52 @@ internal fun MainNav(
             "photo/{id}",
             arguments = listOf(navArgument("id") { type = NavType.LongType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             PhotoScreen(
                 itemId = entry.arguments!!.getLong("id"),
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
+        composable(tv.plurx.app.ui.SHARED_LIBRARY_ROUTE) { entry ->
+            ViewerPage(nav, entry, behindBar = encore) {
+            if (encore) tv.plurx.app.ui.SharedLibraryScreen(
+                vm = vm,
+                library = remember(entry) { tv.plurx.app.ui.sharedLibraryOf(entry.arguments!!) },
+                onOpenItem = { id -> nav.navigate("detail/$id") },
+                onBack = { back(entry) },
+            ) else SharedLibrariesScreen(onBack = { back(entry) })
+            }
+        }
         composable("shared-libraries") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
-            SharedLibrariesScreen(onBack = { nav.popBackStackFrom(entry) })
+            // Encore's shared libraries are on its Libraries page. This one can be left on the stack by a
+            // change of layout, or be restored with it.
+            if (encore) LaunchedEffect(entry) {
+                nav.navigate("libraries") { popUpTo("shared-libraries") { inclusive = true }; launchSingleTop = true }
+            } else ViewerPage(nav, entry) {
+            SharedLibrariesScreen(onBack = { back(entry) })
             }
         }
         composable("sharing-settings") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
-            SharedSharingSettingsScreen(onBack = { nav.popBackStackFrom(entry) },
-                onLibraries = { nav.navigate("shared-libraries") })
+            ViewerPage(nav, entry) {
+            SharedSharingSettingsScreen(onBack = { back(entry) },
+                onLibraries = {
+                    // Encore's shared libraries are on its Libraries page.
+                    val libraries = destinations.firstOrNull { it.id == "libraries" }
+                    // A television with one library of each kind has no tab for the page.
+                    if (encore && libraries != null) selectPrimary(libraries) else nav.navigate(if (encore) "libraries" else "shared-libraries")
+                })
             }
         }
         composable("settings") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry, behindBar = true) {
             SettingsScreen(
                 vm = vm,
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
                 onOpenLiveTvSettings = { nav.navigate("live-tv-settings") },
                 onOpenSharing = { nav.navigate("sharing-settings") },
                 onOpenRemotes = { nav.navigate("remote-devices") },
+                onOpenDiagnostics = { nav.navigate("settings-diagnostics") },
             )
             }
         }
@@ -527,7 +660,7 @@ internal fun MainNav(
                 },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry, behindBar = true) {
             // Its player keeps what it tuned for one origin. A later change of
             // node is followed by the client, not by loading the page again.
             val liveOrigin = remember(vm.identityOrigin, token) { vm.origin }
@@ -535,21 +668,23 @@ internal fun MainNav(
                 origin = liveOrigin,
                 dvrController = dvr,
                 initialChannelId = entry.arguments?.getString("channel"),
+                requestedView = requestedLiveView,
+                onRequestedViewShown = { requestedLiveView = null },
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenRecording = { id -> nav.navigate("recording/${Uri.encode(id)}") },
                 onOpenRecordingActivity = { nav.navigate("recording-activity") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
         composable("recordings") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry, behindBar = true) {
             DvrRecordingsScreen(
                 controller = dvr,
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenRecording = { id -> nav.navigate("recording/${Uri.encode(id)}") },
                 onOpenActivity = { nav.navigate("recording-activity") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -557,21 +692,21 @@ internal fun MainNav(
             "recording/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             DvrRecordingDetailScreen(
                 controller = dvr,
                 recordingId = entry.arguments?.getString("id").orEmpty(),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
         composable("recording-activity") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             DvrCaptureActivityScreen(
                 controller = dvr,
                 onOpenRecording = { id -> nav.navigate("recording/${Uri.encode(id)}") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -583,7 +718,8 @@ internal fun MainNav(
                 navArgument("seedTitle") { type = NavType.StringType; nullable = true },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            // Encore's phone page runs behind the floating bar, as Live TV does.
+            ViewerPage(nav, entry, behindBar = encore && !television) {
             LibraryChannelsScreen(
                 vm = vm,
                 seedItemId = entry.arguments?.getLong("seedId")?.takeIf { it > 0 },
@@ -592,23 +728,25 @@ internal fun MainNav(
                 onWatchFromStart = { itemId, fileId, channelId ->
                     nav.navigate("player/$itemId/$fileId/0?returnChannel=${Uri.encode(channelId)}")
                 },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
+                onOpenItem = { id -> nav.navigate("detail/$id") },
             )
             }
         }
-        composable("remote-devices") { entry -> RemoteDeviceSettings(remote) { nav.popBackStackFrom(entry) } }
+        composable("remote-devices") { entry -> ViewerPage(nav, entry) { RemoteDeviceSettings(remote) { back(entry) } } }
+        composable("settings-diagnostics") { entry -> ViewerPage(nav, entry, behindBar = true) { EncoreDiagnostics(vm.origin) { back(entry) } } }
         composable("live-tv-settings") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
-            LiveTvSettingsScreen(origin = vm.origin, onBack = { nav.popBackStackFrom(entry) })
+            ViewerPage(nav, entry) {
+            LiveTvSettingsScreen(origin = vm.origin, onBack = { back(entry) })
             }
         }
         composable("downloads") { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry, behindBar = true) {
             DownloadsScreen(
                 vm = vm,
                 onPlay = { id -> nav.navigate("offline/$id") },
                 onRead = { id -> nav.navigate("offline-book/$id") },
-                onBack = { nav.popBackStackFrom(entry) },
+                onBack = { back(entry) },
             )
             }
         }
@@ -616,7 +754,7 @@ internal fun MainNav(
             "offline-book/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             OfflineBookReaderScreen(
                 bookId = entry.arguments!!.getString("id").orEmpty(),
                 onExit = { nav.popBackStackFrom(entry) },
@@ -627,7 +765,7 @@ internal fun MainNav(
             "offline/{id}",
             arguments = listOf(navArgument("id") { type = NavType.StringType }),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             OfflinePlayerScreen(
                 downloadId = entry.arguments!!.getString("id").orEmpty(),
                 onExit = { nav.popBackStackFrom(entry) },
@@ -667,7 +805,7 @@ internal fun MainNav(
                 },
             ),
         ) { entry ->
-            CompositionLocalProvider(LocalRemoteScope provides entry.id) {
+            ViewerPage(nav, entry) {
             val a = entry.arguments!!
             PlayerScreen(
                 vm = vm,
@@ -687,8 +825,7 @@ internal fun MainNav(
                     nav.popBackStack("library-channels", inclusive = false)
                 },
                 onPlayNext = { target ->
-                    nav.navigate("detail/${target.itemId}") { popUpTo("home") }
-                    nav.navigate("player/${target.itemId}/${target.fileId}/${target.startMs}")
+                    nav.playNextFrom(entry, target.itemId, "player/${target.itemId}/${target.fileId}/${target.startMs}")
                 },
                 onExit = { nav.popBackStackFrom(entry) },
             )
@@ -696,9 +833,12 @@ internal fun MainNav(
         }
     }
     }
+    }
     MeridianChrome(chromeVisible && meridian, formFactor, selectedPrimary, destinations, home.libraries,
-        onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) })
-    MarqueeChrome(chromeVisible && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary)
+        onSelect = ::selectPrimary, onLibrary = { selectSource(it.id.toString(), it.name) }, focus = shellFocus)
+    if (encore) MarqueeChrome(chromeVisible, container, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus,
+        tabs = tv.plurx.app.ui.encoreTabs(destinations, container), icon = ::encoreIcon, fade = true)
+    else MarqueeChrome(chromeVisible && marquee, formFactor, selectedPrimary, destinations, onSelect = ::selectPrimary, focus = shellFocus)
     }
     val requestedInvitation by invitationId.collectAsStateWithLifecycle()
     requestedInvitation?.let { invitation ->
@@ -710,5 +850,37 @@ internal fun MainNav(
     RemoteRootOverlay(remote, television = tv.plurx.app.player.isTelevision(context))
     if (!tv.plurx.app.player.isTelevision(context)) NearbySignInOverlay(vm, preferences.nearbySignIn)
     }
+    }
+}
+
+/**
+ * One page of the graph: its companion-remote scope, whether it is a tab's
+ * first page, and its place under Encore's floating navigation. A page is held
+ * clear of the phone's bar and the television's pill unless it says it runs
+ * behind them; one that does reads what they cover from LocalShellInsets and
+ * keeps its own ends clear.
+ */
+@Composable
+private fun ViewerPage(
+    nav: androidx.navigation.NavController,
+    entry: androidx.navigation.NavBackStackEntry,
+    behindBar: Boolean = false,
+    behindPill: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    // Held for the page's life: on its way out it is no longer on the stack to ask.
+    // Only a layout with tabs has tab roots: a page left at the bottom by a
+    // change to Standard needs its Back control, which goes Home.
+    val root = remember(entry.id) { nav.isTabRoot(entry) } && tv.plurx.app.ui.LocalShellTabs.current
+    val covered = tv.plurx.app.ui.LocalShellInsets.current
+    val top = if (behindPill) 0.dp else covered.top
+    val bottom = if (behindBar) 0.dp else covered.bottom
+    CompositionLocalProvider(
+        LocalRemoteScope provides entry.id,
+        tv.plurx.app.ui.LocalTabRoot provides root,
+        tv.plurx.app.ui.LocalShellInsets provides MarqueeInsets(top = covered.top - top, bottom = covered.bottom - bottom),
+    ) {
+        // Always this Box, so hiding the navigation for full screen moves the page and does not rebuild it.
+        Box(Modifier.fillMaxSize().padding(top = top, bottom = bottom).then(if (bottom > 0.dp) Modifier.navigationBarsPadding() else Modifier)) { content() }
     }
 }

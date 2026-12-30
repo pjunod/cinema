@@ -2105,7 +2105,8 @@ impl Shared {
         } else {
             let index = index.as_ref().expect("copy recipe has a fragment index");
             let policy = shipped_policy(index.timescale);
-            let tracks = track_durations(index, recipe, duration_ms);
+            let audio_end_ms = self.copy_audio_end_ms(recipe, index).await?;
+            let tracks = track_durations(index, recipe, audio_end_ms);
             plurx_core::segplan::plan_copy(index, &policy, &tracks)
         };
         if plan.is_empty() {

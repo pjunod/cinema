@@ -61,6 +61,10 @@ impl TrueHdDemux<'_> {
             "1".into(),
             "-i".into(),
             self.source_path.to_string_lossy().into_owned(),
+            // The clock needs an output of its own. A Matroska source stores
+            // milliseconds, so neighbouring 1/1200 s access units often share
+            // one. framecrc takes equal times, but a tee does not say that it
+            // does, and ffmpeg then moves every later packet.
             "-map".into(),
             format!("0:a:{}", self.audio_index),
             "-map".into(),
@@ -68,10 +72,19 @@ impl TrueHdDemux<'_> {
             "-c".into(),
             "copy".into(),
             "-f".into(),
+            "framecrc".into(),
+            "pipe:7".into(),
+            // Nothing reads a time from these two: the spool is a raw stream,
+            // and only the MP4's init is kept.
+            "-map".into(),
+            format!("0:a:{}", self.audio_index),
+            "-c".into(),
+            "copy".into(),
+            "-f".into(),
             "tee".into(),
             concat!(
-                "[f=truehd:select=a]pipe:1|[f=framecrc]pipe:7|",
-                "[f=mp4:select=a:movflags=empty_moov+delay_moov+default_base_moof:",
+                "[f=truehd]pipe:1|",
+                "[f=mp4:movflags=empty_moov+delay_moov+default_base_moof:",
                 "frag_duration=1000000:use_editlist=0:strict=experimental]pipe:6",
             )
             .into(),

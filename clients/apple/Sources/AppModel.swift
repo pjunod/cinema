@@ -44,7 +44,17 @@ final class AppModel: ObservableObject {
     @Published var titleActionError: String?
     @Published var comingSoon: [ComingSoonEntry] = []
     @Published var libraries: [Library] = []
+    /// Whether another server's libraries are shared with this viewer. Nil
+    /// until the server has answered; Encore on television then keeps one
+    /// Libraries tab, so nothing is out of reach meanwhile.
+    @Published var hasSharedLibraries: Bool?
     @Published var libraryPreviews: [Int: [Item]] = [:]
+    /// Each library's title count, from the read behind its preview.
+    @Published var libraryTotals: [Int: Int] = [:]
+    /// Other servers' libraries and history, under Encore. See `loadShared`.
+    @Published var sharedServers: [SharedServer] = []
+    @Published var sharedContinue: [Item] = []
+    var sharedBook = SharedShelvesBook()
     @Published var homeLoading = true
     @Published var homeError: String?
     @Published var libraryGrouping: LibraryGrouping
@@ -129,6 +139,12 @@ final class AppModel: ObservableObject {
         self.resolveServer = resolveServer
         self.logoutRequest = logoutRequest
         discovery = ServerDiscovery()
+        #if os(tvOS) && DEBUG && targetEnvironment(simulator)
+        // A UI journey's fixture server is gone when the next journey starts.
+        // Waiting for that saved address costs the whole 30 s request timeout.
+        // Neither Release nor a real Apple TV has this seam.
+        if ProcessInfo.processInfo.arguments.contains("-plurx.uiForgetServer") { settings.clearServer() }
+        #endif
         origin = settings.origin
         username = settings.username
         userId = settings.userId
@@ -440,7 +456,8 @@ final class AppModel: ObservableObject {
         /// Nil when a newer sign-in took over.
         func attempt(_ address: String) async -> Bool? {
             tried = address
-            let connected = await connect(address, expecting: cluster.clusterId, pinLabel: node.map { discovery.label(of: $0) })
+            let connected = await connect(address, expecting: cluster.clusterId, pinLabel: node.map { discovery.label(of: $0) },
+                                          title: discovery.title(of: cluster))
             // `connect` is an authentication of its own; adopt it unless
             // another one began meanwhile.
             guard authenticationGeneration == generation &+ 1 else { return nil }
@@ -520,9 +537,11 @@ final class AppModel: ObservableObject {
         return try await discovery.resolve(server)
     }
 
-    /// Returns whether the login screen for that server is up.
+    /// Returns whether the login screen for that server is up. `title` is what
+    /// the picker called it, for a server that reports no chosen name.
     @discardableResult
-    func connect(_ raw: String, expecting clusterId: String? = nil, pinLabel: String? = nil) async -> Bool {
+    func connect(_ raw: String, expecting clusterId: String? = nil, pinLabel: String? = nil,
+                 title: String? = nil) async -> Bool {
         let normalized = Self.normalizeOrigin(raw)
         guard !normalized.isEmpty else { return false }
         let generation = beginAuthentication()
@@ -554,6 +573,7 @@ final class AppModel: ObservableObject {
             api = connectedAPI
             Session.shared.setCredentials(origin: resolved, token: nil)
             adoptFacts(info)
+            serverName = serverName ?? title
             userId = nil
             // The persisted half of the same invariant. A relaunch between here
             // and the login below must not be able to hand server A's bearer to
@@ -666,6 +686,7 @@ final class AppModel: ObservableObject {
         authenticationGeneration &+= 1
         // Binge answers belong to one person on one server.
         bingeResetCaches()
+        clearShared()
         homeLoadTask?.cancel()
         homeLoadTask = nil
         homeLoadOwner = nil
@@ -739,6 +760,8 @@ final class AppModel: ObservableObject {
             let featuresResult = try? await loadedFeatures
             guard ownsHomeLoad(owner) else { return }
             if let loaded = featuresResult { features = loaded }
+            // Returns at once: another server never holds up this one.
+            loadShared()
 
             // Prime the category/library shelves after the useful first paint,
             // publishing each page the moment it lands so shelves fill in
@@ -755,6 +778,7 @@ final class AppModel: ObservableObject {
                 guard ownsHomeLoad(owner) else { return }
                 if let page {
                     libraryPreviews[library.id] = page.items ?? []
+                    libraryTotals[library.id] = page.total
                 }
             }
             // Shelves are published incrementally, so a library that has since
@@ -974,7 +998,16 @@ final class AppModel: ObservableObject {
         libraryPreviews = libraryPreviews.mapValues { $0.applyingReaderState(of: changed) }
         watchlist = watchlist.applyingReaderState(of: changed)
         favorites = favorites.applyingReaderState(of: changed)
+        applySharedTitleChange(changed)
         titleChanges.send(changed)
+    }
+
+    /// Replaced by a test's own transport.
+    var sharedLibraryClient: () throws -> SharedLibraryClient = { try SharedLibraryClient() }
+    /// The other two a shared start reads through; a test answers for them.
+    var sharedDecisionClient: () throws -> SharedDecisionClient = { try SharedDecisionClient() }
+    var sharedFileContext: (SharedPlaybackReference, String) async throws -> PlaybackFileContext = {
+        try await PlaybackFileContext.authenticatedDetail(reference: $0, fileId: $1)
     }
 
     /// Mark a title from its card: save it, show it on every open screen, then
@@ -982,9 +1015,18 @@ final class AppModel: ObservableObject {
     func markWatched(_ item: Item, watched: Bool) async {
         let generation = authenticationGeneration
         do {
-            try await setWatched(itemId: item.id, watched: watched)
-            // Saved either way: a failed read only leaves cards to the reload.
-            let fresh = try? await itemDetail(item.id).item
+            let fresh: Item?
+            if let shared = item.shared {
+                // Its watch state is kept on this server, which answers with it.
+                let watch = try await sharedLibraryClient().setWatched(shared.reference, watched: watched)
+                fresh = SharedItems.shared.setting(watch, on: item)
+                // Its history is not in the Home load below.
+                loadShared()
+            } else {
+                try await setWatched(itemId: item.id, watched: watched)
+                // Saved either way: a failed read only leaves cards to the reload.
+                fresh = try? await itemDetail(item.id).item
+            }
             guard generation == authenticationGeneration else { return }
             if let fresh { publishTitleChange(fresh) }
         } catch {
@@ -998,10 +1040,24 @@ final class AppModel: ObservableObject {
         await loadHome()
     }
 
+    /// A shared title has stopped and its place is saved here: show it on
+    /// every open Encore screen that has the title.
+    func sharedPlaybackStopped(_ reference: SharedPlaybackReference?) async {
+        let generation = authenticationGeneration
+        guard layout == .encore, let reference, let library = SharedItems.shared.card(for: reference)?.shared?.library,
+              let answer = try? await sharedLibraryClient().detail(reference), generation == authenticationGeneration,
+              let fresh = SharedItems.shared.item(answer.item, in: library, watch: answer.watch) else { return }
+        // Its history is not in the Home load below.
+        loadShared()
+        publishTitleChange(fresh)
+        await loadHome()
+    }
+
     /// Add or remove a title from its card. The menu shows the change at once;
     /// a failure puts it back and says why.
     func setOnWatchlist(_ item: Item, listed: Bool) async {
-        guard watchlistBusy.insert(item.id).inserted else { return }
+        // The list is this server's; another server's title has no place on it.
+        guard !item.isShared, watchlistBusy.insert(item.id).inserted else { return }
         defer { watchlistBusy.remove(item.id) }
         let generation = authenticationGeneration
         // A read already under way may not include this change.
@@ -1090,7 +1146,7 @@ final class AppModel: ObservableObject {
     }
 
     private func adoptFacts(_ info: ServerInfo) {
-        serverName = info.name
+        serverName = PlurxClientDefaults.chosenServerName(info.name)
         serverHostname = nil
         displayAwareAuto = info.playbackDisplayAwareAuto == true
         autoAbr = info.playbackAutoAbr == true
@@ -1261,7 +1317,7 @@ final class AppModel: ObservableObject {
         Task { [weak self] in
             guard let self, generation == self.authenticationGeneration else { return }
             if let node = try? await self.requireAPI().serverNode(), generation == self.authenticationGeneration {
-                self.serverName = node.displayName ?? self.serverName
+                self.serverName = PlurxClientDefaults.chosenServerName(node.displayName) ?? self.serverName
                 self.serverHostname = node.hostname
             }
             guard generation == self.authenticationGeneration else { return }
@@ -1284,7 +1340,7 @@ final class AppModel: ObservableObject {
         }
         adoptFacts(info)
         if let node = try? await requireAPI().serverNode(), generation == authenticationGeneration {
-            serverName = node.displayName ?? info.name
+            serverName = PlurxClientDefaults.chosenServerName(node.displayName) ?? serverName
             serverHostname = node.hostname
         }
         await refreshClusterIngress()
@@ -1910,10 +1966,14 @@ final class AppModel: ObservableObject {
     /// the first deliverable file of those details (the next episode, which
     /// inherits nothing from the episode that ended).
     /// `fromStart` ignores this server's saved position, for Start over.
-    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
+    /// `selection` is what the title page chose; with nothing chosen the
+    /// request is the same as without it.
+    /// `continuing` starts a playback that failed or dropped out again, from
+    /// its place and with the choices the viewer had made in it.
+    func prepareSharedPlayback(reference: SharedPlaybackReference, fileId requested: String?, fromStart: Bool = false, selection: PrePlaySelection = .none, continuing: SharedPlaybackContinuation? = nil, current: (@MainActor () -> Bool)? = nil) async throws -> SharedPlaybackPlan {
         do {
             guard current?() ?? true else { throw CancellationError() }
-            let catalogue = try SharedLibraryClient()
+            let catalogue = try sharedLibraryClient()
             let detail = try await catalogue.detail(reference); try catalogue.requireCurrent()
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
             let chosen: SharedLibraryFile?
@@ -1922,14 +1982,16 @@ final class AppModel: ObservableObject {
             guard detail.deliveryStatus == "available", let fileId = chosen?.fileId, chosen?.fileBase != nil else {
                 throw APIError.transport("Playback is unavailable for this Shared title.")
             }
-            let context = try await PlaybackFileContext.authenticatedDetail(reference: reference, fileId: fileId)
+            let context = try await sharedFileContext(reference, fileId)
             guard !Task.isCancelled, current?() ?? true, context.lifecycleGeneration == detail.lifecycleGeneration else { throw APIError.badURL }
-            let client = try SharedDecisionClient()
-            let result = try await client.decision(context: context, quality: playbackQuality, displayPeak: hdrDisplayPeak)
+            let client = try sharedDecisionClient()
+            let ask = continuing.flatMap { $0.applies(to: context) ? $0.ask : nil } ?? SharedPlaybackAsk(selection: selection, quality: playbackQuality)
+            let result = try await client.decision(context: context, selection: ask.selection, quality: ask.quality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
-            let position = fromStart ? 0 : (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
-            let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
-            return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: playbackQuality)
+            let position = fromStart ? 0 : continuing.map { Int64($0.positionMs) } ?? (detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0)
+            let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0, asked: ask)
+            return try SharedPlaybackPlan.make(subject: subject, decision: result.decision, caps: result.caps, quality: ask.quality,
+                                               audioIndex: ask.selection.audioIndex, subtitleIndex: ask.selection.subtitleIndex)
         } catch { noteAuthFailure(error); throw error }
     }
 

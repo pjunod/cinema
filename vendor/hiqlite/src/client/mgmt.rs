@@ -870,6 +870,49 @@ impl Client {
             .map_err(|error| Error::Timeout(error.to_string()))
     }
 
+    /// Plurx patch 44: the entry this node's own storage refuses, and since
+    /// when. Local clients only.
+    #[cfg(feature = "sqlite")]
+    pub fn local_db_held_entry(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<Option<crate::HeldEntry>>, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Connect("the held entry requires a local node client".to_owned())
+        })?;
+        Ok(state.raft_db.storage_drain.held())
+    }
+
+    /// Plurx patch 44: start no further proposal to this node's database Raft
+    /// until the returned guard drops. Unlike [`Self::hold_local_db_proposals`]
+    /// it does not wait for those in flight. Local clients only.
+    #[cfg(feature = "sqlite")]
+    pub async fn close_local_db_proposals(&self) -> Result<crate::ProposalsClosed, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Connect("closing local proposals requires a local node client".to_owned())
+        })?;
+        Ok(state.raft_db.proposals.close().await)
+    }
+
+    /// Bound this node's own database to `pages`, so its writer meets a
+    /// genuine `SQLITE_FULL`. Not replicated.
+    #[cfg(feature = "validation-test-helpers")]
+    pub async fn validation_limit_local_db_pages(&self, pages: u32) -> Result<(), Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Connect("the page limit requires a local node client".to_owned())
+        })?;
+        use crate::store::state_machine::sqlite::writer::WriterRequest;
+        let (ack, limited) = tokio::sync::oneshot::channel();
+        state
+            .raft_db
+            .sql_writer
+            .send_async(WriterRequest::LimitDatabasePages { pages, ack })
+            .await
+            .map_err(|error| Error::Channel(error.to_string()))?;
+        limited
+            .await
+            .map_err(|error| Error::Channel(error.to_string()))
+    }
+
     /// Get cluster metrics for the database Raft.
     #[cfg(feature = "sqlite")]
     pub async fn metrics_db(&self) -> Result<RaftMetrics<NodeId, Node>, Error> {
@@ -1056,6 +1099,7 @@ impl Client {
         {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
         }
         #[cfg(feature = "cache")]
         {
@@ -1076,16 +1120,12 @@ impl Client {
             if let Some(wal) = &state.raft_cache.shutdown_handle {
                 wal.shutdown().await?;
             }
-            let _ = self
-                .inner
-                .tx_client_cache
-                .send_async(ClientStreamReq::Shutdown)
-                .await;
         }
         #[cfg(feature = "sqlite")]
         {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
             while !state
                 .raft_db
                 .snapshot_executor
@@ -1112,12 +1152,11 @@ impl Client {
             rx.await
                 .map_err(|error| Error::Error(error.to_string().into()))?;
             wal?;
-            let _ = self
-                .inner
-                .tx_client_db
-                .send_async(ClientStreamReq::Shutdown)
-                .await;
         }
+        // Plurx patch 42: this signal alone stops the client streams. A
+        // `ClientStreamReq::Shutdown` queued behind other requests is never
+        // read while a stream reconnects, and the queue holds one: the last
+        // voter to stop waited forever for a peer that was already gone.
         self.inner.stream_shutdown.send_replace(true);
         let handles = self
             .inner
@@ -1368,6 +1407,7 @@ impl Client {
             state.raft_db.is_raft_stopped.store(true, Ordering::Relaxed);
 
             state.raft_db.snapshot_executor.request_shutdown();
+            state.raft_db.storage_drain.release_held_entries();
             if !state
                 .raft_db
                 .snapshot_executor

@@ -9,8 +9,9 @@ repository.workspace = true
 
 [features]
 # Compiles `testfixtures` — the shared media-fixture builder the plurxd test
-# suite also uses, plus the existing vendor validation pause for startup
-# ownership regressions. Weak activation does not enable the optional store.
+# suite also uses, the clock guard's held BOOTTIME, plus the existing vendor
+# validation pause for startup ownership regressions. Weak activation does not
+# enable the optional store.
 # Dev-dependencies only; `cargo build` never turns it on.
 fixtures = ["hiqlite?/validation-test-helpers"]
 # The workspace cluster harness enables the replicated backend, so feature
@@ -75,6 +76,7 @@ rustls-webpki = { version = "0.103.13", default-features = false, features = ["r
 walkdir = { workspace = true }
 regex = { workspace = true }
 quick-xml = { workspace = true }
+qrcode = { workspace = true }
 zip = { workspace = true }
 # Select zip's already-used pure-Rust DEFLATE backend when plurx-core is
 # tested alone (plurxd also depends on flate2, but feature unification must not

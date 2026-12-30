@@ -4,9 +4,9 @@
 // show: one end-of-episode path, with a binge plan's states as extra states.
 //
 //   Ready              a playable file: 10 s countdown (autoplay on), Play now, Cancel
-//   Almost ready       Curator is fetching it: progress, countdown held, Skip, Close
+//   Almost ready       Curator is fetching it: progress, countdown held, what happens then, Skip, Close
 //   Not available yet  searching, not aired, removed…: the reason, Skip, Close
-//   Waiting on group   the plan waits for someone: their names, Close
+//   Waiting on group   the plan waits for someone: their names, why, Close
 //
 // The next episode is found by `resolveNextEpisodePage`, as autoplay always
 // did. The library learns of an episode only once its file is scanned, so the
@@ -63,7 +63,7 @@ function upNextPlace(status,after,library,shown=null){
 }
 /** @param {any} card */
 function upNextView(card){
-  return bingeUpNextState(card.status,upNextFacts(card.page),ME,(typeof BINGE!=="undefined"&&BINGE.people)||[]);
+  return bingeUpNextState(card.status,upNextFacts(card.page),ME,(typeof BINGE!=="undefined"&&BINGE.people)||[],autoNextOn());
 }
 /** @param {any} card */
 function upNextTitle(card){

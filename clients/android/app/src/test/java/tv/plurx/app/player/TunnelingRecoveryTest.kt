@@ -36,6 +36,19 @@ class TunnelingRecoveryTest {
     ) = trackOpened(owner, kind, tunneled, at, selectorTunneling = selector, withheld = withheld)
 
     @Test
+    fun aFailedOpenIsNotTunnellingsWhenTheSelectionWasAlreadyUntunnelled() {
+        remembered = setOf(eac3)
+        fun blameAfter(selectedTunnelled: Boolean?): SinkBlame = recovery().run {
+            tracksSelected(player, selectedTunnelled)
+            assertTrue(anticipates(player, eac3, selectorTunneling = true))
+            blamesSinkFailure(player, selectorTunneling = false, kind = eac3)
+        }
+        assertEquals(SinkBlame.None, blameAfter(selectedTunnelled = false))
+        assertEquals(SinkBlame.Overtaken, blameAfter(selectedTunnelled = true))
+        assertEquals("not known", SinkBlame.Overtaken, blameAfter(selectedTunnelled = null))
+    }
+
+    @Test
     fun aTunnelledTrackWhosePlayheadNeverMovesIsRetriedUntunnelledAndProvedOnlyByThatRetryPlaying() {
         val tunneling = recovery()
         assertNull(tunneling.opened(AudioPathKind.Decoded, tunneled = true))
@@ -432,7 +445,9 @@ class TunnelingRecoveryTest {
                 "                if (pipeline === player) noteSoundTrackOpenFailing(audioSinkError)"))
         val note = source.substringAfter("private fun noteSoundTrackOpenFailing(").substringBefore("\n    }\n")
         // Media3 has its time first, and its own outcome wins.
-        assertTrue(note.contains("delay(SOUND_OPEN_RETRY_GRACE_MS)"))
+        // Its time starts when it can try again: after earlier outputs are released.
+        assertTrue(note.contains("            AudioOutputReleases.process.awaitReleased(owner.playbackLooper)\n" +
+            "            delay(SOUND_OPEN_RETRY_GRACE_MS)\n"))
         assertTrue(note.contains("if (owner !== player || !tunneling.openStillFailing(owner, ticket)) return@launch"))
         // A released controller answers nothing, and the answer is given once.
         assertTrue(note.contains("return@launch\n" +

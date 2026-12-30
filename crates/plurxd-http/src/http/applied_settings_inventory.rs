@@ -58,6 +58,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
         true,
     ),
     ("http/preparation.rs", "status", 2, false),
+    // Whether a peer may own the play the Picture row describes: display
+    // only; the start's own placement reads `remote_placement_ready`.
+    ("http/picture.rs", "upgrade_outlook", 1, true),
     ("http/stream.rs", "decision_for_file", 1, true),
     ("http/stream.rs", "readrate_setting", 1, true),
     // D3b: the create's one planning read, for the ingress and a remote
@@ -104,7 +107,7 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     // guide work. Each pays the Store's read and acts on it when it does.
     ("http/live_tv.rs", "guide_viewed_on", 1, true),
     ("live_tv.rs", "viewed_configs", 1, true),
-    ("live_tv/dvr.rs", "recordings_library_viewed_ours", 1, true),
+    ("live_tv/dvr.rs", "recordings_library_viewed_on", 1, true),
 ];
 
 /// The direct callers of each helper above, `(helper file, helper,
@@ -209,6 +212,12 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "decision_for_source_file",
     ),
     (
+        "http/picture.rs",
+        "upgrade_outlook",
+        "http/picture.rs",
+        "picture_for_decision",
+    ),
+    (
         "http/stream.rs",
         "readrate_setting",
         "http/stream.rs",
@@ -298,7 +307,7 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "live_tv/dvr.rs",
-        "recordings_library_viewed_ours",
+        "recordings_library_viewed_on",
         "live_tv/dvr.rs",
         "sweep_recordings_library",
     ),
@@ -334,12 +343,6 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "run_due_jobs",
     ),
     ("live_tv.rs", "viewed_configs", "live_tv/dvr.rs", "dvr_loop"),
-    (
-        "live_tv.rs",
-        "viewed_configs",
-        "live_tv/dvr.rs",
-        "reminder_loop",
-    ),
     (
         "live_tv.rs",
         "viewed_configs",

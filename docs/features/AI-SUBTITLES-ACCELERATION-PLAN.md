@@ -1,10 +1,12 @@
 # AI subtitles — GPU and NPU acceleration
 
-**Status:** Metal and Vulkan variants and their selection are built (§9);
-review, merge and a daemon run are pending. The built engines have been
-measured on two Intel iGPUs and one Apple GPU (§7.3–§7.5), none of them
-through the daemon; on one of the Intel hosts the Linux write confinement was
-also run (§9). · **Effort:** E-26E588CD7F
+**Status:** open. Metal and Vulkan variants and their selection are on `main` (§9).
+Since 2026-12-27 the Linux image carries the Vulkan engine
+([MEDIA-RUNTIME.md](../ci/MEDIA-RUNTIME.md)) and two of three nodes run speech
+on their GPU (§7.6). The first caption is not faster yet: other work was in its
+way (§10). The built engines were also measured outside the daemon on two Intel
+iGPUs and one Apple GPU (§7.3–§7.5), with the Linux write confinement on one of
+the Intel hosts (§9). · **Effort:** E-26E588CD7F
 Extends [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) §3.4 ("GPU: a Vulkan
 variant of the engine … used only where its self-test passes on that node")
 and stays inside [PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md](PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md).
@@ -205,7 +207,7 @@ deferred.
 | A | media1, lab6, lab4 | CPU (avx2) vs Vulkan, `small` and `large-v3-q5_0`, cold vs warm, 40 s dialogue windows from the existing bench set | **blocked** on the listed nodes: fleet refused a 6 GiB/4-CPU claim on media1 2026-12-22 (no room after CI promises). Partial run on another Intel host, §7.2 |
 | B | media1, lab4 | OpenVINO encoder on GPU; on media1 also NPU | blocked with A; low priority, see §2 |
 | I | each node | Vulkan speech beside one VA-API transcode: transcode fps and speech time | blocked with A |
-| Q | any | Caption quality of each variant against CPU on the bench set (WER/chrF as in the plan's §6) | blocked with A |
+| Q | Intel UHD 630 | Caption quality of each variant against CPU on the bench set (WER/chrF as in the plan's §6) | **done 2026-12-27** for `small`, §7.6 |
 | M | M5 Max (agent Mac) | CPU vs Metal, cold vs warm, synthetic 40 s window | **done 2026-12-22**, §7.1; CPU rows to rerun on an idle machine |
 | T | any | Text model: one-cue-at-a-time vs batched, 2 vs more threads; candle Metal on the Mac | not started |
 
@@ -349,6 +351,37 @@ fixture went the other way (CPU 10.4 s, empty-cache Vulkan 11.4 s) although
 the median favoured Vulkan, and a verification takes one sample per engine.
 This is accepted: the choice is measured again at each verification, and
 either engine gives a correct result.
+
+### 7.6 The released engine on the cluster (measured 2026-12-27)
+
+**Choice.** Each node timed both engines on the self-test window, `small`:
+
+| Node | GPU | CPU | Runs on |
+|---|---:|---:|---|
+| 1 | 1,956 ms | 6,552 ms | GPU |
+| 2 | 15,418 ms | 20,407 ms | GPU |
+| 3 | 16,901 ms | 6,416 ms | CPU |
+
+**Quality.** `small`, released image on an Intel UHD 630, 29 windows of 40 s
+from five films, scored against the films' own subtitles with a local
+implementation of WER and chrF:
+
+| Clip | Words that differ | CPU | GPU |
+|---|---:|---:|---:|
+| English 1 (WER, lower is better) | 0% | 0.406 | 0.406 |
+| English 2 (WER) | 3.6% | 0.308 | 0.305 |
+| German (chrF, higher is better) | 16.7% | 37.8 | 36.9 |
+| French (chrF) | 46.9% | 50.2 | 54.4 |
+| Spanish (chrF) | 4.5% | 49.2 | 49.4 |
+
+Neither engine is better overall. The French clip differs most because the CPU
+engine fell into repeating one line in one window.
+
+**First caption.** One title on node 1, no playback, a free disk reader: 18.5 s,
+of which 6.2 s waiting for the preparation to start, 7.0 s preparation, 2.1 s
+decode and 3.0 s inference. On 2026-12-21, on the CPU and with no title being
+finished, one title took 13.2 s (0.6, 3.6, 0.8 and 8.0 s). These are single
+runs. §10 has the cause of the wait.
 
 ## 8. Order of work
 
@@ -562,3 +595,31 @@ file limit and the shader cache were checked on Iris Xe through a harness
   unmeasured.
 - A child that goes over the caption cap is not killed early: the pipe is
   drained to the end of the run and the result refused then.
+
+## 10. What kept the GPU from showing (2026-12-27)
+
+- **A viewer waited behind a title nobody was watching.** One loop ran viewer
+  work and the background finish of earlier titles. While a finish range ran,
+  a new request never reached the capacity queue, and that queue is what makes
+  background speech yield. The daemon now runs two lanes
+  (`subtitle_translation_app/worker.rs`): scheduling and viewer work in one;
+  finishes, text finishes, model operations and retirement in the other. A
+  waiting viewer registers at once, and the running finish stops within its
+  250 ms capacity look. A speech finish does not start
+  while a viewer's job runs or can run, or while a watched text translation
+  keeps asking for turns. Its interrupted range runs again later. A viewer's
+  job that playback of its own title holds back does not stop a finish.
+- **A refused finish retried every second**, taking and releasing the heavy
+  turn each time. It now waits five seconds when a disk reader is what it lacks.
+- **Seek-bar pictures held the viewer's disk slot.** A one-reader disk has one
+  slot for maintenance and one for viewers. A `scrub-read` lease leaves when a
+  viewer's job waits, but the job's claim counted it and was refused. A
+  claim for a viewer no longer does; other claims still count it.
+- **TrueHD titles always failed.** The source clock is read from two ffmpeg log
+  lines per frame. TrueHD frames are 40 samples, so one 40 s window logs
+  17.8 MB, and the daemon kept at most 4 MiB. It now reads the log as it
+  arrives and keeps only running totals. On three titles that had failed, the
+  same decode ends cleanly with the clock within one sample.
+- **Open: some DTS titles are refused** (`source_clock_unsupported`). In one of
+  them the container's timestamps wander up to 77 samples (4.8 ms) from the
+  sample clock, against an allowance of 33 (2 ms), without drifting.

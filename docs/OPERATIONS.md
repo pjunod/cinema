@@ -438,9 +438,11 @@ and reads `org.opencontainers.image.revision` from that ID rather than from the
 moving tag. The label must be nonempty and exactly match a tracked-clean
 checkout's `HEAD`; the server and discovery companion must both resolve to the
 same frozen ID. Only then does the target derive one startup period from the
-resolved Compose/TOML/environment configuration, prove that exact value, and
-apply it with `docker compose up -d --no-build --pull never`. An identity,
-configuration, or budget failure leaves the running voter untouched. If
+resolved Compose/TOML/environment configuration, prove that exact value, ask
+the cluster whether this voter may be replaced, and apply it with
+`docker compose up -d --no-build --pull never`. An identity, configuration or
+budget failure, or a refusal from the cluster, leaves the running voter
+untouched. If
 `origin/main` moved ahead of the published fleet tag, use the image revision
 printed by the refusal or wait for publication rather than bypassing the
 check.
@@ -1533,6 +1535,8 @@ needs two voters to commit and still tolerates one voter failure. Eligibility
 for singleton work is re-derived from committed Raft membership on every
 decision, not from the role the process booted with.
 
+It runs no [AI subtitle work](features/AI-SUBTITLES-PLAN.md#learners) either.
+
 #### Eligibility and readiness
 
 The learner route matrix is fail-closed. A route not listed here returns `503
@@ -2019,7 +2023,9 @@ Inside a root plurx owns, the entries are its own leftovers. Their permission
 bits and owning uid are not refusal conditions; they are removed. A symbolic
 link, device, socket, or FIFO inside scratch still aborts startup without
 touching anything, and a mount point inside scratch is reported explicitly as
-one. Traversal is also bounded by entry count and depth, as a safety device for
+one. The exception is a start at which a recovered job still holds its output:
+that entry is then logged, and the rest of scratch waits for a later start.
+Traversal is also bounded by entry count and depth, as a safety device for
 a directory plurx does not already own: exceeding a bound in an owned root
 leaves that scratch untouched for the boot, logs a warning, and lets startup
 continue, and the next boot retries. In an unowned root a bound is a refusal.
@@ -3006,6 +3012,13 @@ safe, `1` means the complete evidence says no, `2` means configuration or
 authentication is invalid, and `3` means the evidence is incomplete or the
 response is incompatible.
 
+#### A node that cannot store a committed entry
+
+For the log lines `this node cannot store a committed entry` and `this node's
+database is damaged or half-applied`, see
+[UNSTORABLE-ENTRIES.md](cluster/UNSTORABLE-ENTRIES.md). Free the disk space
+before you restart the node.
+
 #### Daily cluster check
 
 1. Open **Settings → Cluster**, press **Refresh**, and read the server
@@ -3041,6 +3054,12 @@ all-voter aggregate, so none of these fallbacks authorizes a restart alone.
 
 Run one voter at a time. Never start a second step merely because the first
 process exited successfully.
+
+**Docker hosts:** `make docker-up` and `make docker-image-up` ask the cluster
+first. They refuse while another voter is not ready, naming it, and fail if the
+new container keeps restarting. `docker compose up -d` by hand asks nobody. See
+[the check](cluster/DOCKER-REPLACEMENT-CHECK.md) for what refuses and how to
+override it. The steps below are for other supervisors and for draining first.
 
 **Preflight**
 
@@ -3364,6 +3383,9 @@ Builds may differ.
 Upgrade one node at a time. Check readiness, protocol and eligibility.
 Keep one eligible owner per ingress cohort. Drain its old ingress and
 sessions before upgrading the last node.
+
+After deleting the newest account, only an upgraded node can create the next
+one, even after rollback.
 
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 

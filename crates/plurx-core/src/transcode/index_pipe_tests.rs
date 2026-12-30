@@ -695,6 +695,16 @@ fn only_a_converting_copy_carries_a_separate_enhancement_track() {
             convert.with_enhancement_track(None)
         )),
     );
+    // Indexes of this recipe alone were sealed with an init contract no
+    // generation serves, so only its index identity moved.
+    let sealed_again = |options| {
+        indexed_copy_video_args(&file, options)
+            .iter()
+            .any(|arg| arg == TWO_TRACK_SEAL_MARKER)
+    };
+    assert!(sealed_again(convert));
+    assert!(!sealed_again(copy));
+    assert!(!sealed_again(convert.with_enhancement_track(None)));
     let args = copy_pipe_args_with_index_and_packet_clock(
         &file,
         0.0,
@@ -2164,7 +2174,7 @@ fn a_live_copy_transcoding_truehd_inspects_its_hevc_from_the_tap() {
         );
 
         let mut tap =
-            crate::hevc_configuration::RangeTap::for_copy(video.promotes_parameter_sets());
+            crate::hevc_configuration::RangeTap::for_copy(video.promotes_parameter_sets(), false);
         let mut inspected = Vec::new();
         for chunk in std::fs::read(out("tap.mp4"))
             .expect("tap")

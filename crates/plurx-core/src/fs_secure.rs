@@ -2310,6 +2310,97 @@ impl ScratchBound {
     }
 }
 
+/// What the boot clear leaves in place for recovered jobs that still hold
+/// their output: the held entries themselves and the directories on the way to
+/// them. Everything else under the root is still disposable.
+///
+/// An entry is held when its path is at or below a held path, or when it is
+/// the same inode as a held path inside the root, so another name for a held
+/// object there is not removed either.
+///
+/// A held path outside the root is compared by name only. It can be a source
+/// file on storage that no longer answers, and a stat of it would hang the
+/// boot; the configured roots are proven disjoint before the clear.
+#[derive(Default)]
+struct ScratchKeep {
+    /// Held paths relative to the scratch root.
+    paths: Vec<PathBuf>,
+    /// Inodes of the held paths under the root that exist now.
+    objects: Vec<(u64, u64)>,
+    /// Directories the preflight found a held entry below.
+    routes: Vec<(u64, u64)>,
+    /// Names directly under the root that the clear leaves behind.
+    top_level: Vec<CString>,
+}
+
+impl ScratchKeep {
+    /// `None` means a held path covers the whole root, or one inside it could
+    /// not be inspected, so nothing under the root may be removed.
+    fn resolve(root: &Path, held: &[PathBuf]) -> Option<Self> {
+        let mut keep = Self::default();
+        for path in held {
+            if !path.is_absolute() || root.starts_with(path) {
+                return None;
+            }
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            if relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+            {
+                return None;
+            }
+            keep.paths.push(relative.to_owned());
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) => keep.objects.push((metadata.dev(), metadata.ino())),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+        Some(keep)
+    }
+
+    fn holds(&self, relative: &Path, object: (u64, u64)) -> bool {
+        self.objects.contains(&object) || self.paths.iter().any(|held| relative.starts_with(held))
+    }
+}
+
+/// The fixed inputs of one scratch walk.
+struct ScratchWalk<'a> {
+    root_device: u64,
+    protected: &'a [FileIdentity],
+    limits: ScratchCleanupLimits,
+    keep: ScratchKeep,
+    /// The walk met a protected storage identity. That refuses the boot even
+    /// where another walk error only leaves the scratch as it is.
+    met_protected: std::cell::Cell<bool>,
+}
+
+impl ScratchWalk<'_> {
+    fn refuse_protected(&self, identity: FileIdentity) -> io::Result<()> {
+        if self
+            .protected
+            .iter()
+            .any(|protected| protected.same_inode(identity))
+        {
+            self.met_protected.set(true);
+            return Err(io::Error::other(
+                "scratch tree overlaps a protected storage identity",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn scratch_child_path(parent: &Path, child: &CStr) -> PathBuf {
+    parent.join(std::ffi::OsStr::from_bytes(child.to_bytes()))
+}
+
 /// Preflight the tree the boot clear is about to remove.
 ///
 /// `Ok(None)` means the tree is within both ceilings and may be cleared.
@@ -2320,11 +2411,11 @@ impl ScratchBound {
 fn count_scratch_capability(
     directory: &File,
     marker: Option<&CStr>,
+    relative: &Path,
     counted: &mut usize,
     depth: usize,
-    root_device: u64,
-    protected: &[FileIdentity],
-    limits: ScratchCleanupLimits,
+    holds_entry: &mut bool,
+    walk: &mut ScratchWalk<'_>,
 ) -> io::Result<Option<ScratchBound>> {
     let entries = independent_directory_stream(directory)?;
     let result = (|| {
@@ -2337,8 +2428,8 @@ fn count_scratch_capability(
                 continue;
             }
             *counted = counted.saturating_add(1);
-            if *counted > limits.max_entries {
-                return Ok(Some(ScratchBound::Entries(limits.max_entries)));
+            if *counted > walk.limits.max_entries {
+                return Ok(Some(ScratchBound::Entries(walk.limits.max_entries)));
             }
             let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
             if unsafe {
@@ -2353,7 +2444,16 @@ fn count_scratch_capability(
                 return Err(io::Error::last_os_error());
             }
             let stat = unsafe { stat.assume_init() };
-            if stat_device(&stat) != root_device {
+            let object = (stat_device(&stat), stat.st_ino);
+            let child_relative = scratch_child_path(relative, child);
+            if walk.keep.holds(&child_relative, object) {
+                *holds_entry = true;
+                if depth == 0 {
+                    walk.keep.top_level.push(child.to_owned());
+                }
+                continue;
+            }
+            if stat_device(&stat) != walk.root_device {
                 return Err(io::Error::other(
                     "scratch tree crosses a filesystem mount boundary",
                 ));
@@ -2365,17 +2465,10 @@ fn count_scratch_capability(
                 changed_seconds: stat.st_ctime,
                 changed_nanoseconds: stat.st_ctime_nsec,
             };
-            if protected
-                .iter()
-                .any(|identity| identity.same_inode(child_identity))
-            {
-                return Err(io::Error::other(
-                    "scratch tree overlaps a protected storage identity",
-                ));
-            }
+            walk.refuse_protected(child_identity)?;
             if validate_scratch_entry(&stat)? {
-                if depth >= limits.max_depth {
-                    return Ok(Some(ScratchBound::Depth(limits.max_depth)));
+                if depth >= walk.limits.max_depth {
+                    return Ok(Some(ScratchBound::Depth(walk.limits.max_depth)));
                 }
                 let name = CString::new(child.to_bytes())
                     .map_err(|_| invalid_path("scratch child contains NUL"))?;
@@ -2393,16 +2486,24 @@ fn count_scratch_capability(
                         "scratch directory child changed during cleanup preflight",
                     ));
                 }
+                let mut child_holds_entry = false;
                 if let Some(bound) = count_scratch_capability(
                     &child_directory,
                     None,
+                    &child_relative,
                     counted,
                     depth + 1,
-                    root_device,
-                    protected,
-                    limits,
+                    &mut child_holds_entry,
+                    walk,
                 )? {
                     return Ok(Some(bound));
+                }
+                if child_holds_entry {
+                    *holds_entry = true;
+                    walk.keep.routes.push(object);
+                    if depth == 0 {
+                        walk.keep.top_level.push(name);
+                    }
                 }
             }
         }
@@ -2415,11 +2516,10 @@ fn count_scratch_capability(
 fn clear_scratch_capability(
     directory: &File,
     marker: Option<&CStr>,
+    relative: &Path,
     depth: usize,
     removed: &mut usize,
-    root_device: u64,
-    protected: &[FileIdentity],
-    limits: ScratchCleanupLimits,
+    walk: &ScratchWalk<'_>,
 ) -> io::Result<()> {
     let entries = independent_directory_stream(directory)?;
     let result = (|| {
@@ -2432,7 +2532,7 @@ fn clear_scratch_capability(
                 continue;
             }
             *removed = removed.saturating_add(1);
-            if *removed > limits.max_entries {
+            if *removed > walk.limits.max_entries {
                 return Err(io::Error::other(
                     "scratch tree exceeded its cleanup entry bound",
                 ));
@@ -2456,7 +2556,12 @@ fn clear_scratch_capability(
                 return Err(error);
             }
             let stat = unsafe { stat.assume_init() };
-            if stat_device(&stat) != root_device {
+            let object = (stat_device(&stat), stat.st_ino);
+            let child_relative = scratch_child_path(relative, &name);
+            if walk.keep.holds(&child_relative, object) {
+                continue;
+            }
+            if stat_device(&stat) != walk.root_device {
                 return Err(io::Error::other(
                     "scratch tree crosses a filesystem mount boundary",
                 ));
@@ -2468,15 +2573,35 @@ fn clear_scratch_capability(
                 changed_seconds: stat.st_ctime,
                 changed_nanoseconds: stat.st_ctime_nsec,
             };
-            if protected
-                .iter()
-                .any(|identity| identity.same_inode(observed))
-            {
-                return Err(io::Error::other(
-                    "scratch tree overlaps a protected storage identity",
-                ));
-            }
+            walk.refuse_protected(observed)?;
             let is_directory = validate_scratch_entry(&stat)?;
+            if is_directory && walk.keep.routes.contains(&object) {
+                // A held entry lives below. Clear around it without moving or
+                // removing this directory, so its path never changes.
+                let child_directory = File::from(openat_owned(
+                    directory.as_raw_fd(),
+                    &name,
+                    libc::O_RDONLY
+                        | libc::O_DIRECTORY
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC
+                        | libc::O_NONBLOCK,
+                )?);
+                if !file_identity(&child_directory)?.same_inode(observed) {
+                    return Err(io::Error::other(
+                        "scratch directory changed before its held entry was kept",
+                    ));
+                }
+                clear_scratch_capability(
+                    &child_directory,
+                    None,
+                    &child_relative,
+                    depth + 1,
+                    removed,
+                    walk,
+                )?;
+                continue;
+            }
             let quarantine = CString::new(format!(
                 ".plurx-scratch-delete-{}",
                 uuid::Uuid::new_v4().simple()
@@ -2515,7 +2640,7 @@ fn clear_scratch_capability(
                 ));
             }
             if is_directory {
-                if depth >= limits.max_depth {
+                if depth >= walk.limits.max_depth {
                     return Err(io::Error::other(
                         "scratch tree exceeded its cleanup depth bound",
                     ));
@@ -2537,11 +2662,10 @@ fn clear_scratch_capability(
                 clear_scratch_capability(
                     &child_directory,
                     None,
+                    &child_relative,
                     depth + 1,
                     removed,
-                    root_device,
-                    protected,
-                    limits,
+                    walk,
                 )?;
                 if !scratch_child_identity(directory, &quarantine)?.same_inode(quarantined) {
                     return Err(io::Error::other(
@@ -2668,6 +2792,7 @@ fn create_pending_scratch_marker(
     scratch_marker_identity(path, directory, pending, expected_marker)
 }
 
+#[cfg(test)]
 fn claim_and_clear_scratch_inner(
     path: &Path,
     marker_name: Option<&str>,
@@ -2685,6 +2810,7 @@ fn claim_and_clear_scratch_inner(
     )
 }
 
+#[cfg(test)]
 fn claim_and_clear_scratch_inner_with_limits(
     path: &Path,
     marker_name: Option<&str>,
@@ -2693,6 +2819,81 @@ fn claim_and_clear_scratch_inner_with_limits(
     hook: Option<&dyn Fn(ScratchHookPhase)>,
     limits: ScratchCleanupLimits,
 ) -> io::Result<()> {
+    claim_and_clear_scratch_keeping(
+        path,
+        marker_name,
+        expected_marker,
+        protected,
+        &[],
+        hook,
+        limits,
+    )
+}
+
+enum ScratchClear {
+    Cleared,
+    /// The tree exceeds a cleanup ceiling, so nothing was touched.
+    OverBound,
+}
+
+/// Preflight the claimed tree, then remove everything the walk does not keep.
+fn clear_scratch_around_kept(
+    root: &Path,
+    directory: &File,
+    marker: Option<&CStr>,
+    walk: &mut ScratchWalk<'_>,
+    hook: Option<&dyn Fn(ScratchHookPhase)>,
+) -> io::Result<ScratchClear> {
+    let mut counted = 0usize;
+    if let Some(bound) = count_scratch_capability(
+        directory,
+        marker,
+        Path::new(""),
+        &mut counted,
+        0,
+        &mut false,
+        walk,
+    )? {
+        tracing::warn!(
+            scratch = %root.display(),
+            bound = %bound.describe(),
+            "transcode scratch exceeds its cleanup bound; leaving it untouched this boot. \
+             Stop the daemon and empty this directory to reclaim the space"
+        );
+        return Ok(ScratchClear::OverBound);
+    }
+    scratch_hook(hook, ScratchHookPhase::CleanupFault)?;
+    let mut removed = 0usize;
+    clear_scratch_capability(directory, marker, Path::new(""), 0, &mut removed, walk)?;
+    scratch_hook(hook, ScratchHookPhase::AfterCleanup)?;
+    let preserved: Vec<&CStr> = marker
+        .into_iter()
+        .chain(walk.keep.top_level.iter().map(CString::as_c_str))
+        .collect();
+    if !scratch_has_only_preserved(directory, &preserved)? {
+        return Err(io::Error::other(
+            "scratch directory received new entries during cleanup",
+        ));
+    }
+    Ok(ScratchClear::Cleared)
+}
+
+fn claim_and_clear_scratch_keeping(
+    path: &Path,
+    marker_name: Option<&str>,
+    expected_marker: &[u8],
+    protected: &[FileIdentity],
+    held: &[PathBuf],
+    hook: Option<&dyn Fn(ScratchHookPhase)>,
+    limits: ScratchCleanupLimits,
+) -> io::Result<()> {
+    let Some(keep) = ScratchKeep::resolve(path, held) else {
+        tracing::warn!(
+            scratch = %path.display(),
+            "a recovered job may hold the whole transcode scratch; leaving it untouched this boot"
+        );
+        return Ok(());
+    };
     let directory = open_directory_nofollow_blocking(path)?;
     let root_identity = file_identity(&directory)?;
     if protected
@@ -2866,7 +3067,13 @@ fn claim_and_clear_scratch_inner_with_limits(
         }
     }
     scratch_hook(hook, ScratchHookPhase::BeforeCleanup)?;
-    let mut counted = 0usize;
+    let mut walk = ScratchWalk {
+        root_device: root_identity.device,
+        protected,
+        limits,
+        keep,
+        met_protected: std::cell::Cell::new(false),
+    };
     // Reaching here means the root is one the daemon owns: the euid check at
     // the top passed, and an explicit root additionally carries a published
     // marker naming this durable root. The ceilings exist to bound a walk into
@@ -2875,43 +3082,22 @@ fn claim_and_clear_scratch_inner_with_limits(
     // the boot — it is exactly the ungraceful-crash shape the clear exists to
     // survive, and a permanent startup failure is the worse outcome. The
     // survivor checks below are skipped with it, because nothing was touched.
-    if let Some(bound) = count_scratch_capability(
-        &directory,
-        marker.as_deref(),
-        &mut counted,
-        0,
-        root_identity.device,
-        protected,
-        limits,
-    )? {
-        tracing::warn!(
-            scratch = %path.display(),
-            bound = %bound.describe(),
-            "transcode scratch exceeds its cleanup bound; leaving it untouched this boot. \
-             Stop the daemon and empty this directory to reclaim the space"
-        );
-        return Ok(());
-    }
-    scratch_hook(hook, ScratchHookPhase::CleanupFault)?;
-    let mut removed = 0usize;
-    clear_scratch_capability(
-        &directory,
-        marker.as_deref(),
-        0,
-        &mut removed,
-        root_identity.device,
-        protected,
-        limits,
-    )?;
-    scratch_hook(hook, ScratchHookPhase::AfterCleanup)?;
-    let only_preserved = match marker.as_deref() {
-        Some(marker) => scratch_has_only_preserved(&directory, &[marker])?,
-        None => scratch_has_only_preserved(&directory, &[])?,
-    };
-    if !only_preserved {
-        return Err(io::Error::other(
-            "scratch directory received new entries during cleanup",
-        ));
+    let cleared = clear_scratch_around_kept(path, &directory, marker.as_deref(), &mut walk, hook);
+    match cleared {
+        Ok(ScratchClear::Cleared) => {}
+        Ok(ScratchClear::OverBound) => return Ok(()),
+        // An entry the walk refuses, such as a symbolic link, normally fails
+        // the boot. Beside a held job it must not: one job never stops the
+        // server, so what is left waits for a boot at which nothing is held.
+        Err(error) if !held.is_empty() && !walk.met_protected.get() => {
+            tracing::warn!(
+                scratch = %path.display(),
+                %error,
+                "transcode scratch could not be cleared around a recovered job; \
+                 leaving the rest in place this boot"
+            );
+        }
+        Err(error) => return Err(error),
     }
     if let Some(marker) = marker.as_ref() {
         let current_marker = scratch_marker_identity(path, &directory, marker, expected_marker)?;
@@ -2939,38 +3125,63 @@ pub fn claim_and_clear_owned_scratch_blocking(
     marker_name: &str,
     expected_marker: &[u8],
 ) -> io::Result<()> {
-    claim_and_clear_owned_scratch_with_protected_blocking(path, marker_name, expected_marker, &[])
+    claim_and_clear_owned_scratch_with_protected_blocking(
+        path,
+        marker_name,
+        expected_marker,
+        &[],
+        &[],
+    )
 }
 
 /// Marker-bound scratch cleanup with additional authoritative/persistent
 /// inode guards. Protected identities are rejected at the root and anywhere
 /// below it, including through bind-mount aliases invisible to lexical paths.
+/// Entries at or below a `held` path stay in place; the rest is cleared.
 pub fn claim_and_clear_owned_scratch_with_protected_blocking(
     path: &Path,
     marker_name: &str,
     expected_marker: &[u8],
     protected: &[FileIdentity],
+    held: &[PathBuf],
 ) -> io::Result<()> {
     if expected_marker.is_empty() || expected_marker.len() > 4_096 {
         return Err(invalid_path("invalid scratch ownership marker"));
     }
-    claim_and_clear_scratch_inner(path, Some(marker_name), expected_marker, protected, None)
+    claim_and_clear_scratch_keeping(
+        path,
+        Some(marker_name),
+        expected_marker,
+        protected,
+        held,
+        None,
+        SCRATCH_CLEANUP_LIMITS,
+    )
 }
 
 /// Clear a legacy scratch directory through a retained no-follow descriptor.
 /// The caller still owns compatibility policy for whether that path may be a
 /// symlink; this helper ensures a later rename cannot redirect cleanup.
 pub fn clear_scratch_blocking(path: &Path) -> io::Result<()> {
-    clear_scratch_with_protected_blocking(path, &[])
+    clear_scratch_with_protected_blocking(path, &[], &[])
 }
 
 /// Legacy scratch cleanup with additional authoritative/persistent inode
-/// guards for bind-alias safety.
+/// guards for bind-alias safety. Entries at or below a `held` path stay.
 pub fn clear_scratch_with_protected_blocking(
     path: &Path,
     protected: &[FileIdentity],
+    held: &[PathBuf],
 ) -> io::Result<()> {
-    claim_and_clear_scratch_inner(path, None, &[], protected, None)
+    claim_and_clear_scratch_keeping(
+        path,
+        None,
+        &[],
+        protected,
+        held,
+        None,
+        SCRATCH_CLEANUP_LIMITS,
+    )
 }
 
 #[cfg(test)]
@@ -3630,6 +3841,7 @@ mod tests {
             ".owner",
             b"exact-owner\n",
             &[identity],
+            &[],
         )
         .expect_err("protected identity inside scratch must fail");
         assert!(error.to_string().contains("protected storage identity"));
@@ -3637,6 +3849,113 @@ mod tests {
             std::fs::read(protected.join("offline-package")).expect("protected bytes survive"),
             b"must survive"
         );
+    }
+
+    #[test]
+    fn scratch_cleanup_keeps_only_held_entries_and_the_way_to_them() {
+        for marker in [Some(".owner"), None] {
+            let root = tempfile::tempdir().expect("scratch root");
+            let scratch = std::fs::canonicalize(root.path())
+                .expect("canonical scratch parent")
+                .join("scratch");
+            std::fs::create_dir(&scratch).expect("scratch directory");
+            if let Some(marker) = marker {
+                claim_and_clear_owned_scratch_blocking(&scratch, marker, b"exact-owner\n")
+                    .expect("claim scratch");
+            }
+            let held = scratch.join("jobs/held");
+            let absent = scratch.join("empty/never-created");
+            for directory in [
+                &held,
+                &scratch.join("jobs/other"),
+                &scratch.join("stale/deep"),
+            ] {
+                std::fs::create_dir_all(directory).expect("scratch job");
+                std::fs::write(directory.join("seg.m4s"), b"bytes").expect("scratch bytes");
+            }
+            std::fs::create_dir(scratch.join("empty")).expect("route to nothing");
+            // An object held inside scratch is also held under another name.
+            let object = scratch.join("jobs/object.m4s");
+            std::fs::write(&object, b"held").expect("held object");
+            std::fs::hard_link(&object, scratch.join("stale/alias")).expect("held alias");
+            // A held path outside is never looked at, so one that cannot be
+            // inspected (here a name too long to stat) keeps nothing.
+            let outside = scratch
+                .parent()
+                .expect("parent")
+                .join("x".repeat(5_000))
+                .join("movie.mkv");
+            assert!(std::fs::symlink_metadata(&outside)
+                .is_err_and(|error| error.kind() != io::ErrorKind::NotFound));
+            std::os::unix::fs::symlink("nowhere", held.join("odd-entry")).expect("odd held entry");
+
+            let clear = |held: &[PathBuf]| match marker {
+                Some(marker) => claim_and_clear_owned_scratch_with_protected_blocking(
+                    &scratch,
+                    marker,
+                    b"exact-owner\n",
+                    &[],
+                    held,
+                ),
+                None => clear_scratch_with_protected_blocking(&scratch, &[], held),
+            };
+            clear(&[
+                held.clone(),
+                absent.clone(),
+                object.clone(),
+                outside.clone(),
+            ])
+            .expect("clear around the held job");
+            assert_eq!(std::fs::read(held.join("seg.m4s")).expect("held"), b"bytes");
+            assert!(std::fs::symlink_metadata(held.join("odd-entry")).is_ok());
+            assert_eq!(
+                std::fs::read(scratch.join("stale/alias")).expect("alias"),
+                b"held"
+            );
+            for gone in ["jobs/other", "stale/deep", "empty"] {
+                assert!(!scratch.join(gone).exists(), "{gone} must be cleared");
+            }
+
+            // A held path that covers the root keeps everything.
+            std::fs::write(scratch.join("late"), b"late").expect("late entry");
+            clear(std::slice::from_ref(&scratch)).expect("whole root held");
+            assert!(scratch.join("late").exists() && held.exists());
+
+            // Once nothing is held, the ordinary clear removes the rest.
+            std::fs::remove_file(held.join("odd-entry")).expect("remove odd entry");
+            clear(&[]).expect("ordinary clear");
+            for gone in ["jobs", "stale", "late"] {
+                assert!(!scratch.join(gone).exists(), "{gone} is no longer held");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unclearable_entry_beside_a_held_job_does_not_fail_the_boot() {
+        let root = tempfile::tempdir().expect("scratch root");
+        let scratch = std::fs::canonicalize(root.path())
+            .expect("canonical scratch parent")
+            .join("scratch");
+        let held = scratch.join("held");
+        let persistent = scratch.join("persistent");
+        std::fs::create_dir_all(&held).expect("held job");
+        std::os::unix::fs::symlink("nowhere", scratch.join("link")).expect("refused entry");
+        let clear = |protected: &[FileIdentity], held: &[PathBuf]| {
+            clear_scratch_with_protected_blocking(&scratch, protected, held)
+        };
+        clear(&[], std::slice::from_ref(&held)).expect("a held job never stops the boot");
+        assert!(held.exists() && scratch.join("link").symlink_metadata().is_ok());
+        clear(&[], &[]).expect_err("without a held job the entry still refuses the boot");
+
+        // Protected storage inside scratch refuses the boot either way.
+        std::fs::remove_file(scratch.join("link")).expect("remove refused entry");
+        std::fs::create_dir(&persistent).expect("persistent directory");
+        let identity =
+            directory_identity_nofollow_blocking(&persistent).expect("persistent identity");
+        let error = clear(&[identity], std::slice::from_ref(&held))
+            .expect_err("protected storage beside a held job");
+        assert!(error.to_string().contains("protected storage identity"));
+        assert!(persistent.exists());
     }
 
     #[tokio::test]

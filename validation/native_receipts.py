@@ -155,7 +155,15 @@ BUILD_SPECS = {
     # joins APPLE_EXTERNAL_INPUTS. No script, flag or package changes.
     # Top Shelf declares arm64 in its Info.plist, which App Store Connect
     # requires. No script, flag, package or outside path changes.
-    'clients/apple/project.yml': '0beb5c523879d9f57f7434591cca8bfbb4d4e571e751e03d25a2d8652f2f37b8',
+    # Encore, a fourth layout: the two Apple TV journey schemes select the
+    # Encore and empty-Home journey classes beside the existing ones. Only
+    # test selection in the schemes changes. No script, flag, package,
+    # resource or outside path changes.
+    # The TV focus journeys add the in-tree class TVFocusNavigationTests to the
+    # navigation scheme's selected tests and the physical scheme's skipped
+    # ones. No script, flag, package or outside path changes.
+    # release: v0.13.0 changes only MARKETING_VERSION "0.12.0" -> "0.13.0".
+    'clients/apple/project.yml': '68841ffa5ba632ac33b12afa2c9362ee9b0c6da18f0d464e83a008f3efa1e850',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -208,7 +216,7 @@ def ci_producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "e6c9482e0651b67261fc184eb3332dd97ce7b0b5d8222950f99169c707712592"
+APPLE_PROJECT_SHAPE = "ece34384434006474d58518a9e47c0e199cc811c9305ec9e52bd0b2dc430c979"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 
@@ -743,8 +751,15 @@ CASE_PRE_TIMEOUT_RUNNER_SHA256 = '834944f7ee9e7d235a921a604b4bb150e158b3ca4c169b
 # keep native focus. Selection, parsing and simulator are unchanged; the
 # Makefile pin already separates receipts from before this runner.
 # The hold menu, Top Shelf, title logo and Live TV picture size journeys are
-# the same kind of addition.
-CASE_RUNNER_SHA256 = '36f196e4b7cab2cd74b70ccea856f1d54ab0234a133fa5d4234fa68c258597f1'
+# the same kind of addition, and so are Encore's journeys, the Marquee
+# top-bar and row journeys, the empty-Home journeys and the two Standard
+# journeys its review asked for (41 to 58 required journeys), and the journey
+# that leaves a saved server nothing answers at (59).
+# Encore's shared title page adds two more, its shared player one and its
+# Channels five. Nothing else in the runner moves.
+# Reviewed required-journey addition: the five TVFocusNavigationTests journeys;
+# selection, parsing and simulator are unchanged.
+CASE_RUNNER_SHA256 = '822ac7d813a9e767142e4dfd91d35784b4fba7833d2778071276728daea0ec19'
 CASE_TIMEOUT_TRANSCRIPT_SHA256 = '9f7e17957a8f0166093a3a95b55c6007b527e165754effee92d93b20c52f6ef7'
 CASE_TRANSCRIPT_SHA256 = '31e86fd3fcf09375c4b49c7b9de0fed02ab63ec2b68e4516d8cf98e619bb5aff'
 # PR #2449 changes the tvOS journey target's help marker, without changing

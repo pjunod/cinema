@@ -1,0 +1,1 @@
+- **2026-12-01 · Cinema TestFlight parity** — Codex verified internal and external testing on iOS and tvOS. PR #2165 documents the [signing job and review checks](../PUBLISHING.md#24-testflight).

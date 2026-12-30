@@ -29,7 +29,6 @@ struct Resumed {
 /// Start, with its status and body.
 async fn resumed(start_seconds: f64) -> Result<Resumed, String> {
     let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
-    fixture.keep_fixture_membership_stable().await;
     let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
     recipe["session"]["start"] = json!(start_seconds);
     fixture.request = serde_json::to_vec(&recipe).expect("resumed recipe");
