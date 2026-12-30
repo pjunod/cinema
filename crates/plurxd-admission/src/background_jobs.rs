@@ -2756,9 +2756,17 @@ pub trait BackgroundAdmission: Sync {
         original_claim: JobToken,
     ) -> Self::Fence;
 
-    fn admit_encoded_preparation(
+    /// The next heavy-lane turn for a viewer-demand output preparation. Both
+    /// wait in the lane's FIFO behind its holder, so maintenance that only
+    /// try-acquires cannot retake the lane first, and neither asks a running
+    /// job to yield. `None` when foreground work has the node at the turn.
+    async fn admit_encoded_preparation(
         &self,
     ) -> Option<crate::fragment_admission::EncodedPreparationAdmission>;
+    async fn admit_copy_preparation(
+        &self,
+        threads: usize,
+    ) -> Option<crate::fragment_admission::FragmentAdmission>;
     async fn admit_fragment(
         &self,
         threads: usize,
@@ -2859,6 +2867,57 @@ pub fn output_reservation(
     }
 }
 
+/// What one claim leaves with its caller besides the claim: the way to end
+/// its wait for the heavy lane, and why it left queued rows where they were.
+#[derive(Default)]
+pub struct PreparationPass {
+    /// Ends a wait for the heavy lane. It never interrupts a claim.
+    pub give_up: CancellationToken,
+    /// Whether the claim is waiting for the lane now.
+    pub waiting: Arc<std::sync::atomic::AtomicBool>,
+    pub refusals: std::collections::BTreeMap<&'static str, u64>,
+}
+
+impl PreparationPass {
+    fn refuse(&mut self, reason: &'static str) {
+        *self.refusals.entry(reason).or_default() += 1;
+    }
+
+    /// Wait for an output preparation's turn. Holds nothing while waiting.
+    async fn turn<T>(&mut self, turn: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+        use std::sync::atomic::Ordering::Release;
+        self.waiting.store(true, Release);
+        let granted = tokio::select! {
+            biased;
+            () = self.give_up.cancelled() => None,
+            granted = turn => Some(granted),
+        };
+        self.waiting.store(false, Release);
+        let Some(granted) = granted else {
+            self.refuse("lane_wait_ended");
+            return None;
+        };
+        if granted.is_none() {
+            self.refuse("lane_turn_refused");
+        }
+        granted
+    }
+}
+
+/// The candidate as it is after a wait for the lane: a later playback may
+/// have refreshed its catalog (a new revision), or it may have been cancelled
+/// or settled meanwhile.
+async fn reread_candidate(
+    store: &dyn Store,
+    id: &str,
+) -> Result<Option<BackgroundJob>, StoreError> {
+    use plurx_core::store::background_jobs::JobState;
+    Ok(store
+        .background_job(id)
+        .await?
+        .filter(|job| matches!(job.state, JobState::Queued | JobState::Running)))
+}
+
 #[allow(clippy::too_many_arguments)] // one claim's complete admission inputs
 pub async fn claim_pretranscode<A: BackgroundAdmission>(
     store: Arc<dyn Store>,
@@ -2870,6 +2929,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
     speculative_capacity: i64,
     output_capacity: i64,
     excluded: &[String],
+    pass: &mut PreparationPass,
 ) -> Result<Option<PreparationClaim<A::Fence>>, StoreError> {
     // Each lane is bounded by the store it publishes into: speculative
     // generations by the pre-transcode cache, output preparations by the
@@ -2897,6 +2957,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
         }
     }
     if kinds.is_empty() {
+        pass.refuse("not_authorized");
         return Ok(None);
     }
     // Re-read authority once more right before this pass first claims:
@@ -2927,6 +2988,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                         .as_i64()
                         .is_some_and(|until| until > unix_ms().unwrap_or(i64::MAX))
                 {
+                    pass.refuse("staged_on_another_node");
                     continue;
                 }
             }
@@ -2941,14 +3003,20 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
             {
                 // An output row is bounded by the retained registry it
                 // publishes into, not by the pre-transcode cache budget.
-                if !kinds.contains(&JobKind::EncodedOutputPrepare)
-                    || intent.target_node_id != node
-                    || !output_preparation_fits(*scratch_bytes, output_room)
+                if !kinds.contains(&JobKind::EncodedOutputPrepare) || intent.target_node_id != node
                 {
                     continue;
                 }
-                let Some(admission) = transcode.admit_encoded_preparation() else {
+                if !output_preparation_fits(*scratch_bytes, output_room) {
+                    pass.refuse("output_capacity");
+                    continue;
+                }
+                let Some(admission) = pass.turn(transcode.admit_encoded_preparation()).await else {
                     return Ok(None);
+                };
+                let Some(candidate) = reread_candidate(store.as_ref(), &candidate.id).await? else {
+                    pass.refuse("settled_while_waiting");
+                    continue;
                 };
                 let now_ms = unix_ms()?;
                 let request = ClaimJob {
@@ -2962,18 +3030,20 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                     now_ms,
                     dispatched_at_ms: now_ms,
                 };
-                if !authority_rechecked {
-                    if !authority
-                        .may_execute_job(JobKind::EncodedOutputPrepare)
-                        .await
-                    {
-                        return Ok(None);
-                    }
-                    authority_rechecked = true;
+                // Read again after every wait, which can outlast the authority
+                // this pass started with.
+                if !authority
+                    .may_execute_job(JobKind::EncodedOutputPrepare)
+                    .await
+                {
+                    pass.refuse("not_authorized");
+                    return Ok(None);
                 }
+                authority_rechecked = true;
                 let Some((job, deadline)) =
                     claim_with_resolution(store.as_ref(), &candidate, request).await?
                 else {
+                    pass.refuse("claim_not_granted");
                     continue;
                 };
                 let active = ActiveBackgroundJob::start(
@@ -2994,15 +3064,22 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                 ..
             } = &payload
             {
-                if !kinds.contains(&JobKind::CopyOutputPrepare)
-                    || intent.target_node_id != node
-                    || !output_preparation_fits(*scratch_bytes, output_room)
-                {
+                if !kinds.contains(&JobKind::CopyOutputPrepare) || intent.target_node_id != node {
                     continue;
                 }
-                let Some(admission) = transcode.admit_fragment(COPY_PREPARATION_THREADS).await
+                if !output_preparation_fits(*scratch_bytes, output_room) {
+                    pass.refuse("output_capacity");
+                    continue;
+                }
+                let Some(admission) = pass
+                    .turn(transcode.admit_copy_preparation(COPY_PREPARATION_THREADS))
+                    .await
                 else {
                     return Ok(None);
+                };
+                let Some(candidate) = reread_candidate(store.as_ref(), &candidate.id).await? else {
+                    pass.refuse("settled_while_waiting");
+                    continue;
                 };
                 let now_ms = unix_ms()?;
                 let request = ClaimJob {
@@ -3016,15 +3093,17 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                     now_ms,
                     dispatched_at_ms: now_ms,
                 };
-                if !authority_rechecked {
-                    if !authority.may_execute_job(JobKind::CopyOutputPrepare).await {
-                        return Ok(None);
-                    }
-                    authority_rechecked = true;
+                // Read again after every wait, which can outlast the authority
+                // this pass started with.
+                if !authority.may_execute_job(JobKind::CopyOutputPrepare).await {
+                    pass.refuse("not_authorized");
+                    return Ok(None);
                 }
+                authority_rechecked = true;
                 let Some((job, deadline)) =
                     claim_with_resolution(store.as_ref(), &candidate, request).await?
                 else {
+                    pass.refuse("claim_not_granted");
                     continue;
                 };
                 let active = ActiveBackgroundJob::start(
@@ -3066,7 +3145,16 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
                 .await
             {
                 Ok(Some(admission)) => admission,
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    // Speculative work takes only a free lane. Its refusal
+                    // must not hide a viewer's row behind it, which waits.
+                    pass.refuse("speculative_admission_refused");
+                    kinds.retain(|kind| *kind != JobKind::TranscodePrepare);
+                    if kinds.is_empty() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 Err(error) => {
                     tracing::debug!(target: "plurxd::background_jobs", job = candidate.id, %error, "candidate cannot use this encoder");
                     continue;
@@ -3086,6 +3174,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
             };
             if !authority_rechecked {
                 if !authority.may_execute_job(JobKind::TranscodePrepare).await {
+                    pass.refuse("not_authorized");
                     return Ok(None);
                 }
                 authority_rechecked = true;
@@ -3093,6 +3182,7 @@ pub async fn claim_pretranscode<A: BackgroundAdmission>(
             let Some((job, deadline)) =
                 claim_with_resolution(store.as_ref(), &candidate, request).await?
             else {
+                pass.refuse("claim_not_granted");
                 continue;
             };
             let projection = plurx_core::store::background_jobs_pretranscode::projection(&job)?;

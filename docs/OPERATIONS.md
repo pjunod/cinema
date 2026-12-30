@@ -4968,14 +4968,15 @@ renditions, subtitle caches and live playback scratch: an absent row means
 50 GiB and zero refuses new cache writes. Per-title VOD admission still has
 its own eligibility threshold; it never grants additional physical capacity.
 
-**Turning a kind off.** Every node, on every pre-transcode loop tick, cancels
+**Turning a kind off.** Every node, once a minute, cancels
 up to 32 queued rows of each disabled kind without claiming them. Each is
 counted in `plurx_output_preparation_drained_total{kind}` and logged
 (`cancelled queued output preparation the output-preparation setting no longer admits`) with its job id. A row
 claimed meanwhile goes to `cancelling` and is settled by its executor's
 heartbeat, or by store upkeep at lease expiry. Activity shows them cancelled.
-Copies whose footprint is over `cache.max_gb` go too, as do rows on the old 2×
-cap (`plurx_output_preparation_{oversized,superseded}_copy_drained_total`).
+Copies whose footprint, and encodes whose 2× source, is over `cache.max_gb` go
+too, as do old 2×-cap copies (`plurx_output_preparation_*_drained_total`).
+`producer_pass` says why other rows stay queued.
 
 **Stop.** A running preparation publishes itself as the producer in Activity.
 Stop there cancels the job on the node that answers the request. It does not
