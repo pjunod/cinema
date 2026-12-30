@@ -903,15 +903,18 @@ pub(crate) async fn run(state: AppState) {
     let mut pacing = crate::background_jobs::IdlePoll::new();
     let mut next_verification = Instant::now();
     loop {
-        if crate::artifact_integrity::discovery_due(
-            &mut next_verification,
-            Instant::now(),
-            state.transcode.fragment_worker_may_start(),
-        ) && state
-            .jobs
-            .execution_authority()
-            .may_execute_job(JobKind::ArtifactVerify)
-            .await
+        let now = Instant::now();
+        if now >= next_verification
+            && state
+                .jobs
+                .execution_authority()
+                .may_execute_job(JobKind::ArtifactVerify)
+                .await
+            && crate::artifact_integrity::discovery_due(
+                &mut next_verification,
+                now,
+                state.transcode.fragment_worker_may_start(),
+            )
         {
             match state
                 .store
