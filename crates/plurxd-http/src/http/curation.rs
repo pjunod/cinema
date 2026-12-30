@@ -15,20 +15,24 @@ use axum::Json;
 use futures_util::future::try_join_all;
 use plurx_core::curation::{
     clean_color, clean_row_title, clean_suggest_terms, clean_tag_name, parse_row_key, tag_key,
-    Grant, HomeEntry, HomeLayout, NewTag, RowRewrite, RowSort, RowSpec, RuleQuery, SavedRow, Scope,
-    Tag, TagEdit, TagSource, Term, MAX_BULK_ITEMS, TAG_COLORS,
+    Grant, HomeEntry, HomeLayout, HomeScope, LibraryRef, NewTag, Place, RowRewrite, RowSort,
+    RowSpec, RuleQuery, SavedRow, Scope, Tag, TagEdit, TagSource, Term, BUILTIN_HOME, DESTINATIONS,
+    LEGACY_LIBRARIES, MAX_BULK_ITEMS, SHORTCUTS, TAG_COLORS,
 };
-use plurx_core::domain::{Item, ItemKind, ItemPresence, User, WatchState};
+use plurx_core::domain::{Item, ItemKind, ItemPresence, Library, User, WatchState};
+use plurx_core::sharing::SourceId;
 use plurx_core::store::keys;
 use plurxd_catalog_http::curation::{
     split_tag_query, ForceQuery, GridTagFilter, ItemIdsResponse, ItemTagsBody, MembersBody,
     MergeBody, PageQuery, ReviewBody, TagPatch,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::dto::ItemDto;
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser, ReadAfter};
+use super::shared_library;
 use crate::state::AppState;
 
 const PAGE_MAX: i64 = 200;
@@ -1193,20 +1197,123 @@ async fn household_default(state: &AppState) -> Result<Option<HomeLayout>, ApiEr
         .and_then(|raw| serde_json::from_str(&raw).ok()))
 }
 
-async fn resolved_layout(
+/// A library shared with the caller, as this server knows it: no name, which
+/// only its Source holds.
+struct SharedLibrary {
+    library: LibraryRef,
+    import: Uuid,
+    id: SourceId,
+    source_name: String,
+}
+
+/// The libraries a layout may place for one viewer.
+struct HomeLibraries {
+    local: Vec<Library>,
+    shared: Vec<SharedLibrary>,
+}
+
+async fn shared_libraries(state: &AppState, user: &User) -> Result<Vec<SharedLibrary>, ApiError> {
+    let assigned = shared_library::assigned_libraries(state, user.id).await?;
+    Ok(assigned
+        .into_iter()
+        .flat_map(|(import, libraries)| {
+            libraries.into_iter().map(move |id| SharedLibrary {
+                library: LibraryRef::Shared {
+                    import: import.id,
+                    library: id.clone(),
+                },
+                import: import.id,
+                id,
+                source_name: import.source_name.clone(),
+            })
+        })
+        .collect())
+}
+
+/// Which shared libraries a resolve needs to know about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedScope {
+    /// Every one the caller is assigned: an editor lists them all.
+    All,
+    /// Only if the stored layout names one. Home draws nothing for a share
+    /// the layout never placed, so a viewer who placed none costs no read.
+    Placed,
+}
+
+fn names_shared(layout: &HomeLayout) -> bool {
+    let shared = |key: &str| matches!(LibraryRef::parse(key), Some(LibraryRef::Shared { .. }));
+    layout.entries.iter().any(|e| shared(&e.key)) || layout.shortcuts.iter().any(|k| shared(k))
+}
+
+/// The layout in force for `user` before it is resolved, and whose it is.
+async fn stored_layout(
     state: &AppState,
     user: &User,
-    rows: &[SavedRow],
 ) -> Result<(HomeLayout, LayoutSource), ApiError> {
-    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let (stored, source) = match state.store.home_layout(user.id).await? {
+    Ok(match state.store.home_layout(user.id).await? {
         Some(layout) => (layout, LayoutSource::User),
         None => match household_default(state).await? {
             Some(layout) => (layout, LayoutSource::Household),
             None => (HomeLayout::default(), LayoutSource::Builtin),
         },
+    })
+}
+
+async fn home_libraries(
+    state: &AppState,
+    user: &User,
+    stored: &HomeLayout,
+    shared: SharedScope,
+) -> Result<HomeLibraries, ApiError> {
+    let local = state.catalogue.list_libraries().await?;
+    let shared = if shared == SharedScope::All || names_shared(stored) {
+        shared_libraries(state, user).await?
+    } else {
+        Vec::new()
     };
-    Ok((stored.resolve(&ids), source))
+    Ok(HomeLibraries { local, shared })
+}
+
+/// The ids a [`HomeScope`] borrows: the caller's rows, local libraries and
+/// shared libraries.
+struct ScopeIds {
+    rows: Vec<i64>,
+    local: Vec<i64>,
+    shared: Vec<LibraryRef>,
+}
+
+impl ScopeIds {
+    fn new(rows: &[SavedRow], libraries: &HomeLibraries) -> Self {
+        Self {
+            rows: rows.iter().map(|r| r.id).collect(),
+            local: libraries.local.iter().map(|l| l.id).collect(),
+            shared: libraries
+                .shared
+                .iter()
+                .map(|s| s.library.clone())
+                .collect(),
+        }
+    }
+
+    fn scope(&self) -> HomeScope<'_> {
+        HomeScope {
+            rows: &self.rows,
+            local: &self.local,
+            shared: &self.shared,
+        }
+    }
+}
+
+async fn resolved_layout(
+    state: &AppState,
+    user: &User,
+    rows: &[SavedRow],
+    shared: SharedScope,
+) -> Result<(HomeLayout, LayoutSource, HomeLibraries), ApiError> {
+    let (stored, source) = stored_layout(state, user).await?;
+    let libraries = home_libraries(state, user, &stored, shared).await?;
+    let resolved = stored.resolve(ScopeIds::new(rows, &libraries).scope());
+    Ok((resolved, source, libraries))
 }
 
 /// A tag a row's rule needs that no title carries yet.
@@ -1285,9 +1392,58 @@ async fn layout_row(
     })
 }
 
+/// A library as Customize Home lists it. A shared one has no name or kind:
+/// this server does not hold them, and the client reads them from the Source
+/// as it does to browse it.
+#[derive(Serialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum LayoutLibrary {
+    Local {
+        key: String,
+        library_id: i64,
+        name: String,
+        kind: String,
+        place: Place,
+    },
+    Shared {
+        key: String,
+        import_id: Uuid,
+        library_id: SourceId,
+        source_name: String,
+        place: Place,
+    },
+}
+
+fn layout_libraries(layout: &HomeLayout, libraries: HomeLibraries) -> Vec<LayoutLibrary> {
+    let local = libraries.local.into_iter().map(|library| {
+        let placed = LibraryRef::Local(library.id);
+        LayoutLibrary::Local {
+            key: placed.key(),
+            library_id: library.id,
+            kind: library.kind.as_str().to_owned(),
+            name: library.name,
+            place: layout.place(&placed),
+        }
+    });
+    let shared = libraries
+        .shared
+        .into_iter()
+        .map(|shared| LayoutLibrary::Shared {
+            key: shared.library.key(),
+            place: layout.place(&shared.library),
+            import_id: shared.import,
+            library_id: shared.id,
+            source_name: shared.source_name,
+        });
+    local.chain(shared).collect()
+}
+
 #[derive(Serialize)]
 pub struct LayoutResponse {
     pub entries: Vec<HomeEntry>,
+    pub shortcuts: Vec<String>,
+    pub libraries: Vec<LayoutLibrary>,
+    pub destinations: [&'static str; 3],
     pub source: LayoutSource,
     pub rows: Vec<LayoutRowDto>,
     pub can_manage_household: bool,
@@ -1295,22 +1451,27 @@ pub struct LayoutResponse {
 }
 
 /// GET /api/v1/home/layout — the caller's resolved order, hidden entries
-/// included, with the rows it can name (for the Customize Home panel).
+/// included, with the rows and libraries it can place (for Customize Home).
 pub async fn home_layout(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<LayoutResponse>, ApiError> {
     let curate = can_curate(&state, &user).await?;
     let rows = state.store.visible_rows(user.id).await?;
-    let (layout, source) = resolved_layout(&state, &user, &rows).await?;
+    let (layout, source, libraries) =
+        resolved_layout(&state, &user, &rows, SharedScope::All).await?;
     let tags = state.store.visible_tags(user.id).await?;
     let rows = try_join_all(
         rows.into_iter()
             .map(|r| layout_row(&state, &user, r, &tags, curate)),
     )
     .await?;
+    let libraries = layout_libraries(&layout, libraries);
     Ok(Json(LayoutResponse {
         entries: layout.entries,
+        shortcuts: layout.shortcuts,
+        libraries,
+        destinations: DESTINATIONS,
         source,
         rows,
         can_manage_household: curate,
@@ -1321,6 +1482,9 @@ pub async fn home_layout(
 #[derive(Deserialize)]
 pub struct LayoutBody {
     pub entries: Vec<HomeEntry>,
+    /// Omitted by a client that predates shortcuts, which must not erase
+    /// them: the shortcuts in force are kept.
+    pub shortcuts: Option<Vec<String>>,
 }
 
 async fn validated(
@@ -1329,28 +1493,60 @@ async fn validated(
     body: LayoutBody,
     household: bool,
 ) -> Result<HomeLayout, ApiError> {
+    let shortcuts = match body.shortcuts {
+        Some(shortcuts) => shortcuts,
+        None if household => household_default(state)
+            .await?
+            .map(|layout| layout.shortcuts)
+            .unwrap_or_default(),
+        None => stored_layout(state, user).await?.0.shortcuts,
+    };
     let layout = HomeLayout {
         entries: body.entries,
+        shortcuts,
     };
     layout.validate().map_err(bad)?;
     let rows = state.store.visible_rows(user.id).await?;
-    for entry in &layout.entries {
-        if let Some(id) = parse_row_key(&entry.key) {
-            let row = rows
+    let libraries = home_libraries(state, user, &layout, SharedScope::Placed).await?;
+    let ids = ScopeIds::new(&rows, &libraries);
+    let scope = ids.scope();
+    let entries = layout
+        .entries
+        .iter()
+        .map(|e| e.key.as_str())
+        .filter(|key| *key != LEGACY_LIBRARIES);
+    if let Some(key) = entries
+        .clone()
+        .find(|key| !scope.has_entry(key))
+        .or_else(|| {
+            layout
+                .shortcuts
                 .iter()
-                .find(|r| r.id == id)
-                .ok_or_else(|| bad(format!("Unknown row {id}.")))?;
-            if household && row.owner_user_id.is_some() {
-                return Err(bad(
-                    "The household default can only place household rows.".into()
-                ));
-            }
+                .map(String::as_str)
+                .find(|key| !scope.has_shortcut(key))
+        })
+    {
+        return Err(bad(format!("Unknown Home entry {key}.")));
+    }
+    if household {
+        let private = entries
+            .chain(layout.shortcuts.iter().map(String::as_str))
+            .filter_map(parse_row_key)
+            .any(|id| {
+                rows.iter()
+                    .any(|r| r.id == id && r.owner_user_id.is_some())
+            });
+        if private {
+            return Err(bad(
+                "The household default can only place household rows.".into()
+            ));
         }
     }
     Ok(layout)
 }
 
-/// PUT /api/v1/home/layout — save the caller's order and hidden rows.
+/// PUT /api/v1/home/layout — save the caller's order, hidden rows, library
+/// places and shortcuts.
 pub async fn put_home_layout(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -1401,13 +1597,77 @@ pub async fn reset_default_layout(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A library's id on the wire: a number for one of this server's, the
+/// Source's decimal string for a shared one.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum LibraryId {
+    Local(i64),
+    Shared(SourceId),
+}
+
+/// One thing Home places: a row in `layout`, or a tile in `shortcuts`.
 #[derive(Serialize)]
 pub struct HomeRowEntry {
     pub key: String,
     /// `builtin` rows are drawn by the client from the endpoints it already
-    /// calls; `row` entries carry their titles in `rows`.
+    /// calls; `row` entries carry their titles in `rows`; `library` and
+    /// `shared_library` are drawn from the previews and the shared catalogue;
+    /// `shortcuts` is the tiles in `shortcuts`; `destination` is a tile only.
     pub kind: &'static str,
+    /// Null except for a `row`, as it always was in `layout`.
     pub row_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<LibraryId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    /// A tile's label where this server knows it: a local library's name or
+    /// a row's title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_kind: Option<String>,
+}
+
+impl HomeRowEntry {
+    fn new(key: String, kind: &'static str) -> Self {
+        Self {
+            key,
+            kind,
+            row_id: None,
+            library_id: None,
+            import_id: None,
+            source_name: None,
+            title: None,
+            library_kind: None,
+        }
+    }
+
+    /// The entry for a library key the viewer has, or `None`.
+    fn library(key: &str, libraries: &HomeLibraries) -> Option<Self> {
+        match LibraryRef::parse(key)? {
+            LibraryRef::Local(id) => {
+                let library = libraries.local.iter().find(|l| l.id == id)?;
+                Some(Self {
+                    library_id: Some(LibraryId::Local(id)),
+                    title: Some(library.name.clone()),
+                    library_kind: Some(library.kind.as_str().to_owned()),
+                    ..Self::new(key.to_owned(), "library")
+                })
+            }
+            shared => {
+                let library = libraries.shared.iter().find(|s| s.library == shared)?;
+                Some(Self {
+                    library_id: Some(LibraryId::Shared(library.id.clone())),
+                    import_id: Some(library.import),
+                    source_name: Some(library.source_name.clone()),
+                    ..Self::new(key.to_owned(), "shared_library")
+                })
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1421,20 +1681,23 @@ pub struct HomeRowBody {
 pub struct HomeRowsResponse {
     /// Visible entries only, in order.
     pub layout: Vec<HomeRowEntry>,
+    /// The Shortcuts row's tiles, in order.
+    pub shortcuts: Vec<HomeRowEntry>,
     pub rows: BTreeMap<String, HomeRowBody>,
 }
 
-/// GET /api/v1/home/rows — what Home draws: the ordered visible entries and
-/// each custom row's first page. Built-in rows keep coming from `/hubs`,
-/// `/home/previews` and `/coming-soon`, so their read budgets are unchanged;
-/// an empty custom row is left out rather than drawn blank.
+/// GET /api/v1/home/rows — what Home draws: the ordered visible entries, the
+/// Shortcuts row's tiles and each custom row's first page. Built-in and
+/// library rows keep coming from `/hubs`, `/home/previews`, `/coming-soon`
+/// and the shared catalogue, so their read budgets are unchanged; an empty
+/// custom row is left out rather than drawn blank.
 pub async fn home_rows(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
     read_after: ReadAfter,
 ) -> Result<Json<HomeRowsResponse>, ApiError> {
     let rows = state.store.visible_rows(user.id).await?;
-    let (layout, _) = resolved_layout(&state, &user, &rows).await?;
+    let (layout, _, libraries) = resolved_layout(&state, &user, &rows, SharedScope::Placed).await?;
     let wanted: Vec<&SavedRow> = layout
         .entries
         .iter()
@@ -1474,26 +1737,58 @@ pub async fn home_rows(
             );
         }
     }
-    let entries = layout
+    let shortcuts: Vec<HomeRowEntry> = layout
+        .shortcuts
+        .iter()
+        .filter_map(|key| {
+            if DESTINATIONS.contains(&key.as_str()) {
+                return Some(HomeRowEntry::new(key.clone(), "destination"));
+            }
+            match parse_row_key(key) {
+                Some(id) => rows.iter().find(|r| r.id == id).map(|row| HomeRowEntry {
+                    row_id: Some(id),
+                    title: Some(row.title.clone()),
+                    ..HomeRowEntry::new(key.clone(), "row")
+                }),
+                None => HomeRowEntry::library(key, &libraries),
+            }
+        })
+        .collect();
+    let mut entries: Vec<HomeRowEntry> = layout
         .entries
         .into_iter()
         .filter(|e| !e.hidden)
         .filter_map(|e| match parse_row_key(&e.key) {
             Some(id) if bodies.contains_key(&id.to_string()) => Some(HomeRowEntry {
-                key: e.key,
-                kind: "row",
                 row_id: Some(id),
+                ..HomeRowEntry::new(e.key, "row")
             }),
             Some(_) => None,
-            None => Some(HomeRowEntry {
-                key: e.key,
-                kind: "builtin",
-                row_id: None,
+            None if e.key == SHORTCUTS => {
+                (!shortcuts.is_empty()).then(|| HomeRowEntry::new(e.key, "shortcuts"))
+            }
+            None if BUILTIN_HOME.contains(&e.key.as_str()) => {
+                Some(HomeRowEntry::new(e.key, "builtin"))
+            }
+            // A row carries no label: the client titles it from what it draws.
+            None => HomeRowEntry::library(&e.key, &libraries).map(|entry| HomeRowEntry {
+                title: None,
+                library_kind: None,
+                ..entry
             }),
         })
         .collect();
+    // An app build that predates per-library rows draws every library where
+    // it finds `libraries`; a current client ignores the key.
+    if let Some(first) = entries.iter().position(|e| e.kind == "library") {
+        entries.insert(
+            first,
+            HomeRowEntry::new(LEGACY_LIBRARIES.to_owned(), "builtin"),
+        );
+    }
     Ok(Json(HomeRowsResponse {
         layout: entries,
+        shortcuts,
         rows: bodies,
     }))
 }

@@ -7,6 +7,9 @@
 //! rewrites, so it lives in its own tables keyed by item id and is only ever
 //! written by a person (or by a person accepting a suggestion).
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::sharing::SourceId;
 
 /// A right an admin can grant a non-admin. Admins hold every grant implicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -393,14 +396,23 @@ pub fn clean_row_title(title: &str) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Home layout
+// Home layout (docs/features/HOME-LIBRARY-PLACEMENT.md)
 // ---------------------------------------------------------------------------
 
-/// The built-in Home rows, in today's order. A layout nobody stored resolves
-/// to exactly this, so Home does not change for anyone until they change it.
-/// `binging` is the binge plans rail (`GET /api/v1/binge`); a client draws
-/// nothing for it while the person has no plan or invitation.
+/// The Shortcuts row: one row of tiles, drawn only while it holds something.
+pub const SHORTCUTS: &str = "shortcuts";
+
+/// The entry that once stood for every library at once. Still accepted from a
+/// client that predates per-library placement, and expanded by
+/// [`HomeLayout::resolve`]; a resolved layout never carries it.
+pub const LEGACY_LIBRARIES: &str = "libraries";
+
+/// The built-in Home rows, in the standard order. Libraries follow them (see
+/// [`HomeLayout::resolve`]). `binging` is the binge plans rail
+/// (`GET /api/v1/binge`); a client draws nothing for it while the person has
+/// no plan or invitation.
 pub const BUILTIN_HOME: [&str; 8] = [
+    SHORTCUTS,
     "continue_watching",
     "next_up",
     "binging",
@@ -408,12 +420,18 @@ pub const BUILTIN_HOME: [&str; 8] = [
     "favorites",
     "recently_added",
     "coming_soon",
-    "libraries",
 ];
+
+/// Places of the app a shortcut may open besides a library or a row.
+pub const DESTINATIONS: [&str; 3] = ["dest:live_tv", "dest:recordings", "dest:channels"];
+
+pub const MAX_HOME_ENTRIES: usize = 200;
+pub const MAX_SHORTCUTS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeEntry {
-    /// A built-in name from [`BUILTIN_HOME`], or `row:<id>`.
+    /// A built-in name from [`BUILTIN_HOME`], `row:<id>`, or a library key
+    /// ([`LibraryRef::key`]).
     pub key: String,
     #[serde(default)]
     pub hidden: bool,
@@ -422,6 +440,10 @@ pub struct HomeEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HomeLayout {
     pub entries: Vec<HomeEntry>,
+    /// The Shortcuts row's tiles, in order: library keys, `row:<id>` and
+    /// [`DESTINATIONS`]. Absent in a layout stored before shortcuts existed.
+    #[serde(default)]
+    pub shortcuts: Vec<String>,
 }
 
 pub fn row_key(id: i64) -> String {
@@ -432,64 +454,198 @@ pub fn parse_row_key(key: &str) -> Option<i64> {
     key.strip_prefix("row:")?.parse().ok()
 }
 
-impl HomeLayout {
-    pub fn builtin() -> Self {
-        Self {
-            entries: BUILTIN_HOME
-                .iter()
-                .map(|key| HomeEntry {
-                    key: (*key).to_owned(),
-                    hidden: false,
-                })
-                .collect(),
+/// A library a viewer can place on Home: one of this server's, or one shared
+/// with them (the import's id and the Source's own library id).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LibraryRef {
+    Local(i64),
+    Shared { import: Uuid, library: SourceId },
+}
+
+impl LibraryRef {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Local(id) => format!("library:{id}"),
+            Self::Shared { import, library } => format!("shared:{import}:{}", library.as_str()),
         }
     }
 
+    /// The canonical spelling only, so one library has one key.
+    pub fn parse(key: &str) -> Option<Self> {
+        let parsed = if let Some(id) = key.strip_prefix("library:") {
+            Self::Local(id.parse().ok()?)
+        } else {
+            let (import, library) = key.strip_prefix("shared:")?.split_once(':')?;
+            Self::Shared {
+                import: import.parse().ok()?,
+                library: SourceId::parse(library).ok()?,
+            }
+        };
+        (parsed.key() == key).then_some(parsed)
+    }
+}
+
+/// Where a library stands on someone's Home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    /// Reached from Libraries only.
+    Off,
+    /// A tile in the Shortcuts row.
+    Shortcut,
+    /// Its own poster row.
+    Row,
+}
+
+/// What a viewer has that a layout may name. Order is the order unmentioned
+/// things are appended in.
+#[derive(Debug, Clone, Copy)]
+pub struct HomeScope<'a> {
+    pub rows: &'a [i64],
+    pub local: &'a [i64],
+    pub shared: &'a [LibraryRef],
+}
+
+impl HomeScope<'_> {
+    fn has_library(&self, library: &LibraryRef) -> bool {
+        match library {
+            LibraryRef::Local(id) => self.local.contains(id),
+            shared => self.shared.contains(shared),
+        }
+    }
+
+    fn has_row_or_library(&self, key: &str) -> bool {
+        parse_row_key(key).is_some_and(|id| self.rows.contains(&id))
+            || LibraryRef::parse(key).is_some_and(|l| self.has_library(&l))
+    }
+
+    /// Whether `key` may stand in `entries` for this viewer.
+    pub fn has_entry(&self, key: &str) -> bool {
+        BUILTIN_HOME.contains(&key) || self.has_row_or_library(key)
+    }
+
+    /// Whether `key` may be a shortcut for this viewer.
+    pub fn has_shortcut(&self, key: &str) -> bool {
+        DESTINATIONS.contains(&key) || self.has_row_or_library(key)
+    }
+}
+
+impl HomeLayout {
     /// Structural validation of a layout someone is saving: known keys only,
-    /// each once, bounded.
+    /// each once, bounded, and no library in two places. Whether the caller
+    /// has the rows and libraries it names is the caller's to check.
     pub fn validate(&self) -> Result<(), String> {
-        if self.entries.len() > 200 {
+        if self.entries.len() > MAX_HOME_ENTRIES {
             return Err("Too many Home entries.".into());
+        }
+        if self.shortcuts.len() > MAX_SHORTCUTS {
+            return Err("Too many shortcuts.".into());
         }
         let mut seen = std::collections::BTreeSet::new();
         for entry in &self.entries {
-            let known =
-                BUILTIN_HOME.contains(&entry.key.as_str()) || parse_row_key(&entry.key).is_some();
+            let key = entry.key.as_str();
+            let known = BUILTIN_HOME.contains(&key)
+                || key == LEGACY_LIBRARIES
+                || parse_row_key(key).is_some()
+                || LibraryRef::parse(key).is_some();
             if !known {
-                return Err(format!("Unknown Home entry {}.", entry.key));
+                return Err(format!("Unknown Home entry {key}."));
             }
-            if !seen.insert(entry.key.clone()) {
-                return Err(format!("{} appears twice.", entry.key));
+            if !seen.insert(key) {
+                return Err(format!("{key} appears twice."));
+            }
+        }
+        let mut tiles = std::collections::BTreeSet::new();
+        for key in self.shortcuts.iter().map(String::as_str) {
+            let library = LibraryRef::parse(key).is_some();
+            if !(library || DESTINATIONS.contains(&key) || parse_row_key(key).is_some()) {
+                return Err(format!("{key} cannot be a shortcut."));
+            }
+            if !tiles.insert(key) {
+                return Err(format!("{key} is a shortcut twice."));
+            }
+            if library && self.entries.iter().any(|e| e.key == key && !e.hidden) {
+                return Err(format!("{key} is both a row and a shortcut."));
             }
         }
         Ok(())
     }
 
-    /// What a person actually sees: the stored order with entries that no
-    /// longer exist dropped, then every built-in and every visible row the
-    /// layout never mentioned appended — so a household row published after
-    /// someone arranged their Home still reaches them, and a built-in added
-    /// in a later release is not invisible to everyone with a saved layout.
-    pub fn resolve(&self, visible_rows: &[i64]) -> HomeLayout {
-        let mut out = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for entry in &self.entries {
-            let live = BUILTIN_HOME.contains(&entry.key.as_str())
-                || parse_row_key(&entry.key).is_some_and(|id| visible_rows.contains(&id));
-            if live && seen.insert(entry.key.clone()) {
-                out.push(entry.clone());
-            }
-        }
-        for key in BUILTIN_HOME
+    /// What a person actually has: the stored order with what no longer
+    /// exists dropped and what the layout never mentioned added, so a
+    /// resolved layout names every built-in, every visible row and every
+    /// library in `scope` exactly once.
+    ///
+    /// - The legacy `libraries` entry becomes one entry per local library
+    ///   where it stood, hidden exactly when it was. A layout nobody stored
+    ///   has it after the built-ins, as the standard Home always did.
+    /// - A missing Shortcuts row goes first; it draws nothing while empty.
+    /// - A missing built-in, local library or row is appended visible: a
+    ///   library or household row added after someone arranged their Home
+    ///   still reaches them.
+    /// - A missing shared library is appended hidden. Nobody's Home showed
+    ///   one before they chose to.
+    /// - A library that is a shortcut is hidden as a row.
+    pub fn resolve(&self, scope: HomeScope<'_>) -> HomeLayout {
+        let mut tiles = std::collections::BTreeSet::new();
+        let shortcuts: Vec<String> = self
+            .shortcuts
             .iter()
-            .map(|k| (*k).to_owned())
-            .chain(visible_rows.iter().map(|id| row_key(*id)))
-        {
+            .filter(|key| scope.has_shortcut(key) && tiles.insert(key.as_str()))
+            .cloned()
+            .collect();
+        let named = |key: &str| self.entries.iter().any(|e| e.key == key);
+        let local_keys = || scope.local.iter().map(|id| LibraryRef::Local(*id).key());
+
+        let mut out: Vec<HomeEntry> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut push = |key: String, hidden: bool| {
             if seen.insert(key.clone()) {
-                out.push(HomeEntry { key, hidden: false });
+                let tile = LibraryRef::parse(&key).is_some() && tiles.contains(key.as_str());
+                let hidden = hidden || tile;
+                out.push(HomeEntry { key, hidden });
+            }
+        };
+        if !named(SHORTCUTS) {
+            push(SHORTCUTS.to_owned(), false);
+        }
+        for entry in &self.entries {
+            if entry.key == LEGACY_LIBRARIES {
+                for key in local_keys().filter(|key| !named(key)) {
+                    push(key, entry.hidden);
+                }
+            } else if scope.has_entry(&entry.key) {
+                push(entry.key.clone(), entry.hidden);
             }
         }
-        HomeLayout { entries: out }
+        for key in BUILTIN_HOME {
+            push(key.to_owned(), false);
+        }
+        for key in local_keys() {
+            push(key, false);
+        }
+        for id in scope.rows {
+            push(row_key(*id), false);
+        }
+        for library in scope.shared {
+            push(library.key(), true);
+        }
+        HomeLayout {
+            entries: out,
+            shortcuts,
+        }
+    }
+
+    /// Where a library stands in a resolved layout.
+    pub fn place(&self, library: &LibraryRef) -> Place {
+        let key = library.key();
+        if self.shortcuts.contains(&key) {
+            Place::Shortcut
+        } else if self.entries.iter().any(|e| e.key == key && !e.hidden) {
+            Place::Row
+        } else {
+            Place::Off
+        }
     }
 }
 
@@ -504,43 +660,229 @@ mod tests {
         assert_ne!(tag_key("gay themed"), tag_key("gay-themed"));
     }
 
+    fn entry(key: &str, hidden: bool) -> HomeEntry {
+        HomeEntry {
+            key: key.into(),
+            hidden,
+        }
+    }
+
+    fn shared(library: &str) -> LibraryRef {
+        LibraryRef::Shared {
+            import: Uuid::from_u128(7),
+            library: SourceId::parse(library).expect("id"),
+        }
+    }
+
+    fn keys(layout: &HomeLayout) -> Vec<&str> {
+        layout.entries.iter().map(|e| e.key.as_str()).collect()
+    }
+
     #[test]
-    fn an_unstored_layout_is_todays_home_and_rows_are_appended() {
-        let layout = HomeLayout::default().resolve(&[7]);
-        let keys: Vec<_> = layout.entries.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(&keys[..8], &BUILTIN_HOME[..]);
-        assert_eq!(keys[8], "row:7");
+    fn an_unstored_layout_is_the_standard_home_with_a_row_per_local_library() {
+        let lakehouse = [shared("9")];
+        let scope = HomeScope {
+            rows: &[7],
+            local: &[1, 4],
+            shared: &lakehouse,
+        };
+        let layout = HomeLayout::default().resolve(scope);
+        let mut expected: Vec<String> = BUILTIN_HOME.iter().map(|k| (*k).to_owned()).collect();
+        expected.extend(["library:1".into(), "library:4".into(), "row:7".into()]);
+        expected.push(lakehouse[0].key());
+        assert_eq!(keys(&layout), expected);
+        assert_eq!(layout.place(&LibraryRef::Local(1)), Place::Row);
+        assert_eq!(
+            layout.place(&lakehouse[0]),
+            Place::Off,
+            "a shared library is on nobody's Home until they put it there"
+        );
+        assert!(layout.shortcuts.is_empty());
     }
 
     #[test]
     fn resolve_keeps_order_drops_dead_rows_and_appends_missing_builtins() {
         let stored = HomeLayout {
             entries: vec![
-                HomeEntry {
-                    key: "row:3".into(),
-                    hidden: false,
-                },
-                HomeEntry {
-                    key: "recently_added".into(),
-                    hidden: true,
-                },
-                HomeEntry {
-                    key: "row:9".into(),
-                    hidden: false,
-                },
+                entry("row:3", false),
+                entry("recently_added", true),
+                entry("row:9", false),
             ],
+            shortcuts: Vec::new(),
         };
-        let resolved = stored.resolve(&[3, 4]);
-        let keys: Vec<_> = resolved.entries.iter().map(|e| e.key.as_str()).collect();
-        assert_eq!(keys[0], "row:3");
-        assert_eq!(keys[1], "recently_added");
-        assert!(resolved.entries[1].hidden);
+        let resolved = stored.resolve(HomeScope {
+            rows: &[3, 4],
+            local: &[],
+            shared: &[],
+        });
+        let keys = keys(&resolved);
+        assert_eq!(
+            &keys[..3],
+            ["shortcuts", "row:3", "recently_added"],
+            "a layout stored before shortcuts gets the row first"
+        );
+        assert!(resolved.entries[2].hidden);
         assert!(
             !keys.contains(&"row:9"),
             "a row the viewer cannot see is dropped"
         );
         assert!(keys.contains(&"row:4"), "a newly visible row is appended");
         assert!(keys.contains(&"continue_watching"));
+    }
+
+    #[test]
+    fn a_stored_libraries_entry_becomes_each_local_library_where_it_stood() {
+        let scope = HomeScope {
+            rows: &[],
+            local: &[1, 4],
+            shared: &[],
+        };
+        let shown = HomeLayout {
+            entries: vec![
+                entry("libraries", false),
+                entry("continue_watching", false),
+            ],
+            shortcuts: Vec::new(),
+        }
+        .resolve(scope);
+        assert_eq!(
+            &keys(&shown)[..4],
+            ["shortcuts", "library:1", "library:4", "continue_watching"]
+        );
+        assert_eq!(shown.place(&LibraryRef::Local(4)), Place::Row);
+        assert!(!keys(&shown).contains(&"libraries"));
+
+        let hidden = HomeLayout {
+            entries: vec![entry("libraries", true)],
+            shortcuts: Vec::new(),
+        }
+        .resolve(scope);
+        assert_eq!(
+            hidden.place(&LibraryRef::Local(1)),
+            Place::Off,
+            "someone who hid Library previews keeps a Home without libraries"
+        );
+
+        // A library the layout already placed keeps that place.
+        let mixed = HomeLayout {
+            entries: vec![entry("library:4", true), entry("libraries", false)],
+            shortcuts: Vec::new(),
+        }
+        .resolve(scope);
+        assert_eq!(mixed.place(&LibraryRef::Local(4)), Place::Off);
+        assert_eq!(mixed.place(&LibraryRef::Local(1)), Place::Row);
+    }
+
+    #[test]
+    fn a_library_added_later_is_a_row_and_a_share_added_later_is_off() {
+        let lakehouse = [shared("9")];
+        let resolved = HomeLayout {
+            entries: vec![entry("library:1", true)],
+            shortcuts: Vec::new(),
+        }
+        .resolve(HomeScope {
+            rows: &[],
+            local: &[1, 2],
+            shared: &lakehouse,
+        });
+        assert_eq!(resolved.place(&LibraryRef::Local(1)), Place::Off);
+        assert_eq!(resolved.place(&LibraryRef::Local(2)), Place::Row);
+        assert_eq!(resolved.place(&lakehouse[0]), Place::Off);
+        assert!(keys(&resolved).contains(&lakehouse[0].key().as_str()));
+    }
+
+    #[test]
+    fn shortcuts_keep_order_drop_what_is_gone_and_hide_the_library_row() {
+        let lakehouse = [shared("9")];
+        let gone = shared("10").key();
+        let resolved = HomeLayout {
+            entries: vec![entry("library:4", false)],
+            shortcuts: vec![
+                lakehouse[0].key(),
+                "dest:live_tv".into(),
+                "library:4".into(),
+                gone,
+                "row:5".into(),
+                "row:6".into(),
+            ],
+        }
+        .resolve(HomeScope {
+            rows: &[5],
+            local: &[4],
+            shared: &lakehouse,
+        });
+        assert_eq!(
+            resolved.shortcuts,
+            [
+                lakehouse[0].key(),
+                "dest:live_tv".into(),
+                "library:4".into(),
+                "row:5".into()
+            ]
+        );
+        assert_eq!(resolved.place(&LibraryRef::Local(4)), Place::Shortcut);
+        assert_eq!(resolved.place(&lakehouse[0]), Place::Shortcut);
+        assert!(
+            resolved
+                .entries
+                .iter()
+                .any(|e| e.key == "library:4" && e.hidden),
+            "a library that is a shortcut is not also a row"
+        );
+        assert!(
+            resolved.entries.iter().any(|e| e.key == "row:5" && !e.hidden),
+            "a row may be on Home and a shortcut at once"
+        );
+    }
+
+    #[test]
+    fn validate_refuses_what_no_editor_sends() {
+        let layout = |entries: Vec<HomeEntry>, shortcuts: &[&str]| HomeLayout {
+            entries,
+            shortcuts: shortcuts.iter().map(|k| (*k).to_owned()).collect(),
+        };
+        let share = shared("9").key();
+        assert!(layout(
+            vec![
+                entry("libraries", false),
+                entry("library:1", true),
+                entry(&share, false)
+            ],
+            &["library:1", "dest:recordings", "row:2"]
+        )
+        .validate()
+        .is_ok());
+        for (entries, shortcuts) in [
+            (vec![entry("dest:live_tv", false)], vec![]),
+            (vec![entry("library:01", false)], vec![]),
+            (vec![entry("shared:nope:9", false)], vec![]),
+            (
+                vec![entry("library:1", false), entry("library:1", true)],
+                vec![],
+            ),
+            (vec![], vec!["shortcuts"]),
+            (vec![], vec!["continue_watching"]),
+            (vec![], vec!["dest:search"]),
+            (vec![], vec!["row:2", "row:2"]),
+            (vec![entry("library:1", false)], vec!["library:1"]),
+        ] {
+            assert!(
+                layout(entries.clone(), &shortcuts).validate().is_err(),
+                "{entries:?} {shortcuts:?}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_SHORTCUTS).map(|i| row_key(i as i64)).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(layout(vec![], &many).validate().is_err());
+    }
+
+    #[test]
+    fn a_layout_stored_before_shortcuts_still_reads() {
+        let stored: HomeLayout =
+            serde_json::from_str(r#"{"entries":[{"key":"libraries","hidden":true}]}"#)
+                .expect("parse");
+        assert!(stored.shortcuts.is_empty());
+        assert!(stored.validate().is_ok());
     }
 
     #[test]

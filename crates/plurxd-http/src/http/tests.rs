@@ -29204,6 +29204,136 @@ async fn curation_permissions_follow_scope_and_the_manage_tags_grant() {
 /// §4: the grid filter, `tag:` search, saved rows, Home rows, and a delete
 /// that is refused while a row uses the tag.
 #[tokio::test]
+async fn home_places_each_library_as_a_row_a_shortcut_or_nothing() {
+    let state = test_state_without_router();
+    let app = router(state.clone());
+    let seed = seed_content(&state).await;
+    let admin = setup_admin(&app).await;
+    let library = format!("library:{}", seed.lib);
+    let layout_keys = |home: &Value| -> Vec<String> {
+        home["layout"]
+            .as_array()
+            .expect("layout")
+            .iter()
+            .map(|e| e["key"].as_str().expect("key").to_owned())
+            .collect()
+    };
+
+    // Standard Home: the library is a row, and an app that predates
+    // per-library rows still finds `libraries` where the first one stands.
+    let (status, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    let keys = layout_keys(&home);
+    let at = keys.iter().position(|k| *k == library).expect("library row");
+    assert_eq!(keys[at - 1], "libraries", "{home}");
+    assert_eq!(home["layout"][at]["kind"], "library", "{home}");
+    assert_eq!(home["layout"][at]["library_id"], seed.lib, "{home}");
+    assert!(!keys.contains(&"shortcuts".to_owned()), "an empty row: {home}");
+    assert_eq!(home["shortcuts"], json!([]), "{home}");
+
+    // A shortcut: the library leaves the rows and becomes a tile, beside a
+    // destination.
+    let (status, body) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "shortcuts"}, {"key": library, "hidden": true}], "shortcuts": [library, "dest:live_tv"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    let keys = layout_keys(&home);
+    assert_eq!(keys[0], "shortcuts", "{home}");
+    assert_eq!(home["layout"][0]["kind"], "shortcuts", "{home}");
+    assert!(!keys.contains(&library), "{home}");
+    assert!(
+        !keys.contains(&"libraries".to_owned()),
+        "no library is a row: {home}"
+    );
+    assert_eq!(home["shortcuts"][0]["kind"], "library", "{home}");
+    assert_eq!(home["shortcuts"][0]["library_id"], seed.lib, "{home}");
+    assert!(home["shortcuts"][0]["title"].is_string(), "{home}");
+    assert_eq!(
+        home["shortcuts"][1],
+        json!({"key": "dest:live_tv", "kind": "destination", "row_id": null}),
+        "{home}"
+    );
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["source"], "user", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "shortcut", "{layout}");
+    assert_eq!(layout["shortcuts"], json!([library, "dest:live_tv"]));
+
+    // A client that predates shortcuts saves entries alone and keeps them.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": "next_up", "hidden": true}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["shortcuts"], json!([library, "dest:live_tv"]));
+    assert_eq!(layout["libraries"][0]["place"], "shortcut", "{layout}");
+
+    // Off: hidden and no tile.
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": library, "hidden": true}], "shortcuts": []}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["libraries"][0]["place"], "off", "{layout}");
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(!layout_keys(&home).contains(&library), "{home}");
+
+    // What the caller does not have, or places twice, is refused.
+    for body in [
+        json!({"entries": [{"key": "library:999999"}]}),
+        json!({"entries": [], "shortcuts": ["library:999999"]}),
+        json!({"entries": [], "shortcuts": ["row:999999"]}),
+        json!({"entries": [{"key": "shared:00000000-0000-0000-0000-000000000007:9"}]}),
+        json!({"entries": [{"key": library}], "shortcuts": [library]}),
+        json!({"entries": [{"key": "dest:live_tv"}]}),
+    ] {
+        let (status, answer) =
+            call(&app, put("/api/v1/home/layout", Some(&admin), body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} {answer}");
+    }
+
+    // The household default places libraries the same way.
+    let (status, _) = call(
+        &app,
+        delete("/api/v1/home/layout", Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/default-layout",
+            Some(&admin),
+            json!({"entries": [{"key": "libraries", "hidden": true}], "shortcuts": ["dest:recordings"]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    assert_eq!(layout["source"], "household", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "off", "{layout}");
+    assert_eq!(layout["shortcuts"], json!(["dest:recordings"]), "{layout}");
+}
+
+#[tokio::test]
 async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
     let state = test_state_without_router();
     let app = router(state.clone());
@@ -29293,9 +29423,20 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         .iter()
         .map(|e| e["key"].as_str().expect("key"))
         .collect();
+    // The standard Home: the built-ins, then a row per library.
+    let mut standard: Vec<String> = plurx_core::curation::BUILTIN_HOME
+        .iter()
+        .map(|k| (*k).to_owned())
+        .collect();
+    standard.push(format!("library:{}", seed.lib));
+    assert_eq!(keys, standard, "{layout}");
+    assert_eq!(layout["shortcuts"], json!([]), "{layout}");
+    assert_eq!(layout["libraries"][0]["key"], standard[8], "{layout}");
+    assert_eq!(layout["libraries"][0]["scope"], "local", "{layout}");
+    assert_eq!(layout["libraries"][0]["place"], "row", "{layout}");
     assert_eq!(
-        keys,
-        plurx_core::curation::BUILTIN_HOME.to_vec(),
+        layout["destinations"],
+        json!(["dest:live_tv", "dest:recordings", "dest:channels"]),
         "{layout}"
     );
 
