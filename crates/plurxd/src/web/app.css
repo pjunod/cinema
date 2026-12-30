@@ -4549,6 +4549,16 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .home-entry:last-child{border-bottom:0}
 .home-entry.hidden-entry .home-entry-name{opacity:.55}
 .home-entry-empty{display:block;font-size:.85em;color:var(--warn);margin-top:2px}
+.home-tabs,.home-places{display:inline-flex;gap:4px}
+.home-tabs button[aria-pressed=true],.home-places button[aria-pressed=true]{background:var(--accent);color:var(--btn-ink);border-color:var(--accent)}
+.home-set-all{gap:6px;flex-wrap:wrap;margin:10px 0}
+.home-part{font-size:13px;color:var(--muted);margin:14px 0 4px}
+.rowscroll[data-shelf-kind=shortcuts]{grid-auto-columns:minmax(170px,240px)}
+.shortcut-tile{display:flex;flex-direction:column;justify-content:center;gap:2px;flex:0 0 auto;min-width:170px;margin:0;padding:14px 16px;color:inherit;text-decoration:none;overflow-wrap:anywhere}
+.libraries-part{font-size:15px;margin:22px 0 10px}
+.library-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));gap:12px}
+.library-card{display:flex;flex-direction:column;gap:4px;margin:0;color:inherit;text-decoration:none;overflow-wrap:anywhere}
+.shortcut-tile:hover,.library-card:hover{border-color:var(--accent)}
 .row-group{border:1px solid var(--line);border-radius:var(--radius);padding:8px 12px;margin:10px 0}
 .tag-pick{display:inline-flex!important;align-items:center;gap:4px;margin:0!important}
 .tag-option{display:flex;width:100%;justify-content:space-between;align-items:center;margin:4px 0;text-align:left}

@@ -19,7 +19,7 @@ function marqueeSurface(){return surfaceClass();}
 // Contract §4: Home · Movies · Shows · Live TV · Search · Settings. Cinema's
 // Movies and Shows are libraries, so the first movie library and the first
 // show library take those places under their own names; destinations the
-// contract omits (Shared libraries, Recordings, Library channels) keep their
+// contract omits (Libraries, Recordings, Library channels) keep their
 // existing order between them and Search. Activity and Settings are pinned.
 function marqueeDestinations(){
   const libs=marqueeLibraries();
@@ -27,7 +27,7 @@ function marqueeDestinations(){
   const featured=[movies,shows].filter(Boolean);
   const entries=[{id:"home",label:"Home",icon:"home",href:"#/"}];
   for(const lib of featured)entries.push({id:"library:"+lib.id,label:lib.name,icon:catalogLibGlyph(lib.kind,lib.is_anime||lib.anime),href:"#/library/"+lib.id,library:true});
-  for(const [id,label,icon] of [["shared","Shared libraries","stack"],["live-tv","Live TV","tv"],["recordings","Recordings","cam"],["library-channels","Library channels","film"]]){
+  for(const [id,label,icon] of [["libraries","Libraries","stack"],["live-tv","Live TV","tv"],["recordings","Recordings","cam"],["library-channels","Library channels","film"]]){
     if(featureVisible(id))entries.push({id,label,icon,href:"#/"+id});
   }
   const others=libs.filter(l=>!featured.includes(l)).map(lib=>({id:"library:"+lib.id,label:lib.name,icon:catalogLibGlyph(lib.kind,lib.is_anime||lib.anime),href:"#/library/"+lib.id,library:true}));
@@ -42,6 +42,7 @@ function marqueeCurrent(entry){
     return route.startsWith("#/item/")&&!!NAV_ORIGIN&&NAV_ORIGIN.href===entry.href;
   }
   if(entry.id==="home")return route==="#/"||route==="#"||(route.startsWith("#/item/")&&!(NAV_ORIGIN&&/^#\/(library|category)\//.test(NAV_ORIGIN.href)));
+  if(entry.id==="libraries")return route==="#/libraries"||route.startsWith("#/shared");
   if(entry.id==="settings")return route.startsWith("#/settings")&&!route.startsWith("#/settings/remotes");
   return route==="#/"+entry.id||route.startsWith("#/"+entry.id+"/");
 }
@@ -76,7 +77,7 @@ function marqueeTabsHtml(){
 }
 function marqueeBottomHtml(){
   const home={id:"home",label:"Home",icon:"home",href:"#/"},live={id:"live-tv",label:"Live TV",icon:"tv",href:"#/live-tv"};
-  const libraryOn=/^#\/(library|category)\//.test(location.hash||"");
+  const libraryOn=/^#\/(library\/|category\/|libraries$|shared)/.test(location.hash||"");
   return `${marqueeLink(home," mq-bar-item")}<button type="button" class="mq-link mq-bar-item" data-marquee-sheet aria-controls="marquee-side" aria-expanded="false"${libraryOn?' aria-current="page"':""} onclick="marqueeToggleSheet(event)">${catalogIcon("stack")}<span class="mq-label">Libraries</span></button>${featureVisible("live-tv")?marqueeLink(live," mq-bar-item"):""}${marqueeSearchButton(" mq-bar-item")}`;
 }
 function marqueeFillNav(){
