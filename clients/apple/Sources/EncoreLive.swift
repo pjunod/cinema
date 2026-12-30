@@ -30,10 +30,58 @@ enum EncoreLiveText {
     static func minutesLeft(_ programme: LiveTvProgramme, now: Int) -> String? {
         programme.end > now ? "\(max(1, (programme.end - now + 59) / 60)) min left" : nil
     }
+    /// `7:00 PM – 8:00 PM`
+    static func times(_ start: Int, _ end: Int) -> String { "\(liveTvTime(start)) – \(liveTvTime(end))" }
     /// `Harbor One · 7:00 PM – 8:00 PM`
     static func line(_ channel: LiveTvChannel, _ programme: LiveTvProgramme?) -> String {
-        [channel.guideName, programme.map { "\(liveTvTime($0.start)) – \(liveTvTime($0.end))" }]
-            .compactMap { $0 }.joined(separator: " · ")
+        [channel.guideName, programme.map { times($0.start, $0.end) }].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// One channel in a list, whatever kind of channel it is: a station from the
+/// tuner or a channel made from the library. Each says what it knows; the rows
+/// on television, phone and tablet draw it.
+struct EncoreChannelRowModel: Equatable {
+    /// What stands in front of the title: a station's number, or the artwork of
+    /// what a library channel is showing.
+    enum Leading: Equatable {
+        case number(String)
+        case artwork(String?)
+    }
+
+    let leading: Leading
+    let channel: String
+    /// A station's own logo, where the lineup has one.
+    var logo: String? = nil
+    /// What is on, or nil with `note` saying why there is nothing to name.
+    let programme: String?
+    var times: String? = nil
+    var note: String? = nil
+    var timeLeft: String? = nil
+    var progress: Double? = nil
+    let watching: Bool
+    let favourite: Bool
+    /// Whether selecting it can lead to a picture.
+    let enabled: Bool
+    /// A broadcast that is protected, which is not the same as not ready.
+    var locked = false
+
+    var title: String { programme ?? channel }
+    /// `Harbor One · 7:00 PM – 8:00 PM`, or the reason there are no times.
+    var line: String { note ?? [channel, times].compactMap { $0 }.joined(separator: " · ") }
+}
+
+extension EncoreChannelRowModel {
+    init(live channel: LiveTvChannel, airing: LiveTvAiring, now: Int, watching: Bool, logo: String? = nil,
+         noProgramme: String = "No programme information") {
+        let programme = airing.now
+        self.init(leading: .number(channel.guideNumber), channel: channel.guideName, logo: logo,
+                  programme: channel.watchable ? programme?.title : nil,
+                  times: programme.map { EncoreLiveText.times($0.start, $0.end) },
+                  note: channel.watchable ? (programme == nil ? noProgramme : nil) : "Protected · not playable",
+                  timeLeft: programme.flatMap { EncoreLiveText.minutesLeft($0, now: now) },
+                  progress: airing.progress, watching: watching, favourite: channel.favorite,
+                  enabled: channel.watchable, locked: !channel.watchable)
     }
 }
 
@@ -59,6 +107,7 @@ enum EncoreLiveMetrics {
     static let secondary = Font.system(size: MarqueeTVMetrics.secondary, weight: .medium)
     static let rowHeight: CGFloat = 104
     static let rowGap: CGFloat = 12
+    static let rowArtwork = CGSize(width: 56, height: 84)
     static let radius: CGFloat = 12
     static let columnGap: CGFloat = 60
     /// Room for a focused row to grow and cast its shadow inside a scroll view.
@@ -198,55 +247,61 @@ struct EncoreLiveTitleStyle: ButtonStyle {
     }
 }
 
-/// One channel of On now: number, what is on, and how far through it is.
+/// One channel of On now: its number or what it is showing, what is on, and how
+/// far through it is.
 struct EncoreLiveChannelRow: View {
-    let channel: LiveTvChannel
-    let airing: LiveTvAiring
-    let watching: Bool
+    let model: EncoreChannelRowModel
     @Environment(\.liveTvRowFocused) private var focused
+
+    private var artwork: Bool { if case .artwork = model.leading { true } else { false } }
 
     var body: some View {
         let ink = focused ? MarqueeTVFocus.ink : Palette.onBg
         let quiet = focused ? MarqueeTVFocus.ink.opacity(0.72) : Palette.muted
         HStack(spacing: 20) {
-            Text(channel.guideNumber)
-                .font(.system(size: MarqueeTVMetrics.body, weight: .semibold))
-                .foregroundStyle(watching && !focused ? Palette.tint : ink)
-                .lineLimit(1).minimumScaleFactor(0.8)
-                .frame(width: 72, alignment: .leading)
+            switch model.leading {
+            case .number(let number):
+                Text(number)
+                    .font(.system(size: MarqueeTVMetrics.body, weight: .semibold))
+                    .foregroundStyle(model.watching && !focused ? Palette.tint : ink)
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .frame(width: 72, alignment: .leading)
+            case .artwork(let path):
+                EncoreChannelArtwork(path: path, size: EncoreLiveMetrics.rowArtwork, radius: 8)
+            }
             VStack(alignment: .leading, spacing: 4) {
-                Text(channel.watchable ? (airing.now?.title ?? channel.guideName) : channel.guideName)
+                Text(model.title)
                     .font(.system(size: MarqueeTVMetrics.body, weight: .semibold))
                     .foregroundStyle(ink).lineLimit(1)
-                Text(channel.watchable
-                     ? (airing.now == nil ? "No programme information" : EncoreLiveText.line(channel, airing.now))
-                     : "Protected · not playable")
+                Text(model.line)
                     .font(EncoreLiveMetrics.secondary).foregroundStyle(quiet).lineLimit(1)
-                if channel.watchable, let progress = airing.progress {
+                if !artwork, model.enabled, let progress = model.progress {
                     LiveTvProgressLine(value: progress, height: 4,
                                        track: focused ? MarqueeTVFocus.ink.opacity(0.16) : Palette.outline)
                         .padding(.top, 4)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if watching {
+            if model.watching {
                 Label("Watching", systemImage: "tv").font(EncoreLiveMetrics.secondary.weight(.semibold))
                     .foregroundStyle(focused ? MarqueeTVFocus.ink : Palette.tint).fixedSize()
+            } else if artwork, let left = model.timeLeft {
+                Text(left).font(EncoreLiveMetrics.secondary).foregroundStyle(quiet).fixedSize()
             }
-            if channel.favorite {
+            if model.favourite {
                 Image(systemName: "star.fill").font(EncoreLiveMetrics.secondary).foregroundStyle(quiet)
                     .accessibilityLabel("Favorite")
             }
-            if !channel.watchable {
+            if model.locked {
                 Image(systemName: "lock").font(EncoreLiveMetrics.secondary).foregroundStyle(quiet)
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 24)
+        .padding(.leading, artwork ? 12 : 24).padding(.trailing, 24)
         .frame(height: EncoreLiveMetrics.rowHeight)
-        .opacity(Palette.rowOpacity(available: channel.watchable, faded: 0.55))
+        .opacity(Palette.rowOpacity(available: model.enabled, faded: 0.55))
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(watching ? [.isSelected] : [])
+        .accessibilityAddTraits(model.watching ? [.isSelected] : [])
     }
 }
 
@@ -283,36 +338,35 @@ struct EncoreLivePictureStyle: ButtonStyle {
     }
 }
 
-/// What is on, under the picture: title and facts, time left, one line of
-/// synopsis, then the actions.
+/// What is on, under the picture: title and facts, time left, one line about
+/// it, then the actions.
 struct EncoreLiveProgramme<Actions: View>: View {
-    let channel: LiveTvChannel?
-    let programme: LiveTvProgramme?
-    let live: Bool
-    let now: Int
+    let title: String
+    let pills: [String]
+    let timeLeft: String?
     /// A recording that runs on this channel, in words.
-    let recording: String?
+    var recording: String? = nil
+    let line: Text?
     @ViewBuilder let actions: Actions
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 20) {
-                Text(programme?.title ?? channel?.guideName ?? "Live TV")
+                Text(title)
                     .font(.system(size: MarqueeTVMetrics.section, weight: .bold))
                     .foregroundStyle(Palette.onBg).lineLimit(1)
-                if let channel { MarqueePillRow(pills: (live ? ["LIVE"] : []) + EncoreLiveFormat.pills(channel)).layoutPriority(1) }
+                if !pills.isEmpty { MarqueePillRow(pills: pills).layoutPriority(1) }
                 Spacer(minLength: 0)
-                if let left = programme.flatMap({ EncoreLiveText.minutesLeft($0, now: now) }) {
-                    Text(left).font(EncoreLiveMetrics.secondary).foregroundStyle(Palette.muted).fixedSize()
+                if let timeLeft {
+                    Text(timeLeft).font(EncoreLiveMetrics.secondary).foregroundStyle(Palette.muted).fixedSize()
                 }
             }
             if let recording {
                 Label(recording, systemImage: "record.circle.fill")
                     .font(EncoreLiveMetrics.secondary).foregroundStyle(Palette.onBg).lineLimit(1)
             }
-            if let synopsis = programme?.synopsis {
-                Text(synopsis).font(EncoreLiveMetrics.secondary).foregroundStyle(Palette.onBg.opacity(0.85))
-                    .lineLimit(1)
+            if let line {
+                line.font(EncoreLiveMetrics.secondary).lineLimit(1)
             }
             HStack(spacing: 16) { actions }.padding(.top, 4)
         }
@@ -383,11 +437,19 @@ struct EncoreGuideChannel: View {
         HStack(spacing: 14) {
             Capsule().fill(watching ? Palette.accent : .clear).frame(width: 6, height: 56)
             VStack(alignment: .leading, spacing: 2) {
-                Text(channel.guideNumber).font(EncoreLiveMetrics.secondary.weight(.semibold))
-                    .foregroundStyle(focused ? MarqueeTVFocus.ink.opacity(0.72) : (watching ? Palette.tint : Palette.muted))
+                // A channel made from the library has a name and no number.
+                if !channel.guideNumber.isEmpty {
+                    Text(channel.guideNumber).font(EncoreLiveMetrics.secondary.weight(.semibold))
+                        .foregroundStyle(focused ? MarqueeTVFocus.ink.opacity(0.72) : (watching ? Palette.tint : Palette.muted))
+                }
                 Text(channel.guideName).font(.system(size: 25, weight: .semibold)).lineLimit(1)
             }
             Spacer(minLength: 0)
+            if channel.guideNumber.isEmpty, channel.favorite {
+                Image(systemName: "star.fill").font(.system(size: 20))
+                    .foregroundStyle(focused ? MarqueeTVFocus.ink.opacity(0.72) : Palette.muted)
+                    .padding(.trailing, 12).accessibilityLabel("Favorite")
+            }
         }
         .frame(width: CGFloat(EncoreLiveMetrics.guideChannelColumn) - 12,
                height: CGFloat(EncoreLiveMetrics.guideRowHeight) - 8, alignment: .leading)
@@ -396,8 +458,45 @@ struct EncoreGuideChannel: View {
     }
 }
 
-/// Full-screen Live TV: what is on, over the lower part of the picture. The
-/// picture and its shade reach the edges; every word keeps to the safe area.
+/// A channel in full screen: what is on, over the lower part of the picture.
+/// The picture and its shade reach the edges; every word keeps to the safe area.
+struct EncoreChannelOverlay<Status: View, Bar: View, Actions: View>: View {
+    let title: String
+    let pills: [String]
+    let message: String?
+    let next: (at: Int, title: String)?
+    @ViewBuilder let status: Status
+    @ViewBuilder let bar: Bar
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            status.font(.system(size: MarqueeTVMetrics.body, weight: .medium))
+            HStack(spacing: 28) {
+                Text(title).font(.system(size: 64, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
+                if !pills.isEmpty { MarqueePillRow(pills: pills, onScrim: true).layoutPriority(1) }
+            }
+            .padding(.top, 8)
+            bar.padding(.top, 24)
+            if let message {
+                Text(message).font(EncoreLiveMetrics.secondary).foregroundStyle(.white.opacity(0.7)).lineLimit(2).padding(.top, 14)
+            }
+            HStack(spacing: 20) {
+                actions
+                Spacer(minLength: 20)
+                if let next {
+                    (Text("Next at \(liveTvTime(next.at))  ").foregroundStyle(.white.opacity(0.7)) + Text(next.title).fontWeight(.semibold))
+                        .font(.system(size: 25, weight: .medium)).lineLimit(1)
+                }
+            }
+            .padding(.top, 32)
+        }
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Full-screen Live TV.
 struct EncoreLiveOverlay<Actions: View>: View {
     let channel: LiveTvChannel?
     let airing: LiveTvAiring
@@ -410,7 +509,8 @@ struct EncoreLiveOverlay<Actions: View>: View {
     @ViewBuilder let actions: Actions
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        EncoreChannelOverlay(title: title, pills: channel.map(EncoreLiveFormat.pills) ?? [], message: message,
+                             next: airing.next.map { ($0.start, $0.title) }) {
             HStack(spacing: 14) {
                 Circle().fill(paused ? Color.white.opacity(0.4) : StatusPalette.color(.danger)).frame(width: 14, height: 14)
                 Text(paused ? "Paused" : (behind ?? "Live")).fontWeight(.semibold)
@@ -421,12 +521,7 @@ struct EncoreLiveOverlay<Actions: View>: View {
                     Label(recording, systemImage: "record.circle.fill").lineLimit(1)
                 }
             }
-            .font(.system(size: MarqueeTVMetrics.body, weight: .medium))
-            HStack(spacing: 28) {
-                Text(title).font(.system(size: 64, weight: .bold)).lineLimit(1).minimumScaleFactor(0.7)
-                if let channel { MarqueePillRow(pills: EncoreLiveFormat.pills(channel), onScrim: true).layoutPriority(1) }
-            }
-            .padding(.top, 8)
+        } bar: {
             if let programme = airing.now {
                 HStack(spacing: 24) {
                     Text(liveTvTime(programme.start)).fixedSize()
@@ -434,23 +529,23 @@ struct EncoreLiveOverlay<Actions: View>: View {
                     Text(liveTvTime(programme.end)).fixedSize()
                 }
                 .font(.system(size: 25, weight: .semibold))
-                .padding(.top, 24)
             }
-            if let message {
-                Text(message).font(EncoreLiveMetrics.secondary).foregroundStyle(.white.opacity(0.7)).lineLimit(2).padding(.top, 14)
-            }
-            HStack(spacing: 20) {
-                actions
-                Spacer(minLength: 20)
-                if let next = airing.next {
-                    (Text("Next at \(liveTvTime(next.start))  ").foregroundStyle(.white.opacity(0.7)) + Text(next.title).fontWeight(.semibold))
-                        .font(.system(size: 25, weight: .medium)).lineLimit(1)
-                }
-            }
-            .padding(.top, 32)
+        } actions: { actions }
+    }
+}
+#endif
+
+#if os(tvOS)
+/// The height a page is offered runs on past the bottom of the screen; a list
+/// that believed it would leave its last row down there.
+struct EncoreTVOnScreen<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        GeometryReader { geometry in
+            content.frame(width: geometry.size.width,
+                          height: max(0, min(geometry.size.height, UIScreen.main.bounds.height - geometry.frame(in: .global).minY)),
+                          alignment: .topLeading)
         }
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 #endif

@@ -68,6 +68,9 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(120);
 /// Internal flight result: all waiters must see the same no-cues answer, but
 /// it is a success and must not enter the negative failure memo.
 const EMPTY_BURN_RESULT: &str = "subtitle cluster burn track has no cues";
+/// A flight's answer, not a failure: the fonts of a stored styled track could
+/// not be read, so its complete sidecar was not made.
+const UNREAD_FONTS_RESULT: &str = "the source's fonts could not be read";
 
 /// Failures remembered at once. A memo is a path, a deadline and a short
 /// message, so the cap is about refusing unbounded growth rather than saving
@@ -1358,7 +1361,14 @@ async fn ensure_burn_source_with(
         .map(BurnSource::File);
     }
     let version = hex::encode(Sha256::digest(source.object_version().as_bytes()));
-    let cached = dir.join(format!("f{}-s{index}-{version}-burn-v3.mks", file.id));
+    // v4 is a styled track that has the source's fonts, or whose source has
+    // none. Its v3 is the stored track alone, burned while they are unread.
+    let without_fonts = dir.join(format!("f{}-s{index}-{version}-burn-v3.mks", file.id));
+    let cached = if is_styled(file, index) {
+        dir.join(format!("f{}-s{index}-{version}-burn-v4.mks", file.id))
+    } else {
+        without_fonts.clone()
+    };
     // A sidecar already published for this exact object is served before any
     // store work at all — no setting read, no manifest, no `fstat` — and
     // without entering the flight machinery, whose first step is this same
@@ -1424,6 +1434,20 @@ async fn ensure_burn_source_with(
                 };
                 if let Some(kept) = stored_track {
                     if kept.format() == crate::subtitle_source::RepresentationFormat::Matroska {
+                        match crate::source_custody::with_request(
+                            cluster_access.foreground_source_request(&file, "subtitle-burn"),
+                            join_stored_track_with_fonts(&tmp, &kept, &file, &source, class),
+                        )
+                        .await?
+                        {
+                            FontJoin::Joined => {
+                                #[cfg(test)]
+                                note_burn_route(file.id, "store+fonts");
+                                return Ok(());
+                            }
+                            FontJoin::NoFonts => {}
+                            FontJoin::Unread => return Err(UNREAD_FONTS_RESULT.to_owned()),
+                        }
                         if crate::subtitle_source::copy_verified_bounded(
                             &kept,
                             &tmp,
@@ -1478,6 +1502,20 @@ async fn ensure_burn_source_with(
             Err(reason) if reason == EMPTY_BURN_RESULT => {
                 forget_failure(&cached_for_empty).await;
                 return Ok(BurnSource::Nothing);
+            }
+            Err(reason) if reason == UNREAD_FONTS_RESULT => {
+                forget_failure(&cached_for_empty).await;
+                burn_stored_track_without_fonts(
+                    without_fonts,
+                    dir,
+                    file,
+                    index,
+                    stored,
+                    &source,
+                    limits,
+                    class,
+                )
+                .await?
             }
             other => other?,
         }
@@ -1545,6 +1583,60 @@ fn burn_codec(file: &MediaFile, index: i64) -> Option<&str> {
         .iter()
         .find(|stream| stream.index == index)
         .map(|stream| stream.codec.as_str())
+}
+
+/// The stored styled track as it is, under its own name, so that the start
+/// goes ahead and a later one still looks for the fonts.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The second flight of one burn takes what the first one took"
+)]
+async fn burn_stored_track_without_fonts(
+    path: PathBuf,
+    dir: &Path,
+    file: &MediaFile,
+    index: i64,
+    stored: &crate::subtitle_source::StoreAccess,
+    source: &Arc<crate::fragment_index_cluster::SourceFence>,
+    limits: ExtractionLimits,
+    class: crate::process_control::ChildClass,
+) -> Result<PathBuf, String> {
+    let access = stored.clone();
+    let source = Arc::clone(source);
+    ensure_vtt_at(
+        path,
+        dir,
+        file,
+        index,
+        limits,
+        FlightClaim::of(stored, class),
+        move |tmp, file, index| async move {
+            if let StoredBurn::Kept(kept) = stored_burn_track(&access, &file, index, &source).await
+            {
+                if crate::subtitle_source::copy_verified_bounded(&kept, &tmp, MAX_BURN_BYTES).await
+                    && source.unchanged().await
+                {
+                    #[cfg(test)]
+                    note_burn_route(file.id, "store");
+                    return Ok(());
+                }
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+            #[cfg(test)]
+            note_burn_route(file.id, "source");
+            crate::source_custody::with_request(
+                access.foreground_source_request(&file, "subtitle-burn"),
+                extract_burn_from_source(&tmp, &source, index, class),
+            )
+            .await
+        },
+    )
+    .await
+}
+
+/// A track libass draws with its own styles, and so with the source's fonts.
+fn is_styled(file: &MediaFile, index: i64) -> bool {
+    matches!(burn_codec(file, index), Some("ass" | "ssa"))
 }
 
 /// Find or build a burn representation inside the existing detached burn
@@ -1863,6 +1955,87 @@ async fn run_burn_derivation(
     Ok(())
 }
 
+/// How long a stored styled track may wait for the source's fonts. Inside the
+/// five seconds a start waits for its sidecar, because the stored track alone
+/// is ready at once and must stay so on a slow or hung disk.
+const FONTS_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// What became of joining a stored styled track with the source's fonts.
+enum FontJoin {
+    Joined,
+    /// The source has none, so the stored track is complete.
+    NoFonts,
+    /// Not read this time. The stored track may be burned without them, but
+    /// not published as if it were complete.
+    Unread,
+}
+
+/// The burn sidecar from a stored styled track and the source's fonts.
+///
+/// The store keeps the track alone, and libass substitutes a font it is not
+/// given. The fonts are one element of the source, found through its seek
+/// head and read directly rather than demuxed.
+async fn join_stored_track_with_fonts(
+    tmp: &Path,
+    kept: &crate::subtitle_source::KeptTrack,
+    file: &MediaFile,
+    source: &crate::fragment_index_cluster::SourceFence,
+    class: crate::process_control::ChildClass,
+) -> Result<FontJoin, String> {
+    if !matches!(file.container.as_deref(), Some("mkv" | "matroska" | "webm")) {
+        return Ok(FontJoin::NoFonts);
+    }
+    let join = async {
+        let fonts = sparse_subtitle_input(
+            file,
+            &[],
+            None,
+            SparseTimeline::Raw,
+            SparseAttachments::Copy,
+            Some(source.object_version()),
+            crate::process_control::ChildWork::new(class, "burned-subtitle fonts"),
+            sidecar_directory(tmp),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("the source's index could not be read")?;
+        if !fonts.attachments {
+            return Ok(FontJoin::NoFonts);
+        }
+        let stored = crate::subtitle_source::open_verified(kept)
+            .await
+            .ok_or("the stored track could not be opened")?;
+        let input_args = ["-copyts".to_owned()];
+        run_burn_extraction(
+            tmp,
+            &stored,
+            &input_args,
+            0,
+            Some(&fonts.handle),
+            class,
+            false,
+        )
+        .await?;
+        Ok::<_, String>(FontJoin::Joined)
+    };
+    let why = match tokio::time::timeout(FONTS_TIMEOUT, Box::pin(join)).await {
+        Ok(Ok(FontJoin::Joined)) if !source.unchanged().await => {
+            return Err("source changed during burn-track extraction".into());
+        }
+        Ok(Ok(joined)) => return Ok(joined),
+        Ok(Err(why)) => why,
+        Err(_) => format!("not done in {}s", FONTS_TIMEOUT.as_secs()),
+    };
+    plurx_core::process::bounded::check_cancellation().map_err(|error| error.to_string())?;
+    let _ = tokio::fs::remove_file(tmp).await;
+    tracing::warn!(
+        file_id = file.id,
+        why,
+        "burning a stored styled track without the source's fonts; the next start tries again"
+    );
+    Ok(FontJoin::Unread)
+}
+
 /// The burn sidecar from the track's own blocks, found through the Matroska
 /// cue index. `Ok(false)` means the index cannot answer and nothing was
 /// written.
@@ -1877,7 +2050,7 @@ async fn extract_burn_without_demux(
     index: i64,
     class: crate::process_control::ChildClass,
 ) -> Result<bool, String> {
-    let attachments = if matches!(burn_codec(file, index), Some("ass" | "ssa")) {
+    let attachments = if is_styled(file, index) {
         SparseAttachments::Copy
     } else {
         SparseAttachments::Leave
@@ -1915,7 +2088,17 @@ async fn extract_burn_without_demux(
     if sparse.blocks == 0 {
         return Err(EMPTY_BURN_RESULT.to_owned());
     }
-    match run_burn_extraction(tmp, &sparse.handle, &sparse.input_args, index, class, false).await {
+    match run_burn_extraction(
+        tmp,
+        &sparse.handle,
+        &sparse.input_args,
+        index,
+        None,
+        class,
+        false,
+    )
+    .await
+    {
         Ok(()) if source.unchanged().await => Ok(true),
         Ok(()) => Err("source changed during burn-track extraction".into()),
         // No thread for the cheap copy means none for the demux either.
@@ -1947,29 +2130,39 @@ async fn extract_burn_from_source(
     class: crate::process_control::ChildClass,
 ) -> Result<(), String> {
     let rebase = ["-copyts".to_owned(), "-start_at_zero".to_owned()];
-    run_burn_extraction(tmp, &source.handle, &rebase, index, class, true).await?;
+    run_burn_extraction(tmp, &source.handle, &rebase, index, None, class, true).await?;
     if !source.unchanged().await {
         return Err("source changed during burn-track extraction".into());
     }
     Ok(())
 }
 
-/// The one burn-sidecar command, against the source itself or against its
-/// cue-indexed subset; `input_args` carry the timeline.
+/// The one burn-sidecar command, against the source itself, its cue-indexed
+/// subset or a stored track; `input_args` carry the timeline. The fonts come
+/// from `fonts` when given, and otherwise from the input itself.
 async fn run_burn_extraction(
     tmp: &Path,
     handle: &std::fs::File,
     input_args: &[String],
     index: i64,
+    fonts: Option<&std::fs::File>,
     class: crate::process_control::ChildClass,
     original_source: bool,
 ) -> Result<(), String> {
     let mut command = tokio::process::Command::new(ffmpeg_bin());
-    crate::ffmpeg::inherit_file_descriptors(&mut command, &[(handle, 3)]);
+    let mut inherited = vec![(handle, 3)];
+    inherited.extend(fonts.map(|fonts| (fonts, 4)));
+    crate::ffmpeg::inherit_file_descriptors(&mut command, &inherited);
     #[cfg(unix)]
-    let input = PathBuf::from("/dev/fd/3");
+    let (input, fonts_input) = (
+        PathBuf::from("/dev/fd/3"),
+        fonts.map(|_| PathBuf::from("/dev/fd/4")),
+    );
     #[cfg(windows)]
-    let input = crate::ffmpeg::windows_source_path(handle)?;
+    let (input, fonts_input) = (
+        crate::ffmpeg::windows_source_path(handle)?,
+        fonts.map(crate::ffmpeg::windows_source_path).transpose()?,
+    );
     let input_bridge = if original_source {
         crate::source_input::SourceInput::open_current_held(handle, "subtitle-burn-demux").await?
     } else {
@@ -1982,12 +2175,16 @@ async fn run_burn_extraction(
         .args(["-hide_banner", "-loglevel", "error"])
         .args(input_args)
         .arg("-i")
-        .arg(&input)
+        .arg(&input);
+    if let Some(fonts_input) = &fonts_input {
+        command.arg("-i").arg(fonts_input);
+    }
+    command
         .args([
             "-map",
             &format!("0:s:{index}"),
             "-map",
-            "0:t?",
+            if fonts.is_some() { "1:t?" } else { "0:t?" },
             "-c",
             "copy",
             "-avoid_negative_ts",
@@ -2006,6 +2203,9 @@ async fn run_burn_extraction(
     #[cfg(windows)]
     if input_bridge.is_none() {
         crate::ffmpeg::verify_windows_source_path(handle, &input)?;
+        if let (Some(fonts), Some(input)) = (fonts, &fonts_input) {
+            crate::ffmpeg::verify_windows_source_path(fonts, input)?;
+        }
     }
     let (status, diagnostics) = on_flight_thread(async {
         crate::ffmpeg::BoundedDiagnosticChild::spawn_piped_output(
@@ -2060,6 +2260,8 @@ pub struct SparseInput {
     /// callers write themselves: FFmpeg 6.1+ fails an output that received
     /// no packets instead of writing its header.
     pub blocks: usize,
+    /// Whether the source's attachments came along.
+    pub attachments: bool,
     #[cfg(windows)]
     _named: tempfile::NamedTempFile,
 }
@@ -2077,6 +2279,7 @@ const SPARSE_DEADLINE: Duration = Duration::from_secs(120);
 /// rebased one for [`SparseTimeline::Rebased`], the file's own for `Raw`.
 /// `source_version`, when given, is the object identity the subset must be
 /// read from (an attested source).
+/// With no `ordinals` the subset holds only what `attachments` asks for.
 /// `scratch` is an existing directory of the caller's cache: the subset is an
 /// unlinked file there, because the system temporary directory is read-only
 /// under the shipped unit.
@@ -2407,7 +2610,7 @@ async fn sparse_subtitle_input_optional(
         input_args.push("-itsoffset".to_owned());
         input_args.push(format!("{:.6}", -start));
     }
-    let blocks = subset.blocks;
+    let (blocks, attachments) = (subset.blocks, subset.attachments);
     let input = match write_sparse_subset(subset.bytes, scratch).await {
         Ok(input) => input,
         Err(error) => {
@@ -2441,6 +2644,7 @@ async fn sparse_subtitle_input_optional(
         handle: input.0,
         input_args,
         blocks,
+        attachments,
         #[cfg(windows)]
         _named: input.1,
     })
@@ -3025,7 +3229,7 @@ where
                     );
                     forget_failure(&cached_for_task).await;
                 }
-                Err(why) if why == EMPTY_BURN_RESULT => {}
+                Err(why) if why == EMPTY_BURN_RESULT || why == UNREAD_FONTS_RESULT => {}
                 // No CPU thread came free in time: not a property of the
                 // track, so nothing is remembered and the next request
                 // tries again.

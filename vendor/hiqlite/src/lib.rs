@@ -140,9 +140,13 @@ mod store;
 #[cfg(feature = "sqlite")]
 mod applied_mark;
 #[cfg(feature = "sqlite")]
+mod held_entry;
+#[cfg(feature = "sqlite")]
+pub use held_entry::HeldEntry;
+#[cfg(feature = "sqlite")]
 mod proposal_gate;
 #[cfg(feature = "sqlite")]
-pub use proposal_gate::ProposalHold;
+pub use proposal_gate::{ProposalHold, ProposalsClosed};
 /// Plurx patch 31: the database Raft's own metrics, as
 /// `Client::wait_local_db_metrics` and `Client::metrics_db` return them.
 #[cfg(feature = "sqlite")]

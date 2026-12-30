@@ -1535,6 +1535,8 @@ needs two voters to commit and still tolerates one voter failure. Eligibility
 for singleton work is re-derived from committed Raft membership on every
 decision, not from the role the process booted with.
 
+It runs no [AI subtitle work](features/AI-SUBTITLES-PLAN.md#learners) either.
+
 #### Eligibility and readiness
 
 The learner route matrix is fail-closed. A route not listed here returns `503
@@ -3386,6 +3388,9 @@ Builds may differ.
 Upgrade one node at a time. Check readiness, protocol and eligibility.
 Keep one eligible owner per ingress cohort. Drain its old ingress and
 sessions before upgrading the last node.
+
+After deleting the newest account, only an upgraded node can create the next
+one, even after rollback.
 
 Record strict envelope changes here and bump `PROTOCOL_VERSION`.
 

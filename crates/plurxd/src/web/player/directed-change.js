@@ -1022,7 +1022,7 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
     if(!frozen&&body.caps){
       const codecs=browserAudioCodecs(transport);
       body.caps={...body.caps,audio:codecs.split(","),audio_sink_version:2,
-        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached())};
+        audio_sinks:browserAudioSinks(codecs,browserOutputChannelsCached(),transport,player?.heightRenderFailedFile!==fileId)};
     }
   }
   if(retry&&!frozen) retry.admission={transport,caps:body.caps};
@@ -1033,6 +1033,8 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
       if(!player.sessionAudioClaims) player.sessionAudioClaims=new WeakMap();
       player.sessionAudioClaims.set(info,{audio:body.caps.audio,audio_sinks:body.caps.audio_sinks,
         audio_sink_version:body.caps.audio_sink_version});
+      if(!player.sessionAudioTransports) player.sessionAudioTransports=new WeakMap();
+      player.sessionAudioTransports.set(info,transport);
     }
     return info;
   };
@@ -1309,6 +1311,7 @@ function attachSession(v, t, info, wantSec){
   const installedAudio=t.sessionAudioClaims?.get(info);
   if(installedAudio&&t.capsSnapshot){
     t.capsSnapshot={...t.capsSnapshot,...installedAudio};
+    t.audioClaimTransport=t.sessionAudioTransports?.get(info)||null;
     // A devicechange during a slow create may have compared the previous
     // engine's claim. Recheck after the new session owns the attachment.
     if(t.sessionId&&t===PLAYER) scheduleAudioRouteCheck();

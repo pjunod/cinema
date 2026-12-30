@@ -76,13 +76,20 @@ class DiscoveredCluster internal constructor(
     val clusterId: String?,
     val nodes: List<DiscoveredServer>,
 ) {
-    /** The name to show before the server itself has been asked for one. */
+    /** The announced name, which carries the hostname of a server nobody named.
+     *  Shown until, and unless, the server reports a chosen name. */
     val fallbackTitle: String
         get() {
             val first = nodes.firstOrNull() ?: return "Cinema"
             if (clusterId == null) return first.name
-            return DiscoveredServer.withoutAddress(first.pickerLabel ?: first.name)
+            val label = first.pickerLabel ?: first.name
+            // A machine with no hostname announces the default; its address is
+            // all that tells it from another.
+            return chosenServerName(DiscoveredServer.withoutAddress(label)) ?: label
         }
+
+    /** What to call this row, given the name `/api/v1/server` [reported]. */
+    fun title(reported: String?): String = chosenServerName(reported) ?: fallbackTitle
 
     /**
      * The order to connect in. Addresses this app has signed in through before
@@ -116,6 +123,14 @@ class DiscoveredCluster internal constructor(
         }
     }
 }
+
+/**
+ * The name an operator gave a server, or null when `/api/v1/server` only
+ * reported the shipped default. Every unnamed server reports that one, so it
+ * names none of them (`is_default_server_name` in plurx-core).
+ */
+internal fun chosenServerName(name: String?): String? =
+    name?.trim()?.takeIf { it.isNotEmpty() && !it.equals("plurx", ignoreCase = true) }
 
 data class ServerDiscoveryState(
     val servers: List<DiscoveredServer> = emptyList(),

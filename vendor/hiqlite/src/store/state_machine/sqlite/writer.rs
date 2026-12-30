@@ -48,6 +48,11 @@ pub enum WriterRequest {
         hold: ValidationPrecommitHold,
         registered: oneshot::Sender<()>,
     },
+    #[cfg(feature = "validation-test-helpers")]
+    LimitDatabasePages {
+        pages: u32,
+        ack: oneshot::Sender<()>,
+    },
     #[cfg(test)]
     HoldForStartupDrain {
         entered: oneshot::Sender<()>,
@@ -1191,6 +1196,13 @@ CREATE TABLE IF NOT EXISTS _metadata
                     let _ = entered.send(());
                     let _ = release.blocking_recv();
                 }
+                #[cfg(feature = "validation-test-helpers")]
+                WriterRequest::LimitDatabasePages { pages, ack } => {
+                    conn.pragma_update(None, "max_page_count", pages)
+                        .expect("the page limit to be set");
+                    let _ = ack.send(());
+                }
+
                 #[cfg(feature = "validation-test-helpers")]
                 WriterRequest::RegisterPrecommitHold { hold, registered } => {
                     precommit_hold = Some(hold);

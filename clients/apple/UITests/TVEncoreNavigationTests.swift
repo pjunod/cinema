@@ -9,7 +9,7 @@ final class TVEncoreNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(homeTitles: true)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin, layout: .encore, defaults: ["plurx.liveTvView": "list"])
+        let app = openSignIn(origin: origin, layout: .encore, defaults: ["plurx.liveTvView": "list", "plurx.channelsView": "on_now"])
         defer { app.terminate() }
         signInToFixture(in: app)
         let home = app.viewerTab("Home"), live = app.viewerTab("Live TV")
@@ -40,16 +40,16 @@ final class TVEncoreNavigationTests: TVNavigationTestCase {
         for _ in 0..<4 where !channels.hasFocus { remote.press(.right) }
         assertFocus(channels, in: app, context: "Encore Channels view")
         remote.press(.select)
-        XCTAssertTrue(app.buttons["channel-layout"].waitForExistence(timeout: 10), app.debugDescription)
-        assertFocus(channels, in: app, context: "Encore Channels keeps its segment")
+        let first = app.buttons["channel-row:fixture-channel"]
+        assertFocus(first, in: app, context: "Encore Channels opens on its first channel", timeout: 15)
+        remote.press(.up)
+        assertFocus(channels, in: app, context: "Encore Up returns to Channels")
         remote.press(.up)
         assertFocus(live, in: app, context: "Encore Up from the Live TV views")
         remote.press(.down)
         assertFocus(channels, in: app, context: "Encore Down returns to the open view")
         remote.press(.down)
-        let entered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !channels.hasFocus }, object: nil)
-        let result = XCTWaiter.wait(for: [entered], timeout: 5)
-        XCTAssertEqual(result, .completed, "Down enters the Channels view: \(app.debugDescription)")
+        assertFocus(first, in: app, context: "Encore Down enters Channels on the same channel")
     }
 }
 #endif

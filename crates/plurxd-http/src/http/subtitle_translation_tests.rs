@@ -36,6 +36,10 @@ impl Drop for Fixture {
     }
 }
 
+/// What a probe reported about the fixture's film: one video, one audio track.
+fn probe_json() -> String {
+    json!({"format":{"start_time":"0.000","duration":"61.000"},"streams":[{"index":0,"codec_type":"video","start_time":"0.000"},{"index":1,"codec_type":"audio","start_time":"0.000","duration":"61.000"}]}).to_string()
+}
 async fn fixture() -> Fixture {
     let root = crate::test_tempdir().expect("owned translation fixture");
     let directory = root.path().canonicalize().expect("canonical fixture root");
@@ -127,7 +131,20 @@ async fn fixture() -> Fixture {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("epoch")
         .as_secs() as i64;
-    let probe = ProbeResult { duration_ms: Some(61_000), container: Some("mp4".into()), video_codec: Some("h264".into()), audio_streams: vec![AudioStream { index: 0, codec: "aac".into(), language: Some("deu".into()), default: true, ..Default::default() }], raw_json: Some(json!({"format":{"start_time":"0.000","duration":"61.000"},"streams":[{"index":0,"codec_type":"video","start_time":"0.000"},{"index":1,"codec_type":"audio","start_time":"0.000","duration":"61.000"}]}).to_string()), ..Default::default() };
+    let probe = ProbeResult {
+        duration_ms: Some(61_000),
+        container: Some("mp4".into()),
+        video_codec: Some("h264".into()),
+        audio_streams: vec![AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            language: Some("deu".into()),
+            default: true,
+            ..Default::default()
+        }],
+        raw_json: Some(probe_json()),
+        ..Default::default()
+    };
     let file_id = state
         .store
         .upsert_file(
@@ -454,6 +471,96 @@ fn page_cursor(kind: &str, user: i64, asset: &str, lease: &Value) -> Cursor {
     page.window_end_ms = Some(61_000);
     page.through = Some(2);
     page
+}
+
+#[tokio::test]
+async fn a_text_translation_waits_for_the_model_to_be_verified_after_a_restart() {
+    use crate::{
+        subtitle_text_translation::{
+            manager::{worker_pass, Lane},
+            TEST_WORKER_OBSERVATIONS,
+        },
+        subtitle_translation_app::text_worker,
+    };
+    use plurx_core::store::background_jobs::{EnqueueJob, JobPayload, JobRequest, JobState};
+    let f = fixture().await;
+    let enabled = json!({"version":1,"revision":"0","enabled":true,
+        "model_id":"opus-mt-mul-en","target_language":"en"});
+    f.state
+        .store
+        .put_setting("subtitles.text_translation.config.v1", &enabled.to_string())
+        .await
+        .expect("text translation on");
+    let now = crate::clock::clock_ms();
+    let id = uuid::Uuid::new_v4().to_string();
+    f.state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::SubtitleTextTranslateArtifact {
+                file_id: f.file.id,
+                source_size: f.file.size,
+                source_mtime: f.file.mtime,
+                subtitle_index: 0,
+                input_sha256: "a".repeat(64),
+                source_language: "de".into(),
+                target_language: "en".into(),
+                engine_sha256: "e".repeat(64),
+                model_id: "opus-mt-mul-en".into(),
+                model_sha256: "b".repeat(64),
+                adapter_contract: "candle-marian-0.11-v1".into(),
+                target_node_id: f.state.node_id.clone(),
+                admin_user_id: f.admin.id,
+            },
+            dedupe_key: "subtitle-text:restart".into(),
+            priority: 1,
+            not_before_ms: now,
+            now_ms: now,
+            request: JobRequest {
+                scope: format!("subtitle-text-user:{}", f.admin.id),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "d".repeat(64),
+                consumer_kind: "subtitle_text_translation".into(),
+                consumer_ref: "restart".into(),
+                target_node_id: Some(f.state.node_id.clone()),
+                deadline_ms: Some(now + 86_400_000),
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("queue the translation");
+    let pass = |status: &'static str| {
+        let state = f.state.clone();
+        async move {
+            TEST_WORKER_OBSERVATIONS
+                .scope(
+                    vec![json!({"status":status})],
+                    worker_pass(&text_worker(&state), Lane::Viewer, &Default::default()),
+                )
+                .await
+                .expect("worker pass")
+        }
+    };
+    let job_state = || async {
+        f.state
+            .store
+            .background_job(&id)
+            .await
+            .expect("read job")
+            .expect("job")
+            .state
+    };
+    assert!(!pass("unverified_cache").await);
+    assert_eq!(job_state().await, JobState::Queued);
+    // Once verified it is claimed. This fixture has no subtitle to read.
+    assert!(pass("verified").await);
+    assert_eq!(job_state().await, JobState::Failed);
+    let job = f.state.store.background_job(&id).await.expect("read job");
+    let reason = job.expect("job").last_error_code.unwrap_or_default();
+    assert!(
+        reason.starts_with("subtitle_") || reason.starts_with("source_"),
+        "{reason}"
+    );
 }
 
 #[tokio::test]
@@ -1114,7 +1221,17 @@ async fn cue_polls_reuse_the_held_lease_until_a_new_core_is_published() {
     let recipe = bound(&f, "de").await;
     authorize(&f, &recipe.asset_id).await;
     publish(&f, &recipe, "first core").await;
-    let poll = || ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 60_000);
+    let poll = || {
+        ai_cue_window(
+            &f.state,
+            f.viewer.id,
+            &recipe.asset_id,
+            30_000,
+            0,
+            60_000,
+            None,
+        )
+    };
     let connection = rusqlite::Connection::open(f._root.path().join("store.db"))
         .expect("owned fixture connection");
     let last_read = || {
@@ -1172,6 +1289,53 @@ async fn cue_polls_reuse_the_held_lease_until_a_new_core_is_published() {
     );
 }
 
+/// Until a range covers the playhead, a viewer reads the preparation's
+/// provisional captions; they are not coverage, and a published range
+/// replaces exactly the part it covers.
+#[tokio::test]
+async fn provisional_captions_fill_the_wait_and_give_way_to_a_published_range() {
+    let f = fixture().await;
+    let recipe = bound(&f, "de").await;
+    authorize(&f, &recipe.asset_id).await;
+    let cue =
+        |start_ms, end_ms, text: &str| plurx_core::store::subtitle_translation::TranslationCue {
+            cue_id: "a".repeat(64),
+            start_ms,
+            end_ms,
+            text: text.into(),
+        };
+    f.state.subtitle_models.translation.heads.set(
+        &recipe.operation_id,
+        vec![cue(27_000, 29_000, "early"), cue(31_000, 33_000, "later")],
+    );
+    let poll = |head: Option<&'static str>| {
+        let operation = head.map(|_| recipe.operation_id.as_str());
+        ai_cue_window(
+            &f.state,
+            f.viewer.id,
+            &recipe.asset_id,
+            30_000,
+            0,
+            60_000,
+            operation,
+        )
+    };
+    let texts = |cues: &[plurx_core::store::subtitle_translation::TranslationCue]| {
+        cues.iter().map(|cue| cue.text.clone()).collect::<Vec<_>>()
+    };
+    let (cues, covered) = poll(Some("head")).await.expect("provisional poll");
+    assert_eq!(texts(&cues), ["early", "later"]);
+    assert_eq!(covered, None, "provisional captions are not coverage");
+    assert!(
+        poll(None).await.expect("saved-track poll").0.is_empty(),
+        "a reader that does not ask for them never sees them"
+    );
+    publish(&f, &recipe, "published").await;
+    let (cues, covered) = poll(Some("head")).await.expect("poll after the range");
+    assert_eq!(texts(&cues), ["published", "later"]);
+    assert_eq!(covered, Some((0, 30_000)));
+}
+
 /// A held lease the store has since removed (cleanup, or a discarded
 /// asset) is acquired again, not served as an empty poll.
 #[tokio::test]
@@ -1180,7 +1344,17 @@ async fn a_cue_poll_reacquires_a_held_lease_the_store_removed() {
     let recipe = bound(&f, "de").await;
     authorize(&f, &recipe.asset_id).await;
     publish(&f, &recipe, "first core").await;
-    let poll = || ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 60_000);
+    let poll = || {
+        ai_cue_window(
+            &f.state,
+            f.viewer.id,
+            &recipe.asset_id,
+            30_000,
+            0,
+            60_000,
+            None,
+        )
+    };
     assert_eq!(poll().await.expect("first poll").0.len(), 1);
     let connection = rusqlite::Connection::open(f._root.path().join("store.db"))
         .expect("owned fixture connection");
@@ -1239,10 +1413,17 @@ async fn leased_segments_and_pages_are_bound_to_account_asset_revision_and_actua
     );
     let decoded: Value = serde_json::from_slice(&bytes).expect("segment JSON");
     assert_eq!(decoded["cues"][0]["text"], "Raw <b> text & punctuation");
-    let (cues, coverage_range) =
-        ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 30_000)
-            .await
-            .expect("unified cue window");
+    let (cues, coverage_range) = ai_cue_window(
+        &f.state,
+        f.viewer.id,
+        &recipe.asset_id,
+        30_000,
+        0,
+        30_000,
+        None,
+    )
+    .await
+    .expect("unified cue window");
     assert_eq!(coverage_range, Some((0, 30_000)));
     assert_eq!(cues.len(), 1);
     assert_eq!(cues[0].text, "Raw <b> text & punctuation");
@@ -1355,7 +1536,16 @@ async fn leased_segments_and_pages_are_bound_to_account_asset_revision_and_actua
         )
         .expect("corrupted stored bytes");
     assert!(matches!(
-        ai_cue_window(&f.state, f.viewer.id, &recipe.asset_id, 30_000, 0, 30_000).await,
+        ai_cue_window(
+            &f.state,
+            f.viewer.id,
+            &recipe.asset_id,
+            30_000,
+            0,
+            30_000,
+            None
+        )
+        .await,
         Err(ApiError::Internal(_))
     ));
     refused(
@@ -1956,6 +2146,150 @@ async fn ai_audio_start_and_heartbeat_recover_a_removed_producer() {
     }
 }
 
+/// Owner, 2026-12-19: AI subtitle work never stays on the learner. A voter
+/// pulls an operation off a learner even while the learner answers as a
+/// fresh, accepting owner (an older binary that still claims the work). A
+/// fresh voter incumbent keeps it, so the two never trade it in steady
+/// state. A learner's own reconcile never takes an operation over. The
+/// library sweep's finish recovery moves it the same way, and a failed
+/// roster read defers rather than guessing.
+#[tokio::test]
+async fn ai_audio_work_moves_off_a_learner_and_never_onto_one() {
+    use crate::cluster::ClusterError;
+    use crate::subtitle_translation::{
+        manager, profile, Manager, TranslationOwners, TEST_WORKER_OBSERVATIONS,
+    };
+    use plurx_core::cluster::coordination::ClusterJobAuthority;
+
+    /// The incumbent always answers as fresh and accepting; only its
+    /// membership role differs; `None` is a failed roster read.
+    struct Roster {
+        incumbent_is_learner: Option<bool>,
+    }
+    #[async_trait::async_trait]
+    impl TranslationOwners for Roster {
+        async fn owner(
+            &self,
+            _: &str,
+        ) -> Result<Option<crate::subtitle_models::OwnerAvailability>, ClusterError> {
+            Ok(Some(crate::subtitle_models::OwnerAvailability {
+                accepting_work: true,
+                observed_at_ms: crate::clock::clock_ms(),
+            }))
+        }
+        async fn learner(&self, _: &str) -> Result<bool, ClusterError> {
+            self.incumbent_is_learner.ok_or_else(ClusterError::for_test)
+        }
+    }
+    /// The execution authority a committed, ready learner has.
+    struct LearnerAuthority;
+    #[plurx_core::cluster::coordination::cluster_job_async_trait]
+    impl ClusterJobAuthority for LearnerAuthority {
+        async fn may_run_cluster_jobs(&self) -> bool {
+            false
+        }
+        async fn may_execute_job(&self, kind: JobKind) -> bool {
+            kind.permits_learner_execution()
+        }
+    }
+
+    // (incumbent is a learner, this node is a learner, sweep path, moves here)
+    for (incumbent_is_learner, local_is_learner, sweep, moves) in [
+        (Some(true), false, false, true),
+        (Some(false), false, false, false),
+        (Some(true), true, false, false),
+        (Some(true), false, true, true),
+        (None, false, false, false),
+        (None, false, true, false),
+    ] {
+        let f = fixture().await;
+        let profile = profile::default_profile();
+        let verified = vec![
+            json!({"eligible":true,"capabilities":[{"status":"verified","profile_id":profile.id().expect("registered profile")}]}),
+        ];
+        let now = crate::clock::clock_ms();
+        let created = f
+            .state
+            .store
+            .mutate_subtitle_translation(TranslationMutation {
+                user_id: f.admin.id,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                now_ms: now,
+                intent_expires_at_ms: now + 60_000,
+                action: TranslationAction::Create {
+                    source: SourceRevision {
+                        file_id: f.file.id,
+                        source_size: f.file.size,
+                        source_mtime: f.file.mtime,
+                    },
+                    profile,
+                    audio_index: 0,
+                    spoken_language: "de".into(),
+                    duration_ms: 61_000,
+                    target_node_id: "peer-node".into(),
+                    playback_id: String::new(),
+                    position_ms: 0,
+                    playback_rate: 1.0,
+                    paused: false,
+                    finish: true,
+                    continuity_id: None,
+                },
+            })
+            .await
+            .expect("create an operation on the peer");
+        assert_eq!(created["outcome"], "accepted", "{created}");
+        let operation_id = created["operation_id"].as_str().expect("operation ID");
+        let mut worker = crate::subtitle_translation_app::local_worker(&f.state);
+        if local_is_learner {
+            worker.authority = Arc::new(LearnerAuthority);
+        }
+        let roster = Roster {
+            incumbent_is_learner,
+        };
+        let inputs = Manager {
+            worker,
+            owners: &roster,
+        };
+        if sweep {
+            TEST_WORKER_OBSERVATIONS
+                .scope(verified, manager::reconcile_peer_finishes(&inputs))
+                .await
+                .expect("finish recovery pass");
+        } else {
+            TEST_WORKER_OBSERVATIONS
+                .scope(
+                    verified,
+                    manager::reconcile_after_demand(&inputs, operation_id, f.admin.id),
+                )
+                .await;
+        }
+        let op = f
+            .state
+            .store
+            .read_subtitle_translation(TranslationRead {
+                user_id: f.admin.id,
+                now_ms: crate::clock::clock_ms(),
+                query: TranslationQuery::Operation {
+                    operation_id: operation_id.into(),
+                },
+            })
+            .await
+            .expect("read current producer")
+            .pop()
+            .expect("current producer exists");
+        let expected = if moves {
+            f.state.node_id.as_str()
+        } else {
+            "peer-node"
+        };
+        assert_eq!(
+            op["target_node_id"], expected,
+            "incumbent learner {incumbent_is_learner:?}, local learner {local_is_learner}, sweep {sweep}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn scheduled_provider_search_and_cursor_respect_backoff_and_service_receipt_quota() {
     use crate::subtitle_translation::{profile, TEST_WORKER_OBSERVATIONS};
@@ -2187,8 +2521,8 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
     let id = uuid();
     let request_id = uuid();
     let reserve = IntentAccess::Reserve {
-        request_id: request_id.clone(),
-        intent: Intent {
+        request_id,
+        intent: Box::new(Intent {
             id: id.clone(),
             digest: f.sha256.clone(),
             source: SourceRevision {
@@ -2206,11 +2540,14 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
             producer_id: None,
             stored_track_id: None,
             text_input_sha256: Some(f.sha256.clone()),
-        },
+            viewer_released: false,
+            preparation: None,
+            preparation_failed: None,
+            audio_fallback: None,
+        }),
     };
     // The receipt outlives the queue's terminal-job retention window.
     let link = IntentAccess::Link {
-        request_id,
         id: id.clone(),
         producer_id: uuid(),
     };
@@ -2256,6 +2593,441 @@ async fn expired_text_job_does_not_hide_the_file_or_leak_the_intent() {
     assert_eq!(cues["state"], "failed");
     assert_eq!(cues["cues"], json!([]));
     assert_eq!(cues["ready_to_ms"], 0);
+}
+
+#[tokio::test]
+async fn a_text_start_answers_before_its_track_is_extracted_and_keeps_its_viewer() {
+    use crate::{
+        http::ai_subtitles::{routes, text_start},
+        subtitle_text_translation::TEST_WORKER_OBSERVATIONS,
+    };
+    use plurx_core::{
+        domain::SubtitleStream,
+        store::ai_subtitles::{Intent, IntentAccess, IntentRoute, TEXT_PREPARATION_MS},
+        store::subtitle_translation::SourceRevision,
+    };
+    let f = fixture().await;
+    f.state
+        .store
+        .put_setting(
+            "subtitles.ai.v1",
+            &crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON
+                .replace("admins", "everyone")
+                .replace(r#""download_match":true"#, r#""download_match":false"#),
+        )
+        .await
+        .expect("allow text starts");
+    // An embedded track nobody has extracted, in a film that cannot be read.
+    let file_id = f
+        .state
+        .store
+        .upsert_file(
+            f.file.item_id,
+            &f._root.path().join("embedded.mkv").to_string_lossy(),
+            100,
+            20,
+            &ProbeResult {
+                duration_ms: Some(61_000),
+                raw_json: Some("{}".into()),
+                subtitle_streams: vec![SubtitleStream {
+                    index: 0,
+                    codec: "subrip".into(),
+                    language: Some("de".into()),
+                    title: None,
+                    default: false,
+                    forced: false,
+                    hearing_impaired: false,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file with an embedded track");
+    let file = f
+        .state
+        .store
+        .get_file(file_id)
+        .await
+        .expect("read file")
+        .expect("file");
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let verified = || vec![json!({"status":"verified"})];
+
+    let started = TEST_WORKER_OBSERVATIONS
+        .scope(
+            verified(),
+            routes::start(
+                AuthUser(f.viewer.clone()),
+                State(f.state.clone()),
+                ApiPath(file_id),
+                Json(input(
+                    json!({"request_id":uuid(),"route":"text","target":"en","playback_id":uuid()}),
+                )),
+            ),
+        )
+        .await
+        .expect("a start does not wait for the extraction")
+        .0;
+    assert_eq!(started["state"], "queued");
+    assert_eq!(started["reason"], "preparing_source");
+    let id = started["id"].as_str().expect("operation").to_owned();
+    let failed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let answer = routes::status(
+                AuthUser(f.viewer.clone()),
+                State(f.state.clone()),
+                ApiPath(id.clone()),
+            )
+            .await
+            .expect("a pending start is readable")
+            .0;
+            if answer["state"] != "queued" {
+                break answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a preparation that cannot succeed ends");
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["reason"], "subtitle_unavailable");
+
+    // Another request, whose viewer seeks and leaves during the extraction.
+    let now = crate::clock::clock_ms();
+    let source = SourceRevision {
+        file_id,
+        source_size: 100,
+        source_mtime: 20,
+    };
+    let playback = uuid();
+    let access = |now, access| f.state.store.ai_subtitle_intent(f.viewer.id, now, access);
+    let intent = access(
+        now,
+        IntentAccess::Reserve {
+            request_id: uuid(),
+            intent: Box::new(Intent {
+                id: uuid(),
+                digest: f.sha256.clone(),
+                source: source.clone(),
+                route: IntentRoute::Text,
+                track_index: 0,
+                language: Some("de".into()),
+                speech_profile_id: None,
+                playback_id: Some(playback.clone()),
+                position_ms: 0,
+                issued_at_ms: now,
+                producer_id: None,
+                stored_track_id: None,
+                text_input_sha256: None,
+                viewer_released: false,
+                preparation: None,
+                preparation_failed: None,
+                audio_fallback: None,
+            }),
+        },
+    )
+    .await
+    .expect("reserve")
+    .expect("receipt");
+    let latest = |now| {
+        access(
+            now,
+            IntentAccess::Latest {
+                source: source.clone(),
+            },
+        )
+    };
+    assert_eq!(
+        latest(now).await.expect("latest").expect("pending").id,
+        intent.id,
+        "the title page shows a start that is still being prepared"
+    );
+    assert!(latest(now + TEXT_PREPARATION_MS)
+        .await
+        .expect("latest later")
+        .is_none());
+    let watch = |position_ms| {
+        access(
+            now,
+            IntentAccess::MoveTextViewer {
+                id: intent.id.clone(),
+                playback_id: playback.clone(),
+                position_ms,
+            },
+        )
+    };
+    assert_eq!(
+        watch(30_000)
+            .await
+            .expect("seek")
+            .expect("receipt")
+            .position_ms,
+        30_000
+    );
+    access(
+        now,
+        IntentAccess::ReleaseTextViewer {
+            id: intent.id.clone(),
+            playback_id: playback.clone(),
+        },
+    )
+    .await
+    .expect("leave during the extraction");
+    assert_eq!(
+        watch(5_000)
+            .await
+            .expect("late report")
+            .expect("receipt")
+            .position_ms,
+        30_000
+    );
+    // The extraction finishes.
+    let sidecar = crate::subtitles::vtt_path(&f.state.subs_dir, &file, 0);
+    std::fs::create_dir_all(sidecar.parent().expect("subtitle directory"))
+        .expect("subtitle directory");
+    std::fs::write(
+        &sidecar,
+        "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nGuten Tag\n",
+    )
+    .expect("extracted track");
+    let linked = TEST_WORKER_OBSERVATIONS
+        .scope(
+            verified(),
+            text_start::link(&f.state, &f.viewer, &file, &intent),
+        )
+        .await
+        .expect("submit the prepared translation");
+    assert!(linked.producer_id.is_some());
+    assert_eq!(
+        f.state
+            .store
+            .ai_subtitle_active_work(f.viewer.id, None, crate::clock::clock_ms())
+            .await
+            .expect("active work"),
+        0,
+        "a viewer who left during the extraction holds no slot"
+    );
+}
+
+/// The fixture's film, which no tool can read, with a German text track in it.
+async fn embed_track(f: &Fixture) -> plurx_core::domain::MediaFile {
+    use plurx_core::domain::SubtitleStream;
+    let id = f
+        .state
+        .store
+        .upsert_file(
+            f.file.item_id,
+            &f.file.path.to_string_lossy(),
+            f.file.size,
+            f.file.mtime,
+            &ProbeResult {
+                duration_ms: f.file.duration_ms,
+                container: f.file.container.clone(),
+                video_codec: f.file.video_codec.clone(),
+                audio_streams: f.file.audio_streams.clone(),
+                raw_json: Some(probe_json()),
+                subtitle_streams: vec![SubtitleStream {
+                    index: 0,
+                    codec: "subrip".into(),
+                    language: Some("de".into()),
+                    title: None,
+                    default: false,
+                    forced: false,
+                    hearing_impaired: false,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("file with an embedded track");
+    f.state
+        .store
+        .get_file(id)
+        .await
+        .expect("read file")
+        .expect("file")
+}
+
+/// Poll one operation until it leaves `queued`/`preparing_source`.
+async fn prepared(f: &Fixture, id: &str) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let answer = crate::http::ai_subtitles::routes::status(
+                AuthUser(f.viewer.clone()),
+                State(f.state.clone()),
+                ApiPath(id.to_owned()),
+            )
+            .await
+            .expect("a pending start is readable")
+            .0;
+            if answer["reason"] != "preparing_source" {
+                break answer;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the preparation settles")
+}
+
+#[tokio::test]
+async fn an_interrupted_text_start_resumes_once_its_claim_lapses() {
+    use crate::{http::ai_subtitles::routes, subtitle_text_translation};
+    use plurx_core::store::{
+        ai_subtitles::{Intent, IntentAccess, IntentRoute},
+        subtitle_translation::SourceRevision,
+    };
+    let f = fixture().await;
+    f.state
+        .store
+        .put_setting(
+            "subtitles.ai.v1",
+            &crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON.replace("admins", "everyone"),
+        )
+        .await
+        .expect("allow text starts");
+    let file = embed_track(&f).await;
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let now = crate::clock::clock_ms();
+    let access = |now, access| f.state.store.ai_subtitle_intent(f.viewer.id, now, access);
+    let intent = access(
+        now,
+        IntentAccess::Reserve {
+            request_id: uuid(),
+            intent: Box::new(Intent {
+                id: uuid(),
+                digest: f.sha256.clone(),
+                source: SourceRevision {
+                    file_id: file.id,
+                    source_size: file.size,
+                    source_mtime: file.mtime,
+                },
+                route: IntentRoute::Text,
+                track_index: 0,
+                language: Some("de".into()),
+                speech_profile_id: None,
+                playback_id: Some(uuid()),
+                position_ms: 0,
+                issued_at_ms: now,
+                producer_id: None,
+                stored_track_id: None,
+                text_input_sha256: None,
+                viewer_released: false,
+                preparation: None,
+                preparation_failed: None,
+                audio_fallback: None,
+            }),
+        },
+    )
+    .await
+    .expect("reserve")
+    .expect("receipt");
+    let sidecar = crate::subtitles::vtt_path(&f.state.subs_dir, &file, 0);
+    std::fs::create_dir_all(sidecar.parent().expect("subtitle directory"))
+        .expect("subtitle directory");
+    std::fs::write(
+        &sidecar,
+        "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nGuten Tag\n",
+    )
+    .expect("extracted track");
+    let owner = uuid();
+    let claim = |until_ms| {
+        access(
+            crate::clock::clock_ms(),
+            IntentAccess::PrepareText {
+                id: intent.id.clone(),
+                owner: owner.clone(),
+                until_ms,
+            },
+        )
+    };
+    let read = |observed: Vec<Value>| {
+        subtitle_text_translation::TEST_WORKER_OBSERVATIONS.scope(
+            observed,
+            routes::status(
+                AuthUser(f.viewer.clone()),
+                State(f.state.clone()),
+                ApiPath(intent.id.clone()),
+            ),
+        )
+    };
+    let settle = || tokio::time::sleep(std::time::Duration::from_millis(300));
+    let verified = || vec![json!({"status":"verified"})];
+    let waiting = |answer: &Value| {
+        assert_eq!(answer["state"], "queued", "{answer}");
+        assert_eq!(answer["reason"], "preparing_source", "{answer}");
+    };
+    // Another node is at work: reading here starts nothing.
+    claim(crate::clock::clock_ms() + 60_000)
+        .await
+        .expect("claim");
+    waiting(&read(verified()).await.expect("read").0);
+    settle().await;
+    waiting(&read(vec![]).await.expect("still theirs").0);
+    // That node went away. One without a text model leaves the request alone.
+    claim(crate::clock::clock_ms() + 1).await.expect("lapse");
+    settle().await;
+    waiting(&read(vec![]).await.expect("read").0);
+    settle().await;
+    // The next read on a node that can translate continues it.
+    waiting(&read(verified()).await.expect("read").0);
+    let answer = prepared(&f, &intent.id).await;
+    assert_eq!(answer["route"], "text");
+    assert_ne!(answer["state"], "failed", "{answer}");
+    let linked = access(
+        crate::clock::clock_ms(),
+        IntentAccess::Operation {
+            id: intent.id.clone(),
+        },
+    )
+    .await
+    .expect("read")
+    .expect("receipt");
+    assert!(linked.producer_id.is_some());
+}
+
+#[tokio::test]
+async fn an_auto_start_falls_back_to_audio_when_its_subtitle_is_unusable() {
+    use crate::{http::ai_subtitles::routes, subtitle_text_translation, subtitle_translation};
+    let f = fixture().await;
+    f.state
+        .store
+        .put_setting(
+            "subtitles.ai.v1",
+            &crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON
+                .replace("admins", "everyone")
+                .replace(r#""download_match":true"#, r#""download_match":false"#),
+        )
+        .await
+        .expect("allow text starts");
+    let file_id = embed_track(&f).await.id;
+    let uuid = || uuid::Uuid::new_v4().to_string();
+    let speech = subtitle_translation::profile::profiles()
+        .iter()
+        .map(|profile| json!({"status":"verified","profile_id":profile.id().expect("profile")}))
+        .collect::<Vec<_>>();
+    let started = subtitle_text_translation::TEST_WORKER_OBSERVATIONS
+        .scope(
+            vec![json!({"status":"verified"})],
+            subtitle_translation::TEST_WORKER_OBSERVATIONS.scope(
+                vec![json!({"eligible":true,"capabilities":speech})],
+                routes::start(
+                    AuthUser(f.viewer.clone()),
+                    State(f.state.clone()),
+                    ApiPath(file_id),
+                    Json(input(
+                        json!({"request_id":uuid(),"route":"auto","target":"en","playback_id":uuid()}),
+                    )),
+                ),
+            ),
+        )
+        .await
+        .expect("start")
+        .0;
+    assert_eq!(started["route"], "text");
+    let answer = prepared(&f, started["id"].as_str().expect("operation")).await;
+    assert_eq!(answer["route"], "audio", "{answer}");
+    assert_ne!(answer["state"], "failed", "{answer}");
 }
 
 #[tokio::test]
@@ -2417,6 +3189,43 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                     .store
                     .ai_subtitle_active_work(user, None, crate::clock::clock_ms())
             };
+            let watch = |user: &User, id: &str, playback: &Value, position_ms: i64| {
+                routes::update_viewer(
+                    AuthUser(user.clone()),
+                    State(f.state.clone()),
+                    ApiPath(id.to_owned()),
+                    Json(input(json!({"playback_id":playback,"position_ms":position_ms,"playback_rate":1.0}))),
+                )
+            };
+            let position = |user: i64, id: String| {
+                let store = Arc::clone(&f.state.store);
+                async move {
+                    store
+                        .ai_subtitle_intent(
+                            user,
+                            crate::clock::clock_ms(),
+                            IntentAccess::Operation { id },
+                        )
+                        .await
+                        .expect("read the viewer's receipt")
+                        .expect("receipt")
+                        .position_ms
+                }
+            };
+            let joined_id = joined["id"].as_str().expect("joined operation").to_owned();
+            let _ = watch(&f.viewer, id, &first_request["playback_id"], 42_000)
+                .await
+                .expect("a text viewer reports its playhead");
+            assert_eq!(position(f.viewer.id, id.to_owned()).await, 42_000);
+            assert_eq!(
+                position(f.viewer.id, joined_id.clone()).await,
+                0,
+                "another playback of the same work keeps its own playhead"
+            );
+            let _ = watch(&f.viewer, id, &second_playback["playback_id"], 7_000)
+                .await
+                .expect("wrong playback is a no-op");
+            assert_eq!(position(f.viewer.id, id.to_owned()).await, 42_000);
             stop(&f.viewer, id, &second_playback["playback_id"])
                 .await
                 .expect("wrong playback is a no-op");
@@ -2431,6 +3240,14 @@ async fn ai_text_stop_releases_only_its_viewer_and_describe_preserves_exact_quot
                     .await
                     .expect("same account still watches"),
                 2
+            );
+            let _ = watch(&f.viewer, id, &first_request["playback_id"], 9_000)
+                .await
+                .expect("a released viewer may still report");
+            assert_eq!(
+                position(f.viewer.id, id.to_owned()).await,
+                42_000,
+                "a released viewer no longer steers the work"
             );
             stop(
                 &f.viewer,

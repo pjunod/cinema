@@ -1289,6 +1289,12 @@ impl TranscodeManager {
         .await
     }
 
+    /// Film a rolling producer's source input reads at source speed before its
+    /// transfer epochs pace it: the same seconds as the ffmpeg burst above.
+    fn source_burst_from_settings(settings: &std::collections::BTreeMap<String, String>) -> f64 {
+        Self::num_from(settings, keys::HLS_BURST_SECS, HLS_BURST_SECS_DEFAULT)
+    }
+
     /// The scratch and ahead limits from settings already read, published as
     /// the current snapshot so the 2 s refresh and this start agree.
     pub(super) fn ahead_limits_for_start(
@@ -2063,6 +2069,7 @@ impl TranscodeManager {
         // already exists.
         let collect_retained = retain_output != Some(false);
         let pacing = Self::pacing_from_settings(&settings, false).await;
+        let source_burst_secs = Self::source_burst_from_settings(&settings);
 
         file.audio_offset_ms = if file.audio_streams.is_empty() {
             0
@@ -2888,11 +2895,11 @@ impl TranscodeManager {
             frozen_presentation: Some(frozen_presentation),
             hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
-            source_request: self.foreground_source_request(
+            source_request: self.rolling_source_request(
                 &file,
                 &session_id,
-                uuid::Uuid::new_v4(),
-                if source_telemetry {plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling} else {plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::RollingOrTransfer},
+                source_telemetry,
+                source_burst_secs,
             ),
             rolling_provenance,
             rolling_collection,
@@ -2938,16 +2945,26 @@ impl TranscodeManager {
             cache_location: None,
             control,
             publication: Mutex::new(RollingPublicationClock::default()),
-            native_split: rolling_split.then(|| Arc::new(
-                copyseg::NativeSplitInventory::with_budget(
-                    0,
-                    u64::try_from(RollingScratchSizing::session_ceiling(Self::ahead_limits_from(&settings)))
+            native_split: rolling_split.then(|| {
+                Arc::new(
+                    copyseg::NativeSplitInventory::with_budget(
+                        0,
+                        u64::try_from(RollingScratchSizing::session_ceiling(
+                            Self::ahead_limits_from(&settings),
+                        ))
                         .unwrap_or(0),
+                    )
+                    .with_audio_index(
+                        opts.audio
+                            .as_ref()
+                            .and_then(|audio| audio.source_index)
+                            .or(audio_index)
+                            .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+                    )
+                    .with_unprocessed_projection()
+                    .with_expected_layout(expected_layout.cloned()),
                 )
-                .with_audio_index(opts.audio.as_ref().and_then(|audio| audio.source_index).or(audio_index).or_else(|| file.audio_streams.first().map(|stream| stream.index)))
-                .with_unprocessed_projection()
-                .with_expected_layout(expected_layout.cloned())
-            )),
+            }),
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
             client: std::sync::OnceLock::new(),
@@ -2961,7 +2978,8 @@ impl TranscodeManager {
             automatic,
             kind: session_kind,
             audio_delivery: opts.audio.clone(),
-            source_audio_index: audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+            source_audio_index: audio_index
+                .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
             speaker_atmos_source: std::sync::OnceLock::new(),
             // An accurate transcode starts exactly at the requested start.
             media_origin_exact: true,
@@ -3830,6 +3848,7 @@ impl TranscodeManager {
             Self::rolling_retained_budget_from(&settings)
         };
         let pacing = Self::pacing_from_settings(&settings, true).await;
+        let source_burst_secs = Self::source_burst_from_settings(&settings);
         let retained_resume = !selected_core_copy
             && start_seconds > 0.0
             && file
@@ -3894,6 +3913,13 @@ impl TranscodeManager {
                 ) == "dvh1"
             {
                 logical["copyseg_dvh1_guard"] = serde_json::json!(1);
+            }
+            // The same for the sets it writes into bare keyframes.
+            if segmenting && video_options.retains_hevc_parameter_sets() {
+                logical["copyseg_entry_sets"] = serde_json::json!([
+                    plurx_core::hevc_configuration::ENTRY_SETS_REVISION,
+                    u32::from(video_options.hevc_parameter_sets_vary()),
+                ]);
             }
             let logical = serde_json::to_vec(&logical).ok();
             match logical {
@@ -4491,11 +4517,11 @@ impl TranscodeManager {
             frozen_presentation: Some(frozen_presentation),
             hdr10plus_outcome: std::sync::Mutex::new(None),
             fallback_analysis_interest: std::sync::Mutex::new(None),
-            source_request: self.foreground_source_request(
+            source_request: self.rolling_source_request(
                 &file,
                 &session_id,
-                uuid::Uuid::new_v4(),
-                if source_telemetry {plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling} else {plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::RollingOrTransfer},
+                source_telemetry,
+                source_burst_secs,
             ),
             rolling_provenance,
             rolling_collection,
@@ -4548,20 +4574,35 @@ impl TranscodeManager {
                 )
                 .with_writer_layout()
                 .with_startup_secs(rolling_startup_media_ms(1.0) as f64 / 1_000.0)
-                .with_audio_index(audio_delivery.and_then(|audio| audio.source_index).or(audio_index).or_else(|| file.audio_streams.first().map(|stream| stream.index)))
+                .with_audio_index(
+                    audio_delivery
+                        .and_then(|audio| audio.source_index)
+                        .or(audio_index)
+                        .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+                )
                 .with_eac3_channels(split_eac3_channels)
                 .with_expected_layout(expected_layout.cloned());
                 let split = if options.convert_dolby_vision {
                     split
                 } else {
-                    split.with_unprocessed_projection().with_hdr10_in_band(linux_hdr10_in_band)
+                    split
+                        .with_unprocessed_projection()
+                        .with_hdr10_in_band(linux_hdr10_in_band)
                 };
                 #[cfg(target_os = "linux")]
-                let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };
+                let split = if warm_head.is_some() {
+                    split.compare_prepared_head()
+                } else {
+                    split
+                };
                 #[cfg(target_os = "linux")]
                 let split = if resumed_split {
-                    split.require_resume_clock().with_native_cra_resume(native_cra_resume)
-                } else { split };
+                    split
+                        .require_resume_clock()
+                        .with_native_cra_resume(native_cra_resume)
+                } else {
+                    split
+                };
                 Arc::new(split)
             }),
             publication_worker_started: AtomicBool::new(false),
@@ -4577,7 +4618,8 @@ impl TranscodeManager {
             automatic,
             kind: copy_kind,
             audio_delivery: audio_delivery.cloned(),
-            source_audio_index: audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)),
+            source_audio_index: audio_index
+                .or_else(|| file.audio_streams.first().map(|stream| stream.index)),
             speaker_atmos_source: std::sync::OnceLock::new(),
             media_origin_exact: origin.exact,
             picture_lead_ms: (origin.lead_seconds * 1_000.0).round() as i64,

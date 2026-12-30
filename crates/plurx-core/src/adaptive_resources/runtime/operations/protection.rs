@@ -120,19 +120,18 @@ impl NodeResourceRuntime {
 pub(super) struct RoleProtection {
     paths: std::sync::Mutex<Option<Vec<String>>>,
     refunded: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    pub(super) direct: bool,
 }
 
 impl RoleProtection {
     pub(super) fn of(
         members: Option<&[crate::resource_custody::codec_v2::MemberPlan]>,
     ) -> Arc<Self> {
-        Self::new(members.map(scratch_child_paths))
-    }
-
-    /// `None` is an unknown plan: it protects every path.
-    fn new(paths: Option<Vec<String>>) -> Arc<Self> {
         Arc::new(Self {
-            paths: std::sync::Mutex::new(paths),
+            paths: std::sync::Mutex::new(members.map(scratch_child_paths)),
+            #[cfg(target_os = "linux")]
+            direct: super::direct_source::direct_plan(members),
             refunded: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -190,6 +189,12 @@ fn scratch_child_paths(members: &[crate::resource_custody::codec_v2::MemberPlan]
 mod role_protection_tests {
     use super::*;
 
+    fn fixture(paths: Option<Vec<String>>) -> Arc<RoleProtection> {
+        let role = RoleProtection::of(None);
+        *role.paths.lock().unwrap() = paths;
+        role
+    }
+
     fn overlaps(candidate: &Path, protected: &str) -> bool {
         let protected = Path::new(protected);
         candidate.starts_with(protected) || protected.starts_with(candidate)
@@ -197,7 +202,7 @@ mod role_protection_tests {
 
     #[test]
     fn a_recorded_role_protects_only_its_own_child_paths_until_refund() {
-        let role = RoleProtection::new(Some(vec!["/cache/renditions/owned".into()]));
+        let role = fixture(Some(vec!["/cache/renditions/owned".into()]));
         // Read without any bundle lock: an unrelated legacy path is free
         // while the bundle may be busy, and the role's own path, its parent
         // and its contents stay protected through close.
@@ -214,9 +219,9 @@ mod role_protection_tests {
 
     #[test]
     fn an_unknown_or_unreadable_record_protects_every_path() {
-        let unknown = RoleProtection::new(None);
+        let unknown = fixture(None);
         assert!(unknown.protects(Path::new("/anything"), overlaps));
-        let poisoned = RoleProtection::new(Some(Vec::new()));
+        let poisoned = fixture(Some(Vec::new()));
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = poisoned.paths.lock().expect("fresh record");
             panic!("poison the record");

@@ -259,6 +259,7 @@ internal fun EncoreSheet(title: String, tabs: List<EncorePanelTab>, onClose: () 
             Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 20.dp).navigationBarsPadding(),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            tabs[tab].header?.invoke()
             choices.forEach { choice ->
                 androidx.compose.runtime.key(tab, choice.key) {
                     EncoreSheetRow(

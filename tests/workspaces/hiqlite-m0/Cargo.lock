@@ -2533,7 +2533,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "plurx-core"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2553,6 +2553,7 @@ dependencies = [
  "ipnet",
  "kamadak-exif",
  "libc",
+ "qrcode",
  "quick-xml 0.41.0",
  "rayon",
  "rcgen",
@@ -2708,6 +2709,12 @@ dependencies = [
  "quote",
  "syn 3.0.9",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-xml"

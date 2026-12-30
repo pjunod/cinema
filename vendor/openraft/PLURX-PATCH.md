@@ -13,6 +13,10 @@ it shows exactly this patch.
 | # | Patch | Kind | Upstream | Drop condition |
 |---:|---|---|---|---|
 | 1 | Pre-vote before a timer-driven election | plurx policy | — | Never as a Plurx requirement; retire this implementation once the OpenRaft 0.10 port (C5, `docs/cluster/OPENRAFT-010-EVALUATION.md`) enables native pre-vote over an authenticated, negotiated RPC and the mixed-version case passes. |
+| 2 | Queue committed entries as log ranges, not in memory | generic bug | pending M6 | Upstream release bounds what waits for a state machine that cannot apply, and keeps a queued entry readable until it is applied. |
+| 3 | Added delay before this node's own election | plurx policy | — | Never; Plurx makes a voter whose storage refuses entries campaign last, and OpenRaft 0.9 offers only an on/off switch. |
+
+## Row 1: pre-vote
 
 - **What it fixes.** In 0.9.25 an expired election timer calls `Engine::elect`, which raises the
   term at once. A voter whose runtime was stalled sees an expired timer on resume even though the
@@ -50,6 +54,43 @@ Files: `src/engine/pre_vote.rs`, `src/engine/tests/pre_vote_test.rs`, `src/engin
 `src/engine/engine_impl.rs`, `src/engine/command.rs`, `src/engine/engine_output.rs`,
 `src/core/raft_core.rs`, `src/core/raft_msg/mod.rs`, `src/core/notify.rs`, `src/raft/mod.rs`,
 `src/network/network.rs`.
+
+## Row 2: bounded apply queue
+
+- **What it fixes.** `Command::Commit` read its entries at once and put them on the unbounded
+  channel to the state machine worker. While Hiqlite row 43 holds an entry its storage refuses,
+  that channel kept every later committed entry in memory.
+- **The mechanism.** `ApplyQueue` keeps index ranges. One range is with the worker, plus one for
+  each other state machine command queued behind it. Everything committed meanwhile is one pending
+  range. The worker reads the log itself, at most 64 entries at a time through
+  `limited_get_log_entries`, which the Hiqlite WAL also ends at 4 MiB (its row 8). So at most one
+  chunk is in memory; a single larger entry is read alone.
+- **A range must be readable in full.** A missing or short read is fatal, never skipped. Installing
+  a snapshot purges the log it covers, so that purge now waits until the install is done, and with
+  it every entry queued before it. This matters when a hold starts during a snapshot transfer; a
+  transfer cannot begin during one, because it goes through the same worker. No other purge waits:
+  that would stop heartbeats and votes for as long as an entry is held.
+- **Not covered:** the re-apply at startup reads 64 entries at a time with no byte limit, as before.
+- **Answers.** Each chunk answers its callers (`Response::ApplyPart`); only the last one finishes
+  the command. `finished_sm_seq` never moves back when a snapshot build ends late.
+- **What stays the same:** the order of state machine commands, and what counts as applied.
+- Tests: `core::sm::apply_queue::tests`, `core::sm::worker_test` (needs `--features storage-v2`).
+  The `snapshot` case of `plurx-cluster-check held-leader` shows that a held voter recovers after
+  the leader compacts past it. A hold that starts during a transfer has only the unit test.
+
+Files: `src/core/sm/apply_queue.rs`, `src/core/sm/worker.rs`, `src/core/sm/worker_test.rs`,
+`src/core/sm/mod.rs`, `src/core/sm/command.rs`, `src/core/sm/response.rs`, `src/core/raft_core.rs`,
+`src/raft/mod.rs`.
+
+## Row 3: election delay
+
+- `RuntimeConfigHandle::elect_delay` adds a duration to the election timeout checked by the tick.
+  It is separate from `elect`, so ending a hold never re-enables a node that is stopping.
+- A sole voter still elects at once, and `Trigger::elect` ignores the delay.
+- Hiqlite row 44 sets it. The `last-resort` case of `plurx-cluster-check held-leader` shows that a
+  delayed voter waits out the delay and still wins when no other can.
+
+Files: `src/config/config.rs`, `src/raft/runtime_config_handle.rs`, `src/core/raft_core.rs`.
 
 Cargo records this package as path-sourced, which means cargo-audit skips it. `scripts/vendor-audit-lock`
 restores its registry source and checksum from `registry-provenance.lock` before the second advisory
