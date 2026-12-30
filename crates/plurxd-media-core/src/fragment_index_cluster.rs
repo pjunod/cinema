@@ -994,14 +994,22 @@ async fn hydrate_inner(
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
-                    tracing::info!(cache_key = artifact.cache_key, holder = location.node_id, %error,
-                        "fragment-index holder did not answer");
+                    tracing::info!(
+                        cache_key = artifact.cache_key,
+                        holder = location.node_id,
+                        ?error,
+                        "fragment-index holder did not answer"
+                    );
                     return None;
                 }
             };
             if !response.status.is_success() {
-                tracing::info!(cache_key = artifact.cache_key, holder = location.node_id,
-                    status = response.status.as_u16(), "fragment-index holder refused its copy");
+                tracing::info!(
+                    cache_key = artifact.cache_key,
+                    holder = location.node_id,
+                    status = response.status.as_u16(),
+                    "fragment-index holder refused its copy"
+                );
             }
             let forget = if response.status == reqwest::StatusCode::NOT_FOUND {
                 Some(store_result::Operation::ForgetMissingPeerIndex)
