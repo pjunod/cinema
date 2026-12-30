@@ -384,6 +384,10 @@ pub(crate) const RETRYABLE_KINDS_SQL: &str =
 /// - `fragment_index_build` / `source_video_damaged`: the pass read the whole
 ///   source without a read or demux error, and its video holds NAL units
 ///   that do not parse, so no complete index of it can be built.
+/// - `fragment_index_build` / `publication_superseded`: not about the content,
+///   but as final. A requested rebuild replaced the generation this job
+///   builds, and the newer index serves the file, so a retry would only
+///   build that index once more.
 /// - `media_probe` / `probe_refused`: FFprobe ran to completion and refused
 ///   the file ([`ProbeError::is_file_verdict`](crate::error::ProbeError)). A
 ///   probe that could not run retries as `probe_failed`.
@@ -393,7 +397,10 @@ pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
         (kind, code),
         (
             "fragment_index_build",
-            "unsupported" | "source_video_short" | "source_video_damaged"
+            "unsupported"
+                | "source_video_short"
+                | "source_video_damaged"
+                | "publication_superseded"
         ) | ("media_probe", "probe_refused")
     )
 }
@@ -408,7 +415,7 @@ macro_rules! file_verdict_sql {
             $kind,
             " = 'fragment_index_build' AND COALESCE(",
             $code,
-            ", '') IN ('unsupported','source_video_short','source_video_damaged'))",
+            ", '') IN ('unsupported','source_video_short','source_video_damaged','publication_superseded'))",
             " OR (",
             $kind,
             " = 'media_probe' AND COALESCE(",
@@ -1763,6 +1770,7 @@ mod activity_tests {
                 Some("unsupported"),
                 Some("source_video_short"),
                 Some("source_video_damaged"),
+                Some("publication_superseded"),
                 Some("index_video_shortfall"),
                 Some("index_process_failed"),
                 Some("probe_refused"),
@@ -1790,6 +1798,10 @@ mod activity_tests {
         assert!(super::failure_is_file_verdict(
             "fragment_index_build",
             "source_video_damaged"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "fragment_index_build",
+            "publication_superseded"
         ));
         assert!(!super::failure_is_file_verdict(
             "fragment_index_build",

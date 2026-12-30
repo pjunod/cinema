@@ -2880,6 +2880,8 @@ impl HiqliteAuthStore {
         |store, admission, _| Box::pin(store.install_watch_signal_schema(admission)),
         |store, admission, _| Box::pin(store.install_subtitle_engine_receipts_schema(admission)),
         |store, admission, _| Box::pin(store.install_reader_turn_schema(admission)),
+        // After dispatch, whose publication trigger marks the requests ready.
+        |store, admission, _| Box::pin(store.install_analysis_ready_interest(admission)),
     ];
 
     /// `fresh` is true only while bootstrapping a new cluster.
@@ -6676,6 +6678,45 @@ impl HiqliteAuthStore {
         installed?;
         Err(StoreError::Migration(
             "queue upkeep install did not settle".into(),
+        ))
+    }
+
+    async fn has_analysis_ready_interest(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed catalog decides whether the trigger must be installed.
+            .query_consistent_map::<CountRow, _>(
+                "has_analysis_ready_interest",
+                "SELECT count(*) AS count FROM sqlite_master WHERE type='trigger' AND sql=$1",
+                params!(super::analysis_ready_interest::statements()[0]),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    /// The trigger standalone SQLite adds as v181, with its one-time repair of
+    /// rows stranded before it.
+    async fn install_analysis_ready_interest(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_analysis_ready_interest().await? {
+            return Ok(());
+        }
+        let statements =
+            std::iter::once("DROP TRIGGER IF EXISTS analysis_ready_settles_build_interest")
+                .chain(super::analysis_ready_interest::statements())
+                .map(|sql| validate_sql(sql).map(|()| (sql, params!())))
+                .collect::<Result<Vec<_>, _>>()?;
+        admit_schema_migration(admission)?;
+        let installed = self.schema_migration_transaction(statements).await;
+        if self.has_analysis_ready_interest().await? {
+            return Ok(());
+        }
+        installed?;
+        Err(StoreError::Migration(
+            "analysis ready interest install did not settle".into(),
         ))
     }
 

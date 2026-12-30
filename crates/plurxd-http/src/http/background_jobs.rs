@@ -72,8 +72,8 @@ fn valid_group(group: &str) -> Result<(), ApiError> {
 }
 
 /// A failed job whose last error is a verdict about its file
-/// ([`failure_is_file_verdict`]): a settled outcome, not a failure to attend
-/// to, and nothing a retry could change.
+/// ([`failure_is_file_verdict`]), or that a newer index replaced: a settled
+/// outcome, not a failure to attend to, and no reason to run it again.
 fn settled_verdict(job: &BackgroundJob) -> bool {
     job.state == JobState::Failed
         && failure_is_file_verdict(
@@ -1222,6 +1222,12 @@ async fn retry_job(
         ));
     }
     if settled_verdict(job) {
+        if job.last_error_code.as_deref() == Some("publication_superseded") {
+            return Err(ApiError::Conflict(
+                "A newer index of this file replaced the one this job was building, so there is nothing to run again."
+                    .into(),
+            ));
+        }
         return Err(ApiError::Conflict(
             "This file cannot be processed as it is, and running the job again would end the same way. A changed file is analysed again automatically."
                 .into(),
