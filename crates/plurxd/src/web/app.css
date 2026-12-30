@@ -4544,6 +4544,15 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .curation-dialog{width:min(640px,calc(100vw - 32px));max-height:85vh;overflow:auto}
 .curation-dialog label{display:block;margin:8px 0}
 .curation-dialog .row label{display:flex;margin:0}
+.dup-groups,.dup-shows{list-style:none;padding:0;margin:0}
+.dup-group{border:1px solid var(--line);border-radius:var(--radius);padding:10px 12px;margin:10px 0}
+.dup-group p{margin:4px 0}
+.dup-group p:empty{display:none}
+.dup-shows li{padding:4px 0;overflow-wrap:anywhere}
+.dup-why{margin:4px 0;padding-left:18px}
+.dup-blocked{color:var(--warn)}
+.dup-actions [aria-disabled=true]{opacity:.5;cursor:default}
+.dup-actions{justify-content:flex-end;gap:8px;margin-top:6px}
 .home-entries{list-style:none;padding:0;margin:10px 0;border:1px solid var(--line);border-radius:var(--radius)}
 .home-entry{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line)}
 .home-entry:last-child{border-bottom:0}

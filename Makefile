@@ -1671,10 +1671,10 @@ cinema-remote-browser-check: # Run Cinema browser contracts with provisioned Pla
 		"$$@" --test tests/web/cinema-remote-direction.browser.cjs tests/web/cinema-remote.browser.cjs tests/web/cinema-remote-live.browser.cjs tests/web/cinema-remote-couch.browser.cjs tests/web/meridian.browser.cjs tests/web/marquee.browser.cjs tests/web/title-logo.browser.cjs
 
 .PHONY: library-rows-browser-check
-library-rows-browser-check: # Test grouped library rows with the provisioned Playwright browser
+library-rows-browser-check: # Test grouped library rows and the duplicate-show finder with provisioned Playwright
 	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
-		--test tests/web/library-rows.browser.cjs
+		--test tests/web/library-rows.browser.cjs tests/web/duplicate-shows.browser.cjs
 
 .PHONY: activity-browser-check
 activity-browser-check: # Test that Activity keeps opened rows, filters and scroll through refreshes, in a real browser

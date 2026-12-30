@@ -37810,6 +37810,36 @@ async fn scan_identity_repair_contract() {
             ".1080p",
         )
         .await;
+        let evidence = store
+            .show_identity_evidence(library.id)
+            .await
+            .expect("duplicate-show evidence");
+        assert_eq!(
+            evidence
+                .files
+                .iter()
+                .filter(|file| file.show_id == fourth.0)
+                .map(|file| (file.episode_id, file.path.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                fourth.2,
+                "/contract/repair/Other Synthetic/Season 1/Other Synthetic.S01E01.1080p.mkv"
+            )],
+            "{backend}: each file names its owning show and episode"
+        );
+        let groups = plurx_core::store::find_duplicate_shows(evidence, &library.paths);
+        assert!(
+            groups
+                .iter()
+                .any(|group| group.show_ids() == [third.0, fourth.0]),
+            "{backend}: the split pair is found: {groups:?}"
+        );
+        assert!(
+            groups
+                .iter()
+                .all(|group| !group.show_ids().contains(&first.0)),
+            "{backend}: a repaired show is no longer a duplicate"
+        );
         let stale_snapshot = store
             .identity_repair_snapshot(library.id, &[third.0, fourth.0])
             .await
