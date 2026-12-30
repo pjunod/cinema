@@ -49,3 +49,37 @@ statistics or resume a partial scan from its spool across helper rebuilds with
 the same functional identity. A release or job ID alone cannot establish which
 binary decoded those pictures. Require a fresh isolated spool or verified
 provenance for every reused input. Otherwise leave producer_sha256 null.
+
+## Library result, December 2026
+
+The December 18 snapshot covered 84 Profile 7 titles. Of those, 34 were
+classified as MEL (one by sampling). The other 50 were known or possible FEL.
+The whole-title pairing check had the following outcomes by December 28.
+
+| Outcome | Titles |
+| --- | ---: |
+| Passed the strict check | 48 |
+| Typed pairing refusal (exit 4) | 0 |
+| Decoder failure with independently observed layer drift (exit 1) | 1 |
+| Removed from the library before measurement | 1 |
+
+One additional content check on a sampled MEL title exited 3. It belongs to
+the 34 MEL titles. The count of 48 measures successful passes. It cannot
+establish picture identity when both pictures inherit a single timestamp.
+
+In the failed title, a base picture was missing near 3,478.85 seconds.
+The enhancement picture survived. Each sampled access unit still contained
+a picture of each layer. Six early samples had coincident keyframes. In
+eight later samples, enhancement keyframes arrived one access unit late.
+Metadata changes were also one frame late at all 16 sampled cuts after
+the gap. These samples do not establish a continuous offset. The full and
+resumed passes both failed during packet submission before the helper
+could compare the decoded pictures. Generic decoder failures alone do not
+identify pairing loss.
+
+The [decoder matrix](../fel_pair_matrix/README.md#results-on-real-decoders)
+shows how drift can also pass the timestamp check silently. Recovery needs
+an independent match for both the enhancement picture and its metadata.
+The damaged base pictures remain undecodable. Verify a fresh common
+random-access point and compare recovered frames against the independent
+composition oracle before crediting any recovered span.

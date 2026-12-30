@@ -172,7 +172,7 @@ impl CountedClient {
         self.client.local_db_applied_mark().ok()
     }
 
-    /// Hiqlite patch 44: this node's database pinned at each entry that
+    /// Hiqlite patch 45: this node's database pinned at each entry that
     /// inserts into the registered table. `None` for a remote client.
     pub(crate) fn local_applied_cuts(&self) -> Option<hiqlite::AppliedCutReceiver> {
         self.client.local_db_applied_cuts().ok()
@@ -191,6 +191,22 @@ impl CountedClient {
         deadline: tokio::time::Instant,
     ) -> Result<Option<hiqlite::ProposalHold>, hiqlite::Error> {
         self.client.hold_local_db_proposals(deadline).await
+    }
+
+    /// Hiqlite patch 44: the committed entry this node's own storage refuses.
+    /// Process-local; not a replicated operation.
+    pub fn local_db_held_entry(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<Option<hiqlite::HeldEntry>>, hiqlite::Error> {
+        self.client.local_db_held_entry()
+    }
+
+    /// Hiqlite patch 44: start no further proposal on this node until the
+    /// guard drops. Process-local; not a replicated operation.
+    pub async fn close_local_db_proposals(
+        &self,
+    ) -> Result<hiqlite::ProposalsClosed, hiqlite::Error> {
+        self.client.close_local_db_proposals().await
     }
 
     /// Hiqlite patch 31: wait, by `deadline`, for this node's own database

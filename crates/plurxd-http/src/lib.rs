@@ -159,6 +159,7 @@ mod sharing_network;
 mod sharing_node;
 #[cfg(test)]
 mod sharing_protocol_fixture;
+mod sharing_route;
 pub(crate) use plurxd_media_core::source_custody;
 pub(crate) use plurxd_media_core::source_input;
 pub(crate) use plurxd_media_core::source_probe;
@@ -2289,7 +2290,7 @@ pub async fn boot_observing(
     let native_managed = desktop.is_some();
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let native_managed = false;
-    sharing_host::claim_own_node_egress(&state);
+    sharing_host::claim_route(&state);
     tokio::spawn(sharing_host::run(
         state.clone(),
         background_loops.token(),

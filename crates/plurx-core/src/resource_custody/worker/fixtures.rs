@@ -93,6 +93,37 @@ impl Drop for SettlementReplyGate {
     }
 }
 
+/// One uncertain COMMIT for the next operation of one live journal worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommitFault {
+    /// The transaction is durable; only its acknowledgement is lost.
+    LostAcknowledgement,
+    /// COMMIT reports an error and nothing was stored.
+    NothingStored,
+}
+fn commit_faults() -> &'static Mutex<BTreeMap<Uuid, CommitFault>> {
+    static FAULTS: OnceLock<Mutex<BTreeMap<Uuid, CommitFault>>> = OnceLock::new();
+    FAULTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+/// Keyed by journal: every runtime of one test process shares its owner ID.
+pub(super) fn fail_next_commit(journal: Uuid, fault: CommitFault) {
+    commit_faults()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(journal, fault);
+}
+pub(super) fn before_run(storage: &mut storage::Storage) {
+    let fault = commit_faults()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&storage.witness.journal_id);
+    match fault {
+        Some(CommitFault::LostAcknowledgement) => storage.fail_after_commit_once = true,
+        Some(CommitFault::NothingStored) => storage.fail_commit_once = true,
+        None => {}
+    }
+}
+
 pub(super) fn after_run(
     owner: Uuid,
     owned: &Arc<Mutex<OwnedOperation>>,

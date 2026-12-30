@@ -52,9 +52,14 @@ internal object LiveTvKeyAdapter {
  */
 internal fun Modifier.liveTvInputAdapter(
     enabled: Boolean,
+    surface: LiveTvInputSurface,
     route: (LiveTvContractInput) -> Boolean,
 ): Modifier = this.onPreviewKeyEvent { event ->
     if (!enabled) return@onPreviewKeyEvent false
+    // On Android TV the screen's BackHandler receives the same remote
+    // press. Let it own Back so hiding the overlay cannot also exit fullscreen.
+    // Escape and touch devices still go through the input policy here.
+    if (surface == LiveTvInputSurface.TenFoot && event.key == Key.Back) return@onPreviewKeyEvent false
     val input = LiveTvKeyAdapter.decode(event) ?: return@onPreviewKeyEvent false
     route(input)
 }

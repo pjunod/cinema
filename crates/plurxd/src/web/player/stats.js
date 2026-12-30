@@ -1245,6 +1245,13 @@ function piRenditionCodec(codecs){
   return !code?null:code==="mp4a.40.34"?"MP3":code.startsWith("mp4a")?"AAC":code==="ac-3"?"AC-3":code==="ec-3"?"E-AC-3"
     :piName(PI_AUDIO_CODEC,code);
 }
+// Whether the server said it renders this session's soundtrack to 7.1.4.
+function playbackHeightRender(p){
+  const action=p.deliveredAudio&&p.deliveredAudio.action,bound=p.deliveredAudioFor;
+  const track=p.audio&&p.audio[p.curAudio];
+  return !!(action&&action.kind==="encode"&&action.codec==="pcm_s24le"&&action.layout==="7.1.4"
+    &&bound&&p.sessionId&&bound.session===p.sessionId&&track&&bound.track===track.index);
+}
 // The audio this session delivers, best evidence first:
 // 1. the server's description of what it sends (the source track only where
 //    the source is what is sent: direct play, or a copy);
@@ -1253,6 +1260,8 @@ function piRenditionCodec(codecs){
 // 3. the rendition the player loaded, as its playlist declares it.
 // Without any of them there is no reading: the source track never stands in.
 function playbackInfoDeliveredAudio(p,sentAudio){
+  // Channels rendered from the objects, so never named after the object format.
+  if(playbackHeightRender(p)) return "7.1.4 PCM (object render)";
   if(sentAudio) return sentAudio;
   const action=p.deliveredAudio&&p.deliveredAudio.action,bound=p.deliveredAudioFor;
   const track=p.audio&&p.audio[p.curAudio];
@@ -1415,6 +1424,7 @@ async function pollSessionHealth(force){
         &&typeof renderPlayerInfo==="function")renderPlayerInfo();
       delete p.healthPollFailed;
       p.healthObservedAt=performance.now();
+      if(p.health?.producer_state==="failed"&&p.deliveredAudio) replaceFailedHeightRender(p).catch(()=>{});
       // A cached transcode is one whose first sample is already complete.
       if(p.sessionId){
         const decided=p.cachedTranscodeSessions||(p.cachedTranscodeSessions=new Map());

@@ -1,4 +1,4 @@
-//! Plurx patch 44: a read-only view of the database pinned at one log entry.
+//! Plurx patch 45: a read-only view of the database pinned at one log entry.
 //!
 //! [`crate::NodeConfig::applied_cut_table`] names one table. When the writer
 //! commits an entry that inserted into it, it opens a read transaction before

@@ -30,6 +30,7 @@ patched = [
     "src/config_toml.rs",
     "src/dashboard/query.rs",
     "src/error.rs",
+    "src/held_entry.rs",
     "src/helpers.rs",
     "src/http_client.rs",
     "src/lib.rs",

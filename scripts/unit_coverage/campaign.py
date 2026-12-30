@@ -38,7 +38,7 @@ QUALIFICATION_WORKSPACE = ['default-workspace', 'ignored-cgnat-sharing', 'augmen
 QUALIFIED_ELSEWHERE = {'store_contract', 'schema_lineage_upgrade', 'cluster_activation', 'cluster_activity'}
 # Sharing sends a container's egress through its own node, so this daemon test
 # cannot pass in the campaign's Docker container. sharing-restart-native.yml
-# runs it in a VM, and the coverage report requires that run at the same commit.
+# runs it in a VM on its own. It adds no coverage data, so coverage does not wait for it.
 QUALIFIED_NATIVELY = {'sharing_daemon_restart'}
 HERE = Path(__file__).resolve().parent
 AUGMENTED = (
@@ -425,7 +425,7 @@ class Campaign:
                         RUSTUP_TOOLCHAIN=RUST, PYTHONDONTWRITEBYTECODE='1',
                         CARGO_TERM_COLOR='never', PLURX_BUILD_SHA=args.source_commit,
                         PLURX_BUILD_REF='main', SOURCE_DATE_EPOCH=str(args.source_epoch),
-                        PLURX_SHARING_FIXTURE_IP='100.127.250.2')
+                        PLURX_SHARING_FIXTURE_IP=args.fixture_ip)
         self.env['PATH'] = self.env['CARGO_HOME'] + '/bin:' + self.env.get('PATH', '/usr/bin:/bin')
         self.env['LLVM_PROFILE_FILE'] = str(self.output / 'profiles/%p-%m.profraw')
 
@@ -712,7 +712,7 @@ class Campaign:
             probe.bind((str(address), 0))
         self.verify_normal_bins(receipt)
         directories = self.test_env(metadata)
-        failed = False
+        failures = []
         harnesses = (
             ('sharing-plurxd', 'plurxd-http', 'plurxd_http', 'lib', ('sharing_',)),
             ('sharing-sharing_daemon_restart', 'plurxd', 'sharing_daemon_restart', 'test', ()),
@@ -722,12 +722,25 @@ class Campaign:
                 continue
             binary = self.artifact(receipt, package, target, kind)
             names = self.names(tag, binary, directories[package], ignored=True, filters=filters)
-            failed |= bool(self.run(tag, [binary, '--ignored', '--exact',
-                           *sorted(names), '--test-threads=1'], cwd=directories[package],
-                           bound=3600, check=False))
+            status = self.run(tag, [binary, '--ignored', '--exact', *sorted(names),
+                                    '--test-threads=1'], cwd=directories[package],
+                              bound=3600, check=False)
+            if status:
+                # Only campaign.log leaves the runner on failure. Include the
+                # selected libtest names, never fixture output or panic bodies.
+                failed = set()
+                with (self.output / 'logs' / (tag + '.log')).open(errors='replace') as log:
+                    for line in log:
+                        summary = line.strip()
+                        if summary.startswith('test ') and summary.endswith(' ... FAILED'):
+                            case = summary.removeprefix('test ').removesuffix(' ... FAILED')
+                            if case in names:
+                                failed.add(case)
+                detail = ', '.join(sorted(failed)) or 'no failed case reported'
+                failures.append(f'{tag} exited {status}: {detail}')
         self.verify_normal_bins(receipt)
-        if failed:
-            raise RuntimeError('one or more ignored sharing harnesses failed')
+        if failures:
+            raise RuntimeError('one or more ignored sharing harnesses failed: ' + '; '.join(failures))
 
     def augmented(self):
         expanded = self.output / 'expanded'
@@ -863,6 +876,7 @@ class Campaign:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--fixture-ip', choices=('100.127.250.2', '100.127.251.2'), default='100.127.250.2')
     parser.add_argument('--source-archive', type=Path, required=True)
     parser.add_argument('--source-sha256', required=True)
     parser.add_argument('--source-commit', required=True)

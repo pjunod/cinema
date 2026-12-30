@@ -105,18 +105,17 @@ private extension View {
 
 #if os(tvOS)
 /// tvOS fills a focused row with white, where the quiet grey cannot be read.
-/// Marquee puts dark ink on every focused control (contract §5).
+/// Every layout's row gets the same white, so every layout gets dark ink.
 struct TVSettingsSecondaryText: ViewModifier {
     let color: Color
     @Environment(\.isFocused) private var isFocused
-    @Environment(\.marqueeTV) private var marqueeTV
 
-    static func color(_ base: Color, focused: Bool, marquee: Bool) -> Color {
-        marquee && focused ? MarqueeTVFocus.ink : base
+    static func color(_ base: Color, focused: Bool) -> Color {
+        focused ? MarqueeTVFocus.ink : base
     }
 
     func body(content: Content) -> some View {
-        content.foregroundStyle(Self.color(color, focused: isFocused, marquee: marqueeTV))
+        content.foregroundStyle(Self.color(color, focused: isFocused))
     }
 }
 #endif

@@ -478,7 +478,7 @@ impl Client {
         Ok(state.raft_db.applied_mark.handle())
     }
 
-    /// Plurx patch 44: receive this node's read cuts, one per committed insert
+    /// Plurx patch 45: receive this node's read cuts, one per committed insert
     /// into `NodeConfig::applied_cut_table`. A new receiver replaces the last
     /// one. Remote clients return an error; there is no HTTP fallback.
     #[cfg(feature = "sqlite")]
@@ -879,6 +879,49 @@ impl Client {
             .metrics(condition, "local database Raft condition")
             .await
             .map_err(|error| Error::Timeout(error.to_string()))
+    }
+
+    /// Plurx patch 44: the entry this node's own storage refuses, and since
+    /// when. Local clients only.
+    #[cfg(feature = "sqlite")]
+    pub fn local_db_held_entry(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<Option<crate::HeldEntry>>, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Connect("the held entry requires a local node client".to_owned())
+        })?;
+        Ok(state.raft_db.storage_drain.held())
+    }
+
+    /// Plurx patch 44: start no further proposal to this node's database Raft
+    /// until the returned guard drops. Unlike [`Self::hold_local_db_proposals`]
+    /// it does not wait for those in flight. Local clients only.
+    #[cfg(feature = "sqlite")]
+    pub async fn close_local_db_proposals(&self) -> Result<crate::ProposalsClosed, Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Connect("closing local proposals requires a local node client".to_owned())
+        })?;
+        Ok(state.raft_db.proposals.close().await)
+    }
+
+    /// Bound this node's own database to `pages`, so its writer meets a
+    /// genuine `SQLITE_FULL`. Not replicated.
+    #[cfg(feature = "validation-test-helpers")]
+    pub async fn validation_limit_local_db_pages(&self, pages: u32) -> Result<(), Error> {
+        let state = self.inner.state.as_ref().ok_or_else(|| {
+            Error::Connect("the page limit requires a local node client".to_owned())
+        })?;
+        use crate::store::state_machine::sqlite::writer::WriterRequest;
+        let (ack, limited) = tokio::sync::oneshot::channel();
+        state
+            .raft_db
+            .sql_writer
+            .send_async(WriterRequest::LimitDatabasePages { pages, ack })
+            .await
+            .map_err(|error| Error::Channel(error.to_string()))?;
+        limited
+            .await
+            .map_err(|error| Error::Channel(error.to_string()))
     }
 
     /// Get cluster metrics for the database Raft.

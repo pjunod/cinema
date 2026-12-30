@@ -19,7 +19,7 @@ cause.
    into `cluster_replica_checks`. It is an ordinary log entry, so every node
    applies it at the same log index. The insert is conditional, so two nodes
    that both believe they lead start one check.
-2. **Each node pins its database at that entry.** Vendor patch 44: when the
+2. **Each node pins its database at that entry.** Vendor patch 45: when the
    writer commits an insert into the registered table, it opens a read-only
    connection and starts a read transaction before it applies the next entry.
    SQLite's WAL then shows that connection the database exactly as the entry

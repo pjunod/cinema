@@ -51,6 +51,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
+#[cfg(all(target_os = "linux", test))]
+pub(crate) use worker::fixtures::CommitFault;
 #[cfg(target_os = "linux")]
 pub(crate) use worker::owned_operation_requested_bytes;
 pub use worker::{CustodyJournal, PendingOperation};
@@ -78,6 +80,16 @@ pub(crate) fn extinct_rolling_copy_capacity(
     resources.cpu_ns_per_second = 0;
     resources.processes = 0;
     Some(resources)
+}
+
+/// What a producer still takes once the host has rebooted: the disk space of
+/// its files. Its processes, memory, descriptors and hardware sessions ended
+/// with the boot (`ended_processes::rebooted_producers`).
+pub(crate) fn rebooted_producer_capacity(resources: ResourceVector) -> ResourceVector {
+    ResourceVector {
+        scratch_bytes: resources.scratch_bytes,
+        ..ResourceVector::default()
+    }
 }
 
 /// Obligations of THIS process whose rolling-copy process tree was proven

@@ -1709,7 +1709,7 @@ fn k06_final_clock_directory_reads_sender_fence_in_same_snapshot() {
     assert!(read("learner").is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn k06_startup_activation_retains_deadline_without_reclassifying_clock() {
     // An actual standalone guard supplies no invented remote membership
     // or clock samples. This isolates phase budget from valid clock age.
@@ -1725,7 +1725,9 @@ async fn k06_startup_activation_retains_deadline_without_reclassifying_clock() {
     admission
         .revalidate()
         .expect("before original phase deadline");
-    tokio::time::sleep_until(deadline).await;
+    // Only the phase timer advances. A descheduled test cannot spend its
+    // budget constructing the admission, and the real clock proof stays live.
+    tokio::time::advance(deadline - tokio::time::Instant::now()).await;
     assert!(matches!(
         admission.revalidate(),
         Err(MembershipError::Internal(_))

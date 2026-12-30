@@ -22,11 +22,13 @@ enum EncoreTitleFacts {
         return "S\(season) · E\(episode)"
     }
 
-    /// `2024 · 52 min`: the one quiet line beside the pills.
-    static func metadata(_ item: Item, durationMs: Int?) -> String {
+    /// `2024 · 52 min`: the one quiet line beside the pills. A genre goes
+    /// between them where the page has one to give.
+    static func metadata(_ item: Item, genre: String? = nil, durationMs: Int?) -> String {
         var parts: [String] = []
         if item.isBook || item.isAudiobook, let author = item.author, !author.isEmpty { parts.append(author) }
         if let year = item.year ?? item.airDate.flatMap({ Int($0.prefix(4)) }) { parts.append(String(year)) }
+        if let genre, !genre.isEmpty { parts.append(genre) }
         if let durationMs, durationMs > 0 { parts.append(DetailView.tvRuntimeLabel(durationMs)) }
         return parts.joined(separator: " · ")
     }

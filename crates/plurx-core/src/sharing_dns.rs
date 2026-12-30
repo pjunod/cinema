@@ -86,9 +86,8 @@ async fn question(
         }
         PinnedEgress::LocalAddress(_) => return Err(unavailable()),
         PinnedEgress::Interface(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
-        // The own node's SOCKS listener carries TCP only: ask the same fixed
-        // resolver over TCP through it.
-        PinnedEgress::OwnNode(_) => return tcp_question(resolver, egress, &bytes, &query).await,
+        // Asked for its device list instead, before any DNS question.
+        PinnedEgress::OwnNode(_) => return Err(unavailable()),
     };
     let socket = tokio::net::UdpSocket::bind(bind)
         .await
@@ -146,6 +145,17 @@ async fn tcp_question(
 /// bind to the qualified egress, and return numeric answers for a pinned dial.
 pub async fn resolve_tailnet(name: &str, egress: &PinnedEgress) -> Result<Vec<IpAddr>, StoreError> {
     validate_tailnet_name(name)?;
+    if let PinnedEgress::OwnNode(node) = egress {
+        return tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::sharing_dial::addresses(node, name),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .filter(|addresses| !addresses.is_empty())
+        .ok_or_else(unavailable);
+    }
     let name = Name::from_ascii(format!("{name}.")).map_err(|_| unavailable())?;
     tokio::time::timeout(Duration::from_secs(1), async {
         let (v4, v6) = tokio::join!(

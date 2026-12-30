@@ -1,6 +1,7 @@
 # Encore design contract — Theater home on Marquee, for the five native clients
 
 **Status:** ready to build · **Written:** 2026-12-26 · **Contract version:** 1
+(§5.4 and §5.5, shared libraries and library channels, added 2026-12-28)
 · **Applies to:** Cinema on Android phone, Android tablet, Google TV, iPhone,
 iPad and Apple TV
 
@@ -153,6 +154,98 @@ Extra large are two; columns always fill the width evenly.
 | Library | `ipad-library` | Columns fill the margins; each chip opens a popover attached to it, with a tick | IPAD-08 |
 | Live TV | `and-tab-live` · `ipad-live` | One toolbar row; picture with its controls and what is next on one side, the channel list on the other | AND-22, IPAD-13 |
 | Settings | `and-tab-settings` · `ipad-settings` | Category list beside one pane; poster size shows a live preview | AND-27, IPAD-07 |
+
+### 5.4 Shared libraries
+
+A title from another server uses the screens a title of your own uses: Home,
+Libraries, the library grid, the title page, Search and the player. There is
+no separate "Shared with you" place under Encore, and no second set of cards,
+pages or player controls. The other layouts keep their shared screens. The
+server is always named in words, "From Juniper" (the server's own name, or
+"Another server"), with the two-people mark; never an id.
+
+| Screen | Renderings | Shared titles |
+|---|---|---|
+| Home | `gtv-shared-home` | In the one Continue Watching row, placed by when each was last watched, with the share mark on the artwork and the server named in the band. A server that is offline or busy adds nothing and Home says nothing about it. A title that arrives late takes neither focus nor the featured place |
+| Libraries, Apple | `gtv-shared-libraries` · `gtv-shared-offline` · `and-states` | A shelf per shared library after your own, with its count and "From Juniper". One notice per server that cannot be reached, with `Try again` |
+| Libraries, Android and Google TV | as built, below | Cards after your own libraries: "312 movies · From Juniper" (the count and the server on separate lines on a television). On a television, focusing a shared card shows its first titles underneath, headed "In Films". A server that is away keeps its card, reading "Can't reach Juniper"; `Try again` is under the cards on a television and in place of the artwork on a phone |
+| Library grid | `gtv-shared-library` · `and-shared-library` · `gtv-shared-states` | The library page's cards and toolbar, with the server beside the count and without `Files` or the letter strip |
+| Title page | `gtv-shared-title` · `atv-shared-title` · `atv-shared-unavailable` · `and-shared-title` · `and-tab-shared-title` | The Encore title page |
+| Player | `gtv-shared-player` · `atv-shared-player` · `gtv-shared-states` | The Encore player, with "From Juniper" among the pills |
+| Search | `gtv-shared-search` | Your server's results first; each shared library's follow as it answers |
+
+Android draws Libraries as cards because Encore's Android Libraries page is
+cards; the four drawings of shelves show what Apple draws.
+
+What differs from a title of your own, and why:
+
+| Difference | Why |
+|---|---|
+| `Resume`, `Start over`, `Mark watched` and `More`; no Watchlist, Favorite, download, tags, channel making, binge plan or caption generation. A shared show or season cannot be marked as a whole | Those lists, files and jobs belong to your server, or the sharing server offers no such call |
+| The selection line comes from the file. One sound track shows its name; several with none chosen show "3 audio tracks"; Subtitles reads "Off" until one is chosen. No `Default` tag, no Atmos or DTS:X, no Dolby Vision FEL or MEL | The page asks the other server for no playback decision, which would be a live, rate-limited round trip; and the file facts do not carry a default track or object audio |
+| `Sort` offers only the orders the server returned (an older server: title only); the count shows only for the whole list (Show: All); seasons and episodes have no chips; there is no jump to a letter | The other server's list is read a page at a time by cursor |
+| A resolution badge only where the server sent one (not on seasons, episode lists or Continue Watching, or from an older server) | Nothing is guessed |
+| No trick-play thumbnails; no Info panel. `More` carries one status line, "Playback", and `Report a problem`; its other choices are per platform. Only captions the other server has already made are offered | Shared playback carries no thumbnails or full playback facts, and a viewer cannot ask the other server to make captions |
+| Android: the Audio panel of a one-track title says "This title has one sound track." Apple: the `Audio` button is absent instead | Each follows its platform's player |
+| Apple's `More` also offers `Go to Films` (the shared library) and its title page shows other titles from that library; Android shows neither | Android's page was built without them |
+| Shared search results come after yours, from the first page of each library; the line reads "12 results · 4 from shared libraries", or "· Juniper could not be searched". With no results anywhere: "Nothing found" and what was searched | Your own results do not wait for another server |
+
+When the other server cannot help, the page says what it knows:
+
+| Case | What the viewer sees |
+|---|---|
+| Opened from a card while the server is away | The page from the card's own title, year and artwork, "Can't reach Juniper", `Try again` (focused) and `More`; no playback or marking |
+| Opened cold (remote control, restored page) | The Encore message screen, "Can't reach Juniper", `Try again` |
+| Read, but it will not start (`delivery_status` unavailable) | "Juniper can't play this right now. It may be offline or busy.", the saved place, `Try again`, `Mark watched`, `More` |
+| No longer shared | "This title is no longer shared by Juniper", `Go back` |
+| Busy, or your own server unreachable | "Juniper is busy right now"; "Can't reach your server" |
+| A start that takes a while | "Starting on Juniper" with `Stop`; no percentage, because there is no progress figure |
+| It drops out while playing | "Juniper stopped answering", the saved place, `Try again` and `Close` |
+
+A shared episode names its series (Continue Watching, the title page) only
+when the viewer's own server is on the version that adds `show_title`.
+
+### 5.5 Library channels
+
+Channels is a view of Live TV (`On now · Guide · Recordings · Channels` on a
+television and on a phone; tablets also list Channels in their rail or bar,
+and iPhone and iPad have their own Channels tab). It is drawn with Live TV's
+parts, not as a second page.
+
+| Screen | Renderings | What is built |
+|---|---|---|
+| Television, On now | `atv-channels-now` · `gtv-channels-now-a` · `gtv-channels-states` | The picture with its programme, what is next, and `Watch` or `Full screen`, `Watch from start`, `Favorite`, beside a list of channels. `View` switches between On now and the Guide |
+| Guide and a later programme | `gtv-channels-guide` · `gtv-channels-later` | Live TV's guide with your channels in it. A later programme opens a panel: `Play now`, `Watch <channel>`, `Open <title>` |
+| Full screen | `atv-channel-full` | On a television: `Pause` (`Resume live` when paused), `Watch from start`, `Guide`, `Channels`, `More`, with Up and Down changing channel while the controls are hidden; Google TV follows Live TV's full screen. On Android touch: `Pause`, `From start`, `Channels`, `More` |
+| Phone and tablet | `and-channels` · `and-channel-playing` · `and-tab-channels` · `and-states` | The same, with `New channel` and, where the viewer may, `Edit`. A tablet has one amber `Full screen` while a channel plays |
+
+Rules:
+
+- A channel row shows the artwork of what is on in the number's place, the
+  channel, the programme and the time left. A channel that cannot play says
+  why ("Getting ready", "Switched off", or that nothing is scheduled).
+- `Watch` joins the programme on now where it is. `Watch from start` plays
+  that title from the beginning, outside the channel.
+- There is no Record anywhere, and the bar shows where the programme is but
+  cannot be dragged.
+- Channels are made and edited on phones, tablets and the web only; a
+  television with none says so.
+- There is no Subtitles or Audio control in full screen on Android, Google TV
+  or Apple TV. iPhone and iPad list the stream's subtitle tracks under `More`.
+- On an Android phone, and on any Android screen that shows Live TV's four
+  views, the channel guide is under `More`: the `Guide` segment there is the
+  antenna's guide.
+- A playing channel stops when the app leaves the screen, as Live TV does
+  (on iPhone and iPad, not while picture in picture carries it).
+
+Two standing exceptions to the [UI design reference](UI-DESIGN-REFERENCE.md):
+on the channel pages a television's focus arrives on the channel being
+watched, not on the primary button (as the approved Encore Live TV page
+does); and a shared library has no jump bar.
+
+The drawings of 2026-12-28 named above are in
+[docs/mockups/encore/](../mockups/encore/). A line under a board says where
+the build differs on purpose.
 
 ## 6. Home in other layouts
 

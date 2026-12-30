@@ -48,6 +48,11 @@ pub enum WriterRequest {
         hold: ValidationPrecommitHold,
         registered: oneshot::Sender<()>,
     },
+    #[cfg(feature = "validation-test-helpers")]
+    LimitDatabasePages {
+        pages: u32,
+        ack: oneshot::Sender<()>,
+    },
     #[cfg(test)]
     HoldForStartupDrain {
         entered: oneshot::Sender<()>,
@@ -1196,6 +1201,13 @@ CREATE TABLE IF NOT EXISTS _metadata
                     let _ = release.blocking_recv();
                 }
                 #[cfg(feature = "validation-test-helpers")]
+                WriterRequest::LimitDatabasePages { pages, ack } => {
+                    conn.pragma_update(None, "max_page_count", pages)
+                        .expect("the page limit to be set");
+                    let _ = ack.send(());
+                }
+
+                #[cfg(feature = "validation-test-helpers")]
                 WriterRequest::RegisterPrecommitHold { hold, registered } => {
                     precommit_hold = Some(hold);
                     let _ = registered.send(());
@@ -1463,7 +1475,7 @@ fn publish_then_send<T: ReplyOutcome>(
     }
     mark.publish(applied.map(|log_id| log_id.index));
     send_reply(kind, applied, tx, value);
-    // Plurx patch 44: after the reply, which it must not delay, and before
+    // Plurx patch 45: after the reply, which it must not delay, and before
     // this thread takes the next entry, which the cut must not see.
     if let Some(conn) = conn {
         mark.cuts
@@ -3204,7 +3216,7 @@ mod applied_mark_tests {
         fixture.shutdown().await;
     }
 
-    /// Plurx patch 44: a cut shows what its own entry left and nothing later,
+    /// Plurx patch 45: a cut shows what its own entry left and nothing later,
     /// and only a committed insert into the registered table pins one.
     #[tokio::test]
     async fn a_cut_is_the_database_at_its_own_entry() {

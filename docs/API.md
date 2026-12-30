@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 527 routes declared by the ordinary listener's
+As of 2026-12-26, Cinema has 530 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 527 routes across the registered routers.
+plurx has 530 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -449,7 +449,9 @@ candidate must not attach a saved token, and the answer must carry nothing a
 stranger should not read. The cluster's other ingress origins are therefore
 *not* here — they live behind `GET /api/v1/cluster/ingress` (§19).
 
-Fields: `name`, `version` (bare semver, which is what clients compare), `build`
+Fields: `name` (the configured name; the default `plurx` means nobody chose
+one, so a client must not list or title a server with it: use the announced
+hostname), `version` (bare semver, which is what clients compare), `build`
 (git description), `built_at`, `instance_id`, `node_id`,
 `cluster_advertisement`, `present_nodes` (the replicated
 `cluster.present_nodes` switch, default `false`: whether Plex clients are
@@ -516,6 +518,12 @@ admin can be neither deleted nor demoted**, and **you cannot delete
 yourself**. They surface as 409 `cannot remove admin from the last admin
 account`, 409 `cannot delete the last admin`, and 400 `you cannot delete the
 account you are signed in with`.
+
+Deleting an account also ends its playback. While a server still runs or
+releases one of its adaptive playbacks the account is kept and the answer is
+409 `this account still has playback in progress; stop it and try again in a
+few minutes; a server that played it must be running to finish`. What remains of a deleted account's playback history stays under
+its old ID, and no later account ever gets that ID.
 
 Passwords must be at least 8 characters. A duplicate username is 409. Setting
 a password deletes every token of that user in the same transaction;
@@ -2496,7 +2504,7 @@ existing cache and source budgets. The hint creates no viewer session.
 |---|---|---|---|
 | POST | `/files/{id}/hls/sessions` | bearer | Creates a session; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/startup-decision` | full bearer | Previews local playback using stored evidence; body ≤ 64 KiB |
-| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, the setting that keeps it off, or why this title stays on the Dolby Vision 8.1 conversion), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`; a title the answering node's stored FEL verdict refused is `none` with the reason in `next` and no `ready` stage, because a play of that recipe declines it; the row reads that node's verdict for the title's native output only, so a play at another raster or rate, or on a peer with another encoder class, follows its own verdict), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
+| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, the setting that keeps it off, or why this title stays on the Dolby Vision 8.1 conversion), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`; `none` carries the reason in `next` when Play would decline Full FEL: the answering node's stored FEL verdict refused the recipe this device's play asks for (no `ready` stage), or, with no stages and no `prepare`, the title scan found no full enhancement layer, the node's current encoder cannot rebuild that layer (unless the media pool may place the play on a peer that advertises it), or the device's capabilities admit no such recipe, e.g. a display that lists Dolby Vision without HDR10; a play served by a peer with another encoder class follows that peer's own verdict), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
 | POST | `/files/{id}/hls/prepare-startup` | full bearer | Accepts fresh VOD create inputs for bounded copy preparation; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/continuous-candidates` | bearer | Read-only continuous-quality pair negotiation; body ≤ 64 KiB (§9.6) |
 | POST | `/files/{id}/hls/continuous-sessions` | bearer | Creates a continuous-quality family session; body ≤ 64 KiB (§9.6) |
@@ -3484,10 +3492,10 @@ verify automatically after an administrator enables the route.
 |---|---|---|---|
 | GET, PUT | `/api/v1/files/{id}/subtitles/{index}/timing` | bearer with `who` checked for PUT | Read or shift a stored AI track by `offset_ms` within ±15 seconds. The `track_id` query binds the action to the stable track. For a downloaded provider track, GET with `track_id=provider:<id>`, `sync_audio_index` (audio ordinal) and `original_dialogue=true` previews timing against a saved speech transcript of that file revision. Returns `track_id`, `audio_index`, `vtt_sha256` of the original subtitle, `rate`, `offset_ms` and `confidence`. Apply `cue_ms * rate + offset_ms` before manual trim. Missing or inconclusive speech returns 400. A stale track returns 409. The preview never changes shared timing. |
 | GET, PUT | `/api/v1/ai-subtitles/preferences` | bearer | Read or save the current account's subtitle `language` and `mode` (`auto`, `always`, or `off`). Accounts without a saved preference follow the server defaults. |
-| GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
+| GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. A node's `label` is its hostname for an admin and its node id for anyone else. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
 | PUT | `/api/v1/ai-subtitles/settings` | admin bearer | Replace the document; the body is every field plus `expected_revision`. A stale revision is `409 configuration_conflict`. |
 | GET | `/api/v1/files/{id}/ai-subtitles` | bearer | Describe the existing English track or the available AI route for this file. The optional `target` defaults to `en`. Pass `audio_index` for the soundtrack in the player. |
-| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. A text route whose source track must first be extracted and finds no CPU thread free within a few seconds answers 503 `subtitle_pending` with `Retry-After`; ask again. |
+| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. A text route whose source track must first be extracted answers at once with `state` `queued` and `reason` `preparing_source`, and extracts it afterwards; keep reading the operation. If that track proves unusable, an `auto` operation changes its `route` to `audio`. |
 | GET | `/api/v1/ai-subtitles/operations/{id}` | bearer | Read the current account’s exact operation, including progress and stored-track identity. |
 | GET | `/api/v1/ai-subtitles/operations/{id}/cues` | bearer | Read up to 90 seconds of accepted cues and report the contiguous coverage around the requested position. |
 | PUT, DELETE | `/api/v1/ai-subtitles/operations/{id}/viewer` | bearer | Update or release this account's playback demand. PUT takes `position_ms`, `playback_rate`, and optional `playback_id`. DELETE takes optional `playback_id` as a query parameter. |
@@ -5194,7 +5202,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/internal/v1/media/quality-candidates` | 64 KiB | Exact-request cluster authentication precedes source access. Returns this worker’s recipe-bound quality candidates for the source stamp, device capabilities, selected tracks, audio offset and presentation. Four concurrent reads and a 2 s deadline bound inspection; no encoder starts. Invalid requests return 400, exhausted read permits 429 and deadline expiry 504. The caller retains the worker identity; unavailable or older workers supply no candidate evidence. |
 | POST | `/internal/v2/media/quality-candidates` | 64 KiB | Exact-request cluster authentication precedes source access. Accepts the catalog request, remaining `budget_ms` and optional expected planning binding. Returns validated candidates, `complete` and typed `causes`; deadline expiry retains validated partial rows with incomplete status. Four read permits are shared with v1; the request bounds inspection to the shorter remaining allowance or 1.5 s. Invalid bodies return 400 and exhausted permits 429. No encoder starts. Protocol 8 workers carry dispatch bindings; v1 fallback is incomplete discovery evidence and cannot dispatch a canonical recipe. |
 | POST | `/api/v1/internal/media/shared-cache-canary` | 1 KiB | Proves shared-cache identity and generation |
-| GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
+| GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Each object is authorized as an idempotent signed read (five-second proof, the read budget), because one copy asks for hundreds in a row. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
 | GET | `/internal/media/scrub-previews/{file_id}` | — | This node's scrub preview manifest for a file, plus `idle_ms` since its last sheet was written; 404 when it holds none. Signed cluster read request; it never asks a third node |
 | POST | `/internal/media/scrub-previews/{file_id}/make` | empty | Asks this node to make a file's scrub previews because another node's viewer opened it. 202 when it is free, can open the file and puts it first; 409 when not. Signed cluster request |
 | GET | `/internal/media/scrub-previews/{file_id}/{generation}/{sheet}` | — | One of this node's sheets as JPEG. Signed cluster read request; at most four at a time per peer and eight in all, else 429 |
@@ -5372,7 +5380,10 @@ including errors, carries `Cache-Control: no-store`.
 | GET / PUT | `/api/v1/sharing/settings` | Read or save the sharing enabled choice. Saving either choice succeeds independently of readiness. |
 | GET | `/api/v1/sharing/status` | Read this serving node's timestamped listener, certificate, egress and import observations. Unobserved host Serve and node-key state are `unknown`. |
 | GET / PUT | `/api/v1/sharing/endpoints` | Read or replace approved source endpoints with `expected_revision` CAS. |
-| DELETE | `/api/v1/sharing/own-node` | Admin. Docker only (404 elsewhere); `409 sharing_own_node_enabled` while sharing is on. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
+| PUT | `/api/v1/sharing/route` | Admin. Choose the Tailscale that carries this server's sharing: `{"route":"own_node"}` or `{"route":"host"}`. The host keeps carrying sharing until Cinema's own device is ready. `409 sharing_route_container` in a container, `409 sharing_own_node_unavailable` for an installation without the programs, `409 sharing_route_host_unavailable` for `host` on a computer with no Tailscale installed. |
+| POST | `/api/v1/sharing/route/retire` | Admin. After a switch, end the host's old address: unpublish it, remove Cinema's Serve rule and end its device shares. `404 sharing_route_nothing_to_retire`; `409 sharing_route_not_ready`, `sharing_route_last_address` or `sharing_route_host_unavailable`, each leaving the old address to a later try. |
+| POST | `/api/v1/sharing/exports/{id}/device-links` | Admin. Single-use Tailscale links (`shares`) for this Cinema's current devices that the recipient of an existing share has not accepted, and the names they have (`accepted`). An unaccepted earlier link is replaced. The share itself does not change. |
+| DELETE | `/api/v1/sharing/own-node` | Admin. `404 sharing_own_node_absent` where Cinema has no device of its own; `409 sharing_own_node_enabled` while sharing uses it. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
 | GET / PUT | `/api/v1/sharing/network-authorization` | Inspect the Tailscale account link and its cleanup facts, or seal a verified user-owned Tailscale API key; never returns the key. In a cluster every member gives the same answer (`scope: "cluster"`), asked of the server that keeps the key (`holder_node_id`, `holder_reachable`, `holder_in_cluster`); `last_error` is why the last pass over ended shares did not finish, with the `last_error_status` and `last_error_message` Tailscale gave; `stranded` lists records Cinema cannot finish, each with a `reason`. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
 | DELETE | `/api/v1/sharing/network-authorization/stranded/{invitation}` | Admin. Discard Cinema's record of a share it cannot finish (`reason` `other_account`, `unknown_outcome` or `unreadable`); nothing is changed at Tailscale. `404 sharing_not_found`; `409 sharing_network_not_stranded` when Cinema can act on the record again; `503 sharing_network_holder_unreachable` when the server that keeps the key does not answer. |
 | GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name`, `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
@@ -5478,7 +5489,13 @@ readiness and does not prove reachability from another Cinema. States distinguis
 `permission_required`, `port_conflict`, `node_sign_in_required`,
 `tailnet_locked`, `native_setup_required` and `unavailable`.
 `native_setup_required` describes a native installation needing its installed
-service or manual private forwarding. In Docker, `own_node: true` marks
+service or manual private forwarding. `route` is `host`, `own_node` or `unresolved` (the saved
+choice could not be read, and nothing is dialled), `container: true` marks a
+container, which has no choice, `own_node_available: true` an installation that
+carries Cinema's own Tailscale, `own_node_kept: true` a server that went back to
+the host's Tailscale and still holds its own device's sign-in, `switching: true` a switch whose new device is
+not ready yet, and `retiring` the host's old address while it is still
+published. `own_node: true` marks
 Cinema's own Tailscale device ([own node](features/SHARING-OWN-NODE.md)):
 `node_sign_in_required` carries an optional `sign_in_url` (only
 `https://login.tailscale.com/` links) when no API key is saved,
@@ -5528,6 +5545,16 @@ extension applies to item details; catalogue pages keep their bounded summary
 records. The web detail page also renders the already-delivered year, genres,
 video, audio and subtitle facts.
 
+An episode's `item` in the Continue Watching and item detail replies carries
+`show_title`, its series' title, under the name Local episodes use. This
+server reads it from the Source as two more metadata batches (the seasons,
+then their shows) on the connection the reply came from, so any deployed
+Source supports it. The field is absent on other kinds, and on an episode
+whose season or show is missing, not shared or in another library, whose
+lookups failed or together took over 1.5 seconds, or which came after the
+reply's 200-item authority check was full. Absence never changes
+`availability`. Catalogue pages, children and `items:batch` do not carry it.
+
 Shared Auto decisions use a supported encoded plan when an HEVC remux has no
 usable HLS index: Shared playback cannot use Local's continuous progressive
 remux fallback. The Source selects the plan before initial preparation, with
@@ -5536,7 +5563,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 
 | Method | Absolute path | Operation |
 |---|---|---|
-| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names. Availability is explicitly unverified until the Source is read. |
+| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names, from this server's own active imports and assignments. No Source is contacted, so one that is away hides nothing. `availability` is always `unverified`: whether a Source is reachable is learned from its own `/shared/imports/{import}/libraries`, which answers 503 while it is away. |
 | GET | `/api/v1/shared/imports/{import}/libraries` | Read current Source libraries visible through this viewer's assignments. |
 | GET | `/api/v1/shared/imports/{import}/libraries/{library}/items` | Read a bounded catalogue page with its Source cursor. Optional `sort` (`title`, `added`, `year`, `resolution`) and `show` (`all`, `unwatched`, `inprogress`, `watched`). Rows carry `resolution` and this viewer's `watch`; the first page also returns `sorts` (the orders this Source offers) and, unfiltered, `total`. `watched` and `inprogress` come from this server's own history (at most 200, newest first). |
 | GET | `/api/v1/shared/imports/{import}/items/{item}/children` | Read a bounded page of children after authorizing the current parent item. |

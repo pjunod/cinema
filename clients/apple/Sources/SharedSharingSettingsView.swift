@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SharedSharingSettingsView: View {
+    @EnvironmentObject private var model: AppModel
     @State private var summaries: [(String, String)] = []
     @State private var errors: [String] = []
     @State private var busy = false
@@ -8,7 +9,8 @@ struct SharedSharingSettingsView: View {
         Form {
             SharedSharingEnableSection()
             Section {
-                SharedLibrariesEntry(card: false)
+                // Under Encore they are on the Libraries page.
+                if model.layout != .encore { SharedLibrariesEntry(card: false) }
                 NavigationLink { SharedSharingManagementView() } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Servers and invitations")

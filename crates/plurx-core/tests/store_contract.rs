@@ -195,6 +195,8 @@ mod subtitle_text;
 mod subtitle_translation_upgrade;
 #[path = "store_contract/token_proofs.rs"]
 mod token_proofs;
+#[path = "store_contract/user_identity.rs"]
+mod user_identity;
 
 #[cfg(feature = "hiqlite-contract-tests")]
 use std::borrow::Cow;
@@ -466,6 +468,7 @@ const USER_METHODS: &[&str] = &[
     "list_users_page",
     "delete_user",
     "delete_user_preserving_admin",
+    "user_has_open_adaptive_playback",
     "count_admins",
     "set_password",
     "reset_password_and_revoke_tokens",
@@ -14894,6 +14897,122 @@ async fn replicated_maintenance_indexes_install_and_reopen() {
     }
 }
 
+/// A voter adds the queue upkeep command (standalone v180) to a catalog that
+/// predates it or holds a trigger with other text, and reopening leaves it as
+/// it is. Until then maintenance runs through the first command.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_queue_upkeep_installs_and_reopens() {
+    const REPLACED: &str = "CREATE TRIGGER queue_upkeep_command AFTER INSERT ON queue_upkeep_commands BEGIN SELECT 1; END";
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("queue upkeep client");
+    let telemetry = cluster._root.path().join("queue-upkeep.db");
+    // Object count, and the count of rows no pass may leave behind.
+    let state = || async {
+        let mut found = Vec::new();
+        for sql in [
+            "SELECT COUNT(*) AS value FROM sqlite_master WHERE name GLOB 'queue_upkeep_*' AND sql<>$1",
+            "SELECT COUNT(*) AS value FROM background_jobs WHERE state='queued' AND id<>$1",
+        ] {
+            let rows: Vec<I64Value> = client
+                .query_consistent_map(sql, hiqlite::params!(REPLACED))
+                .await
+                .expect("read the queue upkeep state");
+            found.push(rows[0].value);
+        }
+        (found[0], found[1])
+    };
+    // A queued job whose one waiter is past its deadline.
+    let overdue = |id: &'static str| {
+        let client = client.clone();
+        async move {
+            client
+                .txn([
+                    ("INSERT INTO background_jobs(id,kind,payload_version,payload_json,dedupe_key,priority,state,not_before_ms,created_at_ms,updated_at_ms) VALUES($1,'library_scan',1,'{}',$1,1,'queued',0,1,1)", hiqlite::params!(id)),
+                    ("INSERT INTO background_job_waiters(request_scope,request_id,request_digest,job_id,consumer_kind,consumer_ref,priority,state,deadline_ms,receipt_expires_ms,created_at_ms,updated_at_ms) VALUES('internal',$1,'digest',$1,'library','1',1,'pending',1000,9000000,1,1)", hiqlite::params!(id)),
+                ])
+                .await
+                .expect("queue overdue work")
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("commit overdue work");
+        }
+    };
+    drop(
+        HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+            .await
+            .expect("bootstrap with the queue upkeep command"),
+    );
+    assert_eq!(state().await, (8, 0), "bootstrap installs every object");
+
+    for (older, remaining, before, after) in [
+        (
+            &["DROP TABLE queue_upkeep_commands"][..],
+            0,
+            "first-command",
+            "installed",
+        ),
+        (
+            &["DROP TRIGGER queue_upkeep_command", REPLACED][..],
+            7,
+            "other-text",
+            "replaced",
+        ),
+    ] {
+        client
+            .txn(older.iter().map(|sql| (*sql, hiqlite::params!())))
+            .await
+            .expect("restore an older catalog")
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("commit the older catalog");
+        let store = HiqliteAuthStore::open(client.clone(), &telemetry)
+            .await
+            .expect("strict open reads a catalog without the command");
+        assert_eq!(state().await, (remaining, 0));
+        overdue(before).await;
+        assert!(store.maintain_jobs(2_000).await.expect("first command"));
+        assert_eq!(state().await, (remaining, 0), "the first command ran");
+        drop(store);
+        for _ in 0..2 {
+            drop(
+                HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+                    .await
+                    .expect("voter installs the queue upkeep command"),
+            );
+            assert_eq!(state().await, (8, 0));
+        }
+        let store = HiqliteAuthStore::open(client.clone(), &telemetry)
+            .await
+            .expect("open with the command");
+        // Only the told pass can succeed while the first command refuses.
+        for sql in [
+            "CREATE TRIGGER refuse_first BEFORE INSERT ON background_job_maintenance_commands BEGIN SELECT RAISE(ABORT,'first command'); END",
+            "DROP TRIGGER refuse_first",
+        ] {
+            if sql.starts_with("DROP") {
+                overdue(after).await;
+                assert!(store.maintain_jobs(2_000).await.expect("told pass"));
+                assert_eq!(state().await, (8, 0), "the told pass ran");
+            }
+            client
+                .execute(sql, hiqlite::params!())
+                .await
+                .expect("refuse the first command for one pass");
+        }
+    }
+}
+
 /// A voter adds the reader turns (standalone v179) to a catalog that predates
 /// them, reopening keeps them, and an incomplete set refuses.
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -23941,6 +24060,7 @@ async fn sqlite_import_verification_refusals_have_teeth() {
 // establish behavior independently; listing a method never proves a test ran.
 const RECENT_SOURCE_METHODS: &[&str] = &[
     "analysis_coordination",
+    "analysis_phase_turn_is_over",
     "analysis_source_phase_current",
     "attach_dv_title_viewer",
     "begin_analysis_source_phase",
@@ -23970,6 +24090,7 @@ const RECENT_SOURCE_METHODS: &[&str] = &[
     "put_copy_index_v3_location",
     "quarantine_copy_index_v3_head",
     "record_copy_index_source_attestation",
+    "renew_analysis_coordination",
     "retire_analysis_coordination_claim",
     "retire_queued_analysis_coordination",
     "retire_stranded_analysis_coordination",
@@ -24439,13 +24560,20 @@ fn contract_inventory_matches_every_store_method() {
     // 722 -> 723: `title_logos` reads the logos of a whole page of titles in
     // one statement, for Home. Named in MEDIA_METHODS, covered on both
     // backends by title_logos_follow_the_current_match_and_are_asked_once.
-    // No new trait or supertrait of `Store`.
     // 723 -> 724: `want_reader_for_analysis_coordination` asks for a reader
     // for the copy index a viewer's start wants. Named in
     // BACKGROUND_JOB_METHODS, covered on both backends by
     // reader_turns::a_plays_copy_index_gets_the_next_reader_on_every_backend.
+    // 724 -> 725: `user_has_open_adaptive_playback` says why an account's
+    // deletion was refused. Named in USER_METHODS, covered on both backends by
+    // account_retirement_rejects_active_adaptive_work_and_keeps_closed_receipts
+    // and deleting_an_account_keeps_closed_adaptive_history_and_every_fence.
+    // 725 -> 727: renew_analysis_coordination and analysis_phase_turn_is_over, the
+    // charge and the slice of a play's copy index. Exercised by
+    // reader_turns::an_index_build_does_not_pay_for_a_plays_index_on_every_backend and
+    // reader_turns::a_plays_index_stops_after_its_slice_when_others_wait_on_every_backend.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 724, "review the Store method count");
+    assert_eq!(declared.len(), 727, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -48544,8 +48672,10 @@ async fn replicated_v47_store_migrates_the_read_indexes_on_daemon_open() {
         downgrade_dv_request_provenance(client).await;
         // v60 also adds a column. Remove its dependent triggers before replaying
         // that step, including when the v48 index migration itself is a no-op.
+        // The queue upkeep triggers name the column too and go with their table.
         client
             .txn([
+                ("DROP TABLE queue_upkeep_commands", hiqlite::params!()),
                 (
                     "DROP TRIGGER background_transcode_producer_recorded",
                     hiqlite::params!(),
