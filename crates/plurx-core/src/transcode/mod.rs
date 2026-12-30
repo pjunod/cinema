@@ -622,8 +622,9 @@ impl CopyVideoOptions {
         self.retain_hevc_parameter_sets
     }
 
-    /// Whether the source's census recorded that its in-band parameter sets
-    /// redefine the record. A rolling copy keeps the sets of every title, so
+    /// Whether the source's in-band parameter sets redefine the record, or, on
+    /// a rolling copy, may do so because nobody has measured it yet
+    /// ([`Self::with_rolling_census`]). A rolling copy keeps the sets of every title, so
     /// there retention alone does not say this. It decides from which point the
     /// rolling copy writes sets into bare keyframes, so it is in no argv, and
     /// a VOD copy, which reads the whole film first, does not ask it.
@@ -631,16 +632,19 @@ impl CopyVideoOptions {
         self.hevc_parameter_sets_vary
     }
 
-    /// Take the census verdict from the catalog's stored probe, for options
-    /// built from another probe of the same source.
+    /// What a rolling copy's writer assumes about the source's parameter sets,
+    /// from the census in the catalog's stored probe.
     ///
-    /// The census is grafted onto the stored probe. A start that plans from a
-    /// probe it has just taken of the source sees the media facts but not that
-    /// record, so without this it would copy a varying title as an unmeasured
-    /// one. A record for another revision of the file says nothing here.
-    pub fn with_recorded_census(mut self, source: &MediaFile, stored_probe: Option<&str>) -> Self {
+    /// A start may plan from a probe it has just taken of the source, which
+    /// has the media facts but not that record, so the record is read here.
+    /// A revision with no record is copied like a varying one: the start does
+    /// not wait for the census, and writing sets a constant title only repeats
+    /// costs bytes, while leaving out sets a varying title redefines breaks a
+    /// seek back.
+    pub fn with_rolling_census(mut self, source: &MediaFile, stored_probe: Option<&str>) -> Self {
         self.hevc_parameter_sets_vary |=
-            hevc_census::in_band_parameter_sets_vary(source, stored_probe);
+            hevc_census::in_band_parameter_sets_vary(source, stored_probe)
+                || hevc_census::needs_census(source, stored_probe);
         self
     }
 

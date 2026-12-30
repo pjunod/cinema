@@ -3472,7 +3472,7 @@ impl TranscodeManager {
         // the create's plan (D3b).
         let RollingStartInputs {
             mut file,
-            probe_json: mut stored_probe,
+            probe_json: stored_probe,
             settings,
             item_title,
             #[cfg(target_os = "linux")]
@@ -3589,24 +3589,10 @@ impl TranscodeManager {
         let probe_json = if let Some(report) = selected_planning.as_ref() {
             Some(report.report.document().to_owned())
         } else {
-            crate::hevc_census::probe_json_for_copy_from(
-                self.store.as_ref(),
-                &file,
-                stored_probe.take(),
-            )
-            .await
-            .ok()
-            .flatten()
+            stored_probe.clone()
         };
         #[cfg(not(target_os = "linux"))]
-        let probe_json = crate::hevc_census::probe_json_for_copy_from(
-            self.store.as_ref(),
-            &file,
-            stored_probe.take(),
-        )
-        .await
-        .ok()
-        .flatten();
+        let probe_json = stored_probe.clone();
         file.audio_offset_ms = if file.audio_streams.is_empty() {
             0
         } else {
@@ -3721,9 +3707,9 @@ impl TranscodeManager {
             preserve,
             options.convert_dolby_vision,
         );
-        // This start's own probe of the source carries no census record.
-        #[cfg(target_os = "linux")]
-        let video_options = video_options.with_recorded_census(&file, stored_probe.as_deref());
+        // The census is in the stored probe only. An unmeasured revision does
+        // not hold the start: `measure_after_first_publication` records it.
+        let video_options = video_options.with_rolling_census(&file, stored_probe.as_deref());
         // Generated HDR10+ for a stripped copy on a display with no known
         // peak, from the title's current scan. Its picture clock needs a
         // timestamped container: `-copyts` passes a transport stream's

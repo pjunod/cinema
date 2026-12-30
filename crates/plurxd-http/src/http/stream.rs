@@ -1786,10 +1786,11 @@ async fn decision_for_file(
     decision.delivered_audio =
         playback::resolve_audio_for_method(&file, &q.profile(decision_now_ms), decision.method);
     // Only a copy needs the census; an encode never carries the source's
-    // parameter sets, and a direct play serves them untouched.
+    // parameter sets, and a direct play serves them untouched. A copy with no
+    // index to look up does not wait for it either.
     let local_derivation = matches!(marker_policy, PlanningReadPolicy::LocalDerivation);
     let probe_json = if local_derivation && decision.method == playback::PlaybackMethod::Remux {
-        crate::hevc_census::probe_json_for_copy(state.store.as_ref(), &file).await?
+        crate::hevc_census::probe_json_for_decision(state.store.as_ref(), &file).await?
     } else {
         // Source planning must not mutate its revision witness or launch an
         // anonymous census. Actual Source preparation owns physical work.

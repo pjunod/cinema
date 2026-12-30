@@ -599,20 +599,27 @@ mod tests {
             .with_parameter_set_retention(true);
         assert!(!options.hevc_parameter_sets_vary());
 
-        let recorded = options.with_recorded_census(&file, Some(&varying));
+        let recorded = options.with_rolling_census(&file, Some(&varying));
         assert!(recorded.hevc_parameter_sets_vary());
-        assert_eq!(
-            options.with_recorded_census(&file, Some(&constant)),
-            options
-        );
-        assert_eq!(options.with_recorded_census(&file, None), options);
+        assert_eq!(options.with_rolling_census(&file, Some(&constant)), options);
+        assert_eq!(options.with_rolling_census(&file, None), options);
 
+        // With no record for this revision the start does not wait for one, so
+        // the copy is written as if the film varied.
         let mut replaced = file.clone();
         replaced.mtime += 1;
+        assert!(options
+            .with_rolling_census(&replaced, Some(&constant))
+            .hevc_parameter_sets_vary());
+        assert!(options
+            .with_rolling_census(&file, Some(fresh))
+            .hevc_parameter_sets_vary());
+
+        // A run that could not tell keeps the historical decision.
+        let inconclusive = probe_with(&Census::from_observations(&file, &[], false));
         assert_eq!(
-            options.with_recorded_census(&replaced, Some(&varying)),
-            options,
-            "a record of another revision says nothing about this one"
+            options.with_rolling_census(&file, Some(&inconclusive)),
+            options
         );
     }
 
