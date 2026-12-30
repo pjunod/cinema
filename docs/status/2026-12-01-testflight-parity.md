@@ -1,1 +1,1 @@
-- **2026-12-01 · Cinema TestFlight parity** — Codex verified build 2984 in both internal and external testing on iOS and tvOS. [Publishing checks](../PUBLISHING.md#24-testflight) cover both platforms. [PR #2165](http://192.168.4.7:3000/noirr/plurx/pulls/2165) documents the signing job and review steps.
+- **2026-12-01 · Cinema TestFlight parity** — Codex verified internal and external testing on iOS and tvOS. PR #2165 documents the [signing job and review checks](../PUBLISHING.md#24-testflight).
