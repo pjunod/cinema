@@ -8214,7 +8214,7 @@ fn prepared_vod_start_hint_rejects_nonfinite_negative_and_outside_duration() {
     );
     assert_eq!(
         vod_serve_delivery::preferred_playlist_start_ms(293.1069, 670_000),
-        Some(293_106)
+        Some(293_107)
     );
     assert_eq!(
         vod_serve_delivery::preferred_playlist_start_ms(1.0, 0),

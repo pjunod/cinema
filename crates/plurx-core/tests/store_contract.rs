@@ -574,6 +574,7 @@ const MEDIA_METHODS: &[&str] = &[
     "find_movies_by_directory",
     "find_book",
     "find_show",
+    "scan_show_candidates",
     "find_shows_by_directory",
     "find_season",
     "find_episode",
@@ -24573,7 +24574,9 @@ fn contract_inventory_matches_every_store_method() {
     // Named in BACKGROUND_JOB_METHODS, covered on both backends by
     // claim_local_verdict.rs.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 728, "review the Store method count");
+    // 728 -> 729: scan_show_candidates resolves library-scoped provider matches and
+    // ambiguous titles in scan_identity_directory_contract on both backends.
+    assert_eq!(declared.len(), 729, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -28683,6 +28686,45 @@ async fn analysis_history_contract_runs_through_dyn_store() {
         assert_eq!(summary.total, 2, "backend {backend}");
         assert_eq!(summary.working, 1, "backend {backend}");
         assert_eq!(summary.ready, 1, "backend {backend}");
+
+        // Removing the target retires the request. The shared job still
+        // exists, but cannot put this row back in the working queue.
+        assert_eq!(
+            store
+                .retire_analysis_requests_for_node("analysis-node", 30)
+                .await
+                .expect("retire target"),
+            1,
+            "{backend}"
+        );
+        let retired = store
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 31,
+                },
+                None,
+            )
+            .await
+            .expect("retired history");
+        let removed = retired
+            .rows
+            .iter()
+            .find(|row| row.request_id == "analysis-history-new")
+            .expect("retained cancellation");
+        assert_eq!(removed.state, "cancelled", "{backend}");
+        assert_eq!(removed.request_error_code, "node_removed", "{backend}");
+        assert!(removed.job_id.is_empty(), "{backend}");
+        assert!(removed.job_state.is_empty(), "{backend}");
+        let summary = store.analysis_status_summary(None).await.expect("summary");
+        assert_eq!(summary.total, 2, "{backend}");
+        assert_eq!(summary.ready, 1, "{backend}");
+        assert_eq!(summary.working, 0, "{backend}");
+        assert_eq!(summary.queued, 0, "{backend}");
     })
     .await;
 }
@@ -36956,7 +36998,7 @@ async fn scan_identity_directory_contract() {
         .await;
 
         let candidates = store
-            .find_shows_by_directory(shows.id, directory, 5)
+            .find_shows_by_directory(shows.id, directory, 5, false)
             .await
             .expect("directory shows");
         assert_eq!(
@@ -36964,8 +37006,12 @@ async fn scan_identity_directory_contract() {
             vec![season_owner, oldest],
             "{backend}: incoming-season owner first, nested/sibling/library evidence excluded"
         );
+        let by_title = store.scan_show_candidates(shows.id, "Old display title", None, None).await.expect("title candidates");
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].id, oldest);
+        assert!(store.scan_show_candidates(shows.id, "Old display title", None, Some(123)).await.expect("id first").is_empty());
         let oldest_first = store
-            .find_shows_by_directory(shows.id, directory, 9)
+            .find_shows_by_directory(shows.id, directory, 9, false)
             .await
             .expect("directory shows without season owner");
         assert_eq!(
@@ -37592,10 +37638,7 @@ async fn scan_identity_repair_contract() {
             .put_progress(user.id, first.2, 1_000, Some(10_000))
             .await
             .expect("surviving watch");
-        store
-            .put_progress(user.id, second.2, 8_000, Some(10_000))
-            .await
-            .expect("losing watch");
+
         let copy_user = store
             .create_user("identity-repair-copy-viewer", "hash", false)
             .await
@@ -37621,13 +37664,31 @@ async fn scan_identity_repair_contract() {
             .identity_repair_snapshot(library.id, &[first.0, second.0])
             .await
             .expect("repair snapshot");
+        let mut conflicting = snapshot.clone();
+        let mut other = conflicting
+            .watches
+            .iter()
+            .find(|row| row.user_id == user.id)
+            .expect("surviving row")
+            .clone();
+        other.item_id = second.2;
+        other.position_ms = 8_000;
+        conflicting.watches.push(other);
+        let blocked =
+            plurx_core::store::plan_identity_repair(conflicting).expect("conflicting watches");
+        assert!(!blocked.ready());
+        assert_eq!(blocked.watch_conflicts.len(), 1);
+        assert!(blocked
+            .blockers
+            .iter()
+            .any(|b| b.code == "conflicting_watch_history"));
         let plan = plurx_core::store::plan_identity_repair(snapshot.clone()).expect("repair plan");
         assert!(plan.ready(), "{backend}: {:#?}", plan.blockers);
         assert_eq!(plan.survivor_show_id, Some(first.0));
         assert_eq!(plan.file_moves.len(), 1);
         assert_eq!(plan.file_moves[0].file_id, second.3);
         assert_eq!(plan.file_moves[0].new_item_id, first.2);
-        assert_eq!(plan.watch_conflicts.len(), 1);
+        assert!(plan.watch_conflicts.is_empty());
         assert_eq!(plan.watch_copies.len(), 1);
 
         let now = SystemTime::now()

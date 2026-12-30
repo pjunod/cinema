@@ -3344,20 +3344,39 @@ async fn staged_successor_action(
     // A rolling successor is primed only on this node (`RollingRemoteOwner`),
     // and a deferred FEL stage is VOD, so only a local owner may carry one.
     let local = successor.owner_node_id == state.node_id && !remote_fel;
-    if !crate::media_sessions::staged_successor_recipe_is_valid(&recipe, local)
-        || recipe.incarnation_id != successor.incarnation_id
-        || successor.principal != recipe.principal
-        || recipe.request.playback_id != successor.playback_id
-        || start.session_id != successor.session_id
-        || start.media_origin_ms != Some(successor.media_origin_ms)
-        || !crate::playback_control::is_node_relative_playlist(
-            &start.playlist_url,
-            &successor.session_id,
-        )
-    {
+    let mismatch = [
+        (
+            "recipe",
+            crate::media_sessions::staged_successor_recipe_is_valid(&recipe, local),
+        ),
+        (
+            "incarnation",
+            recipe.incarnation_id == successor.incarnation_id,
+        ),
+        ("principal", successor.principal == recipe.principal),
+        (
+            "playback",
+            recipe.request.playback_id == successor.playback_id,
+        ),
+        ("session", start.session_id == successor.session_id),
+        (
+            "media_origin",
+            start.media_origin_ms == Some(successor.media_origin_ms),
+        ),
+        (
+            "playlist",
+            crate::playback_control::is_node_relative_playlist(
+                &start.playlist_url,
+                &successor.session_id,
+            ),
+        ),
+    ]
+    .into_iter()
+    .find_map(|(check, holds)| (!holds).then_some(check));
+    if let Some(check) = mismatch {
         tracing::warn!(
             target: "plurxd::http::hls",
-            "staged media-session payload failed its identity checks"
+            check, "staged media-session payload failed its identity checks"
         );
         return Err(invalid());
     }

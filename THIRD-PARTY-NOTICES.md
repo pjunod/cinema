@@ -1057,7 +1057,7 @@ and the [preparation recipe](crates/plurxd-http/src/transcoder_optimization/fixt
 ## 10. Tailscale — Cinema's own sharing node
 
 Cinema's Linux Docker images, its `.deb` and `.rpm` server packages and its
-macOS archive carry the `tailscale` and `tailscaled` 1.104.7 programs. The
+macOS archive (which the macOS installer contains) carry the `tailscale` and `tailscaled` 1.104.7 programs. The
 images copy them unmodified from Tailscale's multi-arch image pinned by digest
 in the `Dockerfile`; the Linux packages carry Tailscale's own static build
 unmodified; the macOS archive carries a build of the release source, signed with

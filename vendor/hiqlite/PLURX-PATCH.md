@@ -314,7 +314,9 @@ made-up URL and prevents the fork from being declared fully tracked.
 
 - The SQLite writer persists the cut metadata and pins a dedicated read-only
   WAL transaction before dequeuing another apply. Online Backup copies that
-  exact reader on the blocking pool. Completion updates only snapshot id on
+  exact reader on the blocking pool. On Windows the builder flushes the
+  existing staged image through a write-capable handle before publication.
+  Completion updates only snapshot id on
   success; later applies and membership stay live. Blank entries now update
   the same last-applied boundary. Builds serialize with install/publication;
   shutdown joins an outstanding copy. The focused `snapshot_cut_tests` and
@@ -361,7 +363,15 @@ made-up URL and prevents the fork from being declared fully tracked.
   `src/store/state_machine/sqlite/state_machine.rs` give that staged start
   cancellation-safe ownership of the WAL, SQLite writer, Raft groups and
   listeners: a dropped startup future drains accepted snapshot work and the
-  actual writer instead of aborting or abandoning them. `src/app_state.rs`,
+  actual writer instead of aborting or abandoning them. The same owner
+  stops and joins both tasks from `src/split_brain_check.rs` at retirement.
+  An idle monitor kept the read pool and mapped log alive after shutdown,
+  blocking the SQLite import's directory rename on Windows. See
+  `staged_shutdown_releases_monitor_state_before_storage_publication`.
+  Retained startup also removes and closes the read pool's connections
+  before handing back the database root. A still-referenced client must not
+  keep the SQLite image or its WAL sidecars open through activation.
+  `src/app_state.rs`,
   `src/client/mod.rs` and `src/client/create.rs` carry the installed
   admission, the deferred backup configuration and the retained listener
   owner; `src/client/mgmt.rs` adds `local_membership_admission`,

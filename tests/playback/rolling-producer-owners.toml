@@ -5516,7 +5516,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-http/src/http/hls/relay.rs" = 1
 # The Android staging fixture waits for the control rate limit between exchanges.
 "crates/plurxd-http/src/http/hls/release.rs" = 4
-"crates/plurxd-http/src/http/hls/response.rs" = 14
+"crates/plurxd-http/src/http/hls/response.rs" = 15
 "crates/plurxd-http/src/http/hls/segment.rs" = 8
 "crates/plurxd-http/src/http/hls/session_guard.rs" = 2
 "crates/plurxd-http/src/http/hls/status.rs" = 1

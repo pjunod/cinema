@@ -1567,7 +1567,7 @@ impl<S: Sink> GenerationRun<'_, S> {
                 )))
             })?
             .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets)
-            .leading_with_soundtrack(self.generation.is_copy());
+            .sound_at_keyframes(self.generation.is_copy());
         self.segmenter = Some(segmenter);
 
         // Drop the first `discards` video-carrying fragments — the index

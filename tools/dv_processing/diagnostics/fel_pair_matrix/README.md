@@ -33,9 +33,9 @@ skip without it:
 
   Where the run has to count, set `PLURX_FEL_PAIR_REAL_DECODERS=required`:
   a host that would have skipped the test then fails it.
-- `test_prototype_and_identity_candidate_compare_as_recorded` needs
-  `../fel_pairing/pairing.h`, the bounded pairing prototype of pull request
-  #2455, and runs once that header is in the tree.
+- `test_prototype_and_identity_candidate_compare_as_recorded` compares against
+  `../fel_pairing/pairing.h`, the bounded pairing prototype from pull request
+  #2455. It skips in a tree without that header.
 
 To read the per-run JSON lines of the model matrix:
 

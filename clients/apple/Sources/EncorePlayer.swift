@@ -54,9 +54,13 @@ enum EncorePlayerText {
     }
 
     /// The badges' facts as plain pills; SDR is not a fact worth one.
-    static func pills(_ badges: [PlayerMetadataBadge]) -> [String] {
+    static func pills(_ badges: [PlayerMetadataBadge], source: SourceSummary? = nil) -> [String] {
         badges.filter { $0.accessibilityLabel != "SDR" }.compactMap { badge in
-            badge.kind == .resolution && badge.mark == "2160P" ? "4K" : badge.displayMark
+            if badge.kind == .resolution && badge.mark == "2160P" { return "4K" }
+            guard badge.kind == .dynamicRange, let mark = badge.mark, mark.hasPrefix("DV") else { return badge.displayMark }
+            let format = source?.hdrFormat.flatMap { $0.hasPrefix("Dolby Vision") ? $0 : nil } ?? mark
+            let original = EncoreTitleFacts.compact(format, profileHint: source?.dvProfile)
+            return original + (badge.renderedMark.map { " → " + EncoreTitleFacts.compact($0) } ?? "")
         }
     }
 
@@ -225,13 +229,12 @@ enum EncorePlayerMore {
 }
 
 #if os(iOS)
-/// Where the touch controls go: the title at the top, the three transport
-/// buttons in the middle of the picture, the timeline and the named controls
-/// at the bottom. `PlayerChrome` fills the slots.
+/// The header and bottom strip share the same full-size video surface.
 struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: View, Options: View>: View {
     let title: String
     let line: String?
     let pills: [String]
+    var sourceFormat: String? = nil
     /// nil for a live channel, which has no Direct Play to report.
     let method: MarqueePlaybackMethod?
     /// Opens Playback info; nil where the title has none.
@@ -241,6 +244,7 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
     let time: (position: String, rest: String)?
     /// A line at the far end of the header: what comes next on a channel.
     var aside: Text? = nil
+    var subtitles: AnyView? = nil
     @ViewBuilder let close: Close
     @ViewBuilder let transport: Transport
     @ViewBuilder let marker: Marker
@@ -249,19 +253,33 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 0) {
-                header
-                Spacer(minLength: 84)
-                marker.frame(maxWidth: .infinity, alignment: .trailing).padding(.bottom, 8)
-                timeline
-                footer.frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 0) {
+            header
+            Spacer(minLength: 0)
+            marker.frame(maxWidth: .infinity, alignment: .trailing)
+            VStack(spacing: 2) {
+                HStack(spacing: 10) {
+                    if let time { Text(time.position).fixedSize() }
+                    timeline
+                    if let time { Text(time.rest).fixedSize().foregroundStyle(.white.opacity(0.75)) }
+                }
+                .font(.caption.weight(.semibold).monospacedDigit())
+                footer
             }
-            HStack(spacing: 36) { transport }
+            .padding(.vertical, 6)
+            .background {
+                LinearGradient(colors: [.clear, .black.opacity(0.74), .black.opacity(0.86)],
+                               startPoint: .top, endPoint: .bottom)
+                    .padding(.top, -12).ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+            .background {
+                GeometryReader { geometry in
+                    Color.clear.preference(key: EncoreBottomStripHeight.self, value: geometry.size.height)
+                }
+            }
         }
-        // A phone held sideways already keeps clear of its corners.
-        .padding(.horizontal, verticalSizeClass == .compact ? 0 : 20)
-        .padding(.vertical, verticalSizeClass == .compact ? 12 : 8)
+        .padding(.horizontal, verticalSizeClass == .compact ? 4 : 16)
         .foregroundStyle(.white)
     }
 
@@ -269,18 +287,19 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
         HStack(alignment: .top, spacing: 12) {
             close
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 24) { names.fixedSize(); facts }
-                VStack(alignment: .leading, spacing: 8) { names; facts }
-                VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 16) { names.fixedSize(); Spacer(minLength: 0); facts }
+                VStack(alignment: .leading, spacing: 4) {
                     names
-                    ScrollView(.horizontal, showsIndicators: false) { ownFacts }
-                    // On a narrow phone the server keeps its own row, in sight.
-                    fromPill
+                    ScrollView(.horizontal, showsIndicators: false) { facts }
                 }
             }
             .frame(minHeight: 44)
-            Spacer(minLength: 0)
             if let aside { aside.font(.system(size: 13, weight: .medium)).lineLimit(1).frame(minHeight: 44) }
+        }
+        .padding(.top, 6)
+        .background {
+            LinearGradient(colors: [.black.opacity(0.68), .clear], startPoint: .top, endPoint: .bottom)
+                .padding(.bottom, -16).ignoresSafeArea().allowsHitTesting(false)
         }
     }
 
@@ -302,7 +321,7 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
 
     private var ownFacts: some View {
         HStack(spacing: 6) {
-            ForEach(pills, id: \.self) { EncoreTouchPill(text: $0) }
+            ForEach(pills, id: \.self) { EncoreTouchPill(text: $0, sourceFormat: sourceFormat) }
             if let method {
                 let pill = EncoreTouchPill(text: method.label, symbol: method.symbol, tint: StatusPalette.onScrim(method.role))
                 if let onMethod {
@@ -319,27 +338,208 @@ struct EncoreTouchChrome<Close: View, Transport: View, Marker: View, Timeline: V
 
     private var footer: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(spacing: 28) { clock; Spacer(minLength: 12); HStack(spacing: 28) { options } }
-            VStack(alignment: .leading, spacing: 0) { clock; HStack(spacing: 24) { options } }
-            VStack(alignment: .leading, spacing: 0) {
-                clock
-                ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 20) { options } }
+            EncoreTransportRow {
+                HStack(spacing: 0) { subtitles }
+                HStack(spacing: 6) { transport }
+                HStack(spacing: 10) { options }
+            }
+            VStack(spacing: 0) {
+                HStack(spacing: 6) { transport }
+                HStack(spacing: 8) {
+                    subtitles
+                    Spacer(minLength: 0)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) { options }
+                        ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 10) { options } }
+                    }
+                }
             }
         }
     }
+}
 
-    @ViewBuilder private var clock: some View {
-        if let time {
-            (Text(time.position).fontWeight(.bold) + Text("  " + time.rest).foregroundStyle(.white.opacity(0.75)))
-                .font(.system(size: 15, weight: .medium).monospacedDigit())
-                .lineLimit(1).fixedSize()
-                .frame(minHeight: 44)
+/// Center the transport on the picture even when the two groups of options differ in width.
+private struct EncoreTransportRow: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let ideal = sizes[1].width + 2 * (max(sizes[0].width, sizes[2].width) + 8)
+        return CGSize(width: max(proposal.width ?? 0, ideal), height: sizes.map(\.height).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading, proposal: .unspecified)
+        subviews[1].place(at: CGPoint(x: bounds.midX, y: bounds.midY), anchor: .center, proposal: .unspecified)
+        subviews[2].place(at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing, proposal: .unspecified)
+    }
+}
+
+struct EncoreBottomStripHeight: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+private struct EncoreSubtitleAnchor: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? { nil }
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) { value = nextValue() ?? value }
+}
+
+struct EncoreSubtitleButton: View {
+    let value: String
+    let open: () -> Void
+    var body: some View {
+        Button(action: open) {
+            HStack(spacing: 6) {
+                Image(systemName: "captions.bubble")
+                Text("Subtitles")
+                Text(value).font(.caption.weight(.medium))
+            }
         }
+        .buttonStyle(EncoreTouchLabelStyle())
+        .anchorPreference(key: EncoreSubtitleAnchor.self, value: .bounds) { $0 }
+        .accessibilityLabel("Subtitles").accessibilityValue(value)
+        .accessibilityIdentifier("player-subtitles")
+        .remoteControl("player:subtitles", label: "Subtitles", activate: open)
+    }
+}
+
+enum EncoreSubtitlePlacement {
+    static let gap: CGFloat = 12
+    static func frame(anchor: CGRect, bounds: CGSize, rows: Int, rowHeight: CGFloat) -> CGRect {
+        let width = min(312, max(0, bounds.width - 16))
+        let bottom = max(0, anchor.minY - gap)
+        let height = min(bottom, CGFloat(min(5, rows) + 2) * rowHeight + 16)
+        return CGRect(x: min(max(8, anchor.minX), max(8, bounds.width - width - 8)),
+                      y: bottom - height, width: width, height: height)
+    }
+}
+
+/// The player owns dismissal and remote actions; only the subtitle list gets this geometry.
+struct EncoreSubtitlePresentation: ViewModifier {
+    let presented: Bool
+    let scope: String
+    let trackCount: Int
+    let choices: () -> [RemoteChoice]
+    let onDismiss: () -> Void
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 44
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityHidden(presented)
+            .overlayPreferenceValue(EncoreSubtitleAnchor.self) { anchor in
+                if presented {
+                    GeometryReader { geometry in
+                        let rows = choices()
+                        let opener = anchor.map { geometry[$0] }
+                            ?? CGRect(x: 16, y: geometry.size.height - 44, width: 80, height: 44)
+                        let frame = EncoreSubtitlePlacement.frame(anchor: opener, bounds: geometry.size,
+                                                                 rows: rows.filter { $0.id != "off" }.count, rowHeight: rowHeight)
+                        ZStack(alignment: .topLeading) {
+                            Color.black.opacity(0.12).ignoresSafeArea().onTapGesture { navigation.closeModal() }
+                                .accessibilityHidden(true)
+                            EncoreSubtitleList(scope: scope, choices: rows, trackCount: trackCount, rowHeight: rowHeight)
+                                .frame(width: frame.width, height: frame.height)
+                                .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12))
+                                .overlay { RoundedRectangle(cornerRadius: 12).stroke(Palette.outline).allowsHitTesting(false) }
+                                .position(x: frame.midX, y: frame.midY)
+                        }
+                        .environment(\.colorScheme, .dark)
+                        .accessibilityAddTraits(.isModal)
+                        .onDisappear {
+                            navigation.modalPresentationDismissed(scope: scope)
+                            onDismiss()
+                        }
+                    }
+                }
+            }
+    }
+}
+
+private struct EncoreSubtitleList: View {
+    let scope: String
+    let choices: [RemoteChoice]
+    let trackCount: Int
+    let rowHeight: CGFloat
+    @EnvironmentObject private var navigation: RemoteNavigationCoordinator
+    @FocusState private var focused: String?
+    private var keys: [String] { choices.map { "choice:" + $0.id } + ["choice:close"] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Subtitles").font(.headline).accessibilityAddTraits(.isHeader)
+                Text("\(trackCount) \(trackCount == 1 ? "track" : "tracks")").font(.caption).foregroundStyle(Palette.muted)
+                Spacer()
+                Button { navigation.closeModal() } label: { Image(systemName: "xmark").frame(width: 44, height: rowHeight) }
+                    .accessibilityLabel("Close subtitles")
+                    .keyboardShortcut(.cancelAction)
+                    .focused($focused, equals: "choice:close")
+                    .remoteControl("choice:close", label: "Close") { navigation.closeModal() }
+            }
+            .padding(.leading, 8)
+            .frame(height: rowHeight)
+            if let off = choices.first(where: { $0.id == "off" }) { row(off) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(choices.filter { $0.id != "off" }) { choice in row(choice) }
+                    }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .task {
+                    let selected = choices.first(where: \.selected) ?? choices.first
+                    navigation.enterChoicePanel(scope: scope, keys: keys, selected: selected.map { "choice:" + $0.id })
+                    if let selected, selected.id != "off" { proxy.scrollTo("choice:" + selected.id, anchor: .center) }
+                }
+                .onChange(of: navigation.focusRequestRevision) { _, _ in
+                    guard navigation.activeScope == scope, let key = navigation.requestedFocus else { return }
+                    focused = key
+                    proxy.scrollTo(key)
+                }
+            }
+        }
+        .padding(8)
+        .buttonStyle(.plain)
+        .foregroundStyle(Palette.onBg)
+        .remoteScope(scope)
+        .onChange(of: keys) { _, keys in navigation.setOrder(scope: scope, keys: keys, columns: 1) }
+        .accessibilityAction(.escape) { navigation.closeModal() }
+    }
+
+    private func row(_ choice: RemoteChoice) -> some View {
+        let key = "choice:" + choice.id
+        return Button { navigation.performPhysicalAction { commit(choice) } } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(choice.label).font(.subheadline).lineLimit(2)
+                    if let detail = choice.detail { Text(detail).font(.caption2).foregroundStyle(Palette.muted).lineLimit(1) }
+                }
+                Spacer(minLength: 0)
+                if let value = choice.value { Text(value).font(.caption).lineLimit(1) }
+                if choice.selected { Image(systemName: "checkmark").accessibilityHidden(true) }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: rowHeight)
+            .foregroundStyle(choice.selected ? Palette.accent : Palette.onBg)
+            .background(choice.selected ? Palette.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .accessibilityAddTraits(choice.selected ? .isSelected : [])
+        .accessibilityIdentifier(key)
+        .focused($focused, equals: key)
+        .id(key)
+        .remoteControl(key, label: choice.label, managesFocus: false, observesPhysicalActivation: false) { commit(choice) }
+    }
+
+    private func commit(_ choice: RemoteChoice) {
+        choice.choose()
+        if !choice.staysOpen { navigation.closeModal(returnFocus: choice.returnFocus) }
     }
 }
 
 struct EncoreTouchPill: View {
     let text: String
+    var sourceFormat: String? = nil
     var symbol: String? = nil
     var tint: Color? = nil
     var body: some View {
@@ -349,15 +549,16 @@ struct EncoreTouchPill: View {
         }
         .font(.system(size: 12, weight: .semibold))
         .lineLimit(1).fixedSize()
+        .accessibilityLabel(EncoreTitleFacts.spoken(text, sourceFormat: sourceFormat))
         .foregroundStyle(tint ?? .white)
         .padding(.horizontal, 8).padding(.vertical, 4)
         .overlay { RoundedRectangle(cornerRadius: 5, style: .continuous).stroke(tint ?? .white.opacity(0.5), lineWidth: 1) }
     }
 }
 
-/// A round control over the picture; the amber one starts and stops it.
+/// A round transport control. The amber one starts and stops playback.
 struct EncoreTouchRoundStyle: ButtonStyle {
-    var size: CGFloat = 56
+    var size: CGFloat = 44
     var primary = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

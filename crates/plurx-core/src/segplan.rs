@@ -1059,6 +1059,29 @@ impl SegmentPlan {
     /// rounding the format allows, and nominal durations are what players use
     /// anyway.
     pub fn playlist(&self) -> String {
+        self.playlist_with(|entry| format!("{:.6}", entry.seconds(self.timescale)))
+    }
+
+    /// [`Self::playlist`] for a muxed copy, whose durations never add up to
+    /// more than the true start of a segment.
+    ///
+    /// FFmpeg 8.1 seeks by that sum and discards a keyframe that decodes even
+    /// a microsecond before it, along with the sound behind it. Rounding each
+    /// duration on its own can overshoot, so each is the difference between
+    /// two cut times rounded down. One more microsecond comes off every cut,
+    /// because the reader rounds the film's first time to the nearest one.
+    pub fn muxed_copy_playlist(&self) -> String {
+        let timescale = u128::from(self.timescale.max(1));
+        let (mut ticks, mut cut) = (0u128, 0u128);
+        self.playlist_with(|entry| {
+            ticks += u128::from(entry.duration_ticks);
+            let end = (ticks * 1_000_000 / timescale).saturating_sub(1).max(cut);
+            let micros = end - std::mem::replace(&mut cut, end);
+            format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
+        })
+    }
+
+    fn playlist_with(&self, mut duration: impl FnMut(&PlanEntry) -> String) -> String {
         use std::fmt::Write;
         let mut out = String::with_capacity(64 + self.entries.len() * 32);
         out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
@@ -1069,8 +1092,8 @@ impl SegmentPlan {
         for entry in &self.entries {
             let _ = writeln!(
                 out,
-                "#EXTINF:{:.6},\n{}",
-                entry.seconds(self.timescale),
+                "#EXTINF:{},\n{}",
+                duration(entry),
                 crate::fmp4::segment_name(u64::from(entry.index))
             );
         }
@@ -2077,6 +2100,67 @@ mod tests {
         for (position, name) in names.iter().enumerate() {
             assert_eq!(*name, crate::fmp4::segment_name(position as u64));
         }
+    }
+
+    /// FFmpeg 8.1 discards a segment's first keyframe when the durations ahead
+    /// of it add up to more than its decode time.
+    #[test]
+    fn a_muxed_copys_durations_never_overshoot_a_cut() {
+        let mut overshoots = 0;
+        for (timescale, frame) in [
+            (24_000, 1_001),
+            (90_000, 3_753),
+            (24_000, 1_000),
+            (1_000, 41),
+        ] {
+            let mut start_ticks = 0;
+            let entries = (0..400u64)
+                .map(|index| {
+                    let duration_ticks = frame * (150 + index * 37 % 190);
+                    let entry = PlanEntry {
+                        index: index as u32,
+                        kind: PlanEntryKind::Video,
+                        start_ticks,
+                        duration_ticks,
+                        est_bytes: 1,
+                        cut: PlanCut::Clean,
+                        fragments: 1,
+                    };
+                    start_ticks += duration_ticks;
+                    entry
+                })
+                .collect();
+            let plan = SegmentPlan {
+                version: 1,
+                timescale,
+                entries,
+                target_duration: 15,
+            };
+            let ends = |playlist: String| -> Vec<u64> {
+                playlist
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("#EXTINF:")?.strip_suffix(','))
+                    .scan(0, |sum, value| {
+                        *sum += value.replace('.', "").parse::<u64>().expect("microseconds");
+                        Some(*sum)
+                    })
+                    .collect()
+            };
+            let cut = |entry: &PlanEntry| entry.end_ticks() * 1_000_000 / u64::from(timescale);
+            let copy = ends(plan.muxed_copy_playlist());
+            assert_eq!(copy.len(), plan.len());
+            for (entry, end) in plan.entries.iter().zip(copy) {
+                assert_eq!(end, cut(entry) - 1, "entry {}", entry.index);
+            }
+            let rounded = ends(plan.playlist());
+            overshoots += plan
+                .entries
+                .iter()
+                .zip(rounded)
+                .filter(|(e, end)| *end > cut(e))
+                .count();
+        }
+        assert!(overshoots > 0, "plain rounding overshoots some cut here");
     }
 
     #[test]
