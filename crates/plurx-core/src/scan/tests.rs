@@ -2573,6 +2573,7 @@ async fn a_probe_only_targeted_scan_records_exactly_the_named_files() {
         &lib,
         &root,
         &TargetedOptions {
+            single_series_tmdb: None,
             force_probe: [dune.clone()].into_iter().collect(),
             only: Some(vec![dune.clone(), outside]),
             offload_hints: Default::default(),
@@ -3158,6 +3159,7 @@ async fn returning_files_are_placed_on_the_offloaded_item_by_ids() {
     )
     .await;
     let hinted = |hint: Option<OffloadHint>| TargetedOptions {
+        single_series_tmdb: None,
         force_probe: [returned.clone()].into_iter().collect(),
         only: Some(vec![returned.clone()]),
         offload_hints: hint
@@ -3291,6 +3293,7 @@ async fn a_returning_episode_is_placed_on_the_offloaded_episode_by_ids() {
     )
     .await;
     let options = TargetedOptions {
+        single_series_tmdb: None,
         force_probe: [returned.clone()].into_iter().collect(),
         only: Some(vec![returned.clone()]),
         offload_hints: [(
@@ -3374,6 +3377,7 @@ async fn a_hint_covers_only_the_files_its_request_named_and_every_part_of_them()
         &lib,
         &root,
         &TargetedOptions {
+            single_series_tmdb: None,
             force_probe: [part_a.clone(), part_b.clone(), stranger.clone()]
                 .into_iter()
                 .collect(),
@@ -3544,4 +3548,142 @@ async fn scan_identity_curator_copy_family_never_uses_a_configured_root_as_owner
         Some(original.id),
         "a configured root cannot serve as family ownership evidence"
     );
+}
+
+#[tokio::test]
+async fn scan_identity_mixed_episode_layouts_survive_rescan_and_keep_distinct_shows() {
+    for reverse in [false, true] {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let dir = crate::test_tempdir().expect("tmp");
+        let library = show_library(&store, dir.path()).await;
+        let mut names = [
+            "City Watch/S01/Alias.S01E01.mkv",
+            "City Watch/Season 01/Other.Name.S01E02.1080p/hash.mkv",
+            "City Watch/Series 1/Alias.S01E03.WEB/Other.S01E03.mkv",
+            "City Watch/City.Watch.S01E04.mkv",
+            "City Watch/City-Watch.S01E05.mkv",
+        ];
+        if reverse {
+            names.reverse();
+        }
+        let mut owner = None;
+        for name in names {
+            let path = write_fake_video(dir.path(), name).await;
+            scan_path(&store, &library, &path)
+                .await
+                .expect("targeted scan");
+            let show = only_show(&store, library.id).await;
+            assert_eq!(show.title, "City Watch");
+            assert_eq!(*owner.get_or_insert(show.id), show.id);
+        }
+        let report = scan_library(&store, &library).await.expect("rescan");
+        assert_eq!(report.added, 0);
+        assert_eq!(report.unchanged + report.updated, names.len());
+        let show = only_show(&store, library.id).await;
+        let seasons = store
+            .get_item_children(show.id)
+            .await
+            .expect("read series hierarchy");
+        assert_eq!(seasons.len(), 1);
+        assert_eq!(
+            store
+                .get_item_children(seasons[0].id)
+                .await
+                .expect("read series hierarchy")
+                .len(),
+            names.len()
+        );
+
+        let dedicated = dir.path().join("Dedicated");
+        std::fs::create_dir_all(&dedicated).expect("dedicated series directory");
+        std::fs::write(dedicated.join("tvshow.nfo"), b"<tvshow/>").expect("series marker");
+        std::fs::write(dir.path().join("tvshow.nfo"), b"<tvshow/>").expect("series marker");
+        for name in [
+            "Dedicated/Alias.S01E01.mkv",
+            "Dedicated/Completely.Different.S01E02.mkv",
+        ] {
+            write_fake_video(dir.path(), name).await;
+        }
+
+        for name in [
+            "Season 01/Alpha.S01E01.mkv",
+            "Season 01/Beta.S01E01.mkv",
+            "Mixed/Gamma.S01E01.mkv",
+            "Mixed/Delta.S01E01.mkv",
+        ] {
+            write_fake_video(dir.path(), name).await;
+        }
+        scan_library(&store, &library).await.expect("mixed scan");
+        let page = store
+            .list_top_items(library.id, ItemSort::Title, 0, 10)
+            .await
+            .expect("titles");
+        assert_eq!(
+            page.items
+                .into_iter()
+                .map(|item| item.title)
+                .collect::<Vec<_>>(),
+            ["Alpha", "Beta", "City Watch", "Dedicated", "Delta", "Gamma"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn scan_identity_series_id_precedes_display_title_and_does_not_claim_another_show() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let dir = crate::test_tempdir().expect("tmp");
+    let library = show_library(&store, dir.path()).await;
+    for (stem, series) in [
+        ("Original.S01E01", 10),
+        ("Alias.S01E02", 10),
+        ("Original.S01E03", 11),
+    ] {
+        let path = write_fake_video(dir.path(), &format!("{stem}.mkv")).await;
+        let options = TargetedOptions {
+            only: Some(vec![path.clone()]),
+            offload_hints: [(
+                path,
+                OffloadHint {
+                    series_tmdb: Some(series),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        scan_path_targeted(
+            &PublicationStore::unfenced(&store),
+            &library,
+            dir.path(),
+            &options,
+        )
+        .await
+        .expect("hinted scan");
+    }
+    let page = store
+        .list_top_items(library.id, ItemSort::Title, 0, 10)
+        .await
+        .expect("read series hierarchy");
+    assert_eq!(page.items.len(), 2);
+    for show in page.items {
+        let seasons = store
+            .get_item_children(show.id)
+            .await
+            .expect("read series hierarchy");
+        let episodes = store
+            .get_item_children(seasons[0].id)
+            .await
+            .expect("read series hierarchy");
+        let mut numbers = episodes
+            .iter()
+            .map(|ep| ep.episode_number.expect("episode number"))
+            .collect::<Vec<_>>();
+        numbers.sort_unstable();
+        match show.tmdb_id {
+            Some(10) => assert_eq!(numbers, [1, 2]),
+            Some(11) => assert_eq!(numbers, [3]),
+            _ => panic!("unexpected series identity"),
+        }
+    }
 }

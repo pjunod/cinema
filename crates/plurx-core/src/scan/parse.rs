@@ -87,7 +87,7 @@ static SXXEYY: LazyLock<Regex> = LazyLock::new(|| {
 static NX_NN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,3})x(\d{1,4})\b").expect("valid"));
 static SEASON_DIR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^(?:season|series)[\s._-]*(\d{1,3})$").expect("valid"));
+    LazyLock::new(|| Regex::new(r"(?i)^(?:season|series|s)[\s._-]*(\d{1,3})$").expect("valid"));
 // Anime absolute numbering: "Title - 01", "Title - 12v2", "Title - 100".
 static ANIME_EP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s-\s(\d{1,4})(?:v\d+)?(?:\s|\.|\[|\(|$)").expect("valid"));
@@ -113,8 +113,7 @@ pub struct ParsedEpisode {
     pub season: i32,
     pub episode: i32,
     pub episode_title: Option<String>,
-    /// Canonical show directory for the direct `Show/Season N/file` layout.
-    /// Release folders and flat layouts deliberately have no directory lane.
+    /// Candidate series folder. The scanner excludes library roots before use.
     pub source_directory: Option<std::path::PathBuf>,
 }
 
@@ -346,7 +345,7 @@ pub fn parse_movie(path: &Path) -> ParsedMovie {
 /// digits are compared, case-insensitively, so punctuation and spacing never
 /// split one title's files across items; different words still disagree. A
 /// title with no letters or digits at all (`$`, `?`) is compared whole.
-fn same_title_words(a: &str, b: &str) -> bool {
+pub(crate) fn same_title_words(a: &str, b: &str) -> bool {
     let words = |s: &str| {
         s.chars()
             .filter(|c| c.is_alphanumeric())
@@ -360,13 +359,138 @@ fn same_title_words(a: &str, b: &str) -> bool {
     words_a == words_b
 }
 
-fn show_source_directory(path: &Path) -> Option<std::path::PathBuf> {
-    let season = path.parent()?;
-    let season_name = season.file_name()?.to_str()?;
-    SEASON_DIR
-        .is_match(season_name)
-        .then(|| season.parent().map(Path::to_path_buf))
+/// Only descend through a recognized season or one episode-specific wrapper.
+/// Flat folders may be collections. Require a title anchor for a flat file;
+/// matching a folder by proximity alone would merge two unrelated pilots.
+fn show_source_directory(
+    path: &Path,
+    title: &str,
+    year: Option<i32>,
+) -> Option<std::path::PathBuf> {
+    let parent = path.parent()?;
+    let name = parent.file_name()?.to_str()?;
+    let container = if find_marker(name, false).is_some() {
+        parent.parent()?
+    } else {
+        parent
+    };
+    let folder = container.file_name()?.to_str()?;
+    if SEASON_DIR.is_match(folder) {
+        return container.parent().map(Path::to_path_buf);
+    }
+    let (folder_title, folder_year) = series_name(folder);
+    if folder_title.is_empty()
+        || title == "Unknown"
+        || (year.is_some() && folder_year.is_some() && year != folder_year)
+        || !same_title_words(title, &folder_title)
+    {
+        return None;
+    }
+    Some(container.to_path_buf())
+}
+
+pub(crate) fn series_name(source: &str) -> (String, Option<i32>) {
+    let source = source.trim_end_matches([' ', '-', '.', '_']);
+    let source = crate::store::original_series_name(source).unwrap_or(source);
+    match extract_year(source) {
+        Some((year, at)) => (title_before_cruft(&source[..at]), Some(year)),
+        None => (title_before_cruft(source), None),
+    }
+}
+
+/// At most one release wrapper can intervene. A root-level release
+/// directory is not itself a series and must not be captured as one.
+pub(crate) fn flat_series_parent(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    let folder = if find_marker(parent.file_name()?.to_str()?, false).is_some() {
+        parent.parent()?
+    } else {
+        parent
+    };
+    let name = folder.file_name()?.to_str()?;
+    (!SEASON_DIR.is_match(name) && find_marker(name, false).is_none()).then_some(folder)
+}
+
+/// A hash, a marker-only name and a release prefix provide different
+/// evidence. Inspect both levels even if the file already has its own marker.
+pub(crate) fn release_markers(
+    path: &Path,
+    anime: bool,
+) -> impl Iterator<Item = (String, i32, i32)> + '_ {
+    let stem = path.file_stem().and_then(|s| s.to_str());
+    let wrapper = path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str());
+    [stem, wrapper]
+        .into_iter()
         .flatten()
+        .filter_map(move |name| {
+            if let Some(marker) = find_marker(name, !anime) {
+                return Some((
+                    name[..marker.start].to_owned(),
+                    marker.season,
+                    marker.episode,
+                ));
+            }
+            if !anime {
+                return None;
+            }
+            let cleaned = strip_brackets(name);
+            let caps = ANIME_EP.captures(&cleaned)?;
+            let episode = caps.get(1)?.as_str().parse().ok()?;
+            Some((cleaned[..caps.get(0)?.start()].to_owned(), 1, episode))
+        })
+}
+
+/// Refuse contradictory release coordinates or remake years before looking
+/// up a directory owner. No prefix is required on a marker-only episode.
+pub(super) fn consistent_release(path: &Path, parsed: &mut ParsedEpisode, anime: bool) -> bool {
+    for (prefix, season, episode) in release_markers(path, anime) {
+        if season != parsed.season || episode != parsed.episode {
+            return false;
+        }
+        if let Some(year) = series_name(&prefix).1 {
+            if parsed.show_year.is_some_and(|stored| stored != year) {
+                return false;
+            }
+            parsed.show_year = Some(year);
+        }
+    }
+    true
+}
+
+/// The incoming scan and catalogue-only directory/repair checks must use
+/// identical evidence, including episodes numbered only in release folders.
+pub(crate) fn stored_episode(path: &Path) -> Option<ParsedEpisode> {
+    parse_episode(path)
+        .or_else(|_| parse_anime_episode(path))
+        .ok()
+}
+
+/// Parse only below the most specific library root. In particular, a
+/// Season 1 directly under a root cannot inherit the root's display name.
+pub(super) fn library_episode(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+    anime: bool,
+) -> Result<ParsedEpisode, EpisodeSkip> {
+    let root = roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count());
+    let relative = root
+        .and_then(|root| path.strip_prefix(root).ok())
+        .unwrap_or(path);
+    let mut parsed = if anime {
+        parse_anime_episode(relative)?
+    } else {
+        parse_episode(relative)?
+    };
+    if let Some(root) = root {
+        parsed.source_directory = parsed.source_directory.map(|dir| root.join(dir));
+    }
+    Ok(parsed)
 }
 
 /// A home-video or photo file's identity: what to call it, and the date its
@@ -627,10 +751,7 @@ fn parse_episode_inner(path: &Path, allow_crammed: bool) -> Result<ParsedEpisode
         source
     };
 
-    let (show_title, show_year) = match extract_year(show_source) {
-        Some((year, at)) => (title_before_cruft(&show_source[..at]), Some(year)),
-        None => (title_before_cruft(show_source), None),
-    };
+    let (show_title, show_year) = series_name(show_source);
 
     // Episode title: text after the marker, minus cruft. Empty → None. The
     // crammed form gets none at all — `102-med` is followed by the release
@@ -645,6 +766,15 @@ fn parse_episode_inner(path: &Path, allow_crammed: bool) -> Result<ParsedEpisode
         .flatten()
         .filter(|t| !t.is_empty());
 
+    let source_directory = show_source_directory(path, &show_title, show_year);
+    let (show_title, show_year) = source_directory
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .map(series_name)
+        .map(|(name, year)| (name, year.or(show_year)))
+        .filter(|(name, _)| !name.is_empty())
+        .unwrap_or((show_title, show_year));
     Ok(ParsedEpisode {
         show_title: if show_title.is_empty() {
             "Unknown".to_owned()
@@ -655,7 +785,7 @@ fn parse_episode_inner(path: &Path, allow_crammed: bool) -> Result<ParsedEpisode
         season,
         episode,
         episode_title,
-        source_directory: show_source_directory(path),
+        source_directory,
     })
 }
 
@@ -704,6 +834,7 @@ pub fn parse_anime_episode(path: &Path) -> Result<ParsedEpisode, EpisodeSkip> {
         .ok_or(EpisodeSkip::NoMarker)?;
     let marker = caps.get(0).ok_or(EpisodeSkip::NoMarker)?.start();
     let show_title = title_before_cruft(&cleaned[..marker]);
+    let source_directory = show_source_directory(path, &show_title, None);
     Ok(ParsedEpisode {
         show_title: if show_title.is_empty() {
             "Unknown".to_owned()
@@ -714,7 +845,7 @@ pub fn parse_anime_episode(path: &Path) -> Result<ParsedEpisode, EpisodeSkip> {
         season: 1,
         episode,
         episode_title: None,
-        source_directory: show_source_directory(path),
+        source_directory,
     })
 }
 
@@ -943,6 +1074,28 @@ mod tests {
     }
 
     #[test]
+    fn scan_identity_release_evidence_checks_each_level_and_respects_absolute_numbering() {
+        let roots = [PathBuf::from("/tv")];
+        for year in [1990, 2024] {
+            let path = PathBuf::from(format!("/tv/Remake/S01/Remake.{year}.S01E01.mkv"));
+            let mut value = library_episode(&path, &roots, false).expect("parse release fixture");
+            assert!(consistent_release(&path, &mut value, false));
+            assert_eq!(value.show_year, Some(year));
+        }
+        let conflict = Path::new("/tv/Remake (1990)/S01/Remake.2024.S01E01.mkv");
+        let mut value = library_episode(conflict, &roots, false).expect("parse release fixture");
+        assert!(!consistent_release(conflict, &mut value, false));
+
+        let nested = Path::new("/tv/Show/S01/Other.S01E02/S01E01.mkv");
+        let mut value = library_episode(nested, &roots, false).expect("parse release fixture");
+        assert!(!consistent_release(nested, &mut value, false));
+        let anime = Path::new("/tv/Example/S01/Example - 102.mkv");
+        let mut absolute = library_episode(anime, &roots, true).expect("parse release fixture");
+        assert!(consistent_release(anime, &mut absolute, true));
+        assert_eq!(absolute.episode, 102);
+    }
+
+    #[test]
     fn scan_identity_directory_context_is_direct_and_exact() {
         let direct =
             ep("/tv/Harbor_Lights%/Season 5/Harbor Lights S05E01.mkv").expect("direct episode");
@@ -953,7 +1106,10 @@ mod tests {
 
         let release = ep("/tv/Harbor Lights/Season 5/Harbor.Lights.S05E01.1080p/episode.mkv")
             .expect("release-folder episode");
-        assert_eq!(release.source_directory, None);
+        assert_eq!(
+            release.source_directory,
+            Some(PathBuf::from("/tv/Harbor Lights"))
+        );
 
         let root_named_like_show = ep("/tv/Season 5/Root Show S05E01.mkv").expect("root episode");
         assert_eq!(

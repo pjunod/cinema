@@ -100,6 +100,7 @@ struct SeriesHintRow {
 struct IdentityRepairLibraryRow {
     kind: String,
     paths: String,
+    anime: i64,
 }
 
 impl From<&mut Row<'_>> for IdentityRepairLibraryRow {
@@ -107,6 +108,7 @@ impl From<&mut Row<'_>> for IdentityRepairLibraryRow {
         Self {
             kind: row.get("kind"),
             paths: row.get("paths"),
+            anime: row.get("anime"),
         }
     }
 }
@@ -116,6 +118,8 @@ struct IdentityRepairItemRow {
     library_id: i64,
     kind: String,
     parent_id: Option<i64>,
+    imdb_id: Option<String>,
+    year: Option<i64>,
     tmdb_id: Option<i64>,
     season_number: Option<i64>,
     episode_number: Option<i64>,
@@ -130,6 +134,8 @@ impl From<&mut Row<'_>> for IdentityRepairItemRow {
             library_id: row.get("library_id"),
             kind: row.get("kind"),
             parent_id: row.get("parent_id"),
+            imdb_id: row.get("imdb_id"),
+            year: row.get("year"),
             tmdb_id: row.get("tmdb_id"),
             season_number: row.get("season_number"),
             episode_number: row.get("episode_number"),
@@ -168,6 +174,8 @@ struct IdentityRepairWatchRow {
     duration_ms: Option<i64>,
     watched: i64,
     updated_at: i64,
+    signal_phase: i64,
+    signal_watched: i64,
 }
 
 impl From<&mut Row<'_>> for IdentityRepairWatchRow {
@@ -179,6 +187,8 @@ impl From<&mut Row<'_>> for IdentityRepairWatchRow {
             duration_ms: row.get("duration_ms"),
             watched: row.get("watched"),
             updated_at: row.get("updated_at"),
+            signal_phase: row.get("signal_phase"),
+            signal_watched: row.get("signal_watched"),
         }
     }
 }
@@ -200,6 +210,7 @@ impl From<&mut Row<'_>> for IdentityRepairOwnerRow {
 struct IdentityRepairCoherenceRow {
     kind: String,
     paths: String,
+    anime: i64,
     items_json: String,
     files_json: String,
     watches_json: String,
@@ -210,6 +221,7 @@ impl From<&mut Row<'_>> for IdentityRepairCoherenceRow {
         Self {
             kind: row.get("kind"),
             paths: row.get("paths"),
+            anime: row.get("anime"),
             items_json: row.get("items_json"),
             files_json: row.get("files_json"),
             watches_json: row.get("watches_json"),
@@ -1800,7 +1812,7 @@ impl MediaStore for HiqliteAuthStore {
             .client()
             .query_consistent_map::<IdentityRepairLibraryRow, _>(
                 "identity_repair_snapshot",
-                "SELECT kind, paths FROM libraries WHERE id = $1",
+                "SELECT kind, paths, anime FROM libraries WHERE id = $1",
                 params!(library_id),
             )
             .await
@@ -1818,7 +1830,7 @@ impl MediaStore for HiqliteAuthStore {
                             UNION SELECT i.id FROM items i JOIN requested r ON i.parent_id = r.id \
                             UNION SELECT e.id FROM items e JOIN items s ON s.id = e.parent_id \
                                  JOIN requested r ON s.parent_id = r.id) \
-                     SELECT id, library_id, kind, parent_id, tmdb_id, season_number, \
+                     SELECT id, library_id, kind, parent_id, tmdb_id, imdb_id, year, season_number, \
                             episode_number, added_at, json_array({IDENTITY_REPAIR_ITEM_COLS}) AS row_json \
                        FROM items WHERE id IN (SELECT id FROM selected) ORDER BY id"
                 ),
@@ -1833,6 +1845,8 @@ impl MediaStore for HiqliteAuthStore {
                 library_id: row.library_id,
                 kind: row.kind,
                 parent_id: row.parent_id,
+                imdb_id: row.imdb_id,
+                year: row.year,
                 tmdb_id: row.tmdb_id,
                 season_number: row.season_number,
                 episode_number: row.episode_number,
@@ -1877,7 +1891,7 @@ impl MediaStore for HiqliteAuthStore {
             .client()
             .query_consistent_map::<IdentityRepairWatchRow, _>(
                 "identity_repair_snapshot",
-                "SELECT user_id, item_id, position_ms, duration_ms, watched, updated_at \
+                "SELECT user_id, item_id, position_ms, duration_ms, watched, updated_at, signal_phase, signal_watched \
                    FROM watch_state WHERE item_id IN (SELECT value FROM json_each($1)) \
                   ORDER BY item_id, user_id",
                 params!(item_ids_json.as_str()),
@@ -1892,6 +1906,8 @@ impl MediaStore for HiqliteAuthStore {
                 duration_ms: row.duration_ms,
                 watched: row.watched != 0,
                 updated_at: row.updated_at,
+                signal_phase: row.signal_phase,
+                signal_watched: row.signal_watched,
             })
             .collect::<Vec<_>>();
         if watches.len() > IDENTITY_REPAIR_WATCHES_MAX {
@@ -1899,15 +1915,7 @@ impl MediaStore for HiqliteAuthStore {
         }
         let mut directories = files
             .iter()
-            .filter_map(|file| {
-                crate::scan::parse::parse_episode(std::path::Path::new(&file.path))
-                    .or_else(|_| {
-                        crate::scan::parse::parse_anime_episode(std::path::Path::new(&file.path))
-                    })
-                    .ok()
-                    .and_then(|parsed| parsed.source_directory)
-                    .map(|path| directory_family_identity(&path.to_string_lossy()))
-            })
+            .filter_map(|file| super::repair_show_directory(&file.path))
             .collect::<Vec<_>>();
         directories.sort();
         directories.dedup();
@@ -1934,7 +1942,7 @@ impl MediaStore for HiqliteAuthStore {
                     serde_json::to_string(&(&owner.evidence_path, owner.show_id))
                         .map_err(database_error)?,
                 );
-                if directory_matches_show_path(&owner.evidence_path, directory) {
+                if crate::store::repair_directory_owner(&owner.evidence_path, directory) {
                     directory_owner_ids.push(owner.show_id);
                 }
             }
@@ -1946,6 +1954,7 @@ impl MediaStore for HiqliteAuthStore {
 
         let retiring_ids = super::plan_identity_repair(IdentityRepairSnapshot {
             library_id,
+            library_anime: library.anime != 0,
             library_kind: library.kind.clone(),
             library_paths: library.paths.clone(),
             input_show_ids: sorted_ids.clone(),
@@ -2098,6 +2107,8 @@ impl MediaStore for HiqliteAuthStore {
                     watch.duration_ms,
                     i64::from(watch.watched),
                     watch.updated_at,
+                    watch.signal_phase,
+                    watch.signal_watched,
                 ))
             })
             .collect::<Result<Vec<_>, _>>()
@@ -2108,7 +2119,7 @@ impl MediaStore for HiqliteAuthStore {
             .client()
             .query_consistent_map::<IdentityRepairCoherenceRow, _>("identity_repair_snapshot", 
                 format!(
-                    "SELECT $1 AS requested_library_id,l.kind,l.paths, \
+                    "SELECT $1 AS requested_library_id,l.kind,l.paths,l.anime, \
                        COALESCE((WITH requested(id) AS (SELECT value FROM json_each($2)), selected(id) AS ( \
                          SELECT id FROM requested UNION SELECT i.id FROM items i JOIN requested r ON i.parent_id=r.id \
                          UNION SELECT e.id FROM items e JOIN items s ON s.id=e.parent_id JOIN requested r ON s.parent_id=r.id) \
@@ -2116,7 +2127,7 @@ impl MediaStore for HiqliteAuthStore {
                          FROM items WHERE id IN (SELECT id FROM selected) ORDER BY id)), '[]') AS items_json, \
                        COALESCE((SELECT json_group_array(row_json) FROM (SELECT json_array({IDENTITY_REPAIR_FILE_COLS}) AS row_json \
                          FROM files WHERE item_id IN (SELECT value FROM json_each($3)) ORDER BY id)), '[]') AS files_json, \
-                       COALESCE((SELECT json_group_array(row_json) FROM (SELECT json_array(user_id,item_id,position_ms,duration_ms,watched,updated_at) AS row_json \
+                       COALESCE((SELECT json_group_array(row_json) FROM (SELECT json_array(user_id,item_id,position_ms,duration_ms,watched,updated_at,signal_phase,signal_watched) AS row_json \
                          FROM watch_state WHERE item_id IN (SELECT value FROM json_each($3)) ORDER BY item_id,user_id)), '[]') AS watches_json \
                      FROM libraries l WHERE l.id=$1"
                 ),
@@ -2129,6 +2140,7 @@ impl MediaStore for HiqliteAuthStore {
             .ok_or_else(|| StoreError::Task("identity repair library not found".to_owned()))?;
         if coherent.kind != library.kind
             || coherent.paths != library.paths
+            || coherent.anime != library.anime
             || coherent.items_json != expected_items
             || coherent.files_json != expected_files
             || coherent.watches_json != expected_watches
@@ -2139,6 +2151,7 @@ impl MediaStore for HiqliteAuthStore {
         }
         Ok(IdentityRepairSnapshot {
             library_id,
+            library_anime: library.anime != 0,
             library_kind: library.kind,
             library_paths: library.paths,
             input_show_ids: sorted_ids,
@@ -2370,11 +2383,37 @@ impl MediaStore for HiqliteAuthStore {
         )
     }
 
+    async fn scan_show_candidates(
+        &self,
+        library_id: i64,
+        title: &str,
+        year: Option<i32>,
+        series_tmdb: Option<i64>,
+    ) -> Result<Vec<Item>, StoreError> {
+        items(
+            self.client()
+                .query_consistent_map::<ItemRow, _>(
+                    "scan_show_candidates",
+                    format!(
+                        "SELECT {ITEM_COLS} FROM items WHERE library_id = $1 AND kind = 'show'
+                     AND (($2 IS NOT NULL AND tmdb_id = $2)
+                       OR ($2 IS NULL AND title = $3 COLLATE NOCASE
+                       AND ($4 IS NULL OR year IS NULL OR year = $4)))
+                     ORDER BY (year = $4) DESC, id LIMIT 2"
+                    ),
+                    params!(library_id, series_tmdb, title, year),
+                )
+                .await
+                .map_err(database_error)?,
+        )
+    }
+
     async fn find_shows_by_directory(
         &self,
         library_id: i64,
         directory: &str,
         season_number: i32,
+        declared_flat: bool,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?;
         let (lower, upper) = directory_family_path_bounds(directory)?;
@@ -2410,7 +2449,10 @@ impl MediaStore for HiqliteAuthStore {
             .map_err(database_error)?;
         let mut candidates = HashMap::<i64, (Item, bool)>::new();
         for row in rows {
-            if directory_matches_show_path(&row.evidence_path, directory) {
+            if directory_matches_show_path(&row.evidence_path, directory)
+                || (declared_flat
+                    && crate::store::repair_directory_owner(&row.evidence_path, directory))
+            {
                 let item = Item::try_from(row.item)?;
                 candidates
                     .entry(item.id)

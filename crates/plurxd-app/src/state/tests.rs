@@ -6928,6 +6928,26 @@ async fn scan_identity_hint_conflict_keeps_targeted_scan_playable_and_visible() 
     assert!(scan.report.problems.iter().any(|problem| {
         problem.contains("43") && problem.contains("42") && problem.contains(&show.id.to_string())
     }));
+    let episode = store
+        .get_item(scan.items[0].item_id)
+        .await
+        .expect("episode read")
+        .expect("episode");
+    let season = store
+        .get_item(episode.parent_id.expect("season id"))
+        .await
+        .expect("season read")
+        .expect("season");
+    let owner = store
+        .get_item(season.parent_id.expect("show id"))
+        .await
+        .expect("owner read")
+        .expect("show");
+    assert_ne!(
+        owner.id, show.id,
+        "a conflicting series cannot attach to the previous show"
+    );
+    assert_eq!(owner.tmdb_id, Some(43));
     assert_eq!(
         store
             .get_item(show.id)

@@ -4735,6 +4735,20 @@ impl JobManager {
                 _ => None,
             })
             .collect();
+        // The first submitted claim for a canonical path wins placement.
+        // Conflicting follow-up hints still get the usual visible diagnostic.
+        let mut placements = std::collections::HashMap::new();
+        let mut series_paths = std::collections::HashMap::<&str, HashSet<&Path>>::new();
+        for &(request_id, raw, ref hint) in targeted.offload_hints {
+            if let Some(library_work::ExpectedPath::Canonical(path)) = force_probe.get(raw) {
+                placements
+                    .entry(path.clone())
+                    .or_insert_with(|| hint.clone());
+                if hint.series_tmdb.is_some() {
+                    series_paths.entry(request_id).or_default().insert(path);
+                }
+            }
+        }
         let (mut out, detail) = scan::scan_path_targeted(
             publisher,
             &library,
@@ -4744,16 +4758,18 @@ impl JobManager {
                     .probe_only
                     .then(|| canonical.iter().cloned().collect()),
                 force_probe: canonical,
-                offload_hints: targeted
-                    .offload_hints
-                    .iter()
-                    .filter_map(|(raw, hint)| match force_probe.get(raw) {
-                        Some(library_work::ExpectedPath::Canonical(path)) => {
-                            Some((path.clone(), hint.clone()))
-                        }
-                        _ => None,
+                single_series_tmdb: if expected.is_empty() {
+                    requests.iter().find_map(|request| {
+                        request
+                            .ids
+                            .as_ref()
+                            .filter(|ids| ids.episodeish)
+                            .and_then(|ids| ids.series_tmdb)
                     })
-                    .collect(),
+                } else {
+                    None
+                },
+                offload_hints: placements,
             },
         )
         .await?;
@@ -4778,7 +4794,34 @@ impl JobManager {
         );
         for request in requests {
             library_work::check_active()?;
-            for problem in self.apply_ids(request, &out.items, publisher).await {
+            if request
+                .ids
+                .as_ref()
+                .is_some_and(|ids| ids.episodeish && ids.series_tmdb.is_some())
+                && expected.is_empty()
+                && detail.candidates.len() > 1
+            {
+                out.report.add_problem("A series ID cannot be applied to an unscoped multi-file import. Supply expected_files.".to_owned());
+                continue;
+            }
+            let mut selected = Vec::new();
+            let items = if request.ids.as_ref().is_some_and(|ids| ids.episodeish)
+                && !targeted.expected.is_empty()
+            {
+                let Some(paths) = series_paths.get(request.id.as_str()) else {
+                    continue;
+                };
+                selected.extend(
+                    out.items
+                        .iter()
+                        .filter(|file| paths.contains(Path::new(&file.path)))
+                        .cloned(),
+                );
+                &selected
+            } else {
+                &out.items
+            };
+            for problem in self.apply_ids(request, items, publisher).await {
                 out.report.add_problem(problem);
             }
         }

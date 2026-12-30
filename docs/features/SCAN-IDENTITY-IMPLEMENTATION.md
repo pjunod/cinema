@@ -20,6 +20,23 @@ operation against fixtures; production apply requires the concrete reviewed
 dry run and operator authorization. Do not interrupt implementation to seek
 permission for the routine decisions specified below.
 
+## Mixed-name series and duplicate safeguards (2026-12-29)
+
+This section supersedes the earlier direct-only directory rule and the
+survivor-wins watch policy. Scanner and repair use the same episode parser.
+`Season 01`, `Series 01`, `S01` and one episode release wrapper under a
+season resolve to the below-root show folder. Flat files require a title
+anchor, an explicit series ID, or a dedicated folder marked with a regular
+`tvshow.nfo`. A mixed flat collection cannot supply series identity on its own. Shared roots never supply a title. A targeted
+series ID resolves one owner in its library before episode placement.
+
+Use the [admin repair preview](../API.md#66-bounded-show-identity-repair)
+for already indexed splits. Include every owner. Distinct playback states,
+conflicting provider identities and inconsistent episode coordinates block
+apply. The admin acknowledgement cannot discard history. Provider-bearing
+owners survive at show, season and episode level, or the preview blocks.
+There is no background catalogue rewrite.
+
 ## 1. Outcome and boundaries
 
 The completed effort must establish these invariants:

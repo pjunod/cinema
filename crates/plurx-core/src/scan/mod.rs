@@ -1313,6 +1313,9 @@ pub struct TargetedOptions {
     /// the *offloaded* item carrying them first, and only then by the title
     /// and folder lookups: a re-acquired title keeps its item and watch
     /// history whatever its release is named.
+    /// A legacy single import can name a file or its release folder without
+    /// an expected-file manifest. Resolve it only for a single walked leaf.
+    pub single_series_tmdb: Option<i64>,
     pub offload_hints: HashMap<PathBuf, OffloadHint>,
 }
 
@@ -1493,6 +1496,24 @@ pub async fn scan_path_targeted(
 
     let process_started = Instant::now();
     let mut seen: HashSet<String> = HashSet::new();
+    let single_hint = match candidates.as_slice() {
+        [path]
+            if library.kind == LibraryKind::Shows
+                && options.offload_hints.is_empty()
+                && options.only.is_none() =>
+        {
+            options.single_series_tmdb.map(|series| {
+                HashMap::from([(
+                    path.clone(),
+                    OffloadHint {
+                        series_tmdb: Some(series),
+                        ..Default::default()
+                    },
+                )])
+            })
+        }
+        _ => None,
+    };
     let mut items: Vec<PlacedFile> = Vec::new();
     let skips = record_candidates(
         store,
@@ -1504,7 +1525,7 @@ pub async fn scan_path_targeted(
         Some(&mut items),
         Some(&force_probe),
         Some(&mut detail.skipped),
-        &options.offload_hints,
+        single_hint.as_ref().unwrap_or(&options.offload_hints),
     )
     .await?;
     observe_scan_phase(&SCAN_PHASE_METRICS.process, process_started.elapsed());
@@ -1726,6 +1747,7 @@ async fn record_candidates(
                 &path,
                 offload_hints.get(&path),
                 &mut resolved_offloads,
+                report,
             )
             .await?
             {
@@ -2050,6 +2072,7 @@ async fn place_item(
     path: &Path,
     offload_hint: Option<&OffloadHint>,
     resolved: &mut ResolvedOffloads,
+    report: &mut ScanReport,
 ) -> Result<Placement, StoreError> {
     match library.kind {
         LibraryKind::Movies => {
@@ -2147,11 +2170,7 @@ async fn place_item(
         }),
         LibraryKind::Shows => {
             // Anime libraries use absolute numbering; regular shows use S/E.
-            let parsed = if library.anime {
-                parse::parse_anime_episode(path)
-            } else {
-                parse::parse_episode(path)
-            };
+            let parsed = parse::library_episode(path, &library.paths, library.anime);
             let parsed = match parsed {
                 Ok(parsed) => parsed,
                 // Each sentence names what was actually inspected. The report
@@ -2178,8 +2197,36 @@ async fn place_item(
                     ));
                 }
             };
+            let mut parsed = parsed;
+            if !parse::consistent_release(path, &mut parsed, library.anime) {
+                return Ok(Placement::Skipped(
+                    "episode markers or release years disagree",
+                ));
+            }
+            let series_id = offload_hint
+                .and_then(|hint| hint.series_tmdb)
+                .filter(|id| *id > 0);
+            // Resolve a series before looking under any season. Duplicate
+            // provider matches cannot safely identify even an offloaded leaf.
+            let mut identified = None;
+            if let Some(series) = series_id {
+                let mut owners = store
+                    .scan_show_candidates(
+                        library.id,
+                        &parsed.show_title,
+                        parsed.show_year,
+                        Some(series),
+                    )
+                    .await?;
+                if owners.len() > 1 {
+                    return Ok(Placement::Skipped(
+                        "multiple shows already claim this series ID; review duplicates",
+                    ));
+                }
+                identified = owners.pop();
+            }
             if let Some((hint, series)) =
-                offload_hint.and_then(|hint| hint.series_tmdb.map(|series| (hint, series)))
+                offload_hint.zip(series_id).filter(|_| identified.is_some())
             {
                 let key = (hint.clone(), Some((parsed.season, parsed.episode)));
                 let found = match resolved.get(&key) {
@@ -2197,7 +2244,38 @@ async fn place_item(
                     }));
                 }
             }
-            let (show, duplicate) = find_or_create_show(store, library, &parsed).await?;
+            if identified.is_none()
+                && parsed.show_title == "Unknown"
+                && parsed.source_directory.is_none()
+            {
+                return Ok(Placement::Skipped("no show title below the library root"));
+            }
+            let (show, duplicate) = if let Some(show) = identified {
+                (show, None)
+            } else {
+                let Some(owner) =
+                    find_or_create_show(store, library, path, &parsed, series_id, report).await?
+                else {
+                    return Ok(Placement::Skipped(
+                        "ambiguous series identity; check show IDs or release years",
+                    ));
+                };
+                owner
+            };
+            if let Some(series) = series_id.filter(|_| show.tmdb_id.is_none()) {
+                match store
+                    .apply_series_tmdb_hint(library.id, show.id, series)
+                    .await?
+                {
+                    crate::store::SeriesHintOutcome::Applied
+                    | crate::store::SeriesHintOutcome::AlreadyEqual => {}
+                    _ => {
+                        return Ok(Placement::Skipped(
+                            "series identity changed during placement",
+                        ))
+                    }
+                }
+            }
             let season = find_or_create_season(store, library, show.id, parsed.season).await?;
             if let Some(existing) = store.find_episode(season, parsed.episode).await? {
                 return Ok(Placement::Placed(PlacedItem {
@@ -2231,38 +2309,108 @@ async fn place_item(
     }
 }
 
+/// An explicit Kodi series marker declares a dedicated folder. Do not
+/// follow sidecar symlinks, open the marker, or inspect a shared library root.
+async fn declared_flat_directory(library: &Library, path: &Path) -> Option<String> {
+    let directory = parse::flat_series_parent(path)?;
+    if library.paths.iter().any(|root| root == directory) {
+        return None;
+    }
+    let directory = directory.to_path_buf();
+    let roots = library.paths.clone();
+    crate::media_io::blocking(move || {
+        let directory = usable_source_directory_under(&roots, &directory)?;
+        let sidecar = Path::new(&directory).join("tvshow.nfo");
+        std::fs::symlink_metadata(sidecar)
+            .ok()?
+            .is_file()
+            .then_some(directory)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn find_or_create_show(
     store: &PublicationStore<'_>,
     library: &Library,
+    path: &Path,
     parsed: &parse::ParsedEpisode,
-) -> Result<(Item, Option<DuplicateDirectory>), StoreError> {
-    let directory = usable_source_directory(library, parsed.source_directory.as_deref())
-        .await
-        .map(|directory| crate::store::directory_family_identity(&directory))
-        .filter(|directory| {
-            !library
-                .paths
-                .iter()
-                .any(|root| Path::new(directory) == root)
-        });
-    if let Some(directory) = directory {
-        let candidates = store
-            .find_shows_by_directory(library.id, &directory, parsed.season)
-            .await?;
-        if let Some(show) = candidates.first().cloned() {
-            let duplicate = (candidates.len() > 1).then(|| DuplicateDirectory {
-                directory,
-                candidate_ids: candidates.iter().map(|candidate| candidate.id).collect(),
-                chosen_id: show.id,
-            });
-            return Ok((show, duplicate));
+    series_id: Option<i64>,
+    report: &mut ScanReport,
+) -> Result<Option<(Item, Option<DuplicateDirectory>)>, StoreError> {
+    let declared = declared_flat_directory(library, path).await;
+    let mut identified = parsed.clone();
+    if let Some(name) = declared
+        .as_deref()
+        .and_then(|dir| Path::new(dir).file_name())
+        .and_then(|s| s.to_str())
+    {
+        let (title, year) = parse::series_name(name);
+        if !title.is_empty() && year.zip(parsed.show_year).is_none_or(|(a, b)| a == b) {
+            identified.show_title = title;
+            identified.show_year = year.or(parsed.show_year);
         }
     }
-    if let Some(show) = store
-        .find_show(library.id, &parsed.show_title, parsed.show_year)
-        .await?
+    let parsed = &identified;
+    let directory = match declared.as_deref() {
+        Some(dir) => Some(dir.to_owned()),
+        None => usable_source_directory(library, parsed.source_directory.as_deref()).await,
+    };
+    if let Some(directory) = directory
+        .map(|dir| crate::store::directory_family_identity(&dir))
+        .filter(|dir| !library.paths.iter().any(|root| Path::new(dir) == root))
     {
-        return Ok((show, None));
+        let mut candidates = store
+            .find_shows_by_directory(library.id, &directory, parsed.season, declared.is_some())
+            .await?;
+        if candidates.len() > 1 {
+            if let Some(year) = parsed.show_year {
+                candidates.retain(|owner| owner.year.is_none_or(|existing| existing == year));
+            }
+        }
+        // An existing split stays visible for the administrator. Never let
+        // season ordering override a provider collision or a known remake.
+        if candidates.len() > 1
+            && candidates.iter().any(|owner| {
+                owner.tmdb_id != candidates[0].tmdb_id
+                    || owner.imdb_id != candidates[0].imdb_id
+                    || owner.year != candidates[0].year
+            })
+        {
+            return Ok(None);
+        }
+        if let Some(show) = candidates.first().cloned() {
+            if series_id
+                .zip(show.tmdb_id)
+                .is_some_and(|(incoming, current)| incoming != current)
+            {
+                report.note(format!(
+                    "Series ID {series_id:?} conflicts with existing ID {:?} on show {}. Kept separate.",
+                    show.tmdb_id, show.id
+                ));
+            } else if parsed.show_year.zip(show.year).is_none_or(|(a, b)| a == b) {
+                let duplicate = (candidates.len() > 1).then(|| DuplicateDirectory {
+                    directory,
+                    candidate_ids: candidates.iter().map(|candidate| candidate.id).collect(),
+                    chosen_id: show.id,
+                });
+                return Ok(Some((show, duplicate)));
+            }
+        }
+    }
+    let choices = store
+        .scan_show_candidates(library.id, &parsed.show_title, parsed.show_year, None)
+        .await?;
+    if choices.len() > 1 {
+        return Ok(None);
+    }
+    if let Some(show) = choices.into_iter().next().filter(|show| {
+        series_id
+            .zip(show.tmdb_id)
+            .is_none_or(|(incoming, current)| incoming == current)
+    }) {
+        return Ok(Some((show, None)));
     }
     let id = store
         .insert_item(&NewItem {
@@ -2279,7 +2427,7 @@ async fn find_or_create_show(
         .get_item(id)
         .await?
         .ok_or_else(|| StoreError::Database("show vanished after insert".to_owned()))?;
-    Ok((show, None))
+    Ok(Some((show, None)))
 }
 
 async fn find_or_create_season(

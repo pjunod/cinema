@@ -1,0 +1,1 @@
+- **2026-12-29 · TV series identity (E-04ECB2831F)** — Codex owns the scanner and duplicate repair. SQLite reproduced filename splits. Mixed layouts, trusted ID placement, independent episode checks and lossless watch-state guards implemented. Focused verification in progress. [Scanner contract](../features/SCAN-IDENTITY-IMPLEMENTATION.md).
