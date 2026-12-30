@@ -457,6 +457,9 @@ cannot carry the turn, the host says so and deploys on its own.
 
 Any host may win the first turn. If one compiles much slower, make it wait
 longer to claim one, in seconds, in its `deploy/.env`: `PLURX_DEPLOY_TURN_DELAY=30`.
+On the host that should build, set it to `0`. Claiming a turn takes about 30
+seconds, and that host compiles meanwhile. It stops if another host wins the
+turn. Leaving the setting out adds no wait, but does not compile early.
 
 Hosts that share a repository share the turn, whatever their architecture or
 cluster. Give separate clusters separate repositories if they should not wait
