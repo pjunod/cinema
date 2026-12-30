@@ -5438,8 +5438,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd-app/src/sharing_client.rs" = 8
 "crates/plurxd-app/src/sharing_direct_client.rs" = 5
 "crates/plurxd-app/src/sharing_playback_client.rs" = 11
-"crates/plurxd-app/src/state/output_preparation_drain_tests.rs" = 10
 "crates/plurxd-app/src/state/fragment_index_validation_tests.rs" = 1
+"crates/plurxd-app/src/state/output_preparation_drain_tests.rs" = 10
 "crates/plurxd-app/src/state/tests.rs" = 42
 # The same fenced heartbeat interval and expiry follow the shared Analysis lease.
 "crates/plurxd-app/src/subtitle_work.rs" = 6
