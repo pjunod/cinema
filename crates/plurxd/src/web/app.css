@@ -4857,7 +4857,8 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
     available mid-scroll must never move the cards or cover their labels. */
  [data-layout=marquee] .mq-home .railbox{margin-inline:-8px;padding-inline:52px}
  [data-layout=marquee] .mq-home .railarrow{scroll-margin-block:6px}
- [data-layout=marquee] .mq-home .rowscroll{margin-inline:0;padding-inline:6px}
+ /* At high zoom even one XL poster can exceed the space between arrows. */
+ [data-layout=marquee] .mq-home .rowscroll{margin-inline:0;padding-inline:6px;grid-auto-columns:min(var(--poster,120px),100%)}
 }
 @media (hover:hover) and (min-width:840px){
  [data-layout=marquee] .mq-home .railbox{margin-inline:-20px}
@@ -5019,6 +5020,9 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 /* The pill is centred by giving the brand and the controls equal shares of
    what it leaves. Each share is at least its own content, so a long pill
    narrows and scrolls rather than running under the trailing controls. */
+/* Remote Up uses nearest-edge scrolling. Exclude the sticky pill (48px
+   tabs plus 12px inset) and the header padding from the document scrollport. */
+html[data-layout=marquee][data-marquee-surface=tv]{scroll-padding-top:108px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top{position:sticky;top:0;z-index:31;display:flex;flex-wrap:nowrap;align-items:center;column-gap:24px;padding:32px 64px 16px;background:var(--bg);border:0;min-height:0}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top-lead{display:flex;flex:1 0 0;min-width:max-content}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top-brand{display:flex;font-size:24px}

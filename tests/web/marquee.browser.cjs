@@ -191,6 +191,27 @@ test("Marquee resize keeps a focused poster and settings tab visible across 1200
   assertClean(errors);
  }finally{await browser.close();}
 });
+test("Marquee Home fits XL posters between hover arrows after resizing to 320px",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{viewport:{width:390,height:844}});
+  await page.addInitScript(()=>localStorage.setItem("plurx_iconsize","xl"));
+  await page.goto("http://marquee.test/#/");
+  const rail='.mq-home [data-home-slot="recently_added"]',cards=page.locator(rail+" .poster");
+  await page.locator(rail+" .railarrow.r").waitFor();
+  await cards.first().focus();
+  await page.keyboard.press("Tab");
+  await checkFocus(page,cards.nth(1));
+  assert.equal(await cards.nth(1).evaluate(el=>el.offsetWidth),226);
+  await page.setViewportSize({width:320,height:844});
+  await checkFocus(page,cards.nth(1));
+  await page.keyboard.press("Tab");
+  await checkFocus(page,cards.nth(2));
+  await page.keyboard.press("Shift+Tab");
+  await checkFocus(page,cards.nth(1));
+  assertClean(errors);
+ }finally{await browser.close();}
+});
 test("Marquee TV remote keeps the complete Home poster ring inside the strip",async()=>{
  const browser=await chromium.launch({headless:true});
  try{
@@ -210,6 +231,26 @@ test("Marquee TV remote keeps the complete Home poster ring inside the strip",as
    assert.ok(await page.locator(rail+" .rowscroll").evaluate(el=>el.scrollLeft>0));
    assertClean(errors);await page.close();
   }
+ }finally{await browser.close();}
+});
+test("Marquee TV remote clears the sticky header when moving back up Home rows",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{tv:true,viewport:{width:1280,height:720}});
+  await page.addInitScript(()=>localStorage.setItem("plurx_iconsize","xl"));
+  await page.goto("http://marquee.test/#/");
+  await page.waitForSelector('.mq-home [data-home-slot="recently_added"] .poster');
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(()=>CinemaRemote.focusById("item:3")),"applied");
+  // Return to Next up while its poster is above the viewport. A further
+  // Up can select a sticky navigation link instead of another poster.
+  for(const [direction,id] of [["down",9],["down",15],["up",9]]){
+   const poster=page.locator('.mq-home [data-remote-item="'+id+'"]').first();
+   if(direction==="up")assert.ok(await poster.evaluate(el=>el.getBoundingClientRect().top<0));
+   assert.equal(await page.evaluate(direction=>CinemaRemote.dispatch({type:"navigate",direction},CinemaRemote.snapshot()),direction),"applied");
+   await checkFocus(page,poster);
+  }
+  assertClean(errors);
  }finally{await browser.close();}
 });
 test("Marquee Cluster restores the log filter without scrolling on a status repaint",async()=>{
