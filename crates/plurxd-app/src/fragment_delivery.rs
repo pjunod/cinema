@@ -36,16 +36,16 @@ pub(super) fn after_repair(
     queued_ms: i64,
     now_ms: i64,
 ) -> AfterRepair {
-    let wait = |ms: i64| AfterRepair::Wait {
+    let try_again_in = |ms: i64| AfterRepair::Wait {
         until_ms: now_ms.saturating_add(ms),
     };
     match outcome {
         EnqueueOutcome::Accepted { .. }
         | EnqueueOutcome::QueueFull
-        | EnqueueOutcome::JobCancelling { .. } => wait(REPAIR_POLL_MS),
+        | EnqueueOutcome::JobCancelling { .. } => try_again_in(REPAIR_POLL_MS),
         EnqueueOutcome::Existing { .. } => match prior {
             Some(JobState::Queued | JobState::Running | JobState::Cancelling) => {
-                wait(REPAIR_POLL_MS)
+                try_again_in(REPAIR_POLL_MS)
             }
             Some(JobState::Failed) => AfterRepair::Charge {
                 code: "artifact_repair_failed",
@@ -57,7 +57,7 @@ pub(super) fn after_repair(
             }
             Some(JobState::Succeeded | JobState::Cancelled) | None => {
                 let next_window = FRAGMENT_REPAIR_WINDOW_MS - now_ms % FRAGMENT_REPAIR_WINDOW_MS;
-                wait(next_window.min(HOLDER_POLL_MS))
+                try_again_in(next_window.min(HOLDER_POLL_MS))
             }
         },
         EnqueueOutcome::Conflict => AfterRepair::Charge {
