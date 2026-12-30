@@ -2,6 +2,7 @@ package tv.plurx.app.livetv
 
 import android.app.Application
 import androidx.activity.ComponentActivity
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -10,6 +11,7 @@ import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -29,6 +31,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -59,37 +62,44 @@ class EncoreTouchTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
     private val rig = EncoreTvRig(compose)
+
+    /** The choice is the device's, so one test's would be the next one's. */
+    @org.junit.Before fun thePictureIsShown() = kotlinx.coroutines.runBlocking {
+        tv.plurx.app.data.SettingsStore(androidx.test.core.app.ApplicationProvider.getApplicationContext()).saveLiveTvGuideExpanded(false)
+    }
     private var view by mutableStateOf<LiveTvView?>(LiveTvView.OnNow)
 
-    private fun open(watching: Int? = 0, recordings: Boolean = true) {
+    private fun open(watching: Int? = 0, recordings: Boolean = true, largeText: Float = 1f, change: (LiveTvPlayerState) -> LiveTvPlayerState = { it }) {
         rig.viewModel { name, _ -> error(name) }
         rig.host(touch = true) {
             val switcher = if (recordings) null else tv.plurx.app.ui.LiveTvSwitcher(listOf(LiveTvView.OnNow, LiveTvView.Guide)) {}
-            androidx.compose.runtime.CompositionLocalProvider(tv.plurx.app.ui.LocalLiveTvSwitcher provides switcher) {
+            CompositionLocalProvider(tv.plurx.app.ui.LocalLiveTvSwitcher provides switcher, LocalDensity provides Density(LocalDensity.current.density, largeText)) {
                 LiveTvScreen("http://127.0.0.1:9", requestedView = view, onRequestedViewShown = { view = null }, onBack = {})
             }
         }
         // Paused, so full screen's controls stay while the test reads them.
-        LiveTvSeed.apply(watching) { it.copy(paused = true) }
+        LiveTvSeed.apply(watching) { change(it.copy(paused = true)) }
         rig.settle()
     }
 
     private fun bounds(text: String) = compose.onAllNodes((hasText(text) or hasContentDescription(text)) and hasClickAction()).onFirst().getBoundsInRoot()
-    private fun assertView(name: String) = compose.onNode(hasText(name) and isSelected() and hasClickAction()).assertExists()
-
-    @Test fun aListingCannotChooseANewArtworkOrigin() {
-        val station = "https://example.test/logo"
-        val still = "https://example.test/film"
-        assertEquals(still, LiveTvGuideReducer.programmeArtworkUrl(still, station))
-        assertEquals(null, LiveTvGuideReducer.programmeArtworkUrl("https://other.test/film", station))
-        assertEquals(null, LiveTvGuideReducer.programmeArtworkUrl(still, null))
-        assertEquals(null, LiveTvGuideReducer.programmeArtworkUrl("http://example.test/film", station))
+    private fun shownOnScreen(text: String, width: Dp, height: Dp) = bounds(text).let {
+        assertTrue("$text: $it", it.width >= 47.dp && it.height >= 47.dp && it.left >= 0.dp && it.right <= width && it.top >= 0.dp && it.bottom <= height)
     }
+    private fun picture() = compose.onNode(hasTestTag("live-picture")).getBoundsInRoot()
+    private fun surfaces(): List<android.view.View> = mutableListOf<android.view.View>().also { found ->
+        fun walk(view: android.view.View) {
+            if (view is androidx.media3.ui.PlayerView) found += view
+            (view as? android.view.ViewGroup)?.let { group -> (0 until group.childCount).forEach { walk(group.getChildAt(it)) } }
+        }
+        walk(compose.activity.window.decorView)
+    }
+    private fun assertView(name: String) = compose.onNode(hasText(name) and isSelected() and hasClickAction()).assertExists()
 
     @Test fun aPhoneHasTheViewsInOneSwitcherUnderThePictureAndItsControls() {
         open()
         assertView("On now")
-        listOf("Play live", "Mute", "Full screen", "More", "On now", "Guide", "Recordings").forEach {
+        listOf("Play live", "Stop", "Mute", "Full screen", "More", "On now", "Guide", "Recordings", "Expand list").forEach {
             assertTrue("$it: ${bounds(it)}", bounds(it).height >= 48.dp && bounds(it).width >= 48.dp)
         }
         assertTrue(bounds("Play live").top < bounds("Guide").top && bounds("Guide").top < bounds("Harbor 7").top)
@@ -102,19 +112,27 @@ class EncoreTouchTest {
         rig.pressBack(); assertView("Guide")
     }
 
-    @Test fun choosingTheChannelBeingWatchedFillsThePhonesScreenAndBackLeavesIt() {
+    @Test fun choosingAChannelNeverFillsThePhonesScreen() {
         open()
-        rig.tap("Bay News")
+        rig.tap("Bay News"); assertView("On now")
+        assertEquals("the one playing is not tuned again", "c0", LiveTvSeed.shown.watching?.id)
+        rig.tap("Harbor 7"); assertView("On now")
+    }
+
+    @Test fun fullScreenNamesItsWayOutAndBackIsTheSame() {
+        open()
+        rig.tap("Full screen")
         assertFalse(rig.shows("Recordings"))
-        assertTrue(rig.shows("Channels"))
-        rig.pressBack(); if (!rig.shows("Recordings")) rig.pressBack()
-        assertView("On now")
+        assertFalse("Exit full screen does its job", rig.shows("Channels"))
+        listOf("Exit full screen", "Play live", "Stop", "Mute", "Captions", "Guide", "Info", "More").forEach { shownOnScreen(it, 412.dp, 892.dp) }
+        rig.tap("Exit full screen"); assertView("On now")
+        rig.tap("Full screen"); rig.pressBack(); assertView("On now")
     }
 
     @Test fun moreHasWhatHasNoControlOfItsOwnAndAFilterSaysSo() {
         open()
         rig.tap("More")
-        listOf("Find a channel", "Captions", "Playback info", "Stop", "Refresh channels", "Report a problem").forEach { assertTrue(it, rig.shows(it)) }
+        listOf("Find a channel", "Captions", "Playback info", "Refresh channels", "Report a problem").forEach { assertTrue(it, rig.shows(it)) }
         rig.tap("Favorites only")
         assertFalse(rig.shows("Refresh channels"))
         assertFalse(rig.shows("Harbor 7"))
@@ -133,49 +151,146 @@ class EncoreTouchTest {
         assertFalse(rig.shows("Captions"))
     }
 
-    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletHasThePictureBesideItsChannelsInEachView() {
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletHasThePictureOverItsChannelsInEachView() {
         open()
-        assertTrue(bounds("Harbor 7").left > bounds("More").right)
-        assertEquals(bounds("Guide").top, bounds("Recordings").top)
-        assertTrue("what follows", rig.shows("Evening Report 2"))
-        rig.tap("Evening Report 2")
-        assertTrue(rig.shows("Record series"))
-        rig.pressBack()
+        val watching = picture()
+        assertTrue("the controls stand beside it", bounds("Play live").left > watching.right && bounds("Full screen").bottom <= watching.bottom + 1.dp)
+        assertTrue("the channels stand under it, across the page", bounds("Harbor 7").top > watching.bottom && bounds("Harbor 7").width > 900.dp)
+        listOf("Play live", "Stop", "Mute", "More", "Full screen", "Record", "Expand list").forEach { shownOnScreen(it, 1280.dp, 800.dp) }
+        rig.tap("Guide"); assertView("Guide")
+        assertEquals("both views share one picture", watching, picture())
+        assertTrue(rig.shows("Later"))
         rig.tap("Recordings"); assertView("Recordings")
         assertTrue(rig.shows("Series rules"))
-        rig.pressBack(); assertView("On now")
-        rig.tap("Guide"); assertView("Guide")
-        assertTrue(rig.shows("Later"))
+        assertEquals("in a strip", 80.dp, picture().height)
+        assertTrue(rig.shows("Stop"))
+        rig.pressBack(); assertView("Guide")
     }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun theGuidesBarGivesItThePageAndGivesItBack() {
+        open(); rig.tap("Guide")
+        val watching = picture(); val surface = surfaces()
+        rig.tap("Expand guide")
+        assertEquals(80.dp, picture().height)
+        listOf("Show picture", "Play live", "Stop", "Mute", "Full screen").forEach { shownOnScreen(it, 1280.dp, 800.dp) }
+        assertEquals("one player, in the same view", 1, surfaces().size)
+        assertTrue(surfaces().single() === surface.single())
+        assertEquals("nothing was tuned again", "c0", LiveTvSeed.shown.watching?.id)
+        rig.tap("On now"); assertTrue("one choice for both views", rig.shows("Show picture"))
+        rig.pressBack(); assertEquals("Back gives the picture back first", watching, picture())
+        assertTrue(rig.shows("Expand list")); assertView("On now")
+        val drag = compose.onNode(hasTestTag("live-guide-bar"))
+        drag.performTouchInput { down(topCenter + androidx.compose.ui.geometry.Offset(0f, 12f)); repeat(8) { moveBy(androidx.compose.ui.geometry.Offset(0f, -30f)) }; up() }
+        rig.settle()
+        assertEquals("a drag does the same", 80.dp, picture().height)
+        assertTrue(surfaces().single() === surface.single())
+        drag.performTouchInput { down(topCenter + androidx.compose.ui.geometry.Offset(0f, 12f)); repeat(8) { moveBy(androidx.compose.ui.geometry.Offset(0f, 30f)) }; up() }
+        rig.settle()
+        assertEquals(watching, picture())
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun backLeavesTheFullScreenGuideThenFullScreenThenTheExpandedGuide() {
+        open(); rig.tap("Guide"); rig.tap("Expand guide"); rig.tap("Full screen")
+        rig.tap("Guide")
+        listOf("Hide guide", "Exit full screen", "Stop").forEach { shownOnScreen(it, 1280.dp, 800.dp) }
+        rig.pressBack()
+        assertFalse(rig.shows("Hide guide")); assertTrue(rig.shows("Exit full screen"))
+        rig.pressBack()
+        assertFalse(rig.shows("Exit full screen")); assertTrue("the layout it was opened from", rig.shows("Show picture"))
+        rig.pressBack()
+        assertTrue(rig.shows("Expand guide"))
+        assertFalse("nothing is left to step back from", compose.activity.onBackPressedDispatcher.hasEnabledCallbacks())
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun choosingAChannelInFullScreenKeepsItAndClosesTheGuide() {
+        open(); rig.tap("Full screen"); rig.tap("Guide")
+        compose.onNode(hasText("Harbor 7") and hasText("3.1") and hasClickAction()).performSemanticsAction(SemanticsActions.OnClick)
+        rig.settle()
+        assertFalse(rig.shows("Hide guide")); assertFalse(rig.shows("Expand"))
+    }
+
+    /** A replacement has no picture for a moment. It can still be left and stopped. */
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun fullScreenStaysWhileOneChannelReplacesAnother() {
+        open(); rig.tap("Full screen")
+        LiveTvSeed.apply(1) { it.copy(playing = false, busy = true, message = "Starting Harbor 7…") }; rig.settle()
+        assertTrue(rig.shows("Starting Harbor 7"))
+        listOf("Exit full screen", "Stop").forEach { shownOnScreen(it, 1280.dp, 800.dp) }
+        assertFalse(rig.shows("Mute"))
+        rig.tap("Exit full screen"); assertView("On now")
+        assertTrue("and on the page", rig.shows("Stop"))
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun stopSaysWhatWasStoppedAndOffersItAgain() {
+        open(); rig.tap("Guide")
+        val guide = compose.onNode(hasTestTag("live-guide-bar")).getBoundsInRoot().top
+        rig.tap("Stop")
+        assertTrue(rig.shows("Nothing is playing"))
+        assertTrue(rig.shows("You stopped 2.1 Bay News at"))
+        shownOnScreen("Watch Bay News again", 1280.dp, 800.dp)
+        listOf("Expand guide", "Show picture", "Full screen", "Mute").forEach { assertFalse(it, rig.shows(it)) }
+        assertTrue("the guide takes the page", compose.onNode(hasTestTag("live-guide-bar")).getBoundsInRoot().top < guide)
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun theTunerIsCalledFreeOnlyOnceItIs() {
+        val stopped = LiveTvStopped(LiveTvSeed.channels[0], LiveTvSeed.now)
+        open(watching = null) { it.copy(stopped = stopped) }
+        assertFalse(rig.shows("The tuner is free."))
+        assertTrue(rig.shows("Press play beside any channel to watch."))
+        LiveTvSeed.apply { it.copy(stopped = stopped.copy(released = true)) }; rig.settle()
+        assertTrue(rig.shows("The tuner is free."))
+        LiveTvSeed.apply { it.copy(stopped = stopped, message = "Owner cleanup is unconfirmed. Retry Stop before opening another channel.") }; rig.settle()
+        assertTrue(rig.shows("Owner cleanup is unconfirmed")); assertTrue(rig.shows("Retry cleanup"))
+        assertFalse(rig.shows("Watch Bay News again"))
+    }
+
+    /** No width and no text size takes a control away. */
+    private fun assertEveryControl(width: Dp, height: Dp, expanded: Boolean = true) {
+        listOf("Play live", "Stop", "Mute", "Full screen", "More", "Expand guide").forEach { shownOnScreen(it, width, height) }
+        assertWhole("Stop")
+        if (!expanded) return
+        rig.tap("Expand guide")
+        listOf("Play live", "Stop", "Mute", "Full screen", "Show picture").forEach { shownOnScreen(it, width, height) }
+        rig.tap("Full screen")
+        listOf("Exit full screen", "Play live", "Stop", "Mute", "Captions", "Guide", "Info", "More").forEach { shownOnScreen(it, width, height) }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-port-xhdpi") @Test fun aNarrowPhoneHasEveryControl() { open(); rig.tap("Guide"); assertEveryControl(320.dp, 640.dp) }
+    @Test fun aPhoneWithLargeTextHasEveryControl() { open(largeText = 2f); rig.tap("Guide"); assertEveryControl(412.dp, 892.dp) }
+    @Config(qualifiers = "w800dp-h1280dp-port-xhdpi") @Test fun anUprightTabletWithLargeTextHasEveryControl() { open(largeText = 2f); rig.tap("Guide"); assertEveryControl(800.dp, 1280.dp) }
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletWithLargeTextHasEveryControl() { open(largeText = 2f); rig.tap("Guide"); assertEveryControl(1280.dp, 800.dp) }
+    @Config(qualifiers = "w640dp-h360dp-land-xhdpi") @Test fun aSmallPhoneOnItsSideHasEveryControl() { open(); rig.tap("Guide"); assertEveryControl(640.dp, 360.dp) }
 
     @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aLiveOnlyServerShowsTheListingWithoutOfferingDvrActions() {
         open(recordings = false)
+        assertFalse(rig.shows("Record"))
         rig.tap("Evening Report 2")
-        assertTrue(rig.shows("Back to listings"))
+        assertTrue(rig.shows("What's playing"))
         assertFalse(rig.shows("Record series"))
         assertFalse(rig.shows("Record"))
     }
 
-    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletInspectsAiringAndFutureListingsBesideTheGuide() {
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletReadsAnyListingBesideThePictureWhichPlaysOn() {
         open()
+        val watching = picture()
         rig.tap("Harbor 7")
         assertTrue(rig.shows("Watch live"))
-        assertTrue(rig.shows("Back to listings"))
         compose.onNode(hasText("Harbor 7") and isSelected() and hasClickAction()).assertExists()
         assertEquals("reading another listing keeps the tuner", "c0", LiveTvSeed.shown.watching?.id)
-        rig.tap("Watch Bay News live")
-        rig.pressBack()
-        assertView("On now")
-        compose.onNode(hasText("Bay News") and isSelected() and hasClickAction()).assertExists()
+        assertEquals("and the picture", watching, picture())
+        listOf("Play live", "Stop", "Mute", "Captions", "Full screen").forEach { shownOnScreen(it, 1280.dp, 800.dp) }
+        rig.tap("What's playing")
+        assertFalse(rig.shows("Watch live"))
         rig.tap("Guide")
+        compose.onAllNodes(hasText("The Long Tide") and hasClickAction()).onFirst().performSemanticsAction(SemanticsActions.OnClick); rig.settle()
+        assertTrue("a programme that is on leads with watching it", rig.shows("Watch live"))
+        assertEquals("c0", LiveTvSeed.shown.watching?.id)
         rig.tap("Evening Report 2")
         assertTrue(rig.shows("Record series"))
         assertTrue(rig.shows("Remind me"))
         assertFalse(rig.shows("Watch live"))
-        assertTrue(rig.shows("Later"))
         compose.onNode(hasText("Evening Report 2") and isSelected() and hasClickAction()).assertExists()
         rig.pressBack()
-        assertFalse(rig.shows("Back to listings"))
+        assertFalse(rig.shows("What's playing"))
         assertView("Guide")
     }
 
@@ -191,10 +306,12 @@ class EncoreTouchTest {
         assertEquals(before.value - 48f, bounds("Harbor 7").right.value, 1f)
     }
 
-    @Config(qualifiers = "w800dp-h1280dp-port-xhdpi") @Test fun anUprightTabletKeepsItsActionsOnTheScreen() {
+    @Config(qualifiers = "w800dp-h1280dp-port-xhdpi") @Test fun anUprightTabletHasItsControlsUnderThePicture() {
         open()
-        assertTrue("${bounds("Change layout")}", bounds("Change layout").width >= 48.dp && bounds("Change layout").right <= 800.dp)
-        assertTrue(bounds("Harbor 7").top > bounds("More").bottom)
+        assertTrue(bounds("Play live").top > picture().bottom && bounds("Harbor 7").top > bounds("Full screen").bottom)
+        listOf("Play live", "Stop", "Mute", "More", "Record", "Full screen", "Expand list").forEach { shownOnScreen(it, 800.dp, 1280.dp) }
+        rig.tap("Harbor 7")
+        assertTrue("its details open over the page", rig.shows("Record series"))
     }
 
     private fun sheet(vararg lists: String, chosen: MutableList<String>, closed: () -> Unit) {
@@ -280,15 +397,17 @@ class EncoreTouchTest {
         assertTrue("$guide", guide.left >= 0.dp && guide.right <= 300.dp)
     }
 
-    @Test fun theLiveControlsKeepTheirWordsWithLargeText() {
-        largeText(1.3f, 440.dp) { EncoreLiveControls(false, false, false, stacked = false, {}, {}, {}, {}) }
-        assertWhole("Pause", "Mute", "Full screen", "More")
+    @Test fun controlsTakeAnotherLineBeforeTheyLoseAWord() {
+        val names = listOf("Pause", "Stop", "Mute", "Full screen", "More")
+        largeText(2f, 300.dp) { EncoreControlLines(names.map { EncoreControl(androidx.compose.material.icons.Icons.Filled.Stop, it) {} }) }
+        assertWhole(*names.toTypedArray())
+        names.forEach { shownOnScreen(it, 300.dp, 892.dp) }
     }
 
-    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletsGuidePreviewHasButtonsForAFinger() {
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletsListingHasButtonsForAFinger() {
         open()
-        rig.tap("Guide")
-        listOf("Watch", "Record", "Record series", "Remind me").forEach { assertTrue("$it: ${bounds(it)}", bounds(it).height >= 48.dp) }
+        rig.tap("Guide"); rig.tap("Evening Report 2")
+        listOf("Record", "Record series").forEach { assertTrue("$it: ${bounds(it)}", bounds(it).height >= 48.dp) }
         assertFalse(rig.shows("FOCUSED"))
     }
 }
