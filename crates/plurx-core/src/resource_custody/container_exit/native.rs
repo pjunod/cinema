@@ -79,7 +79,7 @@ pub(in crate::resource_custody) fn may_still_write(manifest: &v2::Manifest) -> b
         };
         let newest = || {
             // More names than this are not one job's output.
-            let names = entries(&child, plan.outputs.len() + 1024)?;
+            let names = entries(&child, plan.limits.resident_file_objects as usize + 1024)?;
             if names.is_empty() {
                 return Some(object(&child, c"")?.written);
             }
