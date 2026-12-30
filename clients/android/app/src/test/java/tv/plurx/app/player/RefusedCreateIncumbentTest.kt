@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -31,6 +32,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import retrofit2.HttpException
+import retrofit2.Response
 import tv.plurx.app.data.ClientInfo
 import tv.plurx.app.data.DeviceCaps
 import tv.plurx.app.data.DisplayCaps
@@ -459,7 +462,8 @@ class RefusedCreateIncumbentTest {
         controller.statusPollingVisible = { true }
         // The fixture claims no audio, so the simulated route would count as changed and reopen the stream.
         (field("routeQuietJob").get(controller) as Job?)?.cancel()
-        statusAnswers.removeFirst().resumeWithException(RefusalException(status, "refused", "Refused.", null))
+        // The status call goes straight through Retrofit, so its refusals arrive in this shape.
+        statusAnswers.removeFirst().resumeWithException(HttpException(Response.error<Any>(status, "".toResponseBody())))
         settle()
         assertTrue("playback info says the numbers stopped", controller.serverStatus.failed)
         settle(2_500)
