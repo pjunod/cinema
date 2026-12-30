@@ -1602,6 +1602,10 @@ pub enum ClockRefusal {
     GenerationChanged,
 }
 
+/// The code every clock refusal carries on the wire, in the membership API's
+/// error body and at the front of a refused Raft membership request's message.
+pub const CLOCK_REFUSAL_CODE: &str = "cluster_clock_unbounded";
+
 /// Closed metric vocabulary: no target, session, or caller-supplied labels.
 #[derive(Clone, Copy, Debug)]
 pub enum ClockDecision {

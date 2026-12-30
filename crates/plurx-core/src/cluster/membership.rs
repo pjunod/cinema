@@ -2440,6 +2440,28 @@ impl StartupMembershipAdmission {
     }
 }
 
+/// How a refused Raft membership admission reaches the node that asked.
+///
+/// Only the admission checks below build this error, and Hiqlite runs them
+/// before it hands a membership change to Raft. So a node that receives it
+/// knows that its membership change was never proposed, which no transport
+/// error, timeout or other refusal can tell it. The leader may already have
+/// committed the sharing intent for the change; the same request reuses it.
+pub(super) fn clock_refusal_error(cause: impl std::fmt::Display) -> hiqlite::Error {
+    hiqlite::Error::Error(format!("{}: {cause}", super::clock::CLOCK_REFUSAL_CODE).into())
+}
+
+/// The clock cause of a membership request the leader refused before proposing
+/// it, or `None` for every other failure, whose outcome may be unknown.
+pub(super) fn unproposed_clock_refusal(error: &hiqlite::Error) -> Option<&str> {
+    let hiqlite::Error::Error(message) = error else {
+        return None;
+    };
+    message
+        .strip_prefix(super::clock::CLOCK_REFUSAL_CODE)?
+        .strip_prefix(": ")
+}
+
 struct PreparedStartupMembershipAdmission<'guard> {
     clock: &'guard ClusterClockGuard,
     original: Result<ClockAcquisitionTicket<'guard>, ClockRefusal>,
@@ -2465,9 +2487,7 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission for PreparedRedu
                     "invalid exact reduction reference".into(),
                 ));
             }
-            let captured = self.original.as_ref().map_err(|error| {
-                hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-            })?;
+            let captured = self.original.as_ref().map_err(clock_refusal_error)?;
             let inner = self
                 .policy
                 .removal_owner
@@ -2492,18 +2512,14 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission for PreparedRedu
     }
 
     fn redeem(&self) -> Result<(), hiqlite::Error> {
-        let captured = self.original.as_ref().map_err(|error| {
-            hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-        })?;
+        let captured = self.original.as_ref().map_err(clock_refusal_error)?;
         let proof = self.proof.as_ref().ok_or_else(|| {
             hiqlite::Error::Error("exact reduction proof was not prepared".into())
         })?;
         self.policy
             .clock
             .admit_fenced_removal(captured, proof)
-            .map_err(|error| {
-                hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-            })
+            .map_err(clock_refusal_error)
     }
 }
 
@@ -2518,7 +2534,7 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission
                 .admit_for(ClockDecision::MembershipChange, self.original),
         }
         .map(|_| ())
-        .map_err(|error| hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into()))
+        .map_err(clock_refusal_error)
     }
 }
 
