@@ -80,9 +80,11 @@ pub const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 /// generic decode error; every run that completes prints the same lines.
 /// Re-pinned again without a bump when `--sparse` joined the mode: a run
 /// without it prints the same bytes (compared on two real titles' windows).
+/// Re-pinned for terminal drift diagnosis. A rejected picture can change
+/// the refusal class, while completed statistics and rendered output stay identical.
 #[cfg(test)]
 pub(crate) const REFIT_MODE_SOURCES: &str =
-    "5ec95d093ff60fde3e278d652fbb32bac7b8e0abbb5270ac0aa0c3b3a9d30f8e";
+    "3f98d2927bd1f3691eb4605dd8f74825c9ebbe765fef54d1df213437923e04d8";
 
 /// The sparse pass's version (`--refit-stats … --sparse`, `refit_sparse.h`),
 /// which the quick F+ fit reads. Separate from [`REFIT_MODE_VERSION`], so a
@@ -94,7 +96,7 @@ pub const REFIT_SPARSE_VERSION: &str = "plurx-refit-sparse-v1";
 /// `refit_sparse.h`, `refit_mode.h`, `refit_compose.h`, then `refit_picture.h`.
 #[cfg(test)]
 pub(crate) const REFIT_SPARSE_SOURCES: &str =
-    "7b0fa9c712d8d8c25fbe8921f567c4349fe2cd018a31334ecb0ce6d1c65e869f";
+    "a0fff2f9eebea7f030139e7330c0d85fed5285fa04e2454199a086951e44ed54";
 
 /// The version of the picture a FEL qualification measures: the
 /// `pq-ccm001` reconstruction `segment_decode_render` exports and the
@@ -153,7 +155,7 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// on an Apple and an Intel GPU: 188 pictures equal, 12 refused by both).
 #[cfg(test)]
 pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
-    "37f9e4201cdfd6256a684ae1337782e33fa0743ba8fb21ba1d02ea9cc096f886";
+    "0ac16141cfafc0338589e975a2bd537c0387dab51cb2ed6825afb2e545c17a8f";
 
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the

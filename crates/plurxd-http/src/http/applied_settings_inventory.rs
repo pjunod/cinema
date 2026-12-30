@@ -58,6 +58,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
         true,
     ),
     ("http/preparation.rs", "status", 2, false),
+    // Whether a peer may own the play the Picture row describes: display
+    // only; the start's own placement reads `remote_placement_ready`.
+    ("http/picture.rs", "upgrade_outlook", 1, true),
     ("http/stream.rs", "decision_for_file", 1, true),
     ("http/stream.rs", "readrate_setting", 1, true),
     // D3b: the create's one planning read, for the ingress and a remote
@@ -207,6 +210,12 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "decision_for_file",
         "http/stream.rs",
         "decision_for_source_file",
+    ),
+    (
+        "http/picture.rs",
+        "upgrade_outlook",
+        "http/picture.rs",
+        "picture_for_decision",
     ),
     (
         "http/stream.rs",

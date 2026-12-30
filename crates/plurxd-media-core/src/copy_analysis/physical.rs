@@ -128,17 +128,17 @@ impl ActivePhase {
         let phase_sequence = expected_sequence
             .checked_add(1)
             .ok_or("copy phase sequence exhausted")?;
-        let lease_id = format!(
-            "{}:{phase_sequence}",
+        let owner_key =
             plurx_core::store::background_jobs_resources::background_owner_key(&attempted_owner)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+        let lease_id = plurx_core::store::background_jobs_resources::analysis_phase_lease_id(
+            &owner_key,
+            phase_sequence,
         );
         let attempted = AnalysisPhysicalPhase {
             claim,
             source: source.clone(),
-            phase_sequence: expected_sequence
-                .checked_add(1)
-                .ok_or("copy phase sequence exhausted")?,
+            phase_sequence,
             custody: plurx_core::store::background_jobs_resources::BackgroundSourceCustodyToken {
                 custody_id: lease_id,
                 owner: attempted_owner,
@@ -250,6 +250,18 @@ pub(super) async fn attest_full_source(
         return Ok(None);
     };
     let phase = &active.phase;
+    // The checkpoint on disk is what a later turn goes on from. Without one a
+    // slice would start over each time and never end.
+    let turn = CancellationToken::new();
+    let _watch = checkpoint_root.is_some().then(|| {
+        let (store, phase, cancel) = (Arc::clone(&store), phase.clone(), active.cancel.clone());
+        let turn = turn.clone();
+        super::work::AbortOnDrop(tokio::spawn(async move {
+            super::work::play_turn_over(&store, &phase).await;
+            turn.cancel();
+            cancel.cancel();
+        }))
+    });
     // This await is cooperative, not a select that drops an in-flight file read.
     // Cancellation stops the next allowance; every already-issued read joins.
     let result = crate::background_jobs::budgeted(Arc::clone(&active.budget), async {
@@ -304,7 +316,12 @@ pub(super) async fn attest_full_source(
     })
     .await;
     active.finish(&store).await;
-    result.map(Some)
+    match result {
+        // The reader went to the group whose turn it was; the rest is read on
+        // a later turn, and this was no failed attempt.
+        Err(_) if turn.is_cancelled() && !lost.is_cancelled() => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 fn exact_phase_role(role: &AnalysisCoordination, phase: &AnalysisPhysicalPhase) -> bool {

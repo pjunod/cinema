@@ -126,6 +126,7 @@
     "pages/binge.js",
     "player/up-next.js",
     "pages/device-sign-in.js",
+    "pages/qr-code.js",
     "router.js"
   ]
 }

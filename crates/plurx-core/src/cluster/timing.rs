@@ -73,6 +73,14 @@ pub mod membership {
         SURVIVOR_LEADER_WAIT.saturating_add(Duration::from_secs(2));
     pub const PROPOSAL_HOLD_WAIT: Duration = Duration::from_secs(2);
     pub const PROPOSAL_HOLD_ACQUIRE: Duration = Duration::from_millis(500);
+    /// How long a leader holds an entry its own storage refuses before it
+    /// moves leadership. Long enough for a checkpoint or a cleanup to free
+    /// the space; short beside what a stuck leader costs every node.
+    pub const HELD_LEADER_LIMIT: Duration = Duration::from_secs(5);
+    pub const HELD_LEADER_RETRY: Duration = Duration::from_secs(2);
+    /// A triggered voter that can win deposes this leader within its vote
+    /// round trip.
+    pub const HELD_LEADER_VOTE_WAIT: Duration = Duration::from_secs(1);
     pub const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     pub const PEER_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
     pub const SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS: i64 = 5_000;

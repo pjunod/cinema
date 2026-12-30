@@ -130,7 +130,7 @@ name = "tailscale0"
 Docker Cinema runs its own Tailscale device ([own node](SHARING-OWN-NODE.md)):
 the listener binds container loopback, the device's Serve forwards 32443 to
 it, and outbound peers use `PinnedEgress::OwnNode` through that device's
-loopback SOCKS port. The earlier `docker_bridge` profile settings are still
+private control socket. The earlier `docker_bridge` profile settings are still
 parsed but ignored. TLS files remain under the daemon's data directory at
 `sharing-tls`; `transport`, `peer_port` and `key_directory` are not
 configuration fields.
@@ -1851,10 +1851,9 @@ PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test shari
 Sharing sends a container's egress through its own node, so this test cannot
 pass inside one. On Linux, `scripts/sharing-restart-native` runs the test
 binary unprivileged on the host, mapped to root in a private user and network
-namespace that holds the fixture address. The measured qualification uses it through the
-`sharing-restart-native.yml` VM workflow: dispatch that workflow on `main` at
-the commit being qualified. The Rust coverage report fails until a successful
-run exists at exactly that commit.
+namespace that holds the fixture address. The `sharing-restart-native.yml` VM
+workflow runs it that way: dispatch it on `main` when sharing changes. Coverage
+does not wait for it.
 
 ### 16.4 Implementation progress — S3, 2026-10-02
 

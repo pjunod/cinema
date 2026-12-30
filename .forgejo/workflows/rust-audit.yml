@@ -5,6 +5,12 @@ on:
     - cron: "23 9 * * 1"
   workflow_dispatch:
 
+env:
+  # cargo-audit, pinned with the release asset's SHA-256 (MIT OR Apache-2.0).
+  # The CI image does not carry it.
+  CARGO_AUDIT_VERSION: "0.23.0"
+  CARGO_AUDIT_SHA256: b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+
 jobs:
   # Release artifacts resolve from the root workspace; the standalone M0
   # hiqlite experiment is compiled and exercised by CI but does not ship.
@@ -13,18 +19,43 @@ jobs:
   workspace:
     name: RustSec workspace advisory scan
     if: github.server_url != 'https://github.com' && (github.event_name != 'schedule')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 4g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # audit-check looks for `cargo-audit` on PATH before anything else, so
+      # this binary stops it compiling the latest release from source.
+      - name: Install the pinned cargo-audit
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cargo-audit-$CARGO_AUDIT_VERSION"
+          mkdir -p "$dir"
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+            --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
+            --output "$dir/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION.tgz"
+          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --strict
+          tar -xzf "$dir/cargo-audit.tgz" -C "$dir" --strip-components=1
+          rm -- "$dir/cargo-audit.tgz"
+          "$dir/cargo-audit" audit --version | grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"
+          echo "$dir" >> "$GITHUB_PATH"
       - name: Restore patched crates to registry provenance for advisory matching
         run: scripts/vendor-audit-lock --output target/vendor-audit/Cargo.lock
       # v2.0.0, pinned so the security gate cannot move without review.
       #
-      # It installs the pinned cargo-audit binary and annotates the commit when
+      # It runs the cargo-audit installed above and annotates the commit when
       # it can. It is NOT the verdict: it reports through GitHub's check-run
       # API, which Forgejo does not implement, and it only reaches that call
       # when it has an advisory to annotate. That made the job pass for as long
@@ -46,37 +77,98 @@ jobs:
       # upstream release remain visible.
       - name: Audit synthesized vendor lockfile
         run: cargo audit --file target/vendor-audit/Cargo.lock
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   fuzz:
     name: RustSec fuzz advisory scan
     if: github.server_url != 'https://github.com' && (github.event_name != 'schedule')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 4g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # audit-check looks for `cargo-audit` on PATH before anything else, so
+      # this binary stops it compiling the latest release from source.
+      - name: Install the pinned cargo-audit
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cargo-audit-$CARGO_AUDIT_VERSION"
+          mkdir -p "$dir"
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+            --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
+            --output "$dir/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION.tgz"
+          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --strict
+          tar -xzf "$dir/cargo-audit.tgz" -C "$dir" --strip-components=1
+          rm -- "$dir/cargo-audit.tgz"
+          "$dir/cargo-audit" audit --version | grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"
+          echo "$dir" >> "$GITHUB_PATH"
       # v2.0.0, pinned so the security gate cannot move without review.
       - uses: https://github.com/rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998
         continue-on-error: true
         with:
           token: ${{ secrets.FORGEJO_TOKEN }}
           working-directory: fuzz
+      # From the root: inside `fuzz`, rustup would first download the nightly
+      # that `fuzz/rust-toolchain.toml` pins, just to start cargo-audit.
       - name: Audit the fuzz lockfile
-        working-directory: fuzz
-        run: cargo audit
+        run: cargo audit --file fuzz/Cargo.lock
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
 
   scheduled:
     name: RustSec scheduled advisory report
     if: github.server_url != 'https://github.com' && (github.event_name == 'schedule')
-    runs-on: [self-hosted, Linux, X64, lab, general]
+    runs-on: [ci-fleet-plurx-light-v1]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
+      options: --memory 4g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 10
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # audit-check looks for `cargo-audit` on PATH before anything else, so
+      # this binary stops it compiling the latest release from source.
+      - name: Install the pinned cargo-audit
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/cargo-audit-$CARGO_AUDIT_VERSION"
+          mkdir -p "$dir"
+          curl -q --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
+            --connect-timeout 20 --max-time 180 --max-filesize 33554432 \
+            --output "$dir/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION.tgz"
+          printf '%s  %s\n' "$CARGO_AUDIT_SHA256" "$dir/cargo-audit.tgz" | sha256sum --check --strict
+          tar -xzf "$dir/cargo-audit.tgz" -C "$dir" --strip-components=1
+          rm -- "$dir/cargo-audit.tgz"
+          "$dir/cargo-audit" audit --version | grep -Fx "cargo-audit-audit $CARGO_AUDIT_VERSION"
+          echo "$dir" >> "$GITHUB_PATH"
       - name: Build one complete advisory inventory
         run: >-
           scripts/vendor-audit-lock --output target/rust-audit/Cargo.lock
@@ -92,22 +184,32 @@ jobs:
           working-directory: target/rust-audit
       - name: Audit the complete scheduled inventory
         run: cargo audit --file target/rust-audit/Cargo.lock
-      # The Dockerfile's base images are pinned by digest, which stops Debian
-      # from changing the shipped userland without a diff and equally stops
-      # anyone from noticing that it has. Report the drift on the one job that
-      # already runs weekly and already exists to say "upstream moved".
-      #
-      # Not a gate, and `continue-on-error` besides: a stale base-image pin is
-      # a decision to take, not a reason to fail a dependency audit, and the
-      # report needs a registry this runner may not always reach.
-      #
-      # `!cancelled()` because the report must not depend on the audit above
-      # it. `continue-on-error` only stops this step failing the job; without
-      # the condition the step is skipped whenever an earlier step failed, and
-      # the weekly audit does fail, so the drift would print only in the weeks
-      # when nothing else is wrong.
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  # The Dockerfile's base images are pinned by digest, which stops Debian from
+  # changing the shipped userland without a diff and equally stops anyone from
+  # noticing that it has. Report the drift weekly, beside the audit that already
+  # exists to say "upstream moved". It is its own job, so it does not depend on
+  # that audit, and it stays on a runner with a Docker daemon and buildx until
+  # the VM class with Docker exists.
+  #
+  # Not a gate, and `continue-on-error` on the report: a stale base-image pin is
+  # a decision to take, not a failed build, and the report needs a registry this
+  # runner may not always reach.
+  base_image_drift:
+    name: Base-image pin drift report
+    if: github.server_url != 'https://github.com' && (github.event_name == 'schedule')
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Report base-image pin drift
-        if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
           scripts/image-base-drift Dockerfile docker/Dockerfile.media-runtime | tee -a "$GITHUB_STEP_SUMMARY"

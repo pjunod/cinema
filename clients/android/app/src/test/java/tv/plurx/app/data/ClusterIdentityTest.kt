@@ -112,6 +112,21 @@ class ClusterIdentityTest {
         assertEquals("old1", rows[2].fallbackTitle)
     }
 
+    /** Every server nobody named reports "plurx", so that answer must not
+     *  replace the hostname each one announces. */
+    @Test fun serversOnTheDefaultNameAreListedByHostname() {
+        val rows = DiscoveredCluster.group(listOf(
+            service("one", CLUSTER, "lab1 · 10.42.1.10"), service("two", "cluster-b", "lab2 · 10.42.1.11"),
+        ))
+        for (reported in listOf("plurx", " PLURX ", "", null)) {
+            assertEquals(listOf("lab1", "lab2"), rows.map { it.title(reported) })
+            assertNull(chosenServerName(reported))
+        }
+        assertEquals("Living Room", rows.first().title(" Living Room "))
+        val nameless = DiscoveredCluster.group(listOf(service("three", "cluster-c", "plurx · 10.42.1.12"))).single()
+        assertEquals("only the address tells it apart", "plurx · 10.42.1.12", nameless.title("plurx"))
+    }
+
     @Test fun onlyAnAddressIsRemovedFromALabel() {
         assertEquals("Cinema", DiscoveredServer.withoutAddress("Cinema · 10.42.1.10"))
         assertEquals("Cinema", DiscoveredServer.withoutAddress("Cinema · fe80::1"))

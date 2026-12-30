@@ -78,6 +78,10 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         TranscodeManager::admit_background_progressive_speech_queued(self, cancel).await
     }
 
+    fn heavy_turn_is_free(&self) -> bool {
+        self.fragment_worker_may_start()
+    }
+
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         TranscodeManager::speech_capacity_observation(self).await
     }
@@ -734,6 +738,28 @@ impl TranscodeManager {
         self.source_identity.as_ref().map(|identity| {
             identity.request(Arc::clone(&self.store), file, lifetime, incarnation, policy)
         })
+    }
+
+    /// The source request of a rolling session's producer. Each producer it
+    /// opens reads `burst_secs` of film at source speed, and only then settles
+    /// to the transfer epochs. A client that has not declared film telemetry is a
+    /// transfer reader until its first control, which cannot arrive before the
+    /// first playlist does.
+    pub(super) fn rolling_source_request(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        session_id: &str,
+        source_telemetry: bool,
+        burst_secs: f64,
+    ) -> Option<crate::source_custody::SourceRequest> {
+        use plurx_core::store::background_jobs_resources::ForegroundSourcePolicy;
+        let policy = if source_telemetry {
+            ForegroundSourcePolicy::Rolling
+        } else {
+            ForegroundSourcePolicy::RollingOrTransfer
+        };
+        self.foreground_source_request(file, session_id, uuid::Uuid::new_v4(), policy)
+            .map(|request| request.with_startup_burst(burst_secs))
     }
 
     pub fn with_subtitle_jobs(mut self, jobs: Arc<dyn SubtitleJobs>) -> Self {

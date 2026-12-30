@@ -247,8 +247,11 @@ class TVNavigationTestCase: XCTestCase {
     func hasNativeFocus(_ target: XCUIElement, in app: XCUIApplication) -> Bool {
         guard target.exists else { return false }
         if target.hasFocus { return true }
+        // Shared library identifiers include three UUIDs. XCTest limits the
+        // string lookup to 128 characters, even for an exact identifier.
+        let identity = NSPredicate(format: "identifier == %@", target.identifier)
         guard !target.identifier.isEmpty,
-              app.descendants(matching: .any).matching(identifier: target.identifier).count == 1 else { return false }
+              app.descendants(matching: .any).matching(identity).count == 1 else { return false }
         let focused = NSPredicate(format: "hasFocus == true")
         let proxy = target.descendants(matching: .other).matching(focused).firstMatch
         guard proxy.exists, proxy.descendants(matching: .any).matching(focused).count == 0 else { return false }

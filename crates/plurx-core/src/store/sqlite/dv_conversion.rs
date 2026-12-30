@@ -1898,6 +1898,9 @@ mod tests {
             // v179 adds the reader turn tables and their charge triggers. The
             // shared history sweep v3 rewind drops them before those three.
             "CREATE TABLE reader_turn_wants",
+            // v180 adds the queue upkeep command. The shared history sweep v3
+            // rewind drops it first.
+            "CREATE TABLE queue_upkeep_commands",
         ];
 
         assert!(

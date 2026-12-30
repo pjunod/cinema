@@ -25,6 +25,9 @@
  * @property {string} [method]             direct_play | remux | transcode — mutates as the session moves
  * @property {string} [decidedMethod]      the DECISION's method; never mutated (sessionHeight)
  * @property {WeakMap<object, any>} [sessionAudioClaims] audio negotiated per pending create response
+ * @property {WeakMap<object, any>} [sessionAudioTransports] the HLS engine each pending create's audio claim names
+ * @property {string|null} [audioClaimTransport] the HLS engine the installed audio claim names
+ * @property {any} [heightRenderFailedFile] the file whose 7.1.4 render failed, so its creates claim no heights
  * @property {any} [capsSnapshot]          the capability document the decision was asked with
  * @property {{inFlight:boolean,refused:string|null}} [audioRoute] output-route reopen state: one in flight, the last refused (session|claim)
  * @property {boolean} [requiresHls]       the delivery can only be served as HLS

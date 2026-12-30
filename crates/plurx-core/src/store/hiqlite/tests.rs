@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn concurrent_bridge_accepts_only_exact_successors_with_unchanged_protocol() {
+    use super::super::schema_lineage::{self, SchemaObject};
+    let original = CompatibilityRow {
+        schema_version: 69,
+        protocol_min: AUTH_PROTOCOL_VERSION,
+        protocol_max: AUTH_PROTOCOL_VERSION,
+    };
+    // Only the witnessed column changes between the stamped union and
+    // installation. Model the reread directly, independent of task timing.
+    let objects = vec![SchemaObject {
+        kind: "table".into(),
+        name: "offline_packages".into(),
+        sql: "CREATE TABLE offline_packages(id TEXT PRIMARY KEY)".into(),
+    }];
+    let expected = schema_lineage::fingerprint(&objects).expect("bridge fingerprint");
+    let installed = schema_lineage::installed_bridge_fingerprint(&objects, &[])
+        .expect("installed subtitle schema");
+    let mut read = LineageSnapshot {
+        compatibility: original.clone(),
+        objects: Vec::new(),
+        fingerprint: expected.clone(),
+    };
+    let accepts = |row: &LineageSnapshot| row.confirms_bridge(&original, &expected, &objects, &[]);
+    assert!(!accepts(&read));
+    for version in BRIDGED_LINEAGE_SCHEMA_VERSION..=AUTH_SCHEMA_BASELINE_VERSION {
+        read.compatibility.schema_version = version;
+        assert!(accepts(&read));
+    }
+    read.fingerprint = installed;
+    assert!(accepts(&read));
+    read.compatibility.schema_version = SHARING_SCHEMA_VERSION;
+    assert!(!accepts(&read));
+    read.compatibility.schema_version = AUTH_SCHEMA_VERSION;
+    assert!(accepts(&read));
+    read.compatibility.protocol_max += 1;
+    assert!(!accepts(&read));
+    read.compatibility.protocol_max -= 1;
+    read.compatibility.schema_version += 1;
+    assert!(!accepts(&read));
+    read.compatibility.schema_version = AUTH_SCHEMA_BASELINE_VERSION;
+    read.fingerprint.push(' ');
+    assert!(!accepts(&read));
+}
+
+#[test]
 fn sharing_custody_migration_dispatch_keeps_frozen_source71_separate_from_local70() {
     let row = |schema_version| CompatibilityRow {
         schema_version,

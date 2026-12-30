@@ -388,6 +388,7 @@ private struct EncoreChoiceHeightKey: PreferenceKey {
 /// Encore's list of choices: a title, 44 pt rows and a tick on the current one.
 struct EncoreChoiceList<Rows: View>: View {
     let title: String
+    var note: String? = nil
     var tabs: EncorePanelTabs? = nil
     @ViewBuilder let rows: Rows
 
@@ -397,6 +398,7 @@ struct EncoreChoiceList<Rows: View>: View {
                 Text(title).font(.headline).foregroundStyle(Palette.onBg)
                     .padding(.horizontal, 20).padding(.top, 22).padding(.bottom, 8)
                     .accessibilityAddTraits(.isHeader)
+                if let note { Text(note).font(.subheadline).foregroundStyle(Palette.muted).padding(.horizontal, 20).padding(.bottom, 8) }
                 if let tabs { EncoreChoiceSegments(tabs: tabs).padding(.horizontal, 20).padding(.bottom, 6) }
                 rows
             }

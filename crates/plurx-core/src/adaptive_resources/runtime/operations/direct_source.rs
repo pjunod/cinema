@@ -36,7 +36,91 @@ impl DirectSourceClosure {
     }
 }
 
+/// Whether this role is a direct source or the read domain its sources share.
+pub(super) fn owns_role(role: &OwnedRole) -> bool {
+    direct_plan(role.typed_members.as_deref())
+}
+
+pub(super) fn direct_plan(members: Option<&[v2::MemberPlan]>) -> bool {
+    matches!(
+        members,
+        Some([v2::MemberPlan::DirectSourceV1 { .. } | v2::MemberPlan::DirectReadDomainV1 { .. }])
+    )
+}
+
 impl NodeResourceRuntime {
+    /// Resolve the original prepare of a source that never entered native
+    /// work, for its retirement only. `false` means the journal definitely
+    /// refused it: there is nothing to open, close or settle. An uncertain
+    /// commit stays an error and stays held.
+    pub(in crate::adaptive_resources::runtime) async fn acknowledge_direct_preparation_for_cleanup(
+        &self,
+        owner: &OwnedPreparation,
+    ) -> Result<bool, OperationError> {
+        self.validate_preparation(owner)?;
+        let mut bundle = owner.state.lock().await;
+        match self.acknowledge_preparation_bundle(&mut bundle).await {
+            Ok(()) => Ok(true),
+            Err(OperationError::Custody(error))
+                if finite_prepare_definitely_unaccepted(&bundle)
+                    && error.certainty != CommitCertainty::Unknown =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refund one role of a prepare the journal definitely refused. No durable
+    /// row exists, so the role's own untouched graph is the whole proof; the
+    /// caller has already closed the source's application owner, or the
+    /// domain's last member. A repeat finds the role refunded.
+    fn refund_unaccepted_direct_role(
+        &self,
+        bundle: &mut Bundle,
+        index: usize,
+    ) -> Result<(), OperationError> {
+        if !finite_prepare_definitely_unaccepted(bundle) {
+            return Err(OperationError::State);
+        }
+        let bundle_id = bundle.id;
+        let role = bundle.roles.get_mut(index).ok_or(OperationError::State)?;
+        if role.refunded {
+            return Ok(());
+        }
+        if !owns_role(role)
+            || role.phase != Phase::Prepared
+            || role.handle.is_some()
+            || role.transition.is_some()
+            || role.receipt.is_some()
+            || !role.armed.is_empty()
+            || !role.invoked.is_empty()
+            || !role.sources.is_empty()
+            || !role.roots.is_empty()
+            || !role.drains.is_empty()
+            || !role.scratch.is_empty()
+            || !role.bootstrap.is_empty()
+        {
+            return Err(OperationError::State);
+        }
+        self.close_retained_entry(role.binding)?;
+        if let Some(graph) = role.graph.take() {
+            role.sealed = Some(graph.seal());
+        }
+        // One-shot: keep the original witness across a refund that fails.
+        if role.native_never_acquired.is_none() {
+            role.native_never_acquired = Some(
+                role.sealed
+                    .as_ref()
+                    .ok_or(OperationError::State)?
+                    .try_never_acquired()?,
+            );
+        }
+        self.affected_owners
+            .with_runtime_mutation(|inventory| refund(&self.ledger, inventory, bundle_id, role))
+            .map_err(|_| OperationError::State)?
+    }
+
     pub(in crate::adaptive_resources::runtime) fn register_direct_application_reference(
         &self,
         owner: &OwnedPreparation,
@@ -98,6 +182,13 @@ impl NodeResourceRuntime {
         self.validate_preparation(owner)?;
         let needs_seal = {
             let mut bundle = owner.state.lock().await;
+            if finite_prepare_definitely_unaccepted(&bundle) {
+                let obligation = bundle.typed_obligation_ids.first().copied();
+                if !obligation.is_some_and(|id| ready.matches(id, member, domain_id)) {
+                    return Err(OperationError::State);
+                }
+                return self.refund_unaccepted_direct_role(&mut bundle, 0);
+            }
             if !bundle.installed {
                 return Err(OperationError::State);
             }
@@ -214,6 +305,9 @@ impl NodeResourceRuntime {
         self.validate_preparation(owner)?;
         let needs_seal = {
             let mut bundle = owner.state.lock().await;
+            if finite_prepare_definitely_unaccepted(&bundle) {
+                return self.refund_unaccepted_direct_role(&mut bundle, role_index);
+            }
             if !bundle.installed {
                 return Err(OperationError::State);
             }

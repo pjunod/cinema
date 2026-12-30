@@ -211,6 +211,12 @@ video boundary. The legacy continuous encoder
 keeps its fixed AAC grid.
 
 The split preference does not cost a client audio the split cannot carry.
+For a fresh indexed video copy, placement and the owner keep the muxed
+presentation when the selected track has a qualified lossless encode or
+object render. The independent renditions would lose that delivery on their
+AAC fallback. This costs in-place soundtrack switching for that play.
+Previously issued split layouts retain their soundtrack identities.
+
 Indexed split serves only AVC video and has no DTS rendition. A
 split-capable client therefore keeps the qualified muxed copy of the soundtrack selected at create: TrueHD or DTS
 on HEVC titles, DTS on AVC ones, on both the prepared and the rolling muxed
