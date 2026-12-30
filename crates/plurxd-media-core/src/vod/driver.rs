@@ -1079,7 +1079,7 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
         // while this one's manifest is held.
         let permit_wanted = new_start_wants_permit(shared, rendition, belief).await;
         let manifest = rendition.manifest.lock().await;
-        let (demands, prewarm_ledgers, initial_hardware) = {
+        let (demands, prewarm_ledgers, initial_hardware, fills_for_viewer) = {
             let mut readers = rendition.readers.lock().await;
             let initial_hardware = readers.take_initial_hardware();
             if !readers.is_empty() {
@@ -1091,7 +1091,16 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 .filter(|reader| !reader.authority_only && !reader.draining_after_prepared_commit)
                 .map(|reader| Arc::clone(&reader.marker_prewarm))
                 .collect::<Vec<_>>();
-            (demands, ledgers, initial_hardware)
+            // A private processed trial is speculative work with its own
+            // storage; it never takes ordinary media to run further ahead.
+            let fills_for_viewer = !rendition.ephemeral_processing
+                && rendition.private_storage.is_none()
+                && readers.values().any(|reader| {
+                    !reader.authority_only
+                        && !reader.draining_after_prepared_commit
+                        && !reader.nonpreemptive_trial
+                });
+            (demands, ledgers, initial_hardware, fills_for_viewer)
         };
         let handoff_requested = handoff.is_some();
         let copy_admissions = rendition.source_owners.copy_admissions();
@@ -1128,6 +1137,30 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
             decision.action = manifest
                 .next_gap(0)
                 .map_or(Action::Idle, |next| Action::Produce { next });
+        }
+        // Ahead-fill met the budget with nobody blocked yet. Waiting here
+        // would run the viewer's buffer down to a blocked GET beside bytes
+        // that are free to release: first this rendition's own media outside
+        // every reader's window, then renditions nobody is watching. Its own
+        // media has to amount to something first: when the rest of the budget
+        // is held elsewhere, one segment leaves the window per segment played,
+        // and trading each for one new segment would start and stop the
+        // encoder at that rate for the rest of the film.
+        let mut ahead_floor = 0;
+        if let Action::Suspend {
+            reason: crate::prodsched::Hold::WorkingSetFull { free_bytes },
+            ..
+        } = decision.action
+        {
+            if fills_for_viewer {
+                let worthwhile = (rendition.working_set_budget / 8).max(1);
+                if manifest.evictable_bytes(&windows) >= worthwhile {
+                    decision.action = Action::MakeRoom { wanted: free_bytes };
+                    ahead_floor = worthwhile;
+                } else {
+                    shared.reclaim_dormant_space(rendition, position.working_set.release_limit());
+                }
+            }
         }
         // Between bounded helpers there may be no child to stop. Reader
         // pacing and capacity still end the measured production episode.
@@ -1465,10 +1498,15 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 };
                 windows.extend(dependencies);
                 let mut manifest = rendition.manifest.lock().await;
-                let sweep = rendition
-                    .dir
-                    .make_room(&mut manifest, &windows, wanted)
-                    .await;
+                // Reserved media is known only here. What is left for an
+                // ahead-fill sweep has to clear the same floor, or this is a
+                // hold like any other sweep that finds nothing to take.
+                let take = if manifest.evictable_bytes(&windows) < ahead_floor {
+                    0
+                } else {
+                    wanted
+                };
+                let sweep = rendition.dir.make_room(&mut manifest, &windows, take).await;
                 drop(_dependency_guard);
                 match sweep {
                     Ok(freed) => {
@@ -1484,12 +1522,13 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                         // Room may now exist; decide again promptly — and the
                         // freed bytes are node-wide news, so every other
                         // rendition's driver re-examines its hold too.
-                        if freed.bytes < wanted && shared.pool.blocked_on(&rendition.key).is_some()
-                        {
-                            shared.reclaim_working_set(
-                                &rendition.key,
-                                position.working_set.release_limit(),
-                            );
+                        if freed.bytes < wanted {
+                            let limit = position.working_set.release_limit();
+                            if shared.pool.blocked_on(&rendition.key).is_some() {
+                                shared.reclaim_working_set(&rendition.key, limit);
+                            } else if fills_for_viewer {
+                                shared.reclaim_dormant_space(rendition, limit);
+                            }
                         }
                         if freed.bytes > 0 {
                             rendition.kick();
