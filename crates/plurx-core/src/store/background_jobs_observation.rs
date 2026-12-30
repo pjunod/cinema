@@ -387,6 +387,9 @@ pub(crate) const RETRYABLE_KINDS_SQL: &str =
 /// - `media_probe` / `probe_refused`: FFprobe ran to completion and refused
 ///   the file ([`ProbeError::is_file_verdict`](crate::error::ProbeError)). A
 ///   probe that could not run retries as `probe_failed`.
+/// - `audio_packet_prepare` / `audio_packet_source_invalid`: the packet census
+///   read the whole track of an unchanged file without an error, and its
+///   packets do not form a timeline a source copy can be proven against.
 #[must_use]
 pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
     matches!(
@@ -395,6 +398,7 @@ pub fn failure_is_file_verdict(kind: &str, code: &str) -> bool {
             "fragment_index_build",
             "unsupported" | "source_video_short" | "source_video_damaged"
         ) | ("media_probe", "probe_refused")
+            | ("audio_packet_prepare", "audio_packet_source_invalid")
     )
 }
 
@@ -413,7 +417,12 @@ macro_rules! file_verdict_sql {
             $kind,
             " = 'media_probe' AND COALESCE(",
             $code,
-            ", '') = 'probe_refused'))"
+            ", '') = 'probe_refused')",
+            " OR (",
+            $kind,
+            " = 'audio_packet_prepare' AND COALESCE(",
+            $code,
+            ", '') = 'audio_packet_source_invalid'))"
         )
     };
 }
@@ -1787,6 +1796,8 @@ mod activity_tests {
                 Some("index_process_failed"),
                 Some("probe_refused"),
                 Some("probe_failed"),
+                Some("audio_packet_source_invalid"),
+                Some("audio_packet_prepare_failed"),
                 None,
             ] {
                 let verdict: bool = connection
@@ -1826,6 +1837,14 @@ mod activity_tests {
         assert!(!super::failure_is_file_verdict(
             "media_probe",
             "unsupported"
+        ));
+        assert!(super::failure_is_file_verdict(
+            "audio_packet_prepare",
+            "audio_packet_source_invalid"
+        ));
+        assert!(!super::failure_is_file_verdict(
+            "audio_packet_prepare",
+            "audio_packet_prepare_failed"
         ));
     }
 

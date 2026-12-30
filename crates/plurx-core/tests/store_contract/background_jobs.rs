@@ -1570,6 +1570,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         AnalysisHistoryFilter, AnalysisHistoryQuery, LiveAnalysisEngines, NewAnalysisRequest,
     };
     const REAL: &str = "index_source_io";
+    const LONG: &str = "copy_target_exceeded";
     for_each_backend(|store, backend| async move {
         let (_, file_id) = seed_file(&store, "dead-failures").await;
         let (_, moved_id) = seed_file(&store, "dead-failures-moved").await;
@@ -1606,6 +1607,11 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             video_identity: "0123456789abcdef".into(),
             contract_version: 1,
             requested_generation: "generation-fenced-copy".into(),
+        };
+        let long = AnalysisCoordinationSource {
+            origin_node_id: "node-a".into(),
+            requested_generation: "generation-long-copy".into(),
+            ..copy.clone()
         };
         let live_codes = [
             "pipeline_superseded",
@@ -1647,6 +1653,17 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                 },
                 REAL,
             ),
+            // Keyframes too far apart: a verdict from a copy coordinator, whose
+            // every read of the file stops there, and from nothing else.
+            (
+                NewAnalysisRequest {
+                    video_identity: long.video_marker(),
+                    requested_generation: long.requested_generation.clone(),
+                    ..request("long-copy", "node-a", &long.pipeline_marker())
+                },
+                LONG,
+            ),
+            (request("long-build", "node-a", "live-engine"), LONG),
             (
                 NewAnalysisRequest {
                     file_id: moved_id,
@@ -1677,7 +1694,12 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             } else {
                 row.target_node_id.as_str()
             };
-            let fence = if id == "fenced-copy" {
+            let coordinator = match id {
+                "fenced-copy" => Some(&copy),
+                "long-copy" => Some(&long),
+                _ => None,
+            };
+            let fence = if let Some(copy) = coordinator {
                 store
                     .establish_analysis_coordination(id, copy.clone(), now)
                     .await
@@ -1745,6 +1767,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             "retired",
             "fenced",
             "fenced-copy",
+            "long-copy",
             "moved",
             "pipeline_superseded",
             "publication_superseded",
@@ -1755,7 +1778,14 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         for (inventory, actionable) in [
             (
                 Some(&live),
-                vec!["absent", "elsewhere", "forced", "genuine", "markers"],
+                vec![
+                    "absent",
+                    "elsewhere",
+                    "forced",
+                    "genuine",
+                    "long-build",
+                    "markers",
+                ],
             ),
             (
                 Some(&partial),
@@ -1764,6 +1794,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                     "elsewhere",
                     "forced",
                     "genuine",
+                    "long-build",
                     "markers",
                     "retired",
                 ],
@@ -1775,6 +1806,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                     "elsewhere",
                     "forced",
                     "genuine",
+                    "long-build",
                     "markers",
                     "retired",
                 ],
@@ -1782,7 +1814,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         ] {
             let known = inventory.map(|live| live.engines.len());
             let mut paged = Vec::new();
-            for code in live_codes.iter().chain([&REAL]) {
+            for code in live_codes.iter().chain([&REAL, &LONG]) {
                 paged.extend(
                     store
                         .analysis_request_failures(code, None, None, 100, inventory)
@@ -3330,6 +3362,8 @@ async fn a_settled_title_hand_back_is_not_shown_as_turned_down() {
         let mut now_ms = 2_000_i64;
         for (code, blocked) in [
             ("title_qualification_continuation", None),
+            // The render slot was taken, which another try finds free.
+            ("fel_measurement_busy", None),
             ("m7_retry_pending", Some("m7_retry_pending")),
             ("fel_qualification_failed", Some("fel_qualification_failed")),
             (

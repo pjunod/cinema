@@ -72,6 +72,10 @@ pub(crate) enum CopyGapFillError {
     /// too far from it. Repeating the seek changes nothing, but a read from
     /// the title's start needs none.
     Unseekable(String),
+    /// The first segment after the seek is over-long, which may be the
+    /// landing's doing. Repeating the seek meets it again; only a read from
+    /// the title's start can tell whether it is the file's own.
+    Unjudged(&'static str),
 }
 
 /// A segment longer than a copy playlist's ceiling
@@ -80,13 +84,24 @@ const TARGET_EXCEEDED: &str = "copy_target_exceeded";
 
 /// What the reason a generation stopped says about its gap. The first segment
 /// after a seek may owe its span to the landing, so an over-long one there is
-/// an attempt that failed. It is the file's own when the generation began at
-/// the title's start, or had already cut a segment past the gap's start.
-fn generation_failure(gap: RangeGap, past_start: bool, reason: String) -> CopyGapFillError {
-    if (gap.start.is_none() || past_start) && reason == TARGET_EXCEEDED {
+/// not judged by this read. It is the file's own when the generation began at
+/// the title's start, or had already cut a segment past the gap's start, and
+/// every read was served: a read that failed can lose the keyframe that would
+/// have ended the segment, so that is an attempt that failed too.
+fn generation_failure(
+    gap: RangeGap,
+    past_start: bool,
+    read_failed: bool,
+    reason: String,
+) -> CopyGapFillError {
+    if reason != TARGET_EXCEEDED {
+        failure(reason)
+    } else if read_failed {
+        CopyGapFillError::Failed("copy_source_read_failed".into())
+    } else if gap.start.is_none() || past_start {
         CopyGapFillError::Unindexable(TARGET_EXCEEDED)
     } else {
-        failure(reason)
+        CopyGapFillError::Unjudged(TARGET_EXCEEDED)
     }
 }
 
@@ -319,6 +334,7 @@ where
             return Err(Failed(error));
         }
     };
+    let reads = input.served_reads();
     let mut running = spawn_source_generation(
         input,
         &file.path,
@@ -394,13 +410,16 @@ where
     }
     .await;
     let observed = observed.map_err(|error| landing_failure(&seek_bootstrap, error));
+    // Asked before retirement, which may cut a read the child still wants.
+    let read_failed = reads.failed();
     // Retirement, every pipe task, the Input and the reap join here, on
     // success, early stop and failure alike, before the phase can finish.
     let settled = running
         .settle(matches!(observed, Ok(FillEnd::Eof(_))))
         .await;
     let past_start = progressed(fill.gap, fill.canonical_title_start, &batch.rows);
-    let end = observed.map_err(|reason| generation_failure(fill.gap, past_start, reason))?;
+    let end =
+        observed.map_err(|reason| generation_failure(fill.gap, past_start, read_failed, reason))?;
     let receipt = settled.map_err(Failed)?;
     let (eof, inspection) = match end {
         FillEnd::Eof(inspection) => {
@@ -504,20 +523,37 @@ mod failure_tests {
     fn an_over_long_segment_is_the_files_own_unless_a_seek_landed_in_it() {
         let from = |start| RangeGap { start, end: None };
         assert!(matches!(
-            super::generation_failure(from(None), false, "copy_target_exceeded".into()),
+            super::generation_failure(from(None), false, false, "copy_target_exceeded".into()),
             super::CopyGapFillError::Unindexable("copy_target_exceeded")
         ));
         assert!(matches!(
-            super::generation_failure(from(Some(1000)), true, "copy_target_exceeded".into()),
+            super::generation_failure(from(Some(1000)), true, false, "copy_target_exceeded".into()),
             super::CopyGapFillError::Unindexable("copy_target_exceeded")
         ));
         assert!(matches!(
-            super::generation_failure(from(Some(1000)), false, "copy_target_exceeded".into()),
-            super::CopyGapFillError::Failed(_)
+            super::generation_failure(
+                from(Some(1000)),
+                false,
+                false,
+                "copy_target_exceeded".into()
+            ),
+            super::CopyGapFillError::Unjudged("copy_target_exceeded")
         ));
         assert!(matches!(
-            super::generation_failure(from(None), true, "copy_output_readers_lost".into()),
+            super::generation_failure(from(None), true, false, "copy_output_readers_lost".into()),
             super::CopyGapFillError::Failed(_)
         ));
+        // A read that failed may have lost the keyframe: no verdict.
+        for (start, past_start) in [(None, false), (Some(1000), true)] {
+            assert!(matches!(
+                super::generation_failure(
+                    from(start),
+                    past_start,
+                    true,
+                    "copy_target_exceeded".into()
+                ),
+                super::CopyGapFillError::Failed(_)
+            ));
+        }
     }
 }

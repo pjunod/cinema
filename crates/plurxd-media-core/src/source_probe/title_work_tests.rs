@@ -1113,8 +1113,8 @@ fn a_viewer_turn_hands_back_on_how_its_measurement_ended() {
     for (end, owed, code, delay) in [
         (QualifyEnd::Stored, false, CONTINUATION, 1_000),
         (QualifyEnd::NotDue, false, CONTINUATION, 1_000),
-        (QualifyEnd::Failed, true, "fel_recipe_pending", 5_000),
-        (QualifyEnd::Busy, true, "fel_recipe_pending", 5_000),
+        (QualifyEnd::Failed, true, "fel_qualification_failed", 5_000),
+        (QualifyEnd::Busy, true, "fel_measurement_busy", 5_000),
         (QualifyEnd::Failed, false, "fel_qualification_failed", 5_000),
         (
             QualifyEnd::NotMeasurable,

@@ -2440,22 +2440,29 @@ const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
 /// another source revision and is requested anew. The history shows
 /// `unsupported` as its own disposition and the other two as `expected`.
 ///
-/// Only an index build's request carries that verdict. A copy coordinator
-/// (its pipeline version is not an engine digest) reads no file and no step
-/// of it ends this way, so the code on one is not a verdict and does not
-/// retire it: [`analysis_file_verdict_sql`].
+/// Only an index build's request carries that verdict. No step of a copy
+/// coordinator (its pipeline version is not an engine digest) ends this way,
+/// so the code on one is not a verdict and does not retire it. A coordinator
+/// has its own, [`COPY_VERDICT_ANALYSIS_CODE_SQL`]:
+/// [`analysis_file_verdict_sql`].
 const FILE_VERDICT_ANALYSIS_CODES_SQL: &str =
     "'unsupported', 'source_video_short', 'source_video_damaged'";
 
+/// The one verdict a copy coordinator reaches about the file: every read was
+/// served, and a segment between two of its keyframes is longer than a copy
+/// playlist may hold. Every read of this revision stops at the same place.
+const COPY_VERDICT_ANALYSIS_CODE_SQL: &str = "'copy_target_exceeded'";
+
 /// A terminal request, over the `analysis_requests` row aliased `row`, whose
-/// last error is a verdict about the file: the code on anything but a copy
-/// coordinator.
+/// last error is a verdict about the file: an index build's codes on anything
+/// but a copy coordinator, and the coordinator's own code on one.
 fn analysis_file_verdict_sql(row: &str) -> String {
     let coordinator = super::analysis_coordination::PIPELINE_PREFIX;
     format!(
-        "(COALESCE({row}.last_error_code, '') IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) \
-          AND NOT ({row}.component = 'fragment_index' \
-            AND {row}.pipeline_version GLOB '{coordinator}*'))"
+        "(CASE WHEN {row}.component = 'fragment_index' \
+            AND {row}.pipeline_version GLOB '{coordinator}*' \
+          THEN COALESCE({row}.last_error_code, '') IN ({COPY_VERDICT_ANALYSIS_CODE_SQL}) \
+          ELSE COALESCE({row}.last_error_code, '') IN ({FILE_VERDICT_ANALYSIS_CODES_SQL}) END)"
     )
 }
 
