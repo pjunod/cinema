@@ -51,7 +51,8 @@ function analysisErrorInfo(code){
     copy_gap_fill_retry:["Copy index gap fill failed","Reading the source to fill gaps in the copy observations did not complete.","Retries automatically; repeated failures point at the source read.","bad"],
     copy_publication_retry:["Copy index publication failed","Sealing or publishing the copy index from its observations did not complete.","Retries automatically; repeated failures need server-log inspection.","bad"],
     copy_observation_refused:["Copy observations refused","The observed copy fragments can never seal this source as they are.","No retry will help with these observations; a fresh copy of the title records new ones.","bad"],
-    copy_target_exceeded:["Keyframes too far apart to stream as is","One segment of this file would run longer than 16 seconds, so no index for playing it unconverted can be built.","No retry will help with this file; it plays converted. A replaced file is analysed again.","warn"],
+    copy_target_exceeded:["A segment came out too long","With the soundtrack it was read with, one segment of this file would run longer than 16 seconds, so no index for playing it unconverted could be built.","Play it with another soundtrack, then retry. If it ends this way again, it plays converted.","warn"],
+    copy_keyframes_too_far:["Keyframes too far apart to stream as is","The video runs longer than 16 seconds between two keyframes, so no index for playing it unconverted can be built.","No retry will help with this file; it plays converted. A replaced file is analysed again.","warn"],
   };
   // Ends of jobs that are not analysis failures; kept out of `known`, which mirrors the server's analysis failure codes.
   // One line: the lines of `known` are read as the analysis failure codes.

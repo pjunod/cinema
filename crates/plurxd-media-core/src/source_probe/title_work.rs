@@ -103,6 +103,8 @@ enum QualifyEnd {
     NotMeasurable,
     /// The reconstruction slot or the GPU was taken; the request stays.
     Busy,
+    /// This node's allowance is too small for the measurement even when idle.
+    OverBudget,
     /// Foreground work, a preempting play or shutdown stopped the step.
     Interrupted,
     /// The step ended in an error and stored nothing.
@@ -123,6 +125,7 @@ fn qualify_end(
         Ok(Qualification::NotDue) => QualifyEnd::NotDue,
         Ok(Qualification::NotMeasurable) => QualifyEnd::NotMeasurable,
         Ok(Qualification::Busy) => QualifyEnd::Busy,
+        Ok(Qualification::OverBudget) => QualifyEnd::OverBudget,
         Err(_) if cancelled => QualifyEnd::Interrupted,
         Err(_) => QualifyEnd::Failed,
     }
@@ -150,6 +153,7 @@ fn hand_back_code(
         QualifyEnd::Stored | QualifyEnd::NotDue if measurement_owed => "fel_recipe_pending",
         QualifyEnd::Stored | QualifyEnd::NotDue => CONTINUATION,
         QualifyEnd::Busy => "fel_measurement_busy",
+        QualifyEnd::OverBudget => "fel_measurement_over_budget",
         QualifyEnd::Interrupted => interruption,
         QualifyEnd::Failed => "fel_qualification_failed",
     }

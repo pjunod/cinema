@@ -1570,7 +1570,8 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         AnalysisHistoryFilter, AnalysisHistoryQuery, LiveAnalysisEngines, NewAnalysisRequest,
     };
     const REAL: &str = "index_source_io";
-    const LONG: &str = "copy_target_exceeded";
+    const LONG: &str = "copy_keyframes_too_far";
+    const LONG_WITH_AUDIO: &str = "copy_target_exceeded";
     for_each_backend(|store, backend| async move {
         let (_, file_id) = seed_file(&store, "dead-failures").await;
         let (_, moved_id) = seed_file(&store, "dead-failures-moved").await;
@@ -1612,6 +1613,10 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             origin_node_id: "node-a".into(),
             requested_generation: "generation-long-copy".into(),
             ..copy.clone()
+        };
+        let loud = AnalysisCoordinationSource {
+            requested_generation: "generation-loud-copy".into(),
+            ..long.clone()
         };
         let live_codes = [
             "pipeline_superseded",
@@ -1664,6 +1669,15 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                 LONG,
             ),
             (request("long-build", "node-a", "live-engine"), LONG),
+            // The soundtrack made it too long; another one may fit.
+            (
+                NewAnalysisRequest {
+                    video_identity: loud.video_marker(),
+                    requested_generation: loud.requested_generation.clone(),
+                    ..request("loud-copy", "node-a", &loud.pipeline_marker())
+                },
+                LONG_WITH_AUDIO,
+            ),
             (
                 NewAnalysisRequest {
                     file_id: moved_id,
@@ -1697,6 +1711,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             let coordinator = match id {
                 "fenced-copy" => Some(&copy),
                 "long-copy" => Some(&long),
+                "loud-copy" => Some(&loud),
                 _ => None,
             };
             let fence = if let Some(copy) = coordinator {
@@ -1784,6 +1799,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                     "forced",
                     "genuine",
                     "long-build",
+                    "loud-copy",
                     "markers",
                 ],
             ),
@@ -1795,6 +1811,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                     "forced",
                     "genuine",
                     "long-build",
+                    "loud-copy",
                     "markers",
                     "retired",
                 ],
@@ -1807,6 +1824,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                     "forced",
                     "genuine",
                     "long-build",
+                    "loud-copy",
                     "markers",
                     "retired",
                 ],
@@ -1814,7 +1832,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         ] {
             let known = inventory.map(|live| live.engines.len());
             let mut paged = Vec::new();
-            for code in live_codes.iter().chain([&REAL, &LONG]) {
+            for code in live_codes.iter().chain([&REAL, &LONG, &LONG_WITH_AUDIO]) {
                 paged.extend(
                     store
                         .analysis_request_failures(code, None, None, 100, inventory)
@@ -3364,6 +3382,16 @@ async fn a_settled_title_hand_back_is_not_shown_as_turned_down() {
             ("title_qualification_continuation", None),
             // The render slot was taken, which another try finds free.
             ("fel_measurement_busy", None),
+            // The turn was stopped for other work, which says as little.
+            ("title_playback_released", None),
+            ("title_yielded_to_probe", None),
+            ("title_yielded_to_own_playback", None),
+            ("title_yielded_to_playback_title", None),
+            // This node can never make the measurement as it is set up.
+            (
+                "fel_measurement_over_budget",
+                Some("fel_measurement_over_budget"),
+            ),
             ("m7_retry_pending", Some("m7_retry_pending")),
             ("fel_qualification_failed", Some("fel_qualification_failed")),
             (

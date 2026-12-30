@@ -1159,6 +1159,7 @@ async fn an_ended_generation_is_told_apart_from_a_busy_one() {
 #[tokio::test]
 async fn a_title_no_copy_index_can_hold_is_not_queued_again() {
     for (attempt, ended) in [
+        (Attempt::Unindexable("copy_keyframes_too_far"), true),
         (Attempt::Unindexable("copy_target_exceeded"), true),
         (Attempt::Discard("refused".into()), false),
         // The copy engine's own code is kept; other text names only the step.

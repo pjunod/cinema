@@ -69,7 +69,7 @@ the catalog, or it ended as `pipeline_superseded`, `publication_superseded`, `so
 `source_changed`, `source_deleted`, `unsupported`, `source_video_short` or
 `source_video_damaged`.
 Running such a request again would only end the same way. A copy-index coordinator
-that ended as `copy_target_exceeded` is skipped for the same reason. A failed copy-index coordinator (`coordination-contract`
+that ended as `copy_keyframes_too_far` is skipped for the same reason. A failed copy-index coordinator (`coordination-contract`
 pipeline) is skipped too when the copy index that readers are served (healthy,
 published, its artifact recorded) was published at the very generation that
 coordinator was for, for the same file revision, origin node, object version,
@@ -152,14 +152,20 @@ A source that was only busy (`copy_index_busy`) is not charged and waits the
 base interval. While other background work holds its reader, it asks for the
 reader's next turn ([READER-TURNS-BUILD.md](../server/READER-TURNS-BUILD.md) §2.2).
 
-A read that met a segment longer than 16 seconds ends the request at once as `copy_target_exceeded`: the file's
-keyframes are too far apart, and every read stops at the same place. That is a
+A read that met more than 16 seconds of video between two keyframes ends the
+request at once as `copy_keyframes_too_far`: every read stops at the same place,
+whatever soundtrack it carries. That is a
 verdict about this revision of the file: it is not counted in Needs attention,
 it is offered no retry, and a later play does not queue it again. A replaced
 file is analysed anew. In the first segment after a seek the landing may have
 caused it, so the title is read once from its start, which settles it. After a
 read of the source that failed it is only a failed attempt, since the lost
 bytes may have held the keyframe.
+
+A segment that only its soundtrack makes longer than 16 seconds ends the request
+as `copy_target_exceeded`. The file's video is fine and another soundtrack may
+fit, so that one stays in Needs attention and a retry releases it. A server of
+an earlier version writes this code for both.
 
 The `analysis/reopen` response says what stopped it.
 `skipped_unavailable` counts rows whose
@@ -231,7 +237,7 @@ history: `unsupported` under its own disposition, a shortfall as expected. The v
 revision of the file: a changed file is a new revision under a new key, and
 discovery gives it new work. No step of a copy
 coordinator ends `unsupported`, so that code on one is not a verdict and a
-retry still releases it; its own verdict is `copy_target_exceeded`.
+retry still releases it; its own verdict is `copy_keyframes_too_far`.
 
 ### Work that waits for another server
 
@@ -357,6 +363,7 @@ The hand-back says how the measurement ended:
 | `title_qualification_continuation` | stored its verdict, or found nothing due on this node, and no request for this node is left on the title |
 | `fel_recipe_pending` | stored its verdict, or found nothing due, and still left a measurement owed here: another request for this node (for a viewer's turn, one of that viewer's recipes) is pending |
 | `fel_measurement_busy` | found the render slot or the GPU taken; the request stays |
+| `fel_measurement_over_budget` | needs more processor threads or GPU sessions than this node's settings allow, so not even an idle node could make it |
 | `title_interrupted`, or the scheduler's reason (`title_playback_released` and the like) | was stopped by foreground work, a preempting play, shutdown or its viewer leaving, whether or not the request is still pending |
 | `fel_qualification_failed` | ended in an error with nothing stored |
 | `fel_qualification_unavailable` | was asked for a measurement this node does not make as things are: FEL re-encoding is off, or the title's scan found no full layer |
@@ -373,8 +380,10 @@ the setting or the scan changes between the claim and the measurement.
 None of them is charged. Activity does not show a job as turned down for
 `title_qualification_continuation`, however often one node repeats it: the
 node did its part and the job is waiting for its own work. Nor does it for
-`fel_measurement_busy`: a slot that was taken says nothing about the node. The same node
+`fel_measurement_busy`, `title_interrupted` or the scheduler's reasons: a slot that
+was taken or a turn that was stopped says nothing about the node. The same node
 handing a job back twice in a row under `fel_recipe_pending`,
+`fel_measurement_over_budget`,
 `fel_qualification_failed`, `fel_qualification_unavailable` or any other
 deferral (`m7_retry_pending`) is
 still shown as turned down.

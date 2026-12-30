@@ -2935,8 +2935,9 @@ impl TranscodeManager {
             crate::transcode::QualificationSlot,
             crate::dv_segment::RendererDecode,
         ),
-        String,
+        crate::source_probe::fel_qualification::AdmissionRefusal,
     > {
+        use crate::source_probe::fel_qualification::AdmissionRefusal;
         // NVIDIA can encode the composed picture while the helper decodes
         // in software. Charge that exact graph's decoder workers instead of
         // claiming an unproved NVDEC route or borrowing a GPU-decoded receipt.
@@ -2948,12 +2949,26 @@ impl TranscodeManager {
             ) + crate::source_probe::fel_qualification::CONSUMER_THREADS,
             decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS),
         };
+        // The floor admission itself applies: below it no wait would help.
+        let needed = crate::vodencode::frozen_admission_floor(&resources, Some(1));
+        let budget = self.software_budget().await;
+        if needed > budget {
+            return Err(AdmissionRefusal::OverBudget(format!(
+                "it needs {needed} processor threads and this node allows {budget}"
+            )));
+        }
+        if self.max_hw_sessions().await == 0 {
+            return Err(AdmissionRefusal::OverBudget(
+                "this node allows no GPU sessions".into(),
+            ));
+        }
         let slot = self
             .try_qualification_slot(preempt)
-            .ok_or_else(Self::reconstruction_slot_busy)?;
+            .ok_or_else(|| AdmissionRefusal::Busy(Self::reconstruction_slot_busy()))?;
         drop(
             self.extend_fragment_admission(admission, &resources, Some(1))
-                .await?,
+                .await
+                .map_err(AdmissionRefusal::Busy)?,
         );
         Ok((slot, decode))
     }

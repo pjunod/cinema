@@ -1,10 +1,11 @@
 use super::{hand_back, hand_back_code, JobSettlement, QualifyEnd, CONTINUATION};
 
-const ENDS: [QualifyEnd; 6] = [
+const ENDS: [QualifyEnd; 7] = [
     QualifyEnd::Stored,
     QualifyEnd::NotDue,
     QualifyEnd::NotMeasurable,
     QualifyEnd::Busy,
+    QualifyEnd::OverBudget,
     QualifyEnd::Interrupted,
     QualifyEnd::Failed,
 ];
@@ -48,6 +49,11 @@ fn every_other_end_says_what_happened() {
     // must not read a slot that was taken twice as a node that refused.
     for owed in [false, true] {
         assert_eq!(code(QualifyEnd::Busy, owed), "fel_measurement_busy");
+        // Not busy: no wait makes room, so Activity must show it.
+        assert_eq!(
+            code(QualifyEnd::OverBudget, owed),
+            "fel_measurement_over_budget"
+        );
         assert_eq!(
             code(QualifyEnd::Interrupted, owed),
             "title_playback_released"
