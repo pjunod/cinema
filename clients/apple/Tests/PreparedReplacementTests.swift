@@ -1274,7 +1274,7 @@ final class PreparedFallbackOwnershipTests: XCTestCase {
     func testAnInPlaceFallbackRunsWhenItStillOwnsThePlayer() async {
         Caps.PreparedHandoffTelemetry.shared.reset()
         let controller = PlayerController()
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.start(
             model: model, itemId: 1, fileId: 1,
             startMs: 0, durationMs: 600_000, title: "Ownership"
@@ -1292,7 +1292,7 @@ final class PreparedFallbackOwnershipTests: XCTestCase {
     func testAnInPlaceFallbackStandsDownWhenANewerViewerActionOwnsThePlayer() async {
         Caps.PreparedHandoffTelemetry.shared.reset()
         let controller = PlayerController()
-        let model = AppModel()
+        let model = AppModel(startServices: false)
         controller.start(
             model: model, itemId: 1, fileId: 1,
             startMs: 0, durationMs: 600_000, title: "Ownership"

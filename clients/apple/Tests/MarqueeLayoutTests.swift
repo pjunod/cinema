@@ -58,7 +58,7 @@ final class MarqueeLayoutTests: XCTestCase {
         window.windowLevel = .alert + 1
         let controller = UIHostingController(rootView: AnyView(view
             .environmentObject(RemoteNavigationCoordinator())
-            .environmentObject(AppModel())
+            .environmentObject(AppModel(startServices: false))
             .preferredColorScheme(.dark)))
         controller.overrideUserInterfaceStyle = .dark
         window.rootViewController = controller
@@ -265,7 +265,7 @@ final class MarqueeLayoutTests: XCTestCase {
         window.windowLevel = .alert + 1
         let controller = UIHostingController(rootView: AnyView(detailPage(probe: probe, ancestors: ancestors)
             .environmentObject(RemoteNavigationCoordinator())
-            .environmentObject(AppModel())
+            .environmentObject(AppModel(startServices: false))
             .preferredColorScheme(dark ? .dark : .light)))
         controller.overrideUserInterfaceStyle = dark ? .dark : .light
         window.rootViewController = controller
