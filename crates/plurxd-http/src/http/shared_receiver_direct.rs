@@ -23,8 +23,8 @@ pub(super) async fn project_direct_start(
 ) -> Result<SharedDirectStart, ReceiverStartError> {
     let key = super::super::shared_artwork::receiver_key(state)
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
-        .ok_or(ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .ok_or(ReceiverStartReason::RecordInvalid)?;
     let recipe = &intent.recipe;
     let locator = key
         .issue(&plurx_core::sharing_file_locators::FileLocatorReference {
@@ -33,9 +33,9 @@ pub(super) async fn project_direct_start(
             file_id: recipe.file_id.clone(),
             revision: recipe.file_revision.clone(),
         })
-        .map_err(|_| ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartReason::RecordInvalid)?;
     SharedDirectStart::new(&locator.file_base(), session, direct)
-        .map_err(|_| ReceiverStartError::Unresolved)
+        .map_err(|_| ReceiverStartReason::SourceAnswerInvalid.into())
 }
 
 impl ReceiverStartActor {

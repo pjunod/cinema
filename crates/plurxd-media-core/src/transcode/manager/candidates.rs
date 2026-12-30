@@ -547,6 +547,20 @@ impl TranscodeManager {
         Ok((trial, projected))
     }
 
+    /// The original query, naming the soundtrack the trial resolved. A client
+    /// may leave the track to the server; the trial's request then names one,
+    /// and a staged recipe whose query and request disagree is refused.
+    #[cfg(any(target_os = "linux", test, feature = "test-support"))]
+    pub fn processed_trial_query(
+        original: &ProcessedUpgradeAsk,
+        trial: &SessionRequest,
+    ) -> Option<crate::media_pool::QualityCatalogRequest> {
+        let mut query = original.catalog_query.clone()?;
+        query.audio_index = trial.audio_index;
+        query.audio_offset_ms = trial.audio_offset_ms;
+        Some(query)
+    }
+
     #[cfg(any(target_os = "linux", test, feature = "test-support"))]
     pub fn processed_catalog_destination(
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
@@ -4817,6 +4831,76 @@ mod snapshot_catalog_regression {
         assert!(
             hints.project([79; 32], &proofs).is_empty(),
             "read cannot renew descriptive expiry"
+        );
+    }
+
+    /// 2026-12-28, Breaking Dawn Part 2: a start that left the soundtrack to
+    /// the server had its finished FEL successor withdrawn, because the trial
+    /// named track 0 and the kept query still named none.
+    #[test]
+    fn a_processed_trial_keeps_a_query_that_names_the_soundtrack_it_resolved() {
+        let original: SessionRequest = serde_json::from_value(serde_json::json!({
+            "file_id": 1, "playback_id": "unnamed-soundtrack", "automatic": true,
+            "kind": {"kind": "transcode", "height": 2160}, "start_seconds": 0.0,
+            "audio_offset_ms": 0, "hdr10": true, "presentation": "vod"
+        }))
+        .expect("bounded request");
+        assert_eq!(original.audio_index, None);
+        let caps: plurx_core::playback::DeviceCaps =
+            serde_json::from_value(serde_json::json!({"v": 2})).expect("caps");
+        let ask = ProcessedUpgradeAsk::accepted(
+            caps.clone(),
+            2160,
+            OutputGrade::Hdr10,
+            true,
+            crate::media_pool::QualityCatalogRequest {
+                file_id: 1,
+                source_size: 1,
+                source_mtime: 1,
+                caps: caps.clone(),
+                audio_index: None,
+                audio_offset_ms: 0,
+                audio_claim: None,
+                audio_delivery: None,
+                subtitle_burn: None,
+                presentation: Presentation::Vod,
+                copy_contract: Some((true, true, true)),
+            },
+        );
+        let trial = SessionRequest {
+            audio_index: Some(0),
+            ..original
+        };
+        let mut candidate = crate::transcode::continuous_test_candidate_context(
+            CandidateId::for_recipe_digest([4; 32]),
+            [4; 32],
+            2160,
+        )
+        .selected_candidate;
+        candidate.processed_dv = true;
+        let staged = |catalog_query| crate::media_sessions::CandidateCatalogContext {
+            caps: caps.clone(),
+            candidate: candidate.clone(),
+            binding: crate::media_pool::PlanningBinding {
+                generation: 1,
+                source_digest: "source".into(),
+            },
+            catalog_query,
+        };
+        assert!(
+            staged(ask.catalog_query.clone())
+                .validated_catalog_query(&trial, 1, 1)
+                .is_none(),
+            "the control exchange refuses a query that names another track"
+        );
+        let kept = staged(TranscodeManager::processed_trial_query(&ask, &trial))
+            .validated_catalog_query(&trial, 1, 1)
+            .expect("the staged recipe agrees with its own request");
+        assert_eq!(kept.audio_index, Some(0));
+        assert_eq!(
+            kept.copy_contract,
+            Some((true, true, true)),
+            "the original copy scope is kept"
         );
     }
 

@@ -1527,6 +1527,36 @@ share, Cinema grant), effective network policy checks, pin renewal, recovery
 from key loss, reconnect/re-pair, disable/revoke, backups/restores and the
 supported host/client matrix. No credentials in command examples or screenshots.
 
+### 14.1 Read why a shared start failed
+
+The server the viewer is signed in to (the receiver) logs `receiver Start
+refused` on the `plurx::sharing` target when a shared start ends without
+playing, once for the attempt and once for each viewer request it answers. The
+answer carries the same `step` and `reason` beside `code` and `message`. A
+start that was only stopped logs `receiver Start ended` at info instead. The
+retryable "not yet" is not a refusal: the attempt goes on, and the answer has
+no step or reason. A request refused before it reaches the shared start (signed
+out, or the server is restarting) has neither.
+
+| Field | Meaning |
+|---|---|
+| `answered` (log only) | `owner`: the attempt itself ended. `viewer`: what one request was told |
+| `step` | Where it stopped, in order: `request`, `admission`, `registered`, `authority`, `request_claim`, `owner_assignment`, `activation`, `source_connect`, `source_exchange`, `presentation`, `capability_seal`, `source_status`, `projection`, `attachment`, `publication`, `delivery_grant`, `published` (the session was ready and has since ended), then the `response_*` steps that hand the ready answer to the viewer's connection |
+| `reason` | Why, as one closed word: `store_unavailable`, `authority_absent`, `write_refused`, `source_unavailable`, `source_failed`, … |
+| `source_status`, `source_code`, `source_stage` | With `source_failed`: the HTTP status the sharing host answered, and its own code and stage. A code this build does not know reads `unrecognized` |
+
+`code` says whose failure it is: `sharing_start_receiver_refused` (this
+server), `sharing_start_source_failed` (the sharing host said it could not),
+`sharing_start_source_invalid` (its answer could not be used) or
+`sharing_start_stopped` (the attempt was ended first).
+`sharing_start_unavailable` means the sharing host could not be reached
+or was busy.
+Refusals of the title, conflict and the retryable "not yet" keep their own
+codes, and so does `sharing_start_capacity`, which is this server's own limit
+on starts and connections in flight. Clients
+read only `code` and `message`. A receiver no longer answers
+`sharing_start_unresolved`; as a `source_code` it means the sharing host did.
+
 ## 15. Opus review brief and Sol handoff
 
 ### 15.1 Opus — review the design before implementation

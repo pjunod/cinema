@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -224,12 +225,14 @@ def logged(args, *, env, log):
             raise
 
 
-def campaign_script(commit, digest, epoch, native, fixture_ip, qualification=False):
+def campaign_script(commit, digest, epoch, native, fixture_ip, qualification=False, part=None):
     distribution = 'debian' if qualification else 'ubuntu'
     version = '12' if qualification else '24.04'
     ffmpeg = '8' if qualification else '6'
     packages = PACKAGES.removesuffix(' ffmpeg') if qualification else PACKAGES
     flags = ' --qualification' if qualification else ' --native' if native else ''
+    if part is not None:
+        flags += ' --part ' + shlex.quote(part)
     # Inputs below are generated hex/integer identities, never shell text from callers.
     return f"""set -euo pipefail
 # Match the Linux allowlist in resource_custody/storage.rs before any work.
@@ -375,7 +378,7 @@ def execute(args):
                     raise ValueError("CGNAT network isolation/ownership mismatch")
                 bootstrap = root / "bootstrap.sh"
                 bootstrap.write_text(campaign_script(commit, digest, epoch, args.native, fixture_ip,
-                                                     qualification))
+                                                     qualification, getattr(args, "part", None)))
                 record["status"] = "running"
                 write_receipt(receipt, record)
                 print(f"unit-coverage: {commit}; receipts and full log: {root}", flush=True)
@@ -447,6 +450,7 @@ def main():
     corpus = parser.add_mutually_exclusive_group()
     corpus.add_argument("--native", action="store_true")
     corpus.add_argument("--qualification", action="store_true")
+    parser.add_argument("--part", help="measure one part of the qualification corpus (campaign.py --part)")
     args = parser.parse_args()
 
     def interrupt(_number, _frame):

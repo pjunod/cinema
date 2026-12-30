@@ -27,7 +27,7 @@ pub(super) fn rendition_key(recipe: &Recipe, identity: &SourceIdentity) -> Strin
     if recipe.encoding.is_none() {
         // The copy pipe maps the first audio stream even when the probe did
         // not record one, so every copy here can hold the reordered payload.
-        hasher.update(b"muxed-copy-audio-first-v1\0");
+        hasher.update(b"muxed-copy-sound-at-keyframes-v1\0");
         if copy_has_audio(recipe) {
             // A container-based plan can promise a segment this producer never emits.
             hasher.update(b"muxed-copy-selected-audio-end-v2\0");
@@ -294,6 +294,16 @@ pub(super) fn track_durations(
     }
 }
 
+/// The playlist a rendition of this recipe is served with. Encoded output and
+/// the shared video of a split copy keep theirs, so their sealed bytes match.
+pub(super) fn recipe_playlist(recipe: &Recipe, plan: &SegmentPlan) -> String {
+    if recipe.encoding.is_none() && !recipe.audio_excluded {
+        plan.muxed_copy_playlist()
+    } else {
+        plan.playlist()
+    }
+}
+
 /// Match the producer's selected (or first) audio map.
 fn selected_audio_index(recipe: &Recipe) -> i64 {
     recipe
@@ -392,19 +402,11 @@ pub(super) fn media_entry_containing_ms(plan: &SegmentPlan, position_ms: i64) ->
 /// inside the audio tail positions at the last video entry instead, because
 /// that is the generation that produces the tail.
 pub(super) fn entry_containing(plan: &SegmentPlan, start_seconds: f64) -> u32 {
-    if start_seconds <= 0.0 {
-        return video_entry_at_or_before(plan, 0);
-    }
-    let ticks = (start_seconds * f64::from(plan.timescale.max(1))) as u64;
-    let mut at = 0u32;
-    for entry in &plan.entries {
-        if entry.start_ticks <= ticks {
-            at = entry.index;
-        } else {
-            break;
-        }
-    }
-    video_entry_at_or_before(plan, at)
+    // Film positions are whole milliseconds. As floating-point ticks, a start
+    // on an entry's own boundary can fall just short of it (4810.806 s at
+    // 24000 is 115459343.99…) and would name the entry before.
+    let position_ms = (start_seconds * 1_000.0).round() as i64;
+    video_entry_at_or_before(plan, media_entry_containing_ms(plan, position_ms))
 }
 
 /// Apply one accepted control snapshot to the playback's speculative ledger.

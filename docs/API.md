@@ -1777,17 +1777,21 @@ catalogue, user and file ID in this response is a decimal string so IDs above
 JavaScript's exact-integer range round-trip safely.
 
 Preview is catalogue-only and reports `file_availability: "not_checked"`.
-It selects the oldest `(added_at, id)` show, retains intact disjoint seasons,
-reattaches every file version for overlapping episodes, and discloses complete
-watch-state copies and survivor-wins conflicts. Different known series IDs,
-manual classification overrides, reading/reconciliation state, artwork work,
-channel generations or recipe selectors are blockers rather than inferred
-transfers.
+It keeps the show, season and episode rows carrying the complete known
+provider IDs, preferring the existing parent and oldest row among equally
+identified candidates. Disjoint episodes retain their IDs. Files retain
+their versions. For each viewer, the repair copies progress when the surviving episode has none.
+Different watch states for the same viewer on overlapping episodes block
+the repair, even with `accept_watch_conflicts`: both entries keep their own
+progress, and no merge is offered while they differ. Conflicting provider IDs, incompatible series years, episode
+number mismatches, unsupported references and unrelated releases block
+retirement. Flat aliases without a matching folder title require a common
+verified provider ID on every selected show. A filename or folder alone
+cannot authorize a repair across different directories.
 
-Plans live only on the origin node, are associated with the authenticated
-admin, expire after 15 minutes, and occupy one of eight bounded cache slots.
-Apply requires the returned 64-character fingerprint and
-`accept_watch_conflicts: true` when the preview lists conflicts. It acquires
+Plans live on the originating node, belong to the requesting administrator,
+expire after 15 minutes and occupy one of eight bounded cache slots.
+Apply requires the returned 64-character fingerprint. It acquires
 `scan:library:{id}`, compares the complete relevant preimage inside the fenced
 transaction, performs all moves/copies/deletions atomically, and recognizes an
 already-completed mapping after an uncertain response without repeating watch
@@ -3531,7 +3535,8 @@ The GET response's `readiness` is `{"nodes":[{"node_id","label","cores",
 node's worker observation is unavailable (`worker_observation_unavailable`) or
 does not report readiness (`readiness_unreported`). `tested_at_ms` is when the
 node last passed a needed model's test in its current boot; `gpu` is `null`
-for now. A node whose settings need nothing is `ready`.
+for now. A node whose settings need nothing is `ready`. A learner is left out:
+it runs no AI subtitle work.
 
 ### Text subtitle translation and shared captions
 

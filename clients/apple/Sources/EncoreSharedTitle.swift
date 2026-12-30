@@ -111,12 +111,12 @@ enum SharedTitleFacts {
     static func pills(_ item: Item, file: MediaFile?) -> [String] {
         DetailView.itemMetadataBadges(item, file: file, durationMs: nil, includeSeries: false).filter {
             $0.kind == .resolution || ($0.kind == .dynamicRange && $0.accessibilityLabel != "SDR")
-        }.map(\.accessibilityLabel)
+        }.map { EncoreTitleFacts.compact($0.accessibilityLabel, file: file) }
     }
 
     /// `4K HDR10+`
     static func version(_ item: Item, file: MediaFile) -> String {
-        let pills = pills(item, file: file)
+        let pills = EncoreTitleFacts.versionPills(item, file: file, shared: true)
         return pills.isEmpty ? "Original" : pills.joined(separator: " ")
     }
 
@@ -447,14 +447,15 @@ struct EncoreSharedTitle: View {
         if start(title) != nil, resumes(title) { keys.append("detail:start-over") }
         if answer.problem == nil, title.isMovieOrEpisode { keys.append("detail:watched") }
         keys.append("detail:more")
-        if hasChoices(title) { keys.append("detail:selection") }
         #if os(iOS)
+        keys += touchSelection(title)?.remoteKeys ?? []
         if answer.problem == nil, let browser = seasonsOffered(title) {
-            if browser.count > EncoreSeasonBrowser.chipLimit { keys.append("detail:season") }
+            if shelfStyle.wide ? browser.count > 1 : browser.count > EncoreSeasonBrowser.chipLimit { keys.append("detail:season") }
             else if browser.count > 1 { keys += browser.map { "detail:season:\($0.id)" } }
         }
         keys += (shownEpisodes(title) ?? []).filter { $0.id != title.id }.map { "detail:children:item:\($0.id)" }
         #else
+        if hasChoices(title) { keys.append("detail:selection") }
         if title.kind == "show", !series.seasons.isEmpty { keys += series.seasons.map { "detail:children:item:\($0.id)" } }
         else { keys += (railEpisodes(title) ?? []).map { "detail:children:item:\($0.id)" } }
         #endif
@@ -481,8 +482,10 @@ struct EncoreSharedTitle: View {
         self.panel = panel
     }
     private func openMore() { open(.more, from: "detail:more") }
-    private func openTracks() {
-        tab = file.flatMap { SharedTitleFacts.tabs($0.media, files: files.map(\.media)).first?.id }
+    private func openTracks() { openTracks(initial: nil) }
+
+    private func openTracks(initial: String?) {
+        tab = initial ?? file.flatMap { SharedTitleFacts.tabs($0.media, files: files.map(\.media)).first?.id }
         if tab != nil { open(.tracks, from: "detail:selection") }
     }
 
@@ -576,7 +579,7 @@ struct EncoreSharedTitle: View {
         default:
             return files.map { version in
                 RemoteChoice(id: "file-" + version.source.fileId, label: SharedTitleFacts.version(title, file: version.media),
-                             selected: version.source.fileId == file.source.fileId, detail: SharedLibraryCopy.version(version.source)) {
+                             selected: version.source.fileId == file.source.fileId, detail: EncoreTitleFacts.versionDetail(version.media)) {
                     pickedFile = version.source.fileId
                 }
             }
@@ -620,7 +623,7 @@ struct EncoreSharedTitle: View {
             ancestorsTakeFocus: linksTakeFocus,
             title: heading(title),
             metadata: metadata(title, genre: true),
-            pills: pills(title),
+            pills: pills(title), sourceFormat: file?.media.hdrFormat,
             from: server,
             synopsis: title.overview,
             progress: left.map { MarqueeProgress(fraction: progressFraction(watch, runtimeMs: title.runtimeMs), label: $0) },
@@ -720,47 +723,18 @@ struct EncoreSharedTitle: View {
 
     // MARK: iPhone and iPad
 
-    /// The tablet's own arrangement for a title with episodes: they stay
-    /// beside it.
-    private func splits(_ title: Item) -> Bool { shelfStyle.wide && title.kind != "movie" && answer.problem == nil && (isSeries(title) || series.own != nil) }
-
     private var page: some View {
-        Group {
-            if let title, splits(title) { tablet(title) } else {
-                ZStack(alignment: .top) {
-                    DetailViewportFrame {
-                        if let title { touch(title, column: false) }
-                        else if let problem = answer.problem {
-                            EncoreTouchMessage(symbol: problem.symbol, title: problem.title, detail: problem.detail,
-                                               button: problem.gone ? "Go back" : "Try again") { if problem.gone { dismiss() } else { retry() } }
-                                .frame(maxWidth: .infinity)
-                        } else { ProgressView().tint(Palette.accent).frame(maxWidth: .infinity).padding(.top, 80) }
-                    }
-                    pinned(more: !shelfStyle.wide && title != nil)
-                }
+        ZStack(alignment: .top) {
+            DetailViewportFrame {
+                if let title { touch(title) }
+                else if let problem = answer.problem {
+                    EncoreTouchMessage(symbol: problem.symbol, title: problem.title, detail: problem.detail,
+                                       button: problem.gone ? "Go back" : "Try again") { if problem.gone { dismiss() } else { retry() } }
+                        .frame(maxWidth: .infinity)
+                } else { ProgressView().tint(Palette.accent).frame(maxWidth: .infinity).padding(.top, 80) }
             }
+            pinned(more: !shelfStyle.wide && title != nil)
         }
-    }
-
-    private func tablet(_ title: Item) -> some View {
-        GeometryReader { space in
-            let left = min(552, (space.size.width * 0.46).rounded())
-            HStack(spacing: 0) {
-                ZStack(alignment: .top) {
-                    DetailViewportFrame { touch(title, column: true) }
-                    pinned(more: true)
-                }
-                .frame(width: left)
-                Palette.outline.frame(width: 1).ignoresSafeArea()
-                ScrollView {
-                    browser(title, thumbnail: space.size.width - left >= 520 ? 176 : 128)
-                        .padding(.top, 24).padding(.bottom, 32)
-                }
-                .frame(maxWidth: .infinity)
-            }
-        }
-        .environment(\.shelfStyle, ShelfStyle(encore: true, wide: false))
-        .environment(\.pageMargin, EncoreMetrics.widePageMargin)
     }
 
     private func pinned(more: Bool) -> some View {
@@ -776,14 +750,14 @@ struct EncoreSharedTitle: View {
         .padding(.top, 4)
     }
 
-    private func touch(_ title: Item, column: Bool) -> some View {
+    private func touch(_ title: Item) -> some View {
         EncoreTouchDetailPage(
             title: heading(title), logo: nil,
-            metadata: metadata(title, genre: column || shelfStyle.wide),
-            pills: pills(title), from: server, synopsis: title.overview,
+            metadata: metadata(title, genre: shelfStyle.wide),
+            pills: pills(title), sourceFormat: file?.media.hdrFormat, from: server, synopsis: title.overview,
             artwork: title.backdrop ?? series.show?.backdrop,
             poster: title.kind == "episode" ? series.show?.poster ?? title.poster : title.poster,
-            series: isSeries(title) && !column, column: column,
+            series: isSeries(title), progress: canResume ? EncoreViewing(title) : nil,
             actions: touchActions(title), selection: touchSelection(title), problem: problem, more: openMore,
             primary: { touchPrimary(title) },
             notice: {
@@ -792,8 +766,9 @@ struct EncoreSharedTitle: View {
                 }
                 if problem == nil, let file { TrackChoiceCostNotice(file: file.media, selection: selection) }
             },
+            ratings: { EmptyView() },
             rows: {
-                if !column, answer.problem == nil {
+                if answer.problem == nil {
                     VStack(alignment: .leading, spacing: 12) {
                         if isSeries(title) || series.own != nil { browser(title, thumbnail: 128) }
                         if !answer.related.isEmpty { relatedRow }
@@ -828,6 +803,7 @@ struct EncoreSharedTitle: View {
     private func playLabel(_ title: Item) -> String {
         let verb = resumes(title) ? "Resume" : "Play"
         if isSeries(title) { return [verb, series.next(for: title).flatMap(EncoreTitleFacts.episodeCode)].compactMap { $0 }.joined(separator: " ") }
+        if shelfStyle.wide { return verb }
         return [verb, canResume ? EncoreTitleFacts.timeLeft(title) : nil].compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -848,8 +824,27 @@ struct EncoreSharedTitle: View {
 
     private func touchSelection(_ title: Item) -> EncoreSelectionText? {
         guard problem == nil, title.isMovieOrEpisode, let file else { return nil }
-        return EncoreSelectionText(text: SharedTitleFacts.line(title, file: file.media, files: files.map(\.media), chosen: selection),
-                                   open: hasChoices(title) ? openTracks : nil)
+        let media = file.media
+        let all = files.map(\.media)
+        var line = EncoreSelectionText(text: SharedTitleFacts.line(title, file: media, files: all, chosen: selection),
+                                       open: hasChoices(title) ? openTracks : nil)
+        if shelfStyle.wide {
+            let tabs = SharedTitleFacts.tabs(media, files: all)
+            func action(_ id: String) -> (() -> Void)? {
+                guard tabs.contains(where: { $0.id == id }) else { return nil }
+                return { openTracks(initial: id) }
+            }
+            let value = SharedTitleFacts.version(title, file: media) + " · " + EncoreTitleFacts.fileStats(media)
+            line.options = [
+                .init(id: files.count > 1 ? "version" : "file-info", label: files.count > 1 ? "Versions" : "File info", value: value,
+                      action: action("version") ?? { facts = true }),
+                .init(id: "audio", label: "Audio", value: SharedTitleFacts.audio(media, chosen: selection.audioIndex) ?? "—",
+                      action: action("audio")),
+                .init(id: "subtitles", label: "Subtitles", value: SharedTitleFacts.subtitles(media, chosen: selection.subtitleIndex),
+                      action: action("subtitles"))
+            ]
+        }
+        return line
     }
 
     // MARK: Seasons
@@ -873,7 +868,7 @@ struct EncoreSharedTitle: View {
             badge: { _ in nil }, pick: { pickedSeason = $0 },
             openPicker: { open(.season, from: "detail:season") }, retry: { shown.map(readSeason) ?? reload(true) },
             heading: seasons.count > 1 ? nil : (series.own ?? series.seasons.first)?.title ?? "Episodes",
-            current: title.kind == "episode" ? title.id : nil, thumbnail: thumbnail)
+            current: title.kind == "episode" ? title.id : nil, target: series.next(for: title)?.id, thumbnail: thumbnail)
             .onChange(of: pickedSeason) { _, id in if let id, series.episodes[id] == nil { readSeason(id) } }
     }
 

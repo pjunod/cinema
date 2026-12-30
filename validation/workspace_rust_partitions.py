@@ -188,7 +188,13 @@ def verify(directory: Path) -> None:
                           all(receipt[field] == value for field, value in provenance.items()),
                           "Rust partition receipt belongs to another run, source or partition")
         receipts.append(receipt)
+    verify_receipts(receipts)
 
+
+def verify_receipts(receipts: list[dict]) -> None:
+    """Prove that the receipts of every partition ran each compiled test exactly once."""
+    workspace.require([receipt["partition"] for receipt in receipts] == list(PARTITIONS),
+                      "Missing, repeated or unordered Rust partition receipts")
     inventory = receipts[0]["inventory"]
     workspace.require(inventory and inventory == sorted(set(inventory)), "Invalid Cargo target inventory")
     daemon_inventory = None
