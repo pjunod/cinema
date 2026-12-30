@@ -1221,13 +1221,10 @@ private struct ComingSoonCard: View {
     }
 }
 
+/// The label for an item's `resolution`, which the server sends as a standard
+/// height already worked out from both edges.
 func resolutionLabel(_ height: Int?) -> String? {
-    guard let height else { return nil }
-    if height >= 2160 { return "4K" }
-    if height >= 1080 { return "1080p" }
-    if height >= 720 { return "720p" }
-    if height > 0 { return "\(height)p" }
-    return nil
+    resolutionLabel(width: nil, height: height)
 }
 
 /// Video quality tiers describe the encoded raster rather than blindly using
@@ -1235,7 +1232,7 @@ func resolutionLabel(_ height: Int?) -> String? {
 /// a cropped 3840×1608 scope encode is still 4K.
 func resolutionLabel(width: Int?, height: Int?) -> String? {
     guard let height, height > 0 else { return nil }
-    guard let width, width > 0 else { return resolutionLabel(height) }
+    let width = width.flatMap { $0 > 0 ? $0 : nil } ?? height
     let longEdge = max(width, height)
     let shortEdge = min(width, height)
     if longEdge >= 3_200 || shortEdge >= 1_700 { return "4K" }

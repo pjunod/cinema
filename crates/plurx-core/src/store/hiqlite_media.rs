@@ -30,6 +30,7 @@ use crate::domain::{
     ProbeResult, RecentItem, WatchRollup, WatchState,
 };
 use crate::error::StoreError;
+use crate::mediafacts::standard_height_sql;
 use crate::mediafacts::{FactsRow, MediaFacts};
 
 const ITEM_COLS: &str = "id, library_id, kind, parent_id, title, sort_title, year, overview, \
@@ -1525,9 +1526,13 @@ impl HiqliteAuthStore {
             .client()
             .query_map::<ItemValueRow, _>(
                 "local_item_max_heights",
-                "SELECT item_id, MAX(height) AS value FROM files \
-                 WHERE height IS NOT NULL \
-                   AND item_id IN (SELECT value FROM json_each($1)) GROUP BY item_id",
+                concat!(
+                    "SELECT item_id, MAX(",
+                    standard_height_sql!(""),
+                    ") AS value FROM files \
+                     WHERE height > 0 \
+                       AND item_id IN (SELECT value FROM json_each($1)) GROUP BY item_id"
+                ),
                 params!(ids),
             )
             .await
@@ -1548,18 +1553,25 @@ impl HiqliteAuthStore {
         Ok(self
             .client()
             .query_map::<FactsSqlRow, _>("local_item_media_facts", 
-                "WITH ranked AS ( \
+                concat!(
+                    "WITH ranked AS ( \
                          SELECT item_id, \
                                 COUNT(*) OVER (PARTITION BY item_id) AS files, \
                                 SUM(size) OVER (PARTITION BY item_id) AS bytes, \
                                 ROW_NUMBER() OVER (PARTITION BY item_id \
-                                    ORDER BY COALESCE(height, 0) DESC, \
+                                    ORDER BY COALESCE(",
+                    standard_height_sql!(""),
+                    ", 0) DESC, \
                                              COALESCE(bitrate, 0) DESC, size DESC, id ASC) AS pick, \
-                                container, video_codec, height, hdr, hdr_format, audio_streams \
+                                container, video_codec, ",
+                    standard_height_sql!(""),
+                    " AS standard_height, hdr, hdr_format, audio_streams \
                          FROM files WHERE item_id IN (SELECT value FROM json_each($1)) \
                      ) \
-                     SELECT item_id, files, bytes, container, video_codec, height, hdr, \
-                            hdr_format, audio_streams FROM ranked WHERE pick = 1",
+                     SELECT item_id, files, bytes, container, video_codec, \
+                            standard_height AS height, hdr, \
+                            hdr_format, audio_streams FROM ranked WHERE pick = 1"
+                ),
                 params!(ids),
             )
             .await
@@ -3839,9 +3851,13 @@ impl MediaStore for HiqliteAuthStore {
             .client()
             .query_consistent_map::<ItemValueRow, _>(
                 "item_max_heights",
-                "SELECT item_id, MAX(height) AS value FROM files \
-                 WHERE height IS NOT NULL \
-                   AND item_id IN (SELECT value FROM json_each($1)) GROUP BY item_id",
+                concat!(
+                    "SELECT item_id, MAX(",
+                    standard_height_sql!(""),
+                    ") AS value FROM files \
+                     WHERE height > 0 \
+                       AND item_id IN (SELECT value FROM json_each($1)) GROUP BY item_id"
+                ),
                 params!(ids),
             )
             .await
@@ -3856,18 +3872,25 @@ impl MediaStore for HiqliteAuthStore {
             return Ok(HashMap::new());
         }
         let ids = ids_json(ids)?;
-        const FACTS_SQL: &str = "WITH ranked AS ( \
+        const FACTS_SQL: &str = concat!(
+                    "WITH ranked AS ( \
                          SELECT item_id, \
                                 COUNT(*) OVER (PARTITION BY item_id) AS files, \
                                 SUM(size) OVER (PARTITION BY item_id) AS bytes, \
                                 ROW_NUMBER() OVER (PARTITION BY item_id \
-                                    ORDER BY COALESCE(height, 0) DESC, \
+                                    ORDER BY COALESCE(",
+                    standard_height_sql!(""),
+                    ", 0) DESC, \
                                              COALESCE(bitrate, 0) DESC, size DESC, id ASC) AS pick, \
-                                container, video_codec, height, hdr, hdr_format, audio_streams \
+                                container, video_codec, ",
+                    standard_height_sql!(""),
+                    " AS standard_height, hdr, hdr_format, audio_streams \
                          FROM files WHERE item_id IN (SELECT value FROM json_each($1)) \
                      ) \
-                     SELECT item_id, files, bytes, container, video_codec, height, hdr, \
-                            hdr_format, audio_streams FROM ranked WHERE pick = 1";
+                     SELECT item_id, files, bytes, container, video_codec, \
+                            standard_height AS height, hdr, \
+                            hdr_format, audio_streams FROM ranked WHERE pick = 1"
+                );
         trace_statement("item_media_facts", FACTS_SQL);
         Ok(self
             .client()

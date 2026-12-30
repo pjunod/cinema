@@ -38384,7 +38384,8 @@ async fn media_contract_runs_through_dyn_store() {
                     container: Some("mkv".into()),
                     video_codec: Some("hevc".into()),
                     width: Some(3_840),
-                    height: Some(2_160),
+                    // A 2.40:1 film: shorter than 2160 and still 2160p.
+                    height: Some(1_600),
                     bitrate: Some(20_000_000),
                     raw_json: Some(r#"{"format":{"filename":"movie.mkv"}}"#.into()),
                     ..Default::default()

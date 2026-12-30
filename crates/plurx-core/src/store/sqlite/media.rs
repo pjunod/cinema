@@ -470,6 +470,8 @@ fn library_page_statements(order: &str, presence: crate::domain::ItemPresence) -
     )
 }
 
+const STANDARD_HEIGHT: &str = crate::mediafacts::standard_height_sql!("");
+
 impl SqliteStore {
     async fn read_playback_planning_snapshot(
         &self,
@@ -3182,8 +3184,8 @@ impl MediaStore for SqliteStore {
         let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         self.with_read(move |conn| {
             let mut stmt = conn.prepare(&format!(
-                "SELECT item_id, MAX(height) FROM files
-                 WHERE height IS NOT NULL AND item_id IN ({list})
+                "SELECT item_id, MAX({STANDARD_HEIGHT}) FROM files
+                 WHERE height > 0 AND item_id IN ({list})
                  GROUP BY item_id"
             ))?;
             let rows = stmt
@@ -3205,9 +3207,9 @@ impl MediaStore for SqliteStore {
             // ONE statement for the whole page. The window functions do both
             // halves of the aggregation rule documented on `MediaFacts`:
             // COUNT/SUM describe every file of the item, ROW_NUMBER picks the
-            // single best file whose columns describe it. Ordering: height
-            // first, so this can never disagree with the `resolution` badge's
-            // MAX(height); then bitrate (a remux beats a re-encode at equal
+            // single best file whose columns describe it. Ordering: standard
+            // height first, so this can never disagree with the `resolution`
+            // badge; then bitrate (a remux beats a re-encode at equal
             // height); then size and id purely so equal versions resolve the
             // same way on every render instead of flickering.
             //
@@ -3221,17 +3223,18 @@ impl MediaStore for SqliteStore {
                             SUM(size) OVER (PARTITION BY item_id) AS total_bytes,
                             ROW_NUMBER() OVER (
                                 PARTITION BY item_id
-                                ORDER BY COALESCE(height, 0) DESC,
+                                ORDER BY COALESCE({STANDARD_HEIGHT}, 0) DESC,
                                          COALESCE(bitrate, 0) DESC,
                                          size DESC,
                                          id ASC) AS pick,
-                            container, video_codec, height, hdr, hdr_format,
+                            container, video_codec,
+                            {STANDARD_HEIGHT} AS standard_height, hdr, hdr_format,
                             audio_streams
                      FROM files
                      WHERE item_id IN ({list})
                  )
                  SELECT item_id, n_files, total_bytes, container, video_codec,
-                        height, hdr, hdr_format, audio_streams
+                        standard_height, hdr, hdr_format, audio_streams
                  FROM ranked WHERE pick = 1"
             );
             super::trace_statement("item_media_facts", &sql);

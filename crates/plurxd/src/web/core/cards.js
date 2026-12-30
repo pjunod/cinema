@@ -35,8 +35,8 @@ function watchLine(it, watchCtx){
   const end = endsAt(rem);
   return `<div class="cleft">${partial?fmtDur(rem)+" left":fmtDur(rem)}${end?" · ends ~"+end:""}</div>`;
 }
-// Resolution helpers. `resolution` is the item's best file height (movies only,
-// on the library grid). Labels reuse resLabel() (height-only here) so a card's
+// Resolution helpers. `resolution` is the item's best standard height, which
+// the server works out from both edges (3840x1600 is 2160). Labels reuse resLabel() (height-only here) so a card's
 // badge and its section header read the same as the video spec badges.
 // Tier class for the badge/dot colour ramp. Thresholds match resLabel() exactly
 // so the colour and the text can never disagree.
