@@ -418,6 +418,7 @@ private struct HomeDashboard: View {
     @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var featurePresentation = HomeFeaturePresentation()
+    @State private var seriesAfterPlayback: Int?
     @AppStorage("plurx.tvHomeLayout") private var tvHomeLayoutRaw = TvHomeLayout.classic.rawValue
     /// Other servers' Continue Watching as this page has taken it in, the cards
     /// that must not move for it, and whether the band must keep its title.
@@ -431,6 +432,8 @@ private struct HomeDashboard: View {
     #else
     /// What the status bar and Encore's top pill take: its artwork runs under them.
     @State private var pageTop: CGFloat = 0
+    @State private var pageHeight: CGFloat = 0
+    @Environment(\.shelfStyle) private var shelfStyle
     #endif
     /// The "Binging" rail and the join card its invitation cards open.
     @StateObject private var bingeHome = BingeHomeModel()
@@ -561,6 +564,10 @@ private struct HomeDashboard: View {
         )) { Button("OK", role: .cancel) { featurePresentation.error = nil } }
         message: { Text(featurePresentation.error ?? "") }
         .fullScreenCover(item: $featurePresentation.play, onDismiss: {
+            if let show = seriesAfterPlayback {
+                seriesAfterPlayback = nil
+                remoteNavigation.returnToSeries(show)
+            }
             Task { await model.loadHome() }
         }) { context in
             PlayerView(
@@ -568,7 +575,7 @@ private struct HomeDashboard: View {
                 durationMs: context.durationMs, title: context.title, subtitle: context.subtitle,
                 year: context.year, airDate: context.airDate, overview: context.overview,
                 initialCapabilities: context.initialCapabilities,
-                onPlayNext: { featurePresentation.play = $0 }
+                onPlayNext: { featurePresentation.play = $0 }, onReturnToSeries: { seriesAfterPlayback = $0 }
             ).id(context.id).environmentObject(model)
         }
         // The rail reads while Home is on screen and the app is in front.
@@ -701,6 +708,7 @@ private struct HomeDashboard: View {
         .scrollClipDisabled(model.layout.isMarqueeFamily)
         #else
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { pageTop = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
         #endif
     }
 
@@ -712,7 +720,7 @@ private struct HomeDashboard: View {
             (0, .continueWatching, model.layout == .encore ? continueWatchingItems
                 : HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [], layout: model.layout)),
             (1, .nextUp, model.hubs.nextUp ?? []), (4, .watchlist, model.watchlist), (5, .favorites, model.favorites),
-            (2, .recentlyAdded, model.hubs.recentlyAdded ?? [])]
+            (2, .recentlyAdded, recentlyAddedItems)]
         let shelves: [(Int, [Item])] = all.filter { visible.contains($0.1) }.map { ($0.0, $0.2) }
         var featureKeys = theaterFeature == nil ? [] : ["home-feature:play", "home-feature:details"]
         if encoreTelevision, (theaterFeature?.item.resumeMs ?? 0) > 0 { featureKeys.append("home-feature:restart") }
@@ -776,7 +784,7 @@ private struct HomeDashboard: View {
                 .padding(.bottom, 12))
             #else
             if model.layout == .encore {
-                EncoreHomeFeature(feature: theaterFeature, presentation: featurePresentation, safeTop: pageTop)
+                EncoreHomeFeature(feature: theaterFeature, presentation: featurePresentation, safeTop: pageTop, pageHeight: pageHeight)
             } else {
                 TvTheaterHero(feature: theaterFeature, presentation: featurePresentation)
                     .padding(.bottom, 12)
@@ -859,7 +867,7 @@ private struct HomeDashboard: View {
             MediaRow(title: "Favorites", remoteShelf: "shelf:5", items: model.favorites)
                 .id("shelf:5")
         case .recentlyAdded:
-            MediaRow(title: "Recently Added", remoteShelf: "shelf:2", items: model.hubs.recentlyAdded ?? [])
+            MediaRow(title: "Recently Added", remoteShelf: "shelf:2", items: recentlyAddedItems)
                 .id("shelf:2")
         case .comingSoon:
             ComingSoonRow(entries: model.comingSoon)
@@ -886,8 +894,17 @@ private struct HomeDashboard: View {
                           scope: "home:binge", navigation: remoteNavigation)
     }
 
+    private var recentlyAddedItems: [Item] {
+        let items = model.hubs.recentlyAdded ?? []
+        #if os(iOS)
+        if shelfStyle.wide { return EncorePadHome.withoutFeature(items, feature: theaterFeature) }
+        #endif
+        return items
+    }
+
     private var continueWatchingItems: [Item] {
         #if os(iOS)
+        if shelfStyle.wide { return EncorePadHome.withoutFeature(allContinueWatching, feature: theaterFeature) }
         // Encore's feature is the first of them, drawn above the row.
         if model.layout == .encore {
             return TvHomeLayoutPolicy.shelfItems(allContinueWatching, feature: theaterFeature)

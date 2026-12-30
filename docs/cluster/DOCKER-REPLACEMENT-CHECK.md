@@ -82,8 +82,9 @@ admin token on every deploy host. The socket sits in a directory only the
 server's own user can enter, which `docker exec` already is. It lives under the
 temporary directory because some bind-mounted data directories cannot hold one.
 
-**The build comes first.** `make docker-up` builds, then asks. The answer is
-good for two minutes, not for a compile.
+**The build comes first.** `make docker-up` builds, shares the image if the
+host shares builds, then asks. The answer is good for two minutes, not for a
+compile.
 
 Code: `crates/plurxd-http/src/http/cluster_operations/replacement.rs`,
 `scripts/replace-server`. Tests: the `replacement` cases beside that module and

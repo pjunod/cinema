@@ -30,6 +30,48 @@ enum EncoreLiveTouchMetrics {
     }
 }
 
+/// The airing is identified by channel and start time, including when the guide refreshes.
+struct EncoreLiveSelection: Equatable {
+    let channelId: String
+    let start: Int?
+    static func resolve(_ selection: Self?, channels: [LiveTvChannel], guide: LiveTvGuide?,
+                        watching: LiveTvChannel?, now: Int) -> (LiveTvChannel, LiveTvProgramme?)? {
+        guard let channel = channels.first(where: { $0.id == selection?.channelId })
+                ?? channels.first(where: { $0.id == watching?.id }) ?? channels.first else { return nil }
+        let programmes = LiveTvGuideReducer.channel(guide, channel.id)?.programmes ?? []
+        let selected = selection?.channelId == channel.id
+            ? programmes.first(where: { $0.start == selection?.start }) : nil
+        return (channel, selected ?? programmes.first(where: { $0.start <= now && now < $0.end }))
+    }
+}
+
+struct EncoreLiveProgrammeArt: View {
+    let address: String?
+    let channel: LiveTvChannel
+    let logo: String?
+    @State private var loaded: (String, UIImage)?
+    var body: some View {
+        Color.clear.aspectRatio(16 / 9, contentMode: .fit)
+            .overlay {
+                if let address, let loaded, loaded.0 == address {
+                    Image(uiImage: loaded.1).resizable().scaledToFill()
+                } else {
+                    ZStack {
+                        LinearGradient(colors: [Palette.surfaceHi, Palette.bg], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        LiveTvStationChip(name: channel.guideName, logo: logo, width: 104, height: 76)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius))
+            .accessibilityHidden(true)
+            .task(id: address) {
+                guard let address, let image = await LiveTvStationLogoLoader.programmeArt.image(for: address),
+                      !Task.isCancelled else { return }
+                loaded = (address, image)
+            }
+    }
+}
+
 enum EncoreLiveInitials {
     /// `Harbor One` is HO and `KQED` is KQ, where a station has no logo.
     static func text(_ name: String) -> String {

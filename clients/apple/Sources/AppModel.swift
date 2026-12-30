@@ -1758,7 +1758,7 @@ final class AppModel: ObservableObject {
         let show = ancestors.dropLast().last
         let after = UpNextTarget.After(itemId: itemId, showId: show?.id,
                                        episode: BingeEpisodeRef(season: current.item.seasonNumber ?? 0,
-                                                                episode: current.item.episodeNumber ?? 0))
+                                                                episode: current.item.episodeNumber ?? 0), show: show)
         var next: Item?
 
         do {

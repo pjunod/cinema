@@ -196,16 +196,37 @@ class EncoreTouchDetailTest {
         rig.await("Resume S2 · E4 · 25 min left")
     }
 
-    @Test @Config(qualifiers = TABLET) fun aTabletStandsTheEpisodesBesideTheTitle() {
+    @Test @Config(qualifiers = TABLET) fun tabletKeepsArtworkAboveActionsAndStartsAtTheCurrentEpisode() {
         page(24)
         val title = compose.onAllNodes(hasText("Harbor Lights")).onLast().fetchSemanticsNode().boundsInRoot
-        val beside = hasAnyAncestor(hasTestTag("encore-detail-beside"))
-        val episode = compose.onNode(hasText("4. Part 2.4") and beside).fetchSemanticsNode().boundsInRoot
-        assertTrue("$episode is right of $title", episode.left > title.right)
-        assertTrue(compose.onAllNodes(hasText("50 min · Watched") and beside).fetchSemanticsNodes().size == 3)
+        val play = control("Resume S2 · E4").fetchSemanticsNode().boundsInRoot
+        val about = compose.onNode(hasText("About")).fetchSemanticsNode().boundsInRoot
+        val playback = compose.onNode(hasTestTag("encore-playback")).fetchSemanticsNode().boundsInRoot
+        assertTrue(play.top >= title.bottom && about.top >= play.bottom)
+        assertTrue(playback.left > about.right)
+        reach("4. Part 2.4")
+        assertFalse(rig.shows("1. Part 2.1"))
+        rig.tap("Earlier episodes (3)")
+        reach("1. Part 2.1")
+        reach("Season 1")
         rig.tap("Season 1")
-        rig.await("1. Part 1.1")
-        assertTrue(rig.shows("Resume S2 · E4"))
+        reach("1. Part 1.1")
+    }
+
+    @Test fun aRewatchHasOneStateAndVersionsKeepComparableFacts() {
+        val resuming = episodes(2)[3]
+        assertEquals("Rewatching · 25 min left", encoreEpisodeState(resuming.copy(watch = resuming.watch!!.copy(watched = true))))
+        assertEquals("— · —", encoreFileStats(file))
+        val copy = file.copy(size = 83_600_000_000, bitrate = 56_600_000, hdr = "dolby_vision", hdr_format = "Dolby Vision · Profile 8", dv_profile = 8, dv_bl_compat_id = 1)
+        val choice = encoreTrackChoices(copy, listOf(copy), tv.plurx.app.player.PreplayTracks(), {}, {}).third.single()
+        assertTrue(choice.label.startsWith("4K · DVP8.1"))
+        val sdr = file.copy(hdr = "sdr", hdr_format = null)
+        val other = encoreTrackChoices(sdr, listOf(sdr), tv.plurx.app.player.PreplayTracks(), {}, {}).third.single()
+        assertTrue(other.label.startsWith("4K · SDR"))
+        assertTrue(tv.plurx.app.ui.components.qualityFacts(copy).any { it.accessibilityLabel == "Dolby Vision Profile 8.1 (HDR10-compatible)" })
+        assertTrue(choice.detail.orEmpty().contains("83.6 GB · 56.6 Mb/s"))
+        assertTrue(choice.detail.orEmpty().contains(copy.filename))
+        assertEquals("4K DVP7", encoreVersionName(copy.copy(dv_profile = 7)))
     }
 
     @Test fun halfFoldedTheWordsStayAboveTheHingeAndTheActionsBelow() {

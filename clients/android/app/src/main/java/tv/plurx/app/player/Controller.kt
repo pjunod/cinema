@@ -4646,7 +4646,7 @@ class Controller internal constructor(
                     serverStatus.answered(polledSessionId, observed)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Exception) {
+                } catch (failure: Exception) {
                     // Keep the last real sample. A completed session may
                     // disappear before the player finishes its buffered tail.
                     // The picture is untouched either way, so the surface is
@@ -4661,6 +4661,10 @@ class Controller internal constructor(
                             "session status polling stopped answering",
                         )
                     }
+                    // 410 is final for this session. Buffered media may still
+                    // be playing, and its item's failure owns recovery; the
+                    // replacement session starts its own poll.
+                    if (refusalStatusOf(failure) == 410) return@launch
                 }
                 delay(statusPollIntervalMs(
                     statusPollingVisible() || preparedPlayer != null || preparedPredecessor != null,

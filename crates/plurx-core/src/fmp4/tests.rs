@@ -3155,10 +3155,18 @@ fn copy_output_budget_includes_expanded_audio_sample_records() {
     let first = shared_audio_fragment(0, 1200, None);
     let mut next = shared_audio_fragment(1200, 1200, None);
     let base = STYP.len() + 24 + 8 + SIDX_BYTES + 64;
-    let size = merge_budget::copy_output_bytes(std::slice::from_ref(&first), &next, &init).unwrap();
+    let size = merge_budget::copy_output_bytes(
+        std::slice::from_ref(&first),
+        &next,
+        &init,
+        PayloadOrder::SoundAtKeyframes,
+    )
+    .unwrap();
     assert_eq!(size, base + 2400 * (4 + 12));
     next.tracks[0].runs[0].samples[0].cto = 1;
-    let expanded = merge_budget::copy_output_bytes(&[first], &next, &init).unwrap();
+    let expanded =
+        merge_budget::copy_output_bytes(&[first], &next, &init, PayloadOrder::SoundAtKeyframes)
+            .unwrap();
     assert_eq!(expanded, size + 2400 * 4);
 }
 

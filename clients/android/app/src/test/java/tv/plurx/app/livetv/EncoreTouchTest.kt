@@ -61,9 +61,14 @@ class EncoreTouchTest {
     private val rig = EncoreTvRig(compose)
     private var view by mutableStateOf<LiveTvView?>(LiveTvView.OnNow)
 
-    private fun open(watching: Int? = 0) {
+    private fun open(watching: Int? = 0, recordings: Boolean = true) {
         rig.viewModel { name, _ -> error(name) }
-        rig.host(touch = true) { LiveTvScreen("http://127.0.0.1:9", requestedView = view, onRequestedViewShown = { view = null }, onBack = {}) }
+        rig.host(touch = true) {
+            val switcher = if (recordings) null else tv.plurx.app.ui.LiveTvSwitcher(listOf(LiveTvView.OnNow, LiveTvView.Guide)) {}
+            androidx.compose.runtime.CompositionLocalProvider(tv.plurx.app.ui.LocalLiveTvSwitcher provides switcher) {
+                LiveTvScreen("http://127.0.0.1:9", requestedView = view, onRequestedViewShown = { view = null }, onBack = {})
+            }
+        }
         // Paused, so full screen's controls stay while the test reads them.
         LiveTvSeed.apply(watching) { it.copy(paused = true) }
         rig.settle()
@@ -71,6 +76,15 @@ class EncoreTouchTest {
 
     private fun bounds(text: String) = compose.onAllNodes((hasText(text) or hasContentDescription(text)) and hasClickAction()).onFirst().getBoundsInRoot()
     private fun assertView(name: String) = compose.onNode(hasText(name) and isSelected() and hasClickAction()).assertExists()
+
+    @Test fun aListingCannotChooseANewArtworkOrigin() {
+        val station = "https://example.test/logo"
+        val still = "https://example.test/film"
+        assertEquals(still, LiveTvGuideReducer.programmeArtworkUrl(still, station))
+        assertEquals(null, LiveTvGuideReducer.programmeArtworkUrl("https://other.test/film", station))
+        assertEquals(null, LiveTvGuideReducer.programmeArtworkUrl(still, null))
+        assertEquals(null, LiveTvGuideReducer.programmeArtworkUrl("http://example.test/film", station))
+    }
 
     @Test fun aPhoneHasTheViewsInOneSwitcherUnderThePictureAndItsControls() {
         open()
@@ -132,6 +146,37 @@ class EncoreTouchTest {
         rig.pressBack(); assertView("On now")
         rig.tap("Guide"); assertView("Guide")
         assertTrue(rig.shows("Later"))
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aLiveOnlyServerShowsTheListingWithoutOfferingDvrActions() {
+        open(recordings = false)
+        rig.tap("Evening Report 2")
+        assertTrue(rig.shows("Back to listings"))
+        assertFalse(rig.shows("Record series"))
+        assertFalse(rig.shows("Record"))
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-xhdpi") @Test fun aTabletInspectsAiringAndFutureListingsBesideTheGuide() {
+        open()
+        rig.tap("Harbor 7")
+        assertTrue(rig.shows("Watch live"))
+        assertTrue(rig.shows("Back to listings"))
+        compose.onNode(hasText("Harbor 7") and isSelected() and hasClickAction()).assertExists()
+        assertEquals("reading another listing keeps the tuner", "c0", LiveTvSeed.shown.watching?.id)
+        rig.tap("Watch Bay News live")
+        rig.pressBack()
+        assertView("On now")
+        compose.onNode(hasText("Bay News") and isSelected() and hasClickAction()).assertExists()
+        rig.tap("Guide")
+        rig.tap("Evening Report 2")
+        assertTrue(rig.shows("Record series"))
+        assertTrue(rig.shows("Remind me"))
+        assertFalse(rig.shows("Watch live"))
+        assertTrue(rig.shows("Later"))
+        compose.onNode(hasText("Evening Report 2") and isSelected() and hasClickAction()).assertExists()
+        rig.pressBack()
+        assertFalse(rig.shows("Back to listings"))
+        assertView("Guide")
     }
 
     /** Three-button navigation stands at the side of a phone on its side. */

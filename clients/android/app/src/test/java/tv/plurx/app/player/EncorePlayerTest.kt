@@ -6,7 +6,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import tv.plurx.app.data.Item
+import tv.plurx.app.ui.PlaybackTarget
+import tv.plurx.app.ui.UpNextTarget
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -114,6 +125,63 @@ class EncorePlayerTest {
         assertEquals("Report a problem", rig.focused)
         rig.press(Key.DirectionUp)
         assertTrue(rig.focused, "250 ms earlier" in rig.focused && "In sync" in rig.focused)
+    }
+
+    @Test fun touchSubtitlesReopenAtTheSelectionAndOffAndCloseStayInReach() {
+        val tracks = (1..30).map { "Track $it" }
+        var chosen = 22
+        rig.host(touch = true) {
+            var open by remember { mutableStateOf(false) }
+            val bounds = remember { EncoreTransportBounds() }
+            Controls(
+                title = "Harbor Lights", positionMs = 1_000, durationMs = 8_000, isPlaying = true, requestInitialFocus = false,
+                onClose = {}, onPlayPause = {}, onSeekBack30 = { opened += "back30" }, onSeekBack = {}, onSeekForward = {},
+                onSeekForward30 = { opened += "forward30" }, onScrub = {}, onScrubEnd = {},
+                onTracks = { open = true }, onSettings = {}, onInfo = {}, onPip = null, encoreBounds = bounds,
+            )
+            if (open) EncorePlayerPanel(
+                PlayerControlId.Tracks, emptyList(),
+                listOf(RemoteChoice("subtitle:off", "Off", chosen < 0) { chosen = -1; RemoteOutcome.Applied }) +
+                    tracks.mapIndexed { i, label -> RemoteChoice("subtitle:$i", label, chosen == i) { chosen = i; RemoteOutcome.Applied } },
+                emptyList(), emptyList(), bounds = bounds,
+            ) { open = false }
+        }
+        rig.tap("Back 30 seconds"); rig.tap("Forward 30 seconds")
+        assertEquals(listOf("back30", "forward30"), opened)
+        rig.tap("Subtitles")
+        compose.onNodeWithText("Track 23").assertIsDisplayed()
+        compose.onNodeWithText("Off").assertIsDisplayed()
+        rig.tap("Track 24")
+        compose.onNodeWithTag("encore-subtitle-picker").assertDoesNotExist()
+        assertEquals(23, chosen)
+        rig.tap("Subtitles")
+        compose.onNodeWithText("Track 24").assertIsDisplayed()
+        rig.tap("Close")
+        assertEquals(23, chosen)
+        rig.tap("Subtitles"); rig.tap("Off")
+        assertEquals(-1, chosen)
+    }
+
+    @Test fun popupStaysAboveItsButtonAndCaptionsMoveOnlyWhereTheStripOverlaps() {
+        val pos = SubtitlePopupPosition(Rect(500f, 450f, 600f, 498f), gap = 12)
+        assertEquals(IntOffset(288, 102), pos.calculatePosition(IntRect.Zero, IntSize(600, 520), LayoutDirection.Ltr, IntSize(312, 336)))
+        assertEquals(0, captionOverlap(surfaceBottom = 410, stripTop = 450))
+        assertEquals(70, captionOverlap(surfaceBottom = 520, stripTop = 450))
+        assertEquals(0, captionOverlap(surfaceBottom = 520, stripTop = null))
+    }
+
+    @Test fun anEncoreEpisodeEndsOnItsSeriesAndCancelLeavesWithoutPlaying() {
+        val vm = rig.viewModel { _, _ -> error("No server data") }
+        val show = Item(id = 34, kind = "show", title = "Harbor Lights")
+        val target = UpNextTarget(Item(id = 8, kind = "episode", title = "The Crossing", season_number = 2, episode_number = 4),
+            show.id, PlaybackTarget(8, 80))
+        rig.host(touch = true) {
+            UpNextCard(vm, target, show, { opened += "series:$it" }, autoplay = false,
+                onPlay = { opened += "play" }, onClose = { opened += "dismiss" })
+        }
+        for (text in listOf("Harbor Lights", "Season 2", "Episode 4", "The Crossing", "Play now")) assertTrue(text, rig.shows(text))
+        rig.tap("Cancel")
+        assertEquals(listOf("series:34"), opened)
     }
 
     @Test fun aFilmIsHeadedByItsYearAndLength() {

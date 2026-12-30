@@ -434,8 +434,12 @@ Then run `make docker-up` on every host at the same commit, together or one by
 one. Hosts take turns, so started together they still compile once:
 
 1. **The first host** takes the turn and finds nothing for this commit. It
-   builds as before, then pushes
-   `registry.example:5000/you/plurxd:build-<commit>-<arch>-<variant>`.
+   builds as before, pushes
+   `registry.example:5000/you/plurxd:build-<commit>-<arch>-<variant>`, then
+   replaces its container. The build is shared even if the cluster refuses the
+   replacement, so a shared image has not been proven to start. If one build
+   came out bad, delete its tag, or build locally once with
+   `PLURX_IMAGE_REPOSITORY= make docker-up`.
 2. **Every other host** waits, naming the host it is waiting for, while its old
    container keeps running. On its turn it checks for that tag after it resolves its hardware
    overlay. It pulls the image and confirms the commit label matches its own

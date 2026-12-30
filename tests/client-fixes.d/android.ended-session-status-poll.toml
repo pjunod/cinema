@@ -1,0 +1,8 @@
+# After a title ended the player asked the ended session for its status every two seconds and got 410 each time.
+[[fixes]]
+id = "android.ended-session-status-poll"
+commits = ["cd20e9f9cc721c76fef1e2b4b54b63fd2f06db8d"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "if (refusalStatusOf(failure) == 410) return@launch"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RefusedCreateIncumbentTest.kt"
+test_anchor = "fun anEndedSessionIsNotAskedForItsStatusAgain()"

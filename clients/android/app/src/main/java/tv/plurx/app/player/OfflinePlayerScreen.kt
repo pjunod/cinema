@@ -60,6 +60,8 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
     val preferences = vm?.preferences?.collectAsStateWithLifecycle()?.value
     val surfaceFocus = remember { FocusRequester() }
     val focus = remember { PlayerControlFocus() }
+    val encoreBounds = remember { EncoreTransportBounds() }
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var failure by remember(downloadId) { mutableStateOf<String?>(null) }
     // Half folded on a table, the picture sits above the hinge and the
     // transport below it, as in the library player (PlayerStage.kt). A
@@ -399,14 +401,13 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         val infoSurface = rememberInfoSurface()
         val panelOpen = infoOpen && failure == null
         val captionInsets = playbackInfoCaptionInsets(panelOpen, infoSurface)
+        NativeCaptionInsets(playerView, captionInsets.calculateEndPadding(LayoutDirection.Ltr), encoreBounds.stripTop)
         HdrPicture(player, shown = failure == null && PlaybackCarry.listen == null)
         AndroidView(
             factory = { PlayerView(it).apply { useController = false; this.player = player } },
             update = { view ->
                 view.resizeMode = if (bedsideUp) androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM else androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-                // The television panel covers the trailing 40%; captions move clear of it.
-                val end = (captionInsets.calculateEndPadding(LayoutDirection.Ltr).value * view.resources.displayMetrics.density).roundToInt()
-                view.subtitleView?.let { if (it.paddingEnd != end) it.setPaddingRelative(0, 0, end, 0) }
+                playerView = view
             },
             // The phone sheet leaves the picture clear; the picture refits above it.
             modifier = Modifier.fillMaxSize().padding(
@@ -431,6 +432,7 @@ fun OfflinePlayerScreen(downloadId: String, onExit: () -> Unit, vm: tv.plurx.app
         if (stage.docked && !bedsideUp) PlayerDockBackdrop(stage)
         if (controlsVisible && !infoOpen && failure == null && !nightCovers(coverWindow)) {
             Controls(
+                encoreBounds = encoreBounds,
                 stage = stage,
                 foldOptions = nightPlayerOptions(nightOptions(night.hinge, coverWindow, stage.docked && stage !is PlayerStage.Cover), night.propped) { vm?.setBedsideOnTent(it) },
                 window = stageNode?.let { DpSize(it.width, it.height) } ?: DpSize.Zero,
