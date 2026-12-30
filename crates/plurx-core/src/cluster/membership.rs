@@ -14520,8 +14520,17 @@ fn voter_storage_durability_probe(root: &Path) -> bool {
         file.write_all(b"plurx voter durability preflight\n")?;
         file.sync_all()?;
         drop(file);
+        // Windows makes the namespace change durable on the move itself.
+        // Exercise that same write-through operation before removing the probe.
+        #[cfg(windows)]
+        {
+            let published = path.with_extension("published");
+            crate::storage::durability::publish_new_file(&path, &published)?;
+            std::fs::remove_file(published)?;
+        }
+        #[cfg(unix)]
         std::fs::remove_file(&path)?;
-        std::fs::File::open(root)?.sync_all()?;
+        crate::storage::durability::directory_barrier(root)?;
         Ok(())
     })();
     if let Err(error) = result {

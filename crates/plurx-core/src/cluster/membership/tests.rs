@@ -1,3 +1,22 @@
+#[test]
+fn voter_storage_probe_publishes_and_removes_its_own_artifact() {
+    let root = tempfile::tempdir().expect("voter storage");
+    let database = root.path().join("existing.db");
+    std::fs::write(&database, b"preserve").expect("existing image");
+    assert!(voter_storage_durability_probe(root.path()));
+    assert_eq!(
+        std::fs::read_dir(root.path())
+            .expect("probe directory")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(&database).expect("retained image"),
+        b"preserve"
+    );
+    assert!(!voter_storage_durability_probe(&database));
+}
+
 /// Node-to-node HTTP reuses connections only while there is exactly one pool.
 /// A client built per call, or per transport, is a pool per call: the defect
 /// the pooled client replaced. So the production source may build one in two

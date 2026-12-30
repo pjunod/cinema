@@ -313,7 +313,9 @@ made-up URL and prevents the fork from being declared fully tracked.
 
 - The SQLite writer persists the cut metadata and pins a dedicated read-only
   WAL transaction before dequeuing another apply. Online Backup copies that
-  exact reader on the blocking pool. Completion updates only snapshot id on
+  exact reader on the blocking pool. On Windows the builder flushes the
+  existing staged image through a write-capable handle before publication.
+  Completion updates only snapshot id on
   success; later applies and membership stay live. Blank entries now update
   the same last-applied boundary. Builds serialize with install/publication;
   shutdown joins an outstanding copy. The focused `snapshot_cut_tests` and
