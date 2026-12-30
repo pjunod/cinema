@@ -69,6 +69,7 @@ REQUIRED = [
     "TVEncoreBrowseNavigationTests/testHomeOpensOnResumeAndTheBandFollowsFocus",
     "TVEncoreBrowseNavigationTests/testHomeIsWholeAfterAnotherTab",
     "TVEncoreBrowseNavigationTests/testUpFromRetryReachesResume",
+    "TVEncoreBrowseNavigationTests/testLibrariesHeadingsAreReachedFromAnywhereInARow",
     "TVEncoreBrowseNavigationTests/testTheLibraryOpensOnItsFirstTitleAndReturnsToTheOpenedOne",
     "TVEncoreBrowseNavigationTests/testATitleOpensOnResumeAndItsPickerOnTheCurrentChoice",
     "TVEncoreBrowseNavigationTests/testSearchKeepsItsResultsAndClearReturnsToTheField",

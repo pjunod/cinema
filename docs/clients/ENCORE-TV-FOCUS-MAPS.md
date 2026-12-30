@@ -386,8 +386,12 @@ the other rows      [card] [card] [card] …
 - **Shared titles:** they are cards in Continue Watching; one that arrives
   late moves neither the focused card nor those before it.
 
-The Libraries page shows a shelf per shared library after your own; an
-unreachable server is one notice with `Try again`, reached with Up and Down
+The Libraries page starts with `Group by`, then a shelf per library, each with
+`See All` beside its title. `Group by` and every `See All` are stops of their
+own: from any card, however far along, Up reaches that shelf's `See All` and
+Down the next shelf's. Up from the first `See All` is `Group by`, and Up again
+the tab. The page arrives on the first `See All`, or the one last used.
+It shows a shelf per shared library after your own; an unreachable server is one notice with `Try again`, reached with Up and Down
 like any row.
 
 ### 2.4 Library
