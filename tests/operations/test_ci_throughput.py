@@ -131,6 +131,16 @@ class RustGateTests(unittest.TestCase):
         self.assertIn('budget="$(python3 scripts/ci-cargo-jobs)"', run_text(measure_steps["Measure"]))
         self.assertIn('scripts/k08-build-measure "${{ matrix.mode }}"', run_text(measure_steps["Measure"]))
 
+    def test_k08_workspace_checks_include_the_gate_cluster_fixtures(self):
+        measure = (ROOT / "scripts/k08-build-measure").read_text()
+        self.assertIn("cluster_feature=plurxd/cluster", measure)
+        self.assertIn('workspace_check=(cargo check --workspace --locked --all-targets --features "$cluster_feature")',
+                      measure)
+        for label in ("workspace-check", "workspace-check-serial", "workspace-shipped-check"):
+            for temperature in ("cold", "warm"):
+                with self.subTest(label=label, temperature=temperature):
+                    self.assertIn(f'{label}-{temperature} "${{workspace_check[@]}}"', measure)
+
     def test_pin_rewrites_every_lane_and_check_refuses_a_split(self):
         image = load_script("rust-gate-image")
         with tempfile.TemporaryDirectory() as temporary:

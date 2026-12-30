@@ -20,12 +20,26 @@ mkdir -p "$out"
 export CARGO_INCREMENTAL=0
 unset CARGO_TARGET_DIR
 
+# Match effort-rust-check. Workspace test targets use cluster fixtures.
+# Keep the daemon-only lean checks below on their standalone graph.
+cluster_feature=plurxd/cluster
+workspace_check=(cargo check --workspace --locked --all-targets --features "$cluster_feature")
+
 has_feature=false
 if grep -q '^semantic-search = ' crates/plurxd/Cargo.toml; then
   has_feature=true
 fi
 
 log() { printf '%s\n' "$*" | tee -a "$out/table.md"; }
+
+duplicate_rows() {
+  local label="$1"
+  shift
+  local -a command=(cargo tree -d --workspace --locked --features "$cluster_feature" "$@")
+  local count
+  count=$("${command[@]}" | awk '/^[a-z]/ { n++ } END { print n+0 }')
+  log "| $label | $count | \`${command[*]}\` |"
+}
 
 # timed <label> <cmd...>: runs cmd against $scratch and records wall seconds.
 timed() {
@@ -68,7 +82,7 @@ steady_state() {
 # plurxd's four inference dependencies. Summed from a --timings report.
 subtree_report() {
   local report="$1"
-  cargo metadata --locked --format-version 1 > "$out/metadata.json"
+  cargo metadata --locked --features "$cluster_feature" --format-version 1 > "$out/metadata.json"
   python3 - "$out/metadata.json" "$report" <<'PY' | tee -a "$out/table.md"
 import json, sys
 meta = json.load(open(sys.argv[1]))
@@ -101,7 +115,7 @@ only = full - lean
 total = sum(u["duration"] for u in units)
 mine = [u for u in units if (u["name"], u["version"]) in only]
 sub = sum(u["duration"] for u in mine)
-print(f"| packages resolved (workspace) | {len(full)} | cargo metadata |")
+print(f"| packages resolved (workspace) | {len(full)} | cargo metadata --features plurxd/cluster |")
 print(f"| packages only via candle/tokenizers | {len(only)} | {', '.join(sorted(n for n, _ in only))} |")
 print(f"| summed unit time, all | {total:.1f} s | --timings, {len(units)} units |")
 print(f"| summed unit time, candle/tokenizers subtree | {sub:.1f} s ({100 * sub / total:.1f}%) | {len(mine)} units |")
@@ -124,20 +138,20 @@ cargo fetch --locked > "$out/fetch.log" 2>&1
 
 case "$mode" in
   parallel)
-    log "| duplicate rows | $(cargo tree -d --workspace --locked | grep -cE '^[a-z]') | \`cargo tree -d --workspace\` |"
+    duplicate_rows "duplicate rows"
     if $has_feature; then
-      log "| duplicate rows, shipped features | $(cargo tree -d --workspace --locked --features plurxd/semantic-search | grep -cE '^[a-z]') | \`cargo tree -d --workspace --features plurxd/semantic-search\` |"
+      duplicate_rows "duplicate rows, shipped features" --features plurxd/semantic-search
     fi
-    cold workspace-check-cold cargo check --workspace --locked --all-targets --timings
+    cold workspace-check-cold "${workspace_check[@]}" --timings
     cp "$scratch/cargo-timings/cargo-timing.html" "$out/workspace-check-timing.html"
-    timed workspace-check-warm cargo check --workspace --locked --all-targets
+    timed workspace-check-warm "${workspace_check[@]}"
     size workspace-check
     cold plurxd-lean-check-cold cargo check --locked -p plurxd --no-default-features
     timed plurxd-lean-check-warm cargo check --locked -p plurxd --no-default-features
     size plurxd-lean-check
     if $has_feature; then
-      cold workspace-shipped-check-cold cargo check --workspace --locked --all-targets --features plurxd/semantic-search
-      timed workspace-shipped-check-warm cargo check --workspace --locked --all-targets --features plurxd/semantic-search
+      cold workspace-shipped-check-cold "${workspace_check[@]}" --features plurxd/semantic-search
+      timed workspace-shipped-check-warm "${workspace_check[@]}" --features plurxd/semantic-search
       size workspace-shipped-check
       cold plurxd-shipped-check-cold cargo check --locked -p plurxd --features semantic-search
       size plurxd-shipped-check
@@ -153,9 +167,9 @@ case "$mode" in
     subtree_report "$out/workspace-check-timing.html"
     ;;
   serial)
-    cold workspace-check-serial-cold cargo check --workspace --locked --all-targets --timings
+    cold workspace-check-serial-cold "${workspace_check[@]}" --timings
     cp "$scratch/cargo-timings/cargo-timing.html" "$out/workspace-check-serial-timing.html"
-    timed workspace-check-serial-warm cargo check --workspace --locked --all-targets
+    timed workspace-check-serial-warm "${workspace_check[@]}"
     subtree_report "$out/workspace-check-serial-timing.html"
     ;;
   *)
