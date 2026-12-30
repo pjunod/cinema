@@ -137,10 +137,34 @@ does not settle custody.
   the close. If a node stops heartbeating, End remains unresolved until
   there is a close receipt or fresh proof of a replacement boot.
 - Start, media and Register never take this path.
-- A request this node never assigned finds no row.
+- A request this node never assigned finds no row here. Its End settles
+  through the fence below instead.
 - A forwarded control or ACK takes this path only when its signed authority
   names this node under the exact boot the ledger routes to, and every
   identity field agrees with the durable rows.
+
+### End of a request the Source never admitted
+
+A receiver records that it dispatched a Start before the first byte leaves,
+so it owes an End for a Start that never arrived, or that a since-restarted
+Source process refused before its claim. No entry, pin or durable row names
+that request. Absence alone cannot settle it, because the Start could still
+be on its way to a claim.
+
+The Source makes the absence permanent. `fence_unadmitted_source_request`
+writes the request into `sharing_source_session_bindings` already released.
+A claim needs that same owner and request row, so exactly one of the two
+commits. If the fence commits, no Start for the request is ever admitted and
+the End gets a settled receipt, the same one on every replay from any member.
+If a claim committed first, the End stays a retryable 503 and its next
+attempt finds that claim's route.
+
+- The End is authenticated by its grant credential. An ended grant or a
+  changed file does not refuse it: this is cleanup, not admission.
+- An End that names a published lineage is not settled this way. A missing
+  row contradicts it and proves nothing about that playback.
+- A grant holds at most 64 fences, and a fence is pruned after 24 hours, long
+  after any claim it could block. Neither limit touches a claimed row.
 
 ## Options considered
 

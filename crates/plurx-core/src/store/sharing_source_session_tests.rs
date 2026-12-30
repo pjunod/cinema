@@ -1924,6 +1924,197 @@ async fn sharing_source_claim_atomic_replay_caps_authority_and_never_dispatched_
     }
 }
 
+fn unadmitted(intent: &SourceSessionIntent) -> UnadmittedSourceRequest {
+    let PlaybackPrincipal::Sharing { viewer_key, .. } = &intent.request.principal else {
+        panic!("sharing principal")
+    };
+    UnadmittedSourceRequest {
+        credential_hash: intent.request.credential_hash.clone(),
+        viewer_key: viewer_key.as_str().to_owned(),
+        request_id: intent.request.request_id.clone(),
+        request_fingerprint: intent.request.request_fingerprint.clone(),
+        playback_id: intent.request.playback_id.clone(),
+        source_server_id: intent.witness.server,
+        catalogue_epoch: intent.witness.epoch,
+        library_id: intent.witness.library.clone(),
+        item_id: intent.witness.item.clone(),
+        file_id: intent.witness.file.clone(),
+        file_revision: intent.request.file_revision.clone(),
+    }
+}
+
+/// An End for a request the Source never admitted settles by making that
+/// permanent: the late Start can no longer claim. Whichever of the two commits
+/// first wins, and a claim that won is never settled from here.
+#[tokio::test]
+async fn sharing_source_unadmitted_end_fences_the_late_claim() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    for store in [
+        SqliteStore::open_in_memory().expect("memory store"),
+        SqliteStore::open(&dir.path().join("fence.db")).expect("pooled store"),
+    ] {
+        let (grant, key) = setup(&store).await;
+        let late = intent(&store, grant, &key, "late").await;
+        let fenced = store
+            .fence_unadmitted_source_request(&unadmitted(&late))
+            .await
+            .expect("fence")
+            .expect("never admitted");
+        let replay = store
+            .fence_unadmitted_source_request(&unadmitted(&late))
+            .await
+            .expect("fence replay")
+            .expect("the same fence");
+        assert!(fenced.is_released() && replay.same_identity(&fenced));
+        match store
+            .claim_source_media_session(&late, &proof())
+            .await
+            .expect("late claim")
+        {
+            SourceClaimOutcome::Retired(binding) => {
+                assert_eq!(binding.incarnation_id(), fenced.incarnation_id())
+            }
+            _ => panic!("a fenced request can never be admitted"),
+        }
+        for table in [
+            "media_session_requests",
+            "sharing_ingress_custody",
+            "copy_source_owner_designations",
+        ] {
+            assert_eq!(count(&store, table).await, 0, "{table}");
+        }
+        // Another request of the same grant still starts, and once it has a
+        // binding only its owner may settle it.
+        let live = intent(&store, grant, &key, "live").await;
+        let SourceClaimOutcome::Acquired(binding) = store
+            .claim_source_media_session(&live, &proof())
+            .await
+            .expect("live claim")
+        else {
+            panic!("the fence holds no slot")
+        };
+        assert!(store
+            .fence_unadmitted_source_request(&unadmitted(&live))
+            .await
+            .expect("claimed request")
+            .is_none());
+        assert_eq!(
+            store
+                .release_source_never_dispatched(&binding)
+                .await
+                .expect("owner release"),
+            SourceReleaseOutcome::Released
+        );
+        assert!(store
+            .fence_unadmitted_source_request(&unadmitted(&live))
+            .await
+            .expect("released claim")
+            .is_none());
+        // Same request id, another file: not the End this fence answered.
+        let mut other = unadmitted(&late);
+        other.file_id = SourceId::parse("2").expect("file");
+        assert!(store
+            .fence_unadmitted_source_request(&other)
+            .await
+            .expect("other file")
+            .is_none());
+        let mut stranger = unadmitted(&late);
+        stranger.credential_hash = "9".repeat(64);
+        assert!(store
+            .fence_unadmitted_source_request(&stranger)
+            .await
+            .expect("unknown credential")
+            .is_none());
+        // The grant ended: its receiver still owes, and gets, its End.
+        store
+            .sharing_txn(vec![(
+                "UPDATE sharing_exports SET state='revoked'".into(),
+                vec![],
+            )])
+            .await
+            .expect("grant ends");
+        let mut ended = unadmitted(&late);
+        ended.request_id = "ended".into();
+        assert!(store
+            .fence_unadmitted_source_request(&ended)
+            .await
+            .expect("ended grant")
+            .is_some());
+    }
+}
+
+/// Fences share the bounded binding table with playbacks. One grant can hold
+/// only its own allowance, and an expired fence gives its row back; rows a
+/// claim wrote are never pruned.
+#[tokio::test]
+async fn sharing_source_unadmitted_fences_are_bounded_and_expire() {
+    let store = SqliteStore::open_in_memory().expect("memory store");
+    let (grant, key) = setup(&store).await;
+    let real = intent(&store, grant, &key, "real").await;
+    let SourceClaimOutcome::Acquired(real) = store
+        .claim_source_media_session(&real, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("acquired")
+    };
+    assert_eq!(
+        store
+            .release_source_never_dispatched(&real)
+            .await
+            .expect("release"),
+        SourceReleaseOutcome::Released
+    );
+    let template = unadmitted(&intent(&store, grant, &key, "fence").await);
+    let request = |index: i64| UnadmittedSourceRequest {
+        request_id: format!("fence-{index}"),
+        credential_hash: template.credential_hash.clone(),
+        viewer_key: template.viewer_key.clone(),
+        request_fingerprint: template.request_fingerprint.clone(),
+        playback_id: template.playback_id.clone(),
+        source_server_id: template.source_server_id,
+        catalogue_epoch: template.catalogue_epoch,
+        library_id: template.library_id.clone(),
+        item_id: template.item_id.clone(),
+        file_id: template.file_id.clone(),
+        file_revision: template.file_revision.clone(),
+    };
+    let now = now_ms().expect("clock");
+    for index in 0..MAX_GRANT_FENCES {
+        assert!(fence_unadmitted(&store, &request(index), now)
+            .await
+            .expect("fence")
+            .is_some());
+    }
+    assert!(fence_unadmitted(&store, &request(MAX_GRANT_FENCES), now)
+        .await
+        .expect("limit")
+        .is_none());
+    let next = intent(&store, grant, &key, "next").await;
+    let SourceClaimOutcome::Acquired(next) = store
+        .claim_source_media_session(&next, &proof())
+        .await
+        .expect("claim at the fence limit")
+    else {
+        panic!("fences never refuse a Start")
+    };
+    assert_eq!(
+        count(&store, "sharing_source_session_bindings").await,
+        MAX_GRANT_FENCES + 2
+    );
+    let later = now + FENCE_RETENTION_MS + 1;
+    assert!(fence_unadmitted(&store, &request(MAX_GRANT_FENCES), later)
+        .await
+        .expect("after expiry")
+        .is_some());
+    assert_eq!(
+        count(&store, "sharing_source_session_bindings").await,
+        3,
+        "both claims and the new fence"
+    );
+    drop(next);
+}
+
 async fn more_grant(store: &SqliteStore, template: Uuid, index: usize) -> Uuid {
     let grant = Uuid::new_v4();
     let invitation = Uuid::new_v4();

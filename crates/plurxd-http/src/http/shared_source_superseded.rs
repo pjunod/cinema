@@ -17,8 +17,9 @@
 //! seal the ledger, take real closure receipts from ingress drivers that are
 //! still alive, record slots whose own boot is superseded as supersession
 //! (never as a closure receipt), end the media session, release the binding.
-//! Start, media and Register never come here and stay fail-closed, and a
-//! request this node never assigned finds no row and stays unresolved.
+//! Start, media and Register never come here and stay fail-closed. A request
+//! no member ever assigned finds no row here; the ingress settles its End by
+//! fencing the request (`ingress::end_unadmitted`).
 use super::*;
 use crate::http::sharing_direct_wire::SourceDirectStart;
 use plurx_core::sharing_source_sessions::SupersededSourceIncarnation;
@@ -146,10 +147,28 @@ async fn named(
 pub(super) fn confirmation(
     assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
 ) -> Uuid {
+    derived_confirmation(
+        b"plurx.sharing-source-superseded-end.v1\0",
+        assignment.custody_identity().as_bytes(),
+    )
+}
+
+/// The same rule for an End whose request was never admitted: the fence row's
+/// incarnation is written once, so every replay on any member derives one id.
+pub(super) fn unadmitted_confirmation(
+    fence: &plurx_core::sharing_source_sessions::SourceBindingHandle,
+) -> Uuid {
+    derived_confirmation(
+        b"plurx.sharing-source-unadmitted-end.v1\0",
+        fence.incarnation_id().as_bytes(),
+    )
+}
+
+fn derived_confirmation(domain: &[u8], identity: &[u8]) -> Uuid {
     use sha2::Digest;
     let mut hash = sha2::Sha256::new();
-    hash.update(b"plurx.sharing-source-superseded-end.v1\0");
-    hash.update(assignment.custody_identity().as_bytes());
+    hash.update(domain);
+    hash.update(identity);
     let bytes: [u8; 32] = hash.finalize().into();
     let mut random = [0_u8; 16];
     random.copy_from_slice(&bytes[..16]);

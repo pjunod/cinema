@@ -1770,6 +1770,106 @@ async fn refused_claim_settles_end_and_frees_its_registry_slot(affirm_stage: boo
     let _ = server.await;
     fixture.shutdown().await;
 }
+/// A receiver records its dispatch before the first Start byte, so it owes an
+/// End even when the Source never admitted that Start and then restarted. No
+/// entry, pin or durable row names the request; a Source answered every such End 503
+/// and the receiver repeated it for good (2026-12-30). It now settles, with one
+/// receipt for every replay.
+///
+/// The Start in flight at that moment is the race the 503 stood for: the End
+/// commits first here, so that Start is refused, writes nothing, and gives its
+/// registry slot back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_end_of_a_never_admitted_start_settles_and_fences_it() {
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    let pause = fixture
+        .state
+        .source_http_starts
+        .preparation_finished_pause
+        .arm("Source preparation finished before its End");
+    let serve = |state: crate::state::AppState| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_http(
+            listener,
+            super::super::sharing::peer_router(state),
+            async move {
+                let _ = stopped.await;
+            },
+            crate::HTTP_TIMEOUTS,
+        ));
+        (address, stop, server)
+    };
+    let sessions = |address: std::net::SocketAddr| {
+        format!(
+            "http://{address}/sharing/v1/items/{}/files/{}/sessions",
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str()
+        )
+    };
+    let (old, old_stop, old_server) = Box::pin(serve((*fixture.state).clone())).await;
+    let (url, headers, body) = (
+        sessions(old),
+        fixture.headers.clone(),
+        fixture.request.clone(),
+    );
+    let starting =
+        tokio::spawn(async move { actual_resource_request(old, true, &url, headers, body).await });
+    let held = pause.reached().await;
+    // Same Store, new process: it retains nothing about the Start.
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    let (address, stop, server) = Box::pin(serve((*restarted).clone())).await;
+    let recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+    let request = recipe["session"]["request_id"].as_str().expect("request");
+    let mut receipts = Vec::new();
+    for _ in 0..2 {
+        let response = actual_resource_request(
+            address,
+            true,
+            &format!("{}/{request}/end", sessions(address)),
+            fixture.headers.clone(),
+            fixture.request.clone(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+            .await
+            .expect("End body");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "End of a never admitted Start: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        receipts.push(serde_json::from_slice::<Value>(&bytes).expect("End receipt"));
+    }
+    assert_eq!(receipts[0], receipts[1], "a replay keeps its receipt");
+    let receipt = &receipts[0];
+    assert_eq!(receipt["settled"], json!(true));
+    assert_eq!(receipt["state"], json!("settled"));
+    assert_eq!(receipt["reference"], json!(fixture.reference));
+    assert_eq!(receipt["request_id"], json!(request));
+    assert!(receipt.get("session_id").is_none());
+    held.release();
+    let late = starting.await.expect("late Start task");
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fixture.held_source_bindings().await, 0);
+    assert_eq!(fixture.active_source_sessions().await, 0);
+    assert_eq!(
+        fixture.state.source_http_starts.live_entries(),
+        0,
+        "the fenced Start owes no release and holds no registry slot"
+    );
+    let _ = stop.send(());
+    let _ = server.await;
+    let _ = old_stop.send(());
+    let _ = old_server.await;
+    drop(restarted);
+    fixture.shutdown().await;
+}
 /// The production web shape on one node: range caps through a receiver that
 /// affirms ranges, Dolby Vision relay and processed upgrades. The Source runs
 /// its growing copy owner, and Start, the receiver's confirming Status, the
@@ -5293,10 +5393,14 @@ async fn actual_source_end_after_owner_restart() {
             .expect("durable lookup")
             .is_empty());
     }
-    // A request this node never assigned still finds nothing to settle.
+    // A request nothing here names settles as never admitted, but not when the
+    // End claims a published lineage: a missing row cannot prove that ended.
     let mut unknown = recipe.clone();
     let stranger = Uuid::new_v4();
     unknown["session"]["request_id"] = json!(stranger);
+    unknown["incarnation_id"] = json!(Uuid::new_v4());
+    unknown["session_id"] = json!(Uuid::new_v4());
+    unknown["control_epoch"] = json!(1);
     let refused = Box::pin(actual_resource_request(
         address,
         true,

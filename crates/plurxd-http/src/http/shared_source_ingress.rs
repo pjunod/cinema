@@ -342,6 +342,78 @@ pub(super) async fn receiver_effective_body(
     receiver_presentation::operation_body(path, bytes, &selected)
 }
 
+fn names_no_lineage(path: &str, bytes: &[u8]) -> Result<bool, ApiError> {
+    Ok(operation_input(path, bytes)?.known.is_none())
+}
+
+fn operation_input(path: &str, bytes: &[u8]) -> Result<SourceOperationInput, ApiError> {
+    let parts: Vec<_> = path.split('/').collect();
+    let ["", "sharing", "v1", "items", item, "files", file, "sessions", request, _] =
+        parts.as_slice()
+    else {
+        return Err(invalid());
+    };
+    parse_operation_request(bytes, item, file, request)
+}
+
+/// Settle an End for a request this Source never admitted.
+///
+/// A receiver records that it dispatched a Start before the first byte leaves,
+/// so it owes an End even when that Start never arrived, or was refused before
+/// its claim by a process that has since restarted. No member holds anything
+/// for such a request, and answering "unavailable" made the receiver repeat
+/// the End forever. The Store records the request as released in the row a
+/// claim would need: from then on no Start for it can ever be admitted, which
+/// is what the receipt states. If a claim committed first, the End stays
+/// retryable and its next attempt finds that claim's route.
+pub(super) async fn end_unadmitted(
+    state: &crate::state::AppState,
+    headers: &SourceHeaders,
+    path: &str,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    let input = operation_input(path, bytes)?;
+    if input.known.is_some() {
+        return Err(unavailable());
+    }
+    let target = &input.start.reference;
+    let request = plurx_core::sharing_source_sessions::UnadmittedSourceRequest {
+        credential_hash: source_credential_hash(headers)?,
+        viewer_key: viewer_hash(headers)?,
+        request_id: input.start.request_id.to_string(),
+        request_fingerprint: fingerprint(&input.start),
+        playback_id: input.start.session.playback_id.clone(),
+        source_server_id: target.server_id,
+        catalogue_epoch: target.catalogue_epoch,
+        library_id: target.library_id.clone(),
+        item_id: target.item_id.clone(),
+        file_id: target.file_id.clone(),
+        file_revision: target.revision.clone(),
+    };
+    let binding = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        state.store.fence_unadmitted_source_request(&request),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)?;
+    tracing::info!(target: "plurx::sharing", stage = "source_unadmitted.settled", request_id = %input.start.request_id, "Source settled the End of a request it never admitted");
+    Ok(axum::Json(SourceEndReceipt {
+        reference: input.start.reference.clone(),
+        request_id: input.start.request_id,
+        incarnation_id: binding.incarnation_id(),
+        session_id: None,
+        control_epoch: None,
+        state: "settled",
+        confirmation_id: super::superseded::unadmitted_confirmation(&binding),
+        settled: true,
+    })
+    .into_response())
+}
+
 pub(super) async fn resolve_forward_route(
     state: &crate::state::AppState,
     headers: &SourceHeaders,
@@ -450,6 +522,12 @@ pub(super) async fn resolve_forward_route(
             reference: input.reference,
             request_id: input.request_id,
         })));
+    }
+    // Before the current-file check: this End is owed even when the grant has
+    // ended or the file has changed since. An End that names a published
+    // lineage contradicts the missing row, so it is never settled from absence.
+    if path.ends_with("/end") && names_no_lineage(path, bytes)? {
+        return Ok(ForwardRoute::Unadmitted);
     }
     // NULL/absent assignment never permits another candidate after dispatch.
     let (_, grant) = current_reference(state, headers, target).await?;

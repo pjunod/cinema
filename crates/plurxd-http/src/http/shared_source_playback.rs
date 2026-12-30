@@ -21,7 +21,7 @@ use forwarding::{AuthenticationHeaders, SourceHeaders};
 #[path = "shared_source_ingress.rs"]
 mod ingress;
 use ingress::{
-    apply_forward_custody, execute_forward_unassigned_cleanup, preferred_owner,
+    apply_forward_custody, end_unadmitted, execute_forward_unassigned_cleanup, preferred_owner,
     prepare_forward_start, resolve_forward_route, source_forward_locality,
     validate_retained_forward, LocatedSource, OwnerCandidate, SourceFilesystem,
 };
@@ -2637,9 +2637,20 @@ async fn own_start(
         SourceClaimOutcome::Acquired(binding) => binding,
         // A committed old claim/replay without this retained HTTP owner is an
         // unresolved restart outcome, never evidence of no physical activation.
-        SourceClaimOutcome::InFlight(_)
-        | SourceClaimOutcome::Resolved { .. }
-        | SourceClaimOutcome::Retired(_) => return Err(SourceStartFailure::Unresolved),
+        SourceClaimOutcome::InFlight(_) | SourceClaimOutcome::Resolved { .. } => {
+            return Err(SourceStartFailure::Unresolved)
+        }
+        // The request already ended under another incarnation (an End settled
+        // it before this claim, or this is a late replay). The Store wrote
+        // nothing for the planned one, so there is no row to release.
+        SourceClaimOutcome::Retired(binding) => {
+            if binding.incarnation_id() != planned_incarnation {
+                entry.retain_stage(SourceStartTaskStage::Unclaimed {
+                    planned_incarnation,
+                });
+            }
+            return Err(SourceStartFailure::Unresolved);
+        }
         // Each of these is the Store's own answer for this fresh planned
         // incarnation, and none of them wrote a binding for it. A replayed
         // answer may name another incarnation's row for the same request;

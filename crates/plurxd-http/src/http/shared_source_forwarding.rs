@@ -144,6 +144,8 @@ pub(super) enum ForwardRoute {
     Retained(Box<ForwardAuthority>),
     Fresh(Box<FreshAuthority>),
     Pending(Box<FreshAuthority>),
+    /// An End for a request no member's ledger, entry or pin names.
+    Unadmitted,
 }
 fn remote_operation_allowed(route: &ForwardRoute, operation: Operation) -> bool {
     match route {
@@ -156,7 +158,7 @@ fn remote_operation_allowed(route: &ForwardRoute, operation: Operation) -> bool 
                 )
         }
         ForwardRoute::Retained(_) => true,
-        ForwardRoute::Local => false,
+        ForwardRoute::Local | ForwardRoute::Unadmitted => false,
     }
 }
 
@@ -1508,6 +1510,12 @@ async fn route(
         })?;
         #[cfg(test)]
         eprintln!("Source forwarding route resolution succeeded");
+        if matches!(route, ForwardRoute::Unadmitted) {
+            // No owner exists to forward to. Settling here needs none: the
+            // Store decides this End against any claim still on its way.
+            trace.at("ingress.unadmitted_end");
+            return super::end_unadmitted(&state, &headers, &path, &bytes, deadline).await;
+        }
         if matches!(route, ForwardRoute::Local) {
             trace.at("ingress.local_retarget");
             // Every local attempt, including a retarget, carries the one
@@ -1562,6 +1570,7 @@ async fn route(
                 ForwardRoute::Pending(_) => "pending",
                 ForwardRoute::Retained(_) => "retained",
                 ForwardRoute::Local => "local",
+                ForwardRoute::Unadmitted => "unadmitted",
             }
         );
         let fresh_choice = matches!(&route, ForwardRoute::Fresh(_));
@@ -1669,7 +1678,7 @@ async fn route(
                 state.source_http_starts.forwarding.unpin_assigned(&fresh);
                 assigned
             }
-            ForwardRoute::Local => return Err(unavailable()),
+            ForwardRoute::Local | ForwardRoute::Unadmitted => return Err(unavailable()),
         };
         trace.request_id = Some(authority.request_id);
         trace.at("ingress.assignment");
