@@ -983,14 +983,14 @@ pub fn split_copy_eligible(req: &SessionRequest, file: &plurx_core::domain::Medi
         }
         Some(_) => false,
     };
-    // A fresh split resolves each track independently. Its AAC fallback
-    // cannot carry a qualified lossless bed or object render. Keep the
-    // muxed delivery the client negotiated, without changing issued URLs.
+    // Fresh split soundtracks can copy a proven source or encode AAC.
+    // Keep any other negotiated encode in the muxed presentation. Issued
+    // playlists must still reopen with their original layout.
     let needs_muxed_audio = matches!(req.vod_copy_layout, Some(VodCopyLayout::PendingV1))
         && req
             .audio_delivery
             .as_ref()
-            .is_some_and(|audio| audio.transcodes() && !audio.is_lossy_encode());
+            .is_some_and(|audio| audio.transcodes() && audio.codec() != Some("aac"));
     eligible_count
         && !needs_muxed_audio
         && req.split_audio
