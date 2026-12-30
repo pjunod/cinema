@@ -124,5 +124,5 @@ does not prove every picture. Metadata identity rests on shot cuts, and no
 recovery is built.
 
 A served window is refused at its start when the base layer restarts there
-and the enhancement layer does not (exit 4, before either decoder). A
+and the enhancement layer does not (exit 4, before either decoder receives a packet). A
 window that contains the lost base picture still fails as a decode error.

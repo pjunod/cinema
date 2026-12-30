@@ -47,24 +47,36 @@ def test_title_pass_refusals(helper):
             assert got == (status, reason + "\n", b""), (name, threads, got)
 
 
+def served_window(helper, source, work):
+    return subprocess.run(
+        [helper, str(HERE / source), ".", "0", "64", "64", "64", "64", "64", "0",
+         "bt2020-pq-master-clip", "out.nut", "0/1", "1/2", "512"], cwd=work, capture_output=True)
+
+
 def test_served_window_refuses_a_displaced_layer(helper):
     with tempfile.TemporaryDirectory() as work:
-        p = subprocess.run(
-            [helper, str(HERE / "refit-late-el.mkv"), ".", "0", "64", "64", "64", "64", "64", "0",
-             "bt2020-pq-master-clip", "out.nut", "0/1", "1/2", "512"], cwd=work, capture_output=True)
+        p = served_window(helper, "refit-late-el.mkv", work)
         assert (p.returncode, p.stderr.decode()) == (
             4, "Segment refused: enhancement layer does not restart with the base layer\n"), p
         assert b"window_complete" not in p.stdout, p.stdout
         assert (Path(work) / "out.nut").read_bytes() == b""
 
 
+def test_served_window_accepts_paired_layers(helper):
+    with tempfile.TemporaryDirectory() as work:
+        p = served_window(helper, "refit-paired.mkv", work)
+        # Without a Vulkan device the window ends there, past the pairing check.
+        assert p.returncode != 4 and b"Segment refused" not in p.stderr, p
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--helper", required=True)
-    helper = parser.parse_args().helper
+    helper = str(Path(parser.parse_args().helper).resolve())
     test_title_pass_refusals(helper)
     test_served_window_refuses_a_displaced_layer(helper)
-    print(f"refit pairing exit controls: {len(CASES) + 1} cases pass")
+    test_served_window_accepts_paired_layers(helper)
+    print(f"refit pairing exit controls: {len(CASES) + 2} cases pass")
 
 
 if __name__ == "__main__":

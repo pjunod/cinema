@@ -132,8 +132,9 @@ pub(crate) fn fel_reconstruction_identity() -> String {
 /// bump. Re-pinned without a bump for the EL pairing exit status (4): the
 /// same bytes render and the same windows refuse, only with that status.
 /// Re-pinned again without a bump when a window whose enhancement layer does
-/// not restart with its base layer took that status: the enhancement decoder
-/// already refused every such window.
+/// not restart with its base layer took that status: the enhancement decoder,
+/// or the key-frame check behind it, already refused every such window. The
+/// title pass pairs as before, so [`REFIT_MODE_VERSION`] stays too.
 /// Decoder evidence moved format selection into `dv_trace.h`. It still
 /// prefers VA-API, then planar ten-bit software, then refusal. The counters
 /// leave reconstruction and metadata acceptance unchanged.
