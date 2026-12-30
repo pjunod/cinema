@@ -8,6 +8,10 @@ const REPAIR_POLL_MS: i64 = 30_000;
 /// While no repair can be asked for: a holder may still come back.
 const HOLDER_POLL_MS: i64 = 5 * 60_000;
 
+/// While this node itself cannot take a copy, such as on a full disk. Long
+/// enough that repeated downloads of the same copy stay small.
+const OWN_FAILURE_POLL_MS: i64 = 15 * 60_000;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AfterRepair {
     /// Something can still supply the copy, so no attempt is spent.
@@ -63,6 +67,19 @@ pub(super) fn after_repair(
         _ => AfterRepair::Charge {
             code: "artifact_unavailable",
         },
+    }
+}
+
+/// This node could not take a copy that may well exist. Five charged attempts
+/// pass in under two minutes, less than a full disk takes to clear.
+pub(super) fn after_own_failure(queued_ms: i64, now_ms: i64) -> AfterRepair {
+    if now_ms.saturating_sub(queued_ms) >= FRAGMENT_DELIVERY_HOLD_MS {
+        return AfterRepair::Charge {
+            code: "artifact_delivery_failed",
+        };
+    }
+    AfterRepair::Wait {
+        until_ms: now_ms.saturating_add(OWN_FAILURE_POLL_MS),
     }
 }
 
@@ -149,6 +166,22 @@ mod tests {
             ),
             AfterRepair::Charge {
                 code: "artifact_unavailable"
+            }
+        );
+    }
+
+    #[test]
+    fn a_receiver_that_cannot_store_a_copy_waits_but_not_for_ever() {
+        assert_eq!(
+            after_own_failure(1_000, 2_000),
+            AfterRepair::Wait {
+                until_ms: 2_000 + OWN_FAILURE_POLL_MS
+            }
+        );
+        assert_eq!(
+            after_own_failure(1_000, 1_000 + FRAGMENT_DELIVERY_HOLD_MS),
+            AfterRepair::Charge {
+                code: "artifact_delivery_failed"
             }
         );
     }

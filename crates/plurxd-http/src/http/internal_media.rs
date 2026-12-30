@@ -254,7 +254,7 @@ pub(crate) async fn fragment_index(
     let root = crate::fragment_index_cluster::cache_root(&state.runtime_cache_dir);
     // A copy being evicted is busy, not corrupt: the corrupt arm below would
     // delete good bytes and this node's holder row.
-    let _pin = crate::fragment_index_cluster::cache_path(&root, &cache_key)
+    let pin = crate::fragment_index_cluster::cache_path(&root, &cache_key)
         .map(|path| crate::playback_cache::pin(&path))
         .transpose()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -302,6 +302,8 @@ pub(crate) async fn fragment_index(
         }
         Err(error) => {
             tracing::warn!(cache_key, %error, "refusing a corrupt fragment-index blob");
+            // Removal refuses a pinned file, this request's own pin included.
+            drop(pin);
             crate::fragment_index_cluster::remove_local_blob(&root, &cache_key).await;
             // Best-effort: the corrupt object was removed and cannot be
             // served; catalogue reconciliation retries stale-row cleanup.
