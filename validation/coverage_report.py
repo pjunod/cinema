@@ -10,12 +10,21 @@ import subprocess
 import sys
 
 from validation import python_unit_receipts as receipts
+from validation import workspace_rust_partitions as partitions
 
 
-WORKSPACE_CORPUS = [
-    "default-workspace", "ignored-cgnat-sharing", "augmented-core",
-    "augmented-remaining-integrations", "vodencode-restart-check",
-]
+# One job cannot measure the whole workspace corpus inside the runners' three-hour
+# limit, so each part is its own job. The default suite splits exactly like the
+# uninstrumented one; the parts below carry the rest of the corpus.
+AUGMENTED_PART = "augmented"
+SHARING_PART = "store"
+RESTART_PART = partitions.MEDIA_CORE_PARTITION
+PART_CORPUS = {
+    AUGMENTED_PART: ["augmented-core", "augmented-remaining-integrations"],
+    **{name: [f"default-workspace-{name}"] for name in partitions.PARTITIONS},
+}
+PART_CORPUS[SHARING_PART].append("ignored-cgnat-sharing")
+PART_CORPUS[RESTART_PART].append("vodencode-restart-check")
 COMPLETE_CORPUS = [
     "default-workspace", "ignored-cgnat-sharing", "augmented-core",
     "augmented-full-integrations", "vodencode-restart-check",
@@ -105,15 +114,25 @@ def merge(parts, output, store_aggregate, repository, head, run, attempt):
     receipts.require(store["kind"] == "store-shard-aggregate" and store["result"] == "success"
                      and store["tested_sha"] == head and store["tested_tree"] == head_tree
                      and 2 <= count <= 16, "Store aggregate does not match this qualification")
-    expected = {"workspace", "lineage", "daemon", *(f"store-{index}" for index in range(count))}
+    workspace = {f"workspace-{name}": name for name in PART_CORPUS}
+    expected = {*workspace, "lineage", "daemon", *(f"store-{index}" for index in range(count))}
     actual = {entry.name.removeprefix("rust-coverage-") for entry in parts.iterdir()
               if entry.is_dir() and entry.name.startswith("rust-coverage-")}
     receipts.require(actual == expected, f"Missing or unexpected coverage jobs: {sorted(actual ^ expected)}")
-    workspace = parts / "rust-coverage-workspace"
-    source = receipts.bounded_json((workspace / "receipt.json").read_bytes())
-    receipts.require(source["status"] == "passed" and source["source_commit"] == head
-                     and source["corpus"] == WORKSPACE_CORPUS,
-                     "Workspace coverage receipt does not match the qualification")
+    sources = {part: receipts.bounded_json((parts / f"rust-coverage-{part}" / "receipt.json").read_bytes())
+               for part in workspace}
+    source = sources[f"workspace-{AUGMENTED_PART}"]
+    for part, name in workspace.items():
+        measured = sources[part]
+        receipts.require(measured["status"] == "passed" and measured["source_commit"] == head
+                         and measured["part"] == name and measured["corpus"] == PART_CORPUS[name]
+                         and all(measured[field] == source[field] for field in ("source_sha256", "source_epoch")),
+                         f"Workspace coverage receipt does not match the qualification: {name}")
+    try:
+        partitions.verify_receipts([sources[f"workspace-{name}"]["default_outcomes"]
+                                    for name in partitions.PARTITIONS])
+    except (KeyError, TypeError, RuntimeError) as error:
+        raise receipts.ReceiptError(f"Default suite parts are incomplete: {error}") from error
     files = {}
     inputs = []
     allowed_files = set(tracked) - {""}
@@ -127,8 +146,8 @@ def merge(parts, output, store_aggregate, repository, head, run, attempt):
             "part": part, "source_commit": head, "run": run, "attempt": fragment_attempt,
             "sha256": digest,
         } and fragment_attempt <= attempt, f"Wrong profile or qualification identity for {part}")
-        if part == "workspace":
-            receipts.require(source["profile_sha256"] == digest, "Workspace coverage profile changed")
+        if part in workspace:
+            receipts.require(sources[part]["profile_sha256"] == digest, "Workspace coverage profile changed")
         roots = ("/src",) if part.startswith("store-") else (str(repository), "/workspace/noirr/plurx")
         read_profile(profile, allowed_files, roots, files)
         inputs.append(fragment_receipt)

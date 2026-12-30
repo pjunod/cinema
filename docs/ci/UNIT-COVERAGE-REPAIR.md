@@ -209,7 +209,17 @@ network namespace are required. The command preserves source archives, full
 logs, exact Cargo artifact manifests and coverage receipts outside compiler
 cache directories; cleanup targets only its labelled container and network.
 
-The fixed corpus preflights sharing admission and Store-result auditing, then
+One job cannot run this corpus inside the three hours the runners allow a job:
+run 22930's was killed there. The qualification therefore runs it as the six
+`--part` jobs in `validation/coverage_report.py`'s `PART_CORPUS`. Five split the
+default suite exactly like the uninstrumented official partitions; `store` also
+runs the sharing tests and `daemon-2` the VOD restart check. `augmented` runs the
+replicated feature graph and always the full core suite, because the affected
+subset is sound only beside a default pass in the same job. The report refuses
+unless all six receipts name one source archive and the default parts together
+ran every compiled target and daemon case exactly once.
+
+The standalone fixed corpus preflights sharing admission and Store-result auditing, then
 runs the existing ignored sharing tests before the long full default workspace
 suite and replicated feature graph. Both complete artifact
 manifests remain in the report denominator. The augmented core replay uses the

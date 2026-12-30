@@ -431,6 +431,118 @@ class CollectorGuards(unittest.TestCase):
         self.assertEqual(receipt['generated_fixture_files'], final['generated_fixture_files'])
         self.assertEqual(receipt['files_verified'], 1)
 
+    def collect_part(self, part):
+        collector = object.__new__(campaign.Campaign)
+        collector.root = self.root
+        collector.output = self.directory / ('part-' + part)
+        collector.output.mkdir()
+        collector.args = argparse.Namespace(source_archive=self.archive, source_sha256=self.sha,
+            source_commit=self.commit, source_epoch=0, native=False, qualification=True, part=part)
+        collector.tools, collector.llvm = {}, self.directory / 'synthetic-tools'
+        phases, exports = [], []
+
+        def run(name, command, **_kwargs):
+            phases.append(name)
+            if name == 'export':
+                exports.extend(map(str, command))
+                report = collector.output / 'report'
+                report.mkdir()
+                (report / 'coverage.json').write_text(json.dumps({'data': [{'totals': {'lines': {
+                    'count': 10, 'covered': 9, 'percent': 90}}}]}))
+                (report / 'coverage.lcov').write_text('synthetic')
+            return 0
+        with patch.object(collector, 'bootstrap'), \
+             patch.object(collector, 'build', return_value=({}, {})), \
+             patch.object(collector, 'verify_normal_bins'), \
+             patch.object(collector, 'sharing', side_effect=lambda *_: phases.append('sharing')), \
+             patch.object(collector, 'default_part', side_effect=lambda: phases.append('default') or {'partition': part}), \
+             patch.object(collector, 'augmented', side_effect=lambda: phases.append('augmented') or (None, 'full')), \
+             patch.object(collector, 'escrow_runtime_outputs'), \
+             patch.object(collector, 'run', side_effect=run):
+            collector.collect()
+        manifests = [exports[index + 1] for index, item in enumerate(exports) if item == '--objects']
+        return phases, manifests, json.loads((collector.output / 'receipt.json').read_text())
+
+    def test_the_parts_together_run_every_phase_exactly_once(self):
+        ran = []
+        for part, corpus in campaign.PART_CORPUS.items():
+            with self.subTest(part=part):
+                phases, manifests, receipt = self.collect_part(part)
+                self.assertEqual(phases.pop(), 'export')
+                ran += [(part, name) for name in phases]
+                self.assertEqual((receipt['part'], receipt['corpus']), (part, corpus))
+                augmented = part == campaign.AUGMENTED_PART
+                self.assertEqual(len(manifests), 2 if augmented else 1)
+                self.assertEqual(receipt['default_outcomes'], None if augmented else {'partition': part})
+        defaults = campaign.default_partition.official.PARTITIONS
+        self.assertCountEqual(ran, [('augmented', 'augmented'), ('store', 'sharing'),
+                                    ('daemon-2', 'qualification-vod-restart'),
+                                    *((name, 'default') for name in defaults)])
+
+    def test_part_requires_a_qualification_campaign(self):
+        argv = ['--source-archive', 'a', '--source-sha256', self.sha, '--source-commit', self.commit,
+                '--source-epoch', '0', '--output', 'o', '--part', 'core']
+        with patch('sys.stderr', io.StringIO()), self.assertRaises(SystemExit):
+            campaign.main(argv)
+
+    def test_a_default_part_runs_cargo_with_the_partition_runner_and_proves_completion(self):
+        partition = campaign.default_partition
+        self.addCleanup(partition.use, partition.official.OUTPUT)
+        package = self.root / 'crate'
+        harnesses = {name: self.directory / f'{name}-{"0" * 16}' for name in ('plurxd_http', 'plurx_core')}
+        collector = object.__new__(campaign.Campaign)
+        collector.output = self.directory / 'default'
+        collector.output.mkdir()
+        collector.env = {'KEPT': '1'}
+        collector.args = argparse.Namespace(qualification=True, part='core')
+        (collector.output / 'metadata.json').write_text(json.dumps(
+            {'packages': [{'id': 'p', 'manifest_path': str(package / 'Cargo.toml')}]}))
+        (collector.output / 'artifacts.jsonl').write_text(''.join(json.dumps(
+            {'reason': 'compiler-artifact', 'package_id': 'p', 'profile': {'test': True},
+             'executable': str(path), 'target': {'src_path': str(package / 'src/lib.rs')}}) + '\n'
+            for path in harnesses.values()))
+
+        def run(marker):
+            def cargo(name, command, *, env, check):
+                self.assertEqual((name, check, env['KEPT']), ('default-tests-core', False, '1'))
+                self.assertEqual(command, collector.default_command())
+                runner = env[partition.official.workspace.RUNNER_VARIABLE]
+                self.assertIn('default_partition.py', runner)
+                self.assertIn(str(collector.output / 'default-part'), runner)
+                if marker:
+                    (collector.output / 'default-part/passed-0').write_text(marker)
+                return 0
+            return cargo
+        with patch.object(collector, 'run', side_effect=run(None)), \
+             self.assertRaisesRegex(ValueError, 'did not run the complete default part core'):
+            collector.default_part()
+        for path in (collector.output / 'default-part').iterdir():
+            path.unlink()
+        (collector.output / 'default-part').rmdir()
+        with patch.object(collector, 'run', side_effect=run('plurx_core@src/lib.rs')):
+            receipt = collector.default_part()
+        self.assertEqual(receipt, {'partition': 'core', 'passed': ['plurx_core@src/lib.rs'],
+                                   'inventory': ['plurx_core@src/lib.rs', 'plurxd_http@src/lib.rs']})
+
+    def test_the_runner_executes_only_its_part_from_any_directory(self):
+        output, member = self.directory / 'default-part', self.directory / 'member'
+        output.mkdir()
+        member.mkdir()
+        targets = {}
+        for name, status in (('plurx_core', 0), ('store_contract', 1)):
+            harness = (self.directory / f'{name}-{"0" * 16}').resolve()
+            harness.write_text(f'#!/bin/sh\ntouch "$PWD/ran-{name}"\nexit {status}\n')
+            harness.chmod(0o755)
+            source = 'src/lib.rs' if name == 'plurx_core' else 'tests/store_contract.rs'
+            targets[str(harness)] = name + '@' + source
+        (output / 'plan.json').write_text(json.dumps({'partition': 'core', 'targets': targets}))
+        for harness in targets:
+            subprocess.run([sys.executable, campaign.HERE / 'default_partition.py', output, harness],
+                           cwd=member, env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, check=True)
+        # The other part's harness would have failed; it never ran.
+        self.assertEqual([path.name for path in member.iterdir()], ['ran-plurx_core'])
+        self.assertEqual([path.read_text() for path in output.glob('passed-*')], ['plurx_core@src/lib.rs'])
+
     def test_no_native_threshold_or_driver_corpus(self):
         self.assertEqual(len(campaign.NATIVE), 12)
         self.assertEqual(len(campaign.AUGMENTED), 9)
