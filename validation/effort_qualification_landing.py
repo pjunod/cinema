@@ -46,7 +46,8 @@ from validation import source_gate_landing as surfaces
 
 WORKFLOW = "ci.yml"
 GATE_JOB = "Main promotion gate"
-COVERAGE_JOB = "Rust workspace coverage evidence"
+# One job whatever the number of measuring parts, and it needs them all.
+COVERAGE_JOB = "Rust coverage report"
 RECEIPT_MEMBER = "qualification-receipt.json"
 CREATOR_TASK = "pr_gate"
 

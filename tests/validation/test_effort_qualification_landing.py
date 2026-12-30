@@ -248,10 +248,16 @@ class VerifyCase(unittest.TestCase):
         self.p.inputs["workspace_rust_evidence"] = "{}"
         self.assertEqual(self.p.verify()["run"], 32)
         del self.p.inputs["workspace_rust_evidence"]
-        self.p.jobs.append(dict(verdict, name="Rust workspace coverage evidence", attempt=1, id=191))
+        self.p.jobs.append(dict(verdict, name=gate.COVERAGE_JOB, attempt=1, id=191))
         self.assertEqual(self.p.verify()["run"], 32)
         self.p.jobs[-1]["status"] = "skipped"
         self.refused("Missing or ambiguous required source-gate surface: Rust unit verdict")
+
+    def test_the_coverage_job_is_one_that_ci_runs_for_a_measured_promotion(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".forgejo/workflows/ci.yml").read_text()
+        job = workflow.split(f"    name: {gate.COVERAGE_JOB}\n")
+        self.assertEqual(len(job), 2)
+        self.assertIn("measure_coverage == 'true'", job[1].split("    steps:", 1)[0])
 
     def test_a_promotion_run_on_the_retired_rust_partitions_still_qualifies(self):
         # A head from before 2026-12-26 ran Rust as five matrix legs; its gate
