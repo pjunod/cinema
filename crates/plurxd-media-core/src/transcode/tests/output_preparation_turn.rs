@@ -265,9 +265,10 @@ async fn pictures_beside_the_lane_leave_for_an_output_at_its_turn() {
             claimed = &mut claiming => claimed,
             () = asked => {
                 drop(pictures);
-                claiming.await
+                (&mut claiming).await
             }
         };
+        drop(claiming);
         match claimed {
             Some(PreparationClaim::Copy(_, active, _turn)) if !encoded => active.finish().await,
             Some(PreparationClaim::Encoded(_, active, _turn)) if encoded => active.finish().await,
