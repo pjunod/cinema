@@ -298,10 +298,15 @@ mod tests {
         });
         rows.reverse();
         let archive = query(rows.clone());
-        let events = archive["sessions"][&label]["events"].as_array().unwrap();
+        let events = archive["sessions"][&label]["events"]
+            .as_array()
+            .expect("diagnostic fixture");
         assert_eq!(archive["coverage"], "overflow");
         assert_eq!(events.len(), EVENT_LIMIT);
-        assert_eq!(events.last().unwrap()["facts"]["terminal_cause"], "unknown");
+        assert_eq!(
+            events.last().expect("diagnostic fixture")["facts"]["terminal_cause"],
+            "unknown"
+        );
         assert!(!archive.to_string().contains("CANARY"));
         for (n, row) in events.iter().enumerate() {
             assert_eq!(row["sequence"], n.to_string());

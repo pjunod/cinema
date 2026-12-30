@@ -692,7 +692,9 @@ async fn admin_history_recovers_two_tv_retries_ten_hours_later() {
             .filter(|e| e.session_id.as_ref() == Some(label))
         {
             let mut row = row.clone();
-            let mut event: Value = serde_json::from_str(row.extra.as_ref().unwrap()).unwrap();
+            let mut event: Value =
+                serde_json::from_str(row.extra.as_ref().expect("diagnostic fixture"))
+                    .expect("diagnostic fixture");
             let offset = match event["facts"]["status"].as_u64() {
                 Some(503) => 0,
                 Some(410) => 2000,
@@ -700,7 +702,7 @@ async fn admin_history_recovers_two_tv_retries_ten_hours_later() {
             };
             row.at_unix_ms = when + offset;
             event["utc"] = chrono::DateTime::from_timestamp_millis(row.at_unix_ms)
-                .unwrap()
+                .expect("diagnostic fixture")
                 .format("%Y-%m-%dT%H:%M:%SZ")
                 .to_string()
                 .into();
@@ -739,14 +741,20 @@ async fn admin_history_recovers_two_tv_retries_ten_hours_later() {
     )
     .await;
     assert_eq!(value["coverage"], "partial");
-    assert_eq!(value["sessions"].as_object().unwrap().len(), 2);
+    assert_eq!(
+        value["sessions"]
+            .as_object()
+            .expect("diagnostic fixture")
+            .len(),
+        2
+    );
     for (label, code) in labels
         .iter()
         .zip(["media_owner_transition", "response_state_changed"])
     {
         let group = &value["sessions"][label];
         assert_eq!(group["device"], "Apple TV");
-        let rows = group["events"].as_array().unwrap();
+        let rows = group["events"].as_array().expect("diagnostic fixture");
         assert!(rows.iter().any(|r| r["facts"]["code"] == code));
         assert_eq!(
             rows.iter()
@@ -783,7 +791,13 @@ async fn admin_history_recovers_two_tv_retries_ten_hours_later() {
             .expect("read safe group"),
     )
     .await;
-    assert_eq!(isolated["sessions"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        isolated["sessions"]
+            .as_object()
+            .expect("diagnostic fixture")
+            .len(),
+        1
+    );
     assert!(isolated["sessions"].get(&labels[0]).is_none());
     store
         .put_setting("telemetry.retain_days", "0")
