@@ -467,13 +467,45 @@ pub(super) type StreamedResponseCompletion = (
 
 pub(super) const LOCAL_MEDIA_BODY_CHANNEL_CAPACITY: usize = 1;
 
-// One 128 KiB storage backing already supplies 32 ready proof frames. Stop
-// gathering at this retained-backing cap, even for a short read. This avoids
-// starting another storage operation while downstream delay could pollute
-// its elapsed-time sample. ReaderStream's reservation and tokio's blocking
-// buffer still keep retained payload comfortably below the 1 MiB ceiling.
+// A local reader can have a spare reservation and a blocking read in
+// addition to the accepted batch. The counted copy reader instead owns one
+// fixed allocation. Bytes::from_owner keeps the exact charge through all
+// transport aliases and the native cell waits for its return before refill.
 const LOCAL_MEDIA_BATCH_READS: usize = 1;
 const _: () = assert!((LOCAL_MEDIA_BATCH_READS + 2) * MEDIA_BODY_READ_BUFFER <= 1024 * 1024);
+const _: () = assert!(LOCAL_MEDIA_BATCH_READS == 1);
+
+#[derive(Clone, Copy)]
+pub(super) enum StorageRead {
+    Ordinary,
+    #[cfg(any(target_os = "linux", test))]
+    RollingCopy,
+}
+
+impl StorageRead {
+    pub(super) fn for_segment(file: &crate::vodserve::ReadyFile) -> Self {
+        #[cfg(target_os = "linux")]
+        if let crate::vodserve::ReadyFile::Copy {
+            file: plurx_core::adaptive_resources::runtime::copy_vod::CopyFile::Segment(_),
+            ..
+        } = file
+        {
+            return Self::RollingCopy;
+        }
+        let _ = file;
+        Self::Ordinary
+    }
+
+    pub(super) const fn capacity(self) -> usize {
+        match self {
+            Self::Ordinary => MEDIA_BODY_READ_BUFFER,
+            // Each refill is a journal operation sharing the writer's I/O
+            // slot. Amortize it within the single counted 1 MiB backing.
+            #[cfg(any(target_os = "linux", test))]
+            Self::RollingCopy => 1024 * 1024,
+        }
+    }
+}
 
 struct ResidentRead {
     bytes: Bytes,
@@ -530,7 +562,7 @@ pub(super) enum LocalDeliveryEvent {
 /// storage reads, not an acknowledgement: the body records each small frame
 /// independently, and this owner reconciles that ordered prefix on every exit.
 pub(super) async fn pump_local_media<S, D, C>(
-    mut reader: S,
+    (mut reader, storage): (S, StorageRead),
     sender: tokio::sync::mpsc::Sender<ResidentBatch>,
     terminal: StreamedBodyTerminal,
     body_deadline: tokio::time::Instant,
@@ -564,7 +596,7 @@ pub(super) async fn pump_local_media<S, D, C>(
                         // Production readers reserve exactly this capacity.
                         // Reject an oversized read rather than silently
                         // weakening the retained-data bound for another caller.
-                        if bytes.len() > MEDIA_BODY_READ_BUFFER {
+                        if bytes.len() > storage.capacity() {
                             source_end =
                                 Some(Some(std::io::Error::other("oversized media storage read")));
                             return Poll::Ready(());
@@ -1062,6 +1094,23 @@ mod batching_tests {
     where
         S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Unpin + Send + 'static,
     {
+        fixture_with_storage(reader, advertised, lifetime, StorageRead::Ordinary)
+    }
+
+    fn fixture_with_storage<S>(
+        reader: S,
+        advertised: u64,
+        lifetime: Duration,
+        storage: StorageRead,
+    ) -> (
+        Body,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::Mutex<Receipt>>,
+        Arc<AtomicUsize>,
+    )
+    where
+        S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Unpin + Send + 'static,
+    {
         let (sender, receiver) = tokio::sync::mpsc::channel(LOCAL_MEDIA_BODY_CHANNEL_CAPACITY);
         let terminal = StreamedBodyTerminal::new();
         let deadline = tokio::time::Instant::now() + lifetime;
@@ -1070,7 +1119,7 @@ mod batching_tests {
         let notes = Arc::clone(&receipt);
         let completions = Arc::clone(&completed);
         let pump = tokio::spawn(pump_local_media(
-            reader,
+            (reader, storage),
             sender,
             terminal.clone(),
             deadline,
@@ -1108,6 +1157,53 @@ mod batching_tests {
             std::io::Cursor::new(vec![7; bytes]),
             MEDIA_BODY_READ_BUFFER,
         )
+    }
+
+    #[tokio::test]
+    async fn rolling_copy_proves_four_kib_but_times_the_whole_charged_read_once() {
+        let window = StorageRead::RollingCopy.capacity();
+        assert_eq!(window, 1024 * 1024);
+        let backing: Arc<[u8]> = vec![1; window].into();
+        let owner = Arc::downgrade(&backing);
+        let reader = Box::pin(futures_util::stream::once(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(Bytes::from_owner(backing))
+        }));
+        let (mut body, pump, receipt, completed) = fixture_with_storage(
+            reader,
+            window as u64,
+            Duration::from_secs(300),
+            StorageRead::RollingCopy,
+        );
+        let mut held = None;
+        for _ in 0..3 {
+            let frame = body
+                .frame()
+                .await
+                .expect("prefix")
+                .expect("data")
+                .into_data()
+                .expect("frame");
+            assert_eq!(frame.len(), 4096);
+            held = Some(frame);
+        }
+        drop(body);
+        pump.await.expect("pump task");
+        let notes = receipt.lock().expect("receipt lock");
+        assert_eq!(notes.accepted, vec![4096; 3]);
+        assert_eq!(notes.reads.len(), 1);
+        assert_eq!(notes.reads[0].0, 1024 * 1024);
+        assert!(notes.reads[0].1 >= Duration::from_millis(300));
+        assert!(
+            owner.upgrade().is_some(),
+            "the accepted slice retains the lease"
+        );
+        drop(held);
+        assert!(
+            owner.upgrade().is_none(),
+            "the unaccepted suffix was released"
+        );
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1356,7 +1452,7 @@ mod batching_tests {
             let completed = Arc::new(AtomicUsize::new(0));
             let completions = Arc::clone(&completed);
             let pump = pump_local_media(
-                cursor(128 * 1024),
+                (cursor(128 * 1024), StorageRead::Ordinary),
                 sender,
                 terminal.clone(),
                 deadline,
