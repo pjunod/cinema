@@ -5,7 +5,7 @@ function pending(){let resolve,reject;const promise=new Promise((a,b)=>{resolve=
 function harness(){
   const saved=[],connected=[],timers=[],identity={instance:"instance",origin:"https://cinema.test",user:"1",token:"one",generation:1};
   const context=vm.createContext({TextEncoder,URL,URLSearchParams,performance:{now:()=>100},setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout:()=>{},document:{visibilityState:"visible",hasFocus:()=>true},CinemaRemote:{invalidate:()=>{}},cinemaRemoteIdentity:()=>identity,cinemaRemoteSecret:value=>/^[A-Za-z0-9_-]{43}$/.test(value),cinemaRemoteLoad:()=>({grants:[]}),cinemaRemoteSave:(who,value)=>saved.push(value),cinemaRemoteConnectSelected:async(device,grant)=>connected.push({device,grant}),cinemaRemoteUiChanged:()=>{}});
-  vm.runInContext(fs.readFileSync(path.join(web,"core/remote-guard.js"),"utf8"),context);vm.runInContext(fs.readFileSync(path.join(web,"pages/remote-pairing.js"),"utf8"),context);
+  vm.runInContext(fs.readFileSync(path.join(web,"core/remote-guard.js"),"utf8"),context);for(const page of ["pages/qr-code.js","pages/remote-pairing.js"])vm.runInContext(fs.readFileSync(path.join(web,page),"utf8"),context);
   return {context,saved,connected,timers,identity,run:code=>vm.runInContext(code,context)};
 }
 test("pairing links bind current server and exact target without selecting an API origin",()=>{
@@ -23,7 +23,7 @@ test("approved pairing saves grant once and connects without acquiring control",
   const h=harness();h.context.device={receiver_id:wire.grant_id,name:"TV",target:wire.target};h.context.client={identity:h.identity,current:()=>true,retire:()=>{},request:async()=>({status:"approved",grant_id:wire.grant_id,receiver_id:wire.grant_id,grant_secret:"A".repeat(43)})};h.run("CINEMA_PAIR_FLOW=new CinemaRemotePairFlow(device,{client,changed:()=>{}});CINEMA_PAIR_FLOW.pending={pending_id:device.receiver_id,secret:'A'.repeat(43)}");await h.run("CINEMA_PAIR_FLOW.result()");assert.equal(h.saved.length,1);assert.equal(h.connected.length,1);assert.equal(h.connected[0].grant.grant_secret,"A".repeat(43));
 });
 test("QR canvas bounds modules and retains four module quiet zone without HTML parsing",()=>{
-  const h=harness(),rectangles=[],canvas={getContext:()=>({set fillStyle(value){},fillRect:(...args)=>rectangles.push(args)})};h.context.canvas=canvas;h.context.rows=Array.from({length:21},()=>"1".repeat(21));assert.equal(h.run("cinemaRemoteQr(canvas,rows)"),true);assert.deepEqual(rectangles[1],[44,44,11,11]);h.context.rows=["<svg>"];assert.equal(h.run("cinemaRemoteQr(canvas,rows)"),false);h.context.rows=Array.from({length:178},()=>"0".repeat(178));assert.equal(h.run("cinemaRemoteQr(canvas,rows)"),false);
+  const h=harness(),rectangles=[],canvas={getContext:()=>new Proxy({},{get:(_,key)=>key==="fillRect"?(...args)=>rectangles.push(args):()=>{},set:()=>true})};h.context.canvas=canvas;h.context.rows=Array.from({length:21},()=>"1".repeat(21));assert.equal(h.run("cinemaRemoteQr(canvas,rows)"),true);assert.deepEqual(rectangles[1],[44,44,11,11]);h.context.rows=["<svg>"];assert.equal(h.run("cinemaRemoteQr(canvas,rows)"),false);h.context.rows=Array.from({length:178},()=>"0".repeat(178));assert.equal(h.run("cinemaRemoteQr(canvas,rows)"),false);
 });
 test("non-admin Remotes & devices (and the old Developer route) render only local cards before privileged settings or readiness reads",async()=>{
   for(const [hash,tab] of [["#/settings/remotes","remotes"],["#/settings/developer","developer"]]){

@@ -171,12 +171,11 @@ pids.max=74781                # --pids-limit ignored
 SwapTotal: 8388604 kB         # and the host has 8 GiB of swap
 ```
 
-media1 is a production voter (`validation/runner-fleet.toml`), and a
-swapping, CPU-unbounded build on a voter is the shape behind the 2026-11-01
-leader losses ([PLAYBACK-QUORUM-GAPS-RCA.md](../cluster/PLAYBACK-QUORUM-GAPS-RCA.md)).
-The verification step refuses that container, as it should, so routing the
-gate there would only turn every run that lands on media1 red. No existing
-label selects lab5's high-CPU runners without also selecting media1.
+media1 was a production voter at the time of this measurement. Its replacement,
+media2, now holds the vote (`validation/runner-fleet.toml`). A swapping,
+CPU-unbounded build on a voter caused the 2026-11-01 leader losses
+([PLAYBACK-QUORUM-GAPS-RCA.md](../cluster/PLAYBACK-QUORUM-GAPS-RCA.md)).
+The verification step rejects that container regardless of the host's role.
 
 The gate therefore stays on a bounded nonvoter box (since the heavy label
 class landed, a one-job CI Fleet VM of `ci-fleet-plurx-heavy-v1`) and gains

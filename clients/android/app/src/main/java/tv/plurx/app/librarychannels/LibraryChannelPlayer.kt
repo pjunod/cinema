@@ -49,6 +49,14 @@ import java.util.UUID
 internal fun scheduledChannels(count: Int): String =
     "$count scheduled ${if (count == 1) "channel" else "channels"} · guide times come from the server"
 
+/**
+ * What has gone wrong or moved, apart from the words in [LibraryChannelPlayerState.message].
+ * The other layouts print the message; Encore says its own words from this.
+ */
+data class ChannelProblem(val kind: Kind, val channel: LibraryChannel? = null) {
+    enum class Kind { JoinFailed, FavoriteNotSaved, EndedEarly, MovedOnWhilePaused }
+}
+
 data class LibraryChannelPlayerState(
     val channels: List<LibraryChannel> = emptyList(),
     val programmes: List<LibraryChannelProgramme> = emptyList(),
@@ -58,6 +66,7 @@ data class LibraryChannelPlayerState(
     val message: String = "Choose a channel to join its schedule.",
     val busy: Boolean = false,
     val paused: Boolean = false,
+    val problem: ChannelProblem? = null,
 )
 
 /**
@@ -99,6 +108,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                 if ((current.resolved?.ends_at_ms ?: 0) > serverNowMs()) {
                     mutableState.value = current.copy(
                         message = "This programme ended early. Waiting for its scheduled boundary.",
+                        problem = ChannelProblem(ChannelProblem.Kind.EndedEarly, channel),
                     )
                 } else {
                     tune(channel)
@@ -110,6 +120,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                 mutableState.value = mutableState.value.copy(
                     busy = false,
                     message = "This scheduled programme could not continue. Rejoin the channel to try again.",
+                    problem = null,
                 )
             }
         })
@@ -184,7 +195,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
         val client = api ?: return
         tuneSequence += 1
         val expected = tuneSequence
-        mutableState.value = mutableState.value.copy(busy = true, message = "Joining ${channel.name}…")
+        mutableState.value = mutableState.value.copy(busy = true, message = "Joining ${channel.name}…", problem = null)
         scope.launch {
             try {
                 val resolveStarted = SystemClock.elapsedRealtime()
@@ -237,9 +248,10 @@ class LibraryChannelPlayer private constructor(context: Context) {
                     busy = false,
                     paused = false,
                     message = "Following live · seeking and watch history are off",
+                    problem = null,
                 )
                 player.setMediaItem(
-                    MediaItem.Builder().setUri(started.playback.playlist_url)
+                    MediaItem.Builder().setUri(Session.url(started.playback.playlist_url))
                         .setMimeType(MimeTypes.APPLICATION_M3U8).build(),
                 )
                 player.prepare()
@@ -267,6 +279,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                     mutableState.value = mutableState.value.copy(
                         busy = false,
                         message = error.message ?: "The scheduled programme could not start.",
+                        problem = ChannelProblem(ChannelProblem.Kind.JoinFailed, channel),
                     )
                 }
             }
@@ -284,6 +297,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
                 mutableState.value = current.copy(
                     paused = false,
                     message = "Following live · seeking and watch history are off",
+                    problem = null,
                 )
             }
         } else {
@@ -301,9 +315,15 @@ class LibraryChannelPlayer private constructor(context: Context) {
         scope.launch {
             try {
                 client.setLibraryChannelFavourite(channel.id, LibraryChannelFavourite(!channel.favourite))
+                if (mutableState.value.problem?.kind == ChannelProblem.Kind.FavoriteNotSaved) {
+                    mutableState.value = mutableState.value.copy(problem = null)
+                }
                 refresh()
             } catch (error: Exception) {
-                mutableState.value = mutableState.value.copy(message = error.message ?: "Favourite could not be saved.")
+                mutableState.value = mutableState.value.copy(
+                    message = error.message ?: "Favourite could not be saved.",
+                    problem = ChannelProblem(ChannelProblem.Kind.FavoriteNotSaved, channel),
+                )
             }
         }
     }
@@ -366,6 +386,7 @@ class LibraryChannelPlayer private constructor(context: Context) {
             if (mutableState.value.paused) {
                 mutableState.value = mutableState.value.copy(
                     message = "The programme changed while paused. Resume to rejoin live.",
+                    problem = ChannelProblem(ChannelProblem.Kind.MovedOnWhilePaused, channel),
                 )
             } else tune(channel)
         }

@@ -221,8 +221,8 @@ No corpus phase stops early based on the measured percentage.
 
 A qualification leaves `sharing_daemon_restart` out of the sharing phase,
 because sharing changes its egress inside a container. The campaign receipt
-names it under `left_to_native_workflow`, and the merged coverage receipt
-records the VM run that passed it under `native_restart`. The standalone
+names it under `left_to_native_workflow`. The test adds no coverage data, so
+since 2026-12-29 the report does not wait for its VM run. The standalone
 command still runs the test in the container.
 
 The core execution boundary was re-reviewed for `4805cb6cf` against the prior

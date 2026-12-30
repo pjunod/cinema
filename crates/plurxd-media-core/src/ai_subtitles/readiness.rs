@@ -7,6 +7,7 @@
 //! `unknown` when the node's observation is unavailable or predates
 //! self-install.
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 fn rank(state: &str) -> u8 {
     match state {
@@ -17,8 +18,22 @@ fn rank(state: &str) -> u8 {
     }
 }
 
-fn node(row: &Value) -> Value {
-    let label = row["label"].as_str().unwrap_or("Unavailable worker");
+/// The roster names a node whether or not it answered. A node the roster cannot
+/// name goes by the name it reported for itself.
+fn label<'a>(row: &'a Value, hostnames: Option<&'a BTreeMap<String, String>>) -> &'a str {
+    let node_id = row["node_id"].as_str().unwrap_or("Unavailable worker");
+    let Some(hostnames) = hostnames else {
+        return node_id;
+    };
+    hostnames
+        .get(node_id)
+        .map(String::as_str)
+        .or_else(|| row["label"].as_str())
+        .unwrap_or(node_id)
+}
+
+fn node(row: &Value, hostnames: Option<&BTreeMap<String, String>>) -> Value {
+    let label = label(row, hostnames);
     let base = |state: &str, reason: Option<&str>, tested: Option<i64>| {
         json!({"node_id":row["node_id"],"label":label,"cores":row["cores"].as_u64(),"gpu":null,
             "state":state,"reason":reason,"tested_at_ms":tested})
@@ -55,8 +70,14 @@ fn node(row: &Value) -> Value {
 
 /// `{nodes:[{node_id,label,cores,gpu,state,reason,tested_at_ms}], summary}`
 /// from worker observation rows ([`crate::subtitle_translation_app::models::workers_public`]).
-pub fn build(rows: &[Value]) -> Value {
-    let nodes = rows.iter().map(node).collect::<Vec<_>>();
+///
+/// `hostnames` is the roster's machine names by node id, or `None` for a reader
+/// who may not see machine names; each `label` is then the node id.
+pub fn build(rows: &[Value], hostnames: Option<&BTreeMap<String, String>>) -> Value {
+    let nodes = rows
+        .iter()
+        .map(|row| node(row, hostnames))
+        .collect::<Vec<_>>();
     let count = |state: &str| nodes.iter().filter(|node| node["state"] == state).count();
     json!({
         "nodes": nodes,
@@ -96,7 +117,7 @@ mod tests {
             json!({"node_id":"f","label":"Old peer","observed_at_ms":1,"cores":2}),
             json!({"node_id":"g","label":"Nothing needed","observed_at_ms":1,"requirements":[]}),
         ];
-        let readiness = build(&rows);
+        let readiness = build(&rows, Some(&BTreeMap::new()));
         let nodes = readiness["nodes"].as_array().expect("nodes");
         assert_eq!(nodes.len(), 7);
         for node in nodes {
@@ -142,5 +163,30 @@ mod tests {
             readiness["summary"],
             json!({"nodes":7,"ready":2,"downloading":1,"failed":1,"unsupported":1,"unknown":2})
         );
+    }
+
+    /// Settings listed every server as "plurx", and one that did not answer as
+    /// "Unavailable worker".
+    #[test]
+    fn servers_are_named_by_the_roster_and_only_for_a_reader_who_may_see_names() {
+        let rows = vec![
+            json!({"node_id":"a","label":"plurx","observed_at_ms":1,"requirements":[]}),
+            json!({"node_id":"b","label":"Unavailable worker","observed_at_ms":null}),
+            json!({"node_id":"c","label":"lab3","observed_at_ms":1,"requirements":[]}),
+        ];
+        let labels = |hostnames: Option<&BTreeMap<String, String>>| {
+            build(&rows, hostnames)["nodes"]
+                .as_array()
+                .expect("nodes")
+                .iter()
+                .map(|node| node["label"].as_str().expect("label").to_owned())
+                .collect::<Vec<_>>()
+        };
+        let roster = BTreeMap::from([
+            ("a".to_owned(), "lab1".to_owned()),
+            ("b".to_owned(), "lab2".to_owned()),
+        ]);
+        assert_eq!(labels(Some(&roster)), ["lab1", "lab2", "lab3"]);
+        assert_eq!(labels(None), ["a", "b", "c"]);
     }
 }

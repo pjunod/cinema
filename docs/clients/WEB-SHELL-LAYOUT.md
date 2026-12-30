@@ -242,7 +242,8 @@ had to be edited.
 | 110 | [`pages/binge.js`](../../crates/plurxd/src/web/pages/binge.js) | Binge reads and writes, the 30 s poll, the show strip, episode badges and Skip, the start, join, leave and end dialogs, and the Home "Binging" rail. Repaints in place without moving scroll or focus. | **New.** Binge screens. |
 | 111 | [`player/up-next.js`](../../crates/plurxd/src/web/player/up-next.js) | The Up next card at an episode's natural end, for every show: Ready with a cancelable countdown, Almost ready, Not available yet, Waiting on the group, and Skip. | **New.** Binge screens. |
 | 112 | [`pages/device-sign-in.js`](../../crates/plurxd/src/web/pages/device-sign-in.js) | Signing a new device in from a signed-in one: the sign-in screen's QR panel and its poll loop, the `#/link-device` approval page, and the nearby prompt card with its poll and device setting. | **New.** [Device sign-in](../features/DEVICE-SIGN-IN.md). |
-| 113 | [`router.js`](../../crates/plurxd/src/web/router.js) | `PAGE_TIMER`, `setPageTimer`, `render`, and the `hashchange` and boot statements that start the app. | 23784–23898 |
+| 113 | [`pages/qr-code.js`](../../crates/plurxd/src/web/pages/qr-code.js) | Draws every QR code the page makes itself, with the Cinema icon on its center: sharing invitations, device sign-in, and screen pairing. | **New.** |
+| 114 | [`router.js`](../../crates/plurxd/src/web/router.js) | `PAGE_TIMER`, `setPageTimer`, `render`, and the `hashchange` and boot statements that start the app. | 23784–23898 |
 
 ## 3. Adding a file
 

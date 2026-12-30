@@ -1422,6 +1422,10 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     // and refuse a varying title here rather than mid-playback.
     let mut promotion: Option<PromotionInputs> = None;
     let mut parameter_sets_constant = true;
+    // A copy that keeps its sets because they change is entered by a seek at
+    // any keyframe. One that does not repeat the sets in force there gets them
+    // from this record, written when a generation serves it.
+    let mut entry_sets: Option<fmp4::HevcEntrySetsScan> = None;
     let mut hdr10 = fmp4::Hdr10IndexMetadata::default();
     // Whether the copy this describes promised its in-band parameter sets and
     // no fragment has shown one yet.
@@ -1644,6 +1648,18 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                         }
                     }
                     let fragment = fragment;
+                    if retains_parameter_sets {
+                        let followed = match entry_sets.as_mut() {
+                            Some(scan) => scan.row(init, &fragment),
+                            None => fmp4::HevcEntrySetsScan::new(init)
+                                .and_then(|scan| entry_sets.insert(scan).row(init, &fragment)),
+                        };
+                        if let Err(error) = followed {
+                            return IndexOutcome::Unsupported(format!(
+                                "following the parameter sets: {error}"
+                            ));
+                        }
+                    }
                     if awaiting_parameter_sets {
                         awaiting_parameter_sets =
                             !fmp4::carries_in_band_parameter_sets(init, &fragment);
@@ -1880,6 +1896,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
 
     let mut built = FragmentIndex::new(timescale, rows, init_sha, identity);
     built.promotion = promotion;
+    built.promotion.entry_sets = entry_sets.map(|scan| scan.finish()).unwrap_or_default();
     built.parameter_sets_constant = parameter_sets_constant;
     if fitted {
         built.dv_refit_origin = resolved_refit_origin;
@@ -1964,6 +1981,12 @@ fn identity_for_transform(
             "--plurx-hevc-proof={}",
             plurx_core::hevc_configuration::REVISION
         ));
+        if video.retains_hevc_parameter_sets() {
+            recipe.push(format!(
+                "--plurx-hevc-entry-sets={}",
+                plurx_core::hevc_configuration::ENTRY_SETS_REVISION
+            ));
+        }
     }
     if let (true, Some(transform)) = (video.converts_dolby_vision(), transform) {
         recipe.push(format!("--plurx-output-transform={transform}"));

@@ -7,9 +7,7 @@ doc is the **end-to-end map**: every path a file can take from "press Play" to
 pixels, the choice made at each fork, and *why*. If a delivery path isn't drawn
 here, the player doesn't use it.
 
-The whole thing is built around one belief, stated in ARCHITECTURE and worth
-repeating because every fork below inherits it: **the server's best move is to
-send the file untouched.** Transcoding is the last resort, not the default —
+As ARCHITECTURE explains, **the server's best move is to send the file untouched.** Transcoding is the last resort, not the default —
 and the player says so out loud in `/decision`.
 
 ## What Cinema does today, in short
@@ -989,6 +987,7 @@ Three details, each load-bearing:
   real time (`-readrate`, default 2×), while the disk is bounded by the
   ahead-window suspend below instead of by starving the viewer. An ffmpeg older
   than 5.1 has neither flag and falls back to `-re`.
+  Source reads get the same burst ([why](streaming/STREAMING-PATH-MAP.md)).
 - **The ahead-window suspend.** Once a session is more than
   `playback.hls_ahead_max_secs` (default 180 s) of content ahead of the last
   segment the client fetched, the request-side flow controller SIGSTOPs its

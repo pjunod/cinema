@@ -11,9 +11,7 @@ function cinemaRemoteClosePairDialog(event){
 }
 function cinemaRemoteQr(canvas,rows){
   if(!Array.isArray(rows)||rows.length<21||rows.length>177||rows.some(row=>typeof row!=="string"||row.length!==rows.length||!/^[01]+$/.test(row)))return false;
-  const scale=Math.max(2,Math.floor(320/(rows.length+8))),size=(rows.length+8)*scale;canvas.width=size;canvas.height=size;
-  const ctx=canvas.getContext("2d");if(!ctx)return false;ctx.fillStyle="#fff";ctx.fillRect(0,0,size,size);ctx.fillStyle="#000";
-  rows.forEach((row,y)=>Array.from(row).forEach((bit,x)=>{if(bit==="1")ctx.fillRect((x+4)*scale,(y+4)*scale,scale,scale);}));return true;
+  return cinemaQRDraw(canvas,rows.length,(x,y)=>rows[y][x]==="1",Math.max(2,Math.floor(320/(rows.length+8))));
 }
 function cinemaRemotePairDialog(receiver){
   if(CINEMA_PAIR_DIALOG)return CINEMA_PAIR_DIALOG;

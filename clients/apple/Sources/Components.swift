@@ -590,7 +590,7 @@ private struct RemoteEpisodeDetailsModifier: ViewModifier {
     func body(content: Content) -> some View {
         if let shelf {
             content.remoteControl(shelf + ":details:\(item.id)", label: "Details for " + item.title, managesFocus: managesFocus) {
-                navigation.navigate(to: .item(item.id))
+                navigation.navigate(to: item.route)
             }
         } else { content }
     }
@@ -813,6 +813,10 @@ struct MediaRow: View {
     var style: MediaRowStyle = .poster
     var collection: LibraryCollection?
     var destination: LibraryCollection?
+    /// "840 movies", after the title.
+    var count: String? = nil
+    /// Another server's library: its heading says whose, and See All opens it.
+    var sharedLibrary: SharedLibraryRow? = nil
     var landscapeCopyStyle: LandscapeCardCopyStyle = .plain
     var startingEpisodeID: Int?
     var onPlayEpisode: ((Item) -> Void)?
@@ -829,24 +833,18 @@ struct MediaRow: View {
     #endif
 
     var body: some View {
-        if !items.isEmpty || destination != nil {
+        if !items.isEmpty || seeAll != nil {
             VStack(alignment: .leading, spacing: headingGap) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(title)
-                        #if os(tvOS)
-                        .font(.system(size: marqueeTV ? MarqueeTVMetrics.section : 30, weight: .semibold))
-                        #else
-                        .font(shelfStyle.heading)
-                        #endif
-                        .foregroundColor(Palette.onBg)
+                    headingText
                     #if os(iOS)
                     Spacer()
                     if shelfStyle.encore, let shelf = remoteShelf.flatMap(EncoreShelf.init), items.count > 2 {
                         EncoreSeeAll(title: title) { EncoreShelfPage(title: title, shelf: shelf) }
                     }
                     #endif
-                    if let destination {
-                        NavigationLink(value: Route.collection(destination)) {
+                    if let seeAll {
+                        NavigationLink(value: seeAll.route) {
                             HStack(spacing: 8) {
                                 Text("See All")
                                 Image(systemName: "chevron.right")
@@ -856,8 +854,8 @@ struct MediaRow: View {
                         }
                         .shelfActionButtonStyle()
                         .modifier(EncoreQuietLink())
-                        .accessibilityIdentifier("library-open-\(destination.id)")
-                        .remoteControl("collection:" + destination.id, label: destination.title) { remoteNavigation.navigate(to: .collection(destination)) }
+                        .accessibilityIdentifier("library-open-\(seeAll.id)")
+                        .remoteControl("collection:" + seeAll.id, label: seeAll.label) { remoteNavigation.navigate(to: seeAll.route) }
                     }
                     #if os(tvOS)
                     Spacer()
@@ -874,7 +872,7 @@ struct MediaRow: View {
                         ForEach(items) { item in
                             switch style {
                             case .poster:
-                                NavigationLink(value: Route.item(item.id)) {
+                                NavigationLink(value: item.route) {
                                     PosterCard(
                                         item: item,
                                         width: posterWidth
@@ -885,7 +883,7 @@ struct MediaRow: View {
                                 .titleQuickActions(item)
                                 .modifier(RemoteShelfItemModifier(shelf: remoteShelf, item: item))
                             case .landscape:
-                                NavigationLink(value: Route.item(item.id)) {
+                                NavigationLink(value: item.route) {
                                     LandscapeCard(
                                         item: item,
                                         width: landscapeWidth,
@@ -926,6 +924,58 @@ struct MediaRow: View {
             .padding(.vertical, rowPadding)
             .tvNavigationFocusSection()
         }
+    }
+
+    /// The title, and for Libraries how many titles and whose.
+    @ViewBuilder private var headingText: some View {
+        #if os(iOS)
+        if count != nil || sharedLibrary != nil {
+            // On a narrow screen the facts go under the title, so neither is cut.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline) { titleText; headingFacts }
+                VStack(alignment: .leading, spacing: 2) {
+                    titleText
+                    HStack(alignment: .firstTextBaseline) { headingFacts }
+                }
+            }
+        } else {
+            titleText
+        }
+        #else
+        titleText
+        headingFacts
+        #endif
+    }
+
+    private var titleText: some View {
+        Text(title)
+            #if os(tvOS)
+            .font(.system(size: marqueeTV ? MarqueeTVMetrics.section : 30, weight: .semibold))
+            #else
+            .font(shelfStyle.heading)
+            #endif
+            .foregroundColor(Palette.onBg)
+    }
+
+    @ViewBuilder private var headingFacts: some View {
+        if let count {
+            Text(count)
+                #if os(tvOS)
+                .font(.system(size: MarqueeTVMetrics.secondary))
+                #else
+                .font(.footnote)
+                #endif
+                .foregroundColor(Palette.muted)
+                .lineLimit(1)
+        }
+        if let sharedLibrary {
+            EncoreFrom(serverName: SharedLibraryCopy.sourceName(sharedLibrary.sourceName), quiet: true)
+        }
+    }
+
+    private var seeAll: (route: Route, id: String, label: String)? {
+        if let destination { return (.collection(destination), destination.id, destination.title) }
+        return sharedLibrary.map { (.sharedLibrary($0, parent: nil, title: nil), "shared:" + $0.id, $0.name) }
     }
 
     static func realizedItemID(key: String, shelf: String) -> Int? {
@@ -1265,7 +1315,7 @@ private struct RemoteShelfItemModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         if let shelf {
-            content.remoteControl(shelf + ":item:\(item.id)", label: item.title) { navigation.navigate(to: .item(item.id)) }
+            content.remoteControl(shelf + ":item:\(item.id)", label: item.title) { navigation.navigate(to: item.route) }
         } else { content }
     }
 }

@@ -101,6 +101,53 @@ refused different layer reorderings with typed exit 4
 The case where EL begins before its first random-access picture instead
 failed on decoder send with exit 1.
 
+## A missing reference during a title scan
+
+The full F+ pass has a separate failure path. If an invalid base picture
+stops codec submission, the helper can replay up to 512 packets
+(64 MiB of coded payload). It looks for a shared closed IDR, a single
+interior base presentation slot missing before the next closed IDR and
+a full group of the same duration after that. Both later enhancement IDRs
+must arrive exactly one coded packet after their base IDRs. Reordered
+presentation times are checked as a set. The helper re-reads the failing
+packet from the last shared IDR. Its coded bytes, presentation time and
+file position must match the original, and its layer picture orders must differ.
+The base POC must match every occupied time slot. The independently parsed
+EL group must contain every POC including the missing one exactly once.
+Only this combination with a rejected BL submission yields exit 4. The
+check covers single-slice groups of at most 32 slots with no leading pictures.
+
+An unrelated decoder failure, a single independent restart or unavailable
+timing stays on the ordinary failure path. A serving window does no diagnostic
+read ahead. The title record explains the lost pairing and grants no
+authority to shift metadata or to discard the enhancement layer. The
+later group must still prove its own alignment before any recovery.
+
+### Reproduce the decoder error and replay
+
+Run with the helper's FFmpeg, libplacebo and libdovi headers. The control
+muxes its own temporary Matroska files. It splits both layers with
+`dovi_split`, seeks the demuxer, submits BL pictures to the HEVC decoder
+and checks the helper's exit in child processes. The malformed case loses
+the POC 4 reference. One and four frame workers must both yield exit 4.
+An intact group, incomplete group, failure before the loss, changed source
+position, memory error or bounded window must keep exit 1.
+
+```sh
+set -eu
+work=$(mktemp -d "${TMPDIR:?}/refit-drift.XXXXXX")
+ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=64x64:rate=25 \
+  -frames:v 24 -c:v libx265 -pix_fmt yuv420p10le \
+  -x265-params pools=none:frame-threads=1:bframes=3:b-pyramid=0:b-adapt=0:keyint=8:min-keyint=8:open-gop=0:scenecut=0:log-level=error:repeat-headers=0 \
+  "$work/c.mkv"
+gc=-Wl,--gc-sections
+if [ "$(uname -s)" = Darwin ]; then gc=-Wl,-dead_strip; fi
+cc -std=c11 -O2 -ffunction-sections -fdata-sections "$gc" \
+  -Iclients/linux-player/packaging tools/dv_processing/controls/test_refit_drift.c \
+  $(pkg-config --cflags --libs libavformat libavcodec libavutil libplacebo) -o "$work/test"
+"$work/test" "$work/c.mkv" "$work/drift.mkv"
+```
+
 ## The methods
 
 | Method | What it is |
@@ -192,8 +239,17 @@ setting, the other methods with libavcodec's default.
 | `seek_mid_stream` | `closed_b3_k8` / `closed_b3_k8` | 18 | 1 worker: 17 exact; 4 workers: 14 exact | 1 worker: 17 exact; 4 workers: 14 exact | 1 worker: 17 exact; 4 workers: 14 exact | 1 worker: 17 exact; 4 workers: 14 exact | 1 worker: 17 exact; 4 workers: 14 exact |
 | `el_decoder_late` | `closed_b0_k8` / `closed_b0_k8` (EL: 8 workers) | 24 | 24 exact | 24 exact | 1 worker: 6 exact, 18 base-only; 4 workers: 23 exact, 1 base-only | 1 worker: 0 exact, 24 base-only; 4 workers: 23 exact, 1 base-only | 1 worker: 7 exact, 17 base-only; 4 workers: 24 exact |
 | `el_decoder_beyond_window` | `closed_b0_k8` / `closed_b0_k8` (EL: 20 workers) | 32 | refused (pairing): pair window capacity | refused (pairing): pair window capacity | 6 exact, 26 base-only | 1 worker: 0 exact, 32 base-only; 4 workers: 6 exact, 26 base-only | 7 exact, 25 base-only |
+| `layer_drift` | `closed_b0_k8` missing BL 7 and EL 15 | 23 | 15 exact, **8 wrong** | refused (pairing): layers share no random-access start | 15 exact, 8 base-only | 15 exact, **8 wrong** | 15 exact, **8 wrong** |
 
-Over the 140 runs (4,438 decoded frames, FFmpeg 9.1):
+The drift control removes the last base picture before one IDR and the last
+enhancement picture before the next. Neither loss breaks a reference chain.
+The two layers still have 23 pictures each. The EL inherits the BL timestamp
+and duration in every AU. The encoded luma identifies the eight wrong pairs: BL 8–15
+meet EL 7–14. Both layers restart together at picture 16. This tests silent
+drift and resynchronization with clean decoding. It does not simulate a
+missing reference or prove the metadata belongs to either picture.
+
+Over the original 140 runs, before adding the drift control (4,438 decoded frames, FFmpeg 9.1):
 
 - Every frame came back with the tag and the timestamps of the packet that
   held its picture, at one, four, eight and twenty frame workers, across
@@ -213,11 +269,12 @@ helper's setting: see the next section.
 
 ## What it shows
 
-- **The strict rule makes no wrong pair and outputs no BL picture alone** in
-  any of the twenty-one scenarios or the fourteen real-decoder cases. On the
-  model it completes seven and refuses fourteen, eight of them as typed
-  pairing refusals. Both properties are asserted for every run, apart from
-  the tables.
+- **The strict rule can accept the wrong picture.** The twenty-one model
+  scenarios and the original fourteen real-decoder cases produced no wrong
+  pairs under strict pairing. The drift control produces eight with either
+  worker count. The identity method refuses at the first unshared IDR.
+  A matching timestamp proves which AU carried the picture, not which base
+  picture it enhances.
 - **A layer that starts away from a random-access picture is not a typed
   refusal.** In `start_at_base_only_random_access` decoding starts where
   only the BL has a random-access picture. With the helper's
@@ -281,9 +338,11 @@ reproducible timing case: BL `[0,0,40] [1,40,30] [2,70,50]` beside EL
 census states, and `identity` and the prototype restore all three pairs.
 `au_without_el` has the shape of the staged missing-EL control: one AU
 without an EL picture is a typed pairing refusal, which no timing repair can
-help. The census found no real window that a timing repair could recover
-(four archived windows: two paired exactly, two refused at the packet check),
-so the recovered cases here remain synthetic.
+help. In the four archived windows, two paired exactly and two refused at the
+packet check. The [later library census](../fel_census/README.md#library-result-december-2026)
+found layer drift after a missing base picture. The synthetic drift control
+keeps both decoders running to expose wrong pairs. The measured title instead
+failed in the decoder. No timing repair can recreate the missing base picture.
 
 ## Limits
 

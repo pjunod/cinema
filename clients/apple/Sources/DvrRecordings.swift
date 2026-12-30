@@ -763,8 +763,8 @@ struct DvrRecordingsPanel: View {
         // route.
         #if os(iOS)
         .navigationDestination(for: Route.self) { route in
-            switch route {
-            case .item(let id): DetailView(itemId: id)
+            switch route.resolved {
+            case .item(let id): TitleDestination(id: id)
             case .collection(let collection): LibraryView(collection: collection)
             case .sharedLibraries: SharedLibrariesView()
             case .sharedLibrary(let library, let parent, let title): SharedLibraryItemsView(library: library, parent: parent, title: title)
