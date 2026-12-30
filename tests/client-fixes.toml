@@ -7561,7 +7561,7 @@ test_anchor = "refuses"
 id = "sharing.isolate-presenter-fixtures-from-account-bootstrap"
 commits = ["741f8764"]
 source = "clients/apple/Sources/AppModel.swift"
-source_anchor = "init(startServices: Bool = true, settings: SettingsStore = SettingsStore(),"
+source_anchor = "init(startServices: Bool, settings: SettingsStore = SettingsStore(),"
 test = "clients/apple/Tests/AppleClientTests.swift"
 test_anchor = "testTheRowEighteenSitesLogOnceAndDrawNothing"
 
