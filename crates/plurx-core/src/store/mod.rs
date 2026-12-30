@@ -1812,7 +1812,7 @@ pub const ANALYSIS_LIFECYCLE_METRICS: [(&str, &str); 27] = [
 /// the failure codes Activity → Analysis explains
 /// (`crates/plurxd/src/web/pages/analysis.js`, `analysisErrorInfo`), with
 /// every other code — including none — counted as the final `other`.
-pub const ANALYSIS_FAILURE_CODES: [&str; 45] = [
+pub const ANALYSIS_FAILURE_CODES: [&str; 47] = [
     "foreground_preempted",
     "request_reconciled",
     "source_unavailable",
@@ -1824,6 +1824,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 45] = [
     "source_changed",
     "source_deleted",
     "pipeline_superseded",
+    "publication_superseded",
     "invalid_cache_identity",
     "queue_write_failed",
     "queue_full_or_busy",
@@ -1847,6 +1848,7 @@ pub const ANALYSIS_FAILURE_CODES: [&str; 45] = [
     "encode_failed",
     "pipeline_version_unavailable",
     "local_publish_failed",
+    "publication_refused",
     "hevc_census_pending",
     "hevc_census_source_unreadable",
     "hevc_census_interrupted",
