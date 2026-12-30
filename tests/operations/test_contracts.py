@@ -6504,7 +6504,7 @@ assert.equal(context.ACT_TIMER, null);
             "source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_recipe",
             "source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_played",
             "sharing_source_http_range_copy_start_status_playlist_and_end",
-            "sharing_source_http_refuses_a_copy_that_asks_for_no_bounded_view",
+            "windows_copy_publishes_and_replaces_bounded_payloads_in_the_held_directory",
         ):
             self.assertIn(f"        {shared_copy_test}\n", run)
         # The FFmpeg the index test runs is pinned by digest, checked before
