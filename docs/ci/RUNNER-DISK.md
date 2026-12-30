@@ -113,7 +113,14 @@ cgroup check pin a 4-CPU / 20 GiB box. The archive's container on the compile
 pool names no CPUs: its runner's slice does, so two builds of one host need not
 share four. The fast gate of `main-fast-lane.yml`,
 the image `probe`, `check`, `cluster_daemon`, `worker_control_proof` and `web_layout` pin
-16 GiB instead, in an 18 GiB guest. The static carriers of the pool are lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
+16 GiB instead, in an 18 GiB guest.
+
+The manual K08 build measurement uses the same 4 CPUs and 16 GiB as the fast
+Rust gate. Each mode starts with a fresh target directory. Compare the Cargo
+job counts printed in the two tables. The workspace checks include the cluster
+test fixtures, so compare them only with measurements using the same features.
+
+The static carriers of the pool are lab1, jump1, x1e, intelmac and lab3 (the plurx learner). `gha-lab5-plurx-compile-01` (lab5 is a nonvoter) is rostered but
 paused; see its row in `validation/runner-fleet.toml`. Host-mode and package
 jobs stay on the heavy test pool `ci-nonvoter-heavy-amd64`; publish and release-image jobs use
 the dedicated `ci-nonvoter-release-amd64` pool. lab5 shares 30 GiB and cores 0-3 with other runners
