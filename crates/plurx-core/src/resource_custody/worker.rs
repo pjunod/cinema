@@ -334,12 +334,22 @@ impl CustodyJournal {
         let ended_obligations =
             ended_processes::select(&snapshot, &options.owner, &exited_instances);
         #[cfg(target_os = "linux")]
-        let rebooted_producers = ended_processes::rebooted_producers(
+        let mut rebooted_producers = ended_processes::rebooted_producers(
             &snapshot,
             &options.owner,
             &exited_instances,
             &ended_obligations,
         );
+        // Another boot id alone does not prove that a writer has ended. One that
+        // may still run keeps its full charge and its producer slot.
+        #[cfg(target_os = "linux")]
+        rebooted_producers.retain(|id| {
+            snapshot.obligations.iter().any(|record| {
+                record.obligation_id == *id
+                    && matches!(&record.inventory, ObligationInventory::TypedV2 { manifest, .. }
+                        if !container_exit::may_still_write(manifest))
+            })
+        });
         // The ledger counts a producer for none of these, so a prepare must
         // not either.
         #[cfg(target_os = "linux")]

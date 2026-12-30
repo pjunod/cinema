@@ -31,9 +31,11 @@
 //! [`rebooted_producers`] names those of them whose processes a reboot ended:
 //! an encode or a copy that ran when the host went down. Its files outlive the
 //! reboot. Startup removes them and settles the row if it can
-//! ([`super::container_exit`]); what it leaves stays charged and protected. The
-//! processes are gone either way, so a row that is left takes no producer slot,
-//! neither in the ledger nor in the journal's producer check.
+//! ([`super::container_exit`]); what it leaves stays charged and protected, but
+//! takes no producer slot, neither in the ledger nor in the journal's producer
+//! check. The caller first takes out each one whose output was written since
+//! this kernel started (`container_exit::may_still_write`): its boot id can have
+//! been a container manager's own, and its process may still run.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 

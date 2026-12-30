@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(target_os = "linux")]
-pub(super) use native::{close_previous, Ended};
+pub(super) use native::{close_previous, may_still_write, Ended};
 
 fn fixed_executable_binding(value: &str) -> bool {
     value

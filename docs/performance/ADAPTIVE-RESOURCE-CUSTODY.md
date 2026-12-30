@@ -311,6 +311,12 @@ The proof is process-local, as above: nothing is written, and an older release
 opens the journal. This rule is for what the same start could not remove and
 settle first ([what stays held](ADAPTIVE-RESOURCE-ENDED-OUTPUT.md) lists the
 reasons).
+It needs the same evidence of a reboot: this daemon reads the kernel's own boot
+ID, and nothing in the output directory was written since this kernel started. A
+container manager can make up a boot ID, and then the job may still run. A row
+without that evidence, or whose files cannot be dated, keeps its whole charge and
+its producer slot. So a daemon under systemd-nspawn, which hides the kernel's ID,
+gets no relief from a reboot.
 Such a row still counts as unreconciled custody. Its output stays on disk,
 protected and never served, and each such row keeps its scratch charge, towards
 the limit of 1,024 rows and the scratch limit. Startup warns with

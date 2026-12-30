@@ -118,10 +118,11 @@ What these checks do not prove:
   the kernel. It is taken for ended only if its daemon also had a made-up ID.
 - If the old daemon had a made-up ID, a host start before the reboot returns the
   charge of its planning rows, of a direct play, and of a job whose journal
-  already records that no output is left. An encode or a copy whose output is
-  held is then charged for its files only ([amendment of 2026-12-28](ADAPTIVE-RESOURCE-CUSTODY.md)). Nothing is
-  removed, but a process of theirs may still run. Finished output of such a daemon is removed. Its encode
-  had ended, and the installation lock shows that the daemon had too.
+  already records that no output is left. Nothing is removed, but a process of
+  theirs may still run. An encode or a copy whose output was written since this
+  kernel started keeps its whole charge. Finished output of such a daemon is
+  removed. Its encode had ended, and the installation lock shows that the daemon
+  had too.
 - They compare with this kernel only. A data directory shared with a daemon on
   another kernel is not supported. That is a virtual machine, or a sandbox with
   its own kernel such as gVisor or Kata. Its daemon has another boot ID, and an

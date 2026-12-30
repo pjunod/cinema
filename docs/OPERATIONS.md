@@ -276,8 +276,8 @@ hidden working directory and any staged original alone: the next leased worker
 re-probes the artifacts and either completes the verified publication or
 restores a recoverable source. It never treats staged originals as scratch.
 
-Publication never overwrites an existing `.p7.orig`: the row waits, naming the
-reason, until you move that file. With **Keep original** off, the staged
+Publication never overwrites an existing `.p7.orig`: the row waits until you
+move that file. With **Keep original** off, the staged
 Profile 7 file is deleted only after the Profile 8 path was re-probed.
 [What holds or ends a finished conversion](API.md#held-and-ended-conversions)
 covers Off, changed films and older builds.
@@ -5627,7 +5627,7 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | `plurx_live_tv_session_ends_total{reason="terminal"}` | sessions that ended in a terminal state |
 | `plurx_live_tv_relay_bytes_total` | bytes this node relayed for Live TV resources |
 | `plurx_live_tv_start_plan_total{source="cold"\|"joined"\|"warm_agreed"\|"warm_disagreed"}` | where each viewer's plan came from. `warm_*` is a channel watched again within its cached facts' life (20 minutes, or the end of the programme): its FFmpeg starts on the tuner's first bytes and nothing is published until this tune's probe agrees. A `warm_disagreed` that is not rare means the facts outlive the broadcast's format |
-| `plurx_live_tv_orphans{kind="process"\|"scratch"}` | ended sessions still being cleaned up: `process` is an FFmpeg whose exit is unconfirmed (it keeps any encoder slot), `scratch` only a directory. Both should return to 0. A restart drain waits for every `process`. Only the retry pass clears it, and stalled scratch or a failing exit check can block that after FFmpeg has gone: check the child and the mount, then restart by hand |
+| `plurx_live_tv_orphans{kind="process"\|"scratch"}` | ended sessions still being cleaned up: `process` is an FFmpeg whose exit is unconfirmed (it keeps any encoder slot), `scratch` only a directory. Both should return to 0. A restart drain waits for every `process`. Stalled scratch or a failing exit check can keep one after FFmpeg has gone: check the child and the mount, then restart by hand |
 | `plurx_dvr_sink_failures_total{reason="disk_write_failed"\|"disk_write_timeout"\|"disk_write_backlog"}` | capture attempts ended by one sink's disk path; a rising counter does not mean the shared tuner transport failed |
 
 Sessions and starts are **per process**. On a cluster, add each node's numbers;

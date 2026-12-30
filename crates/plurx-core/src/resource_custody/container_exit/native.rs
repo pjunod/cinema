@@ -46,18 +46,61 @@ fn unlinked(directory: &OwnedFd, name: &CStr, flags: libc::c_int) -> bool {
     unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) == 0 }
 }
 
-fn open_root(plan: &RootBootstrapPlanV1) -> Option<OwnedFd> {
-    let mut directory = std::fs::File::open("/").map(OwnedFd::from).ok()?;
+fn open_root(plan: &RootBootstrapPlanV1) -> std::io::Result<OwnedFd> {
+    let mut directory = std::fs::File::open("/").map(OwnedFd::from)?;
     for name in &plan.components {
-        directory = open_directory_at(directory.as_raw_fd(), &component(name)?).ok()?;
+        let name = component(name).ok_or(std::io::ErrorKind::InvalidInput)?;
+        directory = open_directory_at(directory.as_raw_fd(), &name)?;
     }
-    Some(directory)
+    Ok(directory)
+}
+
+/// Whether a producer that the journal puts on an earlier boot may still run,
+/// because its boot id can have been a container manager's own. It may if
+/// anything in its output directory was written since this kernel started, or
+/// if that cannot be told. A directory that is not there says nothing.
+///
+/// This judges the files as they are, recorded or not, so it also holds for
+/// output that [`remove`] left for another reason.
+pub(in crate::resource_custody) fn may_still_write(manifest: &v2::Manifest) -> bool {
+    manifest.members.iter().any(|member| {
+        let v2::MemberPlan::ScratchAssetsV3 { plan, .. } = member else {
+            return false;
+        };
+        let bootstrap = plan.bootstrap();
+        let child = open_root(bootstrap).and_then(|root| {
+            let name =
+                component(&bootstrap.child_component).ok_or(std::io::ErrorKind::InvalidInput)?;
+            open_directory_at(root.as_raw_fd(), &name)
+        });
+        let child = match child {
+            Ok(child) => child,
+            Err(error) => return error.kind() != std::io::ErrorKind::NotFound,
+        };
+        let newest = || {
+            // More names than this are not one job's output.
+            let names = entries(&child, plan.outputs.len() + 1024)?;
+            if names.is_empty() {
+                return Some(object(&child, c"")?.written);
+            }
+            names
+                .into_iter()
+                .map(|name| Some(object(&child, &CString::new(name).ok()?)?.written))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .max()
+        };
+        match (boot_id::kernel_started(), newest()) {
+            (Some(started), Some(newest)) => newest >= started,
+            _ => true,
+        }
+    })
 }
 
 /// Remove the output, or return `None` and leave everything that is not
 /// recorded in place. Every object is checked before the first is removed.
 fn remove(plan: &RootBootstrapPlanV1, expected: &Expected) -> Option<()> {
-    let directory = open_root(plan)?;
+    let directory = open_root(plan).ok()?;
     let root = Root {
         object: object(&directory, c"")?,
         mount_point: root_is_mount_point(&directory, &stat_fd(&directory)?),
@@ -132,7 +175,7 @@ fn adoptable(
         });
     let same_mounts = || {
         let namespace = std::fs::metadata("/proc/self/ns/mnt").ok()?;
-        let root = open_root(plan.bootstrap())?;
+        let root = open_root(plan.bootstrap()).ok()?;
         let child_name = component(&plan.bootstrap().child_component)?;
         let child = open_directory_at(root.as_raw_fd(), &child_name).ok()?;
         let recorded = [

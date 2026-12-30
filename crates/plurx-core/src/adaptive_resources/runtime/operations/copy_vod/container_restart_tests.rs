@@ -683,6 +683,9 @@ async fn failed_removal(root: &Path) {
 /// ledger admits it and the journal prepares it.
 async fn rebooted(root: &Path) {
     let child = output_directory(root);
+    // This start may not remove output with a file that is not the job's.
+    std::fs::write(child.join("foreign"), b"x").expect("foreign file");
+    backdate(&root.join("renditions"));
     let before = (listing(&child), row(root));
     let runtime = reopen_with(root, |owner| {
         owner.os_boot = BootIdentity::Known {
@@ -890,6 +893,14 @@ async fn hold(root: &Path, kind: &str) {
     let accounting = runtime.accounting().expect("restored");
     assert_eq!(accounting.unknown_held, 1, "{kind}");
     assert_ne!(accounting.used, ResourceVector::default(), "{kind}");
+    if matches!(
+        kind,
+        "same-kernel" | "boot-id-of-a-container" | "clocks-of-a-container"
+    ) {
+        // The encoder may still run, so no other producer may start beside it.
+        assert_eq!(accounting.unknown_peak_producers, 1, "{kind}");
+        assert_ne!(accounting.used.processes, 0, "{kind}");
+    }
     // Planning rows and direct plays lose their charge by this alone.
     match kind {
         "boot-id-of-a-container" => assert!(!runtime.journal.previous_instance_exited(old)),
@@ -1602,7 +1613,7 @@ fn a_reboot_does_not_settle_a_job_whose_process_was_never_recorded() {
     restart_here(step(root.path(), "hold:unobserved").env(BOOT, &boot));
 }
 
-/// The files say that they were written since this kernel started, so the start
+/// The files are older than this kernel, but one is not the job's, so the start
 /// may not remove them. A start after a second reboot finds the same job and admits a producer too.
 #[test]
 fn recorded_reboot_leaves_the_output_charged_and_admits_a_new_producer() {
