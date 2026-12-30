@@ -5,6 +5,7 @@ package tv.plurx.app.player
 import android.content.Context
 import android.os.Build
 import androidx.media3.common.Format
+import androidx.media3.common.util.StuckPlayerException
 import androidx.media3.exoplayer.audio.AudioCapabilities
 import tv.plurx.app.data.Caps
 
@@ -30,6 +31,11 @@ internal fun expectedPassthroughEncoding(context: Context, format: Format): Int?
     AudioCapabilities.getCapabilities(context, PLURX_MEDIA_AUDIO_ATTRIBUTES, null)
         .getEncodingAndChannelConfigForPassthrough(format, PLURX_MEDIA_AUDIO_ATTRIBUTES)?.first
 }.getOrNull()
+
+/** Media3 ended a playback that was ready and asked to play because its playhead did not move. */
+internal fun isStuckPlaying(error: Throwable): Boolean =
+    generateSequence(error) { it.cause }.take(8)
+        .any { it is StuckPlayerException && it.stuckType == StuckPlayerException.STUCK_PLAYING_NO_PROGRESS }
 
 /** How a tunnelled start failed: its clock never ran, or its sound track would not open or write. */
 internal enum class TunnelingEvidence(val wire: String) { Stall("stall"), SinkFailure("sink") }
@@ -79,6 +85,15 @@ internal const val TUNNELED_START_MEDIA_IN_HAND_MS = 2_000L
 internal const val TUNNELED_START_PROGRESS_MS = 1_000L
 
 /**
+ * How long a tunnelled sound track may play with media in hand and a still
+ * playhead before the start is given up. It is this track's own clock: a
+ * quality pick restarts the ordinary stall wait, and on a Ugoos AM9 Pro
+ * (2026-12-30) that let Media3's ten-second stuck-player check end the
+ * playback before the untunnelled retry was tried.
+ */
+internal const val TUNNELED_START_DEADLINE_MS = 8_000L
+
+/**
  * How long a sound track that failed to open is left to Media3, once earlier
  * outputs are released ([AudioOutputReleases]), before the
  * failure is taken as it stands. Media3 reports the first failed open, tries
@@ -91,7 +106,8 @@ internal const val SOUND_OPEN_RETRY_GRACE_MS = 500L
 
 /**
  * The kinds of sound one playback has stopped tunnelling, whether or not the
- * device remembers them. Written on the application thread by
+ * device remembers them. It outlives the player: a quality change may answer a
+ * failed start with a new one. Written on the application thread by
  * [TunnelingRecovery] and read on the playback thread by the track selection
  * of that playback's player.
  */
@@ -166,6 +182,7 @@ internal class TunnelingRecovery(
         val openedAtMs: Long,
         var moved: Boolean = false,
         var renderedFrames: Int? = null,
+        var stillSinceMs: Long? = null,
     )
 
     private val proven = mutableSetOf<AudioPathKind>()
@@ -310,6 +327,30 @@ internal class TunnelingRecovery(
                 positionMs - current.openedAtMs < TUNNELED_START_PROGRESS_MS &&
                 bufferedPositionMs - positionMs >= TUNNELED_START_MEDIA_IN_HAND_MS
         }
+    }
+
+    /**
+     * The kind of sound to stop tunnelling once [owner]'s tunnelled start has
+     * been [blamesStall]'s for [TUNNELED_START_DEADLINE_MS] without a break,
+     * else null. [requested] is false while the viewer is not asking for
+     * playback here, which starts the wait again.
+     */
+    fun startOverdue(
+        owner: Any,
+        requested: Boolean,
+        selectorTunneling: Boolean,
+        positionMs: Long,
+        bufferedPositionMs: Long,
+        nowMs: Long,
+    ): AudioPathKind? {
+        val kind = if (requested) blamesStall(owner, selectorTunneling, positionMs, bufferedPositionMs) else null
+        val current = track ?: return null
+        if (kind == null) {
+            if (current.owner === owner) current.stillSinceMs = null
+            return null
+        }
+        val since = current.stillSinceMs ?: nowMs.also { current.stillSinceMs = it }
+        return kind.takeIf { nowMs - since >= TUNNELED_START_DEADLINE_MS }
     }
 
     /**

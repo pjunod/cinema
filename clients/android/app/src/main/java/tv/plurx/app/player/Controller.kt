@@ -1924,6 +1924,13 @@ class Controller internal constructor(
             val failureEpoch = mediaMutationEpoch
             val failureAttempt = stallGuard.observeStall()
             if (!playbackControlBootstrapFence.isActive()) return
+            // Before the deferral below: a prepared change waits for this
+            // player's clock, so it cannot answer a clock that never started.
+            if (!stallGuard.requestPending) stuckTunneledStart(error)?.let { kind ->
+                retryUntunneled(kind, TunnelingEvidence.Stall, mediaRefusal(error),
+                    position = positionForPlaybackIntent())
+                return
+            }
             // The departing item's failure does not own a newer requested
             // recipe (or seek create). That create and its target deadline
             // still own success/failure; failover must not steal the request.
@@ -2436,6 +2443,7 @@ class Controller internal constructor(
                 val videoCounters = player.videoDecoderCounters
                 videoCounters?.ensureUpdated()
                 tunneling.progress(player, tunnelingClockMs(), player.isPlaying, videoCounters?.renderedOutputBufferCount)
+                retryOverdueTunneledStart(observedAtMs)
                 val mediaPositionMs = realPosition()
                 val openStall = openStallTracker.sample(
                     playbackRequested = player.playWhenReady && audible() &&
@@ -3742,6 +3750,40 @@ class Controller internal constructor(
         tunnelingClockMs(),
         tunnelingClockMs(player.bufferedPosition),
     )
+
+    /**
+     * Play untunnelled once a tunnelled start is overdue. A quality change
+     * being prepared does not put this off: it switches on this player's
+     * clock, and the restart carries the viewer's choice. A create in flight
+     * does, because it replaces this stream itself; a pending destination has
+     * its own deadline.
+     */
+    private fun retryOverdueTunneledStart(nowMs: Long) {
+        val kind = tunneling.startOverdue(
+            player,
+            requested = player.playWhenReady && audible() && playbackIntent.pendingSeek == null &&
+                !stallGuard.requestPending,
+            selectorTunneling = selectorTunneling(),
+            positionMs = tunnelingClockMs(),
+            bufferedPositionMs = tunnelingClockMs(player.bufferedPosition),
+            nowMs = nowMs,
+        ) ?: return
+        openStallTracker.reset()
+        retryUntunneled(kind, TunnelingEvidence.Stall, null)
+    }
+
+    /**
+     * The kind of sound to stop tunnelling when Media3 ended the playback
+     * because a player ready to play did not move. Ready means media in hand;
+     * the failed player no longer reports what it had buffered.
+     */
+    private fun stuckTunneledStart(error: PlaybackException): AudioPathKind? {
+        if (!player.playWhenReady || !isStuckPlaying(error)) return null
+        val positionMs = tunnelingClockMs()
+        return tunneling.blamesStall(
+            player, selectorTunneling(), positionMs, positionMs + TUNNELED_START_MEDIA_IN_HAND_MS,
+        )
+    }
 
     /**
      * This stall follows a tunnelled start whose untunnelled retry opened no
@@ -8722,8 +8764,14 @@ class BuiltPlayer internal constructor(
 )
 
 @UnstableApi
-fun buildPlayer(context: Context, vm: AppViewModel, audioOnly: Boolean = false): BuiltPlayer =
-    buildPipeline(context, vm, if (audioOnly) PlayerRole.Audio else PlayerRole.Finite)
+internal fun buildPlayer(
+    context: Context,
+    vm: AppViewModel,
+    audioOnly: Boolean = false,
+    /** What this presentation already refused, when this player replaces one of its own. */
+    tunnelingRefusals: TunnelingRefusals = TunnelingRefusals(),
+): BuiltPlayer =
+    buildPipeline(context, vm, if (audioOnly) PlayerRole.Audio else PlayerRole.Finite, tunnelingRefusals)
 
 /**
  * The second pipeline a prepared replacement primes.
@@ -8758,13 +8806,17 @@ fun buildSuccessorPlayer(context: Context, vm: AppViewModel, audioOnly: Boolean 
 }
 
 @UnstableApi
-private fun buildPipeline(context: Context, vm: AppViewModel, role: PlayerRole): BuiltPlayer {
+private fun buildPipeline(
+    context: Context,
+    vm: AppViewModel,
+    role: PlayerRole,
+    tunnelingRefusals: TunnelingRefusals = TunnelingRefusals(),
+): BuiltPlayer {
     val progressiveMediaOrigin = ProgressiveMediaOrigin()
     val autoTransfers = AutoTransferEvidence(progressiveMediaOrigin)
     val continuousSources = ContinuousSourceRegistry()
     val continuousOutput = ContinuousOutputEvidence()
     val videoDecoderEvidence = VideoDecoderEvidence()
-    val tunnelingRefusals = TunnelingRefusals()
     val player = PlurxPlayerBuilder(context, role).build(
         dataSource = Net.dataSourceFactory(),
         audioLanguage = vm.audioLang,
