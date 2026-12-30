@@ -2598,7 +2598,7 @@ assert.equal(context.ACT_TIMER, null);
         measure = jobs["rust_coverage"]
         self.assertIn("runs-on: [ci-nonvoter-heavy-amd64]\n", measure)
         self.assertNotIn("    container:", measure)
-        self.assertIn("timeout-minutes: 240", measure)
+        self.assertIn("timeout-minutes: 180", measure)
         self.assertIn("needs.scope.outputs.measure_coverage == 'true'", measure)
         self.assertIn("scripts/unit-coverage --qualification", measure)
         # Coverage selects the cache on the host before launching the pinned image.
