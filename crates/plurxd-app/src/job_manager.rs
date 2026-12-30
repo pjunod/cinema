@@ -9625,8 +9625,12 @@ impl JobManager {
                     charge_attempt: true,
                 })?;
         let plan =
-            crate::subtitle_ride_along::plan_tracks(&gate, file.id, &attested.handle, &tracks)
-                .await;
+            crate::subtitle_ride_along::plan_extraction(&gate, file.id, &attested.handle, &tracks)
+                .await
+                .map_err(|_| AnalysisResolutionError::Retry {
+                    code: "queue_full_or_busy",
+                    charge_attempt: false,
+                })?;
         let Some(plan) = plan else {
             if tracks.is_empty() {
                 self.complete_subtitle_source_request(request, &result_key, fence)
@@ -9663,13 +9667,11 @@ impl JobManager {
                     return Ok(());
                 }
             }
-            // An older binary's node-local pass may hold the file claim;
-            // retry after its ordinary backoff. An old failed ride latch or
-            // an unreadable manifest is also possible, so charge the attempt
-            // rather than keeping an immortal queued row.
+            // Contention already yielded above. A staging failure or a
+            // manifest we could not republish must use the bounded retry path.
             return Err(AnalysisResolutionError::Retry {
-                code: "queue_full_or_busy",
-                charge_attempt: false,
+                code: "source_unavailable",
+                charge_attempt: true,
             });
         };
         let stage = plan.stage().to_owned();

@@ -28678,6 +28678,45 @@ async fn analysis_history_contract_runs_through_dyn_store() {
         assert_eq!(summary.total, 2, "backend {backend}");
         assert_eq!(summary.working, 1, "backend {backend}");
         assert_eq!(summary.ready, 1, "backend {backend}");
+
+        // Removing the target retires the request. The shared job still
+        // exists, but cannot put this row back in the working queue.
+        assert_eq!(
+            store
+                .retire_analysis_requests_for_node("analysis-node", 30)
+                .await
+                .expect("retire target"),
+            1,
+            "{backend}"
+        );
+        let retired = store
+            .analysis_history(
+                &AnalysisHistoryQuery {
+                    limit: 10,
+                    cursor: None,
+                    filter: AnalysisHistoryFilter::All,
+                    search: String::new(),
+                    states: Vec::new(),
+                    now_ms: 31,
+                },
+                None,
+            )
+            .await
+            .expect("retired history");
+        let removed = retired
+            .rows
+            .iter()
+            .find(|row| row.request_id == "analysis-history-new")
+            .expect("retained cancellation");
+        assert_eq!(removed.state, "cancelled", "{backend}");
+        assert_eq!(removed.request_error_code, "node_removed", "{backend}");
+        assert!(removed.job_id.is_empty(), "{backend}");
+        assert!(removed.job_state.is_empty(), "{backend}");
+        let summary = store.analysis_status_summary(None).await.expect("summary");
+        assert_eq!(summary.total, 2, "{backend}");
+        assert_eq!(summary.ready, 1, "{backend}");
+        assert_eq!(summary.working, 0, "{backend}");
+        assert_eq!(summary.queued, 0, "{backend}");
     })
     .await;
 }
