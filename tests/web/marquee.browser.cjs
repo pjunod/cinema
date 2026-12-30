@@ -23,7 +23,7 @@ const clusterOps=()=>({schema_version:1,observed_at_unix_ms:Date.now(),membershi
  nodes:cluster.nodes.map(n=>({membership:{node_id:n.node_id,hostname:n.hostname,is_voter:true,role:"voter"},observation:"answered",sample_age_ms:400,status:{build:"2026.12.06",process:{live:true},serving:{ready:true},raft:{is_leader:n.is_leader,current_term:41,apply_lag_entries:n.apply_lag_entries,sample_valid:true,watermark_valid:true,applied_index:9120,commit_index:9120},media:{local_active_sessions:n.active_media_sessions,drained:n.active_media_sessions===0}}})),
  verdict:{safe_to_restart_one:true,candidate_node_id:"node-3",blockers:[],warnings:[]},maintenance:[]});
 async function fixture(browser,options={}){
- const page=await browser.newPage({viewport:options.viewport||{width:1440,height:1000},hasTouch:!!options.tv||!!options.touch,isMobile:!!options.touch,reducedMotion:"reduce"});
+ const page=await browser.newPage({viewport:options.viewport||{width:1440,height:1000},hasTouch:!!options.tv||!!options.touch,isMobile:!!options.touch,reducedMotion:options.motion||"reduce"});
  const errors=[],requests=[];page.on("pageerror",e=>errors.push(e.message));
  await page.addInitScript(options=>{localStorage.setItem("plurx_token","fixture");localStorage.setItem("plurx_layout",options.layout||"marquee");localStorage.setItem("plurx_theme",options.theme||"marquee");localStorage.setItem("plurx_appearance",options.mode||"dark");localStorage.setItem("plurx_library_view","grid");localStorage.setItem("plurx_perpage","50");},options);
  if(options.tv)await page.addInitScript(()=>{const real=window.matchMedia.bind(window);window.matchMedia=q=>q==="(pointer: none)"?{matches:true,media:q,addEventListener(){},removeEventListener(){},addListener(){},removeListener(){}}:real(q);});
@@ -109,7 +109,8 @@ async function checkFocus(page,selector){
   return {name:el.getAttribute("aria-label")||el.innerText||el.tagName,box:box.toJSON(),ring,clear,hit,
    outlined:el.matches(":focus-visible")&&style.outlineStyle!=="none"};
  });
- assert.ok(await page.locator(selector).evaluate(el=>el===document.activeElement),selector+" expected, focused "+state.name);
+ const expected=typeof selector==="string"?page.locator(selector):selector;
+ assert.ok(await expected.evaluate(el=>el===document.activeElement),selector+" expected, focused "+state.name);
  assert.ok(state.outlined&&state.clear&&state.hit,JSON.stringify(state));
 }
 test("Marquee Home keeps keyboard focus clear of both rail arrows",async()=>{
@@ -132,12 +133,99 @@ test("Marquee Home keeps keyboard focus clear of both rail arrows",async()=>{
    await page.keyboard.press("Shift+Tab");
    await checkFocus(page,rail+" .poster:nth-child("+(i+1)+")");
   }
-  // The arrow is still a keyboard stop and the opposite end is clickable.
-  await right.focus();
-  await checkFocus(page,rail+" .railarrow.r");
-  await page.keyboard.press("Enter");
+  await right.click();
   await left.click();
   await left.waitFor({state:"hidden"});
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("Marquee Home reaches rail arrows by Tab and hands off focus at each limit",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser);
+  await page.goto("http://marquee.test/#/");
+  const rail='.mq-home [data-home-slot="recently_added"]';
+  const left=page.locator(rail+" .railarrow.l"),right=page.locator(rail+" .railarrow.r");
+  await right.waitFor();
+  await page.locator('[data-home-slot="next_up"] .poster').last().focus();
+  await page.keyboard.press("Tab");
+  await checkFocus(page,rail+" .railarrow.r");
+  await page.keyboard.press("Enter");
+  await right.waitFor({state:"hidden"});
+  await checkFocus(page,rail+" .railarrow.l");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.locator(rail+" :focus").count(),0);
+  await page.keyboard.press("Shift+Tab");
+  await checkFocus(page,rail+" .railarrow.l");
+  await page.keyboard.press("Space");
+  await left.waitFor({state:"hidden"});
+  await checkFocus(page,rail+" .railarrow.r");
+  await page.keyboard.press("Tab");
+  await checkFocus(page,rail+" .poster:first-child");
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("Marquee resize keeps a focused poster and settings tab visible across 1200px",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{viewport:{width:1199,height:844},admin:true});
+  for(const [route,selector] of [["/",'.mq-home [data-home-slot="recently_added"] .poster'],["/settings/cluster",".settabs .settab"]]){
+   await page.goto("http://marquee.test/#"+route);
+   if(route!=="/")await page.waitForSelector("#cluster-nodes .clnodetable");
+   const controls=page.locator(selector);
+   await controls.first().focus();
+   // Stop on the first control brought to the trailing edge by Tab.
+   const strip=page.locator(route==="/"?'.mq-home [data-home-slot="recently_added"] .rowscroll':".settabs");
+   let index=0;
+   while(index+1<await controls.count()&&await strip.evaluate(el=>el.scrollLeft===0)){
+    await page.keyboard.press("Tab");
+    index++;
+   }
+   assert.ok(await strip.evaluate(el=>el.scrollLeft>0),selector+" overflows");
+   const focused=controls.nth(index);
+   for(const width of [1199,1200,1199]){
+    await page.setViewportSize({width,height:844});
+    await checkFocus(page,focused);
+   }
+  }
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("Marquee TV remote keeps the complete Home poster ring inside the strip",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  for(const motion of ["reduce","no-preference"]){
+   const {page,errors}=await fixture(browser,{tv:true,motion,viewport:{width:1280,height:960}});
+   if(motion==="no-preference")await page.addInitScript(()=>localStorage.setItem("plurx_iconsize","xl"));
+   await page.goto("http://marquee.test/#/");
+   const rail='.mq-home [data-home-slot="recently_added"]';
+   await page.waitForSelector(rail+" .poster");
+   await page.keyboard.press("Tab");
+   assert.equal(await page.evaluate(()=>CinemaRemote.focusById("item:13")),"applied");
+   for(let id=13;id<=24;id++){
+    if(id>13)assert.equal(await page.evaluate(()=>CinemaRemote.dispatch({type:"navigate",direction:"right"},CinemaRemote.snapshot())),"applied");
+    if(motion==="no-preference")await page.evaluate(()=>Promise.all(document.activeElement.getAnimations().map(a=>a.finished)));
+    await checkFocus(page,rail+' [data-remote-item="'+id+'"].cinema-remote-focus');
+   }
+   assert.ok(await page.locator(rail+" .rowscroll").evaluate(el=>el.scrollLeft>0));
+   assertClean(errors);await page.close();
+  }
+ }finally{await browser.close();}
+});
+test("Marquee Cluster restores the log filter without scrolling on a status repaint",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{viewport:{width:390,height:844},touch:true,admin:true});
+  await page.goto("http://marquee.test/#/settings/cluster");
+  await page.waitForSelector("#cluster-nodes .clnodetable");
+  await page.locator("#cllogfilter").fill("worker");
+  await page.evaluate(()=>document.getElementById("cluster-nodes").scrollIntoView({block:"start"}));
+  const before=await page.evaluate(()=>scrollY);
+  assert.ok(await page.evaluate(()=>document.activeElement.getBoundingClientRect().top>innerHeight));
+  const original=await page.locator("#cluster-nodes").elementHandle();
+  await page.evaluate(()=>refreshClusterOperations());
+  assert.ok(await original.evaluate(el=>!el.isConnected),"status repainted the node table");
+  assert.deepEqual(await page.evaluate(()=>[document.activeElement.id,document.activeElement.value,scrollY]),["cllogfilter","worker",before]);
   assertClean(errors);
  }finally{await browser.close();}
 });

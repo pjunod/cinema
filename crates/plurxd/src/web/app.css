@@ -4856,6 +4856,7 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
  /* Keep both arrow lanes outside the scrollport. A direction becoming
     available mid-scroll must never move the cards or cover their labels. */
  [data-layout=marquee] .mq-home .railbox{margin-inline:-8px;padding-inline:52px}
+ [data-layout=marquee] .mq-home .railarrow{scroll-margin-block:6px}
  [data-layout=marquee] .mq-home .rowscroll{margin-inline:0;padding-inline:6px}
 }
 @media (hover:hover) and (min-width:840px){
@@ -5039,6 +5040,10 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 [data-layout=marquee] [data-marquee-surface=tv] .mq-page-title{font-size:38px}
 [data-layout=marquee] [data-marquee-surface=tv] .section{font-size:30px}
 [data-layout=marquee] [data-marquee-surface=tv] .rowscroll{margin-right:-64px;padding-right:64px}
+/* The TV outline extends 7px beyond a poster that grows 5% on focus.
+   Retain the trailing gutter for nearest-edge remote navigation. */
+[data-layout=marquee] [data-marquee-surface=tv] .mq-home .rowscroll{margin:-24px -64px -16px -24px;padding:24px 64px 24px 24px;scroll-padding:24px 64px 24px 24px}
+[data-layout=marquee] [data-marquee-surface=tv] .mq-home .poster{scroll-margin-block:24px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-detail .hero{margin:-24px -64px 24px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-detail .dhead h1{font-size:56px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-detail .btnplay,[data-layout=marquee] [data-marquee-surface=tv] .mq-detail .actions .ghost{min-height:64px;font-size:24px}
