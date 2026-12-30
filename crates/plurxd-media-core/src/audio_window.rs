@@ -51,8 +51,21 @@ fn seconds(ms: i64) -> String {
 /// gigabytes per window, and with eight channels no TrueHD window past 17.5
 /// minutes ever came out. Zero is zero at any rate.
 pub(crate) fn resample_from(begin: i64) -> String {
+    resample("PTS", begin)
+}
+
+/// [`resample_from`] for an input stamped in coarse container ticks: every
+/// sample is placed by its count from the first timestamp. Following rounded
+/// timestamps instead cuts a few milliseconds of speech at each early one and
+/// inserts silence at each correction. Only for a caller that bounds how far the
+/// timestamps leave the count, because a real gap closes up here.
+pub(crate) fn resample_counted_from(begin: i64) -> String {
+    resample("STARTPTS+round(N/SR/TB)", begin)
+}
+
+fn resample(input_pts: &str, begin: i64) -> String {
     format!(
-        "asetpts=PTS-({begin}),aresample=16000:async=1:first_pts=0:min_comp=0:min_hard_comp=0:max_soft_comp=0,asetpts=PTS+({begin})"
+        "asetpts={input_pts}-({begin}),aresample=16000:async=1:first_pts=0:min_comp=0:min_hard_comp=0:max_soft_comp=0,asetpts=PTS+({begin})"
     )
 }
 
