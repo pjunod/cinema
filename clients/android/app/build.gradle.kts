@@ -234,6 +234,9 @@ android {
     testOptions {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
+            // One process runs every test. Gradle's default of 512 MiB ran out in
+            // CI run 22783, at 2287 tests.
+            it.maxHeapSize = "1g"
             // Robolectric downloads framework jars outside Gradle's repositories.
             it.systemProperty(
                 "robolectric.dependency.repo.url",
