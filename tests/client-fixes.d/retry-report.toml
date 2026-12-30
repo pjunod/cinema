@@ -1,19 +1,5 @@
-[[fixes]]
-id = "apple.retry-report"
-commits = ["787ebcab9be66d68d0cb9d95d9abc53c9437737f"]
-source = "clients/apple/Sources/DiagnosticTransport.swift"
-source_anchor = "static func snapshotCorrelations(_ events: [DiagnosticEvent]) -> [String] {"
-test = "clients/apple/Tests/DiagnosticCaptureTests.swift"
-test_anchor = "func testSnapshotIncludesDistinctRecentPlaybackSessions() {"
-
-[[fixes]]
-id = "android.retry-report"
-commits = ["787ebcab9be66d68d0cb9d95d9abc53c9437737f"]
-source = "clients/android/app/src/main/java/tv/plurx/app/diagnostics/DiagnosticTransport.kt"
-source_anchor = "fun snapshotCorrelations(events: List<DiagnosticEvent>): List<JsonPrimitive> ="
-test = "clients/android/app/src/test/java/tv/plurx/app/diagnostics/DiagnosticCaptureTest.kt"
-test_anchor = "@Test fun snapshotIncludesDistinctRecentPlaybackSessions() {"
-
+# One commit spans all three clients. Apple and Android exercise the same
+# recent-session rule in DiagnosticCaptureTests and DiagnosticCaptureTest.
 [[fixes]]
 id = "web.retry-report"
 commits = ["787ebcab9be66d68d0cb9d95d9abc53c9437737f"]
