@@ -69,6 +69,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -549,10 +550,11 @@ internal enum class EncoreOverlayPanel { Guide, More }
  * One control over the picture. [key] is its name to a companion remote, which
  * is not offered it without [remote]. Under a finger one may be a [round] mark
  * without words, [filled] white, or the first of those at the [end] of the row.
+ * One that is not [enabled] keeps its place, and focus, and does nothing.
  */
 internal class EncoreOverlayAction(
     val key: String, val label: String, val icon: ImageVector, val remote: Boolean = true,
-    val round: Boolean = false, val filled: Boolean = false, val end: Boolean = false, val act: () -> Unit,
+    val round: Boolean = false, val filled: Boolean = false, val end: Boolean = false, val enabled: Boolean = true, val act: () -> Unit,
 )
 
 /** Live TV's controls over its picture. */
@@ -648,7 +650,7 @@ internal fun EncorePictureOverlay(
             guide(Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(0.62f).padding(horizontal = edge).padding(bottom = bottom))
             return@Box
         }
-        RemoteOrder(if (panel == null) actions.filter { it.remote }.map { "live-overlay:${it.key}" } else emptyList())
+        RemoteOrder(if (panel == null) actions.filter { it.remote && it.enabled }.map { "live-overlay:${it.key}" } else emptyList())
         // A phone held upright has room for neither: what follows across from the title, nor every control's words.
         val narrow = touch && LocalConfiguration.current.screenWidthDp < 480
         if (onBack != null) EncoreOverlayHeading(onBack, title, status, facts, airing.next, nextBelow = narrow)
@@ -684,8 +686,8 @@ internal fun EncorePictureOverlay(
             val buttons: @Composable () -> Unit = {
                 actions.forEach { action ->
                     androidx.compose.runtime.key(action.key) {
-                        val at = (if (action.remote) Modifier.remoteAction("live-overlay:${action.key}", action.label) { action.act(); RemoteOutcome.Applied } else Modifier)
-                            .focusRequester(focusOf(action.key))
+                        val at = (if (action.remote && action.enabled) Modifier.remoteAction("live-overlay:${action.key}", action.label) { action.act(); RemoteOutcome.Applied } else Modifier)
+                            .focusRequester(focusOf(action.key)).then(if (action.enabled) Modifier else Waiting)
                         if (action.round) EncoreRoundControl(action.icon, action.label, action.filled, action.act, at)
                         else EncoreButton(action.label, action.act, at, icon = action.icon, compact = !touch)
                     }
@@ -700,7 +702,7 @@ internal fun EncorePictureOverlay(
                     val first = actions.indexOfFirst { it.end }
                     actions.forEachIndexed { index, action ->
                         if (index == first) Spacer(Modifier.weight(1f))
-                        val at = Modifier.focusRequester(focusOf(action.key))
+                        val at = Modifier.focusRequester(focusOf(action.key)).then(if (action.enabled) Modifier else Waiting)
                         if (action.round || narrow && action.end) EncoreRoundControl(action.icon, action.label, action.filled, action.act, at)
                         else EncoreButton(action.label, action.act, at, icon = action.icon)
                     }
@@ -719,6 +721,9 @@ internal fun EncorePictureOverlay(
     }
     if (panel == EncoreOverlayPanel.More) EncorePanel("More", listOf(EncorePanelTab("More", more)), onDismissMore)
 }
+
+/** A control that waits for the picture it is about. */
+private val Waiting = Modifier.alpha(0.5f).semantics { disabled() }
 
 /** A control that is only its mark, in a circle: white for the one that starts and stops the picture. */
 @Composable

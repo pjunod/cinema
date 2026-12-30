@@ -7,7 +7,11 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -478,6 +482,97 @@ class EncoreLibraryChannelsTest {
         state = playing.copy(watching = channels[2]); rig.settle()
         rig.press(Key.DirectionCenter); rig.press(Key.DirectionDown, 3); assertFocus("Stop"); rig.press(Key.DirectionCenter)
         assertNull(state.watching); assertFocus("Northfield Day"); assertTrue(rig.shows("Watch"))
+    }
+
+    private val favorites = mutableListOf<Pair<String, Boolean>>()
+
+    /** A server that keeps favorites and lists them back; a start on it never answers. */
+    private fun keepFavorites() {
+        var kept = state.channels
+        field("api").set(controller, java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PlurxApi::class.java)) { _, method, arguments ->
+            when (method.name) {
+                "setLibraryChannelFavourite" -> {
+                    val (id, to) = arguments[0] as String to (arguments[1] as tv.plurx.app.data.LibraryChannelFavourite).favourite
+                    favorites += id to to
+                    kept = kept.map { if (it.id == id) it.copy(favourite = to) else it }
+                }
+                "libraryChannels" -> kept
+                "libraryChannelGuidePage" -> retrofit2.Response.success(programmes)
+                "resolveLibraryChannel" -> { tuned += arguments[0] as String; kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED }
+                else -> kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+            }
+        })
+    }
+
+    @Test fun theFavoriteOfWhatIsPlayingIsTheOneItHasNow() {
+        open(playing); keepFavorites()
+        rig.focus("Favorites"); rig.press(Key.DirectionCenter)
+        rig.focus("Favorited"); rig.press(Key.DirectionCenter)
+        assertEquals(listOf("a" to false), favorites)
+        // It has left the list of favorites and is still the one playing.
+        assertTrue(rig.shows("No favorite channels yet.")); assertEquals("a", state.watching?.id); assertFocus("Favorite")
+        rig.press(Key.DirectionCenter)
+        assertEquals(listOf("a" to false, "a" to true), favorites)
+        assertFocus("Favorited")
+    }
+
+    @Test fun whileAChannelIsJoinedTheControlsAreAboutThatOne() {
+        open(playing); keepFavorites()
+        rig.press(Key.DirectionCenter); rig.pressBack(); rig.press(Key.DirectionDown)
+        assertEquals(listOf("c"), tuned)
+        rig.press(Key.DirectionCenter); assertFocus("Pause")
+        assertTrue(rig.shows("Northfield Day")); assertTrue(rig.shows("Joining")); assertTrue(nothingSays("Watch from start"))
+        rig.press(Key.DirectionCenter); assertEquals(false, state.paused)
+        rig.press(Key.DirectionRight, 3); assertFocus("More"); rig.press(Key.DirectionCenter)
+        rig.press(Key.DirectionDown, 2); assertFocus("Add to favorites"); rig.press(Key.DirectionCenter)
+        assertEquals(listOf("c" to true), favorites); assertEquals("a", state.watching?.id)
+        // Once it plays they are about its picture again.
+        state = state.copy(watching = state.channels.first { it.id == "c" }, busy = false); rig.settle()
+        assertTrue(rig.shows("On now")); assertTrue(rig.shows("Watch from start"))
+    }
+
+    /** A press with no time after it, so a change it asks for is still waiting. */
+    private fun flick(key: Key) = compose.onAllNodes(isRoot()).onLast().performKeyInput { pressKey(key) }
+
+    @Test fun aChangeStillWaitingEndsWithAStepBackOrAStop() {
+        open(playing, server = true)
+        rig.press(Key.DirectionCenter); rig.pressBack()
+        flick(Key.DirectionDown); flick(Key.DirectionUp); rig.settle()
+        assertEquals(emptyList<String>(), tuned); assertEquals("a", state.watching?.id)
+        flick(Key.DirectionDown); flick(Key.DirectionDown); rig.settle()
+        assertEquals(listOf("e"), tuned)
+        state = playing; rig.settle()
+        flick(Key.DirectionUp); compose.runOnIdle { controller.stop() }; rig.settle()
+        assertEquals(listOf("e"), tuned); assertNull(state.watching)
+    }
+
+    @Test fun resumingAChannelSwitchedOffMeanwhileAsksTheServer() {
+        open(playing.copy(paused = true, watching = harbor.copy(enabled = false), resolved = playing.resolved!!.copy(ends_at_ms = now - 60_000)), server = true)
+        rig.press(Key.DirectionCenter); assertFocus("Resume live"); rig.press(Key.DirectionCenter)
+        assertEquals(listOf("a"), tuned)
+    }
+
+    @Test fun choosingWhatIsPlayingInTheGuideTakesItBackFromAChangeUnderWay() {
+        open(playing, server = true)
+        rig.press(Key.DirectionCenter); rig.pressBack(); rig.press(Key.DirectionDown)
+        assertEquals(listOf("c"), tuned)
+        rig.press(Key.DirectionCenter); rig.press(Key.DirectionRight); assertFocus("Guide"); rig.press(Key.DirectionCenter)
+        assertFocus("The Long Tide"); rig.press(Key.DirectionCenter)
+        assertEquals(listOf("c", "a"), tuned)
+        assertTrue(rig.shows("Harbor Nights")); assertTrue(rig.shows("Joining"))
+        state = playing; rig.settle()
+        assertEquals(listOf("c", "a"), tuned)
+    }
+
+    @Test fun aSecondChoiceFromMoreIsTheOneNamedAndStarted() {
+        open(playing, server = true)
+        rig.press(Key.DirectionCenter); rig.pressBack(); rig.press(Key.DirectionDown)
+        rig.press(Key.DirectionCenter); rig.press(Key.DirectionRight, 3); rig.press(Key.DirectionCenter)
+        rig.press(Key.DirectionDown); assertFocus("Next channel Late Noir"); rig.press(Key.DirectionCenter)
+        assertEquals(listOf("c", "e"), tuned)
+        assertTrue(rig.shows("Late Noir"))
+        state = playing.copy(watching = channels[4], resolved = playing.resolved!!.copy(channel_id = "e")); rig.settle()
+        assertTrue(rig.shows("On now")); assertTrue(nothingSays("Joining"))
     }
 
     @Test fun theServerIsAskedForTwentyChannelsAtATimeAndEveryPage() = kotlinx.coroutines.test.runTest {
