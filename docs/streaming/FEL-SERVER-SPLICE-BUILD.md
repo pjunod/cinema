@@ -43,9 +43,10 @@ A refusal names the first incompatible field.
 The video rendition is identified by a hash of this initialization, and a
 recovered session must publish the one its viewer opened. A server that takes
 over a session issued before this change therefore keeps the copy's original
-constraints for it, and that session keeps the earlier refusal. An older server
-cannot reproduce the new initialization, so it refuses to take over a session
-started by a newer one, after a rollback or in a mixed fleet.
+constraints for it, and that session keeps the earlier refusal. The reverse
+fails when the copy declares the non-packed flag: an older server, after a
+rollback or in a mixed fleet, cannot reproduce the new initialization and
+refuses the takeover. Without that flag both versions publish the same one.
 
 ## Publication contract
 
