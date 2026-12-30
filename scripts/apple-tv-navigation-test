@@ -67,6 +67,7 @@ REQUIRED = [
     "TVMeridianNavigationTests/testPanelOwnsNativeFocusAndBackPreservesLibraryRoute",
     "TVEncoreNavigationTests/testTheTopBarAndTheLiveTVViewsFollowTheRemote",
     "TVEncoreBrowseNavigationTests/testHomeOpensOnResumeAndTheBandFollowsFocus",
+    "TVEncoreBrowseNavigationTests/testHomeIsWholeAfterAnotherTab",
     "TVEncoreBrowseNavigationTests/testTheLibraryOpensOnItsFirstTitleAndReturnsToTheOpenedOne",
     "TVEncoreBrowseNavigationTests/testATitleOpensOnResumeAndItsPickerOnTheCurrentChoice",
     "TVEncoreBrowseNavigationTests/testSearchKeepsItsResultsAndClearReturnsToTheField",

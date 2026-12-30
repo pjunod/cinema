@@ -131,18 +131,6 @@ struct EncoreTVHome<Recovery: View>: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             band
-            if feature != nil, small || action == .above {
-                // Up from the first row. It holds focus until Resume is drawn.
-                Button {} label: { Palette.bg.opacity(0.02).frame(maxWidth: .infinity).frame(height: 24) }
-                    .buttonStyle(EncoreTVUnseenButtonStyle())
-                    .focused($action, equals: .above)
-                    .disabled(card != nil && card?.shelf != rows.first?.id)
-                    .focusSection()
-                    .padding(.top, EncoreTVHomeMetrics.smallRows - 30)
-                    .accessibilityLabel(feature?.eyebrow ?? "")
-                    .accessibilityIdentifier("home-band-return")
-                    .zIndex(1)
-            }
             shelves
                 .padding(.top, small ? EncoreTVHomeMetrics.smallRows : EncoreTVHomeMetrics.fullRows)
         }
@@ -343,6 +331,20 @@ struct EncoreTVHome<Recovery: View>: View {
 
     // MARK: Rows
 
+    /// Up from the first row. It holds focus until Resume is drawn. It scrolls
+    /// with the rows, so from a lower row the row above is always nearer: it
+    /// needs no rule about when it may take focus, which two quick Ups outran.
+    @ViewBuilder private var bandReturn: some View {
+        if feature != nil, small || action == .above {
+            Button {} label: { Palette.bg.opacity(0.02).frame(maxWidth: .infinity).frame(height: 24) }
+                .buttonStyle(EncoreTVUnseenButtonStyle())
+                .focused($action, equals: .above)
+                .focusSection()
+                .accessibilityLabel(feature?.eyebrow ?? "")
+                .accessibilityIdentifier("home-band-return")
+        }
+    }
+
     private var shelves: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -351,6 +353,7 @@ struct EncoreTVHome<Recovery: View>: View {
                     ForEach(rows) { row in shelf(row).id(row.id) }
                 }
                 .scrollTargetLayout()
+                .overlay(alignment: .top) { bandReturn }
                 .padding(.bottom, 60)
             }
             .scrollTargetBehavior(.viewAligned)

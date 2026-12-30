@@ -411,7 +411,7 @@ path and the empty-Home fix): 13 journeys, none failed. Second run, at
 | Journey class | Journeys | What it holds on the television |
 |---|---|---|
 | `TVEncoreNavigationTests` | 1 | The top bar and the Live TV views follow the remote |
-| `TVEncoreBrowseNavigationTests` | 5 | Home opens on `Resume` and the band follows focus; a title's picker opens on the current choice; the library returns to the opened title; Search keeps its results; Settings panes apply at once |
+| `TVEncoreBrowseNavigationTests` | 6 | Home opens on `Resume` and the band follows focus; Home is whole, and Up and Down walk it, after another tab; a title's picker opens on the current choice; the library returns to the opened title; Search keeps its results; Settings panes apply at once |
 | `TVEncoreLiveNavigationTests` | 3 | The switcher reaches the four views; On now is remembered; full-screen controls hide, open More and return to the channel |
 | `TVEncorePlayerNavigationTests` | 1 | More opens on the current choice and Back restores it |
 | `TVMarqueeNavigationTests` | 2 | A focused tab is evenly white (also at this television's HDR output); a Home row is re-entered on the card it was left on |

@@ -377,8 +377,8 @@ the other rows      [card] [card] [card] …
   The band shrinks and shows whichever card focus rests on.
 - **Left / Right:** along the actions or the row. They stop at both ends.
 - **Up / Down between rows:** the card that row was left on.
-- **Up from the first row:** `Resume`, and the band grows back. **Up from the
-  actions:** the Home tab.
+- **Up from the first row:** `Resume`, and the band grows back, however quickly
+  the presses follow each other. **Up from the actions:** the Home tab.
 - **Select:** an action does what it says; a card opens its title. A title that
   is not in the library yet takes focus and opens nothing.
 - **Return from a title:** the control or card that opened it.

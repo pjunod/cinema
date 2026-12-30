@@ -59,6 +59,50 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         assertFocus(resume, in: app, context: "Encore Home Down from the tab", captureOnSuccess: false)
     }
 
+    /// Home is the only tab whose page runs behind the bar. Its rows and its
+    /// focus are the same after another tab as they were on arrival.
+    func testHomeIsWholeAfterAnotherTab() throws {
+        let server = try TVNavigationServer(showcase: true)
+        defer { server.stop() }
+        let app = try openHome(server)
+        defer { app.terminate() }
+        let resume = app.buttons["theater-play"]
+        XCTAssertTrue(resume.waitForExistence(timeout: 20), app.debugDescription)
+        assertFocus(resume, in: app, context: "Encore Home before another tab")
+
+        remote.press(.up)
+        let home = app.viewerTab("Home"), live = app.viewerTab("Live TV")
+        assertFocus(home, in: app, context: "Encore Home tab", captureOnSuccess: false)
+        for _ in 0..<4 where !live.hasFocus { remote.press(.right) }
+        assertFocus(live, in: app, context: "Encore Live TV tab", captureOnSuccess: false)
+        remote.press(.select)
+        waitUntil("Live TV opens", app: app, timeout: 15) { app.buttons["live-view-on-now"].exists }
+        for _ in 0..<4 where !live.hasFocus { remote.press(.up) }
+        for _ in 0..<4 where !home.hasFocus { remote.press(.left) }
+        assertFocus(home, in: app, context: "Encore back on the Home tab", captureOnSuccess: false)
+        remote.press(.select)
+        assertFocus(resume, in: app, context: "Encore Home after another tab", timeout: 10)
+
+        // The page reaches the foot of the screen, so the first row is whole.
+        XCTAssertGreaterThanOrEqual(app.otherElements["root-screen-Home"].frame.maxY, 1020)
+        // Every row down, every row back up. The two Ups follow each other as
+        // fast as the remote sends them.
+        let second = card("The Ninth Orchard", in: app)
+        let poster = app.buttons.matching(NSPredicate(format: "label == %@", "4K, Harbor of Glass, 2025")).firstMatch
+        for lap in 1...4 {
+            remote.press(.down)
+            waitUntil("Down shrinks the band, lap \(lap)", app: app, timeout: 5) { !resume.exists }
+            if lap == 1 { remote.press(.right) }
+            assertFocus(second, in: app, context: "Encore Home first row, lap \(lap)")
+            remote.press(.down)
+            assertFocus(poster, in: app, context: "Encore Home second row, lap \(lap)")
+            remote.press(.up)
+            if lap == 1 { assertFocus(second, in: app, context: "Encore Home first row again", captureOnSuccess: false) }
+            remote.press(.up)
+            assertFocus(resume, in: app, context: "Encore Home Up to Resume, lap \(lap)")
+        }
+    }
+
     func testTheLibraryOpensOnItsFirstTitleAndReturnsToTheOpenedOne() throws {
         let server = try TVNavigationServer(showcase: true)
         defer { server.stop() }
