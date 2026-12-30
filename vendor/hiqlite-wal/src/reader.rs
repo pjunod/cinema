@@ -11,6 +11,8 @@ pub enum Action {
     Logs {
         from: u64,
         until: u64,
+        /// Plurx patch 8: end the read with the record that reaches this.
+        max_bytes: usize,
         ack: flume::Sender<LogReadResponse>,
     },
     LogState(oneshot::Sender<Result<LogState, Error>>),
@@ -72,7 +74,12 @@ fn run(
 
     while let Ok(action) = rx.recv() {
         match action {
-            Action::Logs { from, until, ack } => {
+            Action::Logs {
+                from,
+                until,
+                max_bytes,
+                ack,
+            } => {
                 debug!("WAL Reader - Action::Logs - read from {from} until {until}");
                 let result = {
                     let wal_upd = wal_locked.read().unwrap();
@@ -80,7 +87,7 @@ fn run(
                     // Keep the shared layout guard through mmap creation and
                     // the complete read. Remove/truncate takes the exclusive
                     // guard before changing any path or record layout.
-                    read_requested_logs(&mut wal, from, until, &mut memo, &mut buf, &ack)
+                    read_requested_logs(&mut wal, from, until, max_bytes, &mut memo, &mut buf, &ack)
                 };
                 complete_log_read(ack, result);
             }
@@ -130,6 +137,7 @@ fn read_requested_logs(
     wal: &mut WalFileSet,
     from: u64,
     until: u64,
+    max_bytes: usize,
     memo: &mut Option<LogReadMemo>,
     buf: &mut Vec<(u64, Vec<u8>)>,
     ack: &flume::Sender<LogReadResponse>,
@@ -142,6 +150,7 @@ fn read_requested_logs(
 
     let mut from_next = from;
     let mut read_any = false;
+    let mut bytes_left = max_bytes;
 
     for log in wal.files.iter_mut() {
         if log.id_until < from_next {
@@ -170,15 +179,17 @@ fn read_requested_logs(
 
         log.mmap()?;
         buf.clear();
-        log.read_logs(file_from, file_until, memo, buf)?;
+        log.read_logs_limited(file_from, file_until, bytes_left, memo, buf)?;
         read_any = true;
+        let read_bytes = buf.iter().map(|(_id, data)| data.len()).sum();
+        bytes_left = bytes_left.saturating_sub(read_bytes);
         for (_id, data) in buf.drain(..) {
             if ack.send(LogReadResponse::Record(data)).is_err() {
                 return Ok(false);
             }
         }
 
-        if file_until == until {
+        if file_until == until || bytes_left == 0 {
             break;
         }
 
@@ -295,6 +306,7 @@ mod tests {
         tx.send(Action::Logs {
             from: 1,
             until: 2,
+            max_bytes: usize::MAX,
             ack,
         })
         .unwrap();
@@ -309,6 +321,7 @@ mod tests {
         tx.send(Action::Logs {
             from: 1,
             until: 1,
+            max_bytes: usize::MAX,
             ack,
         })
         .unwrap();
@@ -330,6 +343,52 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_limit_ends_the_read_and_the_next_one_continues_behind_it() -> Result<(), Error> {
+        let base_path = "test_data/reader_byte_limit".to_owned();
+        let _ = fs::remove_dir_all(&base_path);
+        fs::create_dir_all(&base_path)?;
+
+        let mut wal = WalFileSet::read(base_path.clone(), WAL_SIZE)?;
+        wal.active().mmap_mut()?;
+        let mut header = Vec::with_capacity(32);
+        for id in 1..=6 {
+            if id == 4 {
+                header.clear();
+                wal.roll_over(WAL_SIZE, &mut header)?;
+            }
+            header.clear();
+            wal.active().append_log(id, &[id as u8; 100], &mut header)?;
+        }
+
+        let mut memo = None;
+        let mut buf = Vec::new();
+        let mut read = |from, max_bytes| -> Result<Vec<u8>, Error> {
+            let (ack, responses) = flume::unbounded();
+            assert!(read_requested_logs(
+                &mut wal, from, 6, max_bytes, &mut memo, &mut buf, &ack
+            )?);
+            drop(ack);
+            Ok(responses
+                .iter()
+                .map(|response| match response {
+                    LogReadResponse::Record(data) => data[0],
+                    response => panic!("only records are streamed here: {response:?}"),
+                })
+                .collect())
+        };
+        assert_eq!(read(1, 150)?, [1, 2]);
+        // Across the file boundary, on the memo the short read left.
+        assert_eq!(read(3, 150)?, [3, 4]);
+        // One record larger than the limit is still returned.
+        assert_eq!(read(5, 1)?, [5]);
+        assert_eq!(read(6, usize::MAX)?, [6]);
+
+        drop(wal);
+        fs::remove_dir_all(base_path)?;
+        Ok(())
+    }
+
+    #[test]
     fn range_before_the_retained_floor_may_be_absent() -> Result<(), Error> {
         let base_path = "test_data/reader_absent_range".to_owned();
         let _ = fs::remove_dir_all(&base_path);
@@ -344,7 +403,13 @@ mod tests {
         let mut buf = Vec::with_capacity(1);
         let (ack, records) = flume::bounded(1);
         assert!(read_requested_logs(
-            &mut wal, 1, 9, &mut memo, &mut buf, &ack
+            &mut wal,
+            1,
+            9,
+            usize::MAX,
+            &mut memo,
+            &mut buf,
+            &ack
         )?);
         assert!(records.try_recv().is_err());
 
@@ -367,7 +432,7 @@ mod tests {
         let mut memo = None;
         let mut buf = Vec::with_capacity(1);
         let (ack, responses) = flume::bounded(2);
-        let result = read_requested_logs(&mut wal, 1, 10, &mut memo, &mut buf, &ack);
+        let result = read_requested_logs(&mut wal, 1, 10, usize::MAX, &mut memo, &mut buf, &ack);
         complete_log_read(ack, result);
         assert!(matches!(
             responses.recv().unwrap(),
@@ -401,7 +466,7 @@ mod tests {
         let mut memo = None;
         let mut buf = Vec::with_capacity(2);
         let (ack, responses) = flume::bounded(2);
-        let result = read_requested_logs(&mut wal, 1, 3, &mut memo, &mut buf, &ack);
+        let result = read_requested_logs(&mut wal, 1, 3, usize::MAX, &mut memo, &mut buf, &ack);
         complete_log_read(ack, result);
         assert!(matches!(
             responses.recv().unwrap(),
@@ -436,7 +501,7 @@ mod tests {
         let handle = thread::spawn(move || {
             let mut memo = None;
             let mut buf = Vec::with_capacity(2);
-            let result = read_requested_logs(&mut wal, 1, 2, &mut memo, &mut buf, &ack);
+            let result = read_requested_logs(&mut wal, 1, 2, usize::MAX, &mut memo, &mut buf, &ack);
             complete_log_read(ack, result);
             finished.send(()).unwrap();
         });

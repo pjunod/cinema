@@ -1112,7 +1112,18 @@ static struct layer open_layer(AVStream *stream, int index) {
        "bounded frame-only decoder workers");
   return out;
 }
-static void send_layer(struct layer *layer, AVPacket *packet) {
+// Only an unbounded title scan may examine subsequent packets after a
+// failed submission. The diagnostic never returns a picture to the decoder.
+static bool refit_layer_gap(AVFormatContext *input, const AVPacket *failed);
+static void check_submission(int sent, AVFormatContext *whole_title, const AVPacket *packet) {
+  if (sent == AVERROR_INVALIDDATA && whole_title &&
+      refit_layer_gap(whole_title, packet))
+    need_pairing(0, "base picture gap with displaced enhancement-layer restarts");
+  need_decoder(sent >= 0, "actual split PTS and decoder send");
+}
+
+static void send_layer_checked(struct layer *layer, AVPacket *packet,
+                               AVFormatContext *whole_title) {
   AVPacket *copy = av_packet_clone(packet);
   need(copy && av_bsf_send_packet(layer->split, copy) >= 0, "split send");
   av_packet_free(&copy);
@@ -1120,9 +1131,9 @@ static void send_layer(struct layer *layer, AVPacket *packet) {
   need(out != NULL, "split output");
   int result;
   while ((result = av_bsf_receive_packet(layer->split, out)) >= 0) {
-    need_decoder(out->pts != AV_NOPTS_VALUE &&
-                     avcodec_send_packet(layer->decoder, out) >= 0,
-                 "actual split PTS and decoder send");
+    need_decoder(out->pts != AV_NOPTS_VALUE, "actual split PTS and decoder send");
+    int sent = avcodec_send_packet(layer->decoder, out);
+    check_submission(sent, whole_title, packet);
     receive(layer);
     av_packet_unref(out);
     if (window_done)
@@ -1131,6 +1142,9 @@ static void send_layer(struct layer *layer, AVPacket *packet) {
   need(window_done || result == AVERROR(EAGAIN) || result == AVERROR_EOF,
        "split receive");
   av_packet_free(&out);
+}
+static void send_layer(struct layer *layer, AVPacket *packet) {
+  send_layer_checked(layer, packet, NULL);
 }
 #include "layer_join.h"
 #include "refit_mode.h"

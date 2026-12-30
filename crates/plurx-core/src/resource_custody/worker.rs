@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 mod tests;
 
 #[cfg(all(target_os = "linux", test))]
-mod fixtures;
+pub(crate) mod fixtures;
 
 const MAX_OWNED_OPERATIONS: usize = 2048;
 
@@ -73,6 +73,8 @@ pub struct CustodyJournal {
     /// and memory, and therefore hold nothing any more, but are not settled.
     #[cfg(target_os = "linux")]
     ended_obligations: BTreeSet<Uuid>,
+    #[cfg(target_os = "linux")]
+    rebooted_producers: BTreeSet<Uuid>,
     #[cfg(target_os = "linux")]
     recovery_candidates_r: Mutex<
         Vec<(
@@ -159,6 +161,12 @@ impl CustodyJournal {
                 "fixture settlement reply gate already installed",
             )
         })
+    }
+
+    /// The next operation this worker runs gets one uncertain COMMIT.
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) fn fail_next_commit_for_test(&self, fault: fixtures::CommitFault) {
+        fixtures::fail_next_commit(self.journal_id, fault);
     }
 
     /// Blocking startup only. Keep the returned reconstruction authoritative and
@@ -325,9 +333,19 @@ impl CustodyJournal {
         #[cfg(target_os = "linux")]
         let ended_obligations =
             ended_processes::select(&snapshot, &options.owner, &exited_instances);
-        // The ledger charges none of these, so a prepare must not count them.
         #[cfg(target_os = "linux")]
-        storage.ended_obligations.clone_from(&ended_obligations);
+        let rebooted_producers = ended_processes::rebooted_producers(
+            &snapshot,
+            &options.owner,
+            &exited_instances,
+            &ended_obligations,
+        );
+        // The ledger counts a producer for none of these, so a prepare must
+        // not either.
+        #[cfg(target_os = "linux")]
+        {
+            storage.ended_obligations = &ended_obligations | &rebooted_producers;
+        }
         #[cfg(not(target_os = "linux"))]
         transaction::register_owner(&mut storage.connection, &options.owner)?;
         storage.verify()?;
@@ -347,6 +365,8 @@ impl CustodyJournal {
                 // Lock lifetime includes every admitted queue operation and proof.
                 let _daemon_lock = daemon_lock;
                 while let Ok(work) = receiver.recv() {
+                    #[cfg(all(target_os = "linux", test))]
+                    fixtures::before_run(&mut storage);
                     let result = run(&mut storage, owner_id, &worker_book, &work.operation);
                     // Exact fixture-only delayed acknowledgment, after actual
                     // COMMIT/result storage and after every run() guard drops.
@@ -374,6 +394,8 @@ impl CustodyJournal {
                 exited_instances,
                 #[cfg(target_os = "linux")]
                 ended_obligations,
+                #[cfg(target_os = "linux")]
+                rebooted_producers,
                 #[cfg(target_os = "linux")]
                 recovery_candidates_r: Mutex::new(recovery_candidates_r),
             },
@@ -415,6 +437,12 @@ impl CustodyJournal {
     #[cfg(target_os = "linux")]
     pub(crate) fn ended_obligations(&self) -> &BTreeSet<Uuid> {
         &self.ended_obligations
+    }
+    /// Recovered producers without a process, because the host has rebooted.
+    /// Their files stay charged. See `ended_processes`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rebooted_producers(&self) -> &BTreeSet<Uuid> {
+        &self.rebooted_producers
     }
     /// Stand in for the reconstruction of one extinct rolling-copy graph.
     #[cfg(all(test, target_os = "linux"))]
@@ -920,6 +948,30 @@ impl CustodyJournal {
         }
         Ok(PendingOperation { id, receiver })
     }
+    /// Prepares whose COMMIT outcome is unknown. Each refuses every later
+    /// prepare and arm until `retry` resolves the same command, so finding one
+    /// must not depend on its caller. An operation still running is not one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn uncertain_prepares(&self) -> Vec<Uuid> {
+        let Ok(book) = self.book.lock() else {
+            return Vec::new();
+        };
+        book.operations
+            .iter()
+            .filter(|(_, owned)| {
+                owned.try_lock().is_ok_and(|operation| {
+                    !operation.queued
+                        && matches!(&operation.result, Some(Err(error))
+                            if error.certainty == CommitCertainty::Unknown)
+                        && matches!(
+                            operation.operation.command,
+                            Command::Prepare { .. } | Command::PrepareTyped { .. }
+                        )
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
     /// Main may forget a completed non-settlement command, including a definitive
     /// failure with no possible commit. Unknown results must retain exact retry.
     /// Durable operation history remains on disk; late UUID reuse still refuses.
@@ -1198,10 +1250,15 @@ fn run(
         }
     }
     let result = transaction::execute(storage, &operation.operation, owner).map_err(|mut e| {
-        if prior_unknown || e.kind == ErrorKind::Storage {
-            e.certainty = CommitCertainty::Unknown;
-        } else if e.certainty == CommitCertainty::NotStarted {
-            e.certainty = CommitCertainty::RolledBack;
+        // A failure before COMMIT stored nothing, storage errors included. It
+        // leaves an EARLIER uncertain COMMIT of this same operation uncertain
+        // unless the transaction itself read that the operation is absent.
+        if e.certainty == CommitCertainty::NotStarted {
+            e.certainty = if prior_unknown {
+                CommitCertainty::Unknown
+            } else {
+                CommitCertainty::RolledBack
+            };
         }
         e.bind(operation.operation.id, affected)
     });

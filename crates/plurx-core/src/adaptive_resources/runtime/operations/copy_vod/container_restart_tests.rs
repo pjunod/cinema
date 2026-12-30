@@ -21,8 +21,11 @@ use crate::adaptive_resources::runtime::operations::{
     native_result_fixture::{Gate, Kind},
 };
 use crate::adaptive_resources::runtime::{daemon_owner, tests::options};
+use crate::adaptive_resources::{FamilyRoleDemand, WorkloadDemand};
 use crate::pid_namespace_fixture::{spawn, spawn_unprivileged, Container};
-use crate::resource_custody::{BootIdentity, InstallationContext};
+use crate::resource_custody::{
+    BootIdentity, InstallationContext, MemberKind, OwnerIdentity, RecoveryMethod,
+};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -121,6 +124,7 @@ fn container_restart_process_entry() {
                 "settle" => settle(&root).await,
                 "replay" => replay(&root),
                 "failed-removal" => failed_removal(&root).await,
+                "rebooted" => rebooted(&root).await,
                 "launch-elsewhere" => launch_elsewhere(&root).await,
                 held => hold(&root, held.strip_prefix("hold:").expect("a known step")).await,
             }
@@ -520,6 +524,11 @@ fn restart_in_place(root: &Path) -> ! {
 }
 
 fn reopen(root: &Path) -> NodeResourceRuntime {
+    reopen_with(root, |_| {})
+}
+
+/// `edit` changes what the restarted daemon knows about itself.
+fn reopen_with(root: &Path, edit: impl FnOnce(&mut OwnerIdentity)) -> NodeResourceRuntime {
     // The two fixtures name their nodes differently. A restart keeps the name.
     let (node, cluster): (String, String) = journal(root)
         .query_row(
@@ -538,6 +547,7 @@ fn reopen(root: &Path) -> NodeResourceRuntime {
             backdate(&root.join("renditions"));
         }
     }
+    edit(&mut owner);
     let mut runtime = NodeResourceRuntime::open_with_rendition_root(
         options(root, owner, InstallationContext::Existing),
         root.join("renditions"),
@@ -666,6 +676,108 @@ async fn failed_removal(root: &Path) {
     let (phase, holders) = row(root);
     assert_ne!(phase, "settled");
     assert_eq!(holders, 0);
+}
+
+/// The host has rebooted since the job ran, so the kernel has another boot ID.
+/// The job is charged for its files alone, and a new producer starts: the
+/// ledger admits it and the journal prepares it.
+async fn rebooted(root: &Path) {
+    let child = output_directory(root);
+    let before = (listing(&child), row(root));
+    let runtime = reopen_with(root, |owner| {
+        owner.os_boot = BootIdentity::Known {
+            value: Uuid::new_v4(),
+            provider: "linux_kernel_boot_id".into(),
+            version: 1,
+        };
+    });
+    runtime
+        .finish_daemon_startup()
+        .await
+        .expect("a held job never stops the daemon");
+    let files = ResourceVector {
+        scratch_bytes: runtime.recovery().obligations[0].resources.scratch_bytes,
+        ..ResourceVector::default()
+    };
+    assert_ne!(files, ResourceVector::default());
+    let accounting = runtime.accounting().expect("restored");
+    assert_eq!(accounting.used, files);
+    assert_eq!(accounting.unknown_held, 1);
+    assert_eq!(accounting.unknown_peak_producers, 0);
+    assert!(runtime.has_unreconciled_custody());
+    assert!(runtime.protects_output_path(&child));
+
+    let one = ResourceVector {
+        cpu_ns_per_second: 1,
+        peak_memory_bytes: 1,
+        handles: 3,
+        processes: 1,
+        ..ResourceVector::default()
+    };
+    runtime
+        .update_capacity(1, Metric::Known(files.checked_add(one).expect("a sum")))
+        .expect("observed bounds");
+    let roles = [FamilyRoleDemand {
+        role: FamilyRole::Video,
+        demand: WorkloadDemand {
+            resources: Metric::Known(one),
+            limit_epoch: 1,
+            trial: false,
+        },
+        retained: None,
+    }];
+    let producer = runtime
+        .prepare_typed_families_claiming(
+            &[FamilyDemand {
+                identity: runtime.new_family().expect("a family"),
+                roles: &roles,
+            }],
+            vec![TypedGraphPlan {
+                attempt_id: None,
+                members: vec![TypedMemberPlan::Legacy(PlannedMember {
+                    member_id: Uuid::new_v4(),
+                    kind: MemberKind::Root,
+                    adapter: Adapter::ProcessRoot,
+                    adapter_version: 1,
+                    domain: "fixture-root".into(),
+                    locator: "never-entered-root".into(),
+                    recovery: RecoveryMethod::LiveOnly {
+                        reason: "unentered preparation fixture".into(),
+                    },
+                    owned_by: None,
+                    depends_on: Vec::new(),
+                    maximum_cardinality: 1,
+                    protected_paths: Vec::new(),
+                })],
+            }],
+            Some(&[MemoryClaim::UnknownProducerPeak]),
+            deadline(),
+        )
+        .expect("the ledger admits a new producer");
+    runtime
+        .resolve_preparation(&producer, deadline())
+        .await
+        .expect("the journal prepares it");
+    let accounting = runtime.accounting().expect("one producer");
+    assert_eq!(accounting.unknown_peak_producers, 1);
+    runtime
+        .cancel_preparation(&producer, deadline())
+        .await
+        .expect("cancelled");
+    runtime
+        .forget_preparation(producer)
+        .await
+        .expect("forgotten");
+    assert_eq!(runtime.accounting().expect("restored").used, files);
+    runtime.drain().expect("journal closed");
+    let job: String = journal(root)
+        .query_row(
+            "SELECT phase FROM obligations ORDER BY rowid LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the job");
+    assert_eq!((listing(&child), (job, 0)), before);
 }
 
 /// The next start validates the whole history: the retirement and the
@@ -1488,4 +1600,16 @@ fn a_reboot_does_not_settle_a_job_whose_process_was_never_recorded() {
     let root = killed_daemon("copy+unobserved", Recorded::DaemonAlone);
     let boot = Uuid::new_v4().to_string();
     restart_here(step(root.path(), "hold:unobserved").env(BOOT, &boot));
+}
+
+/// The files say that they were written since this kernel started, so the start
+/// may not remove them. A start after a second reboot finds the same job and admits a producer too.
+#[test]
+fn recorded_reboot_leaves_the_output_charged_and_admits_a_new_producer() {
+    for writer in ["encode", "encode+write", "copy", "copy+read", "indexed"] {
+        let root = killed_daemon(writer, Recorded::DaemonAlone);
+        for _ in 0..2 {
+            restart_here(&mut step(root.path(), "rebooted"));
+        }
+    }
 }

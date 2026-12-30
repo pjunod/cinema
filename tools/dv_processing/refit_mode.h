@@ -88,6 +88,7 @@
 // (refit_sparse.h).
 
 #include "refit_picture.h"
+
 #include "refit_compose.h"
 #include "refit_topleft.h"
 
@@ -119,6 +120,114 @@ static uint8_t *refit_records;
 static size_t refit_records_capacity;
 static struct budget_io refit_io = {.fd = -1, .upstream = -1};
 static AVIOContext *refit_avio;
+
+// Keep only the position of a shared closed restart during normal decoding.
+// The parser and the bounded replay below run only after a rejected packet.
+static int64_t refit_anchor_pts = AV_NOPTS_VALUE;
+
+struct refit_reader {
+  AVBSFContext *split;
+  AVCodecParserContext *parser;
+  AVCodecContext *codec;
+};
+
+static bool refit_reader_open(struct refit_reader *r, AVStream *stream, int index) {
+  const AVBitStreamFilter *filter = av_bsf_get_by_name("dovi_split");
+  if (!filter || av_bsf_alloc(filter, &r->split) < 0 ||
+      avcodec_parameters_copy(r->split->par_in, stream->codecpar) < 0)
+    return false;
+  r->split->time_base_in = stream->time_base;
+  if (av_opt_set(r->split, "mode", index ? "el" : "bl_rpu", AV_OPT_SEARCH_CHILDREN) < 0 ||
+      av_bsf_init(r->split) < 0)
+    return false;
+  r->parser = av_parser_init(AV_CODEC_ID_HEVC);
+  r->codec = avcodec_alloc_context3(avcodec_find_decoder(AV_CODEC_ID_HEVC));
+  if (!r->parser || !r->codec ||
+      avcodec_parameters_to_context(r->codec, r->split->par_out) < 0)
+    return false;
+  r->parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
+  return true;
+}
+
+// Derive full POC from each layer's parameter sets and first slice. Never
+// substitute the inherited AU timestamp or a preceding picture's parser value.
+static int refit_parse_poc(struct refit_reader *r, const AVPacket *au, AVPacket *out) {
+  if (av_packet_ref(out, au) < 0 || av_bsf_send_packet(r->split, out) < 0 ||
+      av_bsf_receive_packet(r->split, out) < 0 || out->size <= 0)
+    return -1;
+  uint8_t *parsed;
+  int size = 0;
+  r->parser->output_picture_number = -1;
+  int used = av_parser_parse2(r->parser, r->codec, &parsed, &size, out->data,
+                              out->size, au->pts, au->dts, au->pos);
+  bool complete = used == out->size && size == out->size;
+  av_packet_unref(out);
+  if (!complete || av_bsf_receive_packet(r->split, out) != AVERROR(EAGAIN))
+    return -1;
+  return r->parser->output_picture_number;
+}
+
+// Terminal path only. Revisit the held source from the last shared IDR, using
+// fresh splitters. Never submit another packet, publish output or update the
+// statistics/resume point. A partial proof leaves the original failure alone.
+static bool refit_layer_gap(AVFormatContext *input, const AVPacket *failed) {
+  if (refit_anchor_pts == AV_NOPTS_VALUE || failed->pts <= refit_anchor_pts ||
+      failed->pos < 0)
+    return false;
+  int index = failed->stream_index;
+  AVStream *stream = input->streams[index];
+  const AVCodecParameters *par = stream->codecpar;
+  if (par->extradata_size < 23 || par->extradata[0] != 1)
+    return false;
+  unsigned width = 1u + (par->extradata[21] & 3);
+  struct refit_reader readers[2] = {0};
+  struct refit_gap gap = {0};
+  AVPacket *next = av_packet_alloc(), *out = av_packet_alloc();
+  bool rejected_seen = false;
+  uint64_t charged = refit_io.remote ? refit_io.requested_bytes : refit_io.bytes;
+  uint64_t allowance = UINT64_C(64) << 20;
+  if (charged < refit_io.read_limit && refit_io.read_limit - charged > allowance)
+    refit_io.read_limit = charged + allowance;
+  if (!next || !out || !refit_reader_open(&readers[0], stream, 0) ||
+      !refit_reader_open(&readers[1], stream, 1) ||
+      avformat_seek_file(input, index, INT64_MIN, refit_anchor_pts, refit_anchor_pts, 0) < 0)
+    goto done;
+  for (unsigned i = 0; i < 512 && !gap.confirmed; i++) {
+    if (av_read_frame(input, next) < 0 || next->size < 0 ||
+        next->size > REFIT_MAX_PACKET_BYTES || (uint64_t)next->size > allowance)
+      break;
+    allowance -= (uint64_t)next->size;
+    if (next->stream_index == index) {
+      enum refit_anchor bl, el;
+      if (!next->size || (next->flags & (AV_PKT_FLAG_CORRUPT | AV_PKT_FLAG_DISCARD)) ||
+          !refit_anchors(next->data, (size_t)next->size, width, &bl, &el) ||
+          (!gap.count && next->pts != refit_anchor_pts) ||
+          (gap.count && bl == REFIT_IDR && el == REFIT_IDR))
+        break;
+      int bp = refit_parse_poc(&readers[0], next, out);
+      int ep = refit_parse_poc(&readers[1], next, out);
+      // Do not attribute an unrelated decoder failure to drift that
+      // only begins later in this group.
+      if (bp != ep && next->pos == failed->pos && next->pts == failed->pts &&
+          next->size == failed->size && !memcmp(next->data, failed->data, next->size))
+        rejected_seen = true;
+      refit_observe_gap(&gap, bl, el, next->pts, bp, ep);
+      if (!gap.count)
+        break;
+    }
+    av_packet_unref(next);
+  }
+done:
+  av_packet_free(&next);
+  av_packet_free(&out);
+  for (int i = 0; i < 2; i++) {
+    av_bsf_free(&readers[i].split);
+    if (readers[i].parser)
+      av_parser_close(readers[i].parser);
+    avcodec_free_context(&readers[i].codec);
+  }
+  return rejected_seen && gap.confirmed;
+}
 
 // A presentation time in stream ticks, as a scene line wrote it.
 static int64_t refit_ticks(const char *text) {
@@ -861,12 +970,20 @@ static int refit_main(int argc, char **argv) {
       // Bounded modes may read ahead beyond their last requested picture.
       // M7 has its own coded-window checks. Only classify whole-title stats.
       const AVCodecParameters *par = stream->codecpar;
-      if (!strcmp(argv[1], "--refit-stats") && refit_last == INT64_MAX &&
-          par->extradata_size >= 23 && par->extradata[0] == 1 && packet->size > 0)
-        need_pairing(!refit_missing_el(packet->data, (size_t)packet->size,
-                                       1u + (par->extradata[21] & 3)),
+      bool whole = !strcmp(argv[1], "--refit-stats") && refit_last == INT64_MAX &&
+                   par->extradata_size >= 23 && par->extradata[0] == 1 && packet->size > 0;
+      if (whole) {
+        unsigned width = 1u + (par->extradata[21] & 3);
+        need_pairing(!refit_missing_el(packet->data, (size_t)packet->size, width),
                      "missing enhancement-layer picture in coded AU");
-      send_layer(&layers[0], packet);
+        if (packet->flags & AV_PKT_FLAG_KEY) {
+          enum refit_anchor bl, el;
+          if (refit_anchors(packet->data, (size_t)packet->size, width, &bl, &el) &&
+              bl == REFIT_IDR && el == REFIT_IDR)
+            refit_anchor_pts = packet->pts;
+        }
+      }
+      send_layer_checked(&layers[0], packet, whole ? input : NULL);
       if (!window_done && !base_only)
         send_layer(&layers[1], packet);
     }

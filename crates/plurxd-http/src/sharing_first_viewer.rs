@@ -21,7 +21,8 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
 struct FirstViewer {
     user_id: i64,
-    /// A deleted account's ID can be given to a new one; this tells them apart.
+    /// Older builds could give a deleted account's ID to a new one; this tells
+    /// them apart.
     username: String,
     created_at: i64,
 }
@@ -326,8 +327,20 @@ mod tests {
         approve(&state, id).await;
         assert!(state.store.delete_user(gone.id).await.expect("deleted"));
         let new = user(&state, "new").await;
-        assert_eq!(new.id, gone.id, "the store reuses the ID");
+        assert_ne!(new.id, gone.id, "the store never reuses the ID");
         let import = summary(&state, id).await;
+        assert_eq!(waiting(&state, &import).await.expect("read"), None);
+
+        // An older build could still have handed the ID on: the choice then
+        // names the new account's ID beside the deleted account's identity.
+        let key = key(import.id, import.assignment_generation);
+        let first = serde_json::json!(FirstViewer {
+            user_id: new.id,
+            username: gone.username,
+            created_at: gone.created_at,
+        });
+        let stored = state.store.put_setting(&key, &first.to_string()).await;
+        stored.expect("stored");
         assert_eq!(waiting(&state, &import).await.expect("read"), None);
     }
 }

@@ -1071,10 +1071,29 @@ fn next_sequence(tx: &Transaction<'_>) -> Result<i64, CustodyError> {
     Ok(next)
 }
 
+/// Run one operation, and be the only judge of its commit certainty:
+/// `NotStarted` says nothing about an earlier attempt of the same operation,
+/// `RolledBack` means its own transaction read that the operation is absent and
+/// did not reach COMMIT, and everything from COMMIT on is `Unknown`.
 pub(super) fn execute(
     storage: &mut storage::Storage,
     operation: &QueuedOperation,
     owner: Uuid,
+) -> Result<OperationResult, CustodyError> {
+    let mut reached = CommitCertainty::NotStarted;
+    execute_tracked(storage, operation, owner, &mut reached).map_err(|mut error| {
+        if error.certainty == CommitCertainty::NotStarted {
+            error.certainty = reached;
+        }
+        error
+    })
+}
+
+fn execute_tracked(
+    storage: &mut storage::Storage,
+    operation: &QueuedOperation,
+    owner: Uuid,
+    reached: &mut CommitCertainty,
 ) -> Result<OperationResult, CustodyError> {
     scratch::bootstrap::discard_staged_fold();
     storage.verify()?;
@@ -1113,6 +1132,7 @@ pub(super) fn execute(
         }
         decoded
     } else {
+        *reached = CommitCertainty::RolledBack;
         let current: Vec<u8> = tx.query_row(
             "SELECT current_owner_id FROM journal_meta WHERE singleton=1",
             [],
@@ -1197,7 +1217,16 @@ pub(super) fn execute(
     // Errors before COMMIT are a rollback (Transaction's drop performs it).
     // COMMIT errors are deliberately Unknown, even SQLite errors that usually
     // mean rollback. The exact operation is retained for positive reread/retry.
-    if let Err(_error) = tx.commit() {
+    *reached = CommitCertainty::Unknown;
+    #[cfg(test)]
+    let committed = if std::mem::take(&mut storage.fail_commit_once) {
+        tx.rollback().and(Err(rusqlite::Error::InvalidQuery))
+    } else {
+        tx.commit()
+    };
+    #[cfg(not(test))]
+    let committed = tx.commit();
+    if committed.is_err() {
         let mut error = CustodyError::new(ErrorKind::Storage, "custody commit result uncertain");
         error.certainty = CommitCertainty::Unknown;
         return Err(error);
@@ -1370,7 +1399,7 @@ pub(super) fn execute(
 
 /// The journal's current owner, with the copies this process has proven
 /// extinct live and the earlier daemons' obligations that it has proven to
-/// hold nothing. Prepares are decided for the three together.
+/// have no producer. Prepares are decided for the three together.
 #[derive(Clone, Copy)]
 struct LiveOwner<'a> {
     id: Uuid,
@@ -1384,8 +1413,9 @@ struct LiveOwner<'a> {
 /// processless known role (a direct read) has no native peak, as in the
 /// ledger. Its bytes stay in the aggregate. A copy whose process tree is
 /// proven extinct, live or by restart, owns no live peak either. An obligation
-/// that ended with its daemon has no producer at all, whatever it claimed; the
-/// ledger charges nothing for it on the same proof.
+/// that ended with its daemon, or whose processes a reboot ended, has no
+/// producer at all, whatever it claimed; the ledger counts none for it on the
+/// same proof.
 fn check_memory_claim_combination(
     tx: &Transaction<'_>,
     live: LiveOwner<'_>,

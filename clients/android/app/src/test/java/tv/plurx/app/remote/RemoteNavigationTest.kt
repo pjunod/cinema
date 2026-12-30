@@ -39,6 +39,16 @@ class RemoteNavigationTest {
         assertEquals(RemoteOutcome.Applied, navigation.dispatch(action("select"), navigation.context))
         assertEquals(1, applied)
     }
+    @Test fun aCardAPixelTallerIsNotBelowItsNeighbour() {
+        val navigation = RemoteNavigationCoordinator()
+        navigation.enter("library", "library") { true }
+        navigation.setOrder("library", listOf("left", "right", "more"))
+        navigation.register("library", "left", RemoteNavigationCoordinator.Entry("one", "Left", Rect(0f, 0f, 100f, 151f), {}) { RemoteOutcome.Applied })
+        navigation.register("library", "right", RemoteNavigationCoordinator.Entry("two", "Right", Rect(110f, 0f, 210f, 150f), {}) { RemoteOutcome.Applied })
+        navigation.nativeFocus("library", "right", "two", true)
+        assertEquals(RemoteOutcome.Applied, navigation.dispatch(action("navigate", "down"), navigation.context))
+        assertEquals("more", navigation.requestedFocus)
+    }
     @Test fun unknownModalAndRetiredRouteFenceCapturedActionsAndSensitiveState() {
         val navigation = RemoteNavigationCoordinator()
         navigation.enter("home", "home") { true }; navigation.setOrder("home", listOf("button"))
@@ -82,6 +92,8 @@ class RemoteNavigationTest {
         assertEquals("playback", RemoteRoutes.category("live-tv?channel={channel}"))
         assertEquals("library", RemoteRoutes.category("library/{ids}/{name}"))
         assertEquals("library", RemoteRoutes.category("shared-libraries"))
+        assertEquals("the page Encore has in its place", "library", RemoteRoutes.category("libraries"))
+        assertEquals("library", RemoteRoutes.category(tv.plurx.app.ui.SHARED_LIBRARY_ROUTE))
         listOf("live-tv-settings", "live-tv-admin", "library/admin", "player/settings", "sharing-settings", "shared-libraries/admin", "remote-devices").forEach { route -> assertEquals("restricted", RemoteRoutes.category(route)) }
     }
 

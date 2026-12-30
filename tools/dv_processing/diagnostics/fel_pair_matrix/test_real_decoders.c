@@ -251,6 +251,12 @@ static const struct real_case cases[] = {
     {"el_decoder_beyond_window", "late layer",
      {"closed_b0_k8", "closed_b0_k8"}, 0, 32, 0, 0, 0, 20,
      {"IPPPPPPPI", "IPPPPPPPI"}, true},
+    // Lose the last BL picture before an IDR, then the last EL picture
+    // before the next IDR. No references are broken. Every AU still has
+    // both layers, and the EL inherits the surviving BL picture's time.
+    {"layer_drift", "picture loss with inherited timestamps",
+     {"base_without_7", "enhancement_without_15"}, 0, 23, 0, 0, 0, 0,
+     {"IPPPPPPIPPPPPPPI", "IPPPPPPPIPPPPPPI"}, false},
 };
 enum { CASES = sizeof(cases) / sizeof(cases[0]) };
 
@@ -589,6 +595,10 @@ static const struct expected expected[CASES][2][POLICIES] = {
       OK(0, 0, 32), OK(7, 0, 25)},
      {PAIRING(0, STRICT_CAPACITY), PAIRING(0, STRICT_CAPACITY), OK(6, 0, 26),
       OK(6, 0, 26), OK(7, 0, 25)}},
+    // layer_drift: the shipped rule accepts eight wrong pictures between
+    // the two losses. Keep this counterexample visible until the rule changes.
+    SAME(OK(15, 8, 0), PAIRING(7, IDENTITY_NO_ANCHOR), OK(15, 0, 8),
+         OK(15, 8, 0), OK(15, 8, 0)),
 };
 
 static int failures;
@@ -612,6 +622,17 @@ static bool same_reason(const char *a, const char *b) {
   return (!a && !b) || (a && b && !strcmp(a, b));
 }
 
+// Keep the original POC and encoded luma of every survivor. Drop only
+// the last picture of a closed group so both decoders still run cleanly.
+static struct stream omit_before_idr(struct stream stream, int index) {
+  if (index < 1 || index + 1 >= stream.count || stream.au[index + 1].type != 'I')
+    die("expected a picture just before an IDR", stream.name);
+  stream.count--;
+  for (int k = index; k < stream.count; k++)
+    stream.au[k] = stream.au[k + 1];
+  return stream;
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: test_real_decoders STREAM_DIR\n");
@@ -633,10 +654,15 @@ int main(int argc, char **argv) {
                       {&lenient_policy, &lenient}};
   static const char *const names[] = {"closed_b3_k8",  "closed_b0_k8", "closed_b0_k16",
                                       "closed_b3_k16", "radl_b3_k8",   "open_b3_k8"};
-  enum { STREAMS = sizeof(names) / sizeof(names[0]) };
-  static struct stream streams[STREAMS];
+  enum { CLOSED_B0_K8 = 1, STREAMS = sizeof(names) / sizeof(names[0]) };
+  enum { BASE_GAP = STREAMS, ENHANCEMENT_GAP, ALL_STREAMS };
+  static struct stream streams[ALL_STREAMS];
   for (int i = 0; i < STREAMS; i++)
     streams[i] = load(argv[1], names[i]);
+  streams[BASE_GAP] = omit_before_idr(streams[CLOSED_B0_K8], 7);
+  streams[BASE_GAP].name = "base_without_7";
+  streams[ENHANCEMENT_GAP] = omit_before_idr(streams[CLOSED_B0_K8], 15);
+  streams[ENHANCEMENT_GAP].name = "enhancement_without_15";
   // The helper's own counts: one with a GPU decoder, four in software.
   static const int worker_counts[2] = {1, 4};
   unsigned control_wrong = 0;
@@ -644,8 +670,8 @@ int main(int argc, char **argv) {
     const struct real_case *c = &cases[i];
     const struct stream *stream[FPM_LAYERS] = {NULL, NULL};
     for (int layer = 0; layer < FPM_LAYERS; layer++)
-      for (int s = 0; s < STREAMS; s++)
-        if (!strcmp(c->stream[layer], names[s]))
+      for (int s = 0; s < ALL_STREAMS; s++)
+        if (!strcmp(c->stream[layer], streams[s].name))
           stream[layer] = &streams[s];
     if (!stream[FPM_BL] || !stream[FPM_EL])
       die("unknown stream", c->name);
@@ -716,8 +742,9 @@ int main(int argc, char **argv) {
                   e->reason ? e->reason : "");
           failures++;
         }
-        if (p == STRICT || p == IDENTITY) {
-          check(real.wrong == 0, c->name, threads, policy, "wrong pairs", real.wrong, 0);
+        if (p == IDENTITY || p == STRICT) {
+          if (p == IDENTITY || strcmp(c->name, "layer_drift"))
+            check(real.wrong == 0, c->name, threads, policy, "wrong pairs", real.wrong, 0);
           check(real.base_only == 0, c->name, threads, policy, "base-only frames",
                 real.base_only, 0);
         }

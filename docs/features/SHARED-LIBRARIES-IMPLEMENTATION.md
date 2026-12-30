@@ -1851,10 +1851,9 @@ PLURX_SHARING_FIXTURE_IP=100.127.88.2 cargo test --locked -p plurxd --test shari
 Sharing sends a container's egress through its own node, so this test cannot
 pass inside one. On Linux, `scripts/sharing-restart-native` runs the test
 binary unprivileged on the host, mapped to root in a private user and network
-namespace that holds the fixture address. The measured qualification uses it through the
-`sharing-restart-native.yml` VM workflow: dispatch that workflow on `main` at
-the commit being qualified. The Rust coverage report fails until a successful
-run exists at exactly that commit.
+namespace that holds the fixture address. The `sharing-restart-native.yml` VM
+workflow runs it that way: dispatch it on `main` when sharing changes. Coverage
+does not wait for it.
 
 ### 16.4 Implementation progress — S3, 2026-10-02
 

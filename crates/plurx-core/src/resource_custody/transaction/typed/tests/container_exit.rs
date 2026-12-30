@@ -175,6 +175,13 @@ impl Job {
         job.resources.scratch_bytes = plan.limits.reserved_storage_bytes;
         job.resources.peak_memory_bytes = plan.limits.resident_memory_bytes;
         job.resources.handles = u64::from(plan.limits.live_handles);
+        // What a software encode and a rolling copy claim: one process with an
+        // unknown native peak.
+        job.resources.cpu_ns_per_second = 1;
+        job.resources.processes = 1;
+        job.resources.hardware_slots = 0;
+        job.resources.tuner_slots = 0;
+        job.memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
         job.manifest = manifest.clone();
         let handle = prepare(&mut fixture).obligations[0].clone();
         let mut job = Self {
@@ -1146,6 +1153,146 @@ fn a_commit_that_fails_after_the_removal_is_repeated_by_the_next_start() {
     assert_eq!(job.snapshot().obligations.len(), 1);
     job.close(owner.owner_id, &closure).unwrap();
     assert!(job.snapshot().obligations.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+const PRODUCER_CONFLICT: &str = "unknown producer peak conflicts with an active producer";
+
+/// The host rebooted while an encode or a rolling copy ran. No process of it is
+/// left, so it holds no producer slot, on this start or on any later one. Its
+/// output is still on disk, so the job stays recorded as it was.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_encode_left_by_an_earlier_boot_does_not_refuse_a_new_producer() {
+    left_by_an_earlier_boot_does_not_refuse_a_new_producer(false, false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_trial_encode_left_by_an_earlier_boot_does_not_refuse_a_new_producer() {
+    left_by_an_earlier_boot_does_not_refuse_a_new_producer(false, true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_rolling_copy_left_by_an_earlier_boot_does_not_refuse_a_new_producer() {
+    left_by_an_earlier_boot_does_not_refuse_a_new_producer(true, false).await;
+}
+
+#[cfg(target_os = "linux")]
+async fn left_by_an_earlier_boot_does_not_refuse_a_new_producer(copy: bool, trial: bool) {
+    use super::planning::namespace_extinction::{
+        on_another_boot, prepare_unknown_producer, reopen,
+    };
+    for contained in [false, true] {
+        let mut job = if contained {
+            Job::contained(copy)
+        } else {
+            Job::started(copy)
+        };
+        job.publish(OutputKey::Init);
+        let left = job.handle.obligation_id();
+        let row = |connection: &Connection| -> (String, String, Vec<u8>, i64, Option<String>) {
+            connection
+                .query_row(
+                    "SELECT phase,memory_claim,resources,sequence,settlement_json
+                     FROM obligations WHERE obligation_id=?1",
+                    [left.as_bytes()],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .unwrap()
+        };
+        let Fixture {
+            _root: root,
+            storage,
+            ..
+        } = job.fixture;
+        if trial {
+            let group = Uuid::new_v4();
+            let changed = storage
+                .connection
+                .execute(
+                    "UPDATE obligations SET trial_group_id=?1",
+                    [group.as_bytes()],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+            let changed = storage
+                .connection
+                .execute(
+                    r#"UPDATE operations SET result_json=replace(result_json,'"trial":null',?1)
+                       WHERE instr(result_json,'"trial":null')"#,
+                    [format!(r#""trial":"{group}""#)],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        }
+        let before = row(&storage.connection);
+        assert_eq!(before.1, "unknown_producer");
+        drop(storage);
+        for marker in [2, 3] {
+            let owner = on_another_boot(marker);
+            let journal = reopen(root.path(), &owner);
+            prepare_unknown_producer(&journal, &owner)
+                .await
+                .unwrap_or_else(|error| panic!("contained {contained}, start {marker}: {error:?}"));
+            // The producer of this instance still holds the only slot.
+            assert_eq!(
+                prepare_unknown_producer(&journal, &owner)
+                    .await
+                    .unwrap_err()
+                    .message,
+                PRODUCER_CONFLICT
+            );
+            journal.drain().expect("journal closed");
+        }
+        // Nothing was written about it: an older release can still open this.
+        let journal = root.path().join("resource-custody/obligations.sqlite3");
+        assert_eq!(row(&Connection::open(journal).unwrap()), before);
+    }
+}
+
+/// The daemon was not the init of a PID namespace and ended on this boot. Its
+/// encode or copy may still run.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_job_left_on_the_same_boot_still_refuses_a_new_producer() {
+    use super::planning::namespace_extinction::{prepare_unknown_producer, reopen};
+    for copy in [false, true] {
+        let job = Job::started(copy);
+        let Fixture {
+            _root: root,
+            storage,
+            ..
+        } = job.fixture;
+        // Nothing but the owner row says how that daemon ran.
+        storage
+            .connection
+            .execute(
+                "UPDATE owners SET daemon_process_json=json_set(daemon_process_json,'$.pid',7)",
+                [],
+            )
+            .unwrap();
+        drop(storage);
+        let owner = init_owner("7:4026532811", 89_920_990);
+        let journal = reopen(root.path(), &owner);
+        assert_eq!(
+            prepare_unknown_producer(&journal, &owner)
+                .await
+                .unwrap_err()
+                .message,
+            PRODUCER_CONFLICT
+        );
+        journal.drain().expect("journal closed");
+    }
 }
 
 /// The live extinction fact frees the producer slot only for this owner's own

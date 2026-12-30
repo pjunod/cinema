@@ -543,3 +543,19 @@ decide whether an entry is held: `local_failure_kind`, `apply_error`,
 `note_local_failure`, `hold_entry_on_local_failure` and
 `RebuildFlag::condemn`. Model, configuration, property and fairness bytes are
 unchanged. This is source review, not TLC execution or qualification.
+
+## Leadership moves off a held leader — source review on 2026-12-28
+
+The section above says a leader whose disk stays full "stays leader". It now
+hands leadership to a voter whose storage works, 5 seconds after the first
+refused attempt (`yield_leadership_while_held` in
+`crates/plurx-core/src/cluster/membership.rs`). `cluster-check held-leader`
+measures the first accepted write. **PRM-backend** still fails while no
+healthy voter can win, on a one-node install, and for calls already accepted
+by the old leader, so the model claims no progress there either.
+
+Row 27's pin is refreshed. The pinned writer loop gained one arm,
+`LimitDatabasePages`, which only the `validation-test-helpers` feature
+compiles. The transaction arm is unchanged, and so are the model,
+configuration and properties. This is source review, not TLC execution or
+qualification.

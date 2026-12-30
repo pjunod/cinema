@@ -746,6 +746,27 @@ pub(super) fn expected_fingerprint(
     objects: &[SchemaObject],
     statements: &[String],
 ) -> Result<String, StoreError> {
+    let scratch = replay_schema(objects, statements)?;
+    let expected = collect_sqlite(&scratch)?;
+    verify_union(backend, &expected)?;
+    fingerprint(&expected)
+}
+
+/// Called only after the original bridge plan passed expected_fingerprint.
+#[cfg(feature = "hiqlite-store")]
+pub(super) fn installed_bridge_fingerprint(
+    objects: &[SchemaObject],
+    statements: &[String],
+) -> Result<String, StoreError> {
+    let scratch = replay_schema(objects, statements)?;
+    scratch.execute_batch(super::OFFLINE_STORED_SUBTITLE_COLUMN)?;
+    fingerprint(&collect_sqlite(&scratch)?)
+}
+
+fn replay_schema(
+    objects: &[SchemaObject],
+    statements: &[String],
+) -> Result<Connection, StoreError> {
     if objects.len() > 40
         || objects.iter().map(|object| object.sql.len()).sum::<usize>() > 256 * 1024
     {
@@ -762,9 +783,7 @@ pub(super) fn expected_fingerprint(
     for statement in statements {
         scratch.execute_batch(statement)?;
     }
-    let expected = collect_sqlite(&scratch)?;
-    verify_union(backend, &expected)?;
-    fingerprint(&expected)
+    Ok(scratch)
 }
 
 /// Called before the ordinary SQLite dispatcher can reinterpret old ordinals.

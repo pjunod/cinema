@@ -109,6 +109,42 @@ test("auth and subtitle-selection changes fence late Use responses",async()=>{
   }
 });
 
+test("a remembered saved caption is not handed to hls.js under its rendition's name",async()=>{
+  for(const engine of [{subtitleTrack:0},null]){
+    const {ctx}=harness(),player=ctx.PLAYER,video=ctx.document.getElementById("video"),added=[];
+    // The stream's own rendition is this very track, with the same name.
+    player.subs=[{index:0,source:"downloaded",text:true,native:true,ai:true,language:"en",title:"English",downloaded_subtitle_id:CAPTION}];
+    Object.assign(player,{curSub:0,offset:0,captionIntentSerial:1,sessionId:SESSION,hls:engine,preplay:{subtitle:0,subtitleTrackId:CAPTION}});
+    video.appendChild=node=>{added.push(node);return node;};
+    video.querySelectorAll=()=>[];video.textTracks=[];ctx.tok=url=>url;
+    vm.runInContext(fs.readFileSync(path.join(WEB,"player/directed-change.js"),"utf8"),ctx);
+    assert.equal(ctx.nativeHlsSubtitleOrdinal(player,0),-1);
+    await ctx.attachPlaybackSubtitle(video,player,0);
+    assert.equal(added.length,1);
+    assert.match(added[0].src,/subs\/stored\.vtt\?track_id=/);
+    assert.equal(added[0].srclang,"en");
+    if(engine){assert.ok(!added[0].label);assert.equal(engine.subtitleTrack,-1);}
+    else assert.ok(added[0].label);
+  }
+});
+
+test("a saved caption re-timed after a seek leaves hls.js no default rendition to show beside it",async()=>{
+  const {ctx}=harness(),player=ctx.PLAYER,video=ctx.document.getElementById("video"),picks=[];
+  player.subs=[{index:0,source:"downloaded",text:true,native:true,ai:true,language:"en",title:"English",downloaded_subtitle_id:CAPTION}];
+  // hls.js picks a default rendition once its manifest arrives, unless a
+  // choice was made before then. An unchanged -1 is still a choice.
+  const engine={get subtitleTrack(){return -1;},set subtitleTrack(track){picks.push(track);}};
+  Object.assign(player,{curSub:0,offset:10,captionIntentSerial:1,sessionId:SESSION,hls:engine,preplay:{subtitle:0,subtitleTrackId:CAPTION}});
+  video.querySelectorAll=()=>[];video.textTracks=[];ctx.tok=url=>url;
+  video.addTextTrack=()=>({mode:"disabled",cues:[],addCue(cue){this.cues.push(cue);},removeCue(cue){this.cues.splice(this.cues.indexOf(cue),1);}});
+  ctx.window.VTTCue=class{constructor(startTime,endTime,text){Object.assign(this,{startTime,endTime,text});}};
+  ctx.fetch=async()=>{assert.deepEqual(picks,[-1],"chosen before anything is awaited");return new Response("WEBVTT\n\n00:00:12.000 --> 00:00:14.000\nHello\n");};
+  vm.runInContext(fs.readFileSync(path.join(WEB,"player/directed-change.js"),"utf8"),ctx);
+  await ctx.attachPlaybackSubtitle(video,player,0);
+  assert.deepEqual(picks,[-1]);
+  assert.equal(video._vsubs.mode,"showing");assert.equal(video._vsubs.cues.length,1);assert.equal(video._vsubs.cues[0].startTime,2);
+});
+
 function externalTimingHarness(){
   const {ctx}=harness(),player=ctx.PLAYER,video=ctx.document.getElementById("video");
   const track={index:2,source:"downloaded",downloaded_subtitle_id:"provider:71",native:true};

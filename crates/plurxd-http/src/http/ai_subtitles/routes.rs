@@ -4,7 +4,7 @@ use crate::ai_subtitles::{
     settings,
 };
 use crate::{
-    http::{error::ApiError, extract::AuthUser},
+    http::{ai_subtitles::text_start, error::ApiError, extract::AuthUser},
     state::AppState,
 };
 use axum::{
@@ -15,7 +15,7 @@ use axum::{
 use plurx_core::{
     domain::{MediaFile, User},
     store::{
-        ai_subtitles::{Intent, IntentAccess, IntentRoute, JoiningWork},
+        ai_subtitles::{AudioFallback, Intent, IntentAccess, IntentRoute, JoiningWork},
         background_jobs::JobPayload,
         subtitle_translation::{digest, SourceRevision, SpeechTask},
         subtitle_translation_mutation::{TranslationAction, TranslationMutation},
@@ -160,6 +160,11 @@ pub(crate) async fn start(
         } else {
             None
         };
+        let quality = audio_quality(
+            input.quality.unwrap_or(options.quality),
+            input.playback_id.is_some() || input.position_ms.is_some(),
+        );
+        let mut audio_fallback = None;
         let (route, track_index, language, text_input_sha256) = if let Some(index) = matched {
             (IntentRoute::Download, index, None, None)
         } else {
@@ -180,38 +185,45 @@ pub(crate) async fn start(
                 .await?
                 .iter()
                 .any(|worker| worker["status"] == "verified");
-            for choice in choices {
+            let audio = choices.iter().find_map(|choice| match choice {
+                selection::Source::Audio(track, _) if options.from_audio => Some(track.index),
+                _ => None,
+            });
+            for choice in &choices {
                 match choice {
                     selection::Source::Text(track, language) if text_ready => {
-                        match crate::subtitle_text_translation::input_bytes(
+                        // One that is unusable, or whose extraction just failed,
+                        // is passed over: the next choice may still work.
+                        if let Ok(bytes) = crate::subtitle_text_translation::cached_input_bytes(
                             &crate::subtitle_translation_app::text_worker(&state),
                             &file,
                             track.index,
                         )
                         .await
                         {
-                            Ok(bytes) => {
-                                chosen = Some((
-                                    IntentRoute::Text,
-                                    track.index,
-                                    Some(language),
-                                    Some(hex::encode(Sha256::digest(bytes))),
-                                ));
-                                break;
-                            }
-                            // The text track is fine but no CPU thread came
-                            // free to read it: ask again rather than falling
-                            // through to a far costlier route.
-                            Err(why) if crate::subtitles::is_sidecar_pending_error(&why) => {
-                                return Err(ApiError::TypedRetry {
-                                    status: StatusCode::SERVICE_UNAVAILABLE,
-                                    code: "subtitle_pending",
-                                    message: why,
-                                    retry_after_seconds:
-                                        crate::http::hls::SIDECAR_PENDING_RETRY_AFTER_SECS,
+                            if let Some(track_index) = audio {
+                                audio_fallback = Some(AudioFallback {
+                                    track_index,
+                                    speech_profile_id:
+                                        crate::subtitle_translation::profile::for_quality(
+                                            SpeechTask::TranslateToEnglish,
+                                            quality,
+                                        )
+                                        .id()?,
                                 });
                             }
-                            Err(_) => {}
+                            // Before the receipt exists: the job may be
+                            // submitted only after this answer.
+                            if quota_blocks(&state, &user, &file, choice, quality).await? {
+                                return Err(ai_subtitles::busy());
+                            }
+                            chosen = Some((
+                                IntentRoute::Text,
+                                track.index,
+                                Some(language.clone()),
+                                bytes.map(|bytes| hex::encode(Sha256::digest(bytes))),
+                            ));
+                            break;
                         }
                     }
                     selection::Source::Audio(track, _) if options.from_audio => {
@@ -234,10 +246,6 @@ pub(crate) async fn start(
             } else {
                 SpeechTask::TranslateToEnglish
             };
-            let quality = audio_quality(
-                input.quality.unwrap_or(options.quality),
-                input.playback_id.is_some() || input.position_ms.is_some(),
-            );
             Some(crate::subtitle_translation::profile::for_quality(task, quality).id()?)
         } else {
             None
@@ -251,7 +259,7 @@ pub(crate) async fn start(
                 issued_at_ms,
                 IntentAccess::Reserve {
                     request_id: input.request_id.clone(),
-                    intent: Intent {
+                    intent: Box::new(Intent {
                         playback_id: input
                             .playback_id
                             .clone()
@@ -270,7 +278,11 @@ pub(crate) async fn start(
                             .and_then(|index| file.downloaded_subtitle(index))
                             .map(|caption| caption.stable_id()),
                         text_input_sha256,
-                    },
+                        viewer_released: false,
+                        preparation: None,
+                        preparation_failed: None,
+                        audio_fallback,
+                    }),
                 },
             )
             .await?;
@@ -296,53 +308,45 @@ pub(crate) async fn start(
                 return Ok(Json(operation(&state, &user, &file, &intent).await?));
             }
             IntentRoute::Text => {
-                let language = intent
-                    .language
-                    .clone()
-                    .ok_or_else(|| ApiError::Internal("Missing subtitle language".into()))?;
-                let response = crate::subtitle_text_translation::api::create(
+                let cached = crate::subtitle_text_translation::cached_input_bytes(
                     &crate::subtitle_translation_app::text_worker(&state),
-                    &user,
-                    file.id,
+                    &file,
                     intent.track_index,
-                    crate::subtitle_text_translation::api::CreateRequest::ai_start(
-                        intent.id.clone(),
-                        &file,
-                        language,
-                        intent.text_input_sha256.clone(),
-                    ),
                 )
-                .await?;
-                response["job_id"]
-                    .as_str()
-                    .ok_or_else(|| ApiError::Internal("Missing text translation job".into()))?
-                    .to_owned()
+                .await;
+                if matches!(cached, Ok(None)) {
+                    text_start::resume(&state, &user, &file, &intent);
+                } else {
+                    intent = match text_start::link(&state, &user, &file, &intent).await {
+                        Ok(intent) => intent,
+                        Err(error) => {
+                            // Refused now: nothing may start it later.
+                            text_start::fail(&state, &user, &intent, &error).await?;
+                            return Err(error);
+                        }
+                    };
+                }
+                return Ok(Json(operation(&state, &user, &file, &intent).await?));
             }
-            IntentRoute::Audio => start_audio(&state, &user, &file, &intent).await?,
+            IntentRoute::Audio => start_audio(&state, &user, &file, &intent, false).await?,
         };
         let id = intent.id.clone();
         intent = state
             .store
-            .ai_subtitle_intent(
-                user.id,
-                now(),
-                IntentAccess::Link {
-                    request_id: input.request_id,
-                    id,
-                    producer_id,
-                },
-            )
+            .ai_subtitle_intent(user.id, now(), IntentAccess::Link { id, producer_id })
             .await?
             .ok_or_else(|| conflict("request_conflict", "The subtitle request changed"))?;
     }
     Ok(Json(operation(&state, &user, &file, &intent).await?))
 }
 
-async fn start_audio(
+/// `admitted`: the request already holds one of its user's places.
+pub(super) async fn start_audio(
     state: &AppState,
     user: &User,
     file: &MediaFile,
     intent: &Intent,
+    admitted: bool,
 ) -> Result<String, ApiError> {
     use crate::subtitle_translation::{config, profile, selected_file_capability};
     use crate::subtitle_translation_app::eligible_worker;
@@ -405,12 +409,14 @@ async fn start_audio(
     let retry = existing.as_ref().filter(|row| {
         row["state"] == "stopped" || (row["state"] == "failed" && row["reason"] != "source_changed")
     });
-    ai_subtitles::may_start_new(
-        state.store.as_ref(),
-        user,
-        if retry.is_some() { None } else { joining },
-    )
-    .await?;
+    if !admitted {
+        ai_subtitles::may_start_new(
+            state.store.as_ref(),
+            user,
+            if retry.is_some() { None } else { joining },
+        )
+        .await?;
+    }
     let playback_id = intent.playback_id.clone().unwrap_or_default();
     let position_ms = if playback_id.is_empty() {
         0
@@ -538,12 +544,52 @@ async fn operation(
         .0)
 }
 
+/// What a text translation's partial cues are read with.
+struct TextProgress {
+    payload: JobPayload,
+    /// Known once the first slice is published.
+    total_cues: Option<u64>,
+}
+
+/// The time range around a window whose cues are all translated. Text is
+/// translated from the viewer's playhead, so the finished cues can start
+/// anywhere: this is the unbroken run of them that reaches into the window.
+/// It reaches the start of the film only from the first cue, and its end only
+/// from the last; a gap between runs is never reported as ready.
+fn text_coverage(
+    cues: &[plurx_core::store::subtitle_text_translation::TextTranslationCue],
+    total_cues: Option<u64>,
+    duration_ms: i64,
+    from: i64,
+    to: i64,
+) -> Option<(i64, i64)> {
+    cues.chunk_by(|a, b| a.cue_index + 1 == b.cue_index)
+        .filter_map(|run| {
+            let (first, last) = (run.first()?, run.last()?);
+            let start = if first.cue_index == 0 {
+                0
+            } else {
+                first.start_ms
+            };
+            let end = if total_cues == Some(u64::from(last.cue_index) + 1) {
+                duration_ms.max(last.end_ms)
+            } else {
+                last.end_ms
+            };
+            Some((start, end))
+        })
+        // A window can touch a run left behind by a seek as well as the one
+        // being watched. The longer overlap is the one that serves it.
+        .filter(|(start, end)| *start < to && *end > from)
+        .max_by_key(|(start, end)| end.min(&to) - start.max(&from))
+}
+
 async fn operation_with_text_payload(
     state: &AppState,
     user: &User,
     file: &MediaFile,
     intent: &Intent,
-) -> Result<(Value, Option<JobPayload>), ApiError> {
+) -> Result<(Value, Option<TextProgress>), ApiError> {
     let mut text_payload = None;
     let producer = || {
         intent
@@ -609,6 +655,17 @@ async fn operation_with_text_payload(
                 language,
             )
         }
+        IntentRoute::Text if intent.producer_id.is_none() => {
+            let (status, reason) = text_start::progress(intent);
+            (
+                status,
+                None,
+                file.duration_ms.unwrap_or_default(),
+                0.0,
+                json!(reason),
+                None,
+            )
+        }
         IntentRoute::Text => {
             // Receipt and job retention differ. A missing terminal job must
             // not make the file's next subtitle choice return a 404.
@@ -619,7 +676,10 @@ async fn operation_with_text_payload(
             .await?
             {
                 Some((row, payload)) => {
-                    text_payload = Some(payload);
+                    text_payload = Some(TextProgress {
+                        payload,
+                        total_cues: row["progress"]["total"].as_u64().filter(|total| *total > 0),
+                    });
                     row
                 }
                 None => json!({"state":"failed","reason":"job_expired"}),
@@ -694,6 +754,7 @@ pub(crate) async fn status(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let (intent, file) = resolved_intent(&state, &user, id).await?;
+    text_start::resume(&state, &user, &file, &intent);
     Ok(Json(operation(&state, &user, &file, &intent).await?))
 }
 
@@ -741,6 +802,7 @@ async fn published_cues(
             row["profile"]["core_ms"].as_i64().unwrap_or(0),
             original_from,
             original_to,
+            None,
         )
         .await?;
         cues.into_iter()
@@ -786,6 +848,7 @@ pub(crate) async fn cues(
         ));
     }
     let (intent, file) = resolved_intent(&state, &user, id).await?;
+    text_start::resume(&state, &user, &file, &intent);
     let (summary, text_payload) =
         operation_with_text_payload(&state, &user, &file, &intent).await?;
     let (cues, coverage): (Vec<Value>, Option<(i64, i64)>) = if summary["state"] == "complete" {
@@ -818,6 +881,7 @@ pub(crate) async fn cues(
                         row["profile"]["core_ms"].as_i64().unwrap_or(0),
                         from,
                         to,
+                        Some(producer()?),
                     )
                     .await?;
                     (cues.into_iter().map(|cue| json!({"start_ms":cue.start_ms,"end_ms":cue.end_ms,"text":cue.text})).collect(), coverage)
@@ -826,16 +890,15 @@ pub(crate) async fn cues(
                 }
             }
             IntentRoute::Text => {
-                let cues = match text_payload {
-                    Some(payload) => state.store.read_text_translation_cues(payload).await?,
-                    None => Vec::new(),
+                let (cues, total_cues) = match text_payload {
+                    Some(text) => (
+                        state.store.read_text_translation_cues(text.payload).await?,
+                        text.total_cues,
+                    ),
+                    None => (Vec::new(), None),
                 };
-                let ready = cues
-                    .iter()
-                    .enumerate()
-                    .take_while(|(i, cue)| *i as u32 == cue.cue_index)
-                    .last()
-                    .map(|(_, cue)| (0, cue.end_ms));
+                let duration_ms = summary["duration_ms"].as_i64().unwrap_or(0);
+                let ready = text_coverage(&cues, total_cues, duration_ms, from, to);
                 let visible = cues
                     .into_iter()
                     .filter(|cue| cue.start_ms < to && cue.end_ms > from)
@@ -892,7 +955,22 @@ pub(crate) async fn update_viewer(
     }
     ai_subtitles::may_start(state.store.as_ref(), &user).await?;
     let (intent, file) = resolved_intent(&state, &user, id).await?;
-    if intent.route == IntentRoute::Audio {
+    if intent.route == IntentRoute::Text {
+        // The worker translates onwards from here.
+        state
+            .store
+            .ai_subtitle_intent(
+                user.id,
+                now(),
+                IntentAccess::MoveTextViewer {
+                    id: intent.id.clone(),
+                    playback_id: playback(&intent, input.playback_id)?,
+                    position_ms: input.position_ms,
+                },
+            )
+            .await?;
+        text_start::resume(&state, &user, &file, &intent);
+    } else if intent.route == IntentRoute::Audio {
         let playback_id = playback(&intent, input.playback_id)?;
         let operation_id = intent
             .producer_id
@@ -1261,4 +1339,67 @@ pub(crate) async fn describe(
         "alternatives":alternatives,
         "operation":progress,
     })))
+}
+
+#[cfg(test)]
+mod text_coverage_tests {
+    use super::text_coverage;
+    use plurx_core::store::subtitle_text_translation::TextTranslationCue;
+
+    /// Ten-second cues with ten-second pauses: cue 3 runs from 1:00 to 1:10.
+    fn cues(indexes: &[u32]) -> Vec<TextTranslationCue> {
+        indexes
+            .iter()
+            .map(|index| TextTranslationCue {
+                cue_index: *index,
+                input_sha256: String::new(),
+                id: index.to_string(),
+                start_ms: i64::from(*index) * 20_000,
+                end_ms: i64::from(*index) * 20_000 + 10_000,
+                text: "Text".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn translated_text_is_ready_only_in_the_unbroken_run_around_the_window() {
+        let film = 1_000_000;
+        // Translated around 10:00, with nothing before it.
+        let ahead = cues(&[30, 31, 32]);
+        assert_eq!(
+            text_coverage(&ahead, Some(50), film, 590_000, 635_000),
+            Some((600_000, 650_000))
+        );
+        assert_eq!(text_coverage(&ahead, Some(50), film, 0, 45_000), None);
+        // Two runs: each window sees its own, never the gap between them.
+        let two = cues(&[0, 1, 30, 31]);
+        assert_eq!(
+            text_coverage(&two, Some(50), film, 0, 45_000),
+            Some((0, 30_000))
+        );
+        assert_eq!(
+            text_coverage(&two, Some(50), film, 600_000, 645_000),
+            Some((600_000, 630_000))
+        );
+        assert_eq!(text_coverage(&two, Some(50), film, 100_000, 145_000), None);
+        // A window that also touches the run behind it reports the one watched.
+        let near = cues(&[0, 1, 2, 4, 5, 6]);
+        assert_eq!(
+            text_coverage(&near, Some(50), film, 45_000, 115_000),
+            Some((80_000, 130_000))
+        );
+        // A pause between two finished cues is ready.
+        assert_eq!(
+            text_coverage(&ahead, Some(50), film, 611_000, 619_000),
+            Some((600_000, 650_000))
+        );
+        // The last cue reaches the end of the film, once the count is known.
+        let tail = cues(&[48, 49]);
+        assert_eq!(
+            text_coverage(&tail, Some(50), film, 992_000, 999_000),
+            Some((960_000, film))
+        );
+        assert_eq!(text_coverage(&tail, None, film, 992_000, 999_000), None);
+        assert_eq!(text_coverage(&[], None, film, 0, 45_000), None);
+    }
 }

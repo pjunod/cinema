@@ -633,6 +633,18 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BranchOnRowsAffected,
     },
+    // Deleting an account reads whether its adaptive playback history is
+    // closed, and only then lifts the ledger's two fences around the delete.
+    // The read, the delete and the fences' return are one boundary: a crash
+    // or a new attempt in between must not leave the ledger unfenced.
+    // Immediate, so no other writer can open work after the read.
+    SqliteTransactionSite {
+        module: "users.rs",
+        method: "delete_user_row",
+        is_async: false,
+        mechanism: TransactionMechanism::RusqliteImmediateTransaction,
+        shape: TransactionShape::ReadBranchWrite,
+    },
     // Counting the rows an eight-hex prefix matches and deleting the one it
     // matched are one boundary because the count is the authorization: a
     // prefix that matched two rows must delete neither, and a prefix that
@@ -1802,7 +1814,9 @@ mod tests {
         // deletes the guard in one batch (`retire_dv_recovery_guard_intent`).
         // Device sign-in redemption adds one fixed mint/spend batch, and the
         // start one for the request with its nearby-prompt opt-in.
-        assert_eq!(methods.len(), 130);
+        // Account deletion adds one: `delete_user_row`, which keeps closed
+        // adaptive playback history.
+        assert_eq!(methods.len(), 131);
     }
 
     mod source_inventory {

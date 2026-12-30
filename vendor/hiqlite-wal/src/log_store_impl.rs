@@ -14,6 +14,11 @@ use std::ops::RangeBounds;
 use tokio::sync::oneshot;
 use tracing::debug;
 
+/// Plurx patch 8: the serialized size at which a limited read ends. The entry
+/// that reaches it is still returned, so one read holds less than this plus one
+/// entry. OpenRaft reads this way to replicate and to apply.
+const LIMITED_READ_BYTES: usize = 4 * 1024 * 1024;
+
 const BINCODE_CONFIG: Configuration<LittleEndian, Fixint> = bincode::config::legacy();
 
 #[inline(always)]
@@ -36,7 +41,15 @@ where
         &mut self,
         range: RB,
     ) -> Result<Vec<T::Entry>, StorageError<T::NodeId>> {
-        try_get_log_entries::<T, _>(&self.reader, range).await
+        try_get_log_entries::<T, _>(&self.reader, range, usize::MAX).await
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<T::Entry>, StorageError<T::NodeId>> {
+        try_get_log_entries::<T, _>(&self.reader, start..end, LIMITED_READ_BYTES).await
     }
 }
 
@@ -48,7 +61,15 @@ where
         &mut self,
         range: RB,
     ) -> Result<Vec<T::Entry>, StorageError<T::NodeId>> {
-        try_get_log_entries::<T, _>(&self.tx, range).await
+        try_get_log_entries::<T, _>(&self.tx, range, usize::MAX).await
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<T::Entry>, StorageError<T::NodeId>> {
+        try_get_log_entries::<T, _>(&self.tx, start..end, LIMITED_READ_BYTES).await
     }
 }
 
@@ -60,6 +81,7 @@ async fn try_get_log_entries<
 >(
     tx: &flume::Sender<reader::Action>,
     range: RB,
+    max_bytes: usize,
 ) -> Result<Vec<T::Entry>, StorageError<T::NodeId>> {
     let from = match range.start_bound() {
         Bound::Included(i) => *i,
@@ -76,11 +98,16 @@ async fn try_get_log_entries<
     let mut res: Vec<T::Entry> = Vec::new();
 
     let (ack, rx) = flume::bounded(1);
-    tx.send_async(reader::Action::Logs { from, until, ack })
-        .await
-        .map_err(|err| StorageError::IO {
-            source: StorageIOError::read_logs(&err),
-        })?;
+    tx.send_async(reader::Action::Logs {
+        from,
+        until,
+        max_bytes,
+        ack,
+    })
+    .await
+    .map_err(|err| StorageError::IO {
+        source: StorageIOError::read_logs(&err),
+    })?;
 
     loop {
         let response = rx.recv_async().await.map_err(|err| StorageError::IO {
