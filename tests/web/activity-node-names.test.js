@@ -659,6 +659,7 @@ test("several blocked scans are each named with their own reason, and their text
   assert.equal(items.length, 2);
   assert.match(items[0].t, /&lt;|<b>films/, "raw title is carried; the painter escapes it");
   const h = load(baseDetail({scans: [queuedScan("<b>films</b>", "root <x> unreadable", 1), queuedScan("tv", "root missing", 2)]}));
+  h.run("activityNowHtml(); activityToggle('lane:attn')");
   const html = h.run("activityNowHtml()");
   assert.match(html, /&lt;b&gt;films&lt;\/b&gt; scan is blocked/);
   assert.match(html, /root &lt;x&gt; unreadable/);

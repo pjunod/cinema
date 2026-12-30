@@ -228,14 +228,12 @@ release-build, and container checks run as parallel jobs only when the diff can
 affect their contracts. Ready pull requests run the unit suite in the fast Rust
 lane. After the current-head and base gate passes, it publishes the PR gate
 badge; the PR lint badge updates when that PR also ran the Rust lane. Coverage
-comes from an explicitly enrolled full Forgejo run on `main`. First dispatch
-[sharing-restart-native.yml](../.forgejo/workflows/sharing-restart-native.yml)
-on `main`, then at once dispatch
-[ci.yml](../.forgejo/workflows/ci.yml) at the same commit with
-`measure_coverage=true` and that commit as `coverage_main_sha`. The coverage
-report fails unless the native run has passed by then. An unmerged
-promotion head cannot be measured, because the native run is admitted only
-from `main`. The bounded coverage
+comes from an explicitly enrolled full Forgejo run on `main`: dispatch
+[ci.yml](../.forgejo/workflows/ci.yml) with
+`measure_coverage=true` and that commit as `coverage_main_sha`. The sharing
+daemon restart test runs separately, in
+[sharing-restart-native.yml](../.forgejo/workflows/sharing-restart-native.yml),
+and coverage does not wait for it. The bounded coverage
 job replaces the usual workspace unit invocation and VOD restart tests in
 that run and covers the ignored sharing suites, except the daemon restart test
 that the native run supplies, and the remaining augmented suites. The

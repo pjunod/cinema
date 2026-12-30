@@ -108,7 +108,7 @@ runtime; slice 1 settled the first and slice 2 the other two.
 
 | Surface | `present_nodes` off (default) | `present_nodes` on |
 |---|---|---|
-| Native picker | One row per cluster id, titled with the server name. | The same row, expandable to its nodes; choosing a node pins the session to it. |
+| Native picker | One row per cluster id, titled with the server name an operator chose. While the name is still the default `plurx`, the title is the hostname Bonjour announces (for a cluster, that of one of its announced nodes, so it can change when that node goes away), because every unnamed server reports the same default. | The same row, expandable to its nodes; choosing a node pins the session to it. |
 | Native saved server | Cluster id, token, and the last known node list, persisted. | The same, plus the pinned node when one was chosen. |
 | Native requests | Any voter on the node list; reads fail over along it. | A pinned session stays on its node and reports that node's failure instead of moving. |
 | Bonjour | One record per node, TXT `id` = cluster id. Its name follows a rename only after that node restarts; GDM follows live. | Unchanged. |

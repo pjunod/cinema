@@ -1,11 +1,11 @@
 # Vendored Hiqlite WAL 0.14.0
 
 This directory is the crates.io `hiqlite-wal` 0.14.0 package, licensed under
-Apache-2.0. Plurx carries seven patches for replicated SQLite: three
-restart-recovery repairs, one writer reply repair and three Plurx policies:
+Apache-2.0. Plurx carries eight patches for replicated SQLite: three
+restart-recovery repairs, one writer reply repair and four Plurx policies:
 
 **Owner:** Paul Junod (repository owner). Rows 1-3 and 7 are generic bugs; rows 4-6
-are Plurx policies.
+and 8 are Plurx policies.
 As of 2026-11-15, row 2 has an accepted upstream mechanism; the three
 `pending M6` rows (1, 3 and 7) still need upstream coordination and a real
 public URL.
@@ -19,6 +19,7 @@ public URL.
 | 5 | Bounded writer-owned WAL runtime status | plurx policy | — | Never; Plurx owns this observational runtime status and its writer lifecycle attribution. |
 | 6 | Read-only stopped-node WAL inspection | plurx policy | — | Never; Plurx requires stopped-node boundary diagnostics without returning application payloads or reopening a writer. |
 | 7 | Keep the WAL writer alive when a vote or shutdown reply's receiver is gone | generic bug | pending M6 | Upstream release delivers the vote and shutdown replies without panicking when the caller has dropped its receiver. |
+| 8 | Bounded bytes in a limited log read | plurx policy | — | Never; Plurx bounds the entries a node holds in memory while its storage refuses to apply them. |
 
 - Missing `last_purged_log_id` metadata is reconstructed whenever the first
   retained WAL entry is above the initial log range. Snapshot installation can
@@ -99,6 +100,14 @@ public URL.
   last act, so that the send no longer panics is in the source, not in that
   run).
   Files: `src/writer.rs`.
+- **Row 8 — Byte limit on limited reads:** `limited_get_log_entries` ends a
+  read once it holds 4 MiB, and always returns at least one entry. Upstream
+  returned the whole range. OpenRaft's apply worker (row 2 of
+  `vendor/openraft/PLURX-PATCH.md`) and its replication streams both read
+  through it, so a replication batch is bounded too; both continue behind the
+  last entry they got.
+  `a_byte_limit_ends_the_read_and_the_next_one_continues_behind_it` covers it.
+  Files: `src/wal.rs`, `src/reader.rs`, `src/log_store_impl.rs`.
 
 **M1 ledger continuation, 2026-10-08:** rows 5 and 6 own the status and
 inspection surfaces and their existing plumbing previously disclosed as
@@ -132,7 +141,7 @@ reproduction, full equivalence, upgrade or patch removal is claimed.
 Remove this vendor when both halves of its exit hold. First, the rows an
 upstream release can retire (rows 1, 2, 3 and 7: the `generic bug` kind) have
 met their drop conditions in a release Plurx has upgraded to. Second, the
-`plurx policy` rows (rows 4, 5 and 6) no longer need a patch: their drop
+`plurx policy` rows (rows 4, 5, 6 and 8) no longer need a patch: their drop
 conditions are `Never` by design, so a row leaves only when upstream offers
 a way to express its policy without patching this source, or when the owner
 records that Plurx no longer needs it as a change to that row. Until then,

@@ -29,9 +29,8 @@ pub(super) fn rendition_key(recipe: &Recipe, identity: &SourceIdentity) -> Strin
         // not record one, so every copy here can hold the reordered payload.
         hasher.update(b"muxed-copy-audio-first-v1\0");
         if copy_has_audio(recipe) {
-            // The final muxed segment may now contain audio packets that
-            // an older producer discarded after the last video sample.
-            hasher.update(b"muxed-copy-short-tail-v1\0");
+            // A container-based plan can promise a segment this producer never emits.
+            hasher.update(b"muxed-copy-selected-audio-end-v2\0");
         } else {
             // Persisted silent copy plans could promise audio beyond video EOF.
             hasher.update(b"silent-copy-plan-v1\0");
@@ -119,24 +118,160 @@ pub(super) fn source_rendition_key(
     format!("source-{}", hex::encode(hasher.finalize()))
 }
 
+/// Measure only on a plan cache miss. A refusal must leave the shared
+/// put-if-absent slot empty so a later attempt can prepare it.
+impl Shared {
+    pub(super) async fn copy_audio_end_ms(
+        &self,
+        recipe: &Recipe,
+        index: &FragmentIndex,
+    ) -> Result<i64, String> {
+        if !copy_has_audio(recipe) {
+            return Ok(index_video_ms(index));
+        }
+        let evidence = self.copied_audio_evidence(recipe, true).await?;
+        let source = crate::fragment_index_cluster::open_source_fence(
+            &recipe.file,
+            recipe.source_object_version.as_deref(),
+        )
+        .await?;
+        let production = recipe_pipe_args(recipe, 0.0, cfg!(unix));
+        let probe = crate::m7_copy::copy_origin_probe_args(&production)
+            .ok_or("the copy has no source input to measure its first picture")?;
+        let program = recipe_program(recipe);
+        let video = crate::m7_copy::measure_film_origin(
+            &program,
+            &probe,
+            cfg!(unix).then_some((&source, &recipe.file)),
+            &tokio::sync::OnceCell::new(),
+            &self.runtime_cache,
+            None,
+        )
+        .await?;
+        let offset = recipe.file.audio_offset_ms;
+        if let Some(evidence) = evidence {
+            let header = evidence.header();
+            let origin = copied_audio::copied_audio_origin(header, video, index, offset)?;
+            let last = header
+                .units
+                .checked_sub(1)
+                .ok_or("empty copied audio evidence")?;
+            let start = evidence.start(last).map_err(|err| err.to_string())?;
+            if !source.unchanged().await {
+                return Err("source changed while measuring copied audio".into());
+            }
+            // The muxer retains a whole sample crossing the picture end.
+            // A tail needs a sample whose *start* reaches the boundary.
+            let rate = i128::from(header.stream.rate);
+            if (i128::from(origin) + i128::from(start)) * i128::from(index.timescale)
+                < i128::from(index.ticks()) * rate
+            {
+                return Ok(index_video_ms(index));
+            }
+            let end = i128::from(origin) + i128::from(header.end);
+            return i64::try_from(end.max(0) * 1000 / rate)
+                .map_err(|_| "copied audio end exceeds film time".into());
+        }
+
+        // Decode only the selected audio near EOF. PCM at a fixed rate
+        // supplies sample durations even when the demuxer has none. Keep
+        // source timestamps so the seek itself never becomes the origin.
+        let reopened = source.reopen(&recipe.file).await?;
+        let mut command = tokio::process::Command::new(program);
+        // A longer unselected stream can move container EOF arbitrarily far
+        // past the last picture. Seek relative to indexed video instead.
+        let seek_ms = index_video_ms(index)
+            .saturating_sub(offset)
+            .saturating_sub(4000)
+            .max(0);
+        command.args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-copyts",
+            "-ss",
+            &format!("{:.3}", seek_ms as f64 / 1000.0),
+            "-i",
+        ]);
+        if cfg!(unix) {
+            command.arg("/dev/fd/3");
+            crate::ffmpeg::inherit_file_descriptors(&mut command, &[(reopened.handle.as_ref(), 3)]);
+        } else {
+            command.arg(&recipe.file.path);
+        }
+        let ordinal = selected_audio_index(recipe);
+        command.args([
+            "-map",
+            &format!("0:a:{ordinal}"),
+            "-ar",
+            "48000",
+            "-af",
+            "asetnsamples=n=48000:p=0",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "framecrc",
+            "pipe:1",
+        ]);
+        crate::producer_spawn::configure_ffmpeg_runtime(&mut command, &self.runtime_cache);
+        let output = crate::ffmpeg::bounded_command_output_cancellable(
+            command,
+            crate::m7_copy::MEDIA_ORIGIN_PROBE_TIMEOUT,
+            64 * 1024,
+            "VOD audio end",
+            None,
+            crate::process_control::ChildWork::realtime("VOD audio end"),
+        )
+        .await?;
+        if !reopened.unchanged().await {
+            return Err("source changed while measuring encoded audio".into());
+        }
+        let report = String::from_utf8_lossy(&output.stdout);
+        let Some(packet) = last_audio_packet(&report)? else {
+            // A successful seek and a declared audio stream with no frames
+            // in the final window means the selected audio already ended.
+            return Ok(index_video_ms(index));
+        };
+        let end = packet
+            .pts
+            .checked_add(i64::try_from(packet.duration).map_err(|_| "invalid audio duration")?)
+            .ok_or("audio end overflow")?;
+        copied_audio::audio_film_time(end, packet.time_base, 1000, video, index, offset)
+    }
+}
+
+fn last_audio_packet(report: &str) -> Result<Option<crate::m7_copy::LandingPacket>, String> {
+    let base = report
+        .lines()
+        .find(|line| line.starts_with("#tb 0:"))
+        .ok_or("missing audio time base")?;
+    let Some(last) = report
+        .lines()
+        .rev()
+        .find(|line| !line.starts_with('#') && !line.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    crate::m7_copy::first_packet_time(&format!("{base}\n{last}")).map(Some)
+}
+
 /// The per-track durations `plan_copy`'s audio tail (the c58a4307 rule) is
 /// computed from — and the split matters more than either number:
 ///
 /// - `video_ms` comes honestly from the **fragment index** (the video-only
 ///   pipe's own summed ticks), because the tail is `audio_ms - video_ms` and
-///   the container duration is the max of both tracks. Using the container
+///   a container can include many other streams. Using the container
 ///   number for video makes the tail identically zero on every file, so any
 ///   title whose audio outruns its video would emit trailing audio the plan
 ///   never named — an out-of-plan chunk that poisons the rendition at the end
 ///   of every complete watch.
-/// - When the copy recipe maps audio, `audio_ms` uses the container's probed
-///   duration to account for audio that may outlast video. A silent recipe
-///   ends with indexed video, including when the source timestamps start
-///   after zero.
+/// - Audio ends on the selected track's film clock. A different soundtrack
+///   or subtitles may keep the container running long after both tracks end.
 pub(super) fn track_durations(
     index: &FragmentIndex,
     recipe: &Recipe,
-    container_ms: i64,
+    audio_end_ms: i64,
 ) -> TrackDurations {
     let video_ms = index_video_ms(index);
     if recipe.audio_excluded {
@@ -148,7 +283,7 @@ pub(super) fn track_durations(
         };
     }
     let (audio_ms, audio_bits_per_second) = if copy_has_audio(recipe) {
-        (container_ms, audio_rate(recipe))
+        (audio_end_ms, audio_rate(recipe))
     } else {
         (video_ms, 0)
     };
@@ -159,9 +294,22 @@ pub(super) fn track_durations(
     }
 }
 
-/// Mirrors the copy pipe's optional selected (or first) audio map and `-an`.
+/// Match the producer's selected (or first) audio map.
+fn selected_audio_index(recipe: &Recipe) -> i64 {
+    recipe
+        .audio_delivery
+        .as_ref()
+        .map_or(recipe.audio_index, |audio| {
+            audio.delivered_index(recipe.audio_index)
+        })
+        .unwrap_or(0)
+}
+
 fn copy_has_audio(recipe: &Recipe) -> bool {
-    let index = recipe.audio_index.unwrap_or(0);
+    if recipe.audio_excluded {
+        return false;
+    }
+    let index = selected_audio_index(recipe);
     recipe.audio_delivery.as_ref().is_none_or(|delivery| {
         !matches!(
             delivery.action,

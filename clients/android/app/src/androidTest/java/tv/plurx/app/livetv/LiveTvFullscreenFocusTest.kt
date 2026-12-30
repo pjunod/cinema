@@ -4,6 +4,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onLast
@@ -18,6 +19,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -136,6 +138,17 @@ class LiveTvFullscreenFocusTest {
 
     private fun assertInFullscreen() = compose.waitUntil(5_000) { shown("Previous channel") || shown("Next channel") }
 
+    private fun returnToGuidePage() {
+        // The system delivers Back asynchronously. Wait for the first press to
+        // hide the controls before sending the one that leaves full screen.
+        remote.back()
+        compose.waitUntil(5_000) { !shown("Previous channel") && !shown("Next channel") }
+        assertFalse("one Back should keep the picture fullscreen", shown("■ Stop"))
+        compose.onNode(isFocused()).assertExists("the fullscreen picture must hold focus with the controls hidden")
+        remote.back()
+        compose.waitUntil(5_000) { shown("Films 0") }
+    }
+
     @Test fun backFromFullScreenReturnsToTheGuideCellLastUsed() {
         watchNews()
         openGuidePage()
@@ -144,9 +157,7 @@ class LiveTvFullscreenFocusTest {
         val left = remote.focused()
         remote.select()
         assertInFullscreen()
-        remote.back()
-        remote.back()
-        compose.waitUntil(5_000) { shown("Films 0") }
+        returnToGuidePage()
         remote.awaitFocus("Back from full screen returns to $left") { it == left }
     }
 
@@ -158,9 +169,7 @@ class LiveTvFullscreenFocusTest {
         rest(buttons("Select · Fullscreen").fetchSemanticsNodes().let { if (it.isEmpty()) compose.onAllNodes(hasClickAction())[pictureIndex()] else buttons("Select · Fullscreen").onFirst() })
         remote.select()
         assertInFullscreen()
-        remote.back()
-        remote.back()
-        compose.waitUntil(5_000) { shown("Films 0") }
+        returnToGuidePage()
         remote.awaitFocus("Back from full screen returns to the programme last used") { it.contains("Films 0") }
     }
 

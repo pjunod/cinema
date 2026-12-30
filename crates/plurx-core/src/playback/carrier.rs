@@ -116,7 +116,8 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
 pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str, &str, u32)] = &[
     // FLAC beds on the muxed fMP4 remux, the route Apple sessions take:
     // AVPlayer (tvOS 27, Apple TV 4K) receipt in AUDIO-CARRIER-QUALIFICATION.md,
-    // effort E-292F8E56AD. Bit-exact against the source decode.
+    // effort E-292F8E56AD. Bit-exact against the source decode. The web player
+    // in Safari on macOS has its own receipt there (E-7C1CCB6AAD).
     (MuxedRemux, "flac", "7.1", 48_000),
     (MuxedRemux, "flac", "5.1(side)", 48_000),
 ];
@@ -137,7 +138,8 @@ pub fn carries_lossless_encode(packager: Packager, codec: &str, layout: &str, ra
 pub const OBJECT_RENDER_CELLS: &[(Packager, &str, &str, u32)] = &[
     // 7.1.4 ipcm on the muxed fMP4 remux, the route Apple sessions take:
     // AVPlayer (tvOS 27, Apple TV 4K to Sonos Arc) receipt in
-    // AUDIO-CARRIER-QUALIFICATION.md, effort E-292F8E56AD.
+    // AUDIO-CARRIER-QUALIFICATION.md, effort E-292F8E56AD. Safari on macOS has
+    // its own receipt there (E-7C1CCB6AAD).
     (MuxedRemux, "pcm_s24le", "7.1.4", 48_000),
 ];
 

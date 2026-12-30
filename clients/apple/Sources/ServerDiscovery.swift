@@ -6,6 +6,15 @@ import Network
 enum PlurxClientDefaults {
     static let port = 32400
     static let bonjourServiceType = "_plurx._tcp"
+
+    /// The name an operator gave a server, or nil when `/api/v1/server` only
+    /// reported the shipped default. Every unnamed server reports that one, so
+    /// it names none of them (`is_default_server_name` in plurx-core).
+    static func chosenServerName(_ name: String?) -> String? {
+        guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+              name.caseInsensitiveCompare("plurx") != .orderedSame else { return nil }
+        return name
+    }
 }
 
 /// One service returned by Bonjour: one node, with the TXT record it
@@ -62,10 +71,14 @@ struct DiscoveredCluster: Identifiable {
     let clusterId: String?
     let nodes: [DiscoveredServer]
 
-    /// The name to show before the server itself has been asked for one.
+    /// The announced name, which carries the hostname of a server nobody named.
+    /// Shown until, and unless, the server reports a chosen name.
     var fallbackTitle: String {
         guard clusterId != nil, let first = nodes.first else { return nodes.first?.name ?? "" }
-        return DiscoveredServer.withoutAddress(first.pickerLabel ?? first.name)
+        let label = first.pickerLabel ?? first.name, name = DiscoveredServer.withoutAddress(label)
+        // A machine with no hostname announces the default; its address is all
+        // that tells it from another.
+        return PlurxClientDefaults.chosenServerName(name) ?? label
     }
 
     /// Rows keep the order of `servers`. Inside a row the nodes go by
@@ -164,8 +177,7 @@ final class ServerDiscovery: ObservableObject {
     func setLabel(_ label: String, of node: DiscoveredServer) { nodeLabels[node.id] = label }
 
     func title(of cluster: DiscoveredCluster) -> String {
-        let name = cluster.clusterId.flatMap { facts[$0]?.name }?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name?.isEmpty == false ? name! : cluster.fallbackTitle
+        PlurxClientDefaults.chosenServerName(cluster.clusterId.flatMap { facts[$0]?.name }) ?? cluster.fallbackTitle
     }
     func label(of node: DiscoveredServer) -> String { nodeLabels[node.id] ?? node.nodeLabel }
     /// Nodes are shown, and can be pinned, only while the server presents them.

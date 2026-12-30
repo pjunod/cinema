@@ -67,6 +67,7 @@ struct EncoreTouchCard: View {
                 .opacity(item?.isOffloaded == true ? 0.5 : 1)
                 .background(Palette.surfaceHi)
                 .modifier(EncoreCardMarks(item: item, badged: badged))
+                .encoreSharedMark(item)
                 .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -206,7 +207,8 @@ enum EncoreShelf: String {
 
     @MainActor func items(_ model: AppModel) -> [Item] {
         switch self {
-        case .continueWatching: return model.hubs.continueWatching ?? []
+        // Other servers' are held under Encore only, the one layout with this page.
+        case .continueWatching: return SharedHomeMerge.merge(model.hubs.continueWatching ?? [], model.sharedContinue)
         case .nextUp: return model.hubs.nextUp ?? []
         case .recentlyAdded: return model.hubs.recentlyAdded ?? []
         case .watchlist: return model.watchlist
@@ -226,7 +228,7 @@ struct EncoreShelfPage: View {
     var body: some View {
         EncoreColumns(wide: style.wide, size: model.posterSize, landscape: shelf.landscape) { width in
             ForEach(shelf.items(model)) { item in
-                NavigationLink(value: Route.item(item.id)) {
+                NavigationLink(value: item.route) {
                     if shelf.landscape { EncoreTouchLandscape(item: item, width: width) }
                     else { EncoreTouchPoster(item: item, width: width) }
                 }
@@ -234,6 +236,7 @@ struct EncoreShelfPage: View {
                 .titleQuickActions(item)
             }
         } footer: { EmptyView() }
+        .environment(\.encoreSharedMarks, true)
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)

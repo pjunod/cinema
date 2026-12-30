@@ -1242,13 +1242,23 @@ async fn a_cue_indexed_track_is_extracted_without_demuxing_the_source() {
 
 /// Burn a track from a cold cache; the sidecar's bytes and its cue times.
 async fn cold_burn(dir: &Path, file: &MediaFile, index: i64) -> (Vec<u8>, Vec<String>) {
+    let off = crate::subtitle_source::StoreAccess::off();
+    cold_burn_with(dir, file, index, &off).await
+}
+
+async fn cold_burn_with(
+    dir: &Path,
+    file: &MediaFile,
+    index: i64,
+    stored: &crate::subtitle_source::StoreAccess,
+) -> (Vec<u8>, Vec<String>) {
     let BurnSource::File(mut handle) = ensure_burn_source(
         &dir.join(format!("burn-{}", file.id)),
         file,
         index,
         None,
         SIDECAR_JOIN_UNBOUNDED,
-        &crate::subtitle_source::StoreAccess::off(),
+        stored,
         crate::process_control::ChildClass::Background,
     )
     .await
@@ -1346,6 +1356,119 @@ async fn a_cue_indexed_burn_track_is_extracted_without_demuxing_the_source() {
             assert_eq!(burn_routes_for_test(unproven.id), ["source"]);
             assert!(carries_font(&demuxed));
             assert_eq!(cues, demuxed_cues, "track {index}, start {start} ms");
+        }
+    }
+}
+
+/// The store keeps a styled track alone, so a burn from it was drawn in a
+/// substituted font. The source's fonts join it without a demux, and the cues
+/// stay where the demux puts them; a source without fonts is copied as it was.
+#[tokio::test]
+async fn a_stored_styled_track_is_burned_with_the_sources_fonts() {
+    use crate::mkv_sparse::fixture::{Block, Fixture};
+    use crate::subtitle_source::{
+        self as store, testing, RepresentationFormat, TrackKind, Verdict,
+    };
+    use sha2::Digest;
+    if !ffmpeg_and_ffprobe_present().await {
+        eprintln!("skipping: ffmpeg/ffprobe not installed");
+        return;
+    }
+    let _counters = testing::counter_lock().lock().await;
+    let dir = crate::test_tempdir().expect("dir");
+    let font = b"plurx-embedded-font".repeat(64);
+    for (id, font) in [(9_140, Some(font)), (9_141, None)] {
+        let mut file = cue_indexed_file(
+            dir.path(),
+            id,
+            Fixture {
+                tracks: vec![(1, 2, "A_PCM/INT/LIT"), (2, 17, "S_TEXT/ASS")],
+                clusters: vec![
+                    (
+                        7_500,
+                        vec![Block::media(0), Block::text(2, 100, "one", 900)],
+                    ),
+                    (
+                        12_500,
+                        vec![Block::media(0), Block::text(2, 250, "two", 1200)],
+                    ),
+                ],
+                // Unproven, so the reference below is the full demux.
+                frames: Vec::new(),
+                font: font.clone().map(|font| ("Embedded.ttf", font)),
+                ..Default::default()
+            },
+        );
+        file.subtitle_streams = vec![subtitle(0, "ass")];
+        let (demuxed, demuxed_cues) = cold_burn(dir.path(), &file, 0).await;
+        assert_eq!(burn_routes_for_test(id), ["source"]);
+
+        // What the producer stores: the track, and nothing beside it.
+        let track = dir.path().join(format!("stored-{id}.mks"));
+        let made = std::process::Command::new(ffmpeg_bin())
+            .args(["-v", "error", "-nostdin", "-y", "-i"])
+            .arg(&file.path)
+            .args(["-map", "0:s:0", "-c:s", "copy", "-f", "matroska"])
+            .args(["-fflags", "+bitexact"])
+            .arg(&track)
+            .output()
+            .expect("ffmpeg");
+        assert!(made.status.success(), "{made:?}");
+        let bytes = std::fs::read(&track).expect("stored track");
+        let root = dir.path().join("runtime").join(store::STORE_DIR);
+        let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+        let name = store::representation_file_name(0, RepresentationFormat::Matroska, &sha256)
+            .expect("name");
+        let local = store::file_dir(&root, id);
+        std::fs::create_dir_all(&local).expect("local store");
+        std::fs::write(local.join(&name), &bytes).expect("stored Matroska");
+        testing::write_manifest(
+            &root,
+            id,
+            testing::stamp_of(&file.path),
+            vec![store::TrackEntry {
+                ordinal: 0,
+                kind: TrackKind::TextStyled,
+                representations: vec![store::RepresentationEntry {
+                    format: RepresentationFormat::Matroska,
+                    origin: store::RepresentationOrigin::Extracted,
+                    verdict: Verdict::Kept,
+                    attempts: 1,
+                    file: Some(name),
+                    sha256: Some(sha256),
+                    bytes: bytes.len() as u64,
+                }],
+                verdict: Verdict::Kept,
+                attempts: 1,
+                file: None,
+                sha256: None,
+            }],
+        );
+        let cold = dir.path().join("from-store");
+        std::fs::create_dir_all(&cold).expect("cold cache");
+        let access = store::StoreAccess::new(root.clone(), true);
+        // A source whose fonts cannot be read right now — here, one that
+        // disagrees with its scan — still starts, and is asked again.
+        let mut unreadable = file.clone();
+        unreadable.subtitle_streams.push(subtitle(1, "subrip"));
+        let (plain, _) = cold_burn_with(&cold, &unreadable, 0, &access).await;
+        assert_eq!(plain, bytes, "the stored track, as it is");
+        assert_eq!(burn_routes_for_test(id), ["source", "store"]);
+        let (burned, cues) = cold_burn_with(&cold, &file, 0, &access).await;
+        assert_eq!(cues, demuxed_cues, "the fonts do not move a cue");
+        assert_eq!(cues.len(), 2);
+        let route = burn_routes_for_test(id).last().cloned();
+        match font {
+            Some(font) => {
+                let carries = |bytes: &[u8]| bytes.windows(font.len()).any(|part| part == font);
+                assert_eq!(route, Some("store+fonts"));
+                assert!(!carries(&bytes), "the store has the track alone");
+                assert!(carries(&burned) && carries(&demuxed));
+            }
+            None => {
+                assert_eq!(route, Some("store"));
+                assert_eq!(burned, bytes, "nothing to add, so nothing is rewritten");
+            }
         }
     }
 }

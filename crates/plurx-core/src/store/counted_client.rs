@@ -187,6 +187,22 @@ impl CountedClient {
         self.client.hold_local_db_proposals(deadline).await
     }
 
+    /// Hiqlite patch 44: the committed entry this node's own storage refuses.
+    /// Process-local; not a replicated operation.
+    pub fn local_db_held_entry(
+        &self,
+    ) -> Result<tokio::sync::watch::Receiver<Option<hiqlite::HeldEntry>>, hiqlite::Error> {
+        self.client.local_db_held_entry()
+    }
+
+    /// Hiqlite patch 44: start no further proposal on this node until the
+    /// guard drops. Process-local; not a replicated operation.
+    pub async fn close_local_db_proposals(
+        &self,
+    ) -> Result<hiqlite::ProposalsClosed, hiqlite::Error> {
+        self.client.close_local_db_proposals().await
+    }
+
     /// Hiqlite patch 31: wait, by `deadline`, for this node's own database
     /// Raft metrics to meet `condition`. Process-local; not a replicated
     /// operation.

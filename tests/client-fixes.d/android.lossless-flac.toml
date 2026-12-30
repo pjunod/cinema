@@ -1,0 +1,17 @@
+# A lossless 7.1 block did not fit the decoder's 32 KiB buffer, so playback ended.
+[[fixes]]
+id = "android.flac-block-fits-the-decoder"
+commits = ["5ca3fa52ae033ce188209cf4e3b5a7f0c703c525"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedFrameRenderersFactory.kt"
+source_anchor = "internal fun flacMaxInputSize(streamInfo: ByteArray?): Int? {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/FlacInputSizeTest.kt"
+test_anchor = "fun everyPlayersSoundRendererAsksForThatRoom()"
+
+# Android got lossy sound because the app never declared the lossless layouts it plays.
+[[fixes]]
+id = "android.lossless-flac"
+commits = ["c83c844bb034ae66b0e37d95e8f9b7f51276178c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/CapsPolicy.kt"
+source_anchor = "internal fun flacEvidence(decoderChannels: Int?): AudioSinkEvidence {"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/CapsPolicyTest.kt"
+test_anchor = "fun flacIsClaimedLosslessUpToWhatTheDecoderTakesOnEveryRoute()"

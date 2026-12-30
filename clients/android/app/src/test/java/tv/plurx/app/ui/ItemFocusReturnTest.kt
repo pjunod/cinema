@@ -8,6 +8,9 @@ import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -137,7 +140,17 @@ class ItemFocusReturnTest {
         val shared = pager()
         library(LibraryPresentation.Rows) { shared }
         compose.onNodeWithText("Alpha 001").assertIsFocused()
-        compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("Alpha 001")) and hasAnyDescendant(hasText("Blpha 001"))).performScrollToIndex(5)
+        // Page one ends at E. Wait until the background grouping has reached
+        // the rendered rows, not just until the pager has received page two.
+        val rows = hasScrollToIndexAction() and hasAnyDescendant(hasText("Alpha 001")) and hasAnyDescendant(hasText("Blpha 001"))
+        val hasSixthRow = SemanticsMatcher("group F at index 5") {
+            it.config.getOrNull(SemanticsProperties.IndexForKey)?.invoke("F") == 5
+        }
+        compose.waitUntil(10_000) {
+            ShadowLooper.idleMainLooper()
+            compose.onAllNodes(rows and hasSixthRow).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(rows).performScrollToIndex(5)
         openAndReturn("Flpha 003")
     }
 
