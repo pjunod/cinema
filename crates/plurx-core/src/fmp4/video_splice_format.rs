@@ -405,7 +405,15 @@ impl SpliceVideoFormat {
     /// Pin the public sample entry before exposing any segments. The ordinary
     /// rendition supplies its HEVC envelope and existing Dolby signaling.
     pub fn new(ordinary: &Init, timescale: u32) -> Result<Self, Fmp4Error> {
-        Self::with_range(ordinary, timescale, InBandVideoRange::Profile81)
+        Self::with_range(ordinary, timescale, InBandVideoRange::Profile81, true)
+    }
+
+    /// The Profile 8.1 init as servers published it before the shared picture
+    /// constraints: every constraint the ordinary copy declares. A takeover
+    /// must reproduce the init its viewer already opened; new sessions use
+    /// [`Self::new`].
+    pub fn with_ordinary_constraints(ordinary: &Init, timescale: u32) -> Result<Self, Fmp4Error> {
+        Self::with_range(ordinary, timescale, InBandVideoRange::Profile81, false)
     }
 
     /// Retain the ordinary clock and one HEV1 init for a clear HDR10 timeline.
@@ -420,6 +428,7 @@ impl SpliceVideoFormat {
             InBandVideoRange::Hdr10 {
                 ordinary: ordinary.clone(),
             },
+            false,
         )
     }
 
@@ -427,6 +436,7 @@ impl SpliceVideoFormat {
         ordinary: &Init,
         timescale: u32,
         range: InBandVideoRange,
+        shared_constraints: bool,
     ) -> Result<Self, Fmp4Error> {
         let (parameter_sets, location) = range.configuration(ordinary)?;
         check_parameter_links(parameter_sets)?;
@@ -455,7 +465,7 @@ impl SpliceVideoFormat {
         // reconstructed x265 rendition signals only progressive, frame-only
         // video (90). Publish only the shared guarantee before the first
         // playlist. Keep the individual VPS/SPS and every admission check.
-        if matches!(range, InBandVideoRange::Profile81) {
+        if shared_constraints {
             const NON_PACKED_CONSTRAINT: u8 = 0x20;
             header[6] &= !NON_PACKED_CONSTRAINT;
         }
@@ -1726,6 +1736,15 @@ mod hdr10_sei_tests {
             assert!(error.to_string().contains("hvcC byte 6"), "{error}");
         }
         assert_eq!(ordinary.bytes[constraint], 0xb0, "keep the input intact");
+
+        // A viewer who opened the earlier init keeps its declaration, and
+        // with it the earlier refusal of this producer.
+        let issued = SpliceVideoFormat::with_ordinary_constraints(&ordinary, 48_000)
+            .expect("previously published format");
+        assert_eq!(issued.init().bytes[public.payload.start + 6], 0xb0);
+        issued.admit(&ordinary).expect("the original still fits");
+        producer.bytes[constraint] = 0x90;
+        assert!(issued.admit(&producer).is_err());
     }
 
     #[test]
