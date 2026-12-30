@@ -7,7 +7,12 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub const DISPLAY_TARGET_METHOD: &str = "dolby-closed-form-cm4-cm29-v6";
-pub const DISPLAY_TARGET_BUCKETS: [u32; 6] = [400, 600, 1000, 1600, 2000, 4000];
+/// The HDR peaks a title can be mapped to, ascending. Every client's setting offers exactly
+/// these and accepts only these back in a processing report
+/// (`tests/web/hdr-display-peak.test.js` compares the copies).
+pub const DISPLAY_TARGET_BUCKETS: [u32; 12] = [
+    400, 500, 600, 800, 1000, 1400, 1600, 2000, 2500, 3000, 4000, 5000,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct DvDisplayTarget {
@@ -1389,7 +1394,7 @@ mod tests {
             assert_eq!(target.nits(), nits);
             assert_eq!(target.endpoint_args(), ["50", "4000"]);
         }
-        for nits in [0, 399, 500, 5000, 10000] {
+        for nits in [0, 399, 700, 4999, 5001, 10000] {
             assert!(DvDisplayTarget::for_title(nits, Some(stats())).is_err());
         }
         for stats in [

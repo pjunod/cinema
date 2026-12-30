@@ -983,7 +983,7 @@ data class EffectiveProcessingReport(
                     val operation = item as? kotlinx.serialization.json.JsonObject ?: return null
                     val target = operation["DisplayTargetMapping"] as? kotlinx.serialization.json.JsonObject ?: return null
                     val nits = (target["nits"] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { !it.isString }?.content?.toIntOrNull() ?: return null
-                    if (operation.size != 1 || target.size != 1 || nits !in (if (sdr) listOf(100) else listOf(400, 600, 1000, 1600, 2000, 4000))) return null
+                    if (operation.size != 1 || target.size != 1 || nits !in (if (sdr) listOf(100) else HdrDisplayPeak.entries.mapNotNull { it.nits })) return null
                     "DisplayTargetMapping:$nits"
                 }
             }

@@ -21,14 +21,14 @@ function harness(initial){
   return {...ctx.h,values,requests,ctx};
 }
 test("browser Auto and malformed storage preserve Unknown rather than infer nits",()=>{
-  for(const value of [null,"auto","garbage","0","5000","Infinity","NaN","1600.5"]){
+  for(const value of [null,"auto","garbage","0","700","5001","Infinity","NaN","1600.5"]){
     const h=harness(value),display=h.caps().display;
     assert.equal(display.max_nits,undefined);assert.equal(display.peak_source,undefined);
   }
 });
 test("viewer presets persist locally and the next decision reports their provenance",async()=>{
   const h=harness();
-  for(const value of [400,600,1000,1600,2000,4000]){
+  for(const value of [400,500,600,800,1000,1400,1600,2000,2500,3000,4000,5000]){
     h.save({value:String(value)});const d=await h.decision(1,"auto",null);
     assert.equal(d._capsSnapshot.display.max_nits,value);
     assert.equal(h.requests.at(-1).display.peak_source,"viewer");
@@ -120,4 +120,27 @@ test("a learned-limit transcode keeps the replaced decision's source-video range
   assert.equal(decision.method,"transcode");
   assert.equal(decision._sourceVideoRange,"hdr10",
     "the server already said what the unchanged source delivers; Original must not lose it");
+});
+
+test("every client offers and accepts exactly the server's display targets",()=>{
+  const list=(file,pattern)=>{
+    const match=fs.readFileSync(file,"utf8").match(pattern);
+    assert.ok(match,`${file}: ${pattern}`);return match[1].match(/\d+/g).map(Number);
+  };
+  const server=list("crates/plurx-core/src/transcode/dv_processing/display_target.rs",/DISPLAY_TARGET_BUCKETS: \[u32; \d+\] = \[([^\]]+)\]/);
+  assert.ok(server.includes(3000));
+  assert.deepEqual(server,[...server].sort((a,b)=>a-b));
+  const copies={
+    "web menu":list(root+"pages/settings-playback.js",/\["auto","Auto \(unknown\)"\],\.\.\.\[([\d,]+)\]/),
+    "web save":list(root+"pages/settings-playback.js",/\["auto",("400"[^\]]*)\]\.includes/),
+    "web caps":list(root+"player/decode-tiers.js",/\[([\d,]+)\]\.includes\(peak\)/),
+    "web report":list(root+"detail/dynamic-range.js",/sdr\?\[100\]:\[([\d,]+)\]/),
+    "linux report":list("clients/linux-player/plurx_player/badges.py",/HDR_DISPLAY_TARGETS = \(([^)]+)\)/),
+  };
+  for(const [name,values] of Object.entries(copies))assert.deepEqual(values,server,name);
+  // Android and Apple build their report check from the same enum as the menu.
+  const kotlin=fs.readFileSync("clients/android/app/src/main/java/tv/plurx/app/data/ViewerPreferences.kt","utf8");
+  assert.deepEqual([...kotlin.matchAll(/\bN(\d+)\("\1", "\1 nits", \1\)/g)].map(m=>Number(m[1])),server,"android");
+  const swift=fs.readFileSync("clients/apple/Sources/Models.swift","utf8");
+  assert.deepEqual([...swift.matchAll(/case nits(\d+) = "\1"/g)].map(m=>Number(m[1])),server,"apple");
 });

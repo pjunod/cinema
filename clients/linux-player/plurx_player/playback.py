@@ -20,7 +20,7 @@ from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError, audio_driver_for
 from .speaker_atmos import SpeakerAtmos
-from .badges import NATIVE_MAPPER, video_facts
+from .badges import HDR_DISPLAY_TARGETS, NATIVE_MAPPER, video_facts
 from .output_chain import output_chain
 from .captions import CaptionFiles
 from .scrub import ScrubPreviews
@@ -1424,7 +1424,7 @@ class Playback:
         if not (sdr or hdr) or report.get("generation") != generation or type(report.get("fel_contributed")) is not bool \
                 or not isinstance(operations, list) or not 0 < len(operations) <= 16:
             return False
-        targets = [100] if sdr else [400, 600, 1000, 1600, 2000, 4000]
+        targets = (100,) if sdr else HDR_DISPLAY_TARGETS
         for op in operations:
             if isinstance(op, str) and 0 < len(op) <= 64:
                 continue

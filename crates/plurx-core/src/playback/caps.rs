@@ -282,15 +282,13 @@ impl DisplayCaps {
     /// Round down to the supported HDR target; Unknown and the future SDR
     /// range retain the master grade. No display minimum is collected.
     pub fn hdr10_target_bucket(&self) -> Option<u32> {
-        match self.max_nits? {
-            400..=599 => Some(400),
-            600..=999 => Some(600),
-            1000..=1599 => Some(1000),
-            1600..=1999 => Some(1600),
-            2000..=3999 => Some(2000),
-            4000..=4999 => Some(4000),
-            _ => None,
+        let peak = u32::try_from(self.max_nits?).ok()?;
+        let buckets = crate::transcode::dv_processing::DISPLAY_TARGET_BUCKETS;
+        // Above the highest target is not a credible panel report.
+        if peak > *buckets.last()? {
+            return None;
         }
+        buckets.into_iter().rev().find(|bucket| *bucket <= peak)
     }
 }
 
@@ -1546,18 +1544,29 @@ mod display_target_tests {
             (Some(0), None),
             (Some(399), None),
             (Some(400), Some(400)),
-            (Some(599), Some(400)),
+            (Some(499), Some(400)),
+            (Some(500), Some(500)),
+            (Some(599), Some(500)),
             (Some(600), Some(600)),
-            (Some(999), Some(600)),
+            (Some(799), Some(600)),
+            (Some(800), Some(800)),
+            (Some(999), Some(800)),
             (Some(1000), Some(1000)),
-            (Some(1599), Some(1000)),
+            (Some(1399), Some(1000)),
+            (Some(1400), Some(1400)),
+            (Some(1599), Some(1400)),
             (Some(1600), Some(1600)),
             (Some(1999), Some(1600)),
             (Some(2000), Some(2000)),
-            (Some(3999), Some(2000)),
+            (Some(2499), Some(2000)),
+            (Some(2500), Some(2500)),
+            (Some(2999), Some(2500)),
+            (Some(3000), Some(3000)),
+            (Some(3999), Some(3000)),
             (Some(4000), Some(4000)),
             (Some(4999), Some(4000)),
-            (Some(5000), None),
+            (Some(5000), Some(5000)),
+            (Some(5001), None),
             (Some(i64::MAX), None),
         ] {
             for source in [
