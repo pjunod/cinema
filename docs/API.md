@@ -1782,8 +1782,8 @@ provider IDs, preferring the existing parent and oldest row among equally
 identified candidates. Disjoint episodes retain their IDs. Files retain
 their versions. For each viewer, the repair copies progress when the surviving episode has none.
 Different watch states for the same viewer on overlapping episodes block
-the repair, even with `accept_watch_conflicts`. Resolve the disagreement and
-preview again. Conflicting provider IDs, incompatible series years, episode
+the repair, even with `accept_watch_conflicts`: both entries keep their own
+progress, and no merge is offered while they differ. Conflicting provider IDs, incompatible series years, episode
 number mismatches, unsupported references and unrelated releases block
 retirement. Flat aliases without a matching folder title require a common
 verified provider ID on every selected show. A filename or folder alone

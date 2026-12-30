@@ -4799,10 +4799,17 @@ impl JobManager {
                 .as_ref()
                 .is_some_and(|ids| ids.episodeish && ids.series_tmdb.is_some())
                 && expected.is_empty()
-                && detail.candidates.len() > 1
             {
-                out.report.add_problem("A series ID cannot be applied to an unscoped multi-file import. Supply expected_files.".to_owned());
-                continue;
+                // A season pack names one series. A folder of several shows
+                // does not say which of them the ID belongs to.
+                let mut shows = HashSet::new();
+                for file in &out.items {
+                    shows.extend(self.show_root(file.item_id).await);
+                }
+                if shows.len() > 1 {
+                    out.report.add_problem("A series ID cannot be applied to an import that holds several shows. Supply expected_files.".to_owned());
+                    continue;
+                }
             }
             let mut selected = Vec::new();
             let items = if request.ids.as_ref().is_some_and(|ids| ids.episodeish)

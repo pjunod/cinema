@@ -359,42 +359,85 @@ pub(crate) fn same_title_words(a: &str, b: &str) -> bool {
     words_a == words_b
 }
 
+/// Does a release year more than a year away from the known one name a different
+/// production of the title? Release names carry a year to tell such shows
+/// apart. Metadata can move a premiere across a new year, so one year is not
+/// evidence; nor is a later season's year inside a season folder, where it can
+/// be that season's own air year.
+pub(crate) fn names_a_remake(
+    season: i32,
+    season_folder: bool,
+    year: Option<i32>,
+    known: Option<i32>,
+) -> bool {
+    (season <= 1 || !season_folder)
+        && year
+            .zip(known)
+            .is_some_and(|(year, known)| (year - known).abs() > 1)
+}
+
+/// Is this file below a season folder, directly or in one release wrapper?
+pub(super) fn season_layout(path: &Path) -> bool {
+    release_container(path)
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| SEASON_DIR.is_match(name))
+}
+
+/// The folder holding the file, above at most one episode-specific wrapper.
+fn release_container(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    if find_marker(parent.file_name()?.to_str()?, false).is_some() {
+        parent.parent()
+    } else {
+        Some(parent)
+    }
+}
+
 /// Only descend through a recognized season or one episode-specific wrapper.
 /// Flat folders may be collections. Require a title anchor for a flat file;
 /// matching a folder by proximity alone would merge two unrelated pilots.
-fn show_source_directory(
-    path: &Path,
-    title: &str,
-    year: Option<i32>,
-) -> Option<std::path::PathBuf> {
-    let parent = path.parent()?;
-    let name = parent.file_name()?.to_str()?;
-    let container = if find_marker(name, false).is_some() {
-        parent.parent()?
-    } else {
-        parent
-    };
+fn show_source_directory(path: &Path, source: &str, season: i32) -> Option<std::path::PathBuf> {
+    let container = release_container(path)?;
     let folder = container.file_name()?.to_str()?;
     if SEASON_DIR.is_match(folder) {
         return container.parent().map(Path::to_path_buf);
     }
     let (folder_title, folder_year) = series_name(folder);
     if folder_title.is_empty()
-        || title == "Unknown"
-        || (year.is_some() && folder_year.is_some() && year != folder_year)
-        || !same_title_words(title, &folder_title)
+        || !(same_title_words(&series_name(source).0, &folder_title)
+            || names_the_folder(source, folder))
+        || names_a_remake(season, false, release_year(source, folder), folder_year)
     {
         return None;
     }
     Some(container.to_path_buf())
 }
 
+/// Does a file prefix spell the whole folder name, or its whole title? Any year
+/// in it is then part of the title: `Space 1999` in `Space 1999 (1975)`.
+fn names_the_folder(prefix: &str, folder: &str) -> bool {
+    let whole = title_before_cruft(prefix);
+    !whole.is_empty()
+        && (same_title_words(&whole, folder) || same_title_words(&whole, &series_name(folder).0))
+}
+
+/// The release year a file prefix adds beyond the title of its series folder.
+pub(crate) fn release_year(prefix: &str, folder: &str) -> Option<i32> {
+    (!names_the_folder(prefix, folder))
+        .then(|| series_name(prefix).1)
+        .flatten()
+}
+
 pub(crate) fn series_name(source: &str) -> (String, Option<i32>) {
     let source = source.trim_end_matches([' ', '-', '.', '_']);
     let source = crate::store::original_series_name(source).unwrap_or(source);
     match extract_year(source) {
-        Some((year, at)) => (title_before_cruft(&source[..at]), Some(year)),
-        None => (title_before_cruft(source), None),
+        // A name that is nothing but a year is a title: `1923`, `1883`.
+        Some((year, at)) if !title_before_cruft(&source[..at]).is_empty() => {
+            (title_before_cruft(&source[..at]), Some(year))
+        }
+        _ => (title_before_cruft(source), None),
     }
 }
 
@@ -411,65 +454,117 @@ pub(crate) fn flat_series_parent(path: &Path) -> Option<&Path> {
     (!SEASON_DIR.is_match(name) && find_marker(name, false).is_none()).then_some(folder)
 }
 
+/// One level of a path that names its own episode, or a span of them.
+pub(crate) struct ReleaseMarker {
+    pub prefix: String,
+    season: i32,
+    first: i32,
+    last: i32,
+}
+
+impl ReleaseMarker {
+    pub(crate) fn covers(&self, season: i32, episode: i32) -> bool {
+        self.season == season && (self.first..=self.last).contains(&episode)
+    }
+}
+
+/// The last episode of `S01E01-E10`, `S01E01E02` or `S01E01-10`.
+fn last_episode(name: &str, marker: &Marker) -> i32 {
+    static SPAN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^s\d{1,3}((?:[\s._-]*e\d{1,4})+)(?:\s*[-~]\s*(\d{1,4})\b)?")
+            .expect("valid")
+    });
+    let Some(span) = SPAN.captures(&name[marker.start..]) else {
+        return marker.episode;
+    };
+    let listed = span.get(1).map_or("", |list| list.as_str());
+    listed
+        .split(|c: char| !c.is_ascii_digit())
+        .chain(span.get(2).map(|last| last.as_str()))
+        .filter_map(|number| number.parse().ok())
+        .fold(marker.episode, i32::max)
+}
+
 /// A hash, a marker-only name and a release prefix provide different
 /// evidence. Inspect both levels even if the file already has its own marker.
-pub(crate) fn release_markers(
-    path: &Path,
-    anime: bool,
-) -> impl Iterator<Item = (String, i32, i32)> + '_ {
-    let stem = path.file_stem().and_then(|s| s.to_str());
+/// The loose number forms (`911`, ` - 12`) are read from a folder only when the
+/// file itself has no marker: `Reno 911!` and `Room 104` are titles.
+pub(crate) fn release_markers(path: &Path, anime: bool) -> Vec<ReleaseMarker> {
+    let read = |name: &str, crammed: bool| {
+        let marker = find_marker(name, crammed)?;
+        Some(ReleaseMarker {
+            prefix: name[..marker.start].to_owned(),
+            season: marker.season,
+            first: marker.episode,
+            last: last_episode(name, &marker),
+        })
+    };
+    let own = path.file_stem().and_then(|s| s.to_str()).and_then(|stem| {
+        read(stem, !anime).or_else(|| {
+            let cleaned = strip_brackets(stem);
+            let caps = anime.then(|| ANIME_EP.captures(&cleaned)).flatten()?;
+            let episode = caps.get(1)?.as_str().parse().ok()?;
+            Some(ReleaseMarker {
+                prefix: cleaned[..caps.get(0)?.start()].to_owned(),
+                season: 1,
+                first: episode,
+                last: episode,
+            })
+        })
+    });
     let wrapper = path
         .parent()
         .and_then(Path::file_name)
-        .and_then(|s| s.to_str());
-    [stem, wrapper]
-        .into_iter()
-        .flatten()
-        .filter_map(move |name| {
-            if let Some(marker) = find_marker(name, !anime) {
-                return Some((
-                    name[..marker.start].to_owned(),
-                    marker.season,
-                    marker.episode,
-                ));
-            }
-            if !anime {
-                return None;
-            }
-            let cleaned = strip_brackets(name);
-            let caps = ANIME_EP.captures(&cleaned)?;
-            let episode = caps.get(1)?.as_str().parse().ok()?;
-            Some((cleaned[..caps.get(0)?.start()].to_owned(), 1, episode))
-        })
+        .and_then(|s| s.to_str())
+        .and_then(|name| read(name, !anime && own.is_none()));
+    own.into_iter().chain(wrapper).collect()
 }
 
-/// Refuse contradictory release coordinates or remake years before looking
-/// up a directory owner. No prefix is required on a marker-only episode.
-pub(super) fn consistent_release(path: &Path, parsed: &mut ParsedEpisode, anime: bool) -> bool {
-    for (prefix, season, episode) in release_markers(path, anime) {
-        if season != parsed.season || episode != parsed.episode {
-            return false;
+/// Complete a first season's year from its release names when the series folder
+/// has none, and leave the folder when they name another production of its
+/// title. The file's own marker decides the episode; returns whether the
+/// release folder agrees, so the scan can report a mislabelled one.
+pub(super) fn reconcile_release(path: &Path, parsed: &mut ParsedEpisode, anime: bool) -> bool {
+    let folder = parsed
+        .source_directory
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let mut agrees = true;
+    for marker in release_markers(path, anime) {
+        if !marker.covers(parsed.season, parsed.episode) {
+            agrees = false;
+            continue;
         }
-        if let Some(year) = series_name(&prefix).1 {
-            if parsed.show_year.is_some_and(|stored| stored != year) {
-                return false;
-            }
-            parsed.show_year = Some(year);
+        let year = release_year(&marker.prefix, &folder);
+        if parsed.show_year.is_none() && parsed.season <= 1 {
+            parsed.show_year = year;
+        } else if names_a_remake(parsed.season, season_layout(path), year, parsed.show_year) {
+            parsed.show_year = year;
+            parsed.source_directory = None;
         }
     }
-    true
+    agrees
 }
 
 /// The incoming scan and catalogue-only directory/repair checks must use
 /// identical evidence, including episodes numbered only in release folders.
 pub(crate) fn stored_episode(path: &Path) -> Option<ParsedEpisode> {
-    parse_episode(path)
-        .or_else(|_| parse_anime_episode(path))
-        .ok()
+    let (mut parsed, anime) = match parse_episode(path) {
+        Ok(parsed) => (parsed, false),
+        Err(_) => (parse_anime_episode(path).ok()?, true),
+    };
+    // A release that names another production does not own the folder.
+    reconcile_release(path, &mut parsed, anime);
+    Some(parsed)
 }
 
-/// Parse only below the most specific library root. In particular, a
-/// Season 1 directly under a root cannot inherit the root's display name.
+/// Parse only below the most specific library root. A titled file directly
+/// under a root, or in its Season 1, never inherits the root's name. A file
+/// with no title anywhere below the root does: the root may be one show's own
+/// folder. That is a display title only, never directory evidence.
 pub(super) fn library_episode(
     path: &Path,
     roots: &[std::path::PathBuf],
@@ -488,7 +583,22 @@ pub(super) fn library_episode(
         parse_episode(relative)?
     };
     if let Some(root) = root {
-        parsed.source_directory = parsed.source_directory.map(|dir| root.join(dir));
+        // An empty relative folder is the root itself: not a series folder.
+        parsed.source_directory = parsed
+            .source_directory
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| root.join(dir));
+        if parsed.source_directory.is_none() && parsed.show_title == "Unknown" {
+            let (title, year) = root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(series_name)
+                .unwrap_or_default();
+            if !title.is_empty() {
+                parsed.show_title = title;
+                parsed.show_year = year;
+            }
+        }
     }
     Ok(parsed)
 }
@@ -748,7 +858,8 @@ fn parse_episode_inner(path: &Path, allow_crammed: bool) -> Result<ParsedEpisode
     } else if !parent_name.is_empty() && !SEASON_DIR.is_match(parent_name) {
         parent_name
     } else {
-        source
+        // Nothing names the show. The rest of the name is the episode's title.
+        ""
     };
 
     let (show_title, show_year) = series_name(show_source);
@@ -766,13 +877,15 @@ fn parse_episode_inner(path: &Path, allow_crammed: bool) -> Result<ParsedEpisode
         .flatten()
         .filter(|t| !t.is_empty());
 
-    let source_directory = show_source_directory(path, &show_title, show_year);
+    let source_directory = show_source_directory(path, show_source, season);
     let (show_title, show_year) = source_directory
         .as_deref()
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
-        .map(series_name)
-        .map(|(name, year)| (name, year.or(show_year)))
+        .map(|folder| {
+            let (name, year) = series_name(folder);
+            (name, year.or_else(|| release_year(show_source, folder)))
+        })
         .filter(|(name, _)| !name.is_empty())
         .unwrap_or((show_title, show_year));
     Ok(ParsedEpisode {
@@ -834,7 +947,7 @@ pub fn parse_anime_episode(path: &Path) -> Result<ParsedEpisode, EpisodeSkip> {
         .ok_or(EpisodeSkip::NoMarker)?;
     let marker = caps.get(0).ok_or(EpisodeSkip::NoMarker)?.start();
     let show_title = title_before_cruft(&cleaned[..marker]);
-    let source_directory = show_source_directory(path, &show_title, None);
+    let source_directory = show_source_directory(path, &cleaned[..marker], 1);
     Ok(ParsedEpisode {
         show_title: if show_title.is_empty() {
             "Unknown".to_owned()
@@ -1076,23 +1189,99 @@ mod tests {
     #[test]
     fn scan_identity_release_evidence_checks_each_level_and_respects_absolute_numbering() {
         let roots = [PathBuf::from("/tv")];
-        for year in [1990, 2024] {
-            let path = PathBuf::from(format!("/tv/Remake/S01/Remake.{year}.S01E01.mkv"));
-            let mut value = library_episode(&path, &roots, false).expect("parse release fixture");
-            assert!(consistent_release(&path, &mut value, false));
-            assert_eq!(value.show_year, Some(year));
+        let read = |path: &str, anime: bool| {
+            let path = PathBuf::from(path);
+            let mut value = library_episode(&path, &roots, anime).expect("parse release fixture");
+            let agrees = reconcile_release(&path, &mut value, anime);
+            (
+                value.show_title,
+                value.show_year,
+                value.season,
+                value.episode,
+                agrees,
+            )
+        };
+        let shows = |path| read(path, false);
+        let row = |title: &str, year, season, episode, agrees| {
+            (title.to_owned(), year, season, episode, agrees)
+        };
+        for (path, expected) in [
+            // The release year completes a folder that has none; the folder wins otherwise.
+            (
+                "/tv/Remake/S01/Remake.1990.S01E01.mkv",
+                row("Remake", Some(1990), 1, 1, true),
+            ),
+            (
+                "/tv/Remake/S01/Remake.2024.S01E01.mkv",
+                row("Remake", Some(2024), 1, 1, true),
+            ),
+            (
+                "/tv/Show (2010)/Season 9/Show.2019.S09E01.mkv",
+                row("Show", Some(2010), 9, 1, true),
+            ),
+            // A later season's air year is not the premiere year.
+            (
+                "/tv/Show/Season 9/Show.2019.S09E01.mkv",
+                row("Show", None, 9, 1, true),
+            ),
+            // A year can be the title.
+            (
+                "/tv/1923 (2022)/Season 1/1923 - S01E01.mkv",
+                row("1923", Some(2022), 1, 1, true),
+            ),
+            ("/tv/1883.S01E02.mkv", row("1883", None, 1, 2, true)),
+            (
+                "/tv/Space 1999 (1975)/Season 1/Space 1999 S01E02.mkv",
+                row("Space 1999", Some(1975), 1, 2, true),
+            ),
+            (
+                "/tv/Space 1999 (1975)/Space 1999 S01E02.mkv",
+                row("Space 1999", Some(1975), 1, 2, true),
+            ),
+            // A folder's loose number is a title once the file has a marker.
+            (
+                "/tv/Reno 911!/Reno.911.S01E02.mkv",
+                row("Reno 911!", None, 1, 2, true),
+            ),
+            (
+                "/tv/Room 104/Room.104.S02E03.mkv",
+                row("Room 104", None, 2, 3, true),
+            ),
+            (
+                "/tv/Show {tvdb-123}/Show.S01E02.mkv",
+                row("Show", None, 1, 2, true),
+            ),
+            // A pack folder covers its episodes.
+            (
+                "/tv/Show.S01E01-E10.1080p/Show.S01E02.mkv",
+                row("Show", None, 1, 2, true),
+            ),
+            (
+                "/tv/Show.S01E01-10.1080p/Show.S01E10.mkv",
+                row("Show", None, 1, 10, true),
+            ),
+            // The file decides against a contradicting wrapper, which is reported.
+            (
+                "/tv/Show/S01/Other.S01E02/S01E01.mkv",
+                row("Show", None, 1, 1, false),
+            ),
+            (
+                "/tv/Show.S01E11-E20.1080p/Show.S01E02.mkv",
+                row("Show", None, 1, 2, false),
+            ),
+        ] {
+            assert_eq!(shows(path), expected, "{path}");
         }
-        let conflict = Path::new("/tv/Remake (1990)/S01/Remake.2024.S01E01.mkv");
-        let mut value = library_episode(conflict, &roots, false).expect("parse release fixture");
-        assert!(!consistent_release(conflict, &mut value, false));
-
-        let nested = Path::new("/tv/Show/S01/Other.S01E02/S01E01.mkv");
-        let mut value = library_episode(nested, &roots, false).expect("parse release fixture");
-        assert!(!consistent_release(nested, &mut value, false));
-        let anime = Path::new("/tv/Example/S01/Example - 102.mkv");
-        let mut absolute = library_episode(anime, &roots, true).expect("parse release fixture");
-        assert!(consistent_release(anime, &mut absolute, true));
-        assert_eq!(absolute.episode, 102);
+        for (path, episode) in [
+            ("/tv/Example/S01/Example - 102.mkv", 102),
+            ("/tv/[Grp] Show - 01 ~ 12 [BD]/[Grp] Show - 05.mkv", 5),
+        ] {
+            let value = read(path, true);
+            assert_eq!((value.3, value.4), (episode, true), "{path}");
+        }
+        // Two productions of one title stay apart outside a season folder.
+        let remake = shows("/tv/Remake (1990)/Remake.2024.S01E01.mkv");
+        assert_eq!((remake.0.as_str(), remake.1), ("Remake", Some(2024)));
     }
 
     #[test]

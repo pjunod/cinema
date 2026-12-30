@@ -2392,6 +2392,7 @@ impl MediaStore for HiqliteAuthStore {
     ) -> Result<Vec<Item>, StoreError> {
         items(
             self.client()
+                // authority: a scan must see the show a peer or its previous file just committed; a lagging replica would split the series again.
                 .query_consistent_map::<ItemRow, _>(
                     "scan_show_candidates",
                     format!(

@@ -27,8 +27,24 @@ survivor-wins watch policy. Scanner and repair use the same episode parser.
 `Season 01`, `Series 01`, `S01` and one episode release wrapper under a
 season resolve to the below-root show folder. Flat files require a title
 anchor, an explicit series ID, or a dedicated folder marked with a regular
-`tvshow.nfo`. A mixed flat collection cannot supply series identity on its own. Shared roots never supply a title. A targeted
-series ID resolves one owner in its library before episode placement.
+`tvshow.nfo`. A mixed flat collection cannot supply series identity on its own.
+A root names only the files that have no title in their name or folders, and is
+never directory evidence. A targeted series ID resolves its owner in the library
+before episode placement.
+
+Weak evidence ranks owners. It never skips a file:
+
+- The file's own episode marker wins. A release folder that contradicts it is
+  reported. A pack folder (`S01E01-E10`) covers its episodes, and a loose number
+  in a folder (`Reno 911!`) counts only when the file has no marker.
+- A year that spells the title (`1923`, `Space 1999`) is not a release year, and
+  a later season's year is that season's air year.
+- A release year more than one year from the show's (or the folder's) is another
+  production of the title, and stays a separate show. Inside a season folder this
+  applies to the first season only.
+- Only a different known provider ID excludes a directory owner. Among existing
+  duplicates the scan prefers the supplied ID, then the exact year, then the
+  season's owner, then the oldest, and reports the duplicate for repair.
 
 Use the [admin repair preview](../API.md#66-bounded-show-identity-repair)
 for already indexed splits. Include every owner. Distinct playback states,

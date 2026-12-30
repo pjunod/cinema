@@ -6868,6 +6868,54 @@ async fn scan_identity_hint_routes_only_series_id_and_surfaces_conflict() {
 }
 
 #[tokio::test]
+async fn scan_identity_season_pack_import_applies_its_series_id() {
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let media = crate::test_tempdir().expect("media");
+    let artwork = crate::test_tempdir().expect("artwork");
+    let season = media.path().join("Beacon Field/Season 1");
+    std::fs::create_dir_all(&season).expect("season");
+    for name in ["Beacon Field S01E01.mkv", "Alias S01E02.mkv"] {
+        std::fs::write(season.join(name), b"video").expect("episode");
+    }
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Shows".into(),
+            kind: LibraryKind::Shows,
+            paths: vec![media.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let jobs = manager(store.clone(), artwork.path());
+    let scan = completed_scan(
+        &jobs,
+        ScanRequest {
+            id: "scan-identity-season-pack".into(),
+            library_id: library.id,
+            path: season,
+            ids: Some(IdHints {
+                series_tmdb: Some(42),
+                episodeish: true,
+                ..Default::default()
+            }),
+            book: None,
+            correlation_id: None,
+            source: Some("fixture".into()),
+        },
+    )
+    .await
+    .expect("targeted scan")
+    .expect("ran immediately");
+    assert_eq!(scan.items.len(), 2);
+    let show = store
+        .find_show(library.id, "Beacon Field", None)
+        .await
+        .expect("show lookup")
+        .expect("show");
+    assert_eq!(show.tmdb_id, Some(42));
+}
+
+#[tokio::test]
 async fn scan_identity_hint_conflict_keeps_targeted_scan_playable_and_visible() {
     let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let media = crate::test_tempdir().expect("media");

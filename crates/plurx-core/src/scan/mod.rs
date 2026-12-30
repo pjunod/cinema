@@ -2198,35 +2198,30 @@ async fn place_item(
                 }
             };
             let mut parsed = parsed;
-            if !parse::consistent_release(path, &mut parsed, library.anime) {
-                return Ok(Placement::Skipped(
-                    "episode markers or release years disagree",
+            if !parse::reconcile_release(path, &mut parsed, library.anime) {
+                report.note(format!(
+                    "`{}` and its release folder name different episodes; used the file's S{:02}E{:02}",
+                    path.display(), parsed.season, parsed.episode
                 ));
             }
             let series_id = offload_hint
                 .and_then(|hint| hint.series_tmdb)
                 .filter(|id| *id > 0);
-            // Resolve a series before looking under any season. Duplicate
-            // provider matches cannot safely identify even an offloaded leaf.
-            let mut identified = None;
-            if let Some(series) = series_id {
-                let mut owners = store
-                    .scan_show_candidates(
-                        library.id,
-                        &parsed.show_title,
-                        parsed.show_year,
-                        Some(series),
-                    )
-                    .await?;
-                if owners.len() > 1 {
-                    return Ok(Placement::Skipped(
-                        "multiple shows already claim this series ID; review duplicates",
-                    ));
+            // Resolve a series before looking under any season.
+            let owners = match series_id {
+                Some(series) => {
+                    store
+                        .scan_show_candidates(
+                            library.id,
+                            &parsed.show_title,
+                            parsed.show_year,
+                            Some(series),
+                        )
+                        .await?
                 }
-                identified = owners.pop();
-            }
-            if let Some((hint, series)) =
-                offload_hint.zip(series_id).filter(|_| identified.is_some())
+                None => Vec::new(),
+            };
+            if let Some((hint, series)) = offload_hint.zip(series_id).filter(|_| !owners.is_empty())
             {
                 let key = (hint.clone(), Some((parsed.season, parsed.episode)));
                 let found = match resolved.get(&key) {
@@ -2244,23 +2239,20 @@ async fn place_item(
                     }));
                 }
             }
-            if identified.is_none()
+            if owners.is_empty()
                 && parsed.show_title == "Unknown"
                 && parsed.source_directory.is_none()
             {
-                return Ok(Placement::Skipped("no show title below the library root"));
+                return Ok(Placement::Skipped(
+                    "no show title in the file name or its folders",
+                ));
             }
-            let (show, duplicate) = if let Some(show) = identified {
-                (show, None)
-            } else {
-                let Some(owner) =
-                    find_or_create_show(store, library, path, &parsed, series_id, report).await?
-                else {
-                    return Ok(Placement::Skipped(
-                        "ambiguous series identity; check show IDs or release years",
-                    ));
-                };
-                owner
+            let (show, duplicate) = match <[Item; 1]>::try_from(owners) {
+                Ok([show]) => (show, None),
+                Err(owners) => {
+                    find_or_create_show(store, library, path, &parsed, series_id, owners, report)
+                        .await?
+                }
             };
             if let Some(series) = series_id.filter(|_| show.tmdb_id.is_none()) {
                 match store
@@ -2337,9 +2329,17 @@ async fn find_or_create_show(
     path: &Path,
     parsed: &parse::ParsedEpisode,
     series_id: Option<i64>,
+    series_owners: Vec<Item>,
     report: &mut ScanReport,
-) -> Result<Option<(Item, Option<DuplicateDirectory>)>, StoreError> {
-    let declared = declared_flat_directory(library, path).await;
+) -> Result<(Item, Option<DuplicateDirectory>), StoreError> {
+    // A marked folder with a year does not hold another year's production.
+    let declared = declared_flat_directory(library, path).await.filter(|dir| {
+        let folder_year = Path::new(dir)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| parse::series_name(name).1);
+        !parse::names_a_remake(parsed.season, false, parsed.show_year, folder_year)
+    });
     let mut identified = parsed.clone();
     if let Some(name) = declared
         .as_deref()
@@ -2347,7 +2347,7 @@ async fn find_or_create_show(
         .and_then(|s| s.to_str())
     {
         let (title, year) = parse::series_name(name);
-        if !title.is_empty() && year.zip(parsed.show_year).is_none_or(|(a, b)| a == b) {
+        if !title.is_empty() {
             identified.show_title = title;
             identified.show_year = year.or(parsed.show_year);
         }
@@ -2364,53 +2364,75 @@ async fn find_or_create_show(
         let mut candidates = store
             .find_shows_by_directory(library.id, &directory, parsed.season, declared.is_some())
             .await?;
-        if candidates.len() > 1 {
-            if let Some(year) = parsed.show_year {
-                candidates.retain(|owner| owner.year.is_none_or(|existing| existing == year));
+        // A folder with no year of its own can hold two productions of a title.
+        let folder_year = Path::new(&directory)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| parse::series_name(name).1);
+        if folder_year.is_none() {
+            let season_folder = parse::season_layout(path);
+            candidates.retain(|show| {
+                !parse::names_a_remake(parsed.season, season_folder, parsed.show_year, show.year)
+            });
+        }
+        let candidate_ids = candidates.iter().map(|show| show.id).collect::<Vec<_>>();
+        let known = candidates
+            .iter()
+            .filter_map(|show| Some((show.id, show.tmdb_id?)))
+            .collect::<Vec<_>>();
+        // A known, different provider ID is another show. A missing one is not.
+        candidates.retain(|show| {
+            if series_owners.is_empty() {
+                series_id
+                    .zip(show.tmdb_id)
+                    .is_none_or(|(incoming, current)| incoming == current)
+            } else {
+                show.tmdb_id == series_id
             }
+        });
+        // Existing duplicates still accept new episodes, and are reported for
+        // the repair. The store returns the season's owner first, then oldest.
+        let chosen = candidates.into_iter().min_by_key(|show| {
+            (
+                series_id.is_some() && show.tmdb_id != series_id,
+                parsed.show_year.is_some() && show.year != parsed.show_year,
+            )
+        });
+        if let Some(show) = chosen {
+            let duplicate = (candidate_ids.len() > 1).then_some(DuplicateDirectory {
+                directory,
+                candidate_ids,
+                chosen_id: show.id,
+            });
+            return Ok((show, duplicate));
         }
-        // An existing split stays visible for the administrator. Never let
-        // season ordering override a provider collision or a known remake.
-        if candidates.len() > 1
-            && candidates.iter().any(|owner| {
-                owner.tmdb_id != candidates[0].tmdb_id
-                    || owner.imdb_id != candidates[0].imdb_id
-                    || owner.year != candidates[0].year
-            })
-        {
-            return Ok(None);
-        }
-        if let Some(show) = candidates.first().cloned() {
-            if series_id
-                .zip(show.tmdb_id)
-                .is_some_and(|(incoming, current)| incoming != current)
-            {
+        for (id, current) in known {
+            if let Some(series) = series_id.filter(|series| *series != current) {
                 report.note(format!(
-                    "Series ID {series_id:?} conflicts with existing ID {:?} on show {}. Kept separate.",
-                    show.tmdb_id, show.id
+                    "Series ID {series} conflicts with existing ID {current} on show {id}. Kept separate."
                 ));
-            } else if parsed.show_year.zip(show.year).is_none_or(|(a, b)| a == b) {
-                let duplicate = (candidates.len() > 1).then(|| DuplicateDirectory {
-                    directory,
-                    candidate_ids: candidates.iter().map(|candidate| candidate.id).collect(),
-                    chosen_id: show.id,
-                });
-                return Ok(Some((show, duplicate)));
             }
         }
     }
-    let choices = store
-        .scan_show_candidates(library.id, &parsed.show_title, parsed.show_year, None)
-        .await?;
-    if choices.len() > 1 {
-        return Ok(None);
+    let choices = if series_owners.is_empty() {
+        store
+            .scan_show_candidates(library.id, &parsed.show_title, parsed.show_year, None)
+            .await?
+    } else {
+        series_owners
+    };
+    if let [first, second, ..] = choices.as_slice() {
+        report.note(format!(
+            "Shows {} and {} both match `{}`; review them as duplicates",
+            first.id, second.id, parsed.show_title
+        ));
     }
-    if let Some(show) = choices.into_iter().next().filter(|show| {
+    if let Some(show) = choices.into_iter().find(|show| {
         series_id
             .zip(show.tmdb_id)
             .is_none_or(|(incoming, current)| incoming == current)
     }) {
-        return Ok(Some((show, None)));
+        return Ok((show, None));
     }
     let id = store
         .insert_item(&NewItem {
@@ -2427,7 +2449,7 @@ async fn find_or_create_show(
         .get_item(id)
         .await?
         .ok_or_else(|| StoreError::Database("show vanished after insert".to_owned()))?;
-    Ok(Some((show, None)))
+    Ok((show, None))
 }
 
 async fn find_or_create_season(

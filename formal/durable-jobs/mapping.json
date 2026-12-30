@@ -731,7 +731,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:5172",
         "scope": "item",
         "item": "impl JobManager > fn run_targeted",
-        "item_sha256": "ffa83a3188617f038f98ea9a12ab31880408a03cd88e30e47a67b6dc218ec4f6"
+        "item_sha256": "fa55d355376eee4b45e8e39810ede093fe8df03b4e28af8ac62e09180581535c"
       },
       {
         "anchor": "        };\n        let Some(lease) = self.acquire_job(\"provider:artwork\".to_owned()).await? else {\n            return Err(StoreError::Task(",

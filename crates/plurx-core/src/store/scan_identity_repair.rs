@@ -387,19 +387,24 @@ pub fn plan_identity_repair(
                     ),
                 ));
             }
-            for (prefix, season, episode) in
-                crate::scan::parse::release_markers(path, snapshot.library_anime)
-            {
-                if (season, episode) != (value.season, value.episode) {
+            for marker in crate::scan::parse::release_markers(path, snapshot.library_anime) {
+                if !marker.covers(value.season, value.episode) {
                     blockers.push(blocker(
                         "release_number_mismatch",
                         format!("file {} and its release folder disagree", file.id),
                     ));
                 }
-                let (alias, year) = crate::scan::parse::series_name(&prefix);
+                let (alias, _) = crate::scan::parse::series_name(&marker.prefix);
                 if alias.is_empty() {
                     continue;
                 }
+                let folder = value
+                    .source_directory
+                    .as_deref()
+                    .and_then(std::path::Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                let year = crate::scan::parse::release_year(&marker.prefix, folder);
                 release_years.extend(year.map(i64::from));
                 if release_years.len() > 1 {
                     blockers.push(blocker(
