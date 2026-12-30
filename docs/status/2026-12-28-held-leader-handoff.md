@@ -1,1 +1,0 @@
-- **2026-12-28 · A leader with a full disk hands over:** Claude (E-A7EC4CC907). A leader that cannot store a committed entry passes leadership to a healthy voter after 5 s, and entries behind it wait on disk instead of in memory. Next: review and land. See [UNSTORABLE-ENTRIES.md](../cluster/UNSTORABLE-ENTRIES.md).

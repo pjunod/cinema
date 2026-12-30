@@ -647,6 +647,8 @@ private fun DvrReminderList(
 @Composable
 fun DvrRecordingsScreen(
     controller: DvrController?,
+    requestedChip: DvrChip? = null,
+    onChipShown: () -> Unit = {},
     onOpenItem: (Long) -> Unit,
     onOpenRecording: (String) -> Unit,
     onOpenActivity: () -> Unit,
@@ -657,7 +659,10 @@ fun DvrRecordingsScreen(
         return
     }
     val state by controller.state.collectAsStateWithLifecycle()
-    var chip by remember { mutableStateOf(DvrChip.Upcoming) }
+    var chip by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(DvrChip.Upcoming) }
+    LaunchedEffect(requestedChip) {
+        requestedChip?.let { chip = it; onChipShown() }
+    }
     var stopRecordingFor by remember { mutableStateOf<Pair<String, String>?>(null) }
     var deleteFileFor by remember { mutableStateOf<String?>(null) }
     var now by remember { mutableStateOf(System.currentTimeMillis() / 1_000) }
@@ -692,7 +697,9 @@ fun DvrRecordingsScreen(
         if (encore) EncoreLiveTvHeader(tv.plurx.app.ui.LiveTvView.Recordings, { switcher?.onView?.invoke(it) }, dvrStatusLine(state)) {
             state.indicatorLabel()?.let { EncoreChip("● $it", onOpenActivity) }
         }
-        else switcher?.let { LiveTvViewSwitcher(it, tv.plurx.app.ui.LiveTvView.Recordings) }
+        else if (LocalEncoreTouch.current && switcher != null && tv.plurx.app.ui.LiveTvView.Recordings !in switcher.views) {
+            Text("Recordings", style = MaterialTheme.typography.headlineMedium)
+        } else switcher?.let { LiveTvViewSwitcher(it, tv.plurx.app.ui.LiveTvView.Recordings) }
         // The switcher already says Recordings.
         if (touch) state.indicatorLabel()?.let { label -> TvTextButton(onClick = onOpenActivity) { Text("● $label") } }
         else if (!encore) Row(verticalAlignment = Alignment.CenterVertically) {

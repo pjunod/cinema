@@ -462,7 +462,26 @@ enum LiveTvGuideReducer {
     static let stationLogoMaxLength = 512
 
     static func stationLogoURL(_ guide: LiveTvGuide?, channelId: String) -> String? {
-        guard let value = channel(guide, channelId)?.imageUrl, !value.isEmpty else { return nil }
+        guideArtworkURL(channel(guide, channelId)?.imageUrl)
+    }
+
+    /// Listings use the same HTTPS artwork origin the station already supplies.
+    static func programmeArtworkURL(_ raw: String?, stationLogo: String?) -> String? {
+        guard let value = guideArtworkURL(raw), let address = URL(string: value),
+              let stationLogo, let station = URL(string: stationLogo),
+              sameArtworkOrigin(address, station) else { return nil }
+        return value
+    }
+
+    static func sameArtworkOrigin(_ a: URL, _ b: URL) -> Bool {
+        a.scheme?.lowercased() == "https" && b.scheme?.lowercased() == "https" &&
+            a.user == nil && a.password == nil && b.user == nil && b.password == nil &&
+            a.host != nil && a.host?.lowercased() == b.host?.lowercased() &&
+            (a.port ?? 443) == (b.port ?? 443)
+    }
+
+    private static func guideArtworkURL(_ raw: String?) -> String? {
+        guard let value = raw, !value.isEmpty else { return nil }
         let scalars = value.unicodeScalars
         guard scalars.count <= stationLogoMaxLength,
               scalars.allSatisfy({ (0x21...0x7E).contains($0.value) }) else { return nil }

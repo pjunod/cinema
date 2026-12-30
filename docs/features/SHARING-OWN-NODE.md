@@ -1,6 +1,6 @@
 # Sharing own node — Docker Cinema joins Tailscale itself, no host worker
 
-**Status:** Docker slices A–F implemented; direct macOS and Linux installs (section 5) implemented, not yet run against real Tailscale · **Updated:** 2026-12-24
+**Status:** Docker slices A–F implemented; direct macOS and Linux installs (section 5) shipped in 0.13.0, trials on a real Tailscale account still open · **Updated:** 2026-12-30
 
 Supersedes the Docker half of [host setup](SHARING-HOST-SETUP.md). Direct macOS
 and Linux installs may use either path ([section 5](#5-direct-macos-and-linux-installs)).

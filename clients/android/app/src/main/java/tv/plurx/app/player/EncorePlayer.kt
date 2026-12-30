@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -110,6 +111,7 @@ import tv.plurx.app.ui.LocalEncoreTouch
 import tv.plurx.app.ui.PlaybackMethod
 import tv.plurx.app.ui.QualityPill
 import tv.plurx.app.ui.components.ItemArt
+import tv.plurx.app.ui.components.encoreCompact
 import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.MediaFact
 import tv.plurx.app.ui.components.MediaFactKind
@@ -152,13 +154,14 @@ internal fun EncorePlayerButton(
     icon: ImageVector? = null,
     description: String? = null,
     round: Boolean = false,
+    primary: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val ink = encoreInk(focused)
+    val ink = encoreInk(focused, if (primary) Palette.onAccent else OnBg)
     Row(
         modifier
             .onFocusChanged { focused = it.isFocused }
-            .encoreFocusFill(focused, CircleShape, rest = SurfaceColor.copy(alpha = 0.92f), border = Outline, scale = 1.06f)
+            .encoreFocusFill(focused, CircleShape, rest = if (primary) Palette.accentFill else SurfaceColor.copy(alpha = 0.92f), border = Outline, scale = 1.06f)
             .clickable(role = Role.Button, onClick = onClick)
             .then(if (round) Modifier else Modifier.height(EncorePlayerButtonSize).padding(horizontal = 14.dp)),
         verticalAlignment = Alignment.CenterVertically,
@@ -220,15 +223,19 @@ internal fun EncorePlayerChrome(
 /** What is playing, and its pills. */
 @kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EncorePlayerTitle(
+internal fun EncorePlayerTitle(
     title: String, subtitle: String?, releaseDate: String?, durationMs: Long,
     facts: List<MediaFact>, method: PlaybackMethod?, reasons: List<String>, enhancement: String?, from: String?,
     modifier: Modifier = Modifier,
 ) {
     val (headline, line) = encorePlayerHeading(title, subtitle, releaseDate, durationMs)
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+    @Composable
+    fun words() {
         Text(headline, color = OnBg, fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (line.isNotEmpty()) Text(line, color = Muted, fontSize = 13.sp, lineHeight = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+    @Composable
+    fun pills() {
         FlowRow(
             Modifier.padding(top = 5.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp), itemVerticalAlignment = Alignment.CenterVertically,
@@ -239,6 +246,13 @@ private fun EncorePlayerTitle(
             from?.let { EncoreFromPill(it) }
         }
     }
+    if (LocalEncoreTouch.current) androidx.compose.foundation.layout.BoxWithConstraints(modifier.fillMaxWidth()) {
+        val pillWidth = maxWidth * .52f
+        if (maxWidth >= 560.dp) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) { words() }
+            Column(Modifier.widthIn(max = pillWidth), horizontalAlignment = Alignment.End) { pills() }
+        } else Column { words(); pills() }
+    } else Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) { words(); pills() }
 }
 
 /** [EncoreFrom] as one of the player's pills, on a ground of its own under a finger. */
@@ -296,9 +310,14 @@ internal fun EncorePlayerPanel(
     more: List<RemoteChoice>,
     /** The sleep timer and a foldable's settings, under More on a phone or a tablet. */
     extra: (@Composable ColumnScope.() -> Unit)? = null,
+    bounds: EncoreTransportBounds? = null,
     onClose: () -> Unit,
 ) = OverPicture {
     val touch = LocalEncoreTouch.current
+    if (touch && opener == PlayerControlId.Tracks && bounds != null) {
+        bounds.subtitleButton?.let { EncoreSubtitlePicker(it, subtitles, onClose) }
+        return@OverPicture
+    }
     EncorePanel(
         "Playback",
         listOf(
@@ -353,11 +372,12 @@ internal fun encorePlayerSubtitles(
     return buildList {
         val none = selected == null && !made && (tracks.isNotEmpty() || !player.currentTracks.isTypeSelected(C.TRACK_TYPE_TEXT))
         add(choice("subtitle:off", "Off" to "", none) { if (tracks.isEmpty()) player.dropText(); onSubtitle(null) })
-        if (tracks.isEmpty()) addAll(native(player, C.TRACK_TYPE_TEXT, "subtitle", ::subLabel) { captions.off(); device?.deselect() })
+        if (tracks.isEmpty()) addAll(native(player, C.TRACK_TYPE_TEXT, "subtitle", ::subLabel) { captions.off(); device?.deselect() }
+            .map { if (made) it.copy(selected = false) else it })
         tracks.forEach { track ->
             val (name, detail) = encoreSubtitleName(SubtitleStream(track.index, track.codec, track.language, track.title, track.default, isForcedSubtitle(track)))
             val how = if (track.ai) "Made by AI" else if (!track.isPgsOverlay && !track.isNativeHls) "Burned into the picture" else null
-            add(choice("subtitle:${track.index}", name to listOfNotNull(detail.ifEmpty { null }, how).joinToString(" · "), captions.selected == null && selected == track.index) { onSubtitle(track.index) })
+            add(choice("subtitle:${track.index}", name to listOfNotNull(detail.ifEmpty { null }, how).joinToString(" · "), !made && selected == track.index) { onSubtitle(track.index) })
         }
         if (captions.aiSelected) {
             add(choice("ai", "AI subtitles" to "${captions.status} · select to stop", true) { onAISubtitles("auto", null) })
@@ -626,6 +646,8 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     var focusTicket by remember { mutableIntStateOf(0) }
     val focus = remember { PlayerControlFocus() }
     val surfaceFocus = remember { FocusRequester() }
+    val transportBounds = remember { EncoreTransportBounds() }
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
     val inputs = playerInputSurfaceFor(currentFormFactor())
     RemoteRestricted(panel != null)
 
@@ -727,14 +749,15 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
     val current = owner.currentPlan?.decision ?: plan.decision
     val facts = presentation.source.let { source ->
         val delivered = current.presentation.delivered_dynamic_range
+        val file = source?.let { MediaFileDto(id = 0, filename = "", video_codec = it.video_codec, video_profile = it.video_profile, width = it.width, height = it.height, bit_depth = it.bit_depth, hdr = it.hdr, hdr_format = it.hdr_format) }
         playerMediaFacts(
-            file = source?.let { MediaFileDto(id = 0, filename = "", video_codec = it.video_codec, video_profile = it.video_profile, width = it.width, height = it.height, bit_depth = it.bit_depth, hdr = it.hdr, hdr_format = it.hdr_format) },
+            file = file,
             audio = presentation.audio.firstOrNull { it.index == heard } ?: presentation.audio.singleOrNull(),
             delivered = delivered.takeUnless { covered },
             rendered = renderedRange(delivered, surface.videoFormat?.sampleMimeType, surface.videoFormat?.colorInfo?.colorTransfer, hdrTypes).takeUnless { covered },
             deliveredDolbyVisionProfile = current.presentation.delivered_dolby_vision_profile,
             deliveredHdr10Plus = current.presentation.delivered_hdr10plus,
-        )
+        ).map { it.encoreCompact(file) }
     }
     val title = item?.title ?: plan.subject.title
     val subtitle = item?.takeIf { it.show_title != null }?.let(::playerSubtitle)
@@ -744,10 +767,12 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         Modifier.fillMaxSize().background(Color.Black).focusRequester(surfaceFocus).focusable()
             .playerInputAdapter(inputs, ::inputState) { outcome, input, repeats -> repeatCount = repeats; apply(outcome, input) },
     ) {
+        NativeCaptionInsets(playerView, 0.dp, transportBounds.stripTop)
         HdrPicture(surface, shown = !covered)
         AndroidView(
             factory = { PlayerView(it).apply { useController = false; setShutterBackgroundColor(android.graphics.Color.BLACK); player = surface } },
             update = { view ->
+                playerView = view
                 if (view.player !== surface) view.player = surface
                 if (retired != null) controller.collectRetired(view.player)
                 view.keepScreenOn = playing && !dropped
@@ -756,7 +781,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
         )
         if (!covered && captions.text.isNotEmpty()) Text(
             captions.text, color = Color.White, textAlign = TextAlign.Center, style = MaterialTheme.typography.headlineSmall,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 24.dp, vertical = 48.dp).background(Color.Black.copy(alpha = 0.75f)).padding(8.dp),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 24.dp).padding(bottom = maxOf(48.dp, transportBounds.stripHeight + 8.dp)).background(Color.Black.copy(alpha = 0.75f)).padding(8.dp),
         )
         if (covered) {
             val version = selection?.quality ?: plan.selection.quality
@@ -783,6 +808,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             }
         }
         if (controlsShown) Controls(
+            encoreBounds = transportBounds,
             window = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.let { DpSize(it.width.toDp(), it.height.toDp()) } },
             title = title, subtitle = subtitle, releaseDate = date,
             runtimeLabel = clock.durationMs.takeIf { it > 0 }?.let(::playerRuntimeLabel), overview = item?.overview,
@@ -812,7 +838,7 @@ internal fun EncoreSharedPlayer(controller: SharedPlayerController, plan: Shared
             val now = selection ?: return@let
             fun ask(act: () -> Unit) { remoteClient?.physicalInput(); act(); poke() }
             EncorePlayerPanel(
-                opener = opener,
+                opener = opener, bounds = transportBounds,
                 audio = sharedPlayerAudio(presentation.audio, heard) { ask { controller.change(now.copy(audio = it)) } },
                 subtitles = sharedPlayerSubtitles(
                     presentation.subtitles, now.subtitle, captions.assets, captions.selected, captions.status, captions.offsetMs, captions.nextAsset != null,

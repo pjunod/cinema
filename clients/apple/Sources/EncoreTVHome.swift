@@ -229,7 +229,7 @@ struct EncoreTVHome<Recovery: View>: View {
                             .lineLimit(1)
                     }
                     if let item = subject.item {
-                        MarqueePillRow(pills: EncoreTitleFacts.pills(detail?.item ?? item, file: file))
+                        MarqueePillRow(pills: EncoreTitleFacts.pills(detail?.item ?? item, file: file), sourceFormat: file?.hdrFormat)
                         if let shared = item.shared { EncoreFrom(serverName: shared.serverName) }
                     }
                 }

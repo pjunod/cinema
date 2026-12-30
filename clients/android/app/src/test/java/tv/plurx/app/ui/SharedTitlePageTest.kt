@@ -16,6 +16,9 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelStore
@@ -294,7 +297,7 @@ class SharedTitlePageTest {
         open("124", tab = true)
         awaits("The Crossing")
         awaits("Breakwater")
-        listOf("Harbor Lights", "Resume", "Start over", "Mark watched", "More", "24 min left", "English · 5.1", "Off", "4K Dolby Vision", "From Juniper", "Season 2").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
+        listOf("Harbor Lights", "Resume", "Start over", "Mark watched", "More", "24 min left", "English · 5.1", "Off", "4K DVP8.1", "From Juniper", "Season 2").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
         listOf("Default", "Atmos", "Favorite", "can't").forEach { assertFalse(it, rig.shows(it)) }
         assertEquals("Resume", rig.focused)
         assertEquals("no decision and no session before Play", emptyList<String>(), asked.filter { it.startsWith("POST") })
@@ -599,7 +602,7 @@ class SharedTitlePageTest {
         app(touch = true)
         open("124", tab = true)
         awaits("Low Water")
-        listOf("Harbor Lights", "Resume S2 · E4 · 24 min left", "Start over", "Mark watched", "English 5.1 · Subtitles off · 4K Dolby Vision", "From Juniper", "Season 2").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
+        listOf("Harbor Lights", "Resume S2 · E4 · 24 min left", "Start over", "Mark watched", "English 5.1 · Subtitles off · 4K DVP8.1", "From Juniper", "Season 2").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
         assertEquals(emptyList<String>(), decisions)
         keep("and-shared-title")
         rig.tap("Start over")
@@ -609,8 +612,11 @@ class SharedTitlePageTest {
     @Test @Config(qualifiers = TABLET) fun onATablet() {
         app(touch = true)
         open("124", tab = true)
-        awaits("Slack Tide")
-        listOf("Harbor Lights", "Resume S2 · E4 · 24 min left", "Start over", "Mark watched", "From Juniper", "Season 1", "Season 2").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
+        awaits("Resume S2 · E4")
+        listOf("Harbor Lights", "24 min left", "Start over", "Mark watched", "From Juniper").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
+        compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Season 2", substring = true))
+        assertTrue(rig.shows("Season 1"))
+        compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Slack Tide", substring = true))
         assertEquals(emptyList<String>(), decisions)
         keep("and-tab-shared-title")
     }

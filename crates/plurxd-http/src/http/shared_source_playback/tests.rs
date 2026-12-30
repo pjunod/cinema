@@ -2233,8 +2233,8 @@ async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_th
         crate::sharing_client::SourceStatusReceipt::parse_for_test(&body, &session, &known);
     // No receiver reads the projection as a live response: its Status parse
     // refuses the shape, and that refusal ends the receiver's session rather
-    // than keeping it (`peer_failure` maps it to `Unresolved`, never to
-    // `PeerUnavailable`).
+    // than keeping it (`peer_failure` maps it to an affirmative refusal, never
+    // to `PeerUnavailable`).
     let Err(error) = parsed else {
         panic!("the receiver read the terminal projection as a live Status");
     };
@@ -2244,7 +2244,9 @@ async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_th
     );
     assert!(matches!(
         crate::http::shared_receiver_playback::peer_failure(error),
-        crate::http::shared_receiver_playback::ReceiverStartError::Unresolved
+        crate::http::shared_receiver_playback::ReceiverStartError::Refused(
+            crate::http::shared_receiver_refusal::ReceiverStartReason::SourceAnswerInvalid
+        )
     ));
     let _ = stop.send(());
     let _ = server.await;
@@ -6986,6 +6988,21 @@ fn every_typed_source_start_refusal_is_relayable() {
         super::SOURCE_START_REFUSAL_CODES.iter().copied().collect();
     assert_eq!(answered, listed);
     assert_eq!(listed.len(), super::SOURCE_START_REFUSAL_CODES.len());
+    // Every other answer is a code the receiver keeps as its reason, so none
+    // of this build's own refusals reaches it as "unrecognized".
+    for failure in every() {
+        let (ApiError::Typed { status, code, .. } | ApiError::TypedRetry { status, code, .. }) =
+            failure.response()
+        else {
+            panic!("an untyped Source refusal {failure:?}");
+        };
+        if status != StatusCode::UNPROCESSABLE_ENTITY {
+            assert!(
+                crate::sharing::start_decode::SOURCE_START_FAILURE_CODES.contains(&code),
+                "{code} is not in SOURCE_START_FAILURE_CODES"
+            );
+        }
+    }
 }
 
 /// A declaration the copy cannot carry answers its own typed 422, never the

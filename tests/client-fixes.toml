@@ -1551,7 +1551,7 @@ test_anchor = "func testOpeningPlaybackInfoKeepsThePlayerResponsive() throws {"
 id = "apple.caption-panel"
 commits = ["73ee0aeb6c57f8b940b1ceae333ab2f159124056"]
 source = "clients/apple/Sources/PlayerSurface.swift"
-source_anchor = 'return CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),'
+source_anchor = 'let safe = CaptionClearance.region(videoRect: display.inset(by: safeAreaInsets),'
 test = "clients/apple/Tests/CaptionPlacementTests.swift"
 test_anchor = "func testOversizedCaptionRespectsPlaybackInfoUntilClosed() throws {"
 
@@ -2038,7 +2038,7 @@ test_anchor = "func testATranscodeThatFinishesWhileItPlaysIsNotRelabelledAsACach
 id = "apple.playback-info-caption-rules-not-nil"
 commits = ["6fcb2a7d389ca6b9d35dc60048618b5c7e2090ad"]
 source = "clients/apple/Sources/PlayerSurface.swift"
-source_anchor = "static func textStyleRules(visibleFraction: CGFloat) -> [AVTextStyleRule] {"
+source_anchor = "static func textStyleRules(visibleFraction: CGFloat, visibleHeight: CGFloat = 1) -> [AVTextStyleRule] {"
 test = "clients/apple/Tests/PlaybackInfoModelTests.swift"
 test_anchor = "func testClosingThePanelClearsCaptionRulesWithAnEmptyList()"
 

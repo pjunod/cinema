@@ -65,7 +65,7 @@ Needs attention, *Failed, by cause*, **Retry all** and
 a failed analysis request when its target node currently reports a different
 index engine than the one it names and no reporting node runs that one, its
 target node was removed from the cluster, its source revision is no longer in
-the catalog, or it ended as `pipeline_superseded`, `source_superseded`,
+the catalog, or it ended as `pipeline_superseded`, `publication_superseded`, `source_superseded`,
 `source_changed`, `source_deleted`, `unsupported`, `source_video_short` or
 `source_video_damaged`.
 Running such a request again would only end the same way. A failed copy-index coordinator (`coordination-contract`
