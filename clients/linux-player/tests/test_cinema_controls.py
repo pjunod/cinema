@@ -1,6 +1,8 @@
 """Library context and viewer intents through the real launcher and private IPC."""
 import json
 import tempfile
+import time
+from concurrent.futures import Future
 from threading import Event
 import unittest
 from pathlib import Path
@@ -8,6 +10,7 @@ from unittest import mock
 
 import support
 from support import FILE_ID, ITEM_ID, TOKEN, LauncherCase
+from plurx_player.captions import CaptionFiles
 from plurx_player.cinema import Preferences, context, display_title, quality_choices
 from plurx_player.playback import Playback
 from plurx_player.title_choices import TitleChoices, title_key, track_ref
@@ -872,6 +875,104 @@ class CinemaControls(LauncherCase):
         restore = commands.index(["set_property", "edition", "auto"])
         self.assertLess(commands.index(["stop"]), restore)
         self.assertLess(restore, commands.index(self.playback_commands("loadfile")[-1]))
+
+    def play_original_with_captions(self):
+        self.advertise_quality()
+        self.server.redeem_body.update(audio=None, subtitle=None)
+        self.server.decision.update(method="direct_play", delivery={
+            "mode": "direct", "url": f"/api/v1/files/{FILE_ID}/direct"})
+        self.mpv.props(sid=5, track_list=[{"type": "audio", "id": 3}, {"type": "audio", "id": 7},
+                                          {"type": "sub", "id": 5, "selected": True}, {"type": "sub", "id": 6}])
+        self.clock.at(6, lambda: self.server.decision.update(support.transcode_decision()))
+
+    def test_quality_change_plays_on_while_the_server_prepares_captions(self):
+        # Observed on a real film: the first request for a caption track took
+        # over a minute, and mpv answered nothing until it was done.
+        self.inline_captions.stop()
+        self.play_original_with_captions()
+        self.intent_at(5, "cinema-title", "sub:5")
+        self.server.caption_gate.clear()
+        self.addCleanup(self.server.caption_gate.set)
+        self.intent_at(7, "cinema-quality", "1080")
+        early = []
+        self.clock.at(40, lambda: early.extend(self.playback_commands("sub-add")))
+
+        def finish():
+            self.server.caption_gate.set()
+            limit = time.monotonic() + 15
+            while not list(Path(self.runtime).glob("*/captions-*.vtt")) and time.monotonic() < limit:
+                time.sleep(0.01)
+        self.clock.at(41, finish)
+        self.close_at(70)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(early, [])
+        told = [c for c in self.playback_commands("show-text") if c[1] == "The server is preparing the captions"]
+        self.assertEqual(len(told), 1)
+        self.assertEqual(self.saved_quality(), "1080")
+        self.assertEqual(len(self.playback_commands("loadfile")), 2, "the new stream was kept")
+        self.assertEqual(len(self.playback_commands("sub-add")), 1)
+        self.assertEqual(len(self.server.calls("GET", pattern=r"/subs/2$")), 1)
+
+    def test_captions_are_asked_for_again_when_the_server_says_not_yet(self):
+        self.play_original_with_captions()
+        self.server.caption_status = [503, 503]
+        self.intent_at(5, "cinema-title", "sub:5")
+        self.intent_at(7, "cinema-quality", "1080")
+        self.close_at(25)
+        self.assertEqual(self.run_launcher(), 0)
+        asked = self.server.calls("GET", pattern=r"/subs/2$")
+        self.assertEqual(len(asked), 3)
+        self.assertGreaterEqual(asked[1]["at"] - asked[0]["at"], 5)
+        self.assertEqual(len(self.playback_commands("sub-add")), 1)
+
+    def test_refused_captions_are_explained_and_the_film_plays_on(self):
+        self.play_original_with_captions()
+        self.server.caption_status = [500] * 9
+        self.intent_at(5, "cinema-title", "sub:5")
+        self.intent_at(7, "cinema-quality", "1080")
+        self.close_at(25)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(len(self.server.calls("GET", pattern=r"/subs/2$")), 1)
+        self.assertEqual(self.chrome()[-1]["error"], "The chosen captions could not be loaded")
+        self.assertEqual(self.saved_quality(), "1080")
+        self.assertFalse(self.playback_commands("sub-add"))
+
+    def test_original_file_uses_its_own_captions_without_asking_the_server(self):
+        self.play_original_with_captions()
+        self.server.redeem_body.update(subtitle=2)
+        self.close_at(5)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertIn(["set_property", "sid", 5], self.mpv.commands())
+        self.assertFalse(self.server.calls("GET", pattern=r"/subs/2$"))
+        self.assertFalse(self.playback_commands("sub-add"))
+
+    def test_a_refusal_for_the_last_stream_does_not_refuse_the_next(self):
+        files = CaptionFiles(mock.Mock(), mock.Mock(), lambda: 0, mock.Mock())
+        held = Future()
+        files.job = (2, held, files.stream)
+        files.new_stream()
+        held.set_result(None)
+        files._collect()
+        self.assertEqual(files.refused, set())
+
+    def test_captions_turned_off_while_they_are_prepared_stay_off(self):
+        self.play_original_with_captions()
+        self.server.caption_status = [503]
+        self.intent_at(5, "cinema-title", "sub:5")
+        self.intent_at(7, "cinema-quality", "1080")
+        self.intent_at(10, "cinema-title", "sub:-1")
+        self.close_at(25)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertFalse(self.playback_commands("sub-add"))
+
+    def test_quality_change_keeps_captions_mpv_chose_itself(self):
+        self.play_original_with_captions()
+        self.intent_at(7, "cinema-quality", "1080")
+        self.close_at(13)
+        self.assertEqual(self.run_launcher(), 0)
+        self.assertEqual(self.server.calls("POST", pattern=r"/decision$")[-1]["query"]["subtitle"], ["2"])
+        self.assertEqual(len(self.playback_commands("sub-add")), 1)
+        self.assertNotIn("subtitle", self.saved_choices().values, "showing is not choosing")
 
     def test_title_picked_tracks_survive_direct_to_hls_quality_change(self):
         self.advertise_quality()

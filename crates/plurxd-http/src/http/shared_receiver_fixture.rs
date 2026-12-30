@@ -1958,7 +1958,6 @@ impl PinnedPair {
     ) -> Self {
         use axum::http::StatusCode;
         use plurx_core::sharing_tls::{LiveNodeTls, SharingTlsListener};
-        // Both pinned-pair tests reopen or hand off into a 144-row encode.
         let fixture = build_receiver_fixture_with_custody(
             address,
             SourceFixtureMode::RangeCopy,
@@ -1967,6 +1966,15 @@ impl PinnedPair {
             true,
         )
         .await;
+        // The range copy keeps its CPU permit while the 144p successor
+        // starts. Give this pair room to run both until commit or abort.
+        fixture
+            .source
+            .state
+            .store
+            .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
+            .await
+            .expect("CPU budget for the playing copy and its encoded successor");
         let tls = Arc::new(
             LiveNodeTls::open(
                 &fixture.directory().join("source-runtime-tls"),

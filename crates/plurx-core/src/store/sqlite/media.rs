@@ -63,9 +63,15 @@ pub(super) fn identity_repair_snapshot(
         .map_err(|error| StoreError::Task(format!("encode repair show IDs: {error}")))?;
     let library = conn
         .query_row(
-            "SELECT kind, paths FROM libraries WHERE id = ?1",
+            "SELECT kind, paths, anime FROM libraries WHERE id = ?1",
             params![library_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )
         .optional()?
         .ok_or_else(|| StoreError::Task("identity repair library not found".to_owned()))?;
@@ -78,7 +84,7 @@ pub(super) fn identity_repair_snapshot(
                 UNION SELECT e.id FROM items e JOIN items s ON s.id = e.parent_id
                      JOIN requested r ON s.parent_id = r.id)
          SELECT id, library_id, kind, parent_id, tmdb_id, season_number, episode_number,
-                added_at, json_array({REPAIR_ITEM_COLS})
+                added_at, imdb_id, year, json_array({REPAIR_ITEM_COLS})
            FROM items WHERE id IN (SELECT id FROM selected) ORDER BY id"
     ))?;
     let items = item_statement
@@ -92,7 +98,9 @@ pub(super) fn identity_repair_snapshot(
                 season_number: row.get(5)?,
                 episode_number: row.get(6)?,
                 added_at: row.get(7)?,
-                row: row.get(8)?,
+                imdb_id: row.get(8)?,
+                year: row.get(9)?,
+                row: row.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -126,7 +134,7 @@ pub(super) fn identity_repair_snapshot(
     }
 
     let mut watch_statement = conn.prepare(
-        "SELECT user_id, item_id, position_ms, duration_ms, watched, updated_at
+        "SELECT user_id, item_id, position_ms, duration_ms, watched, updated_at, signal_phase, signal_watched
            FROM watch_state WHERE item_id IN (SELECT value FROM json_each(?1))
           ORDER BY item_id, user_id",
     )?;
@@ -139,6 +147,8 @@ pub(super) fn identity_repair_snapshot(
                 duration_ms: row.get(3)?,
                 watched: row.get(4)?,
                 updated_at: row.get(5)?,
+                signal_phase: row.get(6)?,
+                signal_watched: row.get(7)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -148,15 +158,7 @@ pub(super) fn identity_repair_snapshot(
 
     let mut directories = files
         .iter()
-        .filter_map(|file| {
-            crate::scan::parse::parse_episode(std::path::Path::new(&file.path))
-                .or_else(|_| {
-                    crate::scan::parse::parse_anime_episode(std::path::Path::new(&file.path))
-                })
-                .ok()
-                .and_then(|parsed| parsed.source_directory)
-                .map(|path| directory_family_identity(&path.to_string_lossy()))
-        })
+        .filter_map(|file| crate::store::repair_show_directory(&file.path))
         .collect::<Vec<_>>();
     directories.sort();
     directories.dedup();
@@ -180,7 +182,7 @@ pub(super) fn identity_repair_snapshot(
             directory_guard_rows.push(serde_json::to_string(&(&path, show_id)).map_err(
                 |error| StoreError::Task(format!("encode directory evidence: {error}")),
             )?);
-            if directory_matches_show_path(&path, directory) {
+            if crate::store::repair_directory_owner(&path, directory) {
                 directory_owner_ids.push(show_id);
             }
         }
@@ -192,6 +194,7 @@ pub(super) fn identity_repair_snapshot(
 
     let retiring_ids = crate::store::plan_identity_repair(IdentityRepairSnapshot {
         library_id,
+        library_anime: library.2,
         library_kind: library.0.clone(),
         library_paths: library.1.clone(),
         input_show_ids: sorted_ids.clone(),
@@ -330,6 +333,7 @@ pub(super) fn identity_repair_snapshot(
 
     Ok(IdentityRepairSnapshot {
         library_id,
+        library_anime: library.2,
         library_kind: library.0,
         library_paths: library.1,
         input_show_ids: sorted_ids,
@@ -772,11 +776,37 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn scan_show_candidates(
+        &self,
+        library_id: i64,
+        title: &str,
+        year: Option<i32>,
+        series_tmdb: Option<i64>,
+    ) -> Result<Vec<Item>, StoreError> {
+        let title = title.to_owned();
+        self.with_conn(move |conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {ITEM_COLS} FROM items WHERE library_id = ?1 AND kind = 'show'
+                     AND ((?2 IS NOT NULL AND tmdb_id = ?2)
+                       OR (?2 IS NULL AND title = ?3 COLLATE NOCASE
+                       AND (?4 IS NULL OR year IS NULL OR year = ?4)))
+                     ORDER BY (year = ?4) DESC, id LIMIT 2"
+            ))?;
+            let rows = statement
+                .query_map(params![library_id, series_tmdb, title, year], |row| {
+                    item_from_row(row, 0)
+                })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     async fn find_shows_by_directory(
         &self,
         library_id: i64,
         directory: &str,
         season_number: i32,
+        declared_flat: bool,
     ) -> Result<Vec<Item>, StoreError> {
         let directory = normalized_directory(directory)?.to_owned();
         let (lower, upper) = directory_family_path_bounds(&directory)?;
@@ -810,7 +840,9 @@ impl MediaStore for SqliteStore {
                 })?
             {
                 let (path, owns_season, item) = row?;
-                if directory_matches_show_path(&path, &directory) {
+                if directory_matches_show_path(&path, &directory)
+                    || (declared_flat && crate::store::repair_directory_owner(&path, &directory))
+                {
                     candidates
                         .entry(item.id)
                         .and_modify(|(_, owns)| *owns |= owns_season)

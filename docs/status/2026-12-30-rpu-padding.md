@@ -1,0 +1,1 @@
+- **2026-12-30 · Dolby Vision RPU padding:** Claude, `E-E2428C721B`. FFmpeg's own fix is backported; next, publish and pin a media runtime. [Row P61](../features/PROJECT-BACKLOG.md).

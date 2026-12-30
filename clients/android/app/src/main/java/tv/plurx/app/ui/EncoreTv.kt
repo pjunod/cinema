@@ -168,7 +168,7 @@ internal fun encoreType(theme: Typography): Typography = theme.copy(labelSmall =
 
 /** A title's artwork across the top of the screen, behind the pill, faded into the page wherever text sits. */
 @Composable
-internal fun EncoreBackdrop(art: ItemArt?, modifier: Modifier = Modifier) {
+internal fun EncoreBackdrop(art: ItemArt?, modifier: Modifier = Modifier, fadeTop: Boolean = false) {
     Box(modifier.fillMaxWidth().height(EncoreArtworkHeight)) {
         Crossfade(art, animationSpec = tween(300), label = "encore-artwork") { picture ->
             if (picture == null) Box(Modifier.fillMaxSize()) else ItemArtwork(picture, Modifier.fillMaxSize())
@@ -177,7 +177,7 @@ internal fun EncoreBackdrop(art: ItemArt?, modifier: Modifier = Modifier) {
             0f to Bg, 0.3f to Bg.copy(alpha = 0.9f), 0.58f to Bg.copy(alpha = 0.35f), 0.76f to Bg.copy(alpha = 0f),
         )))
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
-            0f to Bg.copy(alpha = 0.55f), 0.22f to Bg.copy(alpha = 0f), 0.6f to Bg.copy(alpha = 0f), 0.97f to Bg,
+            0f to Bg.copy(alpha = if (fadeTop) 1f else 0.55f), 0.22f to Bg.copy(alpha = 0f), 0.6f to Bg.copy(alpha = 0f), 0.97f to Bg,
         )))
     }
 }
@@ -322,10 +322,17 @@ internal fun encoreDuration(ms: Long): String {
 }
 
 /** "24 min left" for a title in progress, or null. */
+internal fun encoreProgressFraction(item: Item): Float? {
+    val watch = item.watch ?: return null
+    val duration = watch.duration_ms ?: item.runtime_ms ?: return null
+    if (duration <= 0 || resumableStartMs(watch.position_ms, duration) == 0L) return null
+    return watch.position_ms.toFloat() / duration
+}
+
 internal fun encoreRemaining(item: Item): String? {
     val watch = item.watch ?: return null
     val duration = watch.duration_ms ?: item.runtime_ms ?: return null
-    return if (episodeProgress(item) == null) null else "${encoreDuration(duration - watch.position_ms)} left"
+    return if (encoreProgressFraction(item) == null) null else "${encoreDuration(duration - watch.position_ms)} left"
 }
 
 /** "S2 · E4", or null for anything that is not a numbered episode. */

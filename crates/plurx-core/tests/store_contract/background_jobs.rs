@@ -1412,6 +1412,150 @@ async fn an_admin_retry_is_derived_for_its_target_and_never_strands() {
     .await;
 }
 
+/// A replaced index build ends once: its analysis request ends with it, under
+/// its code, and nothing is left to claim or to act on.
+#[tokio::test]
+async fn a_replaced_index_build_ends_its_request_under_its_code() {
+    use super::QueueFixture as _;
+    use plurx_core::store::{NewAnalysisRequest, NewClusterFragmentIndexJob};
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "replaced-index-build").await;
+        let file = store.get_file(file_id).await.expect("file").expect("file");
+        let source_sha256 = "e".repeat(64);
+        let pipeline_sha256 = "f".repeat(64);
+        let cache_key = plurx_core::store::cluster_fragment_index_key(
+            file_id,
+            file.size,
+            file.mtime,
+            &source_sha256,
+            &pipeline_sha256,
+        )
+        .expect("key");
+        store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: "replaced-build".into(),
+                file_id,
+                source_size: file.size,
+                source_mtime: file.mtime,
+                component: "fragment_index".into(),
+                pipeline_version: pipeline_sha256.clone(),
+                video_identity: String::new(),
+                requested_generation: "replaced-generation".into(),
+                priority: "normal".into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: "node-a".into(),
+                not_before_ms: 10,
+                created_at_ms: 10,
+            })
+            .await
+            .expect("enqueue");
+        let claim = store
+            .claim_analysis_request("node-a", 10, 1_010)
+            .await
+            .expect("claim")
+            .expect("claimable");
+        let build = NewClusterFragmentIndexJob {
+            cache_key: cache_key.clone(),
+            file_id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            source_sha256,
+            pipeline_sha256,
+            priority: "normal".into(),
+            trigger: "background".into(),
+            target_node_id: "node-a".into(),
+            not_before_ms: 11,
+            created_at_ms: 11,
+        };
+        assert!(store
+            .submit_fragment_index_analysis(&claim, &build, 11)
+            .await
+            .expect("submit"));
+        let worker = store
+            .fixture_claim_cluster_fragment_index("node-a", &[], 11, 1_011)
+            .await
+            .expect("claim the build")
+            .expect("a build");
+        let token = store
+            .fixture_fragment_token(&cache_key, "node-a", worker.fence)
+            .await
+            .expect("token")
+            .expect("token");
+        let job_id = token.job_id.clone();
+        assert!(
+            store
+                .settle_job(SettleJob {
+                    token,
+                    settlement: JobSettlement::Fail {
+                        error_code: "publication_superseded".into(),
+                    },
+                    now_ms: 12,
+                })
+                .await
+                .expect("settle"),
+            "{backend}"
+        );
+        let job = store
+            .background_job(&job_id)
+            .await
+            .expect("read")
+            .expect("job");
+        assert_eq!(job.state, JobState::Failed, "{backend}");
+        let request = store
+            .analysis_request("replaced-build")
+            .await
+            .expect("read")
+            .expect("request");
+        assert_eq!(
+            (request.state.as_str(), request.last_error_code.as_str()),
+            ("failed", "publication_superseded"),
+            "{backend}"
+        );
+        assert!(
+            store
+                .fixture_claim_cluster_fragment_index("node-a", &[], 400_000, 401_000)
+                .await
+                .expect("claim again")
+                .is_none(),
+            "{backend}: nothing is left to run"
+        );
+        let summary = store.analysis_status_summary(None).await.expect("summary");
+        assert_eq!((summary.attention, summary.expected), (0, 1), "{backend}");
+
+        // Retention removes the ended job, unlike a verdict on the file, so
+        // the key can be built again if the newer index is itself pruned.
+        assert_eq!(
+            store
+                .prune_cluster_fragment_indexes(1_000, 128)
+                .await
+                .expect("prune"),
+            Vec::<String>::new(),
+            "{backend}: no artifact is removed"
+        );
+        assert!(
+            store
+                .cluster_fragment_index_job(&cache_key, "node-a")
+                .await
+                .expect("read")
+                .is_none(),
+            "{backend}: the ended job is not kept"
+        );
+        assert!(
+            store
+                .enqueue_cluster_fragment_index(&NewClusterFragmentIndexJob {
+                    not_before_ms: 402_000,
+                    created_at_ms: 402_000,
+                    ..build
+                })
+                .await
+                .expect("enqueue again"),
+            "{backend}: the key can be built again"
+        );
+    })
+    .await;
+}
+
 /// Needs attention holds only failures a retry could help. A failed analysis
 /// request whose own target reports another engine and whose engine no node
 /// reports, whose target was removed, whose source revision is gone or whose
@@ -1452,6 +1596,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
         };
         let live_codes = [
             "pipeline_superseded",
+            "publication_superseded",
             "source_superseded",
             "source_changed",
             "source_deleted",
@@ -1558,6 +1703,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             "fenced",
             "moved",
             "pipeline_superseded",
+            "publication_superseded",
             "source_superseded",
             "source_changed",
             "source_deleted",

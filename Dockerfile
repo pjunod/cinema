@@ -185,7 +185,9 @@ RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
         --scanner /opt/dv-bundle/bin/scan_title
 # The F+ statistics pass classes an access unit without its enhancement-layer
 # picture as a pairing refusal (exit 4), not a generic decode failure. Its
-# --refit-stats mode decodes in software, so CPU only.
+# --refit-stats mode decodes in software, so CPU only. A served window whose
+# enhancement layer does not restart with its base layer gets the same status
+# before anything is decoded.
 RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
         /build-inputs/dv_processing/controls/test_refit_pairing_exit.py \
         --helper /opt/dv-bundle/bin/segment_decode_render

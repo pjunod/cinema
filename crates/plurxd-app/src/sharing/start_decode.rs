@@ -26,6 +26,33 @@ pub const SOURCE_START_REFUSAL_CODES: &[&str] = &[
     "sharing_start_unsupported",
 ];
 
+/// Every other code a Source answers a Start with: a refusal of this attempt,
+/// not of the title. A receiver answers its viewer in its own words and keeps
+/// this code, and the stage beside it, as the reason.
+pub const SOURCE_START_FAILURE_CODES: &[&str] = &[
+    "copy_hevc_inspection_failed",
+    "copy_init_contract_changed",
+    "sharing_authority_unavailable",
+    "sharing_body_authority_unavailable",
+    "sharing_body_capacity",
+    "sharing_capacity_busy",
+    "sharing_invalid_request",
+    "sharing_playback_authority_unavailable",
+    "sharing_source_not_prepared",
+    "sharing_source_retry",
+    "sharing_start_capacity",
+    "sharing_start_conflict",
+    "sharing_start_deadline",
+    "sharing_start_relocate_unassigned",
+    "sharing_start_unavailable",
+    "sharing_start_unresolved",
+    "sharing_transport_authority_unavailable",
+    "source_rescan_required",
+    "startup_timeout",
+];
+/// What a receiver calls a Start answer whose code is in neither list.
+pub const SOURCE_START_UNRECOGNIZED: &str = "unrecognized";
+
 /// The closed set of stages a typed Start refusal may name (AC-7): every
 /// `startup_stage` of the Source owners (`run_source_owner`,
 /// `run_source_growing_owner`) and every `SourceStartTaskStage` name. Wire

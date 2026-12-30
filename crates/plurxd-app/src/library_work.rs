@@ -673,7 +673,7 @@ impl JobManager {
                         offloaded.push(path.clone());
                     }
                 }
-                let mut offload_hints: Vec<(String, plurx_core::scan::OffloadHint)> = Vec::new();
+                let mut offload_hints = Vec::new();
                 for row in &sidecars {
                     let Some(ids) = group
                         .iter()
@@ -693,7 +693,11 @@ impl JobManager {
                         continue;
                     }
                     for file in &row.expected_files {
-                        offload_hints.push((file.path.clone(), hint.clone()));
+                        offload_hints.push((
+                            row.request_id.as_str(),
+                            file.path.as_str(),
+                            hint.clone(),
+                        ));
                     }
                 }
                 let targeted = Targeted {
@@ -853,8 +857,8 @@ pub(super) struct Targeted<'a> {
     /// Record exactly the expected files and walk nothing else.
     pub probe_only: bool,
     /// The ids each request sent, for the expected files *that request*
-    /// named (as sent): placement looks for an offloaded item by them.
-    pub offload_hints: &'a [(String, plurx_core::scan::OffloadHint)],
+    /// named. Preserve the request ID for the post-scan apply pass too.
+    pub offload_hints: &'a [(&'a str, &'a str, plurx_core::scan::OffloadHint)],
 }
 
 /// One removed path, as the disk answered for it.

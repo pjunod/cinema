@@ -18,6 +18,7 @@ import UIKit
 /// Fetches and decodes station logos, once per address.
 final class LiveTvStationLogoLoader: @unchecked Sendable {
     static let shared = LiveTvStationLogoLoader()
+    static let programmeArt = LiveTvStationLogoLoader(decodePoints: 768, countLimit: 8, sameOriginOnly: true)
 
     /// The longest edge any chip draws a logo at, in points (the fullscreen
     /// identity tile). Decoding to this once lets every surface share one entry.
@@ -32,15 +33,18 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
     private var failures: [String: Date] = [:]
     private let session: URLSession
 
-    init() {
+    private let decodePoints: CGFloat
+
+    init(decodePoints: CGFloat = LiveTvStationLogoLoader.maxPoints, countLimit: Int = 256, sameOriginOnly: Bool = false) {
+        self.decodePoints = decodePoints
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
         configuration.urlCredentialStorage = nil
         configuration.timeoutIntervalForRequest = 15
         configuration.httpMaximumConnectionsPerHost = 4
-        session = URLSession(configuration: configuration, delegate: HttpsOnlyRedirects(), delegateQueue: nil)
-        images.countLimit = 256
+        session = URLSession(configuration: configuration, delegate: HttpsOnlyRedirects(sameOriginOnly: sameOriginOnly), delegateQueue: nil)
+        images.countLimit = countLimit
     }
 
     func cached(_ address: String) -> UIImage? {
@@ -65,8 +69,8 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
             return nil
         }
         if let existing = flights[address] { return existing }
-        let flight = Task.detached(priority: .utility) { [session] in
-            await Self.fetch(address, session: session)
+        let flight = Task.detached(priority: .utility) { [session, decodePoints] in
+            await Self.fetch(address, session: session, decodePoints: decodePoints)
         }
         flights[address] = flight
         return flight
@@ -88,24 +92,34 @@ final class LiveTvStationLogoLoader: @unchecked Sendable {
         }
     }
 
-    private static func fetch(_ address: String, session: URLSession) async -> UIImage? {
+    private static func fetch(_ address: String, session: URLSession, decodePoints: CGFloat) async -> UIImage? {
         guard let url = URL(string: address) else { return nil }
         var request = URLRequest(url: url)
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-        return AuthImageCache.downsample(data, maxPixelSize: maxPoints * AuthImageCache.displayScale)
+        return AuthImageCache.downsample(data, maxPixelSize: decodePoints * AuthImageCache.displayScale)
     }
 }
 
 /// The contract only admits `https://`; a redirect must not walk the request
 /// off it (the app allows arbitrary loads, for LAN servers).
 private final class HttpsOnlyRedirects: NSObject, URLSessionTaskDelegate {
+    let sameOriginOnly: Bool
+    init(sameOriginOnly: Bool) { self.sameOriginOnly = sameOriginOnly }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(request.url?.scheme?.lowercased() == "https" ? request : nil)
+        guard let next = request.url, next.scheme?.lowercased() == "https" else { completionHandler(nil); return }
+        if sameOriginOnly {
+            guard let first = task.originalRequest?.url, LiveTvGuideReducer.sameArtworkOrigin(next, first) else {
+                completionHandler(nil)
+                return
+            }
+        }
+        completionHandler(request)
     }
 }
 

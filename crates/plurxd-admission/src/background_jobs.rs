@@ -345,6 +345,18 @@ struct Inner {
     source_budget: Arc<SourceReadBudget>,
 }
 
+/// What a fenced fragment-index publication did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentPublication {
+    /// The artifact is catalogued and the job succeeded.
+    Published,
+    /// The claim may no longer publish here, so the Store was not asked.
+    NotAttempted,
+    /// The Store refused the artifact. The attempt may still own its job, to
+    /// settle; if it does not, settling writes nothing.
+    Refused,
+}
+
 /// What a fenced F+ publication did.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, PartialEq, Eq)]
@@ -1599,15 +1611,15 @@ impl JobFence {
     pub async fn publish_fragment(
         &self,
         artifact: plurx_core::store::ClusterFragmentIndexArtifact,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<FragmentPublication, StoreError> {
         let mut state = self.0.state.lock().await;
         if !self.0.authority.may_execute_job(self.0.kind).await || !self.may_publish() {
             metrics::event(self.0.kind, Event::FencedPublication);
-            return Ok(false);
+            return Ok(FragmentPublication::NotAttempted);
         }
         let Some(token) = state.token.clone() else {
             metrics::event(self.0.kind, Event::FencedPublication);
-            return Ok(false);
+            return Ok(FragmentPublication::NotAttempted);
         };
         let mut request = plurx_core::store::background_jobs::PublishFragmentJob {
             token,
@@ -1642,7 +1654,11 @@ impl JobFence {
         if published {
             state.token = None;
         }
-        Ok(published)
+        Ok(if published {
+            FragmentPublication::Published
+        } else {
+            FragmentPublication::Refused
+        })
     }
 
     pub async fn publish_artwork(
@@ -4936,6 +4952,53 @@ pub(crate) mod tests {
             .expect("exact row already retired"));
     }
 
+    /// A job can publish only the key it was claimed for. The refusal leaves
+    /// the claim to settle, so the caller can charge or end the job.
+    #[tokio::test]
+    async fn a_refused_fragment_publication_leaves_the_claim_to_settle() {
+        let (store, id, active) = active().await;
+        let job = store.background_job(&id).await.expect("read").expect("job");
+        let node_id = job.token.clone().expect("token").node_id;
+        let JobPayload::FragmentIndexBuild {
+            file_id,
+            source_size,
+            source_mtime,
+            source_sha256,
+            pipeline_digest,
+            ..
+        } = job.supported_payload().expect("payload")
+        else {
+            panic!("fragment");
+        };
+        let fence = active.fence();
+        let refused = fence
+            .publish_fragment(plurx_core::store::ClusterFragmentIndexArtifact {
+                cache_key: "9".repeat(64),
+                file_id,
+                source_size,
+                source_mtime,
+                source_sha256,
+                pipeline_sha256: pipeline_digest,
+                blob_sha256: "e".repeat(64),
+                bytes: 128,
+                built_by_node_id: node_id,
+                built_at_ms: unix_ms().expect("clock"),
+            })
+            .await
+            .expect("publication resolution");
+        assert_eq!(refused, FragmentPublication::Refused);
+        assert!(fence.snapshot().await.is_some(), "the claim is still held");
+        assert!(fence
+            .settle(JobSettlement::Fail {
+                error_code: "publication_superseded".into(),
+            })
+            .await
+            .expect("settle"));
+        let job = store.background_job(&id).await.expect("read").expect("job");
+        assert_eq!(job.state, JobState::Failed);
+        active.finish().await;
+    }
+
     #[tokio::test]
     async fn lost_publication_acknowledgement_reconciles_one_artifact() {
         let (store, id, active) = active().await;
@@ -4969,7 +5032,10 @@ pub(crate) mod tests {
         let (result, dropped) =
             faults::dropping(faults::PUBLISH, fence.publish_fragment(artifact.clone())).await;
         assert_eq!(dropped, faults::PUBLISH);
-        assert!(result.expect("publication resolution"));
+        assert_eq!(
+            result.expect("publication resolution"),
+            FragmentPublication::Published
+        );
         assert!(fence.snapshot().await.is_none());
         assert_eq!(
             store

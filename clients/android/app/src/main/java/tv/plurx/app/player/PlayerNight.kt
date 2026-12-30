@@ -1,5 +1,9 @@
 package tv.plurx.app.player
 
+import androidx.compose.foundation.rememberScrollState
+
+import androidx.compose.foundation.horizontalScroll
+
 import android.content.Context
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -253,6 +257,14 @@ internal fun ButtonsBetween(options: List<PlayerOption>, buttons: @Composable (c
     val start = options.firstOrNull { it.label == "Bedside" }
     val end = options.firstOrNull { it.label == "Listen" }
     androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        if (tv.plurx.app.ui.LocalEncoreTouch.current && transportCompact(maxWidth, sides = if (options.isEmpty()) 0 else 2)) {
+            // Keep all four jumps in reach on a narrow cover. The two fold actions follow the transport.
+            androidx.compose.foundation.layout.Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                buttons(false)
+                options.forEach { DockOption(it, Modifier.width(NightOptionWidth)) }
+            }
+            return@BoxWithConstraints
+        }
         if (options.isEmpty()) {
             buttons(transportCompact(maxWidth, sides = 0))
             return@BoxWithConstraints

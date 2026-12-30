@@ -98,7 +98,7 @@ struct EncoreChannelTitle {
     /// As a station's are: `4K` and `5.1`, without the sound's codec.
     var pills: [String] {
         EncoreTitleFacts.pills(item, file: file).map { pill in
-            pill.range(of: #"\d\.\d$"#, options: .regularExpression).map { String(pill[$0]) } ?? pill
+            pill.range(of: #"(?<!\w)\d\.\d$"#, options: .regularExpression).map { String(pill[$0]) } ?? pill
         }
     }
     var facts: String { EncoreTitleFacts.metadata(item, durationMs: file?.durationMs ?? item.runtimeMs) }

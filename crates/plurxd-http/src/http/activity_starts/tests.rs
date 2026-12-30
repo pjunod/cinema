@@ -198,6 +198,7 @@ fn index_now_retries_enqueues_or_joins() {
         job(3, "working-3", "running", ""),
         job(4, "stale-4", "failed", "source_superseded"),
         job(6, "done-6", "ready", ""),
+        job(7, "replaced-7", "failed", "publication_superseded"),
     ]);
     let none = IndexJob::None;
     let action = |file: i64, status: Option<&str>| {
@@ -218,6 +219,11 @@ fn index_now_retries_enqueues_or_joins() {
         json!({"kind": "enqueue", "method": "POST", "path": "/api/v1/files/4/analysis",
                "body": {"components": ["fragment_index"]}}),
         "a superseded job cannot be retried; the file is asked afresh"
+    );
+    assert_eq!(
+        action(7, Some("pending"))["kind"],
+        "enqueue",
+        "nor can one a newer index replaced"
     );
     assert_eq!(action(5, Some("partial"))["kind"], "enqueue");
     assert_eq!(

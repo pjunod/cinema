@@ -26,6 +26,8 @@ pub struct IdentityRepairItem {
     pub library_id: i64,
     pub kind: String,
     pub parent_id: Option<i64>,
+    pub imdb_id: Option<String>,
+    pub year: Option<i64>,
     pub tmdb_id: Option<i64>,
     pub season_number: Option<i64>,
     pub episode_number: Option<i64>,
@@ -54,6 +56,8 @@ pub struct IdentityRepairWatch {
     pub duration_ms: Option<i64>,
     pub watched: bool,
     pub updated_at: i64,
+    pub signal_phase: i64,
+    pub signal_watched: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -67,6 +71,7 @@ pub struct IdentityRepairSnapshot {
     pub library_id: i64,
     pub library_kind: String,
     pub library_paths: String,
+    pub library_anime: bool,
     pub input_show_ids: Vec<i64>,
     pub items: Vec<IdentityRepairItem>,
     pub files: Vec<IdentityRepairFile>,
@@ -168,10 +173,62 @@ fn watch_state_eq(left: &IdentityRepairWatch, right: &IdentityRepairWatch) -> bo
         && left.duration_ms == right.duration_ms
         && left.watched == right.watched
         && left.updated_at == right.updated_at
+        && left.signal_phase == right.signal_phase
+        && left.signal_watched == right.signal_watched
 }
 
 fn parent<'a>(items: &'a BTreeMap<i64, &'a IdentityRepairItem>, id: i64) -> Option<i64> {
     items.get(&id).and_then(|item| item.parent_id)
+}
+
+/// Retain the row carrying the complete provider identity at each level.
+/// Contradictions, or complementary IDs that cannot survive on one existing
+/// item, need an explicit match before the catalogue can retire anything.
+fn retained_owner<'a>(
+    group: &[&'a IdentityRepairItem],
+    preferred_parent: Option<i64>,
+    blockers: &mut Vec<IdentityRepairBlocker>,
+) -> &'a IdentityRepairItem {
+    let preferred = group
+        .iter()
+        .copied()
+        .min_by_key(|item| (item.parent_id != preferred_parent, item.added_at, item.id))
+        .expect("nonempty identity group");
+    let tmdb = group.iter().find_map(|item| item.tmdb_id);
+    let imdb = group
+        .iter()
+        .filter_map(|item| item.imdb_id.as_deref())
+        .find(|id| !id.is_empty());
+    let compatible = |item: &&IdentityRepairItem| {
+        item.tmdb_id == tmdb && imdb.is_none_or(|id| item.imdb_id.as_deref() == Some(id))
+    };
+    if group.iter().any(|item| {
+        item.tmdb_id.is_some() && item.tmdb_id != tmdb
+            || item
+                .imdb_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty() && Some(id) != imdb)
+    }) {
+        blockers.push(blocker(
+            "conflicting_provider_ids",
+            format!(
+                "incompatible {} IDs near item {}",
+                preferred.kind, preferred.id
+            ),
+        ));
+    }
+    group
+        .iter()
+        .copied()
+        .filter(compatible)
+        .min_by_key(|item| (item.parent_id != preferred_parent, item.added_at, item.id))
+        .unwrap_or_else(|| {
+            blockers.push(blocker(
+                "split_provider_ids",
+                format!("no {} carries the full provider identity", preferred.kind),
+            ));
+            preferred
+        })
 }
 
 /// Validate and deterministically plan one bounded duplicate-show repair.
@@ -249,6 +306,24 @@ pub fn plan_identity_repair(
         ));
     }
 
+    let known_years = shows
+        .iter()
+        .filter_map(|show| show.year)
+        .collect::<BTreeSet<_>>();
+    if known_years.len() > 1 {
+        blockers.push(blocker(
+            "conflicting_show_years",
+            "shows disagree on their premiere year",
+        ));
+    }
+    let shared_provider = shows.first().is_some_and(|first| {
+        first
+            .tmdb_id
+            .is_some_and(|id| shows.iter().all(|show| show.tmdb_id == Some(id)))
+            || first.imdb_id.as_deref().is_some_and(|id| {
+                !id.is_empty() && shows.iter().all(|show| show.imdb_id.as_deref() == Some(id))
+            })
+    });
     let seasons = snapshot
         .items
         .iter()
@@ -286,12 +361,87 @@ pub fn plan_identity_repair(
     }
 
     let mut source_directories = BTreeSet::new();
+    let mut release_years = known_years;
     let mut shows_with_source_evidence = BTreeSet::new();
     for file in &snapshot.files {
-        let parsed = crate::scan::parse::parse_episode(std::path::Path::new(&file.path))
-            .or_else(|_| crate::scan::parse::parse_anime_episode(std::path::Path::new(&file.path)))
-            .ok();
-        match parsed.and_then(|value| value.source_directory) {
+        let path = std::path::Path::new(&file.path);
+        let parsed = if snapshot.library_anime {
+            crate::scan::parse::parse_anime_episode(path)
+        } else {
+            crate::scan::parse::parse_episode(path)
+        }
+        .ok();
+        if let Some(value) = &parsed {
+            let episode = items.get(&file.item_id);
+            let season = episode
+                .and_then(|episode| episode.parent_id)
+                .and_then(|id| items.get(&id));
+            if episode.and_then(|item| item.episode_number) != Some(i64::from(value.episode))
+                || season.and_then(|item| item.season_number) != Some(i64::from(value.season))
+            {
+                blockers.push(blocker(
+                    "episode_number_mismatch",
+                    format!(
+                        "file {} and catalogue disagree on season or episode",
+                        file.id
+                    ),
+                ));
+            }
+            for marker in crate::scan::parse::release_markers(path, snapshot.library_anime) {
+                if !marker.covers(value.season, value.episode) {
+                    blockers.push(blocker(
+                        "release_number_mismatch",
+                        format!("file {} and its release folder disagree", file.id),
+                    ));
+                }
+                let (alias, _) = crate::scan::parse::series_name(&marker.prefix);
+                if alias.is_empty() {
+                    continue;
+                }
+                let folder = value
+                    .source_directory
+                    .as_deref()
+                    .and_then(std::path::Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                let year = crate::scan::parse::release_year(&marker.prefix, folder);
+                release_years.extend(year.map(i64::from));
+                if release_years.len() > 1 {
+                    blockers.push(blocker(
+                        "conflicting_release_year",
+                        format!("file {} has a different series year", file.id),
+                    ));
+                }
+                if !shared_provider
+                    && value.source_directory.as_ref().is_some_and(|folder| {
+                        let family = super::directory_family_identity(&folder.to_string_lossy());
+                        let name = std::path::Path::new(&family)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default();
+                        let (title, _) = crate::scan::parse::series_name(name);
+                        !crate::scan::parse::same_title_words(&title, &alias)
+                    })
+                {
+                    blockers.push(blocker("unverified_series_alias", format!(
+                        "file {} names another series; confirm the same provider identity on every show first", file.id)));
+                }
+            }
+        }
+        let evidence = parsed.and_then(|value| {
+            value.source_directory.or_else(|| {
+                // Different aliases in an ordinary flat folder are not by
+                // themselves evidence. This exception requires matching IDs on
+                // *every* show and still runs the root and omitted-owner guards.
+                shared_provider
+                    .then(|| {
+                        crate::scan::parse::flat_series_parent(path)
+                            .map(std::path::Path::to_path_buf)
+                    })
+                    .flatten()
+            })
+        });
+        match evidence {
             Some(directory) => {
                 let roots = serde_json::from_str::<Vec<String>>(&snapshot.library_paths)
                     .unwrap_or_default();
@@ -372,10 +522,7 @@ pub fn plan_identity_repair(
     let mut file_moves = Vec::new();
     let mut retired = BTreeSet::new();
     let mut episode_mapping = BTreeMap::<i64, i64>::new();
-    let survivor = shows
-        .iter()
-        .min_by_key(|show| (show.added_at, show.id))
-        .copied();
+    let survivor = (!shows.is_empty()).then(|| retained_owner(&shows, None, &mut blockers));
 
     if let Some(survivor) = survivor {
         let mut seasons_by_number = BTreeMap::<i64, Vec<&IdentityRepairItem>>::new();
@@ -417,11 +564,7 @@ pub fn plan_identity_repair(
                 ));
                 continue;
             }
-            let retained_season = group
-                .iter()
-                .find(|season| season.parent_id == Some(survivor.id))
-                .copied()
-                .unwrap_or(group[0]);
+            let retained_season = retained_owner(&group, Some(survivor.id), &mut blockers);
             if retained_season.parent_id != Some(survivor.id) {
                 item_moves.push(IdentityRepairItemMove {
                     item_id: retained_season.id,
@@ -462,11 +605,8 @@ pub fn plan_identity_repair(
                     ));
                     continue;
                 }
-                let retained_episode = episode_group
-                    .iter()
-                    .find(|episode| episode.parent_id == Some(retained_season.id))
-                    .copied()
-                    .unwrap_or(episode_group[0]);
+                let retained_episode =
+                    retained_owner(&episode_group, Some(retained_season.id), &mut blockers);
                 if retained_episode.parent_id != Some(retained_season.id) {
                     item_moves.push(IdentityRepairItemMove {
                         item_id: retained_episode.id,
@@ -559,11 +699,16 @@ pub fn plan_identity_repair(
                         destination_item_id: destination,
                         source: source.clone(),
                         destination: selected.clone(),
-                        resolution: "survivor_wins".to_owned(),
+                        resolution: "blocked".to_owned(),
                     });
                 }
             }
         }
+    }
+
+    if !watch_conflicts.is_empty() {
+        blockers.push(blocker("conflicting_watch_history",
+            "a viewer has distinct progress on overlapping episodes; retain both entries until resolved"));
     }
 
     for episode in &episodes {
@@ -691,6 +836,8 @@ mod tests {
             library_id: 1,
             kind: kind.to_owned(),
             parent_id,
+            imdb_id: None,
+            year: None,
             tmdb_id: None,
             season_number: (kind == "season").then_some(number).flatten(),
             episode_number: (kind == "episode").then_some(number).flatten(),
@@ -704,6 +851,7 @@ mod tests {
         let snapshot = IdentityRepairSnapshot {
             library_id: 1,
             library_kind: "shows".to_owned(),
+            library_anime: false,
             library_paths: r#"["/media"]"#.to_owned(),
             input_show_ids: vec![10, 20],
             items: vec![
@@ -748,6 +896,80 @@ mod tests {
             dependency_rows: Vec::new(),
             blockers: Vec::new(),
         };
+        let preview = |fixture| plan_identity_repair(fixture).expect("preview");
+        let mut wrapped = snapshot.clone();
+        wrapped.files[1].path = "/media/Synthetic Show/S01/Unrelated.S01E01/S01E01.mkv".into();
+        assert!(
+            !preview(wrapped.clone()).ready(),
+            "marker-only filenames cannot conceal an alias"
+        );
+        wrapped.files[1].path = "/media/Synthetic Show/S01/Synthetic.Show.S01E02/S01E01.mkv".into();
+        assert!(!preview(wrapped).ready(), "wrapper episode disagreement");
+
+        let mut absolute = snapshot.clone();
+        absolute.library_anime = true;
+        absolute.files[0].path = "/media/Synthetic Show/S01/Synthetic Show - 102.mkv".into();
+        absolute.items[4].episode_number = Some(102);
+        assert!(preview(absolute.clone()).ready());
+        let mut other_anime = absolute.clone();
+        other_anime.files[1].path = "/media/Synthetic Show/S01/Other - 102.mkv".into();
+        other_anime.items[5].episode_number = Some(102);
+        assert!(
+            !preview(other_anime).ready(),
+            "two absolute-numbered series cannot share an episode"
+        );
+        absolute.library_anime = false;
+        assert!(!preview(absolute).ready());
+
+        let mut releases = snapshot.clone();
+        releases.files[0].path =
+            "/media/Synthetic Show/S01/Synthetic.Show.S01E01.720p/hash.mkv".into();
+        releases.files[1].path =
+            "/media/Synthetic Show/Season 1/Synthetic.Show.S01E01.1080p.mkv".into();
+        releases.files[2].path = "/media/Synthetic Show/Synthetic-Show.S02E01.mkv".into();
+        assert!(preview(releases.clone()).ready());
+        releases.files[1].path = "/media/Synthetic Show/Season 1/Unrelated.S01E01.mkv".into();
+        assert!(
+            !preview(releases.clone()).ready(),
+            "the season wrapper alone does not authorize a repair"
+        );
+        releases.files[1].path = "/media/Synthetic Show/Unrelated.S01E01.mkv".into();
+        assert!(
+            !preview(releases.clone()).ready(),
+            "a flat parent alone is insufficient"
+        );
+        for item in &mut releases.items {
+            if item.kind == "show" {
+                item.tmdb_id = Some(123);
+            }
+        }
+        assert!(preview(releases.clone()).ready(), "verified flat aliases");
+        releases.items[1].tmdb_id = Some(456);
+        assert!(!preview(releases).ready(), "unrelated series");
+
+        let mut evidence = snapshot.clone();
+        evidence.items[1].tmdb_id = Some(135);
+        assert_eq!(preview(evidence.clone()).survivor_show_id, Some(20));
+        evidence.items[0].imdb_id = Some("tt1111111".into());
+        assert!(
+            !preview(evidence).ready(),
+            "complementary IDs cannot be dropped"
+        );
+        for (left, right) in [(11, 21), (12, 22)] {
+            let mut conflict = snapshot.clone();
+            for row in &mut conflict.items {
+                if [left, right].contains(&row.id) {
+                    row.tmdb_id = Some(row.id);
+                }
+            }
+            assert!(
+                !preview(conflict).ready(),
+                "conflicting provider IDs for {left} and {right}"
+            );
+        }
+        let mut mismatch = snapshot.clone();
+        mismatch.files[1].path = "/media/Synthetic Show/S01/Synthetic Show.S01E05.mkv".into();
+        assert!(!preview(mismatch).ready());
         let plan = plan_identity_repair(snapshot).expect("plan");
         assert!(plan.ready(), "{:#?}", plan.blockers);
         assert_eq!(plan.survivor_show_id, Some(10));

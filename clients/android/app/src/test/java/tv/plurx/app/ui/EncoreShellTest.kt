@@ -56,6 +56,10 @@ class EncoreShellTest {
         val rail = encoreTabs(encoreDestinations(Features(), simple, false, television = false), FormFactor.Expanded).primary
         assertEquals(listOf("Home", "Libraries", "Live TV", "Recordings", "Channels", "Search", "Downloads", "Settings"), rail.map { it.label })
         assertEquals(rail.size, rail.map { encoreIcon(it.id) }.toSet().size)
+        assertEquals(listOf(LiveTvView.OnNow, LiveTvView.Guide), liveTvViews(Features(), rail = true))
+        assertEquals("library-channels", encoreTabOf("library-channels?seedId={seedId}", rail)?.id)
+        assertEquals("recordings", encoreTabOf("recordings", rail)?.id)
+        assertEquals(LiveTvView.entries.toList(), liveTvViews(Features()))
     }
 
     @Test fun aPageWithoutItsOwnTabBelongsToTheOneThatHoldsIt() {
