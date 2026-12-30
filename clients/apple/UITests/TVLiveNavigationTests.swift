@@ -290,12 +290,14 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
     }
 
     /// Recordings used to be the only view television remembered, in every
-    /// layout. No view is fixed here: this is what the app itself saved.
+    /// layout. Only the first launch chooses a starting view.
     func testOnNowOpensNextTimeAfterReturningFromRecordings() throws {
         let server = try TVNavigationServer()
         let origin = try server.start()
         defer { server.stop() }
-        let app = openSignIn(origin: origin)
+        let app = openSignIn(origin: origin, liveTvView: "list")
+        // Drop the view argument and its value so the restart reads the saved view.
+        app.launchArguments.removeLast(2)
         defer { app.terminate() }
         signInToFixture(in: app)
         let page = app.otherElements["root-screen-Live TV"]
@@ -309,13 +311,8 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
             XCTAssertTrue(onNow.waitForExistence(timeout: 15), app.debugDescription)
         }
         enterLiveTv()
-        // The saved Guide opens below the toolbar. Travel up through its
-        // actions before moving sideways across the view switcher.
-        let guide = page.buttons["Guide"]
-        for _ in 0..<5 where !onNow.hasFocus && !guide.hasFocus && !recordings.hasFocus {
-            remote.press(.up)
-        }
-        for _ in 0..<2 where !recordings.hasFocus { remote.press(.right) }
+        assertFocus(channel, in: app, context: "Live TV starts on a channel", timeout: 15)
+        reachForSetup(recordings, in: app, limit: 16)
         assertFocus(recordings, in: app, context: "Recordings opener")
         remote.press(.select)
         waitUntil("Recordings opens", app: app, timeout: 10) { rules.exists && !channel.exists }
