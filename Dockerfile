@@ -131,7 +131,7 @@ COPY tools/dv_processing /build-inputs/dv_processing
 COPY LICENSE NOTICE /build-inputs/project-notices/
 ENV PLURX_DV_PROJECT_NOTICES=/build-inputs/project-notices PLURX_DV_VENDOR=/build-inputs/vendor
 # The published prefix records the files it was built from. Refuse it when
-# this tree's decoder patch, source pins or dependency recipe differ: the
+# this tree's decoder patches, source pins or dependency recipe differ: the
 # answer is a new dependency publication, never a bundle that claims sources
 # its libraries were not built from.
 RUN sh /build-inputs/dv_processing/dependency-inputs.sh > /build-inputs/application-inputs.sha256 \

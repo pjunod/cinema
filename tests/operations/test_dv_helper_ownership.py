@@ -353,6 +353,15 @@ class DvHelperOwnershipTests(unittest.TestCase):
                 self.assertTrue(scope[lane], f"{path} must select {lane}")
             self.assertFalse(scope["docs_only"], path)
 
+    def test_the_padding_controls_inputs_select_the_image_builds(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        for path in ("tests/operations/dovi_rpu_samples.py",
+                     "crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4"):
+            self.assertIn(path, DOCKERFILE.read_text(encoding="utf-8"))
+            scope = scope_for_paths(catalog, (path,))
+            for lane in ("release_build", "container"):
+                self.assertTrue(scope[lane], f"{path} must select {lane}")
+
     def test_dependency_pin_records_this_trees_dependency_inputs(self):
         source = DOCKERFILE.read_text(encoding="utf-8")
         recorded = media_runtime.DV_INPUTS_ARG.findall(source)
