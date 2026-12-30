@@ -168,10 +168,10 @@ impl StartupListenerOwner {
         }
         self.listeners.clear();
         for monitor in &mut self.monitors {
-            if let Err(error) = monitor.await {
-                if !error.is_cancelled() {
-                    return Err(crate::Error::Error(error.to_string().into()));
-                }
+            if let Err(error) = monitor.await
+                && !error.is_cancelled()
+            {
+                return Err(crate::Error::Error(error.to_string().into()));
             }
         }
         self.monitors.clear();
@@ -1117,7 +1117,10 @@ mod tests {
         })
         .await
         .expect("idle readers drained while the final lease is still checked out");
-        assert!(probe.try_lock().is_err(), "borrowed SQLite reader still owns storage");
+        assert!(
+            probe.try_lock().is_err(),
+            "borrowed SQLite reader still owns storage"
+        );
         drop(reader);
         tokio::time::timeout(Duration::from_secs(15), drained)
             .await
@@ -1132,7 +1135,10 @@ mod tests {
             state.raft_db.sql_writer.is_disconnected(),
             "SQL writer must be terminal before lease release"
         );
-        assert!(pool.is_closed(), "a retained client cannot reuse the old image");
+        assert!(
+            pool.is_closed(),
+            "a retained client cannot reuse the old image"
+        );
         assert_eq!(pool.status().size, 0, "no staged SQLite handle may survive");
         assert!(!client.has_retained_startup_resources());
         probe.try_lock().unwrap();
