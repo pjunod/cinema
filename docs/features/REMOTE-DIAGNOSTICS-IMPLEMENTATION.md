@@ -40,6 +40,12 @@ code and duration with the client timeline. A terminal observation means
 the node saw an ended route. Repeated reads of that route add no duplicate
 transition. Offline clients can still save their local evidence.
 
+When available, `terminal_cause` records the server's decision separately from
+the observed HTTP code. For example, a control lease expiration followed by a
+410 explains more than a stopped state. The caller has to own the playback
+receipt. The recorder drops free text and labels an unfamiliar cause
+`unknown`. Older readers receive the existing event vocabulary.
+
 Credential sign-in forms omit the reporting action (issue #1321). Server
 selection, first-account setup, saved-session connection recovery, and
 signed-in Help/player reporting retain their existing entry points. Anonymous

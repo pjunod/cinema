@@ -59,6 +59,7 @@ const CinemaDiagnosticWire = (() => {
     wireAssert(total<=67108864&&['summary.txt','description.txt','client-events.jsonl'].every(n=>entries.has(n))&&m.privacy.attachments_included===entries.has('diagnostics/platform.json'));return m;
   }
   const enums = {
+    terminal_cause: ['client_release','superseded','admin_stop','revoked','replaced','authority_fenced','control_expired','startup_expired','pause_expired','unknown'],
     source_codec: ['unknown','h264','hevc','av1','vp9','aac','ac3','eac3','dts','truehd','opus','flac','pcm','other'],
     delivered_codec: ['unknown','h264','hevc','av1','vp9','aac','ac3','eac3','dts','truehd','opus','flac','pcm','other'],
     audio_codec: ['unknown','h264','hevc','av1','vp9','aac','ac3','eac3','dts','truehd','opus','flac','pcm','other'],
@@ -91,6 +92,7 @@ const CinemaDiagnosticWire = (() => {
       else wireAssert(false);
     }
     // A code is what a server answered a refused request with.
+    if(Object.hasOwn(e.facts,'terminal_cause'))wireAssert(e.domain==='producer'&&e.kind==='terminal');
     if(Object.hasOwn(e.facts,'code'))wireAssert(e.domain==='network'&&e.kind==='request'&&e.facts.status>=400);
     return e;
   }
@@ -98,5 +100,5 @@ const CinemaDiagnosticWire = (() => {
   function summary(m) {
     return `Cinema diagnostic report ${m.report_id}\nCaptured: ${m.captured_at}\nCategory: ${m.category}\nClient: ${m.client.platform} ${m.client.app_version} build ${m.client.build}\nCapture: ${m.capture.mode} (${m.capture.window_ms} ms); dropped ${m.capture.dropped_events}; persistence ${m.capture.persistence}\n${m.components.map(c=>`${c.name}: ${c.state}${c.reason?` (${c.reason})`:''}`).join('\n')}\nComplete describes collection scope, not retained history.\n`;
   }
-  return Object.freeze({version,reasons,codes:Object.freeze([...codes,...reservedCodes]),code,names,strict,manifest,event,summary,decimal,uuid});
+  return Object.freeze({version,reasons,terminalCauses:Object.freeze(enums.terminal_cause),codes:Object.freeze([...codes,...reservedCodes]),code,names,strict,manifest,event,summary,decimal,uuid});
 })();

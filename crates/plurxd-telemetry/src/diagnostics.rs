@@ -43,7 +43,7 @@ struct Receipt {
     user: i64,
     correlation: String,
     node: String,
-    ended: bool,
+    end: Option<&'static str>,
     at: Instant,
 }
 struct History {
@@ -100,6 +100,23 @@ impl Default for Recorder {
         }
     }
 }
+// Only typed durable decisions and the local producer's final teardown
+// enter the report. In particular, a 410 by itself never implies expiry.
+fn terminal_cause(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("deleted") => "client_release",
+        Some("superseded") => "superseded",
+        Some("admin_stop") => "admin_stop",
+        Some("revoked") => "revoked",
+        Some("replaced") => "replaced",
+        Some("authority_fenced") => "authority_fenced",
+        Some("control_expired") => "control_expired",
+        Some("startup_expired") => "startup_expired",
+        Some("pause_expired") => "pause_expired",
+        _ => "unknown",
+    }
+}
+
 fn valid_labels(primary: Option<&String>, related: &[String]) -> bool {
     related.len() <= 7
         && (related.is_empty() || primary.is_some())
@@ -248,6 +265,47 @@ impl Recorder {
             important,
         });
     }
+    fn receipt_owner(&self, correlation: &str) -> Option<i64> {
+        let Ok(h) = self.history.try_lock() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let mut owners = h
+            .receipts
+            .iter()
+            .filter(|r| r.correlation == correlation && r.at.elapsed() < RECEIPT_TTL)
+            .map(|r| r.user);
+        let user = owners.next()?;
+        if owners.any(|other| other != user) {
+            return None;
+        }
+        Some(user)
+    }
+
+    /// The VOD finalizer can observe a local expiry or fencing decision
+    /// before an ended route is visible. Its lifecycle row has no user ID.
+    /// Match a retained server receipt, never a label supplied by a beacon.
+    pub fn producer_ended(&self, session: &str, reason: &'static str) {
+        let correlation = crate::session_correlation::session_log_id(session);
+        if let Some(user) = self.receipt_owner(&correlation) {
+            self.terminal(user, correlation, terminal_cause(Some(reason)));
+        }
+    }
+
+    fn terminal(&self, user: i64, correlation: String, cause: &'static str) {
+        self.record(
+            user,
+            unix_ms(),
+            "producer",
+            "terminal",
+            BTreeMap::from([
+                ("correlation".into(), correlation.into()),
+                ("state".into(), "stopped".into()),
+                ("terminal_cause".into(), cause.into()),
+            ]),
+        );
+    }
+
     /// The session path is a capability, not a user identity. Only an
     /// unambiguous, still-retained server receipt can attribute a refusal.
     pub fn playback_refusal(
@@ -262,21 +320,8 @@ impl Recorder {
             return;
         }
         let correlation = crate::session_correlation::session_log_id(session);
-        let user = {
-            let Ok(h) = self.history.try_lock() else {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            };
-            let mut owners = h
-                .receipts
-                .iter()
-                .filter(|r| r.correlation == correlation && r.at.elapsed() < RECEIPT_TTL)
-                .map(|r| r.user);
-            let Some(user) = owners.next() else { return };
-            if owners.any(|other| other != user) {
-                return;
-            }
-            user
+        let Some(user) = self.receipt_owner(&correlation) else {
+            return;
         };
         let code = match code {
             Some(value) if plurx_core::diagnostics::api_error_code(value) => value,
@@ -309,14 +354,15 @@ impl Recorder {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let ended = route.state == "ended";
+        let end =
+            (route.state == "ended").then(|| terminal_cause(route.terminal_reason.as_deref()));
         let mut previous = None;
         h.receipts.retain(|r| {
             if r.at.elapsed() >= RECEIPT_TTL {
                 return false;
             }
             if r.user == user && r.correlation == correlation && r.node == route.owner_node_id {
-                previous = Some(r.ended);
+                previous = Some(r.end);
                 return false;
             }
             true
@@ -328,26 +374,27 @@ impl Recorder {
             user,
             correlation: correlation.clone(),
             node: route.owner_node_id.clone(),
-            ended,
+            end,
             at: Instant::now(),
         });
         drop(h);
         // Cache refreshes are frequent. Record only first observation or a
         // change, and never copy the durable reason, owner or recipe as text.
-        if previous != Some(ended) {
-            let facts = BTreeMap::from([
-                ("correlation".into(), correlation.into()),
-                (
-                    "state".into(),
-                    if ended { "stopped" } else { "starting" }.into(),
-                ),
-            ]);
+        if previous == Some(end) {
+            return;
+        }
+        if let Some(cause) = end {
+            self.terminal(user, correlation, cause);
+        } else {
             self.record(
                 user,
                 unix_ms(),
                 "producer",
-                if ended { "terminal" } else { "state" },
-                facts,
+                "state",
+                BTreeMap::from([
+                    ("correlation".into(), correlation.into()),
+                    ("state".into(), "starting".into()),
+                ]),
             );
         }
     }
@@ -441,7 +488,12 @@ impl Recorder {
             let Some(left) = remaining.checked_sub(row.bytes + 24) else {
                 break;
             };
-            events.push(row.event.clone());
+            let mut event = row.event.clone();
+            // Older v1 readers reject the entire projection on an unknown fact.
+            if !scope.include_terminal_cause {
+                event.facts.remove("terminal_cause");
+            }
+            events.push(event);
             remaining = left;
         }
         let omitted = matches.len() - events.len();
@@ -487,6 +539,8 @@ struct PeerScope {
     correlation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     related: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_terminal_cause: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -508,6 +562,8 @@ struct Request {
     correlation: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     related: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    include_terminal_cause: bool,
 }
 
 pub fn private(value: impl IntoResponse) -> Response {
@@ -574,6 +630,7 @@ pub fn create_snapshot(
         until_ms: request.incident_at_ms,
         correlation: request.correlation,
         related: request.related,
+        include_terminal_cause: request.include_terminal_cause,
     };
     let nodes = recorder.receipt_nodes(user.id, scope.correlation.as_deref(), &scope.related);
     let id = uuid::Uuid::new_v4().to_string();
@@ -720,12 +777,15 @@ async fn collect(
                     if answer.status.is_success() {
                         break answer;
                     }
-                    if answer.status != StatusCode::BAD_REQUEST || scope.related.is_empty() {
+                    if answer.status != StatusCode::BAD_REQUEST
+                        || (scope.related.is_empty() && !scope.include_terminal_cause)
+                    {
                         return None;
                     }
                     // A worker from before multi-session reports accepts the
                     // primary only. The retry shares the original deadline.
                     scope.related.clear();
+                    scope.include_terminal_cause = false;
                     legacy = true;
                 };
                 let value = strict_json(&answer.body, PEER_BYTES).ok()?;
@@ -741,6 +801,9 @@ async fn collect(
                         }
                     }
                     event.validate().ok()?;
+                    if !scope.include_terminal_cause {
+                        event.facts.remove("terminal_cause");
+                    }
                     event
                         .facts
                         .insert("node".into(), format!("node-{}", index + 2).into());
@@ -946,6 +1009,27 @@ pub async fn peer_snapshot(
 mod tests {
     use super::*;
     #[test]
+    fn only_known_session_causes_enter_the_report() {
+        for cause in [
+            "superseded",
+            "admin_stop",
+            "revoked",
+            "replaced",
+            "authority_fenced",
+            "control_expired",
+            "startup_expired",
+            "pause_expired",
+        ] {
+            assert_eq!(terminal_cause(Some(cause)), cause);
+        }
+        assert_eq!(terminal_cause(Some("deleted")), "client_release");
+        assert_eq!(
+            terminal_cause(Some("/viewer/private?token=SECRET")),
+            "unknown"
+        );
+        assert_eq!(terminal_cause(None), "unknown");
+    }
+    #[test]
     fn positively_attributed_projection_never_releases_another_users_events_or_arbitrary_text() {
         let recorder = Recorder::default();
         let since_ms = unix_ms();
@@ -985,6 +1069,7 @@ mod tests {
             until_ms: unix_ms(),
             correlation: None,
             related: Vec::new(),
+            include_terminal_cause: false,
         };
         let result = recorder.local(&scope, JOB_BYTES).expect("own projection");
         assert_eq!(result.events.len(), 1);
@@ -1090,6 +1175,7 @@ pub mod snapshot_support {
                 until_ms: unix_ms() + 1000,
                 correlation: None,
                 related: Vec::new(),
+                include_terminal_cause: false,
             };
             {
                 let h = self.history.lock().expect("history");

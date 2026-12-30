@@ -427,6 +427,8 @@ async fn retry_report_keeps_owned_refusals_after_teardown_without_leaking_capabi
     recorder.route(&first);
     refusal(&first.session_id, "gone").await;
     refusal(&second.session_id, "change").await;
+    recorder.producer_ended(&second.session_id, "control_expired");
+    recorder.producer_ended(&foreign.session_id, "revoked");
     refusal(&second.session_id, "gone").await;
     recorder.playback_refusal(
         &unrelated.session_id,
@@ -454,6 +456,7 @@ async fn retry_report_keeps_owned_refusals_after_teardown_without_leaking_capabi
     body["window_ms"] = 600000.into();
     body["correlation"] = label(&second).into();
     body["related"] = json!([label(&first), label(&foreign)]);
+    body["include_terminal_cause"] = true.into();
     let job = document(f.start(&f.user, body).await.expect("snapshot")).await;
     let value = complete(&f, &f.user, job["id"].as_str().expect("id")).await;
     assert_eq!(value["state"], "partial");
@@ -477,7 +480,21 @@ async fn retry_report_keeps_owned_refusals_after_teardown_without_leaking_capabi
             [label(&second), 410, "media_session_ended"]
         ])
     );
-    assert_eq!(events.iter().filter(|e| e["kind"] == "terminal").count(), 1);
+    let ends: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "terminal")
+        .map(|e| {
+            let facts = &e["facts"];
+            json!([facts["correlation"], facts["terminal_cause"]])
+        })
+        .collect();
+    assert_eq!(
+        json!(ends),
+        json!([
+            [label(&first), "unknown"],
+            [label(&second), "control_expired"]
+        ])
+    );
     let encoded = value.to_string();
     for secret in [
         &first.session_id,
@@ -489,6 +506,37 @@ async fn retry_report_keeps_owned_refusals_after_teardown_without_leaking_capabi
         "private-details",
     ] {
         assert!(!encoded.contains(secret));
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn terminal_cause_is_typed_and_legacy_reports_still_decode() {
+    let f = Fixture::new().await;
+    let mut route = f.route("worker").await;
+    let recorder = f.recorder();
+    recorder.route(&route);
+    route.state = "ended".into();
+    route.terminal_reason = Some("superseded".into());
+    recorder.route(&route);
+    for opt_in in [false, true] {
+        let mut body = request();
+        body["correlation"] = crate::transcode::session_log_id(&route.session_id).into();
+        if opt_in {
+            body["include_terminal_cause"] = true.into();
+        }
+        let job = document(f.start(&f.user, body).await.expect("job")).await;
+        let value = complete(&f, &f.user, job["id"].as_str().expect("job id")).await;
+        let terminal = value["events"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|event| event["kind"] == "terminal")
+            .expect("terminal after release");
+        assert_eq!(
+            terminal["facts"].get("terminal_cause"),
+            opt_in.then(|| json!("superseded")).as_ref()
+        );
     }
     f.finish().await;
 }

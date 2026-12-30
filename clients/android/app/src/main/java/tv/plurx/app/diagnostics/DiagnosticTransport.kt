@@ -123,20 +123,23 @@ internal class DiagnosticTransport(private val app: Context, private val namespa
         try {
             return withTimeoutOrNull(6000) {
                 val labels = snapshotCorrelations(capture.events)
-                suspend fun create(includeRelated: Boolean) = json(
+                suspend fun create(extended: Boolean) = json(
                     authorization.origin, "/api/v1/diagnostics/snapshots", cinema = true,
                     body = buildJsonObject {
                         put("incident_at_ms", snapshotEnd(capture))
                         put("window_ms", 600000)
                         put("include_system", includeSystem)
                         labels.firstOrNull()?.let { put("correlation", it) }
-                        if (includeRelated) put("related", JsonArray(labels.drop(1)))
+                        if (extended) {
+                            put("include_terminal_cause", true)
+                            if (labels.size > 1) put("related", JsonArray(labels.drop(1)))
+                        }
                     }
                 )
                 val created = try {
-                    create(labels.size > 1)
+                    create(true)
                 } catch (error: Failure) {
-                    if (error.status != 400 || labels.size <= 1) throw error
+                    if (error.status != 400) throw error
                     create(false) // Legacy servers reject unknown fields.
                 }
                 id = created.getValue("id").jsonPrimitive.content; require(UUID.fromString(id).toString() == id)

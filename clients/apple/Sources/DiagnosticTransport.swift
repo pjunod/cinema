@@ -223,6 +223,7 @@ final class DiagnosticTransport: NSObject, URLSessionTaskDelegate, @unchecked Se
         guard authorization.token != nil, capture.namespace != "anonymous" else { throw Failure.unavailable }
         var fields: [String: Any] = ["incident_at_ms": Self.snapshotEnd(capture), "window_ms": 600_000, "include_system": includeSystem]
         let labels = Self.snapshotCorrelations(capture.events)
+        fields["include_terminal_cause"] = true
         fields["correlation"] = labels.first
         if labels.count > 1 { fields["related"] = Array(labels.dropFirst()) }
         func create(_ body: [String: Any]) async throws -> Created {
@@ -232,9 +233,10 @@ final class DiagnosticTransport: NSObject, URLSessionTaskDelegate, @unchecked Se
         let created: Created
         do {
             created = try await create(fields)
-        } catch Failure.http(400) where labels.count > 1 {
+        } catch Failure.http(400) {
             // Older daemons reject unknown JSON keys before creating a job.
             fields.removeValue(forKey: "related")
+            fields.removeValue(forKey: "include_terminal_cause")
             created = try await create(fields)
         }
         guard UUID(uuidString: created.id)?.uuidString.lowercased() == created.id else { throw Failure.invalid }

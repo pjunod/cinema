@@ -23,9 +23,11 @@ const server=createServer((req,res)=>{
     const refusal={run_id:'00000000-0000-4000-8000-000000000001',sequence:'1',
       utc:'2026-12-29T16:47:44Z',elapsed_ms:0,domain:'network',kind:'request',
       facts:{method:'GET',route:'playback',status:503,code:'media_owner_transition',duration_ms:42,correlation:'s-'+'a'.repeat(64)}};
+    const end={...refusal,sequence:'2',domain:'producer',kind:'terminal',
+      facts:{state:'stopped',correlation:refusal.facts.correlation,terminal_cause:'control_expired'}};
     res.setHeader('Content-Type','application/json');
     setTimeout(()=>res.end(JSON.stringify({version:'cinema.diagnostics.v1',state:'partial',
-      events:[refusal],components:[{name:'server',state:'complete'},{name:'workers',state:'partial',reason:'peer_unavailable'}]})),450);
+      events:[refusal,end],components:[{name:'server',state:'complete'},{name:'workers',state:'partial',reason:'peer_unavailable'}]})),450);
     return;
   }
   if(req.url.startsWith('/api/')){res.writeHead(503,{'Content-Type':'application/json'});res.end('{"error":"offline"}');return;}
@@ -63,7 +65,8 @@ let browser;
     assert.equal(files.get('description.txt').toString(),'Cannot sign in; expected the library');
     assert(files.get('summary.txt').toString().includes(identity));assert(files.has('client-events.jsonl'));
     if(signedIn){
-      const serverEvent=JSON.parse(files.get('server-events.jsonl').toString().trim());
+      const [serverEvent,terminal]=files.get('server-events.jsonl').toString().trim().split('\n').map(line=>JSON.parse(line));
+      assert.equal(terminal.facts.terminal_cause,'control_expired');
       assert.equal(serverEvent.facts.code,'media_owner_transition');
       assert.equal(serverEvent.facts.status,503);
       assert.equal(serverEvent.facts.correlation,'s-'+'a'.repeat(64));

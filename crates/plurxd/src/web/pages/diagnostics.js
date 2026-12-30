@@ -95,9 +95,9 @@ async function diagnosticCollect(run,includeSystem) {
     const body={incident_at_ms:Date.parse(run.capture.captured_at)+extension,window_ms:Math.min(600000,run.capture.window_ms),include_system:includeSystem,...(correlation?{correlation}:{})};
     const create=fields=>api('/diagnostics/snapshots',{method:'POST',body:fields,signal:run.controller.signal});
     let job;
-    try{job=await create(related.length?{...body,related}:body);}
+    try{job=await create({...body,include_terminal_cause:true,...(related.length?{related}:{})});}
     catch(error){
-      if(error.status!==400||!related.length||!diagnosticCurrent(run))throw error;
+      if(error.status!==400||!diagnosticCurrent(run)||serial!==run.snapshotSerial)throw error;
       job=await create(body); // Older servers reject unknown request fields.
     }
     snapshotId=job.id;
