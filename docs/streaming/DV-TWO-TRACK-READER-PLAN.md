@@ -222,6 +222,9 @@ that reached its video output.
 | Profile 10.6 AV1 in MP4 with its Dolby Vision record | None, error -11821 |
 | Profile 10.6 AV1 in MP4 without that record | 264 of 264, PQ |
 
+An earlier MPEG-TS HLS recipe, and the Apple TV pipe output opened directly as
+a file, reached the end without a picture.
+
 A remux that loses the Dolby Vision record therefore plays and hides the
 failure. The check did not cover the server's session code, an app or a
 display's reported mode.
