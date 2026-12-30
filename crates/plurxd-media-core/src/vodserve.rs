@@ -1261,6 +1261,30 @@ pub struct SegmentReady {
     pub projection_scratch: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
+/// One rendition's pending request for node-wide working-set space.
+struct WorkingSetRequest {
+    release_limit: u64,
+    /// Set when no reader was blocked: the viewer's ahead-fill met the budget.
+    ahead: Option<Weak<Rendition>>,
+}
+
+impl WorkingSetRequest {
+    /// Whether an ahead-fill request still has a viewer to fill for.
+    fn fills_ahead(&self) -> bool {
+        self.ahead
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|rendition| {
+                !rendition.closed.load(Acquire)
+                    && rendition
+                        .dormant_since
+                        .lock()
+                        .expect("dormant lock")
+                        .is_none()
+            })
+    }
+}
+
 // split: begin vod-reader
 #[path = "vod/client_state.rs"]
 mod client_state;
@@ -1368,9 +1392,9 @@ struct Shared {
     pool: WaitPool,
     /// Node-wide un-admitted materialized bytes — `prodsched`'s working set.
     working_set: AtomicU64,
-    /// One foreground pressure sweep at a time; ordinary production never waits for it.
+    /// One pressure sweep at a time; ordinary production never waits for it.
     working_set_reclaim: Arc<Mutex<()>>,
-    working_set_requests: StdMutex<HashMap<String, u64>>,
+    working_set_requests: StdMutex<HashMap<String, WorkingSetRequest>>,
     /// Private media, never ordinary playback pressure, until physical cleanup.
     preparation_media: AtomicU64,
     preparation_storage: preparation_storage::StorageRegistry,

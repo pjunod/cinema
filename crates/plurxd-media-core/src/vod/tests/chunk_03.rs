@@ -2827,6 +2827,104 @@ async fn vod_working_set_pressure_reclaims_space_from_other_renditions() {
     run_cross_rendition_pressure(false, false).await;
 }
 
+/// 2026-12-28, m6: a film's ahead-fill stopped at the 8 GB budget while the
+/// budget was held by renditions nobody was watching, and nothing asked for
+/// that space until the player's own buffer ran down to a blocked GET.
+#[cfg(unix)]
+async fn run_ahead_fill_pressure(donor_watched: bool) {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let mut viewer = synthetic_rendition(base.path()).await;
+    Arc::get_mut(&mut viewer)
+        .expect("unshared")
+        .working_set_budget = 128;
+    viewer.attach_reader("viewer", 0).await;
+    viewer
+        .dir
+        .materialize(&mut *viewer.manifest.lock().await, 0, &[0; 32], now_ms())
+        .await
+        .expect("viewer window");
+    let child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fake running producer");
+    viewer.slot.attach(child, 0).await;
+    viewer.slot.produced(0).await;
+
+    let mut donor = synthetic_rendition(&base.path().join("donor")).await;
+    Arc::get_mut(&mut donor).expect("unshared").key = "other-title".to_owned();
+    let cold = donor.plan.len() as u32 - 1;
+    donor
+        .dir
+        .materialize(
+            &mut *donor.manifest.lock().await,
+            cold,
+            &[0; 160],
+            now_ms(),
+        )
+        .await
+        .expect("donor contribution");
+    if donor_watched {
+        donor.attach_reader("donor-reader", 0).await;
+        *donor.dormant_since.lock().expect("dormant lock") = None;
+        assert!(!donor.reader_windows().await[0].covers(cold));
+    } else {
+        *donor.dormant_since.lock().expect("dormant lock") =
+            Some(Instant::now() - Duration::from_secs(1));
+    }
+    *viewer.dormant_since.lock().expect("dormant lock") = None;
+    {
+        let mut renditions = serve.shared.renditions.lock().await;
+        renditions.insert(viewer.key.clone(), Arc::clone(&viewer));
+        renditions.insert(donor.key.clone(), Arc::clone(&donor));
+    }
+    serve.shared.working_set.store(192, Relaxed);
+    assert_eq!(serve.shared.pool.blocked_on(&viewer.key), None);
+
+    driver_pass(&serve.shared, &viewer).await;
+    let _settled = tokio::time::timeout(
+        Duration::from_secs(4),
+        serve.shared.working_set_reclaim.lock(),
+    )
+    .await
+    .expect("the sweep settles without periodic maintenance");
+
+    assert!(viewer
+        .manifest
+        .lock()
+        .await
+        .state(0)
+        .expect("planned")
+        .is_materialized());
+    assert_eq!(
+        serve.shared.working_set.load(Relaxed),
+        if donor_watched { 192 } else { 32 },
+        "watched donor: {donor_watched}"
+    );
+    assert_eq!(
+        serve
+            .shared
+            .renditions
+            .lock()
+            .await
+            .contains_key(&donor.key),
+        donor_watched
+    );
+    if !donor_watched {
+        tokio::time::timeout(Duration::from_secs(4), viewer.wake.notified())
+            .await
+            .expect("released space wakes the waiting ahead-fill");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ahead_fill_at_the_budget_releases_only_unwatched_renditions() {
+    run_ahead_fill_pressure(false).await;
+    run_ahead_fill_pressure(true).await;
+}
+
 #[tokio::test]
 async fn vod_working_set_pressure_keeps_a_second_request_when_the_first_reader_leaves() {
     let base = crate::test_tempdir().expect("base");

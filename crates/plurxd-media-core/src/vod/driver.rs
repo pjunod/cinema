@@ -1152,6 +1152,18 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
         {
             shared.reclaim_working_set(&rendition.key, position.working_set.release_limit());
         }
+        // Nobody is blocked yet, so this only takes media nobody is watching.
+        // Without it the producer waits at the budget until the viewer's
+        // buffer runs down to a blocked GET, beside bytes free to release.
+        if matches!(
+            decision.action,
+            Action::Suspend {
+                reason: crate::prodsched::Hold::WorkingSetFull { .. },
+                ..
+            }
+        ) {
+            shared.reclaim_dormant_space(rendition, position.working_set.release_limit());
+        }
         // Record only this pass's decision. A later non-capacity decision
         // clears the reason, so the status cannot outlive the condition that
         // produced it.
