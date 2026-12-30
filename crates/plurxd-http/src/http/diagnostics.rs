@@ -1,7 +1,7 @@
 //! HTTP extraction and peer authorization for diagnostic snapshots.
 use crate::{
     diagnostics::{self, SnapshotDeps, PEER_PATH},
-    http::extract::AuthUser,
+    http::extract::{AdminUser, AuthUser},
     state::AppState,
 };
 use axum::{
@@ -17,6 +17,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .without_v07_checks()
         .route("/api/v1/diagnostics/capabilities", get(capabilities))
+        .route("/api/v1/diagnostics/history", post(history))
         .route("/api/v1/diagnostics/snapshots", post(create))
         .route(
             "/api/v1/diagnostics/snapshots/{id}",
@@ -26,11 +27,20 @@ pub(crate) fn router() -> Router<AppState> {
         .layer(DefaultBodyLimit::max(16 * 1024))
 }
 pub(crate) fn eligible(method: &Method, path: &str) -> bool {
-    (method == Method::GET && path == "/api/v1/diagnostics/capabilities")
+    (method == Method::POST && path == "/api/v1/diagnostics/history")
+        || (method == Method::GET && path == "/api/v1/diagnostics/capabilities")
         || (path == "/api/v1/diagnostics/snapshots" && method == Method::POST)
         || (path.starts_with("/api/v1/diagnostics/snapshots/")
             && (method == Method::GET || method == Method::DELETE))
         || (path == PEER_PATH && method == Method::POST)
+}
+
+pub(crate) async fn history(
+    AdminUser(user): AdminUser,
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    diagnostics::incident_history(&user, state.store.as_ref(), body).await
 }
 
 pub(crate) async fn capabilities(State(state): State<AppState>) -> Response {

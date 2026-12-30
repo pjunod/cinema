@@ -23,6 +23,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod history;
+pub use history::incident_history;
+pub(crate) const HISTORY_EVENT: &str = "server_diagnostic";
+
 pub const PEER_PATH: &str = "/_internal/v1/diagnostic-snapshot";
 const HISTORY_BYTES: usize = 2 * 1024 * 1024;
 const PEER_BYTES: usize = 192 * 1024;
@@ -71,6 +75,7 @@ struct Jobs {
 
 /// Lives with the existing telemetry owner. Callbacks never await IO or locks.
 pub struct Recorder {
+    pub(crate) writer: OnceLock<std::sync::Weak<crate::telemetry::TelemetrySink>>,
     run: String,
     started: Instant,
     sequence: AtomicU64,
@@ -82,6 +87,7 @@ pub struct Recorder {
 impl Default for Recorder {
     fn default() -> Self {
         Self {
+            writer: OnceLock::new(),
             publisher: OnceLock::new(),
             run: uuid::Uuid::new_v4().to_string(),
             started: Instant::now(),
@@ -198,12 +204,13 @@ impl Recorder {
         if let Some(state) = state {
             facts.insert("state".into(), state.into());
         }
-        self.record(user, raw.at_unix_ms, "producer", kind, facts);
+        self.project(user, false, raw.at_unix_ms, "producer", kind, facts);
     }
 
-    fn record(
+    fn project(
         &self,
         user: i64,
+        persist: bool,
         at: i64,
         domain: &str,
         kind: &str,
@@ -221,6 +228,13 @@ impl Recorder {
         if event.validate().is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        if persist {
+            if let Some(writer) = self.writer.get().and_then(std::sync::Weak::upgrade) {
+                if let Some(row) = history::server_row(user, at, &event) {
+                    crate::telemetry::enqueue_report(&writer, row);
+                }
+            }
         }
         let bytes = serde_json::to_vec(&event)
             .map(|v| v.len() + 1)
@@ -293,8 +307,9 @@ impl Recorder {
     }
 
     fn terminal(&self, user: i64, correlation: String, cause: &'static str) {
-        self.record(
+        self.project(
             user,
+            true,
             unix_ms(),
             "producer",
             "terminal",
@@ -339,7 +354,7 @@ impl Recorder {
             ),
             ("code".into(), code.into()),
         ]);
-        self.record(user, unix_ms(), "network", "request", facts);
+        self.project(user, true, unix_ms(), "network", "request", facts);
     }
 
     pub fn route(&self, route: &MediaSessionRoute) {
@@ -386,8 +401,9 @@ impl Recorder {
         if let Some(cause) = end {
             self.terminal(user, correlation, cause);
         } else {
-            self.record(
+            self.project(
                 user,
+                true,
                 unix_ms(),
                 "producer",
                 "state",
@@ -498,7 +514,7 @@ impl Recorder {
         }
         let omitted = matches.len() - events.len();
         let truncated = omitted > 0;
-        let incomplete = incomplete || truncated;
+        let incomplete = incomplete || truncated || events.is_empty();
         let losses = h.losses.get(&scope.user_id).copied().unwrap_or(0);
         drop(h);
         events.sort_by_key(|e| e.sequence.parse::<u64>().unwrap_or(0));

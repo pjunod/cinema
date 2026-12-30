@@ -31,6 +31,16 @@ contact a support service. A ZIP contains `summary.txt`, `manifest.json`, the
 user's `description.txt`, bounded structured client events, and available
 user-scoped server evidence. Title and platform attachments stay opt-in.
 
+On 2026-12-30 the owner requested a web administrator report for playback on
+another device hours earlier. A server operator can now open **Find earlier
+playback on this server**, enter the UTC interval and select each affected
+device session in the results. **Save incident ZIP** records the interval and
+coverage in the description and selected typed rows in the server event file.
+A gap still produces a ZIP. Only this local administrator download uses the
+selection. Drafts and support delivery use the ordinary viewer-scoped evidence.
+See the [history contract](../API.md#earlier-playback-on-this-server).
+
+
 When a viewer opens a report, the Apple, Android and web clients request
 [server events](../API.md#incident-diagnostics-and-independent-support-delivery)
 for up to eight distinct recent playback sessions. This keeps the first

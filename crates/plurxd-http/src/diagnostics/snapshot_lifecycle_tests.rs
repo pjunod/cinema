@@ -625,3 +625,187 @@ async fn peer_snapshot_refuses_unsigned_requests_before_exposing_local_history()
     assert!(!eligible(&Method::PUT, "/api/v1/diagnostics/snapshots"));
     f.finish().await;
 }
+
+// A historical report is a server read. The reporting browser and its
+// administrator need never have played the affected file.
+#[tokio::test]
+async fn admin_history_recovers_two_tv_retries_ten_hours_later() {
+    use crate::diagnostics::incident_history;
+    use plurx_core::domain::PlaybackEventQuery;
+    let f = Fixture::new().await;
+    let store = &f.state.store;
+    let record = f.recorder();
+    let mut labels = Vec::new();
+    for code in ["media_owner_transition", "response_state_changed"] {
+        let session = f.route("owned-server").await;
+        record.route(&session);
+        record.playback_refusal(
+            &session.session_id,
+            "GET",
+            503,
+            Some(code),
+            Duration::from_millis(11),
+        );
+        record.producer_ended(&session.session_id, "control_expired");
+        record.playback_refusal(
+            &session.session_id,
+            "GET",
+            410,
+            Some("media_session_ended"),
+            Duration::from_millis(13),
+        );
+        labels.push(crate::transcode::session_log_id(&session.session_id));
+    }
+    crate::telemetry::drain_for_shutdown(store).await;
+    let records = store
+        .playback_events(&PlaybackEventQuery {
+            event: Some("server_diagnostic".into()),
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .expect("durable evidence");
+    assert_eq!(records.len(), 8);
+    // Replay the actual writer's rows across the midnight UTC boundary.
+    let now = unix_ms();
+    let day = 86_400_000;
+    let start = (now / day) * day - day + 16 * 3_600_000 + 47 * 60_000 + 44_000;
+    let start = if now - start < 36_000_000 {
+        start - day
+    } else {
+        start
+    };
+    let mut batch = vec![];
+    for (label, when) in labels.iter().zip([start, start + 367_000]) {
+        batch.push(PlaybackEvent {
+            user_id: Some(f.user.id),
+            session_id: Some(label.clone()),
+            event: "start_attempt".into(),
+            at_unix_ms: when - 25_000,
+            extra: Some(json!({"client_build":"tvos/2958","private":"CANARY"}).to_string()),
+            ua: Some("CANARY".into()),
+            detail: Some("CANARY".into()),
+            ..Default::default()
+        });
+        for row in records
+            .iter()
+            .filter(|e| e.session_id.as_ref() == Some(label))
+        {
+            let mut row = row.clone();
+            let mut event: Value = serde_json::from_str(row.extra.as_ref().unwrap()).unwrap();
+            let offset = match event["facts"]["status"].as_u64() {
+                Some(503) => 0,
+                Some(410) => 2000,
+                _ => 1000,
+            };
+            row.at_unix_ms = when + offset;
+            event["utc"] = chrono::DateTime::from_timestamp_millis(row.at_unix_ms)
+                .unwrap()
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+                .into();
+            row.extra = Some(event.to_string());
+            batch.push(row);
+        }
+    }
+    let other = crate::transcode::session_log_id("unrelated");
+    batch.push(PlaybackEvent {
+        session_id: Some(other.clone()),
+        at_unix_ms: start + 8_000_000,
+        event: "stall".into(),
+        user_id: Some(f.other.id),
+        ..Default::default()
+    });
+    store
+        .record_playback_batch(&batch, &[])
+        .await
+        .expect("fixtures");
+    let request = |from, to| Bytes::from(json!({"from_ms":from,"to_ms":to}).to_string());
+    let body = request(start, start + 375_000);
+    status(
+        incident_history(&f.user, store.as_ref(), body.clone()).await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    status(
+        incident_history(&f.admin, store.as_ref(), request(start, start + 3_600_000)).await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let value = document(
+        incident_history(&f.admin, store.as_ref(), body.clone())
+            .await
+            .expect("admin"),
+    )
+    .await;
+    assert_eq!(value["coverage"], "partial");
+    assert_eq!(value["sessions"].as_object().unwrap().len(), 2);
+    for (label, code) in labels
+        .iter()
+        .zip(["media_owner_transition", "response_state_changed"])
+    {
+        let group = &value["sessions"][label];
+        assert_eq!(group["device"], "Apple TV");
+        let rows = group["events"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["facts"]["code"] == code));
+        assert_eq!(
+            rows.iter()
+                .filter_map(|r| r["facts"]["status"].as_u64())
+                .collect::<Vec<_>>(),
+            vec![503, 410]
+        );
+        assert!(rows
+            .iter()
+            .any(|r| r["facts"]["terminal_cause"] == "control_expired"));
+    }
+    assert!(!value.to_string().contains("CANARY"));
+    assert!(!value.to_string().contains(&other));
+    for (from, coverage) in [(start + 2_000_000, "empty"), (now - 8 * day, "expired")] {
+        let gap = document(
+            incident_history(&f.admin, store.as_ref(), request(from, from + 120_000))
+                .await
+                .expect("coverage"),
+        )
+        .await;
+        assert_eq!(gap["coverage"], coverage);
+        assert_eq!(gap["sessions"], json!({}));
+    }
+    // A conflicting user-supplied beacon must not splice two accounts.
+    let mut another = batch[0].clone();
+    another.user_id = Some(f.other.id);
+    store
+        .record_playback_batch(&[another], &[])
+        .await
+        .expect("conflicting beacon");
+    let isolated = document(
+        incident_history(&f.admin, store.as_ref(), body.clone())
+            .await
+            .expect("read safe group"),
+    )
+    .await;
+    assert_eq!(isolated["sessions"].as_object().unwrap().len(), 1);
+    assert!(isolated["sessions"].get(&labels[0]).is_none());
+    store
+        .put_setting("telemetry.retain_days", "0")
+        .await
+        .expect("disable telemetry");
+    let disabled = document(
+        incident_history(&f.admin, store.as_ref(), body)
+            .await
+            .expect("disabled"),
+    )
+    .await;
+    assert_eq!(disabled["coverage"], "disabled");
+    assert_eq!(disabled["sessions"], json!({}));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn empty_admin_capture_never_claims_complete_server_evidence() {
+    let f = Fixture::new().await;
+    let job = document(f.start(&f.admin, request()).await.expect("new report")).await;
+    let value = complete(&f, &f.admin, job["id"].as_str().expect("id")).await;
+    assert_eq!(value["state"], "partial");
+    assert_eq!(value["components"][0]["reason"], "context_unavailable");
+    f.finish().await;
+}

@@ -1715,7 +1715,7 @@ impl JobQueue {
     }
 }
 
-struct TelemetrySink {
+pub(crate) struct TelemetrySink {
     diagnostics: Arc<crate::diagnostics::Recorder>,
     queue: Arc<JobQueue>,
     /// The batch the writer is currently responsible for.
@@ -1781,7 +1781,7 @@ fn ensure_sink(store: Arc<dyn Store>) -> Arc<TelemetrySink> {
 }
 
 fn new_sink(metrics: &'static QueueMetrics) -> Arc<TelemetrySink> {
-    Arc::new(TelemetrySink {
+    let sink = Arc::new(TelemetrySink {
         diagnostics: Arc::new(crate::diagnostics::Recorder::default()),
         queue: Arc::new(JobQueue::new(metrics)),
         inflight: Mutex::new(None),
@@ -1794,7 +1794,9 @@ fn new_sink(metrics: &'static QueueMetrics) -> Arc<TelemetrySink> {
             read_at: None,
         }),
         metrics,
-    })
+    });
+    let _ = sink.diagnostics.writer.set(Arc::downgrade(&sink));
+    sink
 }
 
 /// Seed settings before the listener accepts the first telemetry producer.
@@ -2150,7 +2152,8 @@ fn classify(event: &PlaybackEvent) -> EventClass {
         // `start_attempt` / `start_presented` are the server's own record of
         // one start (G1). They are rare, one per create, and consecutive ones
         // from one session would otherwise be coalesced as samples.
-        "ttff"
+        crate::diagnostics::HISTORY_EVENT
+        | "ttff"
         | "session_start"
         | "stall"
         | "stall_end"
@@ -2187,6 +2190,16 @@ pub fn emit_with_network(
     METRICS.record_from(&event, client);
     let sink = sink_for(store);
     sink.diagnostics.observe(&event);
+    enqueue(&sink, event, network);
+}
+
+// Durable report rows share the bounded writer, shutdown and retention switch.
+// Re-entering emit here would project our own evidence as a new observation.
+pub(crate) fn enqueue_report(sink: &TelemetrySink, event: PlaybackEvent) {
+    enqueue(sink, event, None);
+}
+
+fn enqueue(sink: &TelemetrySink, event: PlaybackEvent, network: Option<NetworkIdentity>) {
     let class = classify(&event);
     if sink.draining.load(Ordering::Acquire) && class == EventClass::Sample {
         sink.metrics

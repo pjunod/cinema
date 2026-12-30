@@ -19,6 +19,26 @@ const server=createServer((req,res)=>{
     res.setHeader('Content-Type','application/json');
     res.end(JSON.stringify({id:'00000000-0000-4000-8000-000000000002'}));return;
   }
+  if(req.url.endsWith('/diagnostics/history')&&req.method==='POST'){
+    const refusal={run_id:'00000000-0000-4000-8000-000000000001',sequence:'1',
+      utc:'2026-12-29T16:47:44Z',elapsed_ms:0,domain:'network',kind:'request',
+      facts:{method:'GET',route:'playback',status:503,code:'media_owner_transition',duration_ms:42,correlation:'s-'+'a'.repeat(64)}};
+    const end={...refusal,sequence:'2',domain:'producer',kind:'terminal',
+      facts:{state:'stopped',correlation:refusal.facts.correlation,terminal_cause:'control_expired'}};
+    const sessions={};
+    for(const [letter,time] of [['b','16:47:44'],['c','16:53:51'],['d','16:54:00']]){
+      const label='s-'+letter.repeat(64);
+      const at='2026-12-29T'+time+'Z';
+      const request={...refusal,utc:at,facts:{...refusal.facts,code:letter==='c'?'response_state_changed':refusal.facts.code,correlation:label}};
+      sessions[label]={device:letter==='d'?'Android':'Apple TV',events:[
+        request,
+        {...request,sequence:'2',utc:new Date(Date.parse(at)+2000).toISOString().replace('.000Z','Z'),facts:{...request.facts,status:410,code:'media_session_ended'}},
+        {...end,sequence:'3',utc:at,facts:{...end.facts,correlation:label}}
+      ]};
+    }
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({coverage:'partial',sessions}));return;
+  }
   if(req.url.startsWith('/api/v1/diagnostics/snapshots/')&&req.method==='GET'){
     const refusal={run_id:'00000000-0000-4000-8000-000000000001',sequence:'1',
       utc:'2026-12-29T16:47:44Z',elapsed_ms:0,domain:'network',kind:'request',
@@ -56,6 +76,54 @@ let browser;
     await page.click('#open');await page.locator('[data-diagnostic="export"]').waitFor();
     assert.equal(await page.getByText('Send report',{exact:true}).count(),0);
     assert.equal(await page.locator('[data-diagnostic="origin"]').count(),0);
+    const option=page.locator('[data-diagnostic="incident"]');
+    assert(await option.isHidden());
+    if(signedIn){
+      await page.evaluate(async()=>{closeDiagnostics();ME.is_admin=true;await showDiagnostics()});
+      await option.locator('summary').click();
+      await page.fill('[data-diagnostic="since"]','2026-12-29T16:46:00');
+      await page.fill('[data-diagnostic="until"]','2026-12-29T16:55:00');
+      await page.click('[data-diagnostic="search"]');
+      const matches=page.locator('[data-diagnostic="matches"] label').filter({hasText:'Apple TV'});
+      await matches.first().waitFor({timeout:4000});
+      assert.equal(await matches.count(),2);
+      for(const match of await matches.all())await match.click();
+      const pending=page.waitForEvent('download');
+      await page.click('[data-diagnostic="historical"]');
+      const zip=unzip(fs.readFileSync(await (await pending).path()));
+      const history=zip.get('server-events.jsonl').toString().trim().split('\n').map(JSON.parse);
+      assert.deepEqual(history.filter(e=>e.facts.status).map(e=>e.facts.status),[503,410,503,410]);
+      assert.deepEqual(history.filter(e=>e.facts.status===503).map(e=>e.facts.code),['media_owner_transition','response_state_changed']);
+      assert.equal(history.filter(e=>e.facts.terminal_cause).length,2);
+      assert.equal(new Set(history.map(e=>e.facts.correlation)).size,2);
+      assert(!history.some(e=>e.facts.correlation==='s-'+'d'.repeat(64)));
+      assert.match(zip.get('description.txt').toString(),/16:46:00.*16:55:00/);
+      const report=JSON.parse(zip.get('manifest.json'));
+      assert.equal(report.components.find(c=>c.name==='server').state,'partial');
+      for(const file of report.files)assert.equal(file.sha256,createHash('sha256').update(zip.get(file.name)).digest('hex'));
+      // Changing the interval invalidates the previous selection. A successful
+      // lookup with no rows must carry its window and gap into the actual ZIP.
+      await page.route('**/diagnostics/history',route=>route.fulfill({json:{coverage:'empty',sessions:{}}}));
+      await page.fill('[data-diagnostic="since"]','2026-12-29T16:45:00');
+      assert(await page.isHidden('[data-diagnostic="historical"]'));
+      await page.click('[data-diagnostic="search"]');
+      await page.locator('[data-diagnostic="result"]').filter({hasText:'No matching playback'}).waitFor();
+      const empty=page.waitForEvent('download');
+      await page.click('[data-diagnostic="historical"]');
+      const gap=unzip(fs.readFileSync(await (await empty).path()));
+      assert.match(gap.get('description.txt').toString(),/No matching playback/);
+      assert(!gap.has('server-events.jsonl'));
+      assert.equal(JSON.parse(gap.get('manifest.json')).components.find(c=>c.name==='server').state,'unavailable');
+      await page.route('**/diagnostics/history',route=>route.abort());
+      await page.click('[data-diagnostic="search"]');
+      await page.locator('[data-diagnostic="result"]').filter({hasText:'unavailable'}).waitFor();
+      const failed=page.waitForEvent('download');
+      await page.click('[data-diagnostic="historical"]');
+      const offline=unzip(fs.readFileSync(await (await failed).path()));
+      assert.match(offline.get('description.txt').toString(),/history unavailable/);
+      assert(!offline.has('server-events.jsonl'));
+      await page.evaluate(async()=>{closeDiagnostics();ME.is_admin=false;await showDiagnostics()});
+    }
     await page.fill('[data-diagnostic="description"]','Cannot sign in; expected the library');
     const identity=await page.evaluate(()=>DIAGNOSTIC_REPORT.capture.id);
     const downloadPromise=page.waitForEvent('download');await page.click('[data-diagnostic="export"]');
@@ -80,5 +148,5 @@ let browser;
     assert.deepEqual(errors,[]);results.push({scope:manifest.scope,report:identity,bytes:bytes.length,entries:files.size});await context.close();
   }
   assert(!requests.some(url=>/enrollments|support\/v1|uploads|handoffs/.test(url)));
-  console.log(JSON.stringify({result:'passed',checks:['shipped report dialog','anonymous offline export','signed-in export without enrollment','actual ZIP download','selected incident identity','readable summary and manifest hashes','private canaries excluded','no support requests'],results}));
+  console.log(JSON.stringify({result:'passed',checks:['shipped report dialog','admin two-session incident ZIP','empty and disconnected coverage ZIPs','anonymous offline export','signed-in export without enrollment','actual ZIP download','selected incident identity','readable summary and manifest hashes','private canaries excluded','no support requests'],results}));
 })().catch(error=>{console.error(error.stack);process.exitCode=1}).finally(async()=>{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));});
