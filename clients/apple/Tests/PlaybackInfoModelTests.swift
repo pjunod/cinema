@@ -498,6 +498,21 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertEqual(PanelStatusPoll.restored(session: "a", latest: nil, lastSample: try status("a"), sampledAt: t0)?.failed, true)
     }
 
+    func testTheSharedReportNeverNamesWhatIsPlaying() {
+        for kind in PlaybackSessionKind.allCases {
+            var input = snapshot(kind)
+            input.title = "Sentinel Programme 7Q\nSentinel Episode 8R"
+            let document = PlaybackInfoModel.build(input)
+            XCTAssertEqual(document.title, input.title, "\(kind): the panel keeps its title")
+            let report = PlaybackInfoModel.report(document)
+            for part in ["Sentinel", "7Q", "8R"] { XCTAssertFalse(report.contains(part), "\(kind): \(part)") }
+            let lines = report.components(separatedBy: "\n")
+            XCTAssertEqual(lines.first, "Playback info", "\(kind)")
+            XCTAssertEqual(lines.dropFirst().first, "\(document.state.word) · \(document.method.label)", "\(kind)")
+            XCTAssertTrue(report.contains("v-build"), "\(kind): the diagnostics survive")
+        }
+    }
+
     // MARK: Review follow-up (2026-12-13)
 
     /// One column headed Source, no empty cells, no provenance line.

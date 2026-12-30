@@ -914,16 +914,23 @@ internal fun dataAvailability(details: PlaybackInfoDetails): List<kotlin.Pair<St
 }
 
 // ---------------------------------------------------------------------------
-// Share report: every reading, including those whose home is another page.
+// Share report: every reading, including those whose home is another page. It
+// never names what is playing, because a report is sent to other people: no
+// title, and no File row, whose value is the library file's name.
+
+/** The report's first line and the share sheet's subject. */
+internal const val PLAYBACK_INFO_REPORT_HEADING = "Playback info"
+
+private val REPORT_WITHHELD = setOf("source_file")
 
 internal fun playbackInfoReport(
     details: PlaybackInfoDetails,
     rows: List<InfoRow>,
     availability: List<kotlin.Pair<String, String>>,
 ): String = buildString {
-    appendLine("Playback info · ${details.title}")
+    appendLine(PLAYBACK_INFO_REPORT_HEADING)
     InfoPage.entries.forEach { page ->
-        val pageRows = rows.filter { it.field.home == page && it.value != null }
+        val pageRows = rows.filter { it.field.home == page && it.value != null && it.id !in REPORT_WITHHELD }
         if (pageRows.isEmpty()) return@forEach
         appendLine()
         appendLine(page.label)

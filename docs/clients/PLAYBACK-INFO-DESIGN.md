@@ -149,10 +149,10 @@ Groups of at most nine rows, so a television page can show whole groups:
 Session · Player · Production · Ready window · Requests and delivery ·
 Surface (only after a surface event) · Prepared switch (only after a switch)
 · Data availability. On web and touch surfaces a Copy report or Share report
-button exports every reading, including the ones whose home is another page;
-televisions have no such button. A group that still outgrows a television
-page is split at a row boundary, and each part keeps the group's accessible
-name ("Session, part 1 of 2").
+button exports every reading, but no title or file name, even as the share
+subject. Televisions have no such button. A group that still outgrows a
+television page is split at a row boundary, and each part keeps the group's
+accessible name ("Session, part 1 of 2").
 
 With no group to show, Diagnostics is absent on Android, topic row and page
 both, for the same reason as any empty page. The web and Apple always offer

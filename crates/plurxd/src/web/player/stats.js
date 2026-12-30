@@ -408,9 +408,10 @@ function playbackInfoModel(r){
     tabs:["overview"].concat(pageIds)};
 }
 // Every reading as text, for Copy report: each page in order, the ones whose
-// home is another page included.
+// home is another page included. It never names what is playing: a report is
+// pasted where the viewer's titles are nobody's business.
 function playbackInfoReport(model){
-  const lines=[`Playback info — ${model.title}`,`State: ${model.state.word}`];
+  const lines=["Playback info",`State: ${model.state.word}`];
   if(model.method) lines.push(`Method: ${model.method.word}${model.reason?` — ${model.reason}`:""}`);
   for(const page of model.pages){
     if(page.id==="overview") continue;

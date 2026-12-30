@@ -847,9 +847,10 @@ enum PlaybackInfoModel {
     }
 
     /// Every reading as text, including those whose home is another page,
-    /// for Share report (design §2.6). Televisions have no such button.
+    /// for Share report (design §2.6). It never names what is playing: a
+    /// report is sent to other people. Televisions have no such button.
     static func report(_ document: PlaybackInfoDocument) -> String {
-        var lines = ["Playback info · \(document.title)",
+        var lines = ["Playback info",
                      "\(document.state.word) · \(document.method.label)"]
         if let reason = document.reason { lines.append(reason) }
         for page in document.pages where page != .overview {
