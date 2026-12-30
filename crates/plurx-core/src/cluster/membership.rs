@@ -85,6 +85,7 @@ pub use access::{
 
 pub mod directory;
 pub mod lifecycle;
+pub(crate) mod replica_checks;
 mod sharing_source_schema;
 
 const JOIN_TOKEN_PREFIX: &str = "plxjoin:v1";
@@ -1068,6 +1069,18 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
          owner_node_id TEXT NOT NULL, \
          leader_term INTEGER NOT NULL, \
          generation INTEGER NOT NULL) STRICT",
+    // The replica content check. Each insert into the first table makes every
+    // node read its database at that log entry and answer in the second.
+    "CREATE TABLE IF NOT EXISTS cluster_replica_checks (\
+         id INTEGER PRIMARY KEY, \
+         requested_at_ms INTEGER NOT NULL, \
+         asked_json TEXT NOT NULL) STRICT",
+    "CREATE TABLE IF NOT EXISTS cluster_replica_check_results (\
+         check_id INTEGER NOT NULL, \
+         node_id TEXT NOT NULL, \
+         applied_index INTEGER NOT NULL, \
+         tables_json TEXT NOT NULL, \
+         PRIMARY KEY (check_id, node_id)) STRICT",
     // Replicated schema guards make the outage lease authoritative even while
     // a previous-release coordinator is still active during upgrade/rollback.
     // Its ordinary heartbeat shape also clears an expired lease, so a full
@@ -4941,6 +4954,7 @@ struct ReplicatedMembership {
     /// never crosses a process boundary: a successor waits the entire lease
     /// regardless of either host's wall clock.
     artwork_claim_observed_at: Mutex<BTreeMap<i64, (i64, i64, Instant)>>,
+    replica_checks: Mutex<replica_checks::ReplicaCheckCache>,
 }
 
 #[derive(Clone, Copy)]
@@ -5863,6 +5877,7 @@ impl MembershipManager {
                 local_serving_role: AtomicU8::new(LocalServingRole::Fenced.encoded()),
                 local_maintenance: AtomicBool::new(true),
                 artwork_claim_observed_at: Mutex::new(BTreeMap::new()),
+                replica_checks: Mutex::default(),
             })),
         };
         // Both normal construction and pending observation share this exact

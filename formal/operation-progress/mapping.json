@@ -227,7 +227,7 @@
         "anchor": "Query::Transaction(req) => {",
         "scope": "arm",
         "item": "fn spawn_writer > arm",
-        "item_sha256": "867ef487029547f2ea924380af20f698d080b3df777e655ba4c7510b555ef8eb"
+        "item_sha256": "0338c602549f05cbcad347ee0cd0c88677d923aec446b5dc7799ad748304f3d6"
       },
       {
         "table": "28 library completion conditional update",
@@ -371,7 +371,7 @@
         "anchor": ".background_work_loop(std::sync::Arc::clone(&state.transcode)),",
         "scope": "item",
         "item": "#![cfg_attr(test, allow(clippy::disallowed_methods))] file > fn spawn_background_loops",
-        "item_sha256": "a4140378d35a2c62648fd9921521c8088d3decf15b850ffb34ebc9b574625e61"
+        "item_sha256": "e44ec1193c130e92cbb7e3c0306d4ae9169fb426c9f254b10e62945946420f52"
       },
       {
         "table": "45 completion trigger updates waiter and parent job",
@@ -851,7 +851,7 @@
         "anchor": "fn publish_then_send<T: ReplyOutcome>(",
         "scope": "item",
         "item": "fn publish_then_send",
-        "item_sha256": "aae60febd7b0ce297c5f7b75d204657aac64bf590558c337d22b48856946b2e3"
+        "item_sha256": "cb5416513de4a61ce9c1b0acca06657d9871f0555a28a9fa4d0e7a12eaa1046d"
       },
       {
         "table": "same-file dependency of spawn_writer: writer.rs fn send_reply",
