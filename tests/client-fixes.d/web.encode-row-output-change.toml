@@ -6,3 +6,12 @@ source = "crates/plurxd/src/web/player/session.js"
 source_anchor = "p.abr.catalogAacClaimKey===PlaybackPolicy.aacClaimKey(audioSinks)"
 test = "tests/playback/web-policy.test.js"
 test_anchor = "an output change plans another encode"
+
+# The same reopen carried neither the height nor the grade that was playing, so the server chose the picture afresh.
+[[fixes]]
+id = "web.encode-row-output-change-picture"
+commits = ["4f788256e78990f6ee8da34763d3acf899f81d9d"]
+source = "crates/plurxd/src/web/player/decode-tiers.js"
+source_anchor = "opts.playing=playingEncodePicture(p);"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "an output change reopens an encode at the height and grade it was playing"
