@@ -289,6 +289,8 @@ pub fn admits(served_mean: f64, dropped_mean: f64, served_p99: f64, dropped_p99:
 pub enum FelRefusal {
     /// The renderer cannot reconstruct the title's Dolby Vision metadata.
     RendererRefused,
+    /// The title's base and enhancement layers do not match somewhere.
+    LayersDoNotMatch,
     /// Too few sample windows had picture to measure.
     TooLittlePicture,
     /// Measured: the reconstruction does not beat the plain conversion.
@@ -307,6 +309,8 @@ impl FelVerdict {
     pub fn outcome(&self) -> FelOutcome {
         if self.admitted {
             FelOutcome::Admitted
+        } else if self.pairing_refusal().is_some() {
+            FelOutcome::Refused(FelRefusal::LayersDoNotMatch)
         } else if self.refused.is_some() {
             FelOutcome::Refused(FelRefusal::RendererRefused)
         } else if self.windows.len() < MIN_WINDOWS {
@@ -314,6 +318,11 @@ impl FelVerdict {
         } else {
             FelOutcome::Refused(FelRefusal::AddsLessThanItLoses)
         }
+    }
+
+    /// The stored refusal's message, if the title's layers did not match.
+    fn pairing_refusal(&self) -> Option<&str> {
+        super::dv_processing::el_pairing_refusal_message(self.refused.as_deref()?)
     }
 
     /// Pool every window's active-picture samples into one title verdict.
@@ -379,7 +388,8 @@ impl FelVerdict {
     }
 
     /// A title whose Dolby Vision content the FEL renderer refuses
-    /// (`reason` is the renderer's own refusal): a stored refusal, so it is
+    /// (`reason` is the renderer's own refusal, or an
+    /// [`super::dv_processing::el_pairing_refusal`]): a stored refusal, so it is
     /// not rendered again until its source, recipe, encoder class or
     /// reconstruction version changes (the version is bumped whenever what
     /// the renderer refuses changes).
@@ -398,6 +408,12 @@ impl FelVerdict {
 
     /// Why a refused title plays the plain conversion, for its FEL row.
     pub fn refusal(&self) -> String {
+        if let Some(checked) = self.pairing_refusal() {
+            return format!(
+                "this title's enhancement layer does not match its picture ({checked}), \
+                 so the title plays without it"
+            );
+        }
         if let Some(reason) = &self.refused {
             return format!(
                 "the FEL renderer refuses this title's Dolby Vision metadata ({reason}), \
@@ -917,6 +933,24 @@ mod tests {
             },
             encoder: Some(class("Mesa 26.0")),
         }
+    }
+
+    #[test]
+    fn a_pairing_refusal_answers_every_rate_and_says_the_layers_do_not_match() {
+        let (low, high) = (recipe("a", 40_000), recipe("a", 90_000));
+        let mut refused = stored(&low, false, 0);
+        let reason = super::super::dv_processing::el_pairing_refusal("checked at 3509 s");
+        refused.verdict = FelVerdict::renderer_refused(low.identity.clone(), 100, 1, 5, &reason);
+        assert!(covers(&refused, &low) && covers(&refused, &high));
+        assert_eq!(
+            refused.verdict.outcome(),
+            FelOutcome::Refused(FelRefusal::LayersDoNotMatch)
+        );
+        assert_eq!(
+            refused.verdict.refusal(),
+            "this title's enhancement layer does not match its picture (checked at 3509 s), \
+             so the title plays without it"
+        );
     }
 
     #[test]

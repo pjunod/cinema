@@ -322,7 +322,16 @@ metadata there, like the title aggregate).
   `require_content` message, or the RPU parser's refusal) ends the
   measurement with a stored refusal naming that reason; it clears only when
   `FEL_RECONSTRUCTION_VERSION` is bumped, which a change to what the
-  renderer refuses must do. Each is rendered by the
+  renderer refuses must do. A window whose base and enhancement layers do
+  not match (exit 4) ends it the same way, for the whole title: a refused
+  window breaks a processed play in progress, so the title keeps the plain
+  conversion from start to finish instead of using the layer up to the
+  damage (owner, 2026-12-30). A window the renderer cannot decode (exit 1)
+  may hold the lost base picture itself, so the next position is rendered
+  too, and if its layers do not match the title is refused; otherwise the
+  attempt failed and is retried. Eight samples do not see every fault:
+  damage after the last sample, or that heals between two, is still met
+  only in playback. Each window is rendered by the
   deployed helper (the streaming protocol: source fd 3, evidence fd 4, NUT
   fd 5) three ways: `fel` 16-bit R'G'B' (the reference), `base-rpu` 16-bit
   R'G'B' (what the plain conversion shows), and `fel` 10-bit 4:2:0 piped
