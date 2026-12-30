@@ -2925,19 +2925,80 @@ async fn ahead_fill_at_the_budget_releases_only_unwatched_renditions() {
     run_ahead_fill_pressure(true).await;
 }
 
+/// Hold segment 0 for a scheduled continuous-quality transition.
+#[cfg(unix)]
+async fn reserve_first_segment(store: &Arc<SqliteStore>, rendition: &Rendition, bytes: u64) {
+    use plurx_core::playback::continuous_quality::{
+        QualityAttachment, QualityInterval, QualityLedger, QualityOperation,
+        QualityTransitionRequest,
+    };
+    let generation = uuid::Uuid::new_v4().to_string();
+    let session = uuid::Uuid::new_v4().to_string();
+    activate_control_route(store, &session, &generation).await;
+    let entry = rendition.plan.entry(0).expect("entry");
+    let interval = QualityInterval {
+        artifact_id: "d".repeat(64),
+        rendition_id: rendition.key.clone(),
+        timescale: rendition.timescale,
+        from_tick: entry.start_ticks,
+        through_tick: entry.end_ticks(),
+        byte_length: bytes,
+    };
+    let attachment = QualityAttachment {
+        client_instance_id: uuid::Uuid::new_v4().to_string(),
+        lifetime_id: session,
+        attachment_id: uuid::Uuid::new_v4().to_string(),
+        family_id: "c".repeat(64),
+    };
+    let mut ledger = QualityLedger::new(generation.clone(), 1, attachment.clone()).expect("ledger");
+    let transaction = uuid::Uuid::new_v4().to_string();
+    let mut request = QualityTransitionRequest {
+        version: 1,
+        generation,
+        control_epoch: 1,
+        sequence: 1,
+        attachment,
+        transaction_id: transaction.clone(),
+        operation: QualityOperation::Prepare {
+            intent_revision: 1,
+            target_rendition_id: rendition.key.clone(),
+        },
+    };
+    ledger.apply(&request, now_ms()).expect("prepare");
+    ledger
+        .ready(&transaction, vec![interval.clone()])
+        .expect("ready");
+    request.sequence = 2;
+    request.operation = QualityOperation::Scheduled {
+        intervals: vec![interval],
+    };
+    ledger.apply(&request, now_ms()).expect("scheduled");
+    assert!(store
+        .write_quality_ledger(&ledger, "node-a", 0, now_ms())
+        .await
+        .expect("reserve"));
+}
+
 /// One film larger than the budget: the space is held by parts this viewer
 /// has already left behind, with no other rendition on the node.
 #[cfg(unix)]
 async fn run_own_media_pressure(
     trial: bool,
-    played: usize,
+    played: &[usize],
+    first_is_reserved: bool,
 ) -> (Arc<Rendition>, Arc<VodServe>, tempfile::TempDir) {
     let base = crate::test_tempdir().expect("base");
-    let serve = bare_serve(base.path());
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let serve = local_serve(base.path().to_path_buf(), store.clone());
     let mut viewer = synthetic_rendition(base.path()).await;
-    Arc::get_mut(&mut viewer)
-        .expect("unshared")
-        .working_set_budget = 128;
+    {
+        let viewer = Arc::get_mut(&mut viewer).expect("unshared");
+        viewer.working_set_budget = 128;
+        viewer.key = "b".repeat(64);
+    }
+    if first_is_reserved {
+        reserve_first_segment(&store, &viewer, played[0] as u64).await;
+    }
     let last = viewer.plan.len() as u32 - 1;
     viewer.attach_reader("viewer", last - 1).await;
     if trial {
@@ -2949,8 +3010,12 @@ async fn run_own_media_pressure(
             .expect("attached viewer")
             .nonpreemptive_trial = true;
     }
-    assert!(!viewer.reader_windows().await[0].covers(0));
-    for (index, bytes) in [(0, played), (last - 1, 32)] {
+    let mut media = vec![(last - 1, 32)];
+    for (index, bytes) in played.iter().enumerate() {
+        assert!(!viewer.reader_windows().await[0].covers(index as u32));
+        media.push((index as u32, *bytes));
+    }
+    for (index, bytes) in media {
         viewer
             .dir
             .materialize(
@@ -2984,7 +3049,7 @@ async fn run_own_media_pressure(
 #[cfg(unix)]
 #[tokio::test]
 async fn ahead_fill_at_the_budget_releases_the_films_own_played_media() {
-    let (viewer, serve, _base) = run_own_media_pressure(false, 160).await;
+    let (viewer, serve, _base) = run_own_media_pressure(false, &[160], false).await;
     let last = viewer.plan.len() as u32 - 1;
     {
         let manifest = viewer.manifest.lock().await;
@@ -2997,7 +3062,7 @@ async fn ahead_fill_at_the_budget_releases_the_films_own_played_media() {
         "the viewer's producer keeps its process"
     );
 
-    let (trial, serve, _base) = run_own_media_pressure(true, 160).await;
+    let (trial, serve, _base) = run_own_media_pressure(true, &[160], false).await;
     assert!(trial
         .manifest
         .lock()
@@ -3014,7 +3079,7 @@ async fn ahead_fill_at_the_budget_releases_the_films_own_played_media() {
 #[cfg(unix)]
 #[tokio::test]
 async fn ahead_fill_does_not_trade_single_segments_at_the_budget() {
-    let (viewer, serve, _base) = run_own_media_pressure(false, 8).await;
+    let (viewer, serve, _base) = run_own_media_pressure(false, &[8], false).await;
     assert!(viewer
         .manifest
         .lock()
@@ -3022,6 +3087,25 @@ async fn ahead_fill_does_not_trade_single_segments_at_the_budget() {
         .state(0)
         .expect("planned")
         .is_materialized());
+    assert_eq!(serve.shared.working_set.load(Relaxed), 192);
+    assert!(matches!(
+        viewer.slot.belief().await,
+        Producer::Absent { .. }
+    ));
+}
+
+/// Reserved media cannot be given up, so it does not make the one free
+/// segment beside it worth an encoder start.
+#[cfg(unix)]
+#[tokio::test]
+async fn ahead_fill_does_not_count_reserved_media_as_room() {
+    let (viewer, serve, _base) = run_own_media_pressure(false, &[120, 8], true).await;
+    {
+        let manifest = viewer.manifest.lock().await;
+        for index in [0, 1] {
+            assert!(manifest.state(index).expect("planned").is_materialized());
+        }
+    }
     assert_eq!(serve.shared.working_set.load(Relaxed), 192);
     assert!(matches!(
         viewer.slot.belief().await,

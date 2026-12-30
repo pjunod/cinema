@@ -1146,6 +1146,7 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
         // is held elsewhere, one segment leaves the window per segment played,
         // and trading each for one new segment would start and stop the
         // encoder at that rate for the rest of the film.
+        let mut ahead_floor = 0;
         if let Action::Suspend {
             reason: crate::prodsched::Hold::WorkingSetFull { free_bytes },
             ..
@@ -1155,6 +1156,7 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 let worthwhile = (rendition.working_set_budget / 8).max(1);
                 if manifest.evictable_bytes(&windows) >= worthwhile {
                     decision.action = Action::MakeRoom { wanted: free_bytes };
+                    ahead_floor = worthwhile;
                 } else {
                     shared.reclaim_dormant_space(rendition, position.working_set.release_limit());
                 }
@@ -1496,10 +1498,15 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 };
                 windows.extend(dependencies);
                 let mut manifest = rendition.manifest.lock().await;
-                let sweep = rendition
-                    .dir
-                    .make_room(&mut manifest, &windows, wanted)
-                    .await;
+                // Reserved media is known only here. What is left for an
+                // ahead-fill sweep has to clear the same floor, or this is a
+                // hold like any other sweep that finds nothing to take.
+                let take = if manifest.evictable_bytes(&windows) < ahead_floor {
+                    0
+                } else {
+                    wanted
+                };
+                let sweep = rendition.dir.make_room(&mut manifest, &windows, take).await;
                 drop(_dependency_guard);
                 match sweep {
                     Ok(freed) => {
