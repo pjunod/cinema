@@ -91,7 +91,9 @@ Home. Focus returns to what was opened. After auto-play runs through several
 episodes, one Back from the player reaches the current episode's page once,
 not one page per episode (AND-03). From full-screen Live TV, Back hides the
 controls, then returns to the Live TV view on the channel that was playing
-(GTV-08).
+(GTV-08). On a phone or tablet one Back leaves full screen for the page with
+the channel still playing; before that it closes the guide over the picture,
+and after it, it makes an expanded guide small again (§5.3.1).
 
 This is a navigation defect in shared code on Android, not a property of a
 layout, so §7 fixes it for every layout.
@@ -137,7 +139,7 @@ direction from each control, what Back does, and where focus returns.
 | Library | `and-library` · `ios-library` | Large title with count, one row of value chips, three even columns at Medium, an A–Z scrubber | AND-07, AND-24, IOS-03, IOS-10, IOS-11 |
 | Choice sheets | `ios-sheet` | Every choice panel is a bottom sheet with a grabber, dimming, swipe and tap-outside to close, 44 pt rows and a tick | IOS-01 |
 | Search | `and-search-root` | A tab root with no Back control: field, recent searches, results grid | AND-01 |
-| Live TV | `and-live` · `ios-tabs` | Picture, then four labelled controls, segmented views, 64 pt channel rows with progress. On iPhone the companion-remote offer is a dismissible card above the tab bar | AND-21, IOS-13 |
+| Live TV | `and-live` · `ios-tabs` | Picture, then its labelled controls with Stop among them, segmented views, 64 pt channel rows with progress; §5.3.1 for the guide's size and full screen. On iPhone the companion-remote offer is a dismissible card above the tab bar | AND-21, IOS-13 |
 | Settings | `ios-settings` | Six category rows showing their current values, then Help and About | AND-27, IOS-18 |
 | Player, landscape | `ios-player` | Title, pills and playback-method badge at the top; Audio, Subtitles and Info at the bottom trailing edge | IOS-17 |
 
@@ -152,8 +154,25 @@ Extra large are two; columns always fill the width evenly.
 | Home | `and-tab-home` · `ipad-home` | The feature fades at both edges. Its content moves down on tall windows, with a smaller offset in short ones. Shelves share the heading margin and omit the featured title from Continue Watching | AND-18, IPAD-04 |
 | Title page | `and-tab-detail` · `ipad-detail` · `ipad-show` | One scrolling page with wide artwork, actions below it and About beside Playback where space permits. A show opens on its play target with earlier episodes one tap away | AND-11, IPAD-01, IPAD-02, IPAD-10 |
 | Library | `ipad-library` | Columns fill the margins; each chip opens a popover attached to it, with a tick | IPAD-08 |
-| Live TV | `and-tab-live` · `ipad-live` | One toolbar row; picture with its controls and what is next on one side, the channel list on the other | AND-22, IPAD-13 |
+| Live TV | §5.3.1 (it replaces `and-tab-live` · `ipad-live`) | One toolbar row; the picture and what is on at the top, the guide or the channel list under them | AND-22, IPAD-13 |
 | Settings | `and-tab-settings` · `ipad-settings` | Category list beside one pane; poster size shows a live preview | AND-27, IPAD-07 |
+
+#### 5.3.1 Live TV under a finger
+
+One page for On now and Guide, the same on iPad and Android tablets, and on
+phones as far as their width goes. There are no picture sizes.
+
+| State | What is on the page |
+|---|---|
+| Watching | The picture at the top left with its programme, Pause, Stop, Mute and an amber Full screen at its side (under it when the window is upright), and the guide or the list across the page below |
+| Guide expanded | The picture in a strip that keeps Pause, Stop, Mute and Full screen; the guide has the rest. `Expand guide` and `Show picture` are the same button in the same place on the guide's bar, and dragging the bar does the same. The choice is kept on the device |
+| Full screen | `Exit full screen`, in words, at the top left; Pause, Stop, Mute, Captions, Guide, Info and More along the bottom. `Guide` puts the guide over the lower part of the picture, with `Hide guide` on its bar |
+| Reading another programme | Its details take the place of what is on; the picture plays on and `What's playing` goes back |
+| Stopped | A strip that says what was stopped and when, with `Watch … again`. It says the tuner is free only once the server has confirmed it |
+
+Choosing a channel plays it where the viewer is: on the page, or in full
+screen. Only `Full screen` or a tap on the picture opens full screen. No state
+may be without Stop, or without a named way back to the one before it.
 
 In Apple Rows, pin the letter index above the shelves. On narrow screens
 use a jump menu. Offer the groups in the current result set. A rewatch

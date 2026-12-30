@@ -1,0 +1,1 @@
+- **2026-12-30 · Live TV on tablets:** Claude, `E-59FF919CFB`. The guide goes under the picture on iPad and Android, with a named exit from full screen and Stop everywhere. [Design contract §5.3.1](../clients/ENCORE-DESIGN-CONTRACT.md).
