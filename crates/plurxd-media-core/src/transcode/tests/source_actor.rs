@@ -681,7 +681,10 @@ async fn source_copy_preadmission_fixture_with_video(
         std::fs::write(&list, "file 'first.mp4'\nfile 'second.mp4'\n").expect("concat list");
         let joined = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
             .args(["-v", "error", "-f", "concat", "-safe", "0", "-i"])
-            .arg(&list)
+            // The concat demuxer resolves relative names as URLs. Feed it
+            // the basename so a Windows verbatim path cannot eat the parent.
+            .current_dir(directory.path())
+            .arg("concat.txt")
             .args(["-c", "copy", "-y"])
             .arg(&file)
             .output()
