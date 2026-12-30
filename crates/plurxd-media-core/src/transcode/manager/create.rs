@@ -3819,7 +3819,7 @@ impl TranscodeManager {
             context.display_target = display_target;
             context.display_target_note = display_target_note;
             context.dv_row_facts = dv_row_facts.clone();
-            context.catalog_query = original.catalog_query.clone();
+            context.catalog_query = Self::processed_trial_query(original, &trial);
             context.bind_canonical_caps(caps.clone());
             context.planning_binding = Some(binding);
             context.planning_snapshot = Some(Arc::new(planning));
