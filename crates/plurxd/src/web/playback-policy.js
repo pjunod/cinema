@@ -873,6 +873,13 @@
     );
   }
 
+  // The part of a claim an encoded VOD row depends on: it carries only AAC.
+  function aacClaimKey(sinks) {
+    return audioSinkClaimKey(
+      (Array.isArray(sinks) ? sinks : []).filter((sink) => sink?.codec === "aac"),
+    );
+  }
+
   function audioRouteChanged(previousSinks, nextSinks) {
     return audioSinkClaimKey(previousSinks) !== audioSinkClaimKey(nextSinks);
   }
@@ -2541,6 +2548,7 @@ function decideCandidateTransition({state, sample, candidates, currentId, target
     stallRecoveryTargetHeight,
     stallReopenSessionOptions,
     audioSinkClaimKey,
+    aacClaimKey,
     audioRouteChanged,
     audioRouteReopenAction,
     routeReopenSessionOptions,

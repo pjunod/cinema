@@ -141,13 +141,16 @@ function qualityCatalogSelectionCurrent(p){
 function installQualityCatalogContext(p){
   p.abr.catalogSelectionKey=qualityCatalogSelectionKey(p);
   p.abr.catalogAudioClaimKey=PlaybackPolicy.audioSinkClaimKey(p.capsSnapshot?.audio_sinks);
+  p.abr.catalogAacClaimKey=PlaybackPolicy.aacClaimKey(p.capsSnapshot?.audio_sinks);
 }
-// A copy row's id covers the audio beside its picture, so a create may name it
-// only under the claim that planned it: /decision does not know the HLS engine
-// and omits what only that engine plays. Those additions change no encode row.
+// A row's id covers its audio, so a create may name it only under the claim
+// that planned it. /decision does not know the HLS engine and omits what only
+// that engine plays, which moves the copy row. An encode row carries AAC: only
+// a change to the AAC claim, such as another output's channel count, moves it.
 function qualityCandidateNameable(p,candidate,audioSinks){
   return candidate.route==='encode'
-    ||p.abr.catalogAudioClaimKey===PlaybackPolicy.audioSinkClaimKey(audioSinks);
+    ? p.abr.catalogAacClaimKey===PlaybackPolicy.aacClaimKey(audioSinks)
+    : p.abr.catalogAudioClaimKey===PlaybackPolicy.audioSinkClaimKey(audioSinks);
 }
 function playbackControlSelection(p,ownerBound=false){
   const retained=p&&p.qualityRetainedSelection;

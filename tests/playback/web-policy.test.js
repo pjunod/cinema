@@ -7697,7 +7697,7 @@ asyncTest("Safari's create names a copy row only under the audio claim that plan
     'const window={MediaSource:{isTypeSupported:t=>/fLaC|ec-3/.test(t)}};',
     'const document={getElementById:()=>null,createElement:()=>({canPlayType:t=>/flac|ec-3/.test(t)?"probably":""})};',
     'function plannedHlsTransport(hevc){return hevc?"native":"hlsjs";}',
-    'function browserOutputChannelsCached(){return 8;} function qualityForce(){return "auto";} function playQuality(){return "auto";}',
+    'let channels=8; function browserOutputChannelsCached(){return channels;} function qualityForce(){return "auto";} function playQuality(){return "auto";}',
     'function selectedAudioIndex(){return 0;}',
     'function vodClientContract(){return {session:{}};} function newRequestId(){return "id";}',
     'async function api(url, {body}){return {body};}',
@@ -7705,7 +7705,7 @@ asyncTest("Safari's create names a copy row only under the audio claim that plan
     ...["browserAudioCodecs", "browserLosslessLayouts", "browserHeightSinks", "browserAudioSinks", "capsDocumentIsUsable",
       "qualityCatalogSelectionKey", "qualityCatalogSelectionCurrent", "installQualityCatalogContext", "qualityCandidateNameable",
       "playbackControlSelection", "qualityMediaIntent", "openSession"].map(shippedSource),
-    'return {set:p=>{PLAYER=p;installQualityCatalogContext(p);return p;},openSession,installQualityCatalogContext,browserAudioCodecs,browserAudioSinks};',
+    'return {set:p=>{PLAYER=p;installQualityCatalogContext(p);return p;},setOutputChannels:n=>{channels=n;},openSession,installQualityCatalogContext,browserAudioCodecs,browserAudioSinks};',
   ].join("\n"))(policy, navigator);
   const planned = h.browserAudioSinks(h.browserAudioCodecs(), 8);
   const player = h.set({ fileId: 7, source: { video_codec: "hevc" }, curSub: -1, burnedSub: null, aoffset: 0,
@@ -7715,6 +7715,10 @@ asyncTest("Safari's create names a copy row only under the audio claim that plan
   assert.deepEqual(await quality({ copy: true }), { mode: "auto" }, "the decision's copy is another recipe under the HLS claim");
   player.qualityCandidateId = "encode";
   assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", candidate_id: "encode", height: 1080 }, "an encode row is the same under both");
+  // The player moved to a stereo output: the encode's AAC layout, and so its id, is another.
+  h.setOutputChannels(2);
+  assert.deepEqual(await quality({ height: 1080 }), { mode: "auto", height: 1080 }, "an output change plans another encode");
+  h.setOutputChannels(8);
   // What attaching a response installs: its rows were planned under the create's claim.
   player.qualityCandidateId = "copy";
   const response = await h.openSession(7, { copy: true });

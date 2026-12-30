@@ -1366,6 +1366,7 @@ function buildPlayer(attempt,decided,prepared){
       catalogSelectionKey:JSON.stringify([(decision.audio||[]).find(a=>a.default)?.index??0,
         preBurn??-1,preBurn,sessionAudioOffset]),
       catalogAudioClaimKey:PlaybackPolicy.audioSinkClaimKey(decision._capsSnapshot?.audio_sinks),
+      catalogAacClaimKey:PlaybackPolicy.aacClaimKey(decision._capsSnapshot?.audio_sinks),
       lastSwitchAtMs:clickedAt,lastStallAtMs:null,mildSamples:0,
       upgradeSinceMs:null,previousRunway:null,stallEvents:{supply:[],decode:[]},
       recentEstimateKbps:null,recentEstimateAtMs:null,
