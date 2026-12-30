@@ -2222,8 +2222,7 @@ fn snapshot_hiqlite_state_machine(source: &Path, target: &Path) -> Result<(), St
             ))
         })?;
     drop(connection);
-    File::open(target)
-        .and_then(|file| file.sync_all())
+    crate::storage::durability::sync_regular(target)
         .map_err(|error| migration_io("syncing", target, error))
 }
 
@@ -3357,8 +3356,7 @@ fn snapshot_sqlite_file(source: &Path, target: &Path) -> Result<(), StoreError> 
             })?;
     }
     drop(target_connection);
-    File::open(target)
-        .and_then(|file| file.sync_all())
+    crate::storage::durability::sync_regular(target)
         .map_err(|error| migration_io("syncing", target, error))
 }
 

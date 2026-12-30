@@ -71,7 +71,11 @@ pub(crate) fn finish_boot(
             stage(&root, "refused", &case);
             std::process::exit(COLLISION);
         }
-        Err(error) => panic!("{label}: {error:?}"),
+        Err(error) => {
+            #[cfg(windows)]
+            report_sharing_conflicts(source);
+            panic!("{label}: {error:?}")
+        }
     }
 }
 
@@ -115,4 +119,39 @@ fn bind_collision(config: &Config, error: &StoreError) -> bool {
         message == format!("database error: starting Hiqlite voter: Connect: bind {vendor} listener {address}: {occupied}")
             || message == format!("schema migration failed: the {preflight} port {address} is not available: {occupied}. Another plurxd on this host is using it — cluster ports are host-wide, so a second data directory needs its own raft_bind and api_bind")
     })
+}
+
+// Evidence branch only. Observe the failed fixture before its private
+// temporary directory drops. Never change access, retry startup or emit paths.
+#[cfg(windows)]
+fn report_sharing_conflicts(directory: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            report_sharing_conflicts(&entry.path());
+        } else if kind.is_file() {
+            let result = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(entry.path());
+            if let Err(error) = result {
+                let family = match entry.path().extension().and_then(|ext| ext.to_str()) {
+                    Some("db") => "database",
+                    Some("db-wal" | "db-shm" | "db-journal") => "SQLite sidecar",
+                    Some("hql") => "voter log",
+                    _ => "other",
+                };
+                eprintln!(
+                    "Post-failure exclusive read: {family} {:?}",
+                    error.raw_os_error()
+                );
+            }
+        }
+    }
 }
