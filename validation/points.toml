@@ -2456,6 +2456,7 @@ paths = [
   "crates/plurxd-http/src/http/shared_receiver_retirement.rs",
   "crates/plurxd-http/src/http/shared_receiver_orphans.rs",
   "crates/plurxd-http/src/http/shared_receiver_ingress.rs",
+  "crates/plurxd-http/src/http/shared_receiver_refusal.rs",
   "crates/plurxd-http/src/http/shared_receiver_assets.rs",
   "crates/plurxd-http/src/http/shared_source_assets.rs",
   "crates/plurxd-http/src/http/shared_receiver_fixture.rs",

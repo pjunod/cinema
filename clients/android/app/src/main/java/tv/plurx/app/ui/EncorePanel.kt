@@ -187,7 +187,7 @@ internal fun EncorePanel(
                     choices.forEachIndexed { index, choice ->
                         androidx.compose.runtime.key(tab, choice.key) {
                             EncoreRow(
-                                choice.label, choice.detail,
+                                choice.label, choice.detail, detailLines = if (choice.key.startsWith("version:")) Int.MAX_VALUE else 2,
                                 onClick = {
                                     menu.physicalInput()
                                     choice.activate()
@@ -264,6 +264,7 @@ internal fun EncoreRow(
     minHeight: androidx.compose.ui.unit.Dp = 52.dp,
     /** How far the row grows in focus; a row inside a card stays within it. */
     scale: Float = 1.03f,
+    detailLines: Int = 2,
     end: (@Composable (focused: Boolean) -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -280,7 +281,7 @@ internal fun EncoreRow(
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(label, color = encoreInk(focused, if (enabled) OnBg else Muted), fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, color = encoreQuietInk(focused), fontSize = 13.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            detail?.let { Text(it, color = encoreQuietInk(focused), fontSize = 13.sp, lineHeight = 17.sp, maxLines = detailLines, overflow = TextOverflow.Ellipsis) }
         }
         value?.let { Text(it, color = encoreInk(focused), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 220.dp)) }
         end?.invoke(focused)

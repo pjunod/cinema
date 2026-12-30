@@ -2582,17 +2582,17 @@ for the identified one-hour idle and sixty-second loaded receipt still owed.
 Since 2026-10-04 (#793) the observation feeds a clock guard. Settings →
 Cluster → Cluster settings → *Enforce clock guard* (the
 replicated setting `cluster.clock_guard_enforced`, default off) decides
-whether it refuses anything; each node re-reads the setting every 10
-seconds, and a node whose read fails keeps its current mode. **Off** (the
-default): every guarded decision is admitted and `/readyz` ignores the
-clock. **On**: session
+whether it refuses anything; each node re-reads it every 10 seconds and
+keeps its mode if the read fails. **Off**: every guarded decision is
+admitted and `/readyz` ignores the clock. **On**: session
 takeover, the expired-session scan and membership changes are refused while
 the clock roster is not fully observed or an offset is outside the 2,000 ms
 bound, and `/readyz` answers 503 `clock unbounded` after two consecutive
-violating rounds; startup is never refused. Fenced removal of the member that
-is down still works. Whether this switch stays awaits Paul's ruling; see the
-[enforcement plan](cluster/CLOCK-SKEW-ENFORCEMENT-IMPLEMENTATION.md)'s
-2026-10-04 note. These series say which mode a node is in and what it did:
+violating rounds. Fenced removal of the member that is down still works.
+Leave it on to add a voter: the joiner waits to be measured. That, and
+whether the switch stays (Paul's ruling), is in the
+[enforcement plan](cluster/CLOCK-SKEW-ENFORCEMENT-IMPLEMENTATION.md).
+These series say which mode a node is in and what it did:
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|

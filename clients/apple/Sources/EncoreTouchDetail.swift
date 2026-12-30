@@ -24,14 +24,21 @@ struct EncoreDetailAction: Identifiable {
 /// The room around the page that its artwork may fill.
 private struct DetailSafeAreaKey: EnvironmentKey { static let defaultValue = EdgeInsets() }
 
+private struct DetailHeightKey: EnvironmentKey { static let defaultValue: CGFloat = 1024 }
+
 extension EnvironmentValues {
+    var detailHeight: CGFloat {
+        get { self[DetailHeightKey.self] }
+        set { self[DetailHeightKey.self] = newValue }
+    }
+
     var detailSafeArea: EdgeInsets {
         get { self[DetailSafeAreaKey.self] }
         set { self[DetailSafeAreaKey.self] = newValue }
     }
 }
 
-struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
+struct EncoreTouchDetailPage<Primary: View, Notice: View, Ratings: View, Rows: View>: View {
     @Environment(\.shelfStyle) private var style
     @Environment(\.detailSafeArea) private var safeArea
     @Environment(\.detailViewportWidth) private var viewport
@@ -40,6 +47,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
     let logo: String?
     let metadata: String
     let pills: [String]
+    var sourceFormat: String? = nil
     /// The other server a shared title comes from, after the pills.
     var from: String?
     let synopsis: String?
@@ -47,9 +55,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
     let poster: String?
     /// A show or a season: its episodes are the page, so the head is short.
     let series: Bool
-    /// The left half of a tablet, with the episodes beside it: a phone's
-    /// arrangement at a tablet's size.
-    var column = false
+    var progress: EncoreViewing?
     let actions: [EncoreDetailAction]
     let selection: EncoreSelectionText?
     /// Why the title cannot play, above its actions.
@@ -59,6 +65,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
     /// Read before pressing Play: errors, a missing file, the cost of the
     /// chosen tracks.
     @ViewBuilder let notice: Notice
+    @ViewBuilder let ratings: Ratings
     @ViewBuilder let rows: Rows
 
     var body: some View {
@@ -71,7 +78,6 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
     /// has no room for artwork above it.
     private var titleTop: CGFloat {
         if height == .compact { return safeArea.top + 60 }
-        if column { return 312 }
         return max(series ? 176 : 214, safeArea.top + 64)
     }
 
@@ -79,7 +85,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 DetailTitle(title: title, logo: logo, size: TitleLogoSize.compact) {
-                    Text(title).font(column ? .largeTitle.bold() : .title.bold()).foregroundStyle(Palette.onBg)
+                    Text(title).font(.title.bold()).foregroundStyle(Palette.onBg)
                         .lineLimit(3).fixedSize(horizontal: false, vertical: true)
                 }
                 if !metadata.isEmpty {
@@ -121,7 +127,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
                                        .init(color: Palette.bg.opacity(0.62), location: 0.66), .init(color: Palette.bg, location: 1)],
                                startPoint: .top, endPoint: .bottom)
             }
-            .frame(height: column ? 400 : series ? 270 : 310)
+            .frame(height: series ? 270 : 310)
             .padding(.leading, -safeArea.leading).padding(.trailing, -safeArea.trailing)
             .padding(.top, -safeArea.top)
             .accessibilityHidden(true)
@@ -130,52 +136,76 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
 
     // MARK: iPad
 
-    private var showsPoster: Bool { !series && poster != nil && (viewport ?? 0) >= 900 }
+    @Environment(\.dynamicTypeSize) private var text
+    @Environment(\.detailHeight) private var viewportHeight
+    // Allow for the top inset and the title's bottom margin. The text can
+    // still extend this minimum with larger fonts or long translations.
+    private var heroMinimum: CGFloat {
+        min(series ? 344 : 420, max(180, viewportHeight * (series ? 0.40 : 0.49) - 92))
+    }
+    private var sideBySide: Bool { (viewport ?? 0) >= 820 && text <= .xxLarge }
 
     private var pad: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: 48) {
-                VStack(alignment: .leading, spacing: 0) {
-                    DetailTitle(title: title, logo: logo, size: CGSize(width: 420, height: 96)) {
-                        Text(title).font(.system(size: 54, weight: .bold)).foregroundStyle(Palette.onBg)
-                            .lineLimit(2).minimumScaleFactor(0.6)
-                    }
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) { facts }
-                        VStack(alignment: .leading, spacing: 8) { facts }
-                    }
-                    .padding(.top, 10)
-                    if series, let synopsis, !synopsis.isEmpty {
-                        EncoreSynopsis(text: synopsis, lines: 2, font: .callout).frame(maxWidth: 620, alignment: .leading).padding(.top, 10)
-                    }
-                    if let problem { EncoreProblemLine(problem: problem).padding(.top, 20) }
-                    buttons.padding(.top, 20)
-                    if let selection { EncoreSelectionLine(selection: selection, boxed: false).padding(.top, 12) }
-                    VStack(alignment: .leading, spacing: 8) { notice }.padding(.top, 8)
-                    if !series, let synopsis, !synopsis.isEmpty {
-                        EncoreSynopsis(text: synopsis, lines: 4, font: .callout).frame(maxWidth: 620, alignment: .leading).padding(.top, 10)
+            VStack(alignment: .leading, spacing: 12) {
+                DetailTitle(title: title, logo: logo, size: CGSize(width: 420, height: 96)) {
+                    Text(title).font(.system(size: 54, weight: .bold)).foregroundStyle(Palette.onBg)
+                        .lineLimit(2).minimumScaleFactor(0.6)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { facts }
+                    VStack(alignment: .leading, spacing: 8) { facts }
+                }
+                if series {
+                    ratings
+                    if let synopsis, !synopsis.isEmpty {
+                        EncoreSynopsis(text: synopsis, lines: 3, font: .callout)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                if showsPoster {
-                    AuthImage(path: poster, placeholderTitle: title, targetSize: CGSize(width: 200, height: 300))
-                        .frame(width: 200, height: 300).clipped()
-                        .background(Palette.surfaceHi)
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .shadow(color: .black.opacity(0.4), radius: 18, y: 8)
-                        .accessibilityHidden(true)
+                if let progress, let left = progress.remaining {
+                    HStack(spacing: 12) {
+                        EncoreProgressBar(fraction: progress.fraction).frame(maxWidth: 280)
+                        Text(left).font(.subheadline).foregroundStyle(Palette.onBg).fixedSize()
+                    }
+                    .padding(.top, 6)
                 }
             }
-            // Below Back, which stays at the page's top corner.
-            .padding(.top, series ? 60 : 64)
-            .padding(.bottom, series ? 28 : 36)
+            .frame(maxWidth: 560, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: heroMinimum, alignment: .bottomLeading)
+            .padding(.top, 60).padding(.bottom, 32)
             .pageMargin()
             .background(alignment: .top) {
                 EncoreTouchBackdrop(path: artwork ?? poster)
                     .padding(.top, -safeArea.top)
                     .padding(.leading, -safeArea.leading).padding(.trailing, -safeArea.trailing)
             }
-            if series { Palette.outline.frame(height: 1).pageMargin().padding(.bottom, 16) }
+            VStack(alignment: .leading, spacing: 10) {
+                if let problem { EncoreProblemLine(problem: problem) }
+                buttons
+                notice
+            }
+            .pageMargin()
+            .padding(.bottom, 18)
+            Palette.outline.frame(height: 1).pageMargin().padding(.bottom, 18)
+            if !series {
+                let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 48))
+                    : AnyLayout(VStackLayout(alignment: .leading, spacing: 24))
+                layout {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let synopsis, !synopsis.isEmpty {
+                            Text("About").font(.title2.bold()).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
+                            EncoreSynopsis(text: synopsis, lines: 4, font: .callout)
+                        }
+                        ratings
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if let selection {
+                        EncorePlaybackRows(selection: selection)
+                            .frame(width: sideBySide ? min(520, (viewport ?? 0) * 0.41) : nil)
+                    }
+                }
+                .pageMargin().padding(.bottom, 20)
+            }
             rows
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -188,7 +218,7 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
     }
 
     @ViewBuilder private var marks: some View {
-        if !pills.isEmpty { MarqueePillRow(pills: pills, touch: true) }
+        if !pills.isEmpty { MarqueePillRow(pills: pills, sourceFormat: sourceFormat, touch: true) }
         if let from { EncoreFrom(serverName: from) }
     }
 
@@ -196,12 +226,14 @@ struct EncoreTouchDetailPage<Primary: View, Notice: View, Rows: View>: View {
     private var buttons: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
-                primary.frame(minWidth: 280).fixedSize()
+                primary.fixedSize()
                 secondary
             }
             VStack(alignment: .leading, spacing: 12) {
                 primary.frame(maxWidth: 420)
-                HStack(spacing: 12) { secondary }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) { secondary }
+                }
             }
         }
     }
@@ -265,11 +297,71 @@ struct EncoreSelectionText {
     let text: String
     /// Nil when there is nothing to choose between.
     let open: (() -> Void)?
+    struct Option: Identifiable {
+        let id: String
+        let label: String
+        let value: String
+        let action: (() -> Void)?
+    }
+    var options: [Option] = []
+
+    func key(for option: Option) -> String {
+        // A single file's information sheet is separate from track selection.
+        let first = options.first { $0.action != nil && $0.id != "file-info" }
+        return option.id == first?.id ? "detail:selection" : "detail:selection:" + option.id
+    }
+
+    var remoteKeys: [String] {
+        guard !options.isEmpty else { return open == nil ? [] : ["detail:selection"] }
+        return options.filter { $0.action != nil }.map { key(for: $0) }
+    }
 
     /// `English 5.1 · Subtitles off · 4K`
     static func line(audio: String?, subtitles: String?, version: String?) -> String {
         let subtitles = subtitles.map { ["Off", "None"].contains($0) ? "Subtitles off" : "Subtitles " + $0 }
         return [audio, subtitles, version].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+private struct EncorePlaybackRows: View {
+    let selection: EncoreSelectionText
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Playback").font(.title2.bold()).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
+                .padding(.bottom, 6)
+            if selection.options.isEmpty {
+                EncoreSelectionLine(selection: selection, boxed: false)
+            } else {
+                ForEach(selection.options) { option in
+                    if let action = option.action {
+                        let key = selection.key(for: option)
+                        Button(action: action) { line(option, canOpen: true) }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier(key)
+                            .remoteControl(key, label: option.label, activate: action)
+                    } else { line(option, canOpen: false) }
+                    Palette.outline.frame(height: 1)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func line(_ option: EncoreSelectionText.Option, canOpen: Bool) -> some View {
+        HStack(spacing: 12) {
+            Text(option.label).font(.subheadline.weight(.semibold)).foregroundStyle(Palette.onBg).fixedSize()
+            Spacer(minLength: 0)
+            Text(option.value).font(.subheadline).foregroundStyle(Palette.muted)
+                .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+            if canOpen {
+                Image(systemName: "chevron.right").font(.footnote.weight(.bold)).foregroundStyle(Palette.muted).accessibilityHidden(true)
+            }
+        }
+        .padding(.vertical, 8)
+        .frame(minHeight: 52)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -332,13 +424,11 @@ struct EncoreSynopsis: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { whole = $0 }
                     .accessibilityHidden(true)
             }
-            .overlay(alignment: .bottomTrailing) {
-                if cut {
-                    Text("More").font(font.weight(.semibold)).foregroundStyle(Palette.onBg)
-                        .padding(.leading, 44)
-                        .background(LinearGradient(stops: [.init(color: Palette.bg.opacity(0), location: 0), .init(color: Palette.bg, location: 0.4)],
-                                                   startPoint: .leading, endPoint: .trailing))
-                        .accessibilityHidden(true)
+            .padding(.bottom, cut || expanded ? 40 : 0)
+            .overlay(alignment: .bottomLeading) {
+                if cut || expanded {
+                    Text(expanded ? "Less" : "More").font(font.weight(.semibold)).foregroundStyle(Palette.onBg)
+                        .frame(minHeight: 40).accessibilityHidden(true)
                 }
             }
             .contentShape(Rectangle())
@@ -350,7 +440,42 @@ struct EncoreSynopsis: View {
 
 // MARK: - Seasons and episodes
 
+/// Completion is history. A later, resumable position means the viewer
+/// started again. Keep the history for season counts and show only one state.
+struct EncoreViewing {
+    let watched: Bool
+    let position: Int
+    let duration: Int
+
+    init(_ item: Item, durationMs: Int? = nil) {
+        watched = item.watch?.watched == true
+        duration = [item.watch?.durationMs, durationMs, item.runtimeMs].compactMap { $0 }.first { $0 > 0 } ?? 0
+        position = AppModel.resumableStartMs(positionMs: item.watch?.positionMs ?? 0, durationMs: duration)
+    }
+
+    var fraction: Double { duration > position ? Double(position) / Double(duration) : 0 }
+    var remaining: String? {
+        guard position > 0, duration > position else { return nil }
+        let left = DetailView.tvTimeLeftLabel(positionMs: position, durationMs: duration)
+        return watched ? "Rewatching · " + left : left
+    }
+    var status: String? {
+        if position > 0 { return remaining ?? (watched ? "Rewatching" : "In progress") }
+        return watched ? "Watched" : nil
+    }
+}
+
 enum EncoreEpisodes {
+    /// Start at the play target, including during a rewatch. Earlier
+    /// episodes remain one tap away.
+    static func firstVisible(in episodes: [Item], target: Int?) -> Int {
+        let index = episodes.firstIndex { $0.id == target }
+            ?? episodes.firstIndex { EncoreViewing($0).position > 0 }
+            ?? episodes.firstIndex { $0.watch?.watched != true }
+            ?? 0
+        return index
+    }
+
     /// `4 · The Crossing`
     static func title(_ episode: Item) -> String {
         [episode.episodeNumber.map(String.init), episode.title].compactMap { $0 }.joined(separator: " · ")
@@ -420,6 +545,7 @@ struct EncoreSeasonBrowser: View {
     var heading: String?
     /// The episode the page is about: listed, with nowhere further to go.
     var current: Int?
+    var target: Int?
     var thumbnail: CGFloat = 128
 
     /// More than this and the chips become one that opens the list.
@@ -439,7 +565,7 @@ struct EncoreSeasonBrowser: View {
                 Text(heading).font(style.heading).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
                     .frame(minHeight: 44).pageMargin()
             } else if seasons.count > Self.chipLimit {
-                EncoreValueChip(name: "Season", value: season?.title ?? "Choose", action: openPicker)
+                EncoreValueChip(name: "", value: season?.title ?? "Choose season", action: openPicker)
                     .remoteControl("detail:season", label: "Choose a season", activate: openPicker)
                     .pageMargin()
             } else if seasons.count > 1 {
@@ -472,56 +598,41 @@ struct EncoreSeasonBrowser: View {
 
     // MARK: iPad
 
+    @Environment(\.dynamicTypeSize) private var size
     private var pad: some View {
-        let width = viewport ?? 1194
-        let side: CGFloat = width >= 1000 ? 240 : 200
-        let room = width - EncoreMetrics.widePageMargin * 2 - (seasons.count > 1 ? side + 32 : 0)
-        return HStack(alignment: .top, spacing: 32) {
-            if seasons.count > 1 {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Seasons").font(.title2.bold()).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
-                        .frame(minHeight: 36).padding(.bottom, 4)
-                    ForEach(seasons) { row($0) }
+        let width = (viewport ?? 1194) - EncoreMetrics.widePageMargin * 2
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                if seasons.count > 1 {
+                    EncoreValueChip(name: "", value: season?.title ?? "Choose season", action: openPicker)
+                        // Preserve the direct season shortcuts a companion
+                        // remote used on pages with up to six chips.
+                        .background {
+                            if seasons.count <= Self.chipLimit {
+                                ForEach(seasons) { season in
+                                    Color.clear.remoteControl("detail:season:\(season.id)", label: season.title,
+                                                              managesFocus: false) { pick(season.id) }
+                                }
+                            }
+                        }
+                        .accessibilityIdentifier("detail:season")
+                        .remoteControl("detail:season", label: "Choose a season", activate: openPicker)
+                } else {
+                    Text(season?.title ?? heading ?? "Episodes").font(.title2.bold()).foregroundStyle(Palette.onBg)
+                        .accessibilityAddTraits(.isHeader)
                 }
-                .frame(width: side)
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(season?.title ?? "Episodes").font(.title2.bold()).foregroundStyle(Palette.onBg).accessibilityAddTraits(.isHeader)
-                    if let watched = episodes.flatMap(EncoreEpisodes.watched) {
-                        Text(watched).font(.callout).foregroundStyle(Palette.muted)
-                    }
+                if let episodes, !episodes.isEmpty {
+                    Text(EncoreEpisodes.watched(episodes) ?? "\(episodes.count) episodes")
+                        .font(.callout).foregroundStyle(Palette.muted)
                 }
-                .frame(minHeight: 36).padding(.bottom, 8)
-                EncoreEpisodeList(episodes: episodes, failed: failed, badge: badge, columns: room >= 760 ? 2 : 1, thumbnail: 176, retry: retry)
-                    .id(selected)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minHeight: 44)
+            EncoreEpisodeList(episodes: episodes, failed: failed, badge: badge,
+                              columns: width >= 860 && size <= .xxLarge ? 2 : 1,
+                              thumbnail: 176, current: current, target: current ?? target, retry: retry)
+                .id(selected)
         }
         .pageMargin()
-    }
-
-    private func row(_ season: Item) -> some View {
-        let on = season.id == selected
-        return Button { pick(season.id) } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(season.title).font(.callout.weight(.semibold)).foregroundStyle(on ? Palette.tint : Palette.onBg).lineLimit(2)
-                    if let count = EncoreEpisodes.count(season) { Text(count).font(.footnote).foregroundStyle(Palette.muted) }
-                }
-                Spacer(minLength: 8)
-                if on { Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Palette.onBg).accessibilityHidden(true) }
-            }
-            .padding(.horizontal, 16).padding(.vertical, 8)
-            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .background { if on { RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surfaceHi) } }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
-        .accessibilityIdentifier("season:\(season.id)")
-        .remoteControl("detail:season:\(season.id)", label: season.title) { pick(season.id) }
     }
 }
 
@@ -533,18 +644,31 @@ private struct EncoreEpisodeList: View {
     let columns: Int
     let thumbnail: CGFloat
     var current: Int?
+    var target: Int?
     let retry: () -> Void
     @State private var unfolded = false
 
     var body: some View {
         if let episodes, !episodes.isEmpty {
-            // A tablet shows the whole season; a phone starts at the next one.
-            let folded = thumbnail < 150 ? EncoreEpisodes.folded(episodes) : 0
+            let folded = thumbnail < 150 ? EncoreEpisodes.folded(episodes)
+                : EncoreEpisodes.firstVisible(in: episodes, target: target)
             VStack(alignment: .leading, spacing: 12) {
                 if folded > 0 { foldLine(episodes.prefix(folded)) }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 20, alignment: .top), count: columns), alignment: .leading,
-                          spacing: columns > 1 || thumbnail > 150 ? 20 : 12) {
-                    ForEach(unfolded ? episodes : Array(episodes.dropFirst(folded))) { row($0) }
+                let visible = episodes.dropFirst(unfolded ? 0 : folded)
+                // Make the first row available to a companion remote even when
+                // the playback options put it just below the fold.
+                let lead = thumbnail > 150 ? columns : 0
+                if lead > 0 {
+                    HStack(alignment: .top, spacing: 20) {
+                        ForEach(visible.prefix(lead)) { row($0).frame(maxWidth: .infinity, alignment: .leading) }
+                        if visible.count < lead { Color.clear.frame(maxWidth: .infinity, maxHeight: 0) }
+                    }
+                }
+                if visible.count > lead {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 20, alignment: .top), count: columns), alignment: .leading,
+                              spacing: columns > 1 || thumbnail > 150 ? 20 : 12) {
+                        ForEach(visible.dropFirst(lead)) { row($0) }
+                    }
                 }
             }
         } else if failed {
@@ -560,8 +684,8 @@ private struct EncoreEpisodeList: View {
     private func foldLine(_ watched: ArraySlice<Item>) -> some View {
         Button { withAnimation(.easeOut(duration: 0.2)) { unfolded.toggle() } } label: {
             HStack(spacing: 10) {
-                Image(systemName: "checkmark").font(.footnote.weight(.bold)).foregroundStyle(Palette.muted)
-                Text(EncoreEpisodes.foldedLine(watched)).font(.subheadline.weight(.medium)).foregroundStyle(Palette.muted)
+                if thumbnail < 150 { Image(systemName: "checkmark").font(.footnote.weight(.bold)).foregroundStyle(Palette.muted) }
+                Text(thumbnail > 150 ? "Earlier episodes" : EncoreEpisodes.foldedLine(watched)).font(.subheadline.weight(.medium)).foregroundStyle(Palette.muted)
                 Spacer(minLength: 0)
                 Image(systemName: unfolded ? "chevron.up" : "chevron.down").font(.footnote.weight(.semibold)).foregroundStyle(Palette.muted)
             }
@@ -574,7 +698,7 @@ private struct EncoreEpisodeList: View {
 
     @ViewBuilder private func row(_ episode: Item) -> some View {
         if episode.id == current {
-            EncoreEpisodeRow(episode: episode, thumbnail: thumbnail, badge: badge(episode))
+            EncoreEpisodeRow(episode: episode, thumbnail: thumbnail, badge: badge(episode), target: episode.id == target)
                 .accessibilityIdentifier("episode-card:\(episode.id)")
         } else { link(episode) }
     }
@@ -582,7 +706,7 @@ private struct EncoreEpisodeList: View {
     private func link(_ episode: Item) -> some View {
         let open = { navigation.navigate(to: episode.route) }
         return NavigationLink(value: episode.route) {
-            EncoreEpisodeRow(episode: episode, thumbnail: thumbnail, badge: badge(episode))
+            EncoreEpisodeRow(episode: episode, thumbnail: thumbnail, badge: badge(episode), target: episode.id == target)
         }
         .buttonStyle(.plain)
         .titleQuickActions(episode)
@@ -596,12 +720,14 @@ private struct EncoreEpisodeRow: View {
     let episode: Item
     let thumbnail: CGFloat
     let badge: BingeBadge?
+    var target = false
 
     var body: some View {
         let height = (thumbnail * 9 / 16).rounded()
         let wide = thumbnail > 150
-        let watched = episode.watch?.watched == true
-        let line = EncoreEpisodes.line(episode)
+        let state = EncoreViewing(episode)
+        let watched = state.watched && state.position == 0
+        let line = state.remaining ?? (episode.runtimeMs.flatMap { $0 > 0 ? DetailView.tvRuntimeLabel($0) : nil } ?? "")
         // Large text takes the width under the picture instead of beside it.
         let layout = text.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(alignment: .top, spacing: wide ? 16 : 12))
@@ -610,13 +736,18 @@ private struct EncoreEpisodeRow: View {
                 .frame(width: thumbnail, height: height).clipped()
                 .opacity(episode.isOffloaded ? 0.5 : 1)
                 .background(Palette.surfaceHi)
-                .encoreProgressLine(episode)
+                .overlay(alignment: .bottom) { if state.fraction > 0 { EncoreProgressBar(fraction: state.fraction) } }
                 .clipShape(RoundedRectangle(cornerRadius: wide ? 12 : 8, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: wide ? 4 : 2) {
                 Text(EncoreEpisodes.title(episode)).font((wide ? Font.callout : .subheadline).weight(.semibold))
                     .foregroundStyle(Palette.onBg).lineLimit(text > .xLarge ? 2 : 1)
-                if watched || !line.isEmpty {
+                if wide {
+                    if let status = state.status ?? (target ? "Up next" : nil) {
+                        Text(status).font(.subheadline.weight(.medium)).foregroundStyle(target ? Palette.tint : Palette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if !line.isEmpty { Text(line).font(.footnote).foregroundStyle(Palette.muted) }
+                } else if watched || !line.isEmpty {
                     HStack(spacing: 6) {
                         if watched { Image(systemName: "checkmark").font(.caption2.weight(.bold)).accessibilityLabel("Watched") }
                         Text(watched ? ["Watched", line].filter { !$0.isEmpty }.joined(separator: " · ") : line).lineLimit(1)
@@ -624,7 +755,7 @@ private struct EncoreEpisodeRow: View {
                     .font(.footnote)
                     .foregroundStyle(EncoreTitleFacts.timeLeft(episode) == nil ? Palette.muted : Palette.onBg)
                 }
-                if let overview = episode.overview, !overview.isEmpty {
+                if !wide, let overview = episode.overview, !overview.isEmpty {
                     Text(overview).font(.footnote).foregroundStyle(Palette.muted).lineLimit(2)
                 }
                 if let badge { BingeEpisodeBadgeView(badge: badge).accessibilityIdentifier("binge-badge:\(episode.id)") }
@@ -633,6 +764,13 @@ private struct EncoreEpisodeRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(minHeight: height, alignment: .top)
+        .padding(wide ? 12 : 0)
+        .background {
+            if wide {
+                RoundedRectangle(cornerRadius: 14).fill(Palette.surface)
+                    .overlay { if target { RoundedRectangle(cornerRadius: 14).stroke(Palette.tint, lineWidth: 1) } }
+            }
+        }
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
@@ -671,7 +809,7 @@ struct EncoreEpisodeShelf: View {
                             Button(action: open) {
                                 VStack(alignment: .leading, spacing: 4) {
                                     EncoreTouchCard(path: episode.backdrop ?? episode.poster, title: EncoreEpisodes.title(episode),
-                                                    line: episode.watch?.watched == true ? "Watched" : EncoreEpisodes.line(episode, short: true),
+                                                    line: EncoreViewing(episode).status ?? EncoreEpisodes.line(episode, short: true),
                                                     size: CGSize(width: width, height: (width * 9 / 16).rounded()), radius: 12, item: episode)
                                     if let badge = badge(episode) { BingeEpisodeBadgeView(badge: badge) }
                                 }

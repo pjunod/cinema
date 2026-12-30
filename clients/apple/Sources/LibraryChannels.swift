@@ -911,6 +911,7 @@ struct LibraryChannelsView: View {
     @State private var creating = false
     @State private var creationSeed: LibraryChannelCreationSeed?
     @State private var personalPlayback: PlayContext?
+    @State private var seriesAfterPlayback: Int?
     @State private var returnChannel: LibraryChannel?
     @FocusState private var focusedProgrammeId: String?
     @State private var programmeDetails: LibraryChannelProgramme?
@@ -1043,6 +1044,13 @@ struct LibraryChannelsView: View {
             creating = true
         }
         .fullScreenCover(item: $personalPlayback, onDismiss: {
+            if let show = seriesAfterPlayback {
+                seriesAfterPlayback = nil
+                returnChannel = nil
+                returnsToFullscreen = false
+                channelNavigation.returnToSeries(show)
+                return
+            }
             if let channel = returnChannel {
                 returnChannel = nil
                 Task {
@@ -1063,7 +1071,7 @@ struct LibraryChannelsView: View {
                 durationMs: context.durationMs, title: context.title,
                 overview: context.overview, selection: .none,
                 returnToChannel: returnChannel == nil ? nil : { personalPlayback = nil },
-                onPlayNext: { personalPlayback = $0 }, onPlaybackStopped: { _ in }
+                onPlayNext: { personalPlayback = $0 }, onReturnToSeries: { seriesAfterPlayback = $0 }, onPlaybackStopped: { _ in }
             ).environmentObject(model)
         }
         .fullScreenCover(isPresented: $fullscreen) {

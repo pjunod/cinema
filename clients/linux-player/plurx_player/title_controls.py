@@ -373,6 +373,7 @@ class TitleControls:
             self.save(audio=track_ref(track))
         else:
             p.subtitle = selected
+            p.captions_settled.add(selected)  # mpv is showing the picked track already
             p.plan_subtitle()
             self.save(subtitle=-1 if selected == -1 else track_ref(track))
 

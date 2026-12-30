@@ -420,7 +420,7 @@ class EncoreSharedPlayerTest {
 
     @Test @Config(qualifiers = "w412dp-h892dp-port-mdpi") fun aPhoneHasTheSamePlayer() {
         open(touch = true)
-        for (text in listOf("Harbor Lights", "From Juniper", "Direct Stream", "Audio and subtitles", "Quality", "More")) assertTrue(text, rig.shows(text))
+        for (text in listOf("Harbor Lights", "From Juniper", "Direct Stream", "Subtitles", "Quality", "More")) assertTrue(text, rig.shows(text))
         assertFalse(rig.shows("Playback info"))
         // The last of the heading's pills: on their line, or the next one when that is full.
         val (method, from) = pill("Direct Stream") to pill("From Juniper")

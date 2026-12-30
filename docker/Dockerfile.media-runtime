@@ -310,6 +310,14 @@ RUN --mount=type=bind,source=tests/operations/test_linux_dolby_source.py,target=
     PLURX_TEST_MANAGED_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
     python3 -B /audit/tests/operations/test_linux_dolby_source.py LinuxDolbySourceCase.test_dovi_feature_flags_survive_managed_copy
 
+# Check the installed strict decoder on padded and malformed RPUs.
+RUN --mount=type=bind,source=tests/operations/test_dovi_rpu_padding.py,target=/audit/tests/operations/test_dovi_rpu_padding.py,ro \
+    --mount=type=bind,source=tests/operations/dovi_rpu_samples.py,target=/audit/tests/operations/dovi_rpu_samples.py,ro \
+    --mount=type=bind,source=tests/playback/dv-rpu-padding.json,target=/audit/tests/playback/dv-rpu-padding.json,ro \
+    --mount=type=bind,source=crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4,target=/audit/crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4,ro \
+    PLURX_TEST_MANAGED_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg \
+    python3 -B /audit/tests/operations/test_dovi_rpu_padding.py
+
 FROM runtime-assets AS runtime-assets-dolby-amd64
 USER root
 RUN rm -rf /usr/lib/jellyfin-ffmpeg/lib

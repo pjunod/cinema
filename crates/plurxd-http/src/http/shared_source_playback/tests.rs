@@ -1439,6 +1439,90 @@ async fn sharing_source_http_burned_text_h1_h2_and_confirmed_end() {
     }
     Box::pin(actual_source_resource_delivery(SourceFixtureMode::BurnText)).await;
 }
+/// A probe's children run in turn and together can outlive the five-second
+/// member observation the probe began with: a loaded node, or a title whose
+/// subtitles take seconds to extract. The burn must still start, on an
+/// observation made for the child being spawned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_burned_text_start_outlives_one_member_observation() {
+    Box::pin(burned_text_start_past_one_member_observation(false)).await;
+}
+/// The observation made for a late child is a real one: sharing turned off
+/// while the child waited still stops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_burned_text_start_past_one_observation_refuses_sharing_off() {
+    Box::pin(burned_text_start_past_one_member_observation(true)).await;
+}
+async fn burned_text_start_past_one_member_observation(sharing_off: bool) {
+    use std::time::Duration;
+    if !ffmpeg_can_burn_text().await {
+        eprintln!(
+            "skipping: `{}` cannot burn text",
+            crate::ffmpeg::ffmpeg_bin()
+        );
+        return;
+    }
+    let fixture = real_source_start_fixture_with(SourceFixtureMode::BurnText, None).await;
+    let hooks = std::sync::Arc::clone(&fixture.state.transcode);
+    let hooks = hooks.source_probe_hooks_for_test();
+    let mut pause = hooks.pause_before_spawn();
+    let state = (*fixture.state).clone();
+    let headers = fixture.headers.clone();
+    let reference = fixture.reference.clone();
+    let request = fixture.request.clone();
+    let starting = tokio::spawn(async move {
+        fixture_start(
+            axum::extract::State(state),
+            headers,
+            axum::extract::Path((
+                reference.item_id.as_str().to_owned(),
+                reference.file_id.as_str().to_owned(),
+            )),
+            axum::body::Body::from(request),
+        )
+        .await
+    });
+    // The reporter, the held read, the filter listing, the sidecar, and the
+    // encoder's version and dependencies come first; hold the font listing.
+    for _ in 0..6 {
+        let held = pause.reached().await;
+        let next = hooks.pause_before_spawn();
+        held.release();
+        pause = next;
+    }
+    let held = pause.reached().await;
+    // The probe's proof precedes this rendezvous. The Store judges its age by
+    // the wall clock, so only real time past the 5,000 ms limit expires it.
+    let expired_after_ms = crate::state::clock_ms() + 5_000;
+    while crate::state::clock_ms() <= expired_after_ms {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let earlier_child = hooks.spawned_pid();
+    assert!(earlier_child > 0, "the earlier probe children ran");
+    if sharing_off {
+        fixture
+            .state
+            .store
+            .put_setting(plurx_core::store::keys::SHARING_ENABLED, "false")
+            .await
+            .expect("sharing off while the child waits");
+    }
+    assert!(held.is_held(), "the child waited out the observation");
+    held.release();
+    let started = starting.await.expect("actual burned Start task");
+    if sharing_off {
+        assert!(started.is_err(), "a revoked start is refused");
+        assert_eq!(
+            hooks.spawned_pid(),
+            earlier_child,
+            "no child spawns once sharing is off"
+        );
+    } else {
+        let response = started.expect("each probe child spawns under a current member observation");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    fixture.shutdown().await;
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_burned_bitmap_h1_h2_and_confirmed_end() {
     Box::pin(actual_source_resource_delivery(
@@ -2233,8 +2317,8 @@ async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_th
         crate::sharing_client::SourceStatusReceipt::parse_for_test(&body, &session, &known);
     // No receiver reads the projection as a live response: its Status parse
     // refuses the shape, and that refusal ends the receiver's session rather
-    // than keeping it (`peer_failure` maps it to `Unresolved`, never to
-    // `PeerUnavailable`).
+    // than keeping it (`peer_failure` maps it to an affirmative refusal, never
+    // to `PeerUnavailable`).
     let Err(error) = parsed else {
         panic!("the receiver read the terminal projection as a live Status");
     };
@@ -2244,7 +2328,9 @@ async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_th
     );
     assert!(matches!(
         crate::http::shared_receiver_playback::peer_failure(error),
-        crate::http::shared_receiver_playback::ReceiverStartError::Unresolved
+        crate::http::shared_receiver_playback::ReceiverStartError::Refused(
+            crate::http::shared_receiver_refusal::ReceiverStartReason::SourceAnswerInvalid
+        )
     ));
     let _ = stop.send(());
     let _ = server.await;
@@ -6986,6 +7072,21 @@ fn every_typed_source_start_refusal_is_relayable() {
         super::SOURCE_START_REFUSAL_CODES.iter().copied().collect();
     assert_eq!(answered, listed);
     assert_eq!(listed.len(), super::SOURCE_START_REFUSAL_CODES.len());
+    // Every other answer is a code the receiver keeps as its reason, so none
+    // of this build's own refusals reaches it as "unrecognized".
+    for failure in every() {
+        let (ApiError::Typed { status, code, .. } | ApiError::TypedRetry { status, code, .. }) =
+            failure.response()
+        else {
+            panic!("an untyped Source refusal {failure:?}");
+        };
+        if status != StatusCode::UNPROCESSABLE_ENTITY {
+            assert!(
+                crate::sharing::start_decode::SOURCE_START_FAILURE_CODES.contains(&code),
+                "{code} is not in SOURCE_START_FAILURE_CODES"
+            );
+        }
+    }
 }
 
 /// A declaration the copy cannot carry answers its own typed 422, never the
