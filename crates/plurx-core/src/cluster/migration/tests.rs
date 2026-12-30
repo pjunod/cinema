@@ -2699,25 +2699,27 @@ fn join_snapshot_runs_outside_the_startup_deadline_on_an_image_sized_budget() {
 #[cfg(feature = "hiqlite-store")]
 #[test]
 fn readdress_flushes_the_copied_database_and_the_reset_state_machine() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("snapshot directory");
     let source = dir.path().join("source.db");
-    let db = Connection::open(&source).unwrap();
+    let db = Connection::open(&source).expect("open source database");
     db.execute_batch(
         "CREATE TABLE _metadata (id INTEGER PRIMARY KEY);
          INSERT INTO _metadata VALUES (1);
          CREATE TABLE records (id INTEGER PRIMARY KEY);
          INSERT INTO records VALUES (42);",
     )
-    .unwrap();
+    .expect("seed state machine and user data");
     drop(db);
 
     let incoming = dir.path().join("incoming");
     let state = incoming.join("state_machine/db/plurx.db");
     let telemetry = incoming.join("telemetry.db");
-    snapshot_hiqlite_state_machine(&source, &state).unwrap();
-    snapshot_sqlite_file(&source, &telemetry).unwrap();
+    snapshot_hiqlite_state_machine(&source, &state)
+        .expect("copy voter and reset replication metadata");
+    snapshot_sqlite_file(&source, &telemetry).expect("copy local telemetry");
     for (path, expected) in [(&state, 0), (&telemetry, 1), (&source, 1)] {
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("reopen closed database for verification");
         assert_eq!(
             restored_count(&db, "SELECT count(*) FROM _metadata"),
             expected
