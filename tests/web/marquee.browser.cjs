@@ -90,6 +90,76 @@ test("Marquee shell switches sidebar, icon rail and bottom bar at 1200 and 840 p
   }
  }finally{await browser.close();}
 });
+// Read the result of native focus scrolling. Locator actions that scroll the
+// target into view before checking it would repair the very failure under test.
+async function checkFocus(page,selector){
+ const state=await page.evaluate(async()=>{
+  await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  const el=document.activeElement,style=getComputedStyle(el),box=el.getBoundingClientRect();
+  const ring=Math.max(0,parseFloat(style.outlineWidth)+parseFloat(style.outlineOffset));
+  const clip=el.closest(".rowscroll,.settabs")?.getBoundingClientRect();
+  const top=document.querySelector(".mq-top"),bottom=document.querySelector(".mq-bottom");
+  const floor=getComputedStyle(top).position==="sticky"?top.getBoundingClientRect().bottom:0;
+  const ceiling=bottom.clientHeight?bottom.getBoundingClientRect().top:innerHeight;
+  const clear=box.left-ring>=Math.max(0,clip?.left??0)&&box.right+ring<=Math.min(innerWidth,clip?.right??innerWidth)
+   &&box.top-ring>=Math.max(floor,clip?.top??0)&&box.bottom+ring<=Math.min(ceiling,clip?.bottom??innerHeight);
+  const label=el.querySelector(".meta")?.getBoundingClientRect()||box;
+  const hit=[box.left+5,box.x+box.width/2,box.right-5].every(x=>
+   [box.y+box.height/2,label.y+label.height/2].every(y=>el.contains(document.elementFromPoint(x,y))));
+  return {name:el.getAttribute("aria-label")||el.innerText||el.tagName,box:box.toJSON(),ring,clear,hit,
+   outlined:el.matches(":focus-visible")&&style.outlineStyle!=="none"};
+ });
+ assert.ok(await page.locator(selector).evaluate(el=>el===document.activeElement),selector+" expected, focused "+state.name);
+ assert.ok(state.outlined&&state.clear&&state.hit,JSON.stringify(state));
+}
+test("Marquee Home keeps keyboard focus clear of both rail arrows",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{viewport:{width:1440,height:844},admin:true});
+  await page.goto("http://marquee.test/#/");
+  const rail='.mq-home [data-home-slot="recently_added"]',cards=page.locator(rail+" .poster");
+  const left=page.locator(rail+" .railarrow.l"),right=page.locator(rail+" .railarrow.r");
+  await right.waitFor();
+  const count=await cards.count();
+  assert.equal(count,12);
+  await cards.first().focus();
+  for(let i=1;i<count;i++){
+   await page.keyboard.press("Tab");
+   await checkFocus(page,rail+" .poster:nth-child("+(i+1)+")");
+  }
+  await left.waitFor();
+  for(let i=count-2;i>=0;i--){
+   await page.keyboard.press("Shift+Tab");
+   await checkFocus(page,rail+" .poster:nth-child("+(i+1)+")");
+  }
+  // The arrow is still a keyboard stop and the opposite end is clickable.
+  await right.focus();
+  await checkFocus(page,rail+" .railarrow.r");
+  await page.keyboard.press("Enter");
+  await left.click();
+  await left.waitFor({state:"hidden"});
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("Marquee Cluster keeps keyboard focus between compact navigation bars",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{viewport:{width:390,height:844},touch:true,admin:true});
+  await page.goto("http://marquee.test/#/settings/cluster");
+  await page.waitForSelector("#cluster-nodes .clnodetable");
+  await page.locator(".settab").first().focus();
+  for(const [key,end] of [["Tab","#cllogbox"],["Shift+Tab",".settab:first-of-type"]]){
+   let reached=false;
+   for(let i=0;i<80&&!reached;i++){
+    await page.keyboard.press(key);
+    await checkFocus(page,"#main :focus");
+    reached=await page.evaluate(selector=>document.activeElement.matches(selector),end);
+   }
+   assert.ok(reached,key+" reached "+end);
+  }
+  assertClean(errors);
+ }finally{await browser.close();}
+});
 test("library, item and Cluster settings render in dark and light at desktop and phone widths",async()=>{
  const browser=await chromium.launch({headless:true});
  try{

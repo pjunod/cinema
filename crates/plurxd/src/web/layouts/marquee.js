@@ -336,12 +336,23 @@ function marqueeOnChange(event){
   const target=/** @type {HTMLElement|null} */(event.target instanceof HTMLElement?event.target:null);
   if(layoutId()==="marquee"&&target&&target.closest(".mq-detail .preplay"))marqueeRefreshSelection();
 }
+// Native Tab scrolling may leave part of the control beyond a strip's edge.
+// Honour the strip and document scroll padding without changing the tab order.
+function marqueeRevealFocus(event){
+  const target=event.target;
+  if(!(target instanceof HTMLElement)||!target.matches(":focus-visible"))return;
+  if(target.closest(".mq-home .rowscroll,.settabs")||
+     (target.closest("#main .clusterwrap")&&window.matchMedia("(max-width:839px)").matches)){
+    target.scrollIntoView({block:"nearest",inline:"nearest"});
+  }
+}
 // Everything Marquee attaches outside its own chrome is attached on its first
 // paint and released by leave(), so another layout runs with none of it.
 function marqueeWire(){
   if(MARQUEE_WIRING)return;
   marqueeSheetKey(true);
   document.addEventListener("change",marqueeOnChange);
+  document.addEventListener("focusin",marqueeRevealFocus);
   // The title bar becomes visible when the player drops its idle class; that
   // is the moment the facts must be current. The observer reads, never writes,
   // the player's own elements.
@@ -365,6 +376,7 @@ function marqueeLeave(){
   if(MARQUEE_WIRING){
     marqueeSheetKey(false);
     document.removeEventListener("change",marqueeOnChange);
+    document.removeEventListener("focusin",marqueeRevealFocus);
     if(MARQUEE_WIRING.observer)MARQUEE_WIRING.observer.disconnect();
     MARQUEE_WIRING=null;
   }
