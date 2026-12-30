@@ -261,6 +261,9 @@ pub(crate) struct CopyRangeFiles {
     /// that a 12-second fixture cannot produce.
     pub(super) segments: Vec<StoredCopySegment>,
     row_inspections: Vec<StoredInspection>,
+    /// A row's keyframe lacks parameter sets the rows cannot name, so none
+    /// of the range's later checkpoints is offered to Analysis.
+    bare_keyframes: bool,
     inspection: Option<RangeInspection>,
     eof: bool,
     rendered: bool,
@@ -399,6 +402,7 @@ impl CopyRangeFiles {
             rows: Vec::new(),
             segments: Vec::new(),
             row_inspections: Vec::new(),
+            bare_keyframes: false,
             inspection: None,
             eof: false,
             rendered: false,
@@ -511,6 +515,9 @@ impl CopyRangeFiles {
             return None;
         };
         if *user_id != local.user_id() || playback_id != local.playback_id() {
+            return None;
+        }
+        if self.bare_keyframes {
             return None;
         }
         let checkpoint = self
@@ -633,6 +640,7 @@ impl CopyRangeFiles {
         output: ObservedCopySegment,
         retirement: &CancellationToken,
     ) -> Result<Arc<CopyRangeCheckpoint>, String> {
+        self.bare_keyframes |= output.bare_keyframes;
         let segment = output.segment;
         if segment.output_index as usize != self.segments.len()
             || !segment.seconds.is_finite()

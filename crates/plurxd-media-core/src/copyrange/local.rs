@@ -343,7 +343,8 @@ impl LocalCopyRange {
             video,
             matches!(file.video_codec.as_deref(), Some("hevc" | "h265")),
             Arc::clone(&memory),
-        )?;
+        )?
+        .for_local_viewer(start_seconds == 0.0);
         let args = recipe.args(&file, start_seconds)?;
         let files = UnstartedFiles(Some(
             CopyRangeFiles::create(

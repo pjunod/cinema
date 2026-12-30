@@ -274,4 +274,4 @@ pub(crate) async fn rehearse_start_window(
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "start_window_tests.rs"]
-mod engine_tests;
+pub(super) mod engine_tests;

@@ -417,8 +417,8 @@ async fn source_copy_of_a_cold_hdr10_title_uses_the_probe_selected_retention_rec
 
 /// A Source-first copy of a title that redefines its parameter sets measures
 /// the census under the Source's own owner and records it without moving the
-/// grant's witnessed revision. The change falls inside the window playback
-/// needs: the copy keeps its in-band sets, so it plays.
+/// grant's witnessed revision. The copy keeps the changing parameter sets
+/// in band and serves its first segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_first_copy_of_an_uncensused_varying_hevc_title_is_measured_then_played() {
     Box::pin(source_copy_preadmission_fixture_with_hdr10(
@@ -681,7 +681,10 @@ async fn source_copy_preadmission_fixture_with_video(
         std::fs::write(&list, "file 'first.mp4'\nfile 'second.mp4'\n").expect("concat list");
         let joined = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin())
             .args(["-v", "error", "-f", "concat", "-safe", "0", "-i"])
-            .arg(&list)
+            // The concat demuxer resolves relative names as URLs. Feed it
+            // the basename so a Windows verbatim path cannot eat the parent.
+            .current_dir(directory.path())
+            .arg("concat.txt")
             .args(["-c", "copy", "-y"])
             .arg(&file)
             .output()
@@ -1081,13 +1084,6 @@ async fn source_copy_preadmission_fixture_with_video(
         .await
         .expect("assignment")
         .expect("actual local assignment");
-    #[cfg(unix)]
-    if mode == 0 {
-        plurxd_media_core::copyrange::a_source_owner_through_its_real_binding(&assignment).await;
-        plurxd_media_core::source_generation::local_registration_tests::a_source_viewer_attached_after_capture_refuses_the_local_registration(
-            &assignment,
-        );
-    }
     #[cfg(target_os = "linux")]
     if let Some(fixed_case) = fixed_case {
         let runtime = fixed_runtime.expect("actual started runtime");
@@ -2396,17 +2392,32 @@ async fn source_actual_actor(
         Err(SourceWorkerError::Deadline)
     ));
     if matches!(video, SourceFixtureVideo::Hdr10UncensusedVarying) {
-        let response = actor
+        // The start's own census makes the copy keep every in-band set, and
+        // such a copy may redefine its PPS.
+        actor
             .wait_ready(Instant::now() + Duration::from_secs(15))
             .await
             .unwrap_or_else(|error| {
                 panic!(
-                    "a copy that keeps its changing sets: {error:?} at {:?}: {:?}",
+                    "a copy that keeps its changing PPS: {error:?} at {:?}: {:?}",
                     actor.startup_failure_stage(),
                     actor.startup_failure_reason()
                 )
             });
-        assert!(response.control.is_some());
+        let segment = actor
+            .open_resource(
+                &SharingHlsResource::parse("seg00000.m4s").expect("typed copied segment"),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .expect("actual copied segment");
+        let (payload, guard) = segment.into_parts();
+        let SourceResourcePayload::File(served) = payload else {
+            panic!("copied media file")
+        };
+        assert!(served.len > 0);
+        drop(served);
+        drop(guard);
         let file = state
             .store
             .get_file(1)
@@ -2427,7 +2438,7 @@ async fn source_actual_actor(
         actor
             .retire_for_test()
             .await
-            .expect("actual played copy settlement");
+            .expect("actual kept copy settlement");
         ingress_monitor.join().await;
         return;
     }

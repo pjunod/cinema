@@ -1,9 +1,0 @@
-# Nothing told the server a prepared switch had reached the screen, so the new
-# session's control was refused until the old one's ten-second drain ran out.
-[[fixes]]
-id = "web.prepared-switch-reports-switched"
-commits = ["99403b1d8d8b5ec66cdbe193d617b62bef35f594"]
-source = "crates/plurxd/src/web/player/prepared-replacement.js"
-source_anchor = "else finishPreparedPredecessor(predecessor,sent);"
-test = "tests/playback/prepared-control-ownership.test.js"
-test_anchor = "an accepted commit tells the predecessor once that the viewer switched"

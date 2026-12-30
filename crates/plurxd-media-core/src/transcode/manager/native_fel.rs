@@ -154,6 +154,7 @@ impl TranscodeManager {
             copyseg::Limits::default(),
             file,
             video,
+            true,
             None,
             None,
             None,

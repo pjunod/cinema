@@ -5755,6 +5755,47 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         ..reopen_request(file_id, "split-admission", "unused", "unused")
     };
 
+    // An independently prepared AAC track would lose either the lossless
+    // bed or the surround format negotiated for the current output.
+    let mut encode = req.clone();
+    encode.prepare_vod_copy_layout();
+    if let SessionKind::Copy { aac, .. } = &mut encode.kind {
+        *aac = true;
+    }
+    let delivery = |codec: &str, channels, layout: Option<&str>, bitrate_kbps| {
+        plurx_core::playback::audio::AudioDelivery {
+            action: plurx_core::playback::audio::AudioAction::Encode {
+                codec: codec.into(),
+                channels,
+                layout: layout.map(String::from),
+                bitrate_kbps,
+                sample_rate: 48000,
+            },
+            downmix: None,
+            reason: format!("negotiated muxed {codec}"),
+            source_index: None,
+        }
+    };
+    encode.audio_delivery = Some(delivery("aac", 6, Some("5.1"), 320));
+    assert!(crate::transcode::split_copy_eligible(&encode, &file));
+    for audio in [
+        delivery("flac", 8, Some("7.1"), 9216),
+        delivery("eac3", 6, Some("5.1"), 640),
+        delivery("ac3", 6, Some("5.1"), 640),
+    ] {
+        encode.audio_delivery = Some(audio);
+        assert!(
+            !crate::transcode::split_copy_eligible(&encode, &file),
+            "split AAC would replace {:?}",
+            encode.audio_delivery
+        );
+        assert!(manager
+            .prepare_vod_split_soundtracks(&encode, &file, None)
+            .await
+            .expect("keep the muxed encode")
+            .is_empty());
+    }
+
     let soundtracks = manager
         .prepare_vod_split_soundtracks(&req, &file, None)
         .await

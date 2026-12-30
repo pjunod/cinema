@@ -208,7 +208,7 @@ class LiveTvScreenWiringTest {
         // Key spellings and the handler both live in LiveTvKeyAdapter, which is
         // the only file `scripts/player-input-fence` lets hold them.
         // Tabletop draws the browser, not full screen, so it takes no full-screen presses.
-        assertTrue(screen.contains(".liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop)"))
+        assertTrue(screen.contains(".liveTvInputAdapter(enabled = fullscreen && state.playing && !isInPip && !tabletop, surface = surface)"))
         assertTrue(screen.contains("applyOutcome(LiveTvInputPolicy.route(surface, inputState(), input))"))
         val adapter = java.io.File(
             "src/main/java/tv/plurx/app/livetv/LiveTvKeyAdapter.kt",

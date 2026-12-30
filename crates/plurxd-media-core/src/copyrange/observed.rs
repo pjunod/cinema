@@ -125,6 +125,10 @@ pub(crate) fn cuts(events: &[CopyMuxEvent]) -> bool {
 pub(crate) struct ObservedCopySegment {
     pub(crate) segment: VerifiedCopySegment,
     pub(crate) row_inspections: Vec<CopyRowInspection>,
+    /// The copy has met a keyframe that lacks parameter sets in force
+    /// ([`ObservedCopyMux::for_local_viewer`]). Its rows do not say so, and
+    /// an index needs to, so none may be built from them.
+    pub(crate) bare_keyframes: bool,
 }
 pub(crate) enum CopyMuxEvent {
     Init {
@@ -173,6 +177,12 @@ pub(crate) struct ObservedCopyMux {
     row_inspections: BTreeMap<u64, CopyRowInspection>,
     tracks: TrackDurations,
     retain_parameter_sets: bool,
+    /// The film's census says it redefines a parameter set.
+    film_varies: bool,
+    /// Set for a local viewer's own copy: whether it begins with the film
+    /// ([`Self::for_local_viewer`]).
+    local_from_film_start: Option<bool>,
+    bare_keyframes: bool,
     inspect_hevc: bool,
     first_pair: bool,
     media_eof: bool,
@@ -246,6 +256,9 @@ impl ObservedCopyMux {
             row_inspections: BTreeMap::new(),
             tracks,
             retain_parameter_sets: video.retains_hevc_parameter_sets(),
+            film_varies: video.hevc_parameter_sets_vary(),
+            local_from_film_start: None,
+            bare_keyframes: false,
             inspect_hevc,
             first_pair: true,
             media_eof: false,
@@ -276,6 +289,15 @@ impl ObservedCopyMux {
         generation: Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>,
     ) -> Self {
         self.hdr10plus = Some(generation);
+        self
+    }
+    /// This copy is one local viewer's own. A keyframe that lacks the
+    /// parameter sets in force gets them written in, and where they are not
+    /// known it is served as it was read, as a rolling copy of the same film
+    /// does. Every other copy refuses such a keyframe: its ranges begin
+    /// anywhere, and what is written depends on where the copy began.
+    pub(crate) fn for_local_viewer(mut self, from_film_start: bool) -> Self {
+        self.local_from_film_start = Some(from_film_start);
         self
     }
     /// The copy's charge, which its drive loop resizes to [`Self::need_for`].
@@ -742,18 +764,25 @@ impl ObservedCopyMux {
         let av = Arc::new(normalizers.av_init().clone());
         let scale = canonical.video().ok_or("copy_video_missing")?.timescale;
         let policy = copy_cut_policy(scale);
-        self.kernel = Some(
-            VerifiedCopyKernel::new(
-                (*canonical).clone(),
-                (*av).clone(),
-                policy,
-                self.tracks,
-                self.retain_parameter_sets,
-                self.ceiling,
-                self.ceiling,
-            )
-            .map_err(|error| format!("copy_kernel_init:{error:?}"))?,
-        );
+        let mut kernel = VerifiedCopyKernel::new(
+            (*canonical).clone(),
+            (*av).clone(),
+            policy,
+            self.tracks,
+            self.retain_parameter_sets,
+            self.ceiling,
+            self.ceiling,
+        )
+        .map_err(|error| format!("copy_kernel_init:{error:?}"))?;
+        if let Some(from_film_start) = self
+            .local_from_film_start
+            .filter(|_| self.inspect_hevc && self.retain_parameter_sets)
+        {
+            kernel = kernel
+                .writing_entry_sets(from_film_start, self.film_varies)
+                .map_err(av_observation_error)?;
+        }
+        self.kernel = Some(kernel);
         let raw_canonical = Arc::new(normalizers.raw_canonical_init().clone());
         self.normalizers = Some(normalizers);
         events.push(CopyMuxEvent::Init {
@@ -844,11 +873,14 @@ impl ObservedCopyMux {
                 && !fmp4::hevc_entries_carry_pps(normalizers.av_init(), &av)
                     .map_err(av_observation_error)?
             {
-                tracing::warn!(
-                    target: "plurxd::transcode",
-                    "Source copy keeps changing parameter sets but serves a keyframe without its PPS"
-                );
-                return Err(refusal_code(self.faults.fault().is_none()));
+                if self.local_from_film_start.is_none() {
+                    tracing::warn!(
+                        target: "plurxd::transcode",
+                        "Source copy keeps changing parameter sets but serves a keyframe without its PPS"
+                    );
+                    return Err(refusal_code(self.faults.fault().is_none()));
+                }
+                self.bare_keyframes = true;
             }
             let av_video = normalizers.av_init().video().ok_or("copy_video_missing")?;
             let av_picture = av.track(av_video.id).ok_or("copy_video_missing")?;
@@ -870,17 +902,17 @@ impl ObservedCopyMux {
                         .cmp(&(u128::from(*b) * u128::from(*a_scale)))
                 })
                 .ok_or("copy_video_missing")?;
-            let segments = self
-                .kernel
-                .as_mut()
-                .ok_or("copy_kernel_missing")?
-                .push(&canonical, clock, av, None)
-                .map_err(|error| match error {
-                    plurx_core::segplan::verified_copy::VerifiedCopyError::TargetExceeded => {
-                        "copy_target_exceeded".to_owned()
-                    }
-                    other => format!("copy_fragment_verification:{other:?}"),
-                })?;
+            let kernel = self.kernel.as_mut().ok_or("copy_kernel_missing")?;
+            let segments =
+                kernel
+                    .push(&canonical, clock, av, None)
+                    .map_err(|error| match error {
+                        plurx_core::segplan::verified_copy::VerifiedCopyError::TargetExceeded => {
+                            "copy_target_exceeded".to_owned()
+                        }
+                        other => format!("copy_fragment_verification:{other:?}"),
+                    })?;
+            self.bare_keyframes |= kernel.wrote_entry_sets();
             if let Some(inspection) = inspection {
                 if self
                     .row_inspections
@@ -929,6 +961,7 @@ impl ObservedCopyMux {
             events.push(CopyMuxEvent::Segment(ObservedCopySegment {
                 segment,
                 row_inspections: inspections,
+                bare_keyframes: self.bare_keyframes,
             }));
         }
         Ok(())

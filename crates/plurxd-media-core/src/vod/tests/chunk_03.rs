@@ -5711,7 +5711,7 @@ fn copy_plan_test_recipe() -> Recipe {
 
 /// Keep the audio tail plannable when the copy recipe maps real audio.
 #[test]
-fn the_plan_derives_video_from_the_index_and_audio_from_the_container() {
+fn the_plan_pairs_indexed_video_with_the_measured_audio_end() {
     let index = synthetic_index(24);
     let mut recipe = copy_plan_test_recipe();
     recipe
@@ -5731,7 +5731,7 @@ fn the_plan_derives_video_from_the_index_and_audio_from_the_container() {
     assert_eq!(
         tracks.audio_ms,
         video_ms + 3_000,
-        "audio from the container"
+        "selected audio end"
     );
     let plan = plurx_core::segplan::plan_copy(&index, &shipped_policy(16_000), &tracks);
     let last = plan.entries.last().expect("a planned entry");

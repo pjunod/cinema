@@ -36,20 +36,17 @@ final class DiagnosticRequestTests: XCTestCase {
         Session.shared.setCredentials(origin: saved.origin, token: saved.token)
     }
     private func refuse(_ status: Int, _ body: String) { RefusingHTTP.answer = { _ in (status, Data(body.utf8)) } }
-    /// This class's recorded requests, each accepted by the validator every
-    /// client shares. The recorder is the whole app's: a screen an earlier test
-    /// left behind can add its own request under this sign-in, so only the two
-    /// routes sent here are read. One filed under a wrong route is still missed
-    /// by the counts below.
+    /// The app can finish a background catalogue read while the stub is active.
+    /// Validate every request. Exclude only successful browse reads from the stub assertions.
     private func requests() throws -> [[String: DiagnosticFact]] {
-        let sent: [DiagnosticFact?] = [.text("playback"), .text("live_tv")]
-        return try DiagnosticRecorder.shared.freeze().events.filter {
-            $0.domain == "network" && $0.kind == "request" && sent.contains($0.facts["route"])
-        }.map { event in
+        let recorded = try DiagnosticRecorder.shared.freeze().events.filter { $0.domain == "network" && $0.kind == "request" }.map { event in
             let data = try JSONEncoder().encode(event)
             XCTAssertNoThrow(try DiagnosticWire.event(data))
             XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("CANARY"))
             return event.facts
+        }
+        return recorded.filter { facts in
+            !(facts["route"] == .text("browse") && facts["method"] == .text("GET") && facts["status"] == .number(200))
         }
     }
     private func expect(_ facts: [String: DiagnosticFact]?, _ route: String, _ method: String, _ status: UInt64, _ code: String?,
@@ -71,8 +68,9 @@ final class DiagnosticRequestTests: XCTestCase {
 
     func testRefusedLiveTvStartNamesItsRouteAndTypedCode() async throws {
         let api = LiveTvAPI(origin: "https://media.test", token: Session.shared.credentials.token, session: URLSession(configuration: configuration))
-        // Another screen's request, as a busy simulator once recorded here.
-        DiagnosticRecorder.shared.record("network", "request", ["route": .text("auth"), "method": .text("GET"), "status": .number(200)])
+        // A successful browse request can precede the refusal in the same sign-in.
+        DiagnosticRequest(URLRequest(url: URL(string: "https://media.test/api/v1/items/7")!),
+                          generation: Session.shared.playbackAuthorization.generation).answered(200, body: nil)
         refuse(503, #"{"code":"drm_unsupported","message":"CANARY_CHANNEL is encrypted"}"#)
         do { _ = try await api.start("7.1", requestId: nil); XCTFail("the start was refused") }
         catch { XCTAssertEqual((error as? LiveTvFailure)?.code, "drm_unsupported") }

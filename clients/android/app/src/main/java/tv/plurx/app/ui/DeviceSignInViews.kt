@@ -55,13 +55,13 @@ internal fun DeviceSignInPanel(state: DeviceSignInState) {
         when (state) {
             is DeviceSignInState.Waiting -> {
                 state.qr?.let { payload ->
-                    val qr = remember(payload) { qrBitmap(payload, 512).asImageBitmap() }
+                    val qr = remember(payload) { qrBitmap(payload).asImageBitmap() }
                     Image(
                         qr,
                         contentDescription = "Sign-in QR code",
                         // The number below needs the room on a television.
                         modifier = Modifier.size(if (television && state.match == null) 240.dp else 200.dp),
-                        filterQuality = FilterQuality.None,
+                        filterQuality = FilterQuality.High,
                     )
                 }
                 Text(

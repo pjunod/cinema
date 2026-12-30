@@ -299,6 +299,17 @@ async fn reconcile_producer(
     operation_id: &str,
     user_id: i64,
 ) -> Result<(), StoreError> {
+    // Only a node that may run the preparation takes the work; a learner
+    // never does (owner, 2026-12-19). Viewer demand reaches this path
+    // without the library sweep's execution check.
+    if !state
+        .worker
+        .authority
+        .may_execute_job(JobKind::SubtitleTranslationPrepare)
+        .await
+    {
+        return Ok(());
+    }
     let Some(op) = read(
         state.worker.store.as_ref(),
         TranslationQuery::Operation {
@@ -330,11 +341,20 @@ async fn reconcile_producer(
         return Ok(());
     };
     if target != state.worker.node_id {
-        let Ok(outcome) = state.owners.owner(target).await else {
+        // A learner never keeps AI subtitle work (owner, 2026-12-19), even
+        // one whose older binary still claims it, so its fresh observation
+        // does not count: the fenced retarget below moves the work to this
+        // voter. A failed roster read defers, like a failed peer read.
+        let Ok(learner) = state.owners.learner(target).await else {
             return Ok(());
         };
-        if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
-            return Ok(());
+        if !learner {
+            let Ok(outcome) = state.owners.owner(target).await else {
+                return Ok(());
+            };
+            if !incumbent_unavailable(outcome, crate::clock::clock_ms()) {
+                return Ok(());
+            }
         }
     } else if op["preparation_state"] == "queued"
         || op["preparation_state"] == "running"
@@ -942,7 +962,12 @@ pub(super) async fn execute(
             operation_epoch,
             ..
         } => {
-            let resolved_language = if spoken_language == "auto" {
+            worker
+                .models
+                .translation
+                .heads
+                .set(operation_id, Vec::new());
+            let spoken = if spoken_language == "auto" {
                 let spec = profile::model_spec_for(selected)?;
                 let playhead_ms = read(
                     worker.store.as_ref(),
@@ -964,6 +989,7 @@ pub(super) async fn execute(
                         admission,
                         use_vad: profile::uses_vad(selected),
                         playhead_ms,
+                        task: selected.task,
                     },
                     &spec,
                     fence,
@@ -998,6 +1024,8 @@ pub(super) async fn execute(
                 PrepareProof::Unconfirmed { key, kind, .. } => (key.clone(), *kind, None),
                 PrepareProof::Discarded => return Ok(false),
             };
+            let (resolved_language, head) =
+                spoken.map(|spoken| (spoken.language, spoken.head)).unzip();
             let bound = fence
                 .bind_translation_source(
                     source.clone(),
@@ -1010,6 +1038,11 @@ pub(super) async fn execute(
                 )
                 .await?;
             if bound {
+                worker
+                    .models
+                    .translation
+                    .heads
+                    .set(operation_id, head.unwrap_or_default());
                 match proof {
                     PrepareProof::Promoted { key } => worker.models.translation.adopt(&held, &key),
                     PrepareProof::Local => {
@@ -1849,6 +1882,11 @@ async fn run_admitted(
                 let now = crate::clock::clock_ms();
                 if matches!(source, JobPayload::SubtitleTranslationPrepare { .. }) {
                     ttfc.prepared(operation_id, epoch, now);
+                    if state.worker.models.translation.heads.contains(operation_id) {
+                        if let Some(report) = ttfc.provisional(operation_id, epoch, now) {
+                            super::ttfc::log(&report, state.worker.node_id);
+                        }
+                    }
                 } else if let Some(report) = ttfc.published(
                     super::ttfc::Kind::Audio,
                     operation_id,

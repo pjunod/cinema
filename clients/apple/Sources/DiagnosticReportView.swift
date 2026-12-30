@@ -1,5 +1,4 @@
 import SwiftUI
-import CoreImage.CIFilterBuiltins
 
 @MainActor
 final class DiagnosticReportModel: ObservableObject {
@@ -559,13 +558,9 @@ struct DiagnosticReportView: View {
 
 private struct DiagnosticLocalExportView: View {
     let url: URL
-    private var qr: UIImage? {
-        let filter = CIFilter.qrCodeGenerator(); filter.message = Data(url.absoluteString.utf8)
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)), let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
-        return UIImage(cgImage: image)
-    }
+    private var qr: UIImage? { QRCodeImage.make(url.absoluteString) }
     var body: some View {
-        if let qr { Image(uiImage: qr).interpolation(.none).resizable().scaledToFit().frame(width: 256, height: 256).accessibilityLabel("Scan to save this TV's diagnostic ZIP") }
+        if let qr { Image(uiImage: qr).interpolation(.high).resizable().scaledToFit().frame(width: 280, height: 280).accessibilityLabel("Scan to save this TV's diagnostic ZIP") }
         Text(url.absoluteString).font(.caption).lineLimit(2).accessibilityIdentifier("diagnostics-export-url")
         Text("Your phone must be on the same local network. Save the ZIP, then attach it to an issue.").font(.caption).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
     }
@@ -576,13 +571,11 @@ struct DiagnosticHandoffView: View {
     @ObservedObject var reports = DiagnosticReportModel.shared
     private var qr: UIImage? {
         guard let text = draft.handoff?.url, text.utf8.count <= 1024 else { return nil }
-        let filter = CIFilter.qrCodeGenerator(); filter.message = Data(text.utf8)
-        guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)), let image = CIContext().createCGImage(output, from: output.extent) else { return nil }
-        return UIImage(cgImage: image)
+        return QRCodeImage.make(text)
     }
     var body: some View {
         if let offer = draft.handoff {
-            if let qr { Image(uiImage: qr).interpolation(.none).resizable().scaledToFit().frame(width: 256, height: 256).accessibilityLabel("Scan to claim this report on your phone") }
+            if let qr { Image(uiImage: qr).interpolation(.high).resizable().scaledToFit().frame(width: 280, height: 280).accessibilityLabel("Scan to claim this report on your phone") }
             Text("Open \(draft.origin ?? "support") on your phone. Manual code: \(offer.manual_code)").font(.headline)
             Text("Claim expires in ten minutes. Keep this screen open and compare the phrase on both devices.")
             Text("Handoff: " + reports.handoffState)

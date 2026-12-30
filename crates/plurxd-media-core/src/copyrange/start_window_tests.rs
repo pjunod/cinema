@@ -7,6 +7,7 @@
 use super::*;
 use crate::copyrange::run_source_census;
 use plurx_core::domain::AudioStream;
+use plurx_core::fmp4::InBandParameterSets;
 use plurx_core::transcode::CopyVideoOptions;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -214,10 +215,25 @@ async fn publish(
     start_seconds: f64,
     hdr10plus: Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>,
 ) -> Result<Vec<u8>, String> {
+    let (served, _) = copied(file, video, start_seconds, |mux| {
+        mux.with_hdr10plus(hdr10plus)
+    })
+    .await?;
+    Ok([served.init, served.segments.concat()].concat())
+}
+
+/// What the copy `owner` makes of the mux serves, and for each segment
+/// whether its rows were kept from Analysis.
+async fn copied(
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    start_seconds: f64,
+    owner: impl FnOnce(ObservedCopyMux) -> ObservedCopyMux,
+) -> Result<(Served, Vec<bool>), String> {
     let cache = crate::test_tempdir().expect("runtime cache");
     let recipe = recipe(video);
     let head = head(file, &recipe, cache.path(), &CancellationToken::new()).await?;
-    let mut mux = ObservedCopyMux::new(
+    let mut mux = owner(ObservedCopyMux::new(
         head.contract,
         head.census.first_dts,
         0,
@@ -225,8 +241,7 @@ async fn publish(
         video,
         plurx_core::transcode::copy_inspects_hevc(file),
         head.memory,
-    )?
-    .with_hdr10plus(hdr10plus);
+    )?);
     let mut running = spawn_source_generation(
         head.input,
         &file.path,
@@ -236,14 +251,21 @@ async fn publish(
         Arc::new(ProducerSlot::new()),
     )
     .await?;
-    let copied = tokio::time::timeout(Duration::from_secs(180), async {
-        let mut published = Vec::new();
+    let served = tokio::time::timeout(Duration::from_secs(180), async {
+        let mut served = Served {
+            init: Vec::new(),
+            segments: Vec::new(),
+        };
+        let mut kept = Vec::new();
         let mut take = |events: Vec<CopyMuxEvent>| {
             for event in events {
                 match event {
-                    CopyMuxEvent::Init { av, .. } => published.extend(&av.bytes),
+                    CopyMuxEvent::Init { av, .. } => served.init.extend(&av.bytes),
                     CopyMuxEvent::Origin { .. } => {}
-                    CopyMuxEvent::Segment(output) => published.extend(output.segment.media.bytes),
+                    CopyMuxEvent::Segment(output) => {
+                        kept.push(output.bare_keyframes);
+                        served.segments.push(output.segment.media.bytes);
+                    }
                 }
             }
         };
@@ -260,13 +282,13 @@ async fn publish(
             }
         }
         take(mux.finish()?.0);
-        Ok::<_, String>(published)
+        Ok::<_, String>((served, kept))
     })
     .await
     .map_err(|_| "the copy did not finish".to_owned())
-    .and_then(|copied| copied);
-    running.settle(copied.is_ok()).await?;
-    copied
+    .and_then(|served| served);
+    running.settle(served.is_ok()).await?;
+    served
 }
 
 /// Countdown (shared-library file 1421, 2026-11-28): an SDR H.264 title is the one that
@@ -669,6 +691,448 @@ async fn a_kept_redefinition_is_refused_where_a_keyframe_is_served_without_its_p
             .expect_err("a keyframe without its PPS refuses the copy");
         assert_eq!(refused, "hevc_configuration_unsupported", "from {start} s");
     }
+}
+
+fn ffmpeg_output<A: AsRef<std::ffi::OsStr>>(args: impl IntoIterator<Item = A>) -> Vec<u8> {
+    plurx_core::testfixtures::run(
+        std::process::Command::new(plurx_core::testfixtures::ffmpeg()).args(args),
+    )
+}
+
+/// One hash for each picture of `path`, in presentation order.
+fn pictures(path: &Path) -> Vec<String> {
+    let path = path.to_str().expect("a UTF-8 path");
+    let listed = ffmpeg_output([
+        "-nostdin", "-v", "error", "-i", path, "-map", "0:v:0", "-f", "framemd5", "-",
+    ]);
+    String::from_utf8(listed)
+        .expect("framemd5 is text")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.rsplit(',').next().expect("a hash").trim().to_owned())
+        .collect()
+}
+
+/// The production pipe a copy of `file` from `start` reads.
+fn copy_pipe(file: &MediaFile, video: CopyVideoOptions, start: f64) -> Vec<u8> {
+    ffmpeg_output(plurx_core::transcode::copy_pipe_args_with_dolby_vision(
+        file,
+        start,
+        None,
+        true,
+        plurx_core::transcode::Pacing::unpaced(),
+        video,
+    ))
+}
+
+/// What a copy served: its init and its segments, in order.
+struct Served {
+    init: Vec<u8>,
+    segments: Vec<Vec<u8>>,
+}
+
+impl Served {
+    /// The pictures of these segments, decoded together from the init.
+    fn pictures(&self, segments: impl IntoIterator<Item = usize>) -> Vec<String> {
+        let dir = crate::test_tempdir().expect("decode directory");
+        let path = dir.path().join("served.mp4");
+        let mut bytes = self.init.clone();
+        for at in segments {
+            bytes.extend_from_slice(&self.segments[at]);
+        }
+        std::fs::write(&path, bytes).expect("served bytes");
+        pictures(&path)
+    }
+
+    /// What the served samples say about their parameter sets, repeats merged.
+    fn in_band(&self) -> Vec<InBandParameterSets> {
+        use plurx_core::fmp4::{FragmentReader, Unit};
+        let mut reader = FragmentReader::new();
+        reader.push(&self.init);
+        self.segments.iter().for_each(|bytes| reader.push(bytes));
+        let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+            panic!("the init comes first");
+        };
+        let mut found = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("served units") {
+            if let Unit::Fragment(fragment) = unit {
+                found.push(
+                    plurx_core::fmp4::sampled_parameter_sets(&init, &fragment)
+                        .expect("readable samples")
+                        .against_entry,
+                );
+            }
+        }
+        found.dedup();
+        found
+    }
+
+    /// The video samples of one segment, as served.
+    fn video_samples(&self, segment: usize) -> Vec<Vec<u8>> {
+        use plurx_core::fmp4::{FragmentReader, Unit};
+        let mut reader = FragmentReader::new();
+        reader.push(&self.init);
+        reader.push(&self.segments[segment]);
+        let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+            panic!("the init comes first");
+        };
+        let video = init.video().expect("video");
+        assert_eq!(video.nal_length_size, 4);
+        let mut samples = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("served units") {
+            if let Unit::Fragment(fragment) = unit {
+                samples.extend(
+                    fragment
+                        .samples_with_bytes(video.id)
+                        .into_iter()
+                        .map(|(_, sample)| sample.expect("a whole sample").to_vec()),
+                );
+            }
+        }
+        samples
+    }
+
+    /// The pictures of segment `to`, decoded after segment `from` by a decoder
+    /// that is not given the init again: a seek back in a playing title. Raw
+    /// units, because an MP4 reader puts fragments in time order.
+    fn seeked_back(&self, from: usize, to: usize) -> Vec<String> {
+        let dir = crate::test_tempdir().expect("decode directory");
+        let playing = dir.path().join("playing.mp4");
+        std::fs::write(&playing, [&self.init[..], &self.segments[from]].concat())
+            .expect("served bytes");
+        // The filter writes the init's sets first; the sample's own follow.
+        let mut units = ffmpeg_output([
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            playing.to_str().expect("a UTF-8 path"),
+            "-map",
+            "0:v:0",
+            "-c",
+            "copy",
+            "-bsf:v",
+            "hevc_mp4toannexb",
+            "-f",
+            "hevc",
+            "-",
+        ]);
+        for sample in self.video_samples(to) {
+            let mut rest = &sample[..];
+            while let Some((length, tail)) = rest.split_first_chunk::<4>() {
+                let (unit, tail) = tail.split_at(u32::from_be_bytes(*length) as usize);
+                units.extend_from_slice(&[0, 0, 0, 1]);
+                units.extend_from_slice(unit);
+                rest = tail;
+            }
+        }
+        let path = dir.path().join("back.hevc");
+        std::fs::write(&path, units).expect("raw units");
+        let shown = pictures(&path);
+        shown[self.pictures([from]).len()..].to_vec()
+    }
+
+    /// Every segment decoded alone, as after a seek to it.
+    fn entered(&self) -> Vec<Vec<String>> {
+        (0..self.segments.len())
+            .map(|at| self.pictures([at]))
+            .collect()
+    }
+}
+
+const ROLL_LIMITS: plurx_core::copy_segmenter::Limits = plurx_core::copy_segmenter::Limits {
+    floor_seconds: 3,
+    first_floor_seconds: 1,
+    max_bytes: 48_000_000,
+    max_seconds: 15,
+    target_seconds: 16,
+    publish_gate_secs: 0,
+};
+
+/// A whole rolling copy of `file` from `start`. The options are the caller's,
+/// so a test can say whether a census preceded the start.
+async fn roll(file: &MediaFile, video: CopyVideoOptions, start: f64) -> Served {
+    let feed = copy_pipe(file, video, start);
+    let session = crate::test_tempdir().expect("session directory");
+    let outcome = crate::copyseg::run_from(
+        &feed[..],
+        session.path().to_path_buf(),
+        "entries",
+        ROLL_LIMITS,
+        file,
+        video,
+        start == 0.0,
+    )
+    .await;
+    assert!(
+        matches!(outcome, plurx_core::copy_segmenter::Outcome::Completed(_)),
+        "from {start} s: {outcome:?}"
+    );
+    let playlist = std::fs::read_to_string(session.path().join("index.m3u8")).expect("playlist");
+    Served {
+        init: std::fs::read(session.path().join("init.mp4")).expect("init"),
+        segments: playlist
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|name| std::fs::read(session.path().join(name)).expect("segment"))
+            .collect(),
+    }
+}
+
+/// The options a rolling copy uses for a title no census has measured.
+fn unmeasured(file: &MediaFile) -> CopyVideoOptions {
+    let video = plurxd_media::copyseg::rolling_copy_video_options(file, None, false, false, false);
+    assert!(video.retains_hevc_parameter_sets());
+    assert!(!video.hevc_parameter_sets_vary());
+    video
+}
+
+async fn indexed(file: &MediaFile, video: CopyVideoOptions) -> plurx_core::segplan::FragmentIndex {
+    let cache = crate::test_tempdir().expect("runtime cache");
+    let built = crate::fragindex::build(file, video, cache.path(), Duration::from_secs(120)).await;
+    let crate::fragindex::IndexOutcome::Built(index) = built else {
+        panic!("the title indexes: {built:?}");
+    };
+    assert!(index.parameter_sets_constant, "presentable as VOD");
+    *index
+}
+
+#[derive(Default)]
+struct Segments(std::sync::Mutex<Vec<(u32, Vec<u8>)>>);
+
+impl crate::vodgen::Sink for Segments {
+    async fn materialize(&self, entry: u32, bytes: Vec<u8>) -> std::io::Result<()> {
+        self.0.lock().expect("segments").push((entry, bytes));
+        Ok(())
+    }
+}
+
+/// A VOD generation of the indexed title from plan entry `entry` to its end.
+/// Answers the entry's start in seconds with what was served.
+async fn generate(
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    index: &plurx_core::segplan::FragmentIndex,
+    entry: usize,
+) -> (f64, Served) {
+    use plurx_core::fmp4::{FragmentReader, Unit};
+    let policy = plurx_core::fmp4::CutPolicy::new(3, 1, 48_000_000, 15, index.timescale);
+    let duration = file.duration_ms.expect("a duration");
+    let plan = plurx_core::segplan::plan_copy(
+        index,
+        &policy,
+        &plurx_core::segplan::TrackDurations {
+            video_ms: duration,
+            audio_ms: duration,
+            audio_bits_per_second: 256_000,
+        },
+    );
+    let start = plan.entries[entry].start_ticks as f64 / f64::from(index.timescale);
+    let feed = copy_pipe(file, video, start);
+    let mut reader = FragmentReader::new();
+    reader.push(&feed);
+    let Some(Unit::Init(mut muxer)) = reader.next_unit().expect("init") else {
+        panic!("the pipe opens with its init");
+    };
+    crate::vodgen::sanitize_stale_dolby_brand(&mut muxer);
+    let identity = crate::renditiondir::InitIdentity::establish(&muxer, index.promotion.clone())
+        .expect("the init identity");
+    let init = identity.served_init_for(&muxer).expect("the served init");
+    let sink = Segments::default();
+    let outcome = crate::vodgen::run(
+        &feed[..],
+        crate::vodgen::Generation {
+            parser_input_bytes: crate::vodgen::copy_parser_input_bytes(&plan),
+            plan,
+            index: Some(index.clone()),
+            landing_clock: None,
+            encoded_audio_anchor: None,
+            source_audio: None,
+            copied_audio: None,
+            encoded_frame_ticks: None,
+            encoded_video_origin: None,
+            identity,
+            convert_dolby_vision: false,
+            dv_refit: None,
+            hdr10plus_copy: None,
+            retain_hevc_parameter_sets: video.retains_hevc_parameter_sets(),
+            start_entry: entry as u32,
+            policy,
+            hdr10plus: None,
+        },
+        &sink,
+        "entries",
+    )
+    .await;
+    assert!(
+        matches!(
+            outcome,
+            crate::vodgen::Outcome::Ran {
+                produced_through: Some(_)
+            }
+        ),
+        "from entry {entry}: {outcome:?}"
+    );
+    let written = sink.0.into_inner().expect("segments");
+    assert_eq!(written[0].0 as usize, entry);
+    let served = Served {
+        init: init.bytes,
+        segments: written.into_iter().map(|(_, bytes)| bytes).collect(),
+    };
+    (start, served)
+}
+
+/// Keyframes without sets on both sides of a redefinition: the first part is
+/// coded with the record's PPS, the third with the second part's.
+pub(in crate::copyrange) fn title_with_bare_keyframes(
+) -> (tempfile::TempDir, MediaFile, CopyVideoOptions) {
+    let head = format!("{FIRST_PPS}:repeat-headers=0");
+    let tail = format!("{SECOND_PPS}:repeat-headers=0");
+    varying_title(&[&head, SECOND_PPS, &tail])
+}
+
+/// A seek into the third part used to decode every frame with the first PPS
+/// (0 of 96 frames matched the source, 2026-12-22).
+#[tokio::test]
+async fn a_vod_copy_plays_through_and_seeks_where_keyframes_lack_the_sets_in_force() {
+    let (_fixture, file, video) = title_with_bare_keyframes();
+    let source = pictures(&file.path);
+    assert_eq!(source.len(), 36 * 24);
+    let index = indexed(&file, video).await;
+    let (_, whole) = generate(&file, video, &index, 0).await;
+    let last = whole.segments.len() - 1;
+    assert!(last >= 6, "segments in every part");
+    assert_eq!(whole.pictures(0..=last), source, "played through");
+    assert_eq!(whole.entered().concat(), source, "entered at each segment");
+    // Back from the last part into the first: the decoder still holds the
+    // second PPS.
+    let opening = whole.pictures([0]);
+    assert!(source.starts_with(&opening));
+    assert_eq!(whole.seeked_back(last, 0), opening);
+
+    // A generation the seek itself starts serves the same video.
+    for entry in [last, last - 1, last / 2, 1] {
+        let (start, seeked) = generate(&file, video, &index, entry).await;
+        assert_eq!(seeked.segments.len(), whole.segments.len() - entry);
+        for at in 0..seeked.segments.len() {
+            assert!(
+                seeked.video_samples(at) == whole.video_samples(entry + at),
+                "segment {at} from {start} s"
+            );
+        }
+        // Counted, not timed: each joined part's sound outlasts its pictures,
+        // so film time runs ahead of the picture count.
+        let before = whole.pictures(0..entry).len();
+        assert_eq!(seeked.pictures(0..seeked.segments.len()), source[before..]);
+    }
+}
+
+#[tokio::test]
+async fn a_rolling_copy_plays_through_and_seeks_where_keyframes_lack_the_sets_in_force() {
+    let (_fixture, file, video) = title_with_bare_keyframes();
+    let source = pictures(&file.path);
+    for options in [video, unmeasured(&file)] {
+        let whole = roll(&file, options, 0.0).await;
+        let last = whole.segments.len() - 1;
+        assert!(last >= 6, "segments in every part");
+        assert_eq!(whole.pictures(0..=last), source, "played through");
+        assert_eq!(whole.entered().concat(), source, "entered at each segment");
+        if options.hevc_parameter_sets_vary() {
+            // The census told the copy before the stream did.
+            assert_eq!(whole.seeked_back(last, 0), whole.pictures([0]));
+        }
+    }
+    // A start inside the second part sees that part's sets, and serves the
+    // third part with them.
+    let resumed = roll(&file, video, 14.0).await;
+    let entered = resumed.entered().concat();
+    assert_eq!(entered, source[source.len() - entered.len()..]);
+    assert!(entered.len() >= 22 * 24);
+}
+
+/// A copy that starts past the last redefinition never sees the sets in force,
+/// and nothing it reads says so. It is served unchanged, not refused.
+#[tokio::test]
+async fn a_rolling_copy_from_past_the_last_redefinition_is_served_as_it_was_read() {
+    let (_fixture, file, video) = title_with_bare_keyframes();
+    let served = roll(&file, video, 26.0).await;
+    assert!(served.pictures(0..served.segments.len()).len() >= 10 * 24);
+    assert_eq!(served.in_band(), [InBandParameterSets::Absent]);
+}
+
+/// A local viewer's range took the rolling copy's place and its options, which
+/// keep the sets of every HEVC title, but refused the first keyframe that
+/// lacked them: part-way through a film, with nothing left to serve
+/// (2026-12-30). It serves what the rolling copy serves. A shared range of the
+/// same title still refuses it.
+#[tokio::test]
+async fn a_local_range_plays_through_and_seeks_where_keyframes_lack_the_sets_in_force() {
+    let (_fixture, file, video) = title_with_bare_keyframes();
+    let source = pictures(&file.path);
+    for options in [video, unmeasured(&file)] {
+        let (whole, kept) = copied(&file, options, 0.0, |mux| mux.for_local_viewer(true))
+            .await
+            .expect("a local range plays through");
+        let last = whole.segments.len() - 1;
+        assert!(last >= 6, "segments in every part");
+        assert_eq!(whole.pictures(0..=last), source, "played through");
+        assert_eq!(whole.entered().concat(), source, "entered at each segment");
+        assert!(kept.iter().all(|kept| *kept), "no index from these rows");
+        if options.hevc_parameter_sets_vary() {
+            assert_eq!(whole.seeked_back(last, 0), whole.pictures([0]));
+        }
+    }
+    let (resumed, _) = copied(&file, video, 14.0, |mux| mux.for_local_viewer(false))
+        .await
+        .expect("a resume inside the second part");
+    let entered = resumed.entered().concat();
+    assert_eq!(entered, source[source.len() - entered.len()..]);
+    assert!(entered.len() >= 22 * 24);
+    // Past the last redefinition the sets in force are unknown: served as
+    // read, as the rolling copy serves it.
+    let (late, _) = copied(&file, video, 26.0, |mux| mux.for_local_viewer(false))
+        .await
+        .expect("a start past the last redefinition");
+    assert!(late.pictures(0..late.segments.len()).len() >= 10 * 24);
+    assert_eq!(late.in_band(), [InBandParameterSets::Absent]);
+
+    let refused = copied(&file, video, 0.0, |mux| mux)
+        .await
+        .err()
+        .expect("a shared range refuses the keyframe");
+    assert_eq!(refused, "hevc_configuration_unsupported");
+}
+
+/// A title whose keyframes carry their own sets is copied as it was, and its
+/// rows still build an index.
+#[tokio::test]
+async fn a_local_range_writes_no_sets_into_a_title_whose_keyframes_carry_them() {
+    let (_fixture, file, video) = varying_title(&[FIRST_PPS, SECOND_PPS]);
+    let (local, kept) = copied(&file, video, 0.0, |mux| mux.for_local_viewer(true))
+        .await
+        .expect("a local range");
+    let (shared, _) = copied(&file, video, 0.0, |mux| mux)
+        .await
+        .expect("a shared range");
+    assert!(local.init == shared.init && local.segments == shared.segments);
+    assert!(kept.iter().all(|kept| !kept));
+}
+
+/// Titles that play today keep their bytes: one whose keyframes all carry
+/// their own sets, and one that never repeats a set because it never changes
+/// one, which is most of a library.
+#[tokio::test]
+async fn vod_and_rolling_copies_write_no_sets_into_titles_that_play_today() {
+    let (_fixture, file, video) = varying_title(&[FIRST_PPS, SECOND_PPS]);
+    let index = indexed(&file, video).await;
+    assert!(index.promotion.entry_sets.is_empty());
+
+    let plain = format!("{FIRST_PPS}:repeat-headers=0");
+    let (_fixture, file, _) = varying_title(&[&plain]);
+    let source = pictures(&file.path);
+    let served = roll(&file, unmeasured(&file), 0.0).await;
+    assert_eq!(served.pictures(0..served.segments.len()), source);
+    assert_eq!(served.in_band(), [InBandParameterSets::Absent]);
 }
 
 /// A new SPS is a different stream from the one the init promised, whatever

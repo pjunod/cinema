@@ -259,16 +259,7 @@ impl Scan {
             }
             redefines = Some((previous.id, previous.parent));
         }
-        let mut bits = Bits::new(bytes.get(2..).unwrap_or_default());
-        let ids = match nal_type {
-            VPS => bits.read(4).map(|id| (id, None)),
-            SPS => sps_ids(&mut bits),
-            _ => bits
-                .ue()
-                .filter(|&id| id <= 63)
-                .and_then(|id| Some((id, Some(bits.ue().filter(|&sps| sps <= 15)?)))),
-        };
-        let Some((id, parent)) = ids else {
+        let Some((id, parent)) = parameter_set_ids(nal_type, bytes) else {
             self.reject("malformed parameter set");
             return;
         };
@@ -403,6 +394,25 @@ impl Scan {
             parser,
         }
     }
+}
+
+/// A VPS, SPS or PPS unit's own id and the id of the set it refers to.
+fn parameter_set_ids(nal_type: u8, unit: &[u8]) -> Option<(u32, Option<u32>)> {
+    let mut bits = Bits::new(unit.get(2..).unwrap_or_default());
+    match nal_type {
+        VPS => bits.read(4).map(|id| (id, None)),
+        SPS => sps_ids(&mut bits),
+        PPS => {
+            let id = bits.ue().filter(|&id| id <= 63)?;
+            Some((id, Some(bits.ue().filter(|&sps| sps <= 15)?)))
+        }
+        _ => None,
+    }
+}
+
+/// The id a VPS, SPS or PPS unit, header included, defines.
+pub(crate) fn parameter_set_id(unit: &[u8]) -> Option<u32> {
+    parameter_set_ids((unit.first()? >> 1) & 0x3f, unit).map(|(id, _)| id)
 }
 
 /// `sps_video_parameter_set_id`, then `sps_seq_parameter_set_id` after

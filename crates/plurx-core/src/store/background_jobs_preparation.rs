@@ -30,6 +30,10 @@ pub struct HotArtifact {
     pub artifact_key: String,
     pub bytes: i64,
     pub holders: Vec<String>,
+    /// Nodes that hold another generation of this rendition's recipe. A node
+    /// keeps one generation per recipe, so publishing this one there is
+    /// always refused as a conflict: they are no target for a copy.
+    pub occupied: Vec<String>,
     pub demanded_at_ms: i64,
     pub pending_copy: bool,
 }
@@ -151,6 +155,10 @@ WITH hot AS ({HOT_ITEMS}), copies AS (
  AND NOT EXISTS (SELECT 1 FROM settings WHERE key = 'internal.cluster_job_owner_removed.' || copies.node_id)
 )
 SELECT json_object('artifact_key', artifact_key, 'bytes', MAX(bytes), 'holders', json_group_array(DISTINCT node_id),
+ 'occupied', json(COALESCE((SELECT json_group_array(other.node_id) FROM transcode_cache_locations other
+   WHERE other.recipe_hash = CASE WHEN artifact_key LIKE 'transcode:%' THEN substr(artifact_key, 11, 64) END
+   AND other.storage_class = 'local' AND other.complete = 1
+   AND other.manifest_digest IS NOT substr(artifact_key, 76)), '[]')),
  'demanded_at_ms', MAX(demanded_at_ms), 'pending_copy', json(CASE WHEN EXISTS (
  SELECT 1 FROM background_jobs job JOIN background_job_waiters waiter ON waiter.job_id = job.id
  WHERE job.kind = 'artifact_hydrate' AND json_extract(job.payload_json, '$.artifact_key') = eligible.artifact_key

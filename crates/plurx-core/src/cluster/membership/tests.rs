@@ -1,3 +1,22 @@
+#[test]
+fn voter_storage_probe_publishes_and_removes_its_own_artifact() {
+    let root = tempfile::tempdir().expect("voter storage");
+    let database = root.path().join("existing.db");
+    std::fs::write(&database, b"preserve").expect("existing image");
+    assert!(voter_storage_durability_probe(root.path()));
+    assert_eq!(
+        std::fs::read_dir(root.path())
+            .expect("probe directory")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(&database).expect("retained image"),
+        b"preserve"
+    );
+    assert!(!voter_storage_durability_probe(&database));
+}
+
 /// Node-to-node HTTP reuses connections only while there is exactly one pool.
 /// A client built per call, or per transport, is a pool per call: the defect
 /// the pooled client replaced. So the production source may build one in two
@@ -1709,7 +1728,7 @@ fn k06_final_clock_directory_reads_sender_fence_in_same_snapshot() {
     assert!(read("learner").is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn k06_startup_activation_retains_deadline_without_reclassifying_clock() {
     // An actual standalone guard supplies no invented remote membership
     // or clock samples. This isolates phase budget from valid clock age.
@@ -1725,7 +1744,9 @@ async fn k06_startup_activation_retains_deadline_without_reclassifying_clock() {
     admission
         .revalidate()
         .expect("before original phase deadline");
-    tokio::time::sleep_until(deadline).await;
+    // Only the phase timer advances. A descheduled test cannot spend its
+    // budget constructing the admission, and the real clock proof stays live.
+    tokio::time::advance(deadline - tokio::time::Instant::now()).await;
     assert!(matches!(
         admission.revalidate(),
         Err(MembershipError::Internal(_))

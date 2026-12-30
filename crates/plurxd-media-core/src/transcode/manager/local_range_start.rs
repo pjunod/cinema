@@ -71,6 +71,12 @@ impl TranscodeManager {
             transport,
             item_title,
         } = start;
+        // A range ends at an SPS or VPS that changes, or a second PPS id. The
+        // rolling copy plays on, so a film known to change its sets stays there.
+        if recipe.video.hevc_parameter_sets_vary() {
+            record_refusal("hevc_parameter_sets_vary");
+            return Ok(None);
+        }
         let (Some(identity), Some(observations)) =
             (&self.source_identity, &self.copy_observation_dir)
         else {
@@ -237,6 +243,7 @@ impl TranscodeManager {
 pub async fn attach_test_local_rolling_range(
     manager: &TranscodeManager,
     file: &MediaFile,
+    video: transcode::CopyVideoOptions,
     start_seconds: f64,
     recovery: &SessionRecoveryIdentity,
 ) -> Result<Option<StartInfo>, String> {
@@ -255,7 +262,7 @@ pub async fn attach_test_local_rolling_range(
                 frame_rate: None,
             },
             recipe: CopyRecipe {
-                video: transcode::CopyVideoOptions::new(false, false),
+                video,
                 audio_index: None,
                 transcode_audio: false,
                 audio_delivery: None,

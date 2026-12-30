@@ -1603,12 +1603,23 @@ mod source_tests {
         };
 
         let (store, source) = coordinator_fixture();
-        coordinator::establish(&store, "coordinator", source.clone(), 1000)
+        // A local play's request id grows when encoded into the physical lease.
+        let request_id = "a".repeat(64);
+        store
+            .0
+            .lock()
+            .expect("connection")
+            .execute(
+                "UPDATE analysis_requests SET request_id=?1 WHERE request_id='coordinator'",
+                [&request_id],
+            )
+            .expect("local play request");
+        coordinator::establish(&store, &request_id, source.clone(), 1000)
             .await
             .expect("establish");
         let claim = coordinator::claim(
             &store,
-            "coordinator",
+            &request_id,
             source.clone(),
             "worker",
             0,
@@ -2049,6 +2060,35 @@ mod source_tests {
         assert!(release_background_custody(&store, recovered, 1002)
             .await
             .expect("no-reader delete"));
+    }
+
+    #[test]
+    fn analysis_phase_leases_keep_owner_and_sequence_across_the_receipt_limit() {
+        let key = |n, fence| {
+            background_owner_key(&BackgroundSourceOwner::Analysis {
+                request_id: "a".repeat(n),
+                node_id: "worker".into(),
+                fence,
+            })
+            .expect("valid Analysis claim")
+        };
+        // analysis: + 2*55 hex bytes + :1:1 is 123 bytes. A longer fence
+        // or sequence can cross the limit for the very same request.
+        let owner = key(55, 1);
+        let old = format!("{owner}:1");
+        assert_eq!(analysis_phase_lease_id(&owner, 1), old);
+        assert!(lease_of_owner(&old, &owner));
+        for n in [55, 60, 64, 128] {
+            let owner = key(n, i64::MAX);
+            let legacy = format!("{owner}:{}", i64::MAX);
+            let id = analysis_phase_lease_id(&owner, i64::MAX);
+            assert!(legacy.len() > 128);
+            assert!(id.len() <= 128);
+            assert!(lease_of_owner(&id, &owner));
+            assert!(lease_of_owner(&legacy, &owner));
+            assert!(!lease_of_owner(&id, &key(n, i64::MAX - 1)));
+            assert_ne!(id, analysis_phase_lease_id(&owner, i64::MAX - 1));
+        }
     }
 
     #[test]
@@ -4187,16 +4227,36 @@ pub(super) async fn register_background_custody<T: QueueSql>(
 }
 const OFFLINE_LEASE_EXPIRY: &str = "json_extract($1,'$.now_ms')+30000";
 const _: () = assert!(super::background_jobs::JOB_LEASE_MS == 30_000);
-/// A lease id is the owner's key, or (for a coordinated analysis phase) the
-/// owner's key and its phase sequence.
+/// A physical read must fit the 128-byte full-source receipt. Analysis owner
+/// keys hex-encode up to 128 request bytes before adding the fence. Keep the
+/// old spelling where it fits. A separate prefix prevents a digest from
+/// aliasing a short request whose hex spelling happens to be that digest.
+pub fn analysis_phase_lease_id(owner_key: &str, sequence: i64) -> String {
+    use sha2::{Digest, Sha256};
+
+    let id = format!("{owner_key}:{sequence}");
+    if id.len() <= 128 {
+        return id;
+    }
+    let digest = Sha256::digest(owner_key.as_bytes());
+    format!("analysis-phase:{digest:x}:{sequence}")
+}
+
 fn lease_of_owner(lease_id: &str, key: &str) -> bool {
-    super::source_leases::lease_id_valid(lease_id)
-        && (lease_id == key
-            || (key.starts_with("analysis:")
-                && lease_id
-                    .strip_prefix(key)
-                    .and_then(|rest| rest.strip_prefix(':'))
-                    .is_some_and(|sequence| sequence.parse::<i64>().is_ok_and(|n| n > 0))))
+    if !super::source_leases::lease_id_valid(lease_id) {
+        return false;
+    }
+    if lease_id == key {
+        return true;
+    }
+    let Some((prefix, phase)) = lease_id.rsplit_once(':') else {
+        return false;
+    };
+    // A rolling upgrade must still release phases begun with the full key.
+    key.starts_with("analysis:")
+        && phase
+            .parse::<i64>()
+            .is_ok_and(|n| n > 0 && (prefix == key || lease_id == analysis_phase_lease_id(key, n)))
 }
 pub(super) async fn release_background_custody<T: QueueSql>(
     store: &T,

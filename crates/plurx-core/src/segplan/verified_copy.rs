@@ -145,6 +145,10 @@ pub struct VerifiedCopyKernel {
     policy: CutPolicy,
     timescale: u32,
     retain_parameter_sets: bool,
+    /// The sets in force, and whether the film's census says they change
+    /// ([`Self::writing_entry_sets`]).
+    entry_sets: Option<(fmp4::HevcActiveSets, bool)>,
+    wrote_entry_sets: bool,
     max_pending_av_bytes: usize,
     max_split_clone_bytes: usize,
     max_video_ticks: u64,
@@ -188,6 +192,8 @@ impl VerifiedCopyKernel {
             policy,
             timescale,
             retain_parameter_sets,
+            entry_sets: None,
+            wrote_entry_sets: false,
             max_pending_av_bytes,
             max_split_clone_bytes,
             max_video_ticks,
@@ -199,6 +205,26 @@ impl VerifiedCopyKernel {
             terminal_audio: false,
             failed: false,
         })
+    }
+
+    /// Write the HEVC parameter sets in force into the served keyframes that
+    /// lack them, as a rolling copy does ([`fmp4::HevcActiveSets::fill`]).
+    /// Only the served media changes: each pair is verified, and its row
+    /// measured, as it was read. What is written depends on where the copy
+    /// began, so it is for a copy whose bytes no other copy must repeat.
+    pub fn writing_entry_sets(
+        mut self,
+        from_film_start: bool,
+        film_varies: bool,
+    ) -> Result<Self, fmp4::Fmp4Error> {
+        let sets = fmp4::HevcActiveSets::new(&self.av_init, from_film_start)?;
+        self.entry_sets = Some((sets, film_varies));
+        Ok(self)
+    }
+
+    /// Whether any served keyframe was written to so far.
+    pub fn wrote_entry_sets(&self) -> bool {
+        self.wrote_entry_sets
     }
 
     /// A cut returns only preceding verified media, excluding this trigger pair.
@@ -224,7 +250,7 @@ impl VerifiedCopyKernel {
         &mut self,
         canonical: VideoOnlyFragment<'_>,
         clock: SourceFragmentClock,
-        av: Fragment,
+        mut av: Fragment,
         expected: Option<&IndexRow>,
     ) -> Result<Vec<VerifiedCopySegment>, VerifiedCopyError> {
         if self.terminal_audio {
@@ -233,6 +259,11 @@ impl VerifiedCopyKernel {
         let row = self.verifier.verify(canonical, clock, &av, expected)?;
         if row.duration > self.max_video_ticks {
             return Err(VerifiedCopyError::TargetExceeded);
+        }
+        if let Some((sets, film_varies)) = self.entry_sets.as_mut() {
+            self.wrote_entry_sets |= sets
+                .fill(&self.av_init, &mut av, *film_varies)
+                .map_err(|_| VerifiedCopyError::InvalidFragment)?;
         }
         let completed = self
             .cursor

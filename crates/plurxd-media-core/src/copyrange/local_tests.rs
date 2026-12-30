@@ -154,6 +154,7 @@ async fn boot_removes_a_killed_ranges_files_and_a_live_ranges_are_kept() {
 mod engine {
     use super::*;
     use plurx_core::store::background_jobs_resources::ForegroundSourceOwner;
+    use plurx_core::transcode::CopyVideoOptions;
     use std::time::Duration;
 
     const SESSION: &str = "local-session-1";
@@ -832,17 +833,22 @@ mod engine {
             incarnation_id: uuid::Uuid::new_v4().to_string(),
             recovery_epoch: String::new(),
         };
-        assert!(
-            attach_test_local_rolling_range(&manager, &fixture.file, 0.0, &recovery)
-                .await
-                .expect("a refusal can fall back")
-                .is_none()
-        );
+        assert!(attach_test_local_rolling_range(
+            &manager,
+            &fixture.file,
+            CopyVideoOptions::new(false, false),
+            0.0,
+            &recovery
+        )
+        .await
+        .expect("a refusal can fall back")
+        .is_none());
 
         recovery.principal = PlaybackPrincipal::LocalUser { user_id: 7 };
         let started = within(attach_test_local_rolling_range(
             &manager,
             &fixture.file,
+            CopyVideoOptions::new(false, false),
             0.0,
             &recovery,
         ))
@@ -921,6 +927,7 @@ mod engine {
         let started = within(attach_test_local_rolling_range(
             &manager,
             &fixture.file,
+            CopyVideoOptions::new(false, false),
             6.0,
             &recovery,
         ))
@@ -1147,6 +1154,73 @@ mod engine {
             0
         );
         assert!(!session.observation_root.exists());
+    }
+
+    /// The whole range over a title whose keyframes lack the parameter sets
+    /// in force: it reaches the end, and offers Analysis nothing, because an
+    /// index built from its rows would not know which sets to write. A start
+    /// whose census already says the sets change takes the rolling copy.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_local_range_reaches_the_end_of_a_title_with_bare_keyframes() {
+        let (_fixture, file, video) =
+            crate::copyrange::start_window::engine_tests::title_with_bare_keyframes();
+        let session = Session::on(&file.path, 36_000).await;
+        let analysis = Arc::new(crate::copy_analysis::CopyAnalysisRegistry::default());
+        let mut start = session.start().await;
+        start.recipe.video = video;
+        start.analysis = Some(Arc::clone(&analysis));
+        let range = within(LocalCopyRange::start(start))
+            .await
+            .expect("the start is bounded")
+            .expect("a local range");
+        range.mark_rendered().await.expect("a rendered report");
+        let ended = within(range.production.wait_stopped()).await;
+        let snapshot = range.snapshot().await;
+        let rendered = range.mark_rendered().await;
+        range.refresh(false).await.expect("maintenance");
+        let offered = analysis.take_pending().len();
+        within(range.settle_for_rolling())
+            .await
+            .expect("settlement is bounded")
+            .expect("the range's files go");
+        ended
+            .expect("the range ends in 120 s")
+            .expect("the range reaches the end of the title");
+        assert!(snapshot.complete);
+        assert!(rendered
+            .expect("a rendered report")
+            .is_some_and(|checkpoint| checkpoint.first_frame_rendered));
+        assert_eq!(offered, 0);
+
+        use crate::transcode::{
+            attach_test_local_rolling_range, SessionRecoveryIdentity, TranscodeManager,
+        };
+        let manager = TranscodeManager::new(
+            Arc::clone(&session.store),
+            session.work.path().to_owned(),
+            plurx_core::transcode::EncoderCaps::default(),
+            plurx_core::transcode::Pipeline::Cpu,
+        )
+        .with_source_identity(NODE.into(), session.identity.boot_id)
+        .with_copy_observation_dir(Some(session.observation_root.clone()));
+        let recovery = SessionRecoveryIdentity {
+            principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
+            incarnation_id: uuid::Uuid::new_v4().to_string(),
+            recovery_epoch: String::new(),
+        };
+        assert!(video.hevc_parameter_sets_vary());
+        assert!(within(attach_test_local_rolling_range(
+            &manager,
+            &session.file,
+            video,
+            0.0,
+            &recovery,
+        ))
+        .await
+        .expect("declined at once")
+        .expect("a decline is no error")
+        .is_none());
     }
 
     /// A range made by hand over `session`'s file, with no generation: its

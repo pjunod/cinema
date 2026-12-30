@@ -1,11 +1,12 @@
 import UIKit
 
 /// Only for literal generated/shared cues. The rectangle is the confirmed
-/// picture area within the player surface.
+/// picture area within the player surface. `raster` is the whole video
+/// frame, including any black bars encoded in it.
 enum CaptionPlacement {
     @MainActor
     static func layout(
-        _ node: CATextLayer, text: String, video: CGRect, safeArea: CGRect,
+        _ node: CATextLayer, text: String, video: CGRect, raster: CGRect, safeArea: CGRect,
         traits: UITraitCollection, displayScale: CGFloat
     ) {
         let visible = video.intersection(safeArea)
@@ -16,6 +17,10 @@ enum CaptionPlacement {
         let baseSize = max(18, min(44, video.width / 32))
         let preferred = UIFontMetrics(forTextStyle: .body).scaledFont(
             for: .boldSystemFont(ofSize: baseSize), compatibleWith: traits
+        )
+        let standard = UIFontMetrics(forTextStyle: .body).scaledFont(
+            for: .boldSystemFont(ofSize: baseSize),
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: .large)
         )
         let style = NSMutableParagraphStyle()
         style.alignment = .center
@@ -33,21 +38,41 @@ enum CaptionPlacement {
             return (label, ceil(max(font.lineHeight, bounds.height)) + 2, font)
         }
 
-        // Fit to the screen before considering the bar. Try the full safe
-        // width at the requested size, then find the largest fitting font.
+        // Larger Text may enlarge a caption to a quarter of the picture, or
+        // to the room below it, and never below the standard size. Both come
+        // from the raster: encoded bars change during a scene, and a
+        // scheduled caption can move with them but cannot change size.
+        let share = max(min(raster.height, safeArea.height) / 4, safeArea.maxY - raster.maxY)
+        let enlarged = preferred.pointSize > standard.pointSize
+        func limit() -> CGFloat {
+            enlarged ? min(safeArea.height, max(share, measure(standard).height)) : safeArea.height
+        }
+
+        // Fit before considering the bar. Text too long for the screen even
+        // at the standard size gets the full safe width first, then the
+        // largest fitting font.
         var fit = measure(preferred)
-        if fit.height > safeArea.height {
-            width = safeArea.width
-            center = safeArea.midX
-            fit = measure(preferred)
-            if fit.height > safeArea.height {
+        if fit.height > limit() {
+            if measure(enlarged ? standard : preferred).height > safeArea.height {
+                width = safeArea.width
+                center = safeArea.midX
+                fit = measure(preferred)
+            }
+            let limit = limit()
+            if fit.height > limit {
+                let floor = measure(standard)
                 var low: CGFloat = 1
                 var high = preferred.pointSize
-                fit = measure(preferred.withSize(low))
+                if enlarged, floor.height <= limit {
+                    low = standard.pointSize
+                    fit = floor
+                } else {
+                    fit = measure(preferred.withSize(low))
+                }
                 while high - low > 0.25 {
                     let mid = (low + high) / 2
                     let candidate = measure(preferred.withSize(mid))
-                    if candidate.height <= safeArea.height {
+                    if candidate.height <= limit {
                         fit = candidate
                         low = mid
                     } else {

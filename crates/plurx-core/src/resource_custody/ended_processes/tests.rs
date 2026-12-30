@@ -240,6 +240,25 @@ impl Journal {
             .unwrap()
     }
 
+    /// One encode or copy that the owner of `manifest` had running.
+    fn produce(&mut self, manifest: v2::Manifest) -> Uuid {
+        let id = self.hold(manifest);
+        let row = self.row(id);
+        row.memory_claim = MemoryClaim::UnknownProducerPeak;
+        row.resources.processes = 1;
+        row.resources.scratch_bytes = 1;
+        id
+    }
+
+    fn rebooted(&self, ended: &[&OwnerIdentity]) -> BTreeSet<Uuid> {
+        rebooted_producers(
+            &self.snapshot,
+            &self.current,
+            &ended.iter().map(|owner| owner.owner_id).collect(),
+            &self.ended(ended),
+        )
+    }
+
     fn ended(&self, ended: &[&OwnerIdentity]) -> BTreeSet<Uuid> {
         select(
             &self.snapshot,
@@ -334,7 +353,8 @@ fn planning_ends_only_with_its_boot() {
 }
 
 /// Files outlive every process, and nothing records the control group that a
-/// native encoder ran in. Neither proof frees these, not even after a reboot.
+/// native encoder ran in. Neither proof frees these, not even after a reboot,
+/// which only ends their processes ([`rebooted_producers`]).
 #[test]
 fn a_writer_with_output_or_a_native_root_never_ends_here() {
     let (container, current) = old_and_current();
@@ -457,4 +477,166 @@ fn an_obligation_that_a_later_instance_took_over_stays_held() {
         frozen_digest: "a".repeat(64),
     });
     assert!(journal.ended(&[&old]).is_empty());
+}
+
+fn holder(obligation_id: Uuid, old: &OwnerIdentity, new: &OwnerIdentity) -> RecoveredRHolder {
+    RecoveredRHolder {
+        obligation_id,
+        adoption_sequence: 1,
+        operation_id: Uuid::new_v4(),
+        previous_owner_id: old.owner_id,
+        current_owner_id: new.owner_id,
+        original_r_sequence: 1,
+        head: v2::scratch::AssetEventRefV1 {
+            operation_id: id(),
+            revision: 1,
+        },
+        root_member_id: Uuid::new_v4(),
+        root_pid: 9,
+        root_creation_marker: 9,
+    }
+}
+
+/// The end of a daemon or of its container is no reason here: the first may
+/// leave an encoder behind, and the second has its own, durable settlement.
+#[test]
+fn only_a_reboot_ends_the_processes_of_a_writer() {
+    let (container, current) = old_and_current();
+    let rebooted = earlier_boot(container.clone());
+    let mut foreign = rebooted.clone();
+    foreign.node_id = "another-node".into();
+    for (old, ends) in [(rebooted, true), (container, false), (foreign, false)] {
+        let mut journal = Journal::new(&[&old, &current], &current);
+        let producers = BTreeSet::from([
+            journal.produce(vod_writer(&old, false)),
+            journal.produce(vod_writer(&old, true)),
+        ]);
+        journal.produce(vod_writer(&current, false));
+        // These hold nothing at all after a reboot.
+        journal.hold(planning_probe(&old));
+        journal.hold(read_domain(&old));
+        let expected = if ends { producers } else { BTreeSet::new() };
+        assert_eq!(journal.rebooted(&[&old]), expected);
+        assert!(journal.rebooted(&[]).is_empty(), "no proof of its end");
+    }
+}
+
+#[test]
+fn a_reboot_does_not_end_what_is_not_a_local_process() {
+    let (container, current) = old_and_current();
+    let old = earlier_boot(container);
+    let breaks: [fn(&mut ObligationRecord); 8] = [
+        |row| {
+            let ObligationInventory::TypedV2 { manifest, .. } = &mut row.inventory else {
+                unreachable!()
+            };
+            manifest.owner_id = id();
+        },
+        |row| {
+            row.inventory = ObligationInventory::LegacyV1 {
+                manifest: Manifest {
+                    version: 1,
+                    graph_id: row.graph_id,
+                    owner_id: row.owner_id,
+                    attempt_id: None,
+                    members: vec![],
+                },
+                members: vec![],
+            }
+        },
+        |row| row.resources.tuner_slots = 1,
+        |row| row.graph_id = Uuid::new_v4(),
+        // Output that is kept for reuse has no producer.
+        |row| {
+            row.memory_claim = MemoryClaim::KnownBounded {
+                active_producer: false,
+            }
+        },
+        |row| row.resources.processes = 0,
+        |row| {
+            let ObligationInventory::TypedV2 { manifest, .. } = &mut row.inventory else {
+                unreachable!()
+            };
+            manifest.attempt_id = Some(id());
+        },
+        |row| {
+            let ObligationInventory::TypedV2 { manifest, .. } = &mut row.inventory else {
+                unreachable!()
+            };
+            for member in &mut manifest.members {
+                if let v2::MemberPlan::LegacyV1 { planned } = member {
+                    planned.adapter = Adapter::RemoteAttempt;
+                }
+            }
+        },
+    ];
+    for (index, break_it) in breaks.into_iter().enumerate() {
+        let mut journal = Journal::new(&[&old, &current], &current);
+        let producer = journal.produce(vod_writer(&old, false));
+        assert_eq!(journal.rebooted(&[&old]), BTreeSet::from([producer]));
+        break_it(journal.row(producer));
+        assert!(journal.rebooted(&[&old]).is_empty(), "case {index}");
+    }
+}
+
+/// A trial runs an ordinary encoder, and a hardware session ends with it.
+#[test]
+fn a_reboot_ends_a_trial_and_a_hardware_encode() {
+    let (container, current) = old_and_current();
+    let old = earlier_boot(container);
+    let mut journal = Journal::new(&[&old, &current], &current);
+    let trial = journal.produce(vod_writer(&old, true));
+    journal.row(trial).trial_group_id = Some(Uuid::new_v4());
+    let hardware = journal.produce(vod_writer(&old, true));
+    journal.row(hardware).resources.hardware_slots = 1;
+    assert_eq!(journal.rebooted(&[&old]), BTreeSet::from([trial, hardware]));
+}
+
+/// Without a boot ID nothing says that the host has rebooted.
+#[test]
+fn an_unknown_boot_ends_no_producer() {
+    let (container, current) = old_and_current();
+    let mut old = earlier_boot(container);
+    old.os_boot = BootIdentity::Unknown {
+        reason: "unreadable".into(),
+    };
+    let mut journal = Journal::new(&[&old, &current], &current);
+    journal.produce(vod_writer(&old, false));
+    assert!(journal.rebooted(&[&old]).is_empty());
+}
+
+/// A daemon of the same boot had taken the encode over before the reboot.
+#[test]
+fn a_reboot_ends_an_adopted_producer_unless_this_boot_adopted_it() {
+    let (container, current) = old_and_current();
+    let old = earlier_boot(container);
+    let mut heir = init_owner(NEW_NAMESPACE, 3);
+    heir.os_boot = old.os_boot.clone();
+    let mut journal = Journal::new(&[&old, &heir, &current], &current);
+    let producer = journal.produce(vod_writer(&old, false));
+    let holders = &mut journal.snapshot.recovered_r_holders;
+    holders.push(holder(producer, &old, &heir));
+    assert_eq!(journal.rebooted(&[&old, &heir]), BTreeSet::from([producer]));
+    assert!(journal.rebooted(&[&old]).is_empty(), "the heir may live");
+    let holders = &mut journal.snapshot.recovered_r_holders;
+    holders.push(holder(producer, &heir, &current));
+    assert!(journal.rebooted(&[&old, &heir]).is_empty());
+
+    journal.snapshot.recovered_r_holders.clear();
+    for (holds_now, ends) in [(&heir, true), (&current, false)] {
+        journal.snapshot.recovered_s_holders = vec![RecoveredSHolder {
+            obligation_id: producer,
+            adoption_sequence: 1,
+            operation_id: Uuid::new_v4(),
+            previous_owner_id: old.owner_id,
+            current_owner_id: holds_now.owner_id,
+            original_s_sequence: 1,
+            head: v2::scratch::AssetEventRefV1 {
+                operation_id: id(),
+                revision: 1,
+            },
+            frozen_digest: String::new(),
+        }];
+        assert_eq!(!journal.rebooted(&[&old, &heir]).is_empty(), ends);
+    }
 }

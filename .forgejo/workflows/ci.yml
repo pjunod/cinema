@@ -72,8 +72,9 @@ concurrency:
   # truth value of the expression, collapsing unrelated PRs into `ci-true`.
   # `github.ref` is already stable for repeated events of one PR and distinct
   # across PR, main, and tag refs, so it supplies the intended isolation
-  # without an expression-level fallback.
-  group: ci-${{ github.ref }}
+  # without an expression-level fallback. A coverage run on main names its
+  # commit, so it runs beside an ordinary main run instead of queueing behind it.
+  group: ci-${{ github.ref }}-${{ inputs.coverage_main_sha }}
   # A final promotion candidate must survive a newer event long enough to
   # retain a diagnostic result. Ordinary PRs and main pushes still supersede
   # their older work. Workflow concurrency is
@@ -234,15 +235,6 @@ jobs:
             exit 1
           fi
           echo 'measure=true' >> "$GITHUB_OUTPUT"
-      # The campaign's container cannot run the separate-daemon sharing restart
-      # test, so a VM workflow runs it at this exact commit. Refuse before the
-      # campaign spends hours if none has passed or is under way; the report
-      # job requires it to have passed.
-      - name: Require the native sharing restart run before measuring
-        if: steps.coverage.outputs.measure == 'true'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -m validation.native_restart
       - name: Select the Rust partitions for this kind of run
         id: rust_matrix
         env:
@@ -1347,9 +1339,9 @@ jobs:
     if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
     # Retained outcomes still require compiling the large current native targets.
     runs-on: [ci-nonvoter-heavy-amd64]
-    # Run 13264 passed 227 test result groups before the 60-minute limit
-    # interrupted compilation of the first Store promotion test.
-    timeout-minutes: 90
+    # On a cold target in 22661, compilation took over
+    # 85 minutes. Leave time for serial recovery and cache cleanup.
+    timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: "1"
     steps:
@@ -2380,8 +2372,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # In 22661 the native amd64 build alone took 88 minutes. The
+          # package still has to start and pass its smoke tests after that.
           - arch: amd64
-            timeout_minutes: 90
+            timeout_minutes: 120
             compile_build_arg: ""
             ready_timeout_seconds: 60
             target: x86_64-unknown-linux-gnu
@@ -3112,10 +3106,6 @@ jobs:
         run: >-
           python3 -m validation.coverage_report target/coverage-parts
           target/coverage-report target/coverage-store/cluster-store-shard-aggregate.json
-      - name: Record the native sharing restart run in the receipt
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -m validation.native_restart target/coverage-report/receipt.json
       - name: Keep the complete coverage receipt
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:

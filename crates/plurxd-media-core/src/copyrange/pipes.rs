@@ -351,7 +351,10 @@ pub(crate) async fn spawn_source_generation(
         let _ = input.close_and_wait().await;
         return Err(error);
     }
-    let args = crate::source_input::source_args(args, source_path, &[3], Some(input.url()));
+    let mut args = crate::source_input::source_args(args, source_path, &[3], Some(input.url()));
+    if input.has_bounded_read_ahead() {
+        crate::source_input::bound_child_read_ahead(&mut args);
+    }
     let args = outputs.args(args);
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1
         || args
