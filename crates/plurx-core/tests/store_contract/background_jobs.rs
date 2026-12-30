@@ -4075,6 +4075,119 @@ async fn a_failed_artwork_copy_is_settled_once_nobody_holds_the_artwork() {
     .await;
 }
 
+/// A failed copy to a removed server is work nobody can use: it is neither
+/// counted nor listed, even when its queued retry was cancelled with the
+/// server, and a retry of it is refused.
+#[tokio::test]
+async fn a_failed_copy_to_a_removed_server_is_not_counted_or_retried() {
+    for_each_backend(|store, backend| async move {
+        let admin = store
+            .create_user("removed-copy", "test", true)
+            .await
+            .expect("admin")
+            .id;
+        let hydrate = |at: i64| EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::ArtifactHydrate {
+                artifact_key: format!("transcode:{}", "a".repeat(64)),
+                target_node_id: "node-b".into(),
+            },
+            dedupe_key: "removed-copy".into(),
+            priority: 0,
+            not_before_ms: at,
+            now_ms: at,
+            request: JobRequest {
+                scope: "removed-copy".into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                request_digest: "a".repeat(64),
+                consumer_kind: "artifact_copy".into(),
+                consumer_ref: "removed-copy".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        let failed = hydrate(1_000);
+        store.enqueue_job(failed.clone()).await.expect("enqueue");
+        let token = integrity_claim_on(
+            &store,
+            &failed.id,
+            JobKind::ArtifactHydrate,
+            1_000,
+            "node-b",
+        )
+        .await;
+        assert!(store
+            .settle_job(SettleJob {
+                token,
+                settlement: JobSettlement::Fail {
+                    error_code: "transcode_copy_unavailable".into(),
+                },
+                now_ms: 1_001,
+            })
+            .await
+            .expect("fail"));
+        let retry = hydrate(1_010);
+        store.enqueue_job(retry.clone()).await.expect("retry");
+        store
+            .cancel_job(CancelJob {
+                job_id: retry.id,
+                now_ms: 1_011,
+            })
+            .await
+            .expect("cancel the retry");
+        for (fenced, expected) in [(false, 1), (true, 0)] {
+            if fenced {
+                store
+                    .put_setting("internal.cluster_job_owner_removed.node-b", "1")
+                    .await
+                    .expect("fence");
+            }
+            let counted = store
+                .job_overview(10_000, None)
+                .await
+                .expect("overview")
+                .causes
+                .into_iter()
+                .filter(|cause| cause.kind == "artifact_hydrate")
+                .map(|cause| cause.count)
+                .sum::<i64>();
+            let listed = store
+                .list_job_rows(JobListQuery {
+                    kind: Some(JobKind::ArtifactHydrate),
+                    state: Some(JobListState::Failed),
+                    without_superseded: true,
+                    limit: 10,
+                    now_ms: 10_000,
+                    ..JobListQuery::default()
+                })
+                .await
+                .expect("list")
+                .total;
+            assert_eq!(
+                (counted, listed),
+                (expected, expected),
+                "{backend}: fenced {fenced}"
+            );
+        }
+        let outcome = store
+            .retry_background_job(
+                &failed.id,
+                &uuid::Uuid::new_v4().to_string(),
+                admin,
+                1_020,
+                None,
+            )
+            .await
+            .expect("retry");
+        assert!(
+            matches!(outcome, Some(EnqueueOutcome::DomainTerminal)),
+            "{backend}: {outcome:?}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn background_candidates_rotate_scopes_and_offer_lower_work_after_eight_completions() {
     for_each_backend(|store, backend| async move {
@@ -8896,6 +9009,18 @@ async fn hiqlite_settle_ends_jobs_that_wait_for_a_removed_server() {
         );
         ids.push(id);
     }
+    // An offline download's placement is settled with the download, not here.
+    let file = store.get_file(file_id).await.expect("file").expect("file");
+    let offline_id = uuid::Uuid::new_v4().to_string();
+    let mut offline = preparation_request(&file, &offline_id, 1_000);
+    offline.request.consumer_kind = "offline_preparation".into();
+    offline.request.target_node_id = Some("node-gone".into());
+    let outcome = store.enqueue_job(offline).await.expect("offline");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    ids.push(offline_id);
     let pinned = &ids[5];
     assert!(store
         .pin_background_job(pinned, Some("node-gone"), 1_001)
@@ -8945,9 +9070,15 @@ async fn hiqlite_settle_ends_jobs_that_wait_for_a_removed_server() {
         }
     }
     let after = store.job_overview(1_005, None).await.expect("overview");
-    assert!(
-        after.nodes.iter().all(|count| count.node_id != "node-gone"),
-        "the pin is gone: {:?}",
+    let gone = after
+        .nodes
+        .iter()
+        .filter(|count| count.node_id == "node-gone")
+        .map(|count| count.queued_pinned)
+        .sum::<i64>();
+    assert_eq!(
+        gone, 1,
+        "the pin is gone and the offline placement is kept: {:?}",
         after.nodes
     );
     let settled = super::contract_applied_index(&raw).await;

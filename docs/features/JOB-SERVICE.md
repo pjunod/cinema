@@ -324,8 +324,10 @@ begins.
 - An offline download's placement is not a pin. Removal resolves it with the
   download itself ([OPERATIONS.md](../OPERATIONS.md)).
 
-A failed index or copy request that named the server is no longer counted,
-because running it again could not help.
+A failure that only that server could use, a job or an index or copy request,
+is no longer counted, and its retry is refused, because running it again could
+not help. This follows the fence, so it starts when the removal begins and ends
+if the removal is rolled back; it changes no row.
 
 ### A title scan handed back as a continuation
 

@@ -7857,6 +7857,23 @@ LIMIT 1
             JobPayload::ArtifactHydrate { target_node_id, .. } => Some(target_node_id.clone()),
             _ => None,
         };
+        // Only the node the payload names could use the copy. Once it is
+        // removed a retry would be cancelled unrun (`node_removed`).
+        if let Some(node) = &target {
+            let removed = self
+                .queue_sql(
+                    "SELECT 'true' AS result_json FROM settings
+                     WHERE key = 'internal.cluster_job_owner_removed.' || json_extract($1, '$.node_id')"
+                        .to_owned(),
+                    encode(&serde_json::json!({ "node_id": node }))?,
+                    false,
+                    true,
+                )
+                .await?;
+            if !removed.is_empty() {
+                return Ok(Some(EnqueueOutcome::DomainTerminal));
+            }
+        }
         let request = EnqueueJob {
             id: uuid::Uuid::new_v4().to_string(),
             payload,

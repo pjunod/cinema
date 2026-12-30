@@ -1736,13 +1736,6 @@ impl HiqliteAuthStore {
         if !membership {
             return Ok(0);
         }
-        // Their queued jobs too. Housekeeping beside the requests: a failure
-        // here must not stop them from being retired.
-        match super::background_jobs::settle_jobs_of_departed_nodes(self, now_ms).await {
-            Ok(0) => {}
-            Ok(settled) => tracing::info!(settled, "settled a removed node's queued jobs"),
-            Err(error) => tracing::warn!(%error, "settling a removed node's queued jobs"),
-        }
         // Every pass asks this, and a removed node almost never has a request
         // left. Replicating the update regardless would make every node apply
         // a statement that changes nothing.
@@ -1760,16 +1753,26 @@ impl HiqliteAuthStore {
             .await?
             .first()
             .is_some_and(|row| row.0 != 0);
-        if !owed {
-            return Ok(0);
+        let retired = if owed {
+            self.retire_analysis_requests_where(
+                method,
+                "target_node_id <> '' AND target_node_id IN (
+                   SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)",
+                params!(now_ms),
+            )
+            .await?
+        } else {
+            0
+        };
+        // Their queued jobs after the requests: cancelling a job ends the
+        // request waiting on it, which would then lose its `node_removed`.
+        // Housekeeping beside the requests, so a failure here is only logged.
+        match super::background_jobs::settle_jobs_of_departed_nodes(self, now_ms).await {
+            Ok(0) => {}
+            Ok(settled) => tracing::info!(settled, "settled a removed node's queued jobs"),
+            Err(error) => tracing::warn!(%error, "settling a removed node's queued jobs"),
         }
-        self.retire_analysis_requests_where(
-            method,
-            "target_node_id <> '' AND target_node_id IN (
-               SELECT node_id FROM cluster_nodes WHERE removed_at IS NOT NULL)",
-            params!(now_ms),
-        )
-        .await
+        Ok(retired)
     }
 }
 
