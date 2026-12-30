@@ -1400,6 +1400,9 @@ pub(super) fn analysis_canonical_cte(live: &str) -> String {
     LEFT JOIN cluster_fragment_index_jobs job
       ON request.cache_rank = 1 AND job.cache_key = request.result_cache_key
      AND job.target_node_id = request.target_node_id
+     -- Retirement ends this target's demand. The shared build can keep
+     -- serving another reader, but cannot revive the removed target.
+     AND NOT (request.state = 'cancelled' AND request.last_error_code IS 'node_removed')
     LEFT JOIN files ON files.id = request.file_id
     LEFT JOIN items ON items.id = files.item_id
   UNION ALL
@@ -1579,6 +1582,9 @@ pub(super) fn analysis_summary_cte(live: &str) -> String {
     LEFT JOIN cluster_fragment_index_jobs job
       ON job.cache_key = request.result_cache_key
      AND job.target_node_id = request.target_node_id
+     -- Retirement ends this target's demand. The shared build can keep
+     -- serving another reader, but cannot revive the removed target.
+     AND NOT (request.state = 'cancelled' AND request.last_error_code IS 'node_removed')
      -- A nonempty reference can attach a job in any state or age. An empty
      -- key can only attach if the job qualifies for the standalone window.
      AND (request.result_cache_key <> '' OR EXISTS (

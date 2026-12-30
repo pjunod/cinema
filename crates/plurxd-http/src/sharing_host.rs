@@ -1869,6 +1869,67 @@ pub(crate) async fn run(state: AppState, shutdown: CancellationToken, native_man
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_copy_publishes_and_replaces_bounded_payloads_in_the_held_directory() {
+        use plurx_core::fs_secure::SecureDirectory;
+
+        let root = tempfile::tempdir().expect("private copy fixture");
+        let parent = SecureDirectory::open(root.path())
+            .await
+            .expect("payload parent");
+        let payload = parent
+            .create_child_directory("payload")
+            .await
+            .expect("payload");
+        for bytes in [b"initial".as_slice(), b"next"] {
+            payload
+                .atomic_write_child_with_commit("init.mp4", bytes, |publish| publish())
+                .await
+                .expect("commit copy init");
+            assert_eq!(
+                std::fs::read(root.path().join("payload/init.mp4")).expect("read committed init"),
+                bytes
+            );
+        }
+        payload
+            .create_new_child("staged", b"pending")
+            .await
+            .expect("stage second copy");
+        assert!(!payload
+            .rename_child_noreplace("staged", "init.mp4")
+            .await
+            .expect("preserve winner"));
+        assert_eq!(
+            std::fs::read(root.path().join("payload/init.mp4")).expect("retained init"),
+            b"next"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_startup_files_and_directories_can_be_hardened_and_reopened() {
+        use plurx_core::fs_secure::{harden_private_path_blocking, open_read_nofollow_blocking};
+        use std::io::Read;
+
+        let root = tempfile::tempdir().expect("fixture root");
+        let directory = root.path().join("service");
+        std::fs::create_dir(&directory).expect("create service directory");
+        harden_private_path_blocking(&directory, true).expect("protect directory");
+
+        let path = directory.join("startup.dat");
+        std::fs::write(&path, b"fixture").expect("create startup file");
+        // Startup repeats this on each reopen, including an already private file.
+        for _ in 0..2 {
+            harden_private_path_blocking(&path, false).expect("protect file");
+            let mut file = open_read_nofollow_blocking(&path).expect("reopen file");
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).expect("read fixture");
+            assert_eq!(content, b"fixture");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn legacy_launchd_identity_requires_exact_process_and_owned_registration() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

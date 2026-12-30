@@ -149,11 +149,29 @@ Extra large are two; columns always fill the width evenly.
 | Screen | Renderings | What is built | Findings |
 |---|---|---|---|
 | Shell | `and-tab-home` · `ipad-home` · `ipad-shell` · `ipad-home-portrait` | §4.1. Portrait keeps the same card sizes and shows more rows | AND-28, IPAD-03 |
-| Home | `and-tab-home` · `ipad-home` | The Theater feature across the top with `Resume` and `Details`, then Continue Watching and poster rows on one margin | AND-18, IPAD-04 |
-| Title page | `and-tab-detail` · `ipad-detail` · `ipad-show` | Two panes that use the width: title, actions, selection line and synopsis on one side; seasons and episodes, or poster and credits, on the other | AND-11, IPAD-01, IPAD-02, IPAD-10 |
+| Home | `and-tab-home` · `ipad-home` | The feature fades at both edges. Its content moves down on tall windows, with a smaller offset in short ones. Shelves share the heading margin and omit the featured title from Continue Watching | AND-18, IPAD-04 |
+| Title page | `and-tab-detail` · `ipad-detail` · `ipad-show` | One scrolling page with wide artwork, actions below it and About beside Playback where space permits. A show opens on its play target with earlier episodes one tap away | AND-11, IPAD-01, IPAD-02, IPAD-10 |
 | Library | `ipad-library` | Columns fill the margins; each chip opens a popover attached to it, with a tick | IPAD-08 |
 | Live TV | `and-tab-live` · `ipad-live` | One toolbar row; picture with its controls and what is next on one side, the channel list on the other | AND-22, IPAD-13 |
 | Settings | `and-tab-settings` · `ipad-settings` | Category list beside one pane; poster size shows a live preview | AND-27, IPAD-07 |
+
+In Apple Rows, pin the letter index above the shelves. On narrow screens
+use a jump menu. Offer the groups in the current result set. A rewatch
+keeps completion history and shows remaining time in place of a second
+Watched label.
+
+In the touch player, center 30 and 10 second seeks around play or pause
+when seeking is available. Use the lower letterbox space first. In smaller
+windows keep the controls near the bottom and account for captions.
+Open Subtitles next to its button, even when the menu overlaps a caption.
+Show at most five tracks at once, scroll to the selection on reopening
+and keep Off and Close accessible. After the credits the episode countdown
+uses series art or a gradient, a centered title, Play now and Cancel.
+
+Show resolution, dynamic range and audio in that order. Use DVP5, DVP7,
+DVP8 or DVP8.1 when the profile is known and DV otherwise. Versions
+also lists known SDR, file size, bitrate, codec, container and the filename
+where available. A missing measurement displays a dash.
 
 ### 5.4 Shared libraries
 
@@ -207,10 +225,11 @@ when the viewer's own server is on the version that adds `show_title`.
 
 ### 5.5 Library channels
 
-Channels is a view of Live TV (`On now · Guide · Recordings · Channels` on a
-television and on a phone; tablets also list Channels in their rail or bar,
-and iPhone and iPad have their own Channels tab). It is drawn with Live TV's
-parts, not as a second page.
+On Android tablets the rail owns Live TV, Recordings and Channels. Each
+selects its own entry. With no rail, keep the view switcher available on
+every screen. Apple touch devices retain the Channels tab. In Live TV,
+select a programme to inspect it beside the guide on a tablet. The play
+button tunes directly. Compact windows can use a sheet.
 
 | Screen | Renderings | What is built |
 |---|---|---|

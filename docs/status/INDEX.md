@@ -4,8 +4,6 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 
 | First recorded | Effort | Now in |
 |---|---|---|
-| 2026-11-16 | Native prepared forward rendezvous | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
-| 2026-11-07 | Playback start: one engine, index by first play, one clock | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-19 | Dolby Vision F+ curve fit (FEL RPU re-fit) | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-09 | HDR enhancement source budget | [docs/streaming/STATUS-HISTORY.md](../streaming/STATUS-HISTORY.md) |
 | 2026-11-12 | Fast-lane throughput | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
@@ -106,7 +104,6 @@ Sections older than those above moved verbatim on 2026-09-24, 2026-09-25, 2026-0
 | 2026-09-01 | Artwork repair-fence claim flake (same CI job) | [docs/ci/STATUS-HISTORY.md](../ci/STATUS-HISTORY.md) |
 | 2026-09-01 | Exact-count cluster assertions (the `v0.3.0` release blocker) | [docs/cluster/STATUS-HISTORY.md](../cluster/STATUS-HISTORY.md) |
 | 2026-10-19 | Native server tray, startup policy and release upgrades | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
-| 2026-10-19 | Desktop Compose host controls | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-10-25 | Progressive subtitle setup repair | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-11-07 | Pipeline contract v2 (cinema slice) | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |
 | 2026-12-25 | One method for shared video copies | [docs/features/STATUS-HISTORY.md](../features/STATUS-HISTORY.md) |

@@ -1,5 +1,30 @@
 package tv.plurx.app.player
 
+import android.animation.ValueAnimator
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
+import tv.plurx.app.data.Item
+import tv.plurx.app.ui.LocalEncoreTouch
+import tv.plurx.app.ui.LocalEncoreTv
+import tv.plurx.app.ui.components.ItemArtwork
+import tv.plurx.app.ui.components.wideArt
+import tv.plurx.app.ui.theme.OverPicture
+import tv.plurx.app.ui.theme.OnBg
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -135,6 +160,8 @@ internal fun upNextKeys(state: UpNextState, skippable: Boolean): List<String> =
 internal fun UpNextCard(
     vm: AppViewModel,
     initial: UpNextTarget,
+    series: Item?,
+    onCancel: (Long?) -> Unit,
     autoplay: Boolean,
     onPlay: (PlaybackTarget) -> Unit,
     onClose: () -> Unit,
@@ -143,6 +170,7 @@ internal fun UpNextCard(
 ) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val encore = LocalEncoreTouch.current || LocalEncoreTv.current
     val tv = currentFormFactor() == FormFactor.Television
     var target by remember { mutableStateOf(initial) }
     var status by remember { mutableStateOf<BingeStatus?>(initial.showId?.let(vm::bingeCached)) }
@@ -244,32 +272,43 @@ internal fun UpNextCard(
     fun close() { if (!busy) onClose() }
     Dialog(
         onDismissRequest = ::close,
-        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !busy, dismissOnClickOutside = !busy),
+        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = !busy, dismissOnClickOutside = !busy, decorFitsSystemWindows = !encore),
     ) {
         RemoteRestricted()
-        Surface(
-            shape = MaterialTheme.shapes.large,
-            modifier = Modifier.fillMaxWidth(if (tv) .45f else .92f).widthIn(max = 560.dp).testTag("up-next-card"),
-        ) {
-            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        @Composable
+        fun content() {
+            Column(
+                Modifier.padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalAlignment = if (encore) Alignment.CenterHorizontally else Alignment.Start,
+            ) {
                 // Focus goes into the card when it opens and when it moves on
                 // to another episode; a state change refocuses only if it
                 // took the focused button away (above).
                 RequestInitialFocus(primary, token = target.episode.id)
-                Text(BingeCopy.text("upnext.kicker"), color = Accent, style = MaterialTheme.typography.labelLarge)
+                val ep = target.episode
+                val kicker = BingeCopy.text("upnext.kicker")
+                if (encore) (series?.title ?: ep.show_title)?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = OnBg, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                val number = listOfNotNull(ep.season_number?.let { "Season $it" }, ep.episode_number?.let { "Episode $it" }).joinToString(" · ")
+                Text(if (encore && number.isNotEmpty() && ep.title.isNotBlank()) "$kicker  /  $number" else kicker,
+                    color = Accent, style = MaterialTheme.typography.labelLarge)
                 Text(
-                    upNextTitle(target),
-                    style = MaterialTheme.typography.titleLarge,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                    if (encore && ep.title.isNotBlank()) ep.title else upNextTitle(target),
+                    style = if (encore) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.titleLarge,
+                    color = if (encore) OnBg else LocalContentColor.current,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    textAlign = if (encore) TextAlign.Center else TextAlign.Start,
                     modifier = Modifier.semantics { heading() },
                 )
                 val line = when {
-                    view.state == UpNextState.Ready && countdown != null -> BingeCopy.text("upnext.ready", "n" to countdown!!)
-                    view.state == UpNextState.Ready -> BingeCopy.text("upnext.kicker")
-                    else -> view.line
+                    view.state != UpNextState.Ready -> view.line
+                    encore -> null // The button carries the only countdown.
+                    countdown != null -> BingeCopy.text("upnext.ready", "n" to countdown!!)
+                    else -> kicker
                 }
-                Text(line, modifier = Modifier.testTag("up-next-line").semantics { liveRegion = LiveRegionMode.Polite })
+                line?.let { Text(it, color = if (encore) OnBg else LocalContentColor.current, modifier = Modifier.testTag("up-next-line").semantics { liveRegion = LiveRegionMode.Polite }) }
                 view.reason?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
                 if (view.state == UpNextState.Almost && view.pct != null) {
                     LinearProgressIndicator(
@@ -281,14 +320,22 @@ internal fun UpNextCard(
                 error?.let {
                     Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 }
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp, if (encore) Alignment.CenterHorizontally else Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     fun Modifier.tracked(key: String) = onFocusChanged { if (it.isFocused) focusedKey = key }.testTag(key)
                     if (view.state == UpNextState.Ready) {
                         TvButton(
                             onClick = { target.playback?.let(play) },
-                            modifier = Modifier.focusRequester(primary).tracked("up-next-play"),
-                        ) { Text(BingeCopy.text("upnext.play")) }
-                        TvTextButton(onClick = ::close, modifier = Modifier.tracked("up-next-cancel")) { Text(BingeCopy.text("upnext.cancel")) }
+                            modifier = Modifier.focusRequester(primary).tracked("up-next-play").semantics {
+                                if (encore && countdown != null) stateDescription = BingeCopy.text("upnext.ready", "n" to countdown!!)
+                            },
+                        ) {
+                            Text(BingeCopy.text("upnext.play"))
+                            if (encore && counting) countdown?.let {
+                                Spacer(Modifier.width(8.dp))
+                                UpNextSeconds(it)
+                            }
+                        }
+                        TvTextButton(onClick = { if (encore) onCancel(target.showId) else close() }, modifier = Modifier.tracked("up-next-cancel")) { Text(BingeCopy.text("upnext.cancel")) }
                     } else {
                         // While Skip is in flight its button and Close read as
                         // disabled but keep their focus (see inFlight).
@@ -305,5 +352,35 @@ internal fun UpNextCard(
                 }
             }
         }
+        if (encore) OverPicture {
+            val art = series?.wideArt ?: target.episode.wideArt
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF513B34), Color(0xFF141116)))).testTag("up-next-card")) {
+                art?.let { ItemArtwork(it, Modifier.fillMaxSize()) }
+                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                    0f to Color.Black.copy(alpha = .12f), .48f to Color.Black.copy(alpha = .44f), 1f to Color(0xFF111015),
+                )))
+                Column(
+                    Modifier.align(Alignment.BottomCenter).edgePadding(WindowInsetsSides.Horizontal + WindowInsetsSides.Vertical)
+                        .widthIn(max = 560.dp).fillMaxWidth().padding(bottom = if (tv) 32.dp else 16.dp).verticalScroll(rememberScrollState()),
+                ) { content() }
+            }
+        } else Surface(
+            shape = MaterialTheme.shapes.large,
+            modifier = Modifier.fillMaxWidth(if (tv) .45f else .92f).widthIn(max = 560.dp).testTag("up-next-card"),
+        ) { content() }
+    }
+}
+
+/** The text is also present when motion is reduced. TalkBack reads the button's state. */
+@Composable
+private fun UpNextSeconds(seconds: Int) {
+    val ink = LocalContentColor.current
+    Box(Modifier.size(28.dp).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+        if (ValueAnimator.areAnimatorsEnabled()) Canvas(Modifier.fillMaxSize().padding(2.dp)) {
+            val stroke = Stroke(width = 2.dp.toPx())
+            drawCircle(ink.copy(alpha = .25f), style = stroke)
+            drawArc(ink, -90f, 360f * seconds / UP_NEXT_COUNTDOWN_SEC, false, style = stroke)
+        }
+        Text("$seconds", style = MaterialTheme.typography.labelSmall)
     }
 }

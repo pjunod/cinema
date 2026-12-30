@@ -1,0 +1,15 @@
+[[fixes]]
+id = "apple.encore-tablet-playback"
+commits = ["93505fbca5bdf3f4265d76777708da2fabb854b0"]
+source = "clients/apple/Sources/EncorePlayer.swift"
+source_anchor = "enum EncoreSubtitlePlacement {"
+test = "clients/apple/Tests/EncorePlayerLayoutTests.swift"
+test_anchor = "func testSubtitlePickerStaysAboveItsButtonAndCapsOnlyTheTrackViewport() {"
+
+[[fixes]]
+id = "android.encore-tablet-playback"
+commits = ["65c196c699612578a6d146d04720dde06cdc7586"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/EncoreSubtitlePicker.kt"
+source_anchor = "internal fun EncoreSubtitlePicker(trigger: Rect, choices: List<RemoteChoice>, onClose: () -> Unit) {"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/EncorePlayerTest.kt"
+test_anchor = "fun touchSubtitlesReopenAtTheSelectionAndOffAndCloseStayInReach() {"

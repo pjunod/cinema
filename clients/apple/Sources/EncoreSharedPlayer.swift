@@ -163,7 +163,7 @@ enum EncoreSharedWords {
         let audio = tracks.first { $0.index == chosen } ?? tracks.first(where: \.default) ?? tracks.first
         return EncorePlayerText.pills(PlayerView.playbackBadges(
             source: facts.source, audio: audio, delivered: facts.deliveredDynamicRange, displayHDR: displayHDR,
-            deliveredDolbyVisionProfile: facts.deliveredDolbyVisionProfile, deliveredHDR10Plus: facts.deliveredHdr10Plus))
+            deliveredDolbyVisionProfile: facts.deliveredDolbyVisionProfile, deliveredHDR10Plus: facts.deliveredHdr10Plus), source: facts.source)
     }
 
     static func starting(_ plan: SharedPlaybackPlan, server: String) -> String {
@@ -390,6 +390,7 @@ struct EncoreSharedPlayerScreen: View {
     private static let dryTicks = 60
     @State private var chromeVisible = true
     @State private var hideGeneration = 0
+    @State private var encoreBottomStrip: CGFloat = 0
     @State private var panel: Panel?
     @State private var afterPanel: (() -> Void)?
     @State private var notice: String?
@@ -428,7 +429,8 @@ struct EncoreSharedPlayerScreen: View {
             Color.black.ignoresSafeArea()
             PlayerSurface(player: controller.player, pictureInPicture: pictureInPicture,
                           pgsOverlay: nil, captionWindow: captions.window,
-                          captionHint: controller.captionHintSource, allowsPictureInPicture: false).ignoresSafeArea()
+                          captionHint: controller.captionHintSource, allowsPictureInPicture: false,
+                          bottomChromeHeight: pictureInPicture.isActive ? 0 : encoreBottomStrip).ignoresSafeArea()
             switch phase {
             case .playing: playingLayer
             case .over: overLayer
@@ -437,8 +439,14 @@ struct EncoreSharedPlayerScreen: View {
         }
         .marqueeDarkGround()
         .diagnosticReportHost(owner: "shared-player")
+        #if os(iOS)
+        .onPreferenceChange(EncoreBottomStripHeight.self) { encoreBottomStrip = $0 }
+        .modifier(EncoreSubtitlePresentation(presented: compactSubtitles, scope: scope + ":panel",
+                                             trackCount: (plan.decision.presentation.subtitles ?? []).filter(\.isNativeHLS).count + captions.eligibleAssets.count,
+                                             choices: { choices(.subtitles) }, onDismiss: panelClosed))
+        #endif
         .remoteRestricted(panel != nil)
-        .remoteChoicePresentation(isPresented: Binding(get: { panel != nil }, set: { if !$0 { panel = nil } }),
+        .remoteChoicePresentation(isPresented: Binding(get: { panel != nil && !compactSubtitles }, set: { if !$0 { panel = nil } }),
                                   scope: scope + ":panel", backdrop: .video, onDismiss: panelClosed) {
             if let panel {
                 RemoteChoicePanel(scope: scope + ":panel", title: panel.rawValue.capitalized, choices: choices(panel),
@@ -483,6 +491,14 @@ struct EncoreSharedPlayerScreen: View {
         #else
         .modifier(PlayerSystemOverlayModifier(preferences: .resolve(controlsVisible: chromeVisible,
                                                                     persistentContentVisible: phase != .playing || panel != nil)))
+        #endif
+    }
+
+    private var compactSubtitles: Bool {
+        #if os(iOS)
+        panel == .subtitles
+        #else
+        false
         #endif
     }
 
@@ -537,7 +553,7 @@ struct EncoreSharedPlayerScreen: View {
         let pills = EncoreSharedWords.pills(plan, displayHDR: Caps.displayIsHDR)
         #if os(tvOS)
         return MarqueePlayerHeader(title: facts.heading, line: facts.line(durationMs: durationMs), bottom: $headerBottom) {
-            if !pills.isEmpty { MarqueePillRow(pills: pills, onScrim: true) }
+            if !pills.isEmpty { MarqueePillRow(pills: pills, sourceFormat: plan.decision.presentation.source?.hdrFormat, onScrim: true) }
             EncoreFromPill(serverName: facts.server)
         }
         #else
@@ -549,7 +565,7 @@ struct EncoreSharedPlayerScreen: View {
                 }
             }
             HStack(spacing: 6) {
-                ForEach(pills, id: \.self) { EncoreTouchPill(text: $0) }
+                ForEach(pills, id: \.self) { EncoreTouchPill(text: $0, sourceFormat: plan.decision.presentation.source?.hdrFormat) }
                 EncoreTouchPill(text: "From \(facts.server)", symbol: "person.2")
             }
         }
@@ -613,7 +629,7 @@ struct EncoreSharedPlayerScreen: View {
             HStack(alignment: .top) {
                 MarqueePlayerHeader(title: facts.heading, line: facts.line(durationMs: durationMs), bottom: $headerBottom) {
                     let pills = EncoreSharedWords.pills(plan, displayHDR: Caps.displayIsHDR)
-                    if !pills.isEmpty { MarqueePillRow(pills: pills, onScrim: true) }
+                    if !pills.isEmpty { MarqueePillRow(pills: pills, sourceFormat: plan.decision.presentation.source?.hdrFormat, onScrim: true) }
                     MarqueePlaybackMethodBadge(method: EncoreSharedWords.method(plan))
                     EncoreFromPill(serverName: facts.server)
                 }
@@ -673,16 +689,24 @@ struct EncoreSharedPlayerScreen: View {
         return EncoreTouchChrome(
             title: facts.heading, line: facts.line(durationMs: durationMs),
             pills: EncoreSharedWords.pills(plan, displayHDR: Caps.displayIsHDR),
+            sourceFormat: plan.decision.presentation.source?.hdrFormat,
             method: EncoreSharedWords.method(plan), onMethod: nil, from: facts.server,
-            time: durationMs > 0 ? (formatTime(position), EncorePlayerText.remaining(positionMs: position, durationMs: durationMs)) : nil
+            time: durationMs > 0 ? (formatTime(position), EncorePlayerText.remaining(positionMs: position, durationMs: durationMs)) : nil,
+            subtitles: AnyView(EncoreSubtitleButton(value: encoreSubtitleValue) { open(.subtitles) })
         ) {
             Button { navigation.performPhysicalAction(close) } label: { Image(systemName: "xmark") }
                 .buttonStyle(EncoreTouchRoundStyle(size: 44))
                 .accessibilityLabel("Close")
         } transport: {
-            transport(.back10).buttonStyle(EncoreTouchRoundStyle())
-            transport(.playPause).buttonStyle(EncoreTouchRoundStyle(size: 72, primary: true))
-            transport(.forward10).buttonStyle(EncoreTouchRoundStyle())
+            if durationMs > 0 {
+                transport(.back30).buttonStyle(EncoreTouchRoundStyle())
+                transport(.back10).buttonStyle(EncoreTouchRoundStyle())
+            }
+            transport(.playPause).buttonStyle(EncoreTouchRoundStyle(size: 52, primary: true))
+            if durationMs > 0 {
+                transport(.forward10).buttonStyle(EncoreTouchRoundStyle())
+                transport(.forward30).buttonStyle(EncoreTouchRoundStyle())
+            }
         } marker: {
             EmptyView()
         } timeline: {
@@ -693,7 +717,6 @@ struct EncoreSharedPlayerScreen: View {
         } options: {
             Group {
                 if hasAudioChoice { option("Audio", "speaker.wave.2", .audio) }
-                option("Subtitles", "captions.bubble", .subtitles)
                 option("Quality", "slider.horizontal.3", .quality)
                 option("More", "ellipsis", .more)
             }
@@ -703,6 +726,12 @@ struct EncoreSharedPlayerScreen: View {
 
     private func transport(_ action: PlayerTransportButton.Action) -> some View {
         PlayerTransportButton(action: action, isPlaying: playing, togglePlay: togglePlay, skip: skip)
+    }
+
+    private var encoreSubtitleValue: String {
+        if let asset = captions.selected { return asset.outputLanguage.uppercased() }
+        guard let selected = plan.rawSubtitleIndex else { return "Off" }
+        return plan.decision.presentation.subtitles?.first { $0.index == selected }?.language?.uppercased() ?? "On"
     }
 
     private func option(_ name: String, _ symbol: String, _ kind: Panel) -> some View {

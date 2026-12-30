@@ -1,0 +1,1 @@
+- **2026-12-29 · Encore tablet and player changes:** Codex (E-904AAFDCA5) updated both native clients for the [Encore design contract](../clients/ENCORE-DESIGN-CONTRACT.md#53-android-tablet-and-ipad). Focused tests cover playback, subtitle selection, tablet browsing, file comparisons and Live TV. Verify on devices at the next client release.
