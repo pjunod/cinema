@@ -2925,6 +2925,82 @@ async fn ahead_fill_at_the_budget_releases_only_unwatched_renditions() {
     run_ahead_fill_pressure(true).await;
 }
 
+/// One film larger than the budget: the space is held by parts this viewer
+/// has already left behind, with no other rendition on the node.
+#[cfg(unix)]
+async fn run_own_media_pressure(trial: bool) -> (Arc<Rendition>, VodServe, tempfile::TempDir) {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let mut viewer = synthetic_rendition(base.path()).await;
+    Arc::get_mut(&mut viewer)
+        .expect("unshared")
+        .working_set_budget = 128;
+    let last = viewer.plan.len() as u32 - 1;
+    viewer.attach_reader("viewer", last - 1).await;
+    if trial {
+        for reader in viewer.readers.lock().await.values_mut() {
+            reader.nonpreemptive_trial = true;
+        }
+    }
+    assert!(!viewer.reader_windows().await[0].covers(0));
+    for (index, bytes) in [(0, 160), (last - 1, 32)] {
+        viewer
+            .dir
+            .materialize(
+                &mut *viewer.manifest.lock().await,
+                index,
+                &vec![0; bytes],
+                now_ms(),
+            )
+            .await
+            .expect("viewer media");
+    }
+    let child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fake running producer");
+    viewer.slot.attach(child, last - 1).await;
+    viewer.slot.produced(last - 1).await;
+    serve
+        .shared
+        .renditions
+        .lock()
+        .await
+        .insert(viewer.key.clone(), Arc::clone(&viewer));
+    serve.shared.working_set.store(192, Relaxed);
+    assert_eq!(serve.shared.pool.blocked_on(&viewer.key), None);
+    driver_pass(&serve.shared, &viewer).await;
+    (viewer, serve, base)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ahead_fill_at_the_budget_releases_the_films_own_played_media() {
+    let (viewer, serve, _base) = run_own_media_pressure(false).await;
+    let last = viewer.plan.len() as u32 - 1;
+    {
+        let manifest = viewer.manifest.lock().await;
+        assert!(!manifest.state(0).expect("planned").is_materialized());
+        assert!(manifest.state(last - 1).expect("planned").is_materialized());
+    }
+    assert_eq!(serve.shared.working_set.load(Relaxed), 32);
+    assert!(
+        matches!(viewer.slot.belief().await, Producer::Running { .. }),
+        "the viewer's producer keeps its process"
+    );
+
+    let (trial, serve, _base) = run_own_media_pressure(true).await;
+    assert!(trial
+        .manifest
+        .lock()
+        .await
+        .state(0)
+        .expect("planned")
+        .is_materialized());
+    assert_eq!(serve.shared.working_set.load(Relaxed), 192);
+}
+
 #[tokio::test]
 async fn vod_working_set_pressure_keeps_a_second_request_when_the_first_reader_leaves() {
     let base = crate::test_tempdir().expect("base");

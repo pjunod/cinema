@@ -1079,7 +1079,7 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
         // while this one's manifest is held.
         let permit_wanted = new_start_wants_permit(shared, rendition, belief).await;
         let manifest = rendition.manifest.lock().await;
-        let (demands, prewarm_ledgers, initial_hardware) = {
+        let (demands, prewarm_ledgers, initial_hardware, fills_for_viewer) = {
             let mut readers = rendition.readers.lock().await;
             let initial_hardware = readers.take_initial_hardware();
             if !readers.is_empty() {
@@ -1091,7 +1091,16 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 .filter(|reader| !reader.authority_only && !reader.draining_after_prepared_commit)
                 .map(|reader| Arc::clone(&reader.marker_prewarm))
                 .collect::<Vec<_>>();
-            (demands, ledgers, initial_hardware)
+            // A private processed trial is speculative work with its own
+            // storage; it never takes ordinary media to run further ahead.
+            let fills_for_viewer = !rendition.ephemeral_processing
+                && rendition.private_storage.is_none()
+                && readers.values().any(|reader| {
+                    !reader.authority_only
+                        && !reader.draining_after_prepared_commit
+                        && !reader.nonpreemptive_trial
+                });
+            (demands, ledgers, initial_hardware, fills_for_viewer)
         };
         let handoff_requested = handoff.is_some();
         let copy_admissions = rendition.source_owners.copy_admissions();
@@ -1152,17 +1161,22 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
         {
             shared.reclaim_working_set(&rendition.key, position.working_set.release_limit());
         }
-        // Nobody is blocked yet, so this only takes media nobody is watching.
-        // Without it the producer waits at the budget until the viewer's
-        // buffer runs down to a blocked GET, beside bytes free to release.
-        if matches!(
-            decision.action,
-            Action::Suspend {
-                reason: crate::prodsched::Hold::WorkingSetFull { .. },
-                ..
+        // Ahead-fill met the budget with nobody blocked yet. Waiting here
+        // would run the viewer's buffer down to a blocked GET beside bytes
+        // that are free to release: first this rendition's own media outside
+        // every reader's window, then renditions nobody is watching.
+        if let Action::Suspend {
+            reason: crate::prodsched::Hold::WorkingSetFull { free_bytes },
+            ..
+        } = decision.action
+        {
+            if fills_for_viewer {
+                if manifest.has_evictable(&[], &windows) {
+                    decision.action = Action::MakeRoom { wanted: free_bytes };
+                } else {
+                    shared.reclaim_dormant_space(rendition, position.working_set.release_limit());
+                }
             }
-        ) {
-            shared.reclaim_dormant_space(rendition, position.working_set.release_limit());
         }
         // Record only this pass's decision. A later non-capacity decision
         // clears the reason, so the status cannot outlive the condition that
@@ -1496,12 +1510,13 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                         // Room may now exist; decide again promptly — and the
                         // freed bytes are node-wide news, so every other
                         // rendition's driver re-examines its hold too.
-                        if freed.bytes < wanted && shared.pool.blocked_on(&rendition.key).is_some()
-                        {
-                            shared.reclaim_working_set(
-                                &rendition.key,
-                                position.working_set.release_limit(),
-                            );
+                        if freed.bytes < wanted {
+                            let limit = position.working_set.release_limit();
+                            if shared.pool.blocked_on(&rendition.key).is_some() {
+                                shared.reclaim_working_set(&rendition.key, limit);
+                            } else if fills_for_viewer {
+                                shared.reclaim_dormant_space(rendition, limit);
+                            }
                         }
                         if freed.bytes > 0 {
                             rendition.kick();
