@@ -390,7 +390,9 @@ The Libraries page starts with `Group by`, then a shelf per library, each with
 `See All` beside its title. `Group by` and every `See All` are stops of their
 own: from any card, however far along, Up reaches that shelf's `See All` and
 Down the next shelf's. Up from the first `See All` is `Group by`, and Up again
-the tab. The page arrives on the first `See All`, or the one last used.
+the tab, with `Retry` between the two when the page could not refresh. The page
+arrives on your first library's `See All`, or on the one of yours last used.
+With only shared libraries there is no `Group by`.
 It shows a shelf per shared library after your own; an unreachable server is one notice with `Try again`, reached with Up and Down
 like any row.
 

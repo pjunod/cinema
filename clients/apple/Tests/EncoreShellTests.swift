@@ -51,6 +51,25 @@ final class EncoreShellTests: XCTestCase {
     }
     #endif
 
+    #if os(tvOS)
+    /// Rows build only the cards near the screen. A companion remote still
+    /// reaches one far along, past titles that are not controls.
+    func testACompanionReachesACardThatIsNotBuiltYet() throws {
+        let model = fixtureModel()
+        model.comingSoon = (0..<16).map { index in
+            ComingSoonEntry(date: "2027-01-\(10 + index)", kind: "movie", title: "Release \(index)", detail: "Cinema",
+                            hasFile: false, itemId: index == 0 || index == 14 ? 300 + index : nil)
+        }
+        let shell = try show(model: model)
+        for index in [0, 14] {
+            let key = EncoreTVHomeRow.key(model.comingSoon[index])
+            XCTAssertTrue(shell.navigation.focusControl(scope: "home", key: key))
+            settle(1.5)
+            XCTAssertEqual(shell.navigation.focusedKey, key)
+        }
+    }
+    #endif
+
     private struct Shell {
         let model: AppModel
         let navigation: RemoteNavigationCoordinator

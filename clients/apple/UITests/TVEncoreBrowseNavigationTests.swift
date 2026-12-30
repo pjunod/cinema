@@ -140,6 +140,31 @@ final class TVEncoreBrowseNavigationTests: TVNavigationTestCase {
         assertFocus(resume, in: app, context: "Encore Home Up from Retry")
     }
 
+    /// Drawing all of Home for a press is what made it lag behind the remote.
+    /// A refresh may draw it at any time, so one quiet move is the proof.
+    func testAMoveAlongARowDoesNotDrawThePage() throws {
+        let server = try TVNavigationServer(fullHome: true)
+        defer { server.stop() }
+        let app = openSignIn(origin: try server.start(), layout: .encore, posterSize: "m", theme: "marquee",
+                             defaults: ["plurx.uiReportHomeDraws": "YES"])
+        signInToFixture(in: app)
+        defer { app.terminate() }
+        assertFocus(app.buttons["theater-play"], in: app, context: "Home before its rows", captureOnSuccess: false)
+        remote.press(.down)
+        let band = app.otherElements["home-band-browse"]
+        func draws() throws -> Int { try XCTUnwrap(Int(band.value as? String ?? ""), app.debugDescription) }
+        waitForBand("Harbor of Glass", in: app)
+        var before = try draws(), each: [Int] = []
+        for title in ["The Ninth Orchard", "Paper Lanterns", "Cold Meridian", "Salt and Copper"] {
+            remote.press(.right)
+            waitForBand(title, in: app)
+            let now = try draws()
+            each.append(now - before)
+            before = now
+        }
+        XCTAssertEqual(each.min(), 0, "Page draws for each move: \(each)")
+    }
+
     /// Every heading on Libraries is one press from the titles beside it,
     /// wherever along the row the viewer is.
     func testLibrariesHeadingsAreReachedFromAnywhereInARow() throws {

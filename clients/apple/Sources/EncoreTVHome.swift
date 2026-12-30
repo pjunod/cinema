@@ -79,6 +79,17 @@ struct EncoreTVHomeRow: Identifiable, Equatable {
         }
     }
 
+    /// The card a companion remote asks for by its control's key, as the rail
+    /// lists it: a card that is not built yet is known by nothing else.
+    func listID(key: String) -> String? {
+        switch content {
+        case .landscape, .posters, .custom: return nil
+        case .binging(let cards, _): return cards.first { BingeRail.key($0) == key }?.id
+        case .comingSoon(let entries): return entries.first { Self.key($0) == key }?.id
+        }
+    }
+    static func key(_ entry: ComingSoonEntry) -> String { "shelf:3:comingsoon:" + entry.id }
+
     func subject(_ id: Int) -> EncoreTVSubject? {
         switch content {
         case .landscape(let items), .posters(let items): return items.first { $0.id == id }.map { EncoreTVSubject($0) }
@@ -102,6 +113,8 @@ final class EncoreTVFollower: ObservableObject {
     @Published private var loaded: [Int: ItemDetail] = [:]
     /// The card with focus, whether or not the band has reached it yet.
     private(set) var card: MarqueeCardFocus?
+    /// The card each row was left on, kept while a row is away from Home.
+    var remembered: [String: Int] = [:]
     /// Home takes its first focus once.
     var claimedFocus = false
     private var following: Task<Void, Never>?
@@ -140,6 +153,16 @@ final class EncoreTVFollower: ObservableObject {
     }
 }
 
+#if DEBUG
+/// How often the page was drawn, for the journey that proves a press along a
+/// row does not draw it. The band says it, and only when a test asks.
+@MainActor enum EncoreTVHomeDraws {
+    static var page = 0
+    private static let asked = UserDefaults.standard.bool(forKey: "plurx.uiReportHomeDraws")
+    static var reported: String { asked ? String(page) : "" }
+}
+#endif
+
 /// The controls of the band, and the unseen line that leads back to them.
 private enum EncoreTVBandAction: Hashable { case play, details, startOver, above }
 
@@ -165,6 +188,9 @@ struct EncoreTVHome<Recovery: View>: View {
     private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.28) }
 
     var body: some View {
+        #if DEBUG
+        let _ = (EncoreTVHomeDraws.page += 1)
+        #endif
         ZStack(alignment: .topLeading) {
             EncoreTVBand(follower: follower, feature: feature, opening: opening, small: small,
                          presentation: presentation, action: $action)
@@ -314,6 +340,9 @@ private struct EncoreTVBand: View {
             .padding(.top, small ? 8 : 0)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(small ? "home-band-browse" : "home-band-full")
+            #if DEBUG
+            .accessibilityValue(EncoreTVHomeDraws.reported)
+            #endif
         }
     }
 
@@ -441,9 +470,11 @@ private struct EncoreTVHomeRowView: View, Equatable {
                 if let value {
                     focused()
                     remembered = value.item
+                    follower.remembered[row.id] = value.item
                     follower.rest(on: value, in: row, model: model)
                 } else if let old { follower.leave(old) }
             }
+            .onAppear { remembered = remembered ?? follower.remembered[row.id] }
             .task(id: arrives) {
                 guard arrives, !follower.claimedFocus else { return }
                 try? await Task.sleep(for: .milliseconds(120))
@@ -516,7 +547,7 @@ private struct EncoreTVHomeRowView: View, Equatable {
         if entry.itemId != nil {
             Button(action: open) { picture }
                 .encoreTVCard($card, focus)
-                .remoteControl("shelf:3:comingsoon:" + entry.id, label: entry.title, activate: open)
+                .remoteControl(EncoreTVHomeRow.key(entry), label: entry.title, activate: open)
         } else {
             Button(action: open) { picture }
                 .encoreTVCard($card, focus)
@@ -562,11 +593,19 @@ private struct EncoreTVRail<Cards: View>: View {
                 .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
                 .foregroundStyle(Palette.onBg)
                 .accessibilityAddTraits(.isHeader)
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: MarqueeTVMetrics.cardSpacing) { cards }
-                    .padding(.vertical, 24)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: MarqueeTVMetrics.cardSpacing) { cards }
+                        .padding(.vertical, 24)
+                }
+                .scrollClipDisabled()
+                // A card far along is not built until it is scrolled to, and
+                // only a built card can take the focus a companion asks for.
+                .onChange(of: navigation.focusRequestRevision) { _, _ in
+                    guard let key = navigation.requestedFocus, let id = row.listID(key: key) else { return }
+                    proxy.scrollTo(id, anchor: .leading)
+                }
             }
-            .scrollClipDisabled()
             .padding(.vertical, -24)
             if let notice {
                 Text(notice)
