@@ -513,6 +513,79 @@ class DeployTurnCase(unittest.TestCase):
         self.hosts.run(a=self.deploy("a"))
         self.assertLess(self.events[0][2], 40)
 
+    def early(self, answer: str = "share " + SHA):
+        """An EarlyBuild whose compile is a recorded stand-in for Docker."""
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        process.terminate.side_effect = lambda: setattr(process.poll, "return_value", -15)
+        started: list[float] = []
+
+        def popen(command, **_kwargs):
+            self.assertEqual(command, ["docker", "compose", "build"])
+            started.append(self.hosts.now)
+            return process
+        for target, name, value in ((self.script, "pull", lambda: answer),
+                                    (self.script.subprocess, "Popen", popen)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return self.script.EarlyBuild(), process, started
+
+    def claim(self, name: str, early, delay: float = 0):
+        def work() -> None:
+            self.script.take_turn(self.registry, name, name, delay,
+                                  self.hosts.sleep, self.hosts.clock, early)
+            self.events.append((name, "start", self.hosts.now))
+        return work
+
+    def test_the_preferred_builder_compiles_while_its_claim_settles(self):
+        early, process, started = self.early()
+        self.hosts.run(a=self.claim("a", early))
+        self.assertEqual(len(started), 1)
+        self.assertGreaterEqual(self.events[0][2] - started[0], self.script.TURN_SETTLE)
+        process.terminate.assert_not_called()
+
+    def test_an_early_compile_stops_when_another_host_wins_the_turn(self):
+        early, process, started = self.early()
+        self.registry.slow["b"] = 6  # b's claim lands after a's, so b wins
+        with mock.patch.object(self.script.random, "uniform", return_value=0):
+            self.hosts.run(a=self.claim("a", early), b=self.deploy("b", build=60))
+        self.assertEqual([name for name, what, _ in self.events if what == "start"], ["b", "a"])
+        self.assertEqual(len(started), 1)  # and never again: b shared its image
+        process.terminate.assert_called_once()
+
+    def test_a_commit_already_shared_is_not_compiled_early(self):
+        early, _, started = self.early(answer="use " + IMAGE_ID)
+        self.hosts.run(a=self.claim("a", early))
+        self.assertEqual(started, [])
+
+    def test_only_an_explicit_zero_delay_compiles_early(self):
+        for value, expected in (("0", True), ("", False), ("30", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {
+                    "PLURX_IMAGE_REPOSITORY": REPOSITORY, "PLURXD_VARIANT": "cluster",
+                    "PLURX_DEPLOY_TURN_DELAY": value}), \
+                    mock.patch.object(self.script, "take_turn", return_value=0) as take, \
+                    mock.patch.object(self.script.subprocess, "Popen"):
+                self.script.turn(1)
+                self.assertIs(take.call_args.kwargs["early"] is not None, expected)
+
+    def test_a_failed_or_interrupted_early_compile_leaves_the_recipe_to_decide(self):
+        early, process, _ = self.early()
+        early.check()
+        early.start()
+        process.wait.return_value = 1
+        early.finish()
+        self.assertIn("building again", self.notes[-1])
+        process.wait.return_value = 0
+        with mock.patch.dict(os.environ, {
+                "PLURX_IMAGE_REPOSITORY": REPOSITORY, "PLURXD_VARIANT": "cluster",
+                "PLURX_DEPLOY_TURN_DELAY": "0"}), \
+                mock.patch.object(self.script, "EarlyBuild", return_value=early), \
+                mock.patch.object(self.script, "take_turn", side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, self.script.turn, 1)
+        process.terminate.assert_called_once()
+
     def test_a_dead_holder_is_passed_over(self):
         self.hosts.run(a=self.deploy("a", dies=True), b=self.deploy("b", delay=30))
         start = next(at for name, what, at in self.events if (name, what) == ("b", "start"))
