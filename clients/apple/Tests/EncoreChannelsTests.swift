@@ -235,26 +235,36 @@ final class EncoreChannelsTests: XCTestCase {
         for back in [{ change.step(to: self.channel(id: "a"), playing: "a", join: join) }, { change.select(self.channel(id: "a"), playing: "a", join: join) }] {
             change.step(to: channel(id: "b"), playing: "a", join: join)
             await settle()
-            XCTAssertTrue(change.waits(playing: "a"))
+            XCTAssertTrue(change.waits(watching: "a"))
             back()
             XCTAssertNil(change.target)
-            XCTAssertFalse(change.waits(playing: "a"))
+            XCTAssertFalse(change.waits(watching: "a"))
             waits.end()
             await settle()
         }
         XCTAssertEqual(joined, [])
     }
 
+    func testTheChannelOnScreenIsStartedAgainWhenItsPictureBrokeOffOrAnotherIsBeingJoined() async {
+        XCTAssertEqual(EncoreChannelChange.playing(watching: "a", busy: false, failed: false), "a")
+        for (busy, failed) in [(false, true), (true, false)] {
+            let change = EncoreChannelChange(pause: Waits().wait)
+            var joined: [String] = []
+            change.select(channel(id: "a"), playing: EncoreChannelChange.playing(watching: "a", busy: busy, failed: failed)) { joined.append($0.id) }
+            await settle()
+            XCTAssertEqual(joined, ["a"])
+        }
+    }
+
     func testTheControlsAreThePicturesAgainAsSoonAsTheChannelChosenPlays() async {
         let change = EncoreChannelChange(pause: Waits().wait)
         var joined: [String] = []
-        // Another is being joined, so the first is a change back.
-        change.select(channel(id: "a"), playing: nil) { joined.append($0.id) }
+        change.select(channel(id: "b"), playing: "a") { joined.append($0.id) }
         await settle()
-        XCTAssertEqual(joined, ["a"])
-        XCTAssertTrue(change.waits(playing: nil))
+        XCTAssertEqual(joined, ["b"])
+        XCTAssertTrue(change.waits(watching: "a"))
         XCTAssertNotNil(change.target, "still named for a moment")
-        XCTAssertFalse(change.waits(playing: "a"))
+        XCTAssertFalse(change.waits(watching: "b"))
         XCTAssertFalse(EncoreChannelControl.row(nil, changing: true).contains(.fromStart))
         XCTAssertTrue(EncoreChannelControl.row(nil, changing: true).contains(.playPause), "it keeps its place, and focus")
     }

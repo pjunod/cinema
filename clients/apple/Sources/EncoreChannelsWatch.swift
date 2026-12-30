@@ -87,9 +87,12 @@ final class EncoreChannelChange: ObservableObject {
 
     init(pause: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }) { self.pause = pause }
 
-    /// Whether the picture is still another channel's. [playing] is the channel
-    /// on screen, or nothing while one is being joined.
-    func waits(playing: String?) -> Bool { target.map { $0.id != playing } ?? false }
+    /// Whether the picture is still another channel's than the one named.
+    func waits(watching: String?) -> Bool { target.map { $0.id != watching } ?? false }
+
+    /// The channel that needs no start when it is chosen: the one on screen,
+    /// unless another is being joined or its picture has broken off.
+    static func playing(watching: String?, busy: Bool, failed: Bool) -> String? { busy || failed ? nil : watching }
 
     /// Names each channel as it is passed and joins the one the viewer stops on.
     /// Back on the one that is playing, nothing starts.
@@ -677,8 +680,10 @@ struct EncoreChannelFullScreen: View {
         change.select(target, playing: playing, join: watch)
     }
 
-    private var playing: String? { controller.busy ? nil : controller.watching?.id }
-    private var changing: Bool { change.waits(playing: playing) }
+    private var playing: String? {
+        EncoreChannelChange.playing(watching: controller.watching?.id, busy: controller.busy, failed: failure != nil)
+    }
+    private var changing: Bool { change.waits(watching: controller.watching?.id) }
 
     /// Pause is about the picture, which while the channel changes is another's.
     private func togglePause() { if !changing { Task { await controller.togglePause() } } }
