@@ -116,13 +116,19 @@ number, becomes part of the recipe.
 |---|---|
 | none / unknown / ≤ 0 | **master** (today's behaviour) |
 | 1–399 | phase 3 SDR (100); until then, master |
-| 400–599 | 400 |
-| 600–999 | 600 |
-| 1000–1599 | 1000 |
+| 400–499 | 400 |
+| 500–599 | 500 |
+| 600–799 | 600 |
+| 800–999 | 800 |
+| 1000–1399 | 1000 |
+| 1400–1599 | 1400 |
 | 1600–1999 | 1600 |
-| 2000–3999 | 2000 |
+| 2000–2499 | 2000 |
+| 2500–2999 | 2500 |
+| 3000–3999 | 3000 |
 | 4000–4999 | 4000 |
-| ≥ 5000 | master |
+| 5000 | 5000 |
+| > 5000 | master |
 
 **Every range starts at its bucket value.** Rendering above the display's
 peak brings back the display-side clipping this work exists to remove, so

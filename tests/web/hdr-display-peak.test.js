@@ -122,7 +122,7 @@ test("a learned-limit transcode keeps the replaced decision's source-video range
     "the server already said what the unchanged source delivers; Original must not lose it");
 });
 
-test("every client offers and accepts exactly the server's display targets",()=>{
+test("the native helper and every client use exactly the server's display targets",()=>{
   const list=(file,pattern)=>{
     const match=fs.readFileSync(file,"utf8").match(pattern);
     assert.ok(match,`${file}: ${pattern}`);return match[1].match(/\d+/g).map(Number);
@@ -137,6 +137,9 @@ test("every client offers and accepts exactly the server's display targets",()=>
     "web report":list(root+"detail/dynamic-range.js",/sdr\?\[100\]:\[([\d,]+)\]/),
     "linux report":list("clients/linux-player/plurx_player/badges.py",/HDR_DISPLAY_TARGETS = \(([^)]+)\)/),
   };
+  // The helper refuses a policy whose target it does not list; 100 is its SDR target.
+  const helper=list("tools/dv_processing/display_target.h",/buckets\[\] = \{([^}]+)\}/);
+  assert.deepEqual(helper,[100,...server],"native helper");
   for(const [name,values] of Object.entries(copies))assert.deepEqual(values,server,name);
   // Android and Apple build their report check from the same enum as the menu.
   const kotlin=fs.readFileSync("clients/android/app/src/main/java/tv/plurx/app/data/ViewerPreferences.kt","utf8");

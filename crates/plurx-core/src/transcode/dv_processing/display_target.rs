@@ -7,9 +7,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 pub const DISPLAY_TARGET_METHOD: &str = "dolby-closed-form-cm4-cm29-v6";
-/// The HDR peaks a title can be mapped to, ascending. Every client's setting offers exactly
-/// these and accepts only these back in a processing report
-/// (`tests/web/hdr-display-peak.test.js` compares the copies).
+/// The HDR peaks a title can be mapped to, ascending. The native helper refuses any
+/// other, and every client's setting offers exactly these and accepts only these back in a
+/// processing report (`tests/web/hdr-display-peak.test.js` compares the copies).
 pub const DISPLAY_TARGET_BUCKETS: [u32; 12] = [
     400, 500, 600, 800, 1000, 1400, 1600, 2000, 2500, 3000, 4000, 5000,
 ];
