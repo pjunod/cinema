@@ -1532,7 +1532,7 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
             } else {
                 row.target_node_id.as_str()
             };
-            let claimed = if id == "fenced-copy" {
+            let fence = if id == "fenced-copy" {
                 store
                     .establish_analysis_coordination(id, copy.clone(), now)
                     .await
@@ -1548,15 +1548,21 @@ async fn dead_analysis_failures_leave_needs_attention_everywhere() {
                         now + 500,
                     )
                     .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {id} is claimable"))
+                    .fence
             } else {
-                store.claim_analysis_request(node, now + 1, now + 500).await
-            }
-            .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
-            .unwrap_or_else(|| panic!("{backend}: {id} is claimable"));
-            assert_eq!(claimed.request_id, id, "{backend}");
+                let claimed = store
+                    .claim_analysis_request(node, now + 1, now + 500)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: claim {id}: {error}"))
+                    .unwrap_or_else(|| panic!("{backend}: {id} is claimable"));
+                assert_eq!(claimed.request_id, id, "{backend}");
+                claimed.fence
+            };
             assert!(
                 store
-                    .fail_analysis_request(id, node, claimed.fence, code, now + 2)
+                    .fail_analysis_request(id, node, fence, code, now + 2)
                     .await
                     .unwrap_or_else(|error| panic!("{backend}: fail {id}: {error}")),
                 "{backend}: {id}"
