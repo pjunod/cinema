@@ -5655,6 +5655,295 @@ async fn the_queue_worker_row_carries_its_ride_along() {
     assert!(row.fragments_indexed > 0, "{row:?}");
 }
 
+/// A targeted fragment-index job, resolved and queued but not yet built, over
+/// a store file a second connection can seed.
+struct QueuedIndexJob {
+    _fixture: crate::subtitle_ride_along::testing::Fixture,
+    _artwork: tempfile::TempDir,
+    _transcode_dir: tempfile::TempDir,
+    store: Arc<SqliteStore>,
+    connection: rusqlite::Connection,
+    jobs: Arc<JobManager>,
+    transcode: Arc<TranscodeManager>,
+    file: MediaFile,
+    request_id: String,
+    job_id: String,
+    cache_key: String,
+}
+
+impl QueuedIndexJob {
+    async fn new() -> Self {
+        use crate::subtitle_ride_along::testing::{fixture, Sub};
+        use plurx_core::store::ClusterFragmentIndexStore as _;
+
+        let fixture = fixture(0, &[Sub::Pgs]);
+        let artwork = tempfile::tempdir().expect("artwork");
+        let transcode_dir = crate::test_tempdir().expect("transcode");
+        let path = transcode_dir.path().join("index-job.db");
+        let store = Arc::new(SqliteStore::open(&path).expect("store"));
+        let file = catalogued_fixture(&store, &fixture).await;
+        let jobs = manager(store.clone(), artwork.path());
+        let transcode = Arc::new(TranscodeManager::new(
+            store.clone(),
+            transcode_dir.path().join("work"),
+            EncoderCaps::default(),
+            Pipeline::Cpu,
+        ));
+        let (request, _) = jobs
+            .request_file_analysis(file.id, false, "fragment_index", "admin")
+            .await
+            .expect("requested");
+        let node = jobs.coordinator.node_id().to_owned();
+        let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+        let policy = jobs.analysis_retry_policy().await;
+        let now = clock_ms();
+        let claimed = store
+            .claim_analysis_request_for_capacity(
+                &node,
+                Some(&engine),
+                now,
+                now + policy.lease_ms,
+                false,
+                false,
+                false,
+                &[],
+            )
+            .await
+            .expect("claim")
+            .expect("the request is claimable");
+        jobs.work_claimed_analysis_request(&claimed, &node, &engine, &transcode, policy)
+            .await;
+        let submitted = store
+            .analysis_request(&request.request_id)
+            .await
+            .expect("read")
+            .expect("request");
+        assert_eq!(submitted.state, "submitted", "{submitted:?}");
+        let connection = rusqlite::Connection::open(&path).expect("seed connection");
+        let job_id = connection
+            .query_row(
+                "SELECT job_id FROM background_job_waiters WHERE request_id = ?1",
+                [&request.request_id],
+                |row| row.get(0),
+            )
+            .expect("the queued job");
+        Self {
+            _fixture: fixture,
+            _artwork: artwork,
+            _transcode_dir: transcode_dir,
+            store,
+            connection,
+            jobs,
+            transcode,
+            file,
+            request_id: request.request_id,
+            job_id,
+            cache_key: submitted.result_cache_key,
+        }
+    }
+
+    /// Catalogue an index of this job's source under `cache_key` and keep its
+    /// bytes in this node's cache.
+    async fn hold_artifact(&self, cache_key: &str) {
+        use plurx_core::store::ClusterFragmentIndexStore as _;
+
+        let (source, pipeline): (String, String) = self
+            .connection
+            .query_row(
+                "SELECT json_extract(payload_json, '$.source_sha256'),
+                     json_extract(payload_json, '$.pipeline_digest')
+                   FROM background_jobs WHERE id = ?1",
+                [&self.job_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("payload");
+        let index = plurx_core::segplan::FragmentIndex::new(
+            1000,
+            vec![plurx_core::segplan::IndexRow {
+                dts: 0,
+                first_cto: None,
+                duration: 1000,
+                bytes: 100,
+                video_bytes: 90,
+                class: plurx_core::fmp4::CutClass::CleanIdr,
+            }],
+            "fixture-init",
+            crate::fragindex::identity_for(
+                &self.file,
+                plurx_core::transcode::CopyVideoOptions::new(false, false),
+            ),
+        );
+        let blob =
+            plurx_core::store::encode_cluster_fragment_index_blob(&index, &source, &pipeline)
+                .expect("blob");
+        self.catalogue_artifact(
+            cache_key,
+            &plurx_core::store::cluster_fragment_index_blob_sha256(&blob),
+            blob.len(),
+        );
+        let artifact = self
+            .store
+            .cluster_fragment_index_artifact(cache_key)
+            .await
+            .expect("lookup")
+            .expect("artifact");
+        crate::fragment_index_cluster::install_local_blob(
+            &crate::fragment_index_cluster::cache_root(self.transcode.runtime_cache_dir()),
+            &artifact,
+            &blob,
+        )
+        .await
+        .expect("install");
+    }
+
+    /// Catalogue an index of this job's source under `cache_key`, without its
+    /// bytes.
+    fn catalogue_artifact(&self, cache_key: &str, blob_sha256: &str, bytes: usize) {
+        let inserted = self
+            .connection
+            .execute(
+                "INSERT INTO cluster_fragment_index_artifacts (cache_key, file_id, source_size,
+                     source_mtime, source_sha256, pipeline_sha256, blob_sha256, bytes,
+                     built_by_node_id, built_at_ms)
+                 SELECT ?1, json_extract(payload_json, '$.file_id'),
+                     json_extract(payload_json, '$.source_size'),
+                     json_extract(payload_json, '$.source_mtime'),
+                     json_extract(payload_json, '$.source_sha256'),
+                     json_extract(payload_json, '$.pipeline_digest'), ?2, ?3, 'elsewhere', 1
+                   FROM background_jobs WHERE id = ?4",
+                rusqlite::params![cache_key, blob_sha256, bytes as i64, self.job_id],
+            )
+            .expect("catalogue");
+        assert_eq!(inserted, 1);
+    }
+
+    async fn work_until(&self, done: impl Fn(&rusqlite::Connection) -> bool) {
+        for _ in 0..80 {
+            Arc::clone(&self.jobs)
+                .work_cluster_fragment_index_queue(Arc::clone(&self.transcode))
+                .await;
+            if done(&self.connection) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+/// Production, 2026-12-30: a forced rebuild finished while an older request's
+/// job for the same index was still queued. The artifact lookup follows the
+/// serving head, so the older job, with that artifact already on disk, tried to publish the rebuild's artifact, was
+/// refused, and was requeued at once and uncharged, for days and with no end.
+#[tokio::test]
+async fn an_index_job_a_forced_rebuild_replaced_ends_once() {
+    use plurx_core::store::background_jobs::{BackgroundJobStore as _, JobState};
+    use plurx_core::store::ClusterFragmentIndexStore as _;
+
+    let queued = QueuedIndexJob::new().await;
+    let rebuilt = "7".repeat(64);
+    queued.hold_artifact(&rebuilt).await;
+    queued
+        .connection
+        .execute(
+            "INSERT INTO cluster_fragment_index_heads
+                 (logical_cache_key, generation_cache_key, request_id, updated_at_ms)
+             VALUES (?1, ?2, 'forced-rebuild', 1)",
+            [&queued.cache_key, &rebuilt],
+        )
+        .expect("move the head");
+    let job_id = queued.job_id.clone();
+    queued
+        .work_until(|connection| {
+            connection
+                .query_row(
+                    "SELECT state NOT IN ('queued', 'running') FROM background_jobs WHERE id = ?1",
+                    [&job_id],
+                    |row| row.get(0),
+                )
+                .expect("job state")
+        })
+        .await;
+
+    let job = queued
+        .store
+        .background_job(&queued.job_id)
+        .await
+        .expect("read")
+        .expect("job");
+    assert_eq!(job.state, JobState::Failed, "{job:?}");
+    assert_eq!(
+        job.last_error_code.as_deref(),
+        Some("publication_superseded")
+    );
+    let attempts = queued
+        .store
+        .job_attempts(&queued.job_id)
+        .await
+        .expect("attempts");
+    assert_eq!(attempts.len(), 1, "it is claimed once: {attempts:?}");
+    let request = queued
+        .store
+        .analysis_request(&queued.request_id)
+        .await
+        .expect("read")
+        .expect("request");
+    assert_eq!(
+        (request.state.as_str(), request.last_error_code.as_str()),
+        ("failed", "publication_superseded"),
+        "{request:?}"
+    );
+    let summary = queued
+        .store
+        .analysis_status_summary(None)
+        .await
+        .expect("summary");
+    assert_eq!(summary.attention, 0, "nothing is left to do about it");
+    assert_eq!(
+        queued
+            .store
+            .cluster_fragment_index_artifact(&queued.cache_key)
+            .await
+            .expect("lookup")
+            .expect("artifact")
+            .cache_key,
+        rebuilt,
+        "the rebuild still serves the file"
+    );
+}
+
+/// A build the catalog refuses (here, other bytes are already recorded under
+/// its key) spends an attempt, so it cannot read the whole file for ever.
+#[tokio::test]
+async fn an_index_build_the_catalog_refuses_is_charged() {
+    let queued = QueuedIndexJob::new().await;
+    queued.catalogue_artifact(&queued.cache_key, &"f".repeat(64), 128);
+    let refusals = |connection: &rusqlite::Connection| -> i64 {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM background_jobs
+                  WHERE instr(attempt_errors, 'publication_refused') > 0",
+                [],
+                |row| row.get(0),
+            )
+            .expect("refusals")
+    };
+    queued
+        .work_until(|connection| refusals(connection) > 0)
+        .await;
+    assert_eq!(refusals(&queued.connection), 1);
+    let (failed_attempts, not_before_ms, updated_at_ms): (i64, i64, i64) = queued
+        .connection
+        .query_row(
+            "SELECT failed_attempts, not_before_ms, updated_at_ms FROM background_jobs
+              WHERE instr(attempt_errors, 'publication_refused') > 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("refused job");
+    assert_eq!(failed_attempts, 1);
+    assert!(not_before_ms > updated_at_ms, "the retry waits");
+}
+
 /// C1: one admission decision through execution. A foreground stream that
 /// takes the source between the claim and the hash stops the read before its
 /// first byte, and the request goes back to the queue uncharged.

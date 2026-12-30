@@ -2428,7 +2428,8 @@ pub(crate) fn settle_retired_engine_request_sql() -> String {
 /// Terminal codes that say newer demand replaced the request, so running it
 /// again can only end the same way.
 const SUPERSEDED_ANALYSIS_CODES_SQL: &str =
-    "'pipeline_superseded', 'source_superseded', 'source_changed', 'source_deleted'";
+    "'pipeline_superseded', 'publication_superseded', 'source_superseded', 'source_changed', \
+     'source_deleted'";
 
 /// Terminal codes that are a verdict about the file itself: the work ran and
 /// this revision of the source cannot be done (the indexer's
@@ -4281,12 +4282,16 @@ fn class_from_code(code: u8) -> Option<CutClass> {
 pub(crate) const ANALYSIS_RESULT_TARGET_FORCE_SCHEMA: &str = "CREATE INDEX IF NOT EXISTS analysis_requests_result_target_force ON analysis_requests(result_cache_key, target_node_id, force_rebuild);";
 
 /// Production retention statement, shared by both backends and plan tests.
+/// A failed job is kept while its file is unchanged, as the verdict on that
+/// file. One that ended `publication_superseded` says nothing about the file:
+/// kept, it would refuse the key again once the newer index is itself pruned.
 #[doc(hidden)]
 pub const FRAGMENT_PRUNE_CANDIDATES: &str = "SELECT j.cache_key AS cache_key
                    FROM cluster_fragment_index_jobs j
                   WHERE (j.state IN ('ready', 'cancelled') OR (
                     j.state = 'failed' AND (
-                      NOT EXISTS (SELECT 1 FROM files current_file
+                      j.last_error_code = 'publication_superseded'
+                      OR NOT EXISTS (SELECT 1 FROM files current_file
                         WHERE current_file.id = j.file_id
                           AND current_file.size = j.source_size
                           AND current_file.mtime = j.source_mtime)
@@ -4318,7 +4323,8 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
                   FROM cluster_fragment_index_jobs terminal_job
                  WHERE (terminal_job.state IN ('ready', 'cancelled') OR (
                    terminal_job.state = 'failed' AND (
-                     NOT EXISTS (SELECT 1 FROM files current_file
+                     terminal_job.last_error_code = 'publication_superseded'
+                     OR NOT EXISTS (SELECT 1 FROM files current_file
                        WHERE current_file.id = terminal_job.file_id
                          AND current_file.size = terminal_job.source_size
                          AND current_file.mtime = terminal_job.source_mtime)
