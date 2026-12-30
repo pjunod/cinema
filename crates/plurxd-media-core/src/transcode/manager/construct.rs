@@ -2358,9 +2358,20 @@ impl TranscodeManager {
     /// scan and playback qualification still go first, and foreground work
     /// found at the turn refuses it.
     pub(crate) async fn admit_copy_preparation(&self, threads: usize) -> Option<FragmentAdmission> {
-        let heavy = self.queued_maintenance_turn().await?;
+        let heavy = self.output_preparation_turn().await?;
         let threads = threads.min(self.software_budget().await).max(1);
         self.admit_source_work_with_heavy(threads, heavy).await
+    }
+
+    /// The turn both output preparations wait for. Like soundtrack preparation
+    /// it leaves the lane to a text translation a viewer is watching: later
+    /// slices only try the lane, and a preparation can hold it for hours.
+    async fn output_preparation_turn(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if self.viewer_text_recent() {
+            return None;
+        }
+        let heavy = self.queued_maintenance_turn().await?;
+        (!self.viewer_text_recent()).then_some(heavy)
     }
 
     async fn admit_source_work(&self, threads: usize) -> Option<FragmentAdmission> {
@@ -2529,7 +2540,7 @@ impl TranscodeManager {
     /// before exact resolution. The rendition driver admits the real bundle.
     /// Queues for the lane as [`Self::admit_copy_preparation`] does.
     pub(crate) async fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
-        let heavy = self.queued_maintenance_turn().await?;
+        let heavy = self.output_preparation_turn().await?;
         let restart_admission = self.serving_authority.try_restart_admission().await?;
         // As in `admit_source_work_with_heavy`: pictures beside the lane leave
         // for the job that got it, rather than cost it the turn it waited for.

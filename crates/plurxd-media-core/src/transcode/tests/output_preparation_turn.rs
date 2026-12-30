@@ -279,6 +279,40 @@ async fn pictures_beside_the_lane_leave_for_an_output_at_its_turn() {
     }
 }
 
+/// Later slices of a text translation somebody watches only try the lane, so
+/// an output leaves its turn to them, whether they asked before or during the
+/// wait. Its row stays queued for the next pass.
+#[tokio::test]
+async fn an_output_leaves_its_turn_to_a_watched_text_translation() {
+    use crate::fragment_admission::SubtitleCapacity;
+    for encoded in [false, true] {
+        let (store, file, base) = d2_store_with_file().await;
+        let manager = node(&store, base.path());
+        let row = if encoded {
+            d2_queue_encoded_row_sized(&store, &file, NODE, "text", file.size, 64 << 20).await
+        } else {
+            d2_queue_copy_row(&store, &file, NODE, "text").await
+        };
+        let running = manager.admit_fragment(1).await.expect("maintenance runs");
+        let mut pass = PreparationPass::default();
+        let in_lane = Arc::clone(&pass.waiting);
+        let mut waiting = Box::pin(claim(&store, &manager, OUTPUTS, i64::MAX, &mut pass));
+        wait_in_lane(&mut waiting, &in_lane).await;
+        manager.note_viewer_text();
+        drop(running);
+        assert!(waiting.await.is_none(), "asked for during the wait");
+        assert_eq!(pass.refusals, BTreeMap::from([("lane_turn_refused", 1)]));
+        let mut pass = PreparationPass::default();
+        let next = claim(&store, &manager, OUTPUTS, i64::MAX, &mut pass).await;
+        assert!(next.is_none(), "asked for before the wait");
+        assert_eq!(d2_job_state(&store, &row).await, JobState::Queued);
+        assert!(
+            manager.admit_speech().await.is_some(),
+            "the next slice gets the lane"
+        );
+    }
+}
+
 #[tokio::test]
 async fn giving_up_ends_the_wait_and_leaves_no_place_in_the_queue() {
     let (store, file, base) = d2_store_with_file().await;
