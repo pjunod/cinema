@@ -2928,7 +2928,9 @@ async fn ahead_fill_at_the_budget_releases_only_unwatched_renditions() {
 /// One film larger than the budget: the space is held by parts this viewer
 /// has already left behind, with no other rendition on the node.
 #[cfg(unix)]
-async fn run_own_media_pressure(trial: bool) -> (Arc<Rendition>, VodServe, tempfile::TempDir) {
+async fn run_own_media_pressure(
+    trial: bool,
+) -> (Arc<Rendition>, Arc<VodServe>, tempfile::TempDir) {
     let base = crate::test_tempdir().expect("base");
     let serve = bare_serve(base.path());
     let mut viewer = synthetic_rendition(base.path()).await;
@@ -2938,9 +2940,13 @@ async fn run_own_media_pressure(trial: bool) -> (Arc<Rendition>, VodServe, tempf
     let last = viewer.plan.len() as u32 - 1;
     viewer.attach_reader("viewer", last - 1).await;
     if trial {
-        for reader in viewer.readers.lock().await.values_mut() {
-            reader.nonpreemptive_trial = true;
-        }
+        viewer
+            .readers
+            .lock()
+            .await
+            .get_mut("viewer")
+            .expect("attached viewer")
+            .nonpreemptive_trial = true;
     }
     assert!(!viewer.reader_windows().await[0].covers(0));
     for (index, bytes) in [(0, 160), (last - 1, 32)] {
