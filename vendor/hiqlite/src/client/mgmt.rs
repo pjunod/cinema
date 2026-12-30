@@ -1136,6 +1136,24 @@ impl Client {
         if let Some(mut listeners) = listeners {
             listeners.finish().await?;
         }
+        #[cfg(feature = "sqlite")]
+        {
+            // The state still owns a clone of the unmanaged SQLite pool.
+            // Waiting for the writer and Raft does not release those handles.
+            // All producers have retired above. Remove each reader, including
+            // any last checked-out lease, before admitting a directory move.
+            let readers = &state.raft_db.read_pool;
+            while readers.status().size > 0 {
+                let reader = readers
+                    .remove()
+                    .await
+                    .map_err(|error| Error::Error(error.to_string().into()))?;
+                reader
+                    .close()
+                    .map_err(|(_, error)| Error::Error(error.to_string().into()))?;
+            }
+            readers.close();
+        }
         Ok(())
     }
 

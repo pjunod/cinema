@@ -367,6 +367,9 @@ made-up URL and prevents the fork from being declared fully tracked.
   An idle monitor kept the read pool and mapped log alive after shutdown,
   blocking the SQLite import's directory rename on Windows. See
   `staged_shutdown_releases_monitor_state_before_storage_publication`.
+  Retained startup also removes and closes the read pool's connections
+  before handing back the database root. A still-referenced client must not
+  keep the SQLite image or its WAL sidecars open through activation.
   `src/app_state.rs`,
   `src/client/mod.rs` and `src/client/create.rs` carry the installed
   admission, the deferred backup configuration and the retained listener
