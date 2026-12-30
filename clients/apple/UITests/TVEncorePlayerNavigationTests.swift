@@ -154,9 +154,16 @@ final class TVEncorePlayerNavigationTests: TVNavigationTestCase {
         reachForSetup(libraries, in: app, limit: 8)
         assertFocus(libraries, in: app, context: "Encore Libraries tab")
         remote.press(.select)
-        let title = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Shared fixture title")).firstMatch
+        // The shelf and its full library both contain the fixture title.
+        // Open See All first, then select the card in the shared grid.
+        let shared = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'library-open-shared:'")).firstMatch
+        reachForSetup(shared, in: app, limit: 12)
+        assertFocus(shared, in: app, context: "Encore shared library opener")
+        remote.press(.select)
+        let title = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'shared:item:' AND label CONTAINS %@", "Shared fixture title")).firstMatch
         XCTAssertTrue(title.waitForExistence(timeout: 20), app.debugDescription)
-        reachForSetup(title, in: app, limit: 12)
+        reachForSetup(title, in: app, limit: 8)
+        assertFocus(title, in: app, context: "Encore shared title opener")
         remote.press(.select)
         let play = app.buttons["detail:play"]
         XCTAssertTrue(play.waitForExistence(timeout: 20), app.debugDescription)

@@ -309,7 +309,14 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
             XCTAssertTrue(onNow.waitForExistence(timeout: 15), app.debugDescription)
         }
         enterLiveTv()
-        reachForSetup(recordings, in: app, limit: 16)
+        // The saved Guide opens below the toolbar. Travel up through its
+        // actions before moving sideways across the view switcher.
+        let guide = page.buttons["Guide"]
+        for _ in 0..<5 where !onNow.hasFocus && !guide.hasFocus && !recordings.hasFocus {
+            remote.press(.up)
+        }
+        for _ in 0..<2 where !recordings.hasFocus { remote.press(.right) }
+        assertFocus(recordings, in: app, context: "Recordings opener")
         remote.press(.select)
         waitUntil("Recordings opens", app: app, timeout: 10) { rules.exists && !channel.exists }
         reachForSetup(onNow, in: app, limit: 8)

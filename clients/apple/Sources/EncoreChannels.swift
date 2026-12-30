@@ -517,7 +517,15 @@ struct EncoreChannelsPage: View {
             arrive()
         }
         .onChange(of: arrivalFacts) { _, _ in now = EncoreChannelsState.nowMs(); arrive() }
-        .onChange(of: focus) { _, value in if case .row(let id) = value { state.heldChannelId = id } }
+        .onChange(of: focus) { previous, value in
+            guard case .row(let id) = value else { return }
+            // tvOS moves to the nearest row before the detail button handles
+            // Left. Preserve the original channel for that return press.
+            switch previous {
+            case .action, .retry, .openTitle: break
+            default: state.heldChannelId = id
+            }
+        }
         .remoteChoicePresentation(isPresented: Binding(get: { state.panel != nil && !fullscreen }, set: { if !$0 { state.closePanel() } }),
                                   scope: EncoreChannelsState.panelScope, onDismiss: panelClosed) {
             EncoreChannelsPanel(state: state, controller: controller, nowMs: now, fullscreen: false, after: { afterPanel = $0 },
