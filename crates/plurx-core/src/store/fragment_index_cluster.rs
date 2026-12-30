@@ -4305,6 +4305,12 @@ pub const FRAGMENT_PRUNE_CANDIDATES: &str = "SELECT j.cache_key AS cache_key
                   ORDER BY MIN(j.updated_at_ms), j.cache_key LIMIT $2";
 
 /// Production retention statement, shared by both backends and plan tests.
+///
+/// Every node runs this on its serial apply path, so it seeks the keys in the
+/// JSON array `$2` and never reads the retained history. The array must be the
+/// whole result of `FRAGMENT_PRUNE_CANDIDATES` for the same cutoff and limit.
+/// Those are the `limit` keys with the oldest eligible job, so no other key can
+/// hold one of the `limit` oldest rows.
 #[doc(hidden)]
 pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_index_jobs
               WHERE (cache_key, target_node_id) IN (
@@ -4321,6 +4327,7 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
                          AND request.target_node_id = terminal_job.target_node_id
                          AND request.force_rebuild = 1))))
                    AND terminal_job.updated_at_ms < $1
+                   AND terminal_job.cache_key IN (SELECT value FROM json_each($2))
                    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_artifacts artifact
                      WHERE artifact.cache_key = terminal_job.cache_key)
                    AND NOT EXISTS (SELECT 1 FROM cluster_fragment_index_heads head
@@ -4336,7 +4343,7 @@ pub const FRAGMENT_PRUNE_TERMINAL_JOBS: &str = "DELETE FROM cluster_fragment_ind
                        AND active_request.state IN ('queued', 'running', 'submitted'))
                  ORDER BY terminal_job.updated_at_ms, terminal_job.cache_key,
                           terminal_job.target_node_id
-                 LIMIT $2
+                 LIMIT $3
               )";
 
 #[cfg(test)]
