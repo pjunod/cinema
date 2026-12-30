@@ -43,9 +43,9 @@ import androidx.compose.ui.unit.sp
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.ui.components.MediaFact
-import tv.plurx.app.ui.components.NetworkImage
-import tv.plurx.app.ui.components.imageUrl
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.itemResolutionFact
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
@@ -81,11 +81,11 @@ internal fun EncoreTouchFeature(feature: EncoreFeature, onPlay: () -> Unit, onDe
     )
     @Composable fun details(modifier: Modifier) = EncoreButton("Details", onDetails, modifier.remoteAction("home:feature:$FEATURE_DETAILS", "Details") { onDetails(); RemoteOutcome.Applied })
     @Composable fun Eyebrow() = Text(feature.eyebrow, color = OnBg, fontSize = 12.sp, letterSpacing = 0.1.em, fontWeight = FontWeight.SemiBold, maxLines = 1)
-    val art = item.backdrop ?: item.poster
+    val art = item.wideArt
     if (currentFormFactor() == FormFactor.Compact) {
         Column(Modifier.padding(horizontal = pageSide()).padding(bottom = 8.dp).fillMaxWidth().clip(encoreCorner()).background(SurfaceColor).testTag("encore-feature")) {
             Box(Modifier.fillMaxWidth().aspectRatio(380f / 214f).clickable(onClickLabel = "Details", onClick = onDetails)) {
-                NetworkImage(imageUrl(art), Modifier.fillMaxSize())
+                ItemArtwork(art, Modifier.fillMaxSize())
                 Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.3f to SurfaceColor.copy(alpha = 0f), 0.72f to SurfaceColor.copy(alpha = 0.82f), 1f to SurfaceColor)))
                 Column(Modifier.align(Alignment.BottomStart).padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Eyebrow()
@@ -94,7 +94,8 @@ internal fun EncoreTouchFeature(feature: EncoreFeature, onPlay: () -> Unit, onDe
             }
             Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(if (feature.inProgress) encoreContinueCaption(item) else encoreMeta(item), color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                episodeProgress(item)?.let { EncoreTrack(it, Modifier.fillMaxWidth()) }
+                item.shared?.let { EncoreFrom(it.serverName) }
+                encoreProgressFraction(item)?.let { EncoreTrack(it, Modifier.fillMaxWidth()) }
                 Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) { play(Modifier.weight(1f)); details(Modifier.weight(1f)) }
             }
         }
@@ -104,17 +105,18 @@ internal fun EncoreTouchFeature(feature: EncoreFeature, onPlay: () -> Unit, onDe
         catchingUnlessCancelled { facts(item.id) }.getOrNull()?.let { value = it }
     }
     Box(Modifier.fillMaxWidth().testTag("encore-feature")) {
-        EncoreBackdrop(art)
+        val top = (androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * 0.135f).coerceIn(44.dp, 134.dp)
+        EncoreBackdrop(art, Modifier.matchParentSize(), fadeTop = true)
         Column(
-            Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(horizontal = pageSide()).padding(top = 44.dp, bottom = 24.dp).widthIn(max = 560.dp),
+            Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(horizontal = pageSide()).padding(top = top, bottom = 28.dp).widthIn(max = 560.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Eyebrow()
             EncoreHeadline(item.show_title ?: item.title, 52)
             encoreEpisodeLine(item)?.let { Text(it, color = OnBg, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             Text(encoreMeta(item), color = Muted, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (pills.isNotEmpty()) EncoreFactsLine("", pills)
-            episodeProgress(item)?.let { EncoreProgress(it, encoreRemaining(item), Modifier.padding(top = 12.dp)) }
+            if (pills.isNotEmpty() || item.shared != null) EncoreFactsLine("", pills, from = item.shared?.serverName)
+            encoreProgressFraction(item)?.let { EncoreProgress(it, encoreRemaining(item), Modifier.padding(top = 12.dp)) }
             Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) { play(Modifier.width(184.dp)); details(Modifier.width(128.dp)) }
         }
     }

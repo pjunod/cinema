@@ -11,6 +11,11 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
+import androidx.media3.exoplayer.Renderer
+import android.os.Handler
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
@@ -162,6 +167,14 @@ internal class PlurxPlayerBuilder(private val context: Context, private val role
                 refusesTunneling = if (!requestsTunneling(role, isTelevision(context))) null else context.applicationContext.let { app ->
                     { format -> TunnelingMemory.refuses(app, format, tunnelingRefusals) }
                 }) else object : DefaultRenderersFactory(context) {
+                    override fun buildAudioRenderers(
+                        context: Context, extensionRendererMode: Int, mediaCodecSelector: MediaCodecSelector,
+                        enableDecoderFallback: Boolean, audioSink: AudioSink, eventHandler: Handler,
+                        eventListener: AudioRendererEventListener, out: ArrayList<Renderer>,
+                    ) {
+                        out.add(PlurxAudioRenderer(context, codecAdapterFactory, mediaCodecSelector,
+                            enableDecoderFallback, eventHandler, eventListener, audioSink) { false })
+                    }
                     override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean) =
                         super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams)?.let(playbackThread::watch)
                 })

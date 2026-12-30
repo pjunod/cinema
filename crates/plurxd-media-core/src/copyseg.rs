@@ -817,6 +817,74 @@ async fn rolling_split_reproduces_issued_children_in_a_new_sequence_epoch() {
     assert!(!refused.path().join("index.m3u8").exists());
 }
 
+/// A server upgraded to the shared picture constraints must still take over a
+/// Dolby Vision session whose viewer opened the earlier initialization.
+#[cfg(test)]
+#[tokio::test]
+async fn native_split_takeover_keeps_the_init_issued_before_shared_constraints() {
+    use sha2::Digest;
+
+    let (mut init, opening) = rolling_profile81_opening();
+    let config = init
+        .bytes
+        .windows(4)
+        .position(|kind| kind == b"hvcC")
+        .expect("fixture hvcC")
+        + 4;
+    // A UHD copy also declares non-packed pictures.
+    init.bytes[config + 6] = 0xb0;
+    let current = NativeSplitAuthor::new(init.clone()).expect("current author");
+    let audio = hex::encode(sha2::Sha256::digest(&current.audio_init().bytes));
+    let earlier = fmp4::video_splice::SpliceVideoFormat::with_ordinary_constraints(
+        current.ordinary_video_init(),
+        48_000,
+    )
+    .expect("earlier format");
+    assert_ne!(
+        earlier.init().bytes,
+        current.video_format().init().bytes,
+        "the fixture must declare the constraint the shared init drops"
+    );
+    let layout_of = |bytes: &[u8]| RollingHlsLayout::SplitV1 {
+        video: hex::encode(sha2::Sha256::digest(bytes)),
+        audio: audio.clone(),
+        audio_index: 2,
+    };
+
+    for issued in [&earlier.init().bytes, &current.video_format().init().bytes] {
+        let layout = layout_of(issued);
+        let root = crate::test_tempdir().expect("next owner directory");
+        let inventory = std::sync::Arc::new(
+            NativeSplitInventory::with_budget(0, u64::MAX)
+                .with_audio_index(Some(2))
+                .with_expected_layout(Some(layout.clone())),
+        );
+        let mut writer = SessionDir::new(root.path().to_owned(), 0, 16, None);
+        writer.split_inventory = Some(std::sync::Arc::clone(&inventory));
+        writer.write_init(&init).await.expect("issued init");
+        writer.write_segment(&opening).await.expect("issued media");
+        assert_eq!(
+            &tokio::fs::read(root.path().join("init.mp4"))
+                .await
+                .expect("published init"),
+            issued,
+        );
+        assert_eq!(
+            inventory.seal_for_activation().expect("same layout"),
+            Some(layout)
+        );
+    }
+
+    let refused = crate::test_tempdir().expect("mismatched owner directory");
+    let mut writer = SessionDir::new(refused.path().to_owned(), 0, 16, None);
+    writer.split_inventory = Some(std::sync::Arc::new(
+        NativeSplitInventory::with_budget(0, u64::MAX)
+            .with_audio_index(Some(2))
+            .with_expected_layout(Some(layout_of(b"another init"))),
+    ));
+    assert!(writer.write_init(&init).await.is_err());
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
 async fn native_fel_exact_successor_wakes_flow_before_render_finishes() {
@@ -2605,12 +2673,15 @@ impl SessionDir {
                 .flatten();
             let author = in_band_author.map_or_else(
                 || {
-                    RollingSplitAuthor::new(
+                    RollingSplitAuthor::new_for_issued(
                         init.clone(),
                         inventory.project_unprocessed,
                         inventory.eac3_channels,
+                        match &inventory.expected_layout {
+                            Some(RollingHlsLayout::SplitV1 { video, .. }) => Some(video.as_str()),
+                            _ => None,
+                        },
                     )
-                    .and_then(|author| Ok((author.init_ids()?, author)))
                 },
                 Ok,
             );
@@ -3337,8 +3408,42 @@ pub(crate) async fn run_observed<R: AsyncRead + Unpin>(
         limits,
         source,
         video,
+        true,
         grants,
         measurement,
+        None,
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// [`run`], for a pipe that may begin at a seek.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn run_from<R: AsyncRead + Unpin>(
+    src: R,
+    dir: PathBuf,
+    session_id: &str,
+    limits: Limits,
+    source: &MediaFile,
+    video: plurx_core::transcode::CopyVideoOptions,
+    from_film_start: bool,
+) -> Outcome {
+    run_observed_retained(
+        src,
+        dir,
+        session_id,
+        limits,
+        source,
+        video,
+        from_film_start,
+        None,
+        None,
         None,
         None,
         #[cfg(target_os = "linux")]
@@ -3365,6 +3470,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
     limits: Limits,
     source: &MediaFile,
     video: plurx_core::transcode::CopyVideoOptions,
+    from_film_start: bool,
     grants: Option<WriteGrants>,
     measurement: Option<
         std::sync::Arc<std::sync::Mutex<crate::rolling_output::RollingOutputMeasurement>>,
@@ -3419,6 +3525,7 @@ pub(crate) async fn run_observed_retained<R: AsyncRead + Unpin>(
         limits,
         source,
         video,
+        from_film_start,
         film_zero_seconds,
         cancellation,
     )
@@ -3441,6 +3548,35 @@ async fn blocking_reserved_write<T: Send + 'static>(
     tokio::task::spawn_blocking(move || (write(), reservation))
         .await
         .map_err(std::io::Error::other)
+}
+
+/// Assert that a muxed copy's fragment sends its sound in groups, each right
+/// behind a keyframe, and count the groups.
+#[cfg(test)]
+pub(crate) fn sound_groups_at_keyframes(
+    fragment: &plurx_core::fmp4::Fragment,
+    video: u32,
+    audio: u32,
+) -> usize {
+    let mut runs: Vec<_> = fragment
+        .tracks
+        .iter()
+        .flat_map(|track| track.runs.iter().map(move |run| (track.track_id, run)))
+        .collect();
+    runs.sort_by_key(|(_, run)| run.data_offset);
+    assert_eq!(runs[0].0, video, "a picture opens the payload");
+    assert_eq!(runs[0].1.data_offset, fragment.mdat_payload.start);
+    let mut groups = 0;
+    for pair in runs.windows(2) {
+        if pair[1].0 == audio {
+            let (track, keyframe) = pair[0];
+            assert_eq!(track, video, "sound follows a picture");
+            assert_eq!(keyframe.samples.len(), 1, "sound follows one picture");
+            assert!(keyframe.samples[0].is_sync(), "that picture is a keyframe");
+            groups += 1;
+        }
+    }
+    groups
 }
 
 #[cfg(test)]
@@ -3799,7 +3935,7 @@ mod tests {
     /// The rolling session asks for the copy's sample order itself, so this
     /// reads the order off the segments it published.
     #[tokio::test]
-    async fn a_rolling_copy_publishes_its_sound_ahead_of_its_pictures() {
+    async fn a_rolling_copy_publishes_its_sound_at_each_keyframe() {
         let limits = Limits {
             floor_seconds: 3,
             first_floor_seconds: 1,
@@ -3813,7 +3949,7 @@ mod tests {
             panic!("{outcome:?}");
         };
         let init = std::fs::read(dir.path().join("init.mp4")).expect("init");
-        let mut both = 0;
+        let (mut both, mut groups) = (0, 0);
         for index in 0..counts.segments {
             let mut reader = FragmentReader::new();
             reader.push(&init);
@@ -3835,12 +3971,11 @@ mod tests {
                 panic!("fragment");
             };
             if let (Some(audio), Some(video)) = (fragment.track(audio), fragment.track(video)) {
-                assert_eq!(audio.runs[0].data_offset, fragment.mdat_payload.start);
-                assert!(video.runs[0].data_offset > audio.runs[0].data_offset);
                 both += 1;
+                groups += sound_groups_at_keyframes(&fragment, video.track_id, audio.track_id);
             }
         }
-        assert!(both >= 2, "{counts:?}");
+        assert!(both >= 2 && groups > both, "{counts:?} {groups} groups");
     }
 
     #[test]

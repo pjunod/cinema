@@ -146,6 +146,13 @@ const MEMBERSHIP_ADMISSION_TIMEOUT: Duration =
 #[cfg(feature = "hiqlite-store")]
 const SNAPSHOT_CATCHUP_GRACE: Duration = crate::cluster::timing::startup::SNAPSHOT_CATCHUP_GRACE;
 #[cfg(feature = "hiqlite-store")]
+const CLOCK_REFUSAL_RETRY_INTERVAL: Duration =
+    crate::cluster::timing::clock::CLOCK_REFUSAL_RETRY_INTERVAL;
+#[cfg(feature = "hiqlite-store")]
+const CLOCK_PROMOTION_RESERVE: Duration = crate::cluster::timing::clock::CLOCK_PROMOTION_RESERVE;
+#[cfg(feature = "hiqlite-store")]
+const CLOCK_JOIN_FINALIZE_WAIT: Duration = crate::cluster::timing::clock::CLOCK_JOIN_FINALIZE_WAIT;
+#[cfg(feature = "hiqlite-store")]
 const JOIN_CONNECT_TIMEOUT: Duration = crate::cluster::timing::startup::JOIN_CONNECT_TIMEOUT;
 #[cfg(feature = "hiqlite-store")]
 const JOIN_TOTAL_TIMEOUT: Duration = crate::cluster::timing::startup::JOIN_TOTAL_TIMEOUT;
@@ -321,6 +328,12 @@ impl SelectedStore {
             ),
             &self._daemon_lock,
         )
+    }
+
+    /// Keep the installation locked until this process exits, even after this
+    /// store is shut down and dropped. For the daemon only.
+    pub fn retain_daemon_lock_until_process_exit(&self) -> Result<(), StoreError> {
+        crate::storage::native::retain_lock_until_process_exit(&self._daemon_lock)
     }
 
     /// Read-only watch-state replication projection for the server API.
@@ -596,14 +609,16 @@ async fn complete_startup_observation(
         .start(membership.clone(), identity.node_id.clone())
         .await?;
     let guard = membership.clock_guard();
-    // Advisory only. The enforcement switch lives in the replicated store,
-    // which is not readable yet, so startup never waits on clock evidence.
+    // This node's own guard is advisory here: the daemon applies the stored
+    // switch once it runs. The leader's guard is not, and the leader admits
+    // the promotion, so only its answer says whether there is evidence to
+    // wait for.
     startup_clock_advisory(&guard, "observation");
     if role == ClusterRole::Voter {
-        client
-            .promote_after_clock_observation(deadline)
-            .await
-            .map_err(|error| StoreError::Database(format!("startup promotion: {error}")))?;
+        promote_once_clock_is_measured(deadline, || {
+            client.promote_after_clock_observation(deadline)
+        })
+        .await?;
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(StoreError::Database(
@@ -629,9 +644,62 @@ async fn complete_startup_observation(
         .map_err(|error| StoreError::Database(error.to_string()))
 }
 
+/// Ask the leader for this node's vote, waiting while its clock guard has no
+/// bounded measurement of the voter set and this node.
+///
+/// Admitting this node as a learner changed the leader's roster, which drops
+/// every sample it held. An enforcing leader therefore refuses until its next
+/// observation round, which this node's own first clock probe normally asks
+/// for within a second or two. That refusal is made before a membership change
+/// is proposed, so asking again cannot submit a second one. Every other
+/// failure may have been submitted and is returned at once, never repeated.
+/// The original startup deadline bounds the wait, less the reserve a late
+/// admission needs to take effect, and a leader that still refuses then
+/// refuses this start.
+#[cfg(feature = "hiqlite-store")]
+async fn promote_once_clock_is_measured<S, F>(
+    deadline: tokio::time::Instant,
+    mut submit: S,
+) -> Result<(), StoreError>
+where
+    S: FnMut() -> F,
+    F: std::future::Future<Output = Result<(), hiqlite::Error>>,
+{
+    let mut waiting = false;
+    loop {
+        let Err(error) = submit().await else {
+            return Ok(());
+        };
+        let Some(cause) = super::membership::unproposed_clock_refusal(&error) else {
+            return Err(StoreError::Database(format!("startup promotion: {error}")));
+        };
+        let retry = tokio::time::Instant::now() + CLOCK_REFUSAL_RETRY_INTERVAL;
+        if retry + CLOCK_PROMOTION_RESERVE >= deadline {
+            return Err(StoreError::Database(format!(
+                "startup promotion: {}: the cluster leader's enforced clock guard refused this \
+                 node's vote for as long as this start could wait; its last answer was: {cause}. \
+                 The leader must hold a current measurement of this node and of every voter, \
+                 each at most {} ms from its own clock. Check that every voter is up, that time \
+                 is synchronized on all of them, the leader and this node, and that the leader \
+                 can reach this node's HTTP address",
+                super::clock::CLOCK_REFUSAL_CODE,
+                super::clock::CLOCK_OFFSET_REFUSAL_MS
+            )));
+        }
+        if !waiting {
+            waiting = true;
+            tracing::info!(
+                %cause,
+                "waiting for the cluster leader to measure this node's clock before promotion"
+            );
+        }
+        tokio::time::sleep_until(retry).await;
+    }
+}
+
 /// Log what the clock guard currently observes, without waiting or refusing.
-/// Startup runs before the replicated enforcement setting is readable, so the
-/// guard stays advisory here; the activation admission that follows counts an
+/// Startup runs before the daemon applies the replicated enforcement setting,
+/// so this node's guard stays advisory here; the activation admission that follows counts an
 /// advisory refusal (`plurx_cluster_clock_advisory_refusals_total`) when the
 /// evidence is incomplete, and the daemon applies the stored setting later.
 #[cfg(feature = "hiqlite-store")]
@@ -1368,21 +1436,46 @@ async fn finalize_pending_join(
         .prepare_purpose_master(Arc::clone(&selected.credential_key))
         .await
         .map_err(|error| StoreError::Migration(format!("{}: {}", error.code(), error)))?;
-    finalize_remote_join(
-        &payload,
-        FinalizeJoinRequest {
-            token_digest,
-            raft_id: membership.raft_id,
-            node_id: selected.identity.node_id.clone(),
-        },
-    )
-    .await?;
+    let request = FinalizeJoinRequest {
+        token_digest,
+        raft_id: membership.raft_id,
+        node_id: selected.identity.node_id.clone(),
+    };
+    finalize_once_clock_is_measured(|| finalize_remote_join(&payload, request.clone())).await?;
     std::fs::remove_file(path)
         .map_err(|error| migration_io("removing redeemed token", path, error))?;
     if let Some(parent) = path.parent() {
         sync_directory(parent)?;
     }
     Ok(())
+}
+
+/// Finalize the join token, waiting while the coordinator's clock guard
+/// re-measures the voter set that this node's promotion just changed.
+///
+/// The clock refusal comes before the token is touched, and finalizing twice
+/// is idempotent. Any other failure is returned at once; the caller keeps the
+/// token file and the next start tries again.
+#[cfg(feature = "hiqlite-store")]
+async fn finalize_once_clock_is_measured<S, F>(mut submit: S) -> Result<(), StoreError>
+where
+    S: FnMut() -> F,
+    F: std::future::Future<Output = Result<(), StoreError>>,
+{
+    let until = tokio::time::Instant::now() + CLOCK_JOIN_FINALIZE_WAIT;
+    loop {
+        let outcome = submit().await;
+        let refused_for_clock = matches!(
+            &outcome,
+            Err(StoreError::Migration(message))
+                if message.split(':').next() == Some(super::clock::CLOCK_REFUSAL_CODE)
+        );
+        let retry = tokio::time::Instant::now() + CLOCK_REFUSAL_RETRY_INTERVAL;
+        if !refused_for_clock || retry >= until {
+            return outcome;
+        }
+        tokio::time::sleep_until(retry).await;
+    }
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -1834,6 +1927,12 @@ fn install_default_crypto_provider() {
 /// A node with peers is left to Hiqlite, whose catch-up from the leader is the
 /// correct recovery there and does not fork membership.
 ///
+/// **Condemned state machine.** Hiqlite marks a database it found damaged, or
+/// left with half of an entry applied, beside its lock file. Preserving that
+/// image would keep the damage and discard the snapshot and log that repair
+/// it, so with an intact local snapshot recovery is left to Hiqlite here too.
+/// Without one, the image is the only copy of the activated data and is preserved.
+///
 /// **Missing state machine.** If the database is already gone (auto-heal
 /// deleted it and a crash landed before the rebuild wrote it back), there is
 /// nothing to preserve and the peer count is unknown. With the address
@@ -1875,6 +1974,30 @@ fn readdress_single_voter_if_needed(config: &Config) -> Result<(), StoreError> {
     };
     if !address_changed && !ungraceful_shutdown {
         return Ok(());
+    }
+
+    if ungraceful_shutdown && path_exists(&active.join("state_machine").join("lock.rebuild"))? {
+        if has_intact_state_machine_snapshot(&active)? {
+            if address_changed {
+                return Err(StoreError::Migration(
+                    "cluster.advertise_host changed, but this node's database is damaged or \
+                     half-applied and must be rebuilt first; start once with the previous \
+                     advertise_host (or without one, if none was set), then change the address"
+                        .to_owned(),
+                ));
+            }
+            tracing::warn!(
+                "this node's database is damaged or half-applied; Hiqlite rebuilds it from the \
+                 latest local snapshot and the local Raft log, and catches up from the leader if \
+                 this node has peers"
+            );
+            return Ok(());
+        }
+        tracing::error!(
+            "this node's database is damaged or half-applied and there is no intact local \
+             snapshot to rebuild it from; a sole voter keeps it as it is, because it is the only copy. \
+             Restore this node from a backup"
+        );
     }
 
     let marker = read_activation_marker(&active)?;
@@ -2120,6 +2243,48 @@ fn has_local_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
     path_exists(&snapshots.join(id.to_string()))
 }
 
+/// Whether the snapshot Hiqlite would restore can be read from end to end.
+/// Hiqlite deletes the database before it opens that snapshot, so a sole voter
+/// must not give up a damaged database for a snapshot that is damaged too.
+#[cfg(feature = "hiqlite-store")]
+fn has_intact_state_machine_snapshot(active: &Path) -> Result<bool, StoreError> {
+    if !has_local_state_machine_snapshot(active)? {
+        return Ok(false);
+    }
+    let snapshots = active.join("state_machine").join("snapshots");
+    let pending = snapshots.join("pending");
+    let pointer = if path_exists(&pending)? {
+        pending
+    } else {
+        snapshots.join("current")
+    };
+    let value = std::fs::read_to_string(&pointer)
+        .map_err(|error| migration_io("reading", &pointer, error))?;
+    let Ok(id) = uuid::Uuid::parse_str(value.trim()) else {
+        return Ok(false);
+    };
+    let snapshot = snapshots.join(id.to_string());
+    let verdict = Connection::open_with_flags(
+        &snapshot,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|connection| {
+        connection.query_row("SELECT data FROM _metadata WHERE key = 'meta'", [], |_| {
+            Ok(())
+        })?;
+        connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+    });
+    let intact = matches!(&verdict, Ok(verdict) if verdict == "ok");
+    if !intact {
+        tracing::error!(
+            snapshot = %snapshot.display(),
+            ?verdict,
+            "the local state-machine snapshot is damaged"
+        );
+    }
+    Ok(intact)
+}
+
 #[cfg(feature = "hiqlite-store")]
 fn snapshot_hiqlite_state_machine(source: &Path, target: &Path) -> Result<(), StoreError> {
     snapshot_sqlite_file(source, target)?;
@@ -2144,8 +2309,7 @@ fn snapshot_hiqlite_state_machine(source: &Path, target: &Path) -> Result<(), St
             ))
         })?;
     drop(connection);
-    File::open(target)
-        .and_then(|file| file.sync_all())
+    crate::storage::durability::sync_regular(target)
         .map_err(|error| migration_io("syncing", target, error))
 }
 
@@ -3279,8 +3443,7 @@ fn snapshot_sqlite_file(source: &Path, target: &Path) -> Result<(), StoreError> 
             })?;
     }
     drop(target_connection);
-    File::open(target)
-        .and_then(|file| file.sync_all())
+    crate::storage::durability::sync_regular(target)
         .map_err(|error| migration_io("syncing", target, error))
 }
 
@@ -4130,6 +4293,34 @@ impl Drop for PendingStartupClient {
     }
 }
 
+/// The WAL appends "/logs" and "/meta.hql" to this string. Windows treats
+/// slashes as invalid characters under a verbatim drive prefix. Use the
+/// ordinary drive spelling only if it refers to the same existing directory.
+#[cfg(all(windows, feature = "hiqlite-store"))]
+fn voter_directory_name(target: &Path) -> Result<String, StoreError> {
+    use std::path::{Component, Prefix};
+
+    let raw = target.to_str().ok_or_else(|| {
+        StoreError::Migration("Hiqlite needs a Unicode data directory".to_owned())
+    })?;
+    if let Some(Component::Prefix(prefix)) = target.components().next() {
+        if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+            let drive_path = raw
+                .strip_prefix(r"\\?\")
+                .ok_or_else(|| StoreError::Migration("invalid Windows drive prefix".to_owned()))?;
+            let resolved = std::fs::canonicalize(drive_path)
+                .map_err(|error| migration_io("resolving voter directory", target, error))?;
+            if resolved != target {
+                return Err(StoreError::Identity(
+                    "voter directory changes under Windows path normalization".to_owned(),
+                ));
+            }
+            return Ok(drive_path.to_owned());
+        }
+    }
+    Ok(raw.to_owned())
+}
+
 #[cfg(feature = "hiqlite-store")]
 #[allow(clippy::too_many_arguments)]
 async fn start_voter(
@@ -4248,6 +4439,9 @@ async fn start_voter(
         listen_addr_api: Cow::Owned(api_bind.ip().to_string()),
         listen_addr_raft: Cow::Owned(raft_bind.ip().to_string()),
         listeners,
+        #[cfg(windows)]
+        data_dir: Cow::Owned(voter_directory_name(target)?),
+        #[cfg(not(windows))]
         data_dir: Cow::Owned(target.to_string_lossy().into_owned()),
         filename_db: Cow::Borrowed(HIQLITE_DATABASE_FILENAME),
         secret_raft: secrets.raft.clone(),
@@ -4683,6 +4877,11 @@ pub fn production_hiqlite_defaults_with_read_pool(read_pool_size: usize) -> Node
             .iter()
             .map(|table| Cow::Borrowed(*table))
             .collect(),
+        // Vendor patch 45: the replica content check reads every node's
+        // database at the entry that inserts here.
+        applied_cut_table: Some(Cow::Borrowed(
+            super::membership::replica_checks::REPLICA_CHECK_TABLE,
+        )),
         // Snapshot frequency, disaster-recovery retention, and WAL sync retain
         // Hiqlite's established values. The heartbeat/election window above
         // admits measured durable recovery responses; the snapshot transfer
@@ -6005,8 +6204,9 @@ fn create_backup(
     }
     drop(destination);
 
-    File::open(temporary_path)
-        .and_then(|file| file.sync_all())
+    // SQLite is closed. On Windows the flush needs a write-capable file
+    // handle, and publication needs a write-through same-volume move.
+    crate::storage::durability::sync_regular(temporary_path)
         .map_err(|error| migration_io("syncing", temporary_path, error))?;
     let backup_sha256 = sha256_file(temporary_path)?;
     let backup_path = migration_dir.join(format!("plurx-v{schema_version}-{backup_sha256}.db"));
@@ -6021,7 +6221,11 @@ fn create_backup(
         }
         remove_file_if_present(temporary_path)?;
     } else {
-        match std::fs::rename(temporary_path, &backup_path) {
+        #[cfg(windows)]
+        let publish = crate::storage::durability::publish_new_file(temporary_path, &backup_path);
+        #[cfg(not(windows))]
+        let publish = std::fs::rename(temporary_path, &backup_path);
+        match publish {
             Ok(()) => {}
             Err(error) if backup_path.exists() => {
                 let existing_sha256 = sha256_file(&backup_path)?;

@@ -7,6 +7,7 @@ import importlib.util
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -512,6 +513,123 @@ class DeployTurnCase(unittest.TestCase):
     def test_a_host_deploying_alone_starts_within_seconds(self):
         self.hosts.run(a=self.deploy("a"))
         self.assertLess(self.events[0][2], 40)
+
+    def early(self, answer: str = "share " + SHA):
+        """An EarlyBuild whose compile is a recorded stand-in for Docker."""
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = 0
+        started: list[float] = []
+
+        def popen(command, **_kwargs):
+            self.assertEqual(command, ["docker", "compose", "build"])
+            started.append(self.hosts.now)
+            return process
+        for target, name, value in ((self.script, "pull", lambda: answer),
+                                    (self.script.subprocess, "Popen", popen)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        early = self.script.EarlyBuild()
+        early._signal = mock.Mock(side_effect=lambda _n: setattr(process.poll, "return_value", -15))
+        return early, process, started
+
+    def claim(self, name: str, early, delay: float = 0):
+        def work() -> None:
+            self.script.take_turn(self.registry, name, name, delay,
+                                  self.hosts.sleep, self.hosts.clock, early)
+            self.events.append((name, "start", self.hosts.now))
+        return work
+
+    def test_the_preferred_builder_compiles_while_its_claim_settles(self):
+        early, process, started = self.early()
+        self.hosts.run(a=self.claim("a", early))
+        self.assertEqual(len(started), 1)
+        self.assertGreaterEqual(self.events[0][2] - started[0], self.script.TURN_SETTLE)
+        early._signal.assert_not_called()
+
+    def test_an_early_compile_stops_when_another_host_wins_the_turn(self):
+        early, process, started = self.early()
+        self.registry.slow["b"] = 6  # b's claim lands after a's, so b wins
+        with mock.patch.object(self.script.random, "uniform", return_value=0):
+            self.hosts.run(a=self.claim("a", early), b=self.deploy("b", build=60))
+        self.assertEqual([name for name, what, _ in self.events if what == "start"], ["b", "a"])
+        self.assertEqual(len(started), 1)  # and never again: b shared its image
+        early._signal.assert_any_call(signal.SIGTERM)
+
+    def test_stopping_a_compile_stops_what_docker_started(self):
+        """The wrapper is not the build; the build below it must still end."""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            stub = directory / "docker"
+            stub.write_text("#!/bin/sh\nsh -c 'echo up; exec sleep 60' > \"$STUB_PIPE\" &\nwait\n",
+                            encoding="utf-8")
+            stub.chmod(0o755)
+            # The pipe closes when the build ends. Its PID would not say so: in
+            # a container nothing may reap it.
+            pipe = directory / "pipe"
+            os.mkfifo(pipe)
+            reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+            self.addCleanup(os.close, reader)
+
+            def wait_for(expected: bytes) -> None:
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        if os.read(reader, 16) == expected:
+                            return
+                    except BlockingIOError:
+                        pass  # open, nothing written
+                    self.assertLess(time.monotonic(), deadline, "the build is still running")
+                    time.sleep(0.02)
+            with mock.patch.dict(os.environ, {"PATH": f"{directory}:{os.environ['PATH']}",
+                                              "STUB_PIPE": str(pipe)}), \
+                    mock.patch.object(self.script, "DEPLOY", directory), \
+                    mock.patch.object(self.script, "pull", lambda: "share " + SHA):
+                early = self.script.EarlyBuild()
+                early.check()
+                early.start()
+                self.addCleanup(early.cancel)
+                wait_for(b"up\n")
+                early.cancel()
+                wait_for(b"")
+
+    def test_an_unexpected_error_in_the_early_check_keeps_the_turn(self):
+        early, _, started = self.early()
+        with mock.patch.object(self.script, "pull", side_effect=ValueError):
+            self.hosts.run(a=self.claim("a", early))
+        self.assertEqual((started, self.registry.value.split()[0]), ([], "a"))
+
+    def test_a_commit_already_shared_is_not_compiled_early(self):
+        early, _, started = self.early(answer="use " + IMAGE_ID)
+        self.hosts.run(a=self.claim("a", early))
+        self.assertEqual(started, [])
+
+    def test_only_an_explicit_zero_delay_compiles_early(self):
+        for value, expected in (("0", True), ("", False), ("30", False)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {
+                    "PLURX_IMAGE_REPOSITORY": REPOSITORY, "PLURXD_VARIANT": "cluster",
+                    "PLURX_DEPLOY_TURN_DELAY": value}), \
+                    mock.patch.object(self.script, "take_turn", return_value=0) as take, \
+                    mock.patch.object(self.script.subprocess, "Popen"):
+                self.script.turn(1)
+                self.assertIs(take.call_args.kwargs["early"] is not None, expected)
+
+    def test_a_failed_or_interrupted_early_compile_leaves_the_recipe_to_decide(self):
+        early, process, _ = self.early()
+        early.check()
+        early.start()
+        process.wait.return_value = 1
+        early.finish()
+        self.assertIn("building again", self.notes[-1])
+        process.wait.return_value = 0
+        with mock.patch.dict(os.environ, {
+                "PLURX_IMAGE_REPOSITORY": REPOSITORY, "PLURXD_VARIANT": "cluster",
+                "PLURX_DEPLOY_TURN_DELAY": "0"}), \
+                mock.patch.object(self.script, "EarlyBuild", return_value=early), \
+                mock.patch.object(self.script, "take_turn", side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, self.script.turn, 1)
+        early._signal.assert_any_call(signal.SIGTERM)
 
     def test_a_dead_holder_is_passed_over(self):
         self.hosts.run(a=self.deploy("a", dies=True), b=self.deploy("b", delay=30))

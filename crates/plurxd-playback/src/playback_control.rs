@@ -997,12 +997,14 @@ pub enum AcknowledgementState {
     /// `switched` says only that the client sent a different word than last
     /// time.
     ///
-    /// The Android client sends it, once, as the last exchange on the
-    /// predecessor. `AcknowledgementState` has no unknown-value fallback, so
-    /// an owner older than this word fails to deserialize it, and a relay turns
-    /// that into a 503 with `retry_after_ms`. A client may therefore send it
-    /// only on a channel it is giving up and only for a bounded time, never on
-    /// one it still needs. See §4 step 2 in
+    /// The Android and web clients send it, once, as the last exchange on the
+    /// predecessor. The Apple client does not need it: it ends the predecessor
+    /// with `demand: end` at the same moment, which releases the same drain.
+    /// `AcknowledgementState` has no unknown-value fallback, so an owner older
+    /// than this word fails to deserialize it, and a relay turns that into a
+    /// 503 with `retry_after_ms`. A client may therefore send it only on a
+    /// channel it is giving up and only for a bounded time, never on one it
+    /// still needs. See §4 step 2 in
     /// `docs/streaming/STREAMING-RELIABILITY-HANDOFF.md`.
     Switched,
     Failed,
@@ -2274,6 +2276,24 @@ pub fn recovery_outranks_hold(delivery: &DeliveryView, request: &ControlRequestV
     request.demand == PlaybackDemand::Active
         && request.render_state == RenderState::Stalled
         && (loaded_but_waiting || published_but_unfetched)
+}
+
+/// The manual quality change to go on with while the incumbent waits.
+///
+/// A wait normally takes a speculative successor's capacity back for the
+/// incumbent. A player can also hold a full contiguous buffer and still not
+/// present it (a tunnelled start that never shows its first frame, a decoder
+/// that wedged). No capacity gets that player its media sooner, and ending the
+/// successor throws away the quality the viewer asked for.
+///
+/// Returns the digest of that ask, so that only work built for it is kept.
+/// Auto names none: its changes are the server's or client's own and still
+/// give way to any wait. An unknown runway reads 0 and stays starved.
+pub fn change_to_keep_through_wait(request: &ControlRequestV1) -> Option<String> {
+    let anchor_ms = request.seek_target_ms.unwrap_or(request.position_ms);
+    (matches!(request.selection.quality, QualitySelection::Manual { .. })
+        && contiguous_runway_ms(request, anchor_ms) > STARVED_RUNWAY_MS)
+        .then(|| request.selection.desired().digest())
 }
 
 pub fn resolve_action(

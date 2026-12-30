@@ -591,8 +591,7 @@ function liveTvPlaybackInfoReadings(){
   const level=LIVE_TV.hls?.levels?.[LIVE_TV.hls.currentLevel];
   const captions=liveTvCaptionTracks();
   const selectedCaption=captions.find(({track})=>track.mode==="showing");
-  const values={...picture.values},notes={...picture.notes},unsupported={source_read:"No measurement exists",
-    device_audio:"Not reported by this browser"};
+  const values={...picture.values},notes={...picture.notes},unsupported={device_audio:"Not reported by this browser"};
   try{ values.client_loaded=`${bufferRunway(v).toFixed(1)} s`; notes.client_loaded="Media ahead of the playhead"; }catch(e){}
   try{
     if(v.seekable.length){

@@ -473,6 +473,18 @@ fn dvh1_completeness_revision_retries_only_affected_copy_indexes() {
             "--plurx-hevc-proof={}",
             plurx_core::hevc_configuration::REVISION
         ));
+        // An index of a retaining copy built before its keyframes were
+        // checked for their PPS is not this identity.
+        if retain {
+            assert_ne!(
+                identity_for(&file, video).argv_fingerprint,
+                plurx_core::segplan::argv_fingerprint(&old_recipe)
+            );
+            old_recipe.push(format!(
+                "--plurx-hevc-entry-sets={}",
+                plurx_core::hevc_configuration::ENTRY_SETS_REVISION
+            ));
+        }
         assert_eq!(
             identity_for(&file, video).argv_fingerprint
                 != plurx_core::segplan::argv_fingerprint(&old_recipe),
@@ -1254,6 +1266,72 @@ async fn a_shortfall_with_a_read_fault_is_a_failed_run_not_a_verdict_on_the_file
         code(&outcome),
         (IndexFailureCode::IndexOutputMalformed, false)
     );
+}
+
+/// Units FFmpeg read and could not parse are the file's own damage, whether
+/// the index covers the duration or not. A read error in the same pass, or a
+/// tap or log not read to its end, leaves the run at fault instead.
+#[tokio::test]
+async fn unparsed_video_content_is_a_verdict_on_the_file_only_on_a_whole_read() {
+    const UNPARSED: &str = "[filter_units @ 0x5fee869bce80] Failed to parse header of NALU (type 16): \"Invalid data found when processing input\". Skipping NALU.\n";
+    let code = |outcome: &IndexOutcome| match outcome {
+        IndexOutcome::Failed(failure) => (failure.code, failure.transient_allowlisted),
+        other => panic!("{other:?}"),
+    };
+    let scan = |text: String| async move {
+        read_stderr_tail(
+            text.as_bytes(),
+            None,
+            Some(plurx_core::hevc_configuration::SourceFaults::default()),
+        )
+        .await
+        .2
+    };
+    let tap = include_bytes!(
+        "../../../plurx-core/tests/fixtures/hevc-configuration/x265-repeated-headers.tap.mp4"
+    );
+    // The tap's own scan meets the same broken units, so a refusal there
+    // does not speak against the verdict.
+    let unsound = || {
+        let mut scan = plurx_core::hevc_configuration::Scan::for_copy(false);
+        scan.configuration_record(&[0]);
+        assert!(scan.refusal().is_some() && !scan.refused_configuration());
+        Some(Ok(scan))
+    };
+    for build in [shortfall_for_guard as fn() -> IndexOutcome, built_for_proof] {
+        let damaged = (IndexFailureCode::SourceVideoDamaged, false);
+        let whole = read_source_tap(Some(&tap[..]), false).await;
+        for (hevc, evidence) in [(false, None), (true, whole), (true, unsound())] {
+            let mut outcome = build();
+            let faults = scan(UNPARSED.to_owned()).await;
+            finish_header_scan(&mut outcome, hevc, faults, evidence, &proof_expectation());
+            assert_eq!(code(&outcome), damaged, "hevc {hevc}");
+        }
+
+        let mut outcome = build();
+        let faults = scan(format!("{UNPARSED}in.mkv: Input/output error\n")).await;
+        finish_header_scan(&mut outcome, false, faults, None, &proof_expectation());
+        assert_eq!(code(&outcome).0, IndexFailureCode::IndexProcessFailed);
+
+        // A shared pass cannot say whose output it was.
+        let mut shared = [build(), built_for_proof()];
+        let faults = scan(UNPARSED.to_owned()).await;
+        finish_header_scans(&mut shared, false, faults, None, &proof_expectation());
+        for outcome in &shared {
+            assert_eq!(code(outcome).0, IndexFailureCode::IndexProcessFailed);
+        }
+
+        // An HEVC tap that broke off, or never finished.
+        for evidence in [
+            read_source_tap(Some(&tap[..tap.len() - 100]), false).await,
+            None,
+        ] {
+            let mut outcome = build();
+            let faults = scan(UNPARSED.to_owned()).await;
+            finish_header_scan(&mut outcome, true, faults, evidence, &proof_expectation());
+            assert_eq!(code(&outcome).0, IndexFailureCode::IndexProcessFailed);
+        }
+    }
 }
 
 #[test]
@@ -2658,6 +2736,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c]],
         hdr10_sei: Vec::new(),
+        entry_sets: Default::default(),
     };
     let differing = PromotionInputs {
         indexed_hdr10_metadata: false,
@@ -2669,6 +2748,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0d]],
         hdr10_sei: Vec::new(),
+        entry_sets: Default::default(),
     };
     assert_ne!(
         canonical, differing,

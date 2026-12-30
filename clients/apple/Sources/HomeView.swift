@@ -365,9 +365,9 @@ private struct AppDestinations: ViewModifier {
             // place, keeping its state and its remote scope. The route scope is
             // the screen's stable identity, so refreshed route data never remounts.
             Group {
-                switch route {
+                switch route.resolved {
                 case .collection(let collection): LibraryView(collection: collection).remoteScope(RemoteNavigationCoordinator.routeScope(route))
-                case .item(let id): DetailView(itemId: id).remoteScope(RemoteNavigationCoordinator.routeScope(route))
+                case .item(let id): TitleDestination(id: id).remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedLibraries: SharedLibrariesView().remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedLibrary(let library, let parent, let title): SharedLibraryItemsView(library: library, parent: parent, title: title).remoteScope(RemoteNavigationCoordinator.routeScope(route))
                 case .sharedItem(let reference, let library): SharedLibraryDetailView(reference: reference, library: library).remoteScope(RemoteNavigationCoordinator.routeScope(route))
@@ -418,7 +418,13 @@ private struct HomeDashboard: View {
     @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var featurePresentation = HomeFeaturePresentation()
+    @State private var seriesAfterPlayback: Int?
     @AppStorage("plurx.tvHomeLayout") private var tvHomeLayoutRaw = TvHomeLayout.classic.rawValue
+    /// Other servers' Continue Watching as this page has taken it in, the cards
+    /// that must not move for it, and whether the band must keep its title.
+    @State private var sharedContinue: [Item] = []
+    @State private var heldContinue: [Int] = []
+    @State private var heldFeature = false
     @Environment(\.scenePhase) private var scenePhase
     #if os(tvOS)
     @Environment(\.leaveRootPage) private var leaveRootPage
@@ -426,6 +432,8 @@ private struct HomeDashboard: View {
     #else
     /// What the status bar and Encore's top pill take: its artwork runs under them.
     @State private var pageTop: CGFloat = 0
+    @State private var pageHeight: CGFloat = 0
+    @Environment(\.shelfStyle) private var shelfStyle
     #endif
     /// The "Binging" rail and the join card its invitation cards open.
     @StateObject private var bingeHome = BingeHomeModel()
@@ -444,9 +452,38 @@ private struct HomeDashboard: View {
         #endif
         return TvHomeLayoutPolicy.feature(
             layout: activeLayout,
-            continueWatching: model.hubs.continueWatching ?? [],
+            continueWatching: heldFeature ? model.hubs.continueWatching ?? [] : allContinueWatching,
             recentlyAdded: model.hubs.recentlyAdded ?? []
         )
+    }
+
+    /// This server's Continue Watching, with other servers' under Encore.
+    private var allContinueWatching: [Item] {
+        let local = model.hubs.continueWatching ?? []
+        guard model.layout == .encore else { return local }
+        return SharedHomeMerge.merge(local, sharedContinue, held: heldContinue)
+    }
+
+    /// Another server answered. Nothing under focus, or before it, moves for
+    /// titles that were not on the page.
+    private func takeIn(_ shared: [Item]) {
+        let arrived = Set(shared.map(\.id)).subtracting(sharedContinue.map(\.id))
+        if !arrived.isEmpty, remoteNavigation.activeScope == "home", let key = remoteNavigation.focusedKey {
+            let row = allContinueWatching
+            if key.hasPrefix("home-feature:") {
+                if let feature = theaterFeature, feature.isContinueWatching { heldContinue = [feature.item.id] }
+                else { heldFeature = true }
+            } else if key.hasPrefix("shelf:0:item:"), let id = Int(key.dropFirst(13)),
+                      let at = row.firstIndex(where: { $0.id == id }) {
+                heldContinue = row[...at].map(\.id)
+            }
+        }
+        sharedContinue = shared
+    }
+
+    private func releaseHeldCards() {
+        heldContinue = []
+        heldFeature = false
     }
 
     #if os(tvOS)
@@ -468,7 +505,8 @@ private struct HomeDashboard: View {
     }
 
     private func featurePreparationKey(_ feature: TvTheaterFeature) -> FeaturePreparationKey? {
-        guard feature.isContinueWatching else { return nil }
+        // Preparation asks this server for the title by number.
+        guard feature.isContinueWatching, !feature.item.isShared else { return nil }
         return FeaturePreparationKey(
             itemId: feature.item.id, positionMs: feature.item.watch?.positionMs ?? 0,
             target: featureTarget, quality: model.playbackQuality,
@@ -496,7 +534,7 @@ private struct HomeDashboard: View {
     #endif
 
     private var featured: Item? {
-        (model.hubs.continueWatching ?? []).first
+        allContinueWatching.first
             ?? (model.hubs.nextUp ?? []).first
             ?? (model.hubs.recentlyAdded ?? []).first
     }
@@ -526,6 +564,10 @@ private struct HomeDashboard: View {
         )) { Button("OK", role: .cancel) { featurePresentation.error = nil } }
         message: { Text(featurePresentation.error ?? "") }
         .fullScreenCover(item: $featurePresentation.play, onDismiss: {
+            if let show = seriesAfterPlayback {
+                seriesAfterPlayback = nil
+                remoteNavigation.returnToSeries(show)
+            }
             Task { await model.loadHome() }
         }) { context in
             PlayerView(
@@ -533,7 +575,7 @@ private struct HomeDashboard: View {
                 durationMs: context.durationMs, title: context.title, subtitle: context.subtitle,
                 year: context.year, airDate: context.airDate, overview: context.overview,
                 initialCapabilities: context.initialCapabilities,
-                onPlayNext: { featurePresentation.play = $0 }
+                onPlayNext: { featurePresentation.play = $0 }, onReturnToSeries: { seriesAfterPlayback = $0 }
             ).id(context.id).environmentObject(model)
         }
         // The rail reads while Home is on screen and the app is in front.
@@ -550,8 +592,13 @@ private struct HomeDashboard: View {
             }
             await bingeHome.refresh(api: model.requireAPI(), viewer: BingeViewer(id: model.userId))
         }
+        .environment(\.encoreSharedMarks, true)
         .remoteScope("home")
-        .onAppear { updateRemoteOrder() }
+        .onReceive(model.$sharedContinue) { takeIn($0) }
+        .onChange(of: model.hubs.continueWatching?.map(\.id)) { _, _ in releaseHeldCards() }
+        // Coming back from a title: its place may have changed.
+        .onAppear { releaseHeldCards(); model.loadShared(); updateRemoteOrder() }
+        .onChange(of: [model.layout == .encore, model.features.sharedLibraries, model.phase == .ready]) { _, _ in model.loadShared() }
         .onChange(of: remoteKeys) { _, _ in updateRemoteOrder() }
         .onChange(of: remoteNavigation.focusRequestRevision) { _, _ in
             let key = remoteNavigation.requestedFocus
@@ -661,6 +708,7 @@ private struct HomeDashboard: View {
         .scrollClipDisabled(model.layout.isMarqueeFamily)
         #else
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { pageTop = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
         #endif
     }
 
@@ -672,7 +720,7 @@ private struct HomeDashboard: View {
             (0, .continueWatching, model.layout == .encore ? continueWatchingItems
                 : HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [], layout: model.layout)),
             (1, .nextUp, model.hubs.nextUp ?? []), (4, .watchlist, model.watchlist), (5, .favorites, model.favorites),
-            (2, .recentlyAdded, model.hubs.recentlyAdded ?? [])]
+            (2, .recentlyAdded, recentlyAddedItems)]
         let shelves: [(Int, [Item])] = all.filter { visible.contains($0.1) }.map { ($0.0, $0.2) }
         var featureKeys = theaterFeature == nil ? [] : ["home-feature:play", "home-feature:details"]
         if encoreTelevision, (theaterFeature?.item.resumeMs ?? 0) > 0 { featureKeys.append("home-feature:restart") }
@@ -736,7 +784,7 @@ private struct HomeDashboard: View {
                 .padding(.bottom, 12))
             #else
             if model.layout == .encore {
-                EncoreHomeFeature(feature: theaterFeature, presentation: featurePresentation, safeTop: pageTop)
+                EncoreHomeFeature(feature: theaterFeature, presentation: featurePresentation, safeTop: pageTop, pageHeight: pageHeight)
             } else {
                 TvTheaterHero(feature: theaterFeature, presentation: featurePresentation)
                     .padding(.bottom, 12)
@@ -819,7 +867,7 @@ private struct HomeDashboard: View {
             MediaRow(title: "Favorites", remoteShelf: "shelf:5", items: model.favorites)
                 .id("shelf:5")
         case .recentlyAdded:
-            MediaRow(title: "Recently Added", remoteShelf: "shelf:2", items: model.hubs.recentlyAdded ?? [])
+            MediaRow(title: "Recently Added", remoteShelf: "shelf:2", items: recentlyAddedItems)
                 .id("shelf:2")
         case .comingSoon:
             ComingSoonRow(entries: model.comingSoon)
@@ -846,17 +894,24 @@ private struct HomeDashboard: View {
                           scope: "home:binge", navigation: remoteNavigation)
     }
 
+    private var recentlyAddedItems: [Item] {
+        let items = model.hubs.recentlyAdded ?? []
+        #if os(iOS)
+        if shelfStyle.wide { return EncorePadHome.withoutFeature(items, feature: theaterFeature) }
+        #endif
+        return items
+    }
+
     private var continueWatchingItems: [Item] {
         #if os(iOS)
+        if shelfStyle.wide { return EncorePadHome.withoutFeature(allContinueWatching, feature: theaterFeature) }
         // Encore's feature is the first of them, drawn above the row.
         if model.layout == .encore {
-            return TvHomeLayoutPolicy.shelfItems(model.hubs.continueWatching ?? [], feature: theaterFeature)
+            return TvHomeLayoutPolicy.shelfItems(allContinueWatching, feature: theaterFeature)
         }
         #endif
         #if os(tvOS)
-        return TvHomeLayoutPolicy.shelfItems(
-            model.hubs.continueWatching ?? [], feature: theaterFeature
-        )
+        return TvHomeLayoutPolicy.shelfItems(allContinueWatching, feature: theaterFeature)
         #else
         return HomeLayoutPolicy.continueWatchingShelfItems(model.hubs.continueWatching ?? [], layout: model.layout)
         #endif
@@ -975,6 +1030,16 @@ private struct LibrariesDashboard: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject private var remoteNavigation: RemoteNavigationCoordinator
     @State private var groupingMenu = false
+    #if os(tvOS)
+    /// The library whose See All held focus last; the page starts on the first.
+    @State private var lastLibrary: String?
+    @State private var headingFocus: String?
+    @State private var libraryFocused = false
+    private var arrivalLibrary: String? {
+        let shown = model.libraryCollections().map { "collection:" + $0.id }
+        return lastLibrary.flatMap { shown.contains($0) ? $0 : nil } ?? shown.first
+    }
+    #endif
 
     var body: some View {
         ScrollView {
@@ -989,7 +1054,8 @@ private struct LibrariesDashboard: View {
                     .pageMargin().padding(.top, 8)
                 }
                 #endif
-                if model.features.sharedLibraries {
+                // Encore shows shared libraries as shelves below instead.
+                if model.features.sharedLibraries && model.layout != .encore {
                     SharedLibrariesEntry().pageMargin().padding(.top, 12)
                 }
                 if let error = model.homeError {
@@ -1000,7 +1066,7 @@ private struct LibrariesDashboard: View {
                         .tint(Palette.tint)
                         .frame(maxWidth: .infinity)
                         .padding(.top, 80)
-                } else if model.libraries.isEmpty {
+                } else if model.libraries.isEmpty && !(model.layout == .encore && !model.sharedServers.isEmpty) {
                     ContentUnavailableView(
                         "Your library is empty",
                         systemImage: "rectangle.stack",
@@ -1012,19 +1078,36 @@ private struct LibrariesDashboard: View {
                         .shelfActionButtonStyle()
                         .remoteControl("libraries:refresh", label: "Refresh libraries") { Task { await model.loadHome() } }
                 } else {
-                    libraryHeading
+                    if !model.libraries.isEmpty { libraryHeading }
                     ForEach(model.libraryCollections()) { collection in
                         MediaRow(
                             title: collection.title,
                             items: model.previewItems(for: collection),
                             collection: collection,
-                            destination: collection
+                            destination: collection,
+                            count: countLine(collection)
                         )
                     }
+                    if model.layout == .encore { SharedLibraryShelves() }
                 }
             }
             .padding(.bottom, 36)
         }
+        #if os(tvOS)
+        .onRemoteFocusChange(remoteNavigation) {
+            guard remoteNavigation.activeScope == "libraries" else { return }
+            let key = remoteNavigation.focusedKey
+            libraryFocused = key?.hasPrefix("collection:") == true
+            headingFocus = libraryFocused ? nil : key
+            if libraryFocused { lastLibrary = key }
+        }
+        .modifier(ArrivalFocus(tab: .libraries, landing: headingFocus, inContent: libraryFocused, ready: arrivalLibrary != nil) {
+            guard let arrivalLibrary else { return false }
+            // The rows may have loaded in this same update.
+            updateRemoteOrder()
+            return remoteNavigation.focusControl(scope: "libraries", key: arrivalLibrary)
+        })
+        #endif
         .background(Palette.bg.ignoresSafeArea())
         .remoteScope("libraries")
         .remoteChoicePresentation(isPresented: $groupingMenu, scope: "libraries:grouping") {
@@ -1034,7 +1117,9 @@ private struct LibrariesDashboard: View {
                 })
             }
         }
-        .onAppear { updateRemoteOrder() }
+        .onAppear { model.loadShared(); updateRemoteOrder() }
+        .onChange(of: [model.layout == .encore, model.features.sharedLibraries, model.phase == .ready]) { _, _ in model.loadShared() }
+        .onChange(of: model.sharedServers) { _, _ in updateRemoteOrder() }
         .onChange(of: model.libraryCollections().map(\.id)) { _, _ in updateRemoteOrder() }
         .onChange(of: model.features.sharedLibraries) { _, _ in updateRemoteOrder() }
         .onChange(of: model.homeError) { _, _ in updateRemoteOrder() }
@@ -1051,8 +1136,18 @@ private struct LibrariesDashboard: View {
         let grouping: [String] = []
         #endif
         // A Cinema remote must not be offered an entry that is not on screen.
-        let shared = model.features.sharedLibraries ? ["libraries:shared"] : []
-        remoteNavigation.setOrder(scope: "libraries", keys: grouping + shared + (model.homeError == nil ? [] : ["libraries:retry"]) + (model.libraries.isEmpty ? ["libraries:refresh"] : []) + model.libraryCollections().map { "collection:" + $0.id }, columns: 1)
+        let shared = model.features.sharedLibraries && model.layout != .encore ? ["libraries:shared"] : []
+        let servers = model.layout == .encore ? model.sharedServers.flatMap { server in
+            server.offline ? ["shared:source-refresh:" + server.id] : server.shelves.map { "collection:shared:" + $0.id }
+        } : []
+        remoteNavigation.setOrder(scope: "libraries", keys: grouping + shared + (model.homeError == nil ? [] : ["libraries:retry"]) + (model.libraries.isEmpty ? ["libraries:refresh"] : []) + model.libraryCollections().map { "collection:" + $0.id } + servers, columns: 1)
+    }
+    /// Encore says how many titles each shelf stands for.
+    private func countLine(_ collection: LibraryCollection) -> String? {
+        guard model.layout == .encore else { return nil }
+        let totals = collection.libraries.compactMap { model.libraryTotals[$0.id] }
+        guard totals.count == collection.libraries.count else { return nil }
+        return SharedShelvesCopy.count(totals.reduce(0, +), kind: collection.kind)
     }
     private func openGrouping() {
         remoteNavigation.openModal(scope: "libraries:grouping", opener: "libraries:grouping") { groupingMenu = false }
@@ -1101,7 +1196,7 @@ private struct FeaturedHero: View {
     let compact: Bool
 
     var body: some View {
-        NavigationLink(value: Route.item(item.id)) {
+        NavigationLink(value: item.route) {
             #if os(iOS)
             if compact {
                 compactHero

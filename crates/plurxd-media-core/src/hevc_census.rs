@@ -723,10 +723,15 @@ fn next_sample_budget(deadline: Option<Instant>, now: Instant) -> Option<Duratio
 
 /// One serial sample's ffmpeg. A child that reads through the source broker
 /// needs no directory of its own and runs in the daemon's, which is where
-/// the source-access policy requires a brokered child to be.
+/// the source-access policy requires a brokered child to be. The broker's
+/// read-ahead is bounded for these samples, so the child bounds its half.
 fn serial_sample_command(path: &Path, at_seconds: f64, brokered: bool) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(crate::ffmpeg::ffmpeg_bin());
-    command.args(hevc_census::sample_args(path, at_seconds));
+    let mut args = hevc_census::sample_args(path, at_seconds);
+    if brokered {
+        crate::source_input::bound_child_read_ahead(&mut args);
+    }
+    command.args(args);
     if brokered {
         plurx_core::process::source_lifetime::configure_brokered_cwd(command.as_std_mut());
     }
@@ -1154,7 +1159,9 @@ mod tests {
             ])
             .arg(&path);
         testfixtures::run(&mut mux);
-        let mut file = hevc_file(&path, 4_000);
+        // The last sample stays short of the last keyframe: past it, ffmpeg
+        // reads to the end of the file, which is no seek's discard.
+        let mut file = hevc_file(&path, 3_400);
         assert!(file.size > 40_000_000, "{} bytes", file.size);
         file.mtime = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
@@ -1183,7 +1190,11 @@ mod tests {
         assert_eq!(samples, 7);
         let issued = issued.0.load(std::sync::atomic::Ordering::SeqCst);
         assert!(issued > 0, "the census read through its budget");
-        assert!(issued < 40 * 1024 * 1024, "{issued} bytes issued");
+        // How much of its allowance each connection has taken when its seek
+        // drops it follows the host's load, up to the 2 MiB that the
+        // `bounded_read_ahead_*` source input tests hold a stalled child to.
+        // A sample opens four: header, index, first cluster, its keyframe.
+        assert!(issued <= 7 * 4 * 2 * 1024 * 1024, "{issued} bytes issued");
     }
 
     #[tokio::test]

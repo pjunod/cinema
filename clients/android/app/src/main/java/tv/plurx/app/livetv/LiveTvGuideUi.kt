@@ -49,6 +49,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -355,11 +358,12 @@ private fun LiveTvPagingChip(
     enabled: Boolean,
     onClick: () -> Unit,
     type: LiveTvTypeScale,
+    modifier: Modifier = Modifier,
 ) {
     // Three buttons share the channel column. At a button's usual least width
     // the second was cut short and the third had no width, so a remote could
     // not reach Later.
-    TvTextButton(modifier = Modifier.width(if (label == "Now") 38.dp else 28.dp).remoteAction("live-guide-page:" + label, label, enabled) { onClick(); RemoteOutcome.Applied }, onClick = onClick, enabled = enabled, compact = true) {
+    TvTextButton(modifier = modifier.width(if (label == "Now") 38.dp else 28.dp).remoteAction("live-guide-page:" + label, label, enabled) { onClick(); RemoteOutcome.Applied }, onClick = onClick, enabled = enabled, compact = true) {
         Text(label, style = type.badge, maxLines = 1, softWrap = false)
     }
 }
@@ -393,9 +397,14 @@ fun LiveTvGuideGrid(
     onToolbarBoundary: () -> Unit = {},
     modifier: Modifier = Modifier,
     extraRemoteKeys: List<String> = emptyList(),
+    inspected: LiveTvGuideFocusTarget? = null,
+    /** The channels' own scroll; a caller passes one to know which are on screen. */
+    rows: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
+    pagingFocus: FocusRequester = remember { FocusRequester() },
+    /** The control above the paging row, for a grid with no toolbar over it: Up goes to the paging, then here. */
+    abovePaging: FocusRequester? = null,
 ) {
     val scroll = rememberScrollState()
-    val rows = rememberLazyListState()
     val requesters = remember { mutableStateMapOf<LiveTvGuideFocusTarget, FocusRequester>() }
     val remoteScope = rememberCoroutineScope()
     val remoteTune = LocalRemoteLiveTune.current
@@ -423,7 +432,6 @@ fun LiveTvGuideGrid(
     // Encore's guide on a television or a tablet: its own line for the paging, its own tiles, the same movement.
     val television = LocalEncoreTv.current
     val encore = television || LocalEncoreTouch.current && paging != null
-    val pagingFocus = remember { FocusRequester() }
     var focused by remember { mutableStateOf(navigationTarget) }
     var pending by remember { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
     var preserveAnchorFor by remember { mutableStateOf<LiveTvGuideFocusTarget?>(null) }
@@ -462,8 +470,9 @@ fun LiveTvGuideGrid(
         if (row == null) {
             focused = null
             pending = null
-        } else if (current.programmeStart != null && row.cells.none { it.programme.start == current.programmeStart }) {
-            val replacement = LiveTvGuideReducer.guideCellAt(row, anchorTime ?: current.programmeStart)
+        } else {
+            val replacement = LiveTvGuideReducer.keptFocus(row, current, anchorTime)
+            if (replacement == current) return@LaunchedEffect
             focused = replacement
             preserveAnchorFor = replacement
             // Paging from the header moves the programmes, not the remote.
@@ -513,7 +522,7 @@ fun LiveTvGuideGrid(
         val current = focused ?: return
         val outcome = LiveTvGuideReducer.moveGuideFocus(layout, current, anchorTime, direction)
         if (outcome.toolbarBoundary) {
-            if (encore && paging != null) pagingFocus.requestFocus() else onToolbarBoundary()
+            if ((encore || abovePaging != null) && paging != null) pagingFocus.requestFocus() else onToolbarBoundary()
             return
         }
         val target = outcome.target ?: return
@@ -527,19 +536,29 @@ fun LiveTvGuideGrid(
 
     val type = LiveTvTypography.current()
     Column(modifier) {
-        if (encore && paging != null) EncoreGuidePaging(paging, showsNow = layout.nowX != null, day = slots.firstOrNull(), focus = pagingFocus, onUp = onToolbarBoundary, onDown = { pending = focused })
+        if (encore && paging != null) EncoreGuidePaging(paging, showsNow = layout.nowX != null, day = slots.firstOrNull(), focus = pagingFocus, onUp = onToolbarBoundary, onDown = { pending = focused ?: LiveTvGuideReducer.guideArrival(layout, null, null, playingChannelId) })
         // 24 dp, not 17: `TvTextButton(compact = true)` has a 24 dp minimum
         // and 5 dp of vertical padding, so a 17 dp parent clipped the chips.
         Row(Modifier.heightIn(min = 24.dp), verticalAlignment = if (encore) androidx.compose.ui.Alignment.CenterVertically else androidx.compose.ui.Alignment.Top) {
             // Earlier / Now / Later live in the header's channel column
             // rather than as three more full-height buttons in the toolbar.
             Row(
-                Modifier.width(dimensions.channelColumnWidth),
+                Modifier.width(dimensions.channelColumnWidth).then(
+                    if (abovePaging == null) Modifier else Modifier.focusProperties {
+                        onExit = {
+                            when (requestedFocusDirection) {
+                                FocusDirection.Down -> { cancelFocusChange(); pending = focused }
+                                FocusDirection.Up, FocusDirection.Right -> abovePaging.requestFocus()
+                                else -> Unit
+                            }
+                        }
+                    }.focusGroup(),
+                ),
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 paging?.takeUnless { encore }?.let {
                     LiveTvPagingChip("\u2039", it.canEarlier, it.onEarlier, type)
-                    LiveTvPagingChip("Now", true, it.onNow, type)
+                    LiveTvPagingChip("Now", true, it.onNow, type, Modifier.focusRequester(pagingFocus))
                     LiveTvPagingChip("\u203a", it.canLater, it.onLater, type)
                 }
             }
@@ -637,6 +656,7 @@ fun LiveTvGuideGrid(
                                 cell.left.dp, cell.width.dp, dimensions, cell.programme.title, liveTvTileStyle(cell.airing, past, playing),
                                 elapsed = layout.nowX?.takeIf { cell.airing }?.let { (it - cell.left) / cell.width }, mark = mark,
                                 onSelect = { onFuture(row.channel, cell.programme) }, modifier = cellModifier,
+                                inspected = inspected?.let { it == target },
                             ) else LiveTvGridCellButton(
                                 cell = cell,
                                 channel = row.channel,
@@ -656,7 +676,7 @@ fun LiveTvGuideGrid(
                                         receiveFocus(emptyTarget, row.channel)
                                     }
                                     .liveTvGuideNavigation(dpadNavigation, ::move)
-                            val nothing = if (row.channel.watchable) "No programme information · Watch live"
+                            val nothing = row.note ?: if (row.channel.watchable) "No programme information · Watch live"
                                 else "Protected channel · unavailable"
                             if (encore) EncoreGuideTile(
                                 0.dp, dimensions.slotWidth * slots.size, dimensions, nothing, LiveTvTileStyle(LiveTvTileFill.Upcoming, dimmed = true, watching = playingChannelId == row.channel.id),
@@ -676,7 +696,7 @@ fun LiveTvGuideGrid(
             }
         }
         }
-        if (television) tv.plurx.app.ui.ClearOfEdge(list) else list()
+        if (television) tv.plurx.app.ui.ClearOfEdge(content = list) else list()
         layout.nowX?.let { x ->
             val offset = dimensions.channelColumnWidth + x.dp - scroll.value.dp
             if (offset >= dimensions.channelColumnWidth) {

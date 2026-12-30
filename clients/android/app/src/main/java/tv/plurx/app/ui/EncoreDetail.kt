@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -74,14 +75,17 @@ import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
 import tv.plurx.app.data.Session
 import tv.plurx.app.data.SubtitleStream
+import tv.plurx.app.data.capabilities
 import tv.plurx.app.player.PreplayTracks
 import tv.plurx.app.player.SubtitleChoice
 import tv.plurx.app.player.languageName
 import tv.plurx.app.player.preplaySubtitleNotice
 import tv.plurx.app.remote.RemoteChoice
+import tv.plurx.app.remote.RemoteDeferredEffect
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.ui.components.FactSection
+import tv.plurx.app.ui.components.MediaFact
 import tv.plurx.app.ui.components.MediaFactKind
 import tv.plurx.app.ui.components.MediaRow
 import tv.plurx.app.ui.components.audioChannelName
@@ -93,6 +97,7 @@ import tv.plurx.app.ui.components.isForcedSubtitleStream
 import tv.plurx.app.ui.components.qualityFacts
 import tv.plurx.app.ui.components.subtitleFormatLabel
 import tv.plurx.app.ui.components.videoFacts
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
@@ -114,9 +119,18 @@ private val EpisodeStillWidth = 160.dp
 
 // ---- the words for tracks and versions ----
 
-/** A file by what tells it from the others: "4K Dolby Vision". */
+internal fun encoreFileStats(file: MediaFileDto): String {
+    fun value(raw: Long?, unit: Double, large: String, small: String): String {
+        if (raw == null || raw <= 0) return "—"
+        val n = raw / unit
+        return if (n >= 1) "%.1f %s".format(n, large) else "%.1f %s".format(n * 1000, small)
+    }
+    return value(file.size, 1e9, "GB", "MB") + " · " + value(file.bitrate, 1e6, "Mb/s", "kb/s")
+}
+
+/** A file by what tells it from the others: "4K DVP7". */
 internal fun encoreVersionName(file: MediaFileDto): String =
-    qualityFacts(file).filter { it.kind != MediaFactKind.Audio }.joinToString(" ") { it.label }.ifEmpty { file.filename }
+    qualityFacts(file).filter { it.kind != MediaFactKind.Audio }.joinToString(" ") { it.label }.ifEmpty { file.filename }.ifEmpty { "Original" }
 
 private val PlainTitleWords = setOf("audio", "subtitles", "subtitle", "track", "dolby", "digital", "plus", "surround", "stereo", "mono", "full", "sdh", "forced")
 
@@ -129,7 +143,7 @@ private fun ownTitle(title: String?, vararg said: String?): String? {
 /** A track as the panel shows it: its name, and what kind of track it is under it. */
 internal fun encoreAudioName(stream: AudioStream): Pair<String, String> {
     val language = languageName(stream.language) ?: "Unknown language"
-    val format = audioMark(stream.codec, stream.title)
+    val format = audioMark(stream.codec, stream.object_audio)
     val channels = stream.channels?.let(::audioChannelName)
     val own = ownTitle(stream.title, language, format?.second, format?.first, stream.codec, channels)
     // A commentary is the thing being chosen, whatever its language.
@@ -145,16 +159,24 @@ internal fun encoreSubtitleName(stream: SubtitleStream): Pair<String, String> {
     ).joinToString(" · ")
 }
 
-private fun chosenAudio(file: MediaFileDto, tracks: PreplayTracks): Long? = tracks.audio ?: file.playback_defaults?.audio?.selected_index
+/** The only track there is, on a file whose server does not say which it would pick. */
+private fun onlyAudio(file: MediaFileDto): Long? = file.audio_streams.singleOrNull()?.index?.takeIf { file.sharedFile != null }
+private fun chosenAudio(file: MediaFileDto, tracks: PreplayTracks): Long? = tracks.audio ?: file.playback_defaults?.audio?.selected_index ?: onlyAudio(file)
 private fun chosenSubtitle(file: MediaFileDto, tracks: PreplayTracks): Long? =
     if (tracks.subtitle != null) tracks.subtitle.index else file.playback_defaults?.subtitle?.selected_index
 
-/** What Play would use now, short enough for one line: "English · Atmos", "Off", "4K Dolby Vision". */
+/**
+ * What Play would use now, short enough for one line: "English · Atmos", "Off",
+ * "4K Dolby Vision". Another server says nothing about object audio or which
+ * track it would pick, so one of its files reads "English · 5.1", or "3 audio
+ * tracks" until the viewer has chosen.
+ */
 internal fun encoreSelection(file: MediaFileDto, tracks: PreplayTracks): Triple<String, String, String> {
     val audio = file.audio_streams.find { it.index == chosenAudio(file, tracks) }?.let { stream ->
         val name = encoreAudioName(stream).first
-        listOfNotNull(name, audioMark(stream.codec, stream.title)?.first?.let(::audioPill)).joinToString(" · ")
-    } ?: if (file.audio_streams.isEmpty()) "None" else "Default"
+        val kind = if (file.sharedFile != null) stream.channels?.let(::audioChannelName) else audioMark(stream.codec, stream.object_audio)?.first?.let(::audioPill)
+        listOfNotNull(name, kind).joinToString(" · ")
+    } ?: if (file.audio_streams.isEmpty()) "None" else if (file.sharedFile != null) "${file.audio_streams.size} audio tracks" else "Default"
     val subtitles = file.subtitle_streams.find { it.index == chosenSubtitle(file, tracks) }?.let { encoreSubtitleName(it).first } ?: "Off"
     return Triple(audio, subtitles, encoreVersionName(file))
 }
@@ -178,7 +200,7 @@ internal fun encoreTrackChoices(
     val audio = if (!usable) emptyList() else file.audio_streams.mapNotNull { stream ->
         val index = stream.index ?: return@mapNotNull null
         val default = index == defaults?.audio?.selected_index
-        choice("audio:$index", marked(encoreAudioName(stream), default), index == chosenAudio(file, tracks)) { onTracks(tracks.copy(audio = index.takeUnless { default })) }
+        choice("audio:$index", marked(encoreAudioName(stream), default), index == chosenAudio(file, tracks)) { onTracks(tracks.copy(audio = index.takeUnless { default || it == onlyAudio(file) })) }
     }
     val current = chosenSubtitle(file, tracks)
     val offIsDefault = defaults != null && defaults.subtitle.selected_index == null
@@ -190,7 +212,14 @@ internal fun encoreTrackChoices(
         choice("subtitle:$index", marked(encoreSubtitleName(stream), default), index == current) { onTracks(tracks.copy(subtitle = if (default) null else SubtitleChoice(index, stream.track_id))) }
     }
     val versions = files.map { version ->
-        choice("version:${version.id}", encoreVersionName(version) to listOfNotNull(version.filename, version.dv_facts, "Missing on the server".takeIf { !version.available }).joinToString(" · "), version.id == file.id) { onVersion(version.id) }
+        val facts = qualityFacts(version, comparing = true).filter { version.sharedFile == null || it.kind != MediaFactKind.Audio }
+            .joinToString(" · ") { it.label }.ifEmpty { "Original" }
+        val info = listOfNotNull(
+            "Missing on the server".takeIf { !version.available }, encoreFileStats(version),
+            version.video_codec?.uppercase(), version.container?.uppercase(),
+            version.filename.takeIf { version.sharedFile == null && it.isNotBlank() }, version.dv_facts,
+        ).joinToString(" · ")
+        choice("version:${version.id}", facts to info, version.id == file.id) { onVersion(version.id) }
     }
     return Triple(audio, subtitles, versions)
 }
@@ -248,15 +277,21 @@ internal fun EncoreDetail(
     onReload: () -> Unit,
     /** Parts and chapters, for a title whose files are not one picture with tracks. */
     media: (@Composable () -> Unit)?,
+    shared: SharedPage? = null,
+    /** The companion remote's way to start a shared title: from the beginning, or where the main action would. */
+    remoteStart: ((fromStart: Boolean) -> RemoteDeferredEffect?)? = null,
 ) {
     val item = detail.item
     val scope = rememberCoroutineScope()
-    val video = best?.takeIf { item.isPlayableVideo }
+    val notice = shared?.notice
+    val video = best?.takeIf { item.isPlayableVideo && notice == null }
     val itemFocus = rememberItemFocus(item.id)
     val moreFocus = remember { FocusRequester() }
-    val showsPrimary = onPrimary != null || pending
+    val showsPrimary = onPrimary != null || pending || notice != null
     var lastAction by remember { mutableStateOf<FocusRequester?>(null) }
     var actionsFocused by remember { mutableStateOf(false) }
+    // The part under the header that has focus; null for the header itself.
+    var section by remember { mutableStateOf<String?>(null) }
 
     // First focus: the main action, in the page's first frame, or the card a
     // returning viewer opened. Nothing that arrives later moves it.
@@ -267,16 +302,21 @@ internal fun EncoreDetail(
         withFrameNanos { }
         runCatching { (if (showsPrimary) primaryFocus else moreFocus).requestFocus() }
         itemFocus.settled = true
+        shared?.onArrived?.invoke()
     }
     // The main action turned out to have nothing behind it.
     LaunchedEffect(showsPrimary) {
         if (!showsPrimary && itemFocus.settled && !actionsFocused) { withFrameNanos { }; runCatching { moreFocus.requestFocus() } }
     }
 
+    // Try again is the way on, unless the viewer is down among the episodes.
+    LaunchedEffect(notice != null) {
+        if (notice != null && itemFocus.settled && section == null) { withFrameNanos { }; runCatching { primaryFocus.requestFocus() } }
+    }
+
     // The header stays: the page moves only as far as the row in focus needs.
     val scroll = rememberScrollState()
     val bottoms = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
-    var section by remember { mutableStateOf<String?>(null) }
     // A row of cards ends in its own padding, which may stay below the screen.
     val slack = with(LocalDensity.current) { 10.dp.roundToPx() }
     LaunchedEffect(section, section?.let { bottoms[it] }, scroll.viewportSize) {
@@ -294,14 +334,14 @@ internal fun EncoreDetail(
     val edits = rememberDetailEdits(vm, item, annotations, onAnnotations, listedId, onReload)
 
     @Composable
-    fun action(key: String, label: String, focus: FocusRequester, icon: ImageVector, primary: Boolean = false, busy: Boolean = false, press: () -> Unit) = EncoreButton(
+    fun action(key: String, label: String, focus: FocusRequester, icon: ImageVector, primary: Boolean = false, busy: Boolean = false, deferred: (() -> RemoteDeferredEffect?)? = null, press: () -> Unit) = EncoreButton(
         label, { if (!busy) press() }, icon = icon, primary = primary, busy = busy,
         modifier = Modifier.focusRequester(focus).onFocusChanged { if (it.isFocused) lastAction = focus }
-            .remoteAction("detail:$key", label, enabled = !busy) { press(); RemoteOutcome.Applied },
+            .remotePress("detail:$key", label, enabled = !busy, deferred = deferred, press = press),
     )
 
     Box(Modifier.fillMaxSize()) {
-        EncoreBackdrop(item.backdrop ?: item.poster)
+        EncoreBackdrop(item.wideArt)
         val rows = LocalBringIntoViewSpec.current
         CompositionLocalProvider(LocalBringIntoViewSpec provides PageScrollsItself) {
             Column(Modifier.fillMaxSize().fadeUnderPill { scroll.value > 0 }.verticalScroll(scroll)) {
@@ -314,11 +354,12 @@ internal fun EncoreDetail(
                     val within = show != null && show != item.title
                     DetailTitle(item, titleLogoSize(FormFactor.Television)) { EncoreHeadline(if (within) show!! else item.title, 40, Modifier.widthIn(max = 640.dp)) }
                     if (within) Text(encoreEpisodeLine(item) ?: item.title, color = OnBg, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    EncoreFactsLine(encoreMeta(item, best?.duration_ms ?: durationMs), best?.let(::qualityFacts).orEmpty())
-                    annotations?.ratings?.takeIf { it.isNotEmpty() && !within }?.let { ratings ->
+                    EncoreFactsLine(encoreMeta(item, best?.duration_ms ?: durationMs), pageFacts(best, detail), from = item.shared?.serverName)
+                    (annotations?.ratings ?: shared?.ratings)?.takeIf { it.isNotEmpty() && !within }?.let { ratings ->
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { ratings.forEach { RatingChip(it) } }
                     }
-                    if (canResume) episodeProgress(item)?.let { EncoreProgress(it, encoreRemaining(item), Modifier.padding(vertical = 2.dp)) }
+                    if (notice != null) SharedNoticeLines(notice)
+                    else if (canResume) episodeProgress(item)?.let { EncoreProgress(it, encoreRemaining(item), Modifier.padding(vertical = 2.dp)) }
                     Row(
                         Modifier.onFocusChanged { actionsFocused = it.hasFocus }
                             .focusProperties { onEnter = { if (requestedFocusDirection == FocusDirection.Up || requestedFocusDirection == FocusDirection.Down) lastAction?.requestFocus() } }
@@ -328,14 +369,20 @@ internal fun EncoreDetail(
                         if (showsPrimary) action(
                             "play",
                             when {
+                                notice != null -> "Try again"
                                 item.kind == "photo" -> "View full size"
                                 seriesPlayback != null -> seriesPlayLabel(seriesPlayback)
                                 canResume -> "Resume"
                                 else -> "Play"
                             },
-                            primaryFocus, if (item.kind == "photo") Icons.Filled.Image else Icons.Filled.PlayArrow, primary = true, busy = onPrimary == null,
-                        ) { onPrimary?.invoke() }
-                        onStartOver?.let { action("start-over", "Start over", remember { FocusRequester() }, Icons.Filled.Refresh, press = it) }
+                            primaryFocus, if (notice != null) Icons.Filled.Refresh else if (item.kind == "photo") Icons.Filled.Image else Icons.Filled.PlayArrow, primary = true,
+                            busy = onPrimary == null && notice == null || shared?.busy == true, deferred = remoteStart?.let { start -> { start(false) } },
+                        ) { if (notice != null) shared.onRetry() else onPrimary?.invoke() }
+                        onStartOver?.let { action("start-over", "Start over", remember { FocusRequester() }, Icons.Filled.Refresh, busy = shared?.busy == true, deferred = remoteStart?.let { start -> { start(true) } }, press = it) }
+                        // It has no place on a list, so what is left to do with it stands here.
+                        if (shared?.canMark == true) (item.watch?.watched == true).let { watched ->
+                            action("watched", if (watched) "Mark unwatched" else "Mark watched", remember { FocusRequester() }, if (watched) Icons.Filled.Refresh else Icons.Filled.Check, busy = edits.marking) { edits.mark(!watched) }
+                        }
                         annotations?.let { action("watchlist", if (it.watchlist) "On watchlist" else "Watchlist", remember { FocusRequester() }, if (it.watchlist) Icons.Filled.Check else Icons.Filled.Add) { edits.toggle("watchlist") } }
                         if (binge?.context?.kind == "episode") BingeSkipButton(vm, binge)
                         action("more", "More", moreFocus, Icons.Filled.MoreHoriz) { panel = DetailPanel.More }
@@ -397,8 +444,32 @@ internal fun EncoreDetail(
     when (panel) {
         null -> Unit
         DetailPanel.Tracks -> video?.let { TracksPanel(vm, it, detail.files, tracks, onTracks, onVersion, onReload, closePanel) }
-        DetailPanel.More -> DetailMorePanel(vm, detail, annotations, listedId, edits, onOpenItem, onFile = if (video != null) ({ next = DetailPanel.File }) else null, onClose = closePanel)
+        DetailPanel.More -> DetailMorePanel(vm, detail, annotations, listedId, edits, onOpenItem, onFile = if (video != null && item.capabilities.fileDetails) ({ next = DetailPanel.File }) else null, onClose = closePanel, canMark = shared?.canMark != false)
         DetailPanel.File -> video?.let { DetailFilePanel(vm, it, closePanel) }
+    }
+}
+
+/** What a file is, for the line under its title. Another server's file is not said to play any one of its tracks. */
+internal fun pageFacts(best: MediaFileDto?, detail: ItemDetail): List<MediaFact> {
+    // A title its server cannot play now is still what it is.
+    val file = best ?: detail.files.firstOrNull { it.sharedFile != null } ?: return emptyList()
+    return qualityFacts(file).filter { file.sharedFile == null || it.kind != MediaFactKind.Audio }
+}
+
+/** A companion remote's control: [deferred] when it starts another server's title, which the viewer then confirms. */
+internal fun Modifier.remotePress(key: String, label: String, enabled: Boolean, deferred: (() -> RemoteDeferredEffect?)?, press: () -> Unit): Modifier =
+    if (deferred == null) remoteAction(key, label, enabled = enabled) { press(); RemoteOutcome.Applied }
+    else remoteAction(key, label, enabled = enabled, deferred = { if (it.type == "select") deferred() else null }) { RemoteOutcome.Unsupported }
+
+/** Why another server's title cannot be played, where its progress would be. */
+@Composable
+internal fun SharedNoticeLines(notice: SharedNotice, modifier: Modifier = Modifier) {
+    Column(modifier.padding(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Icon(Icons.Filled.WifiOff, contentDescription = null, tint = OnBg, modifier = Modifier.size(18.dp))
+            Text(notice.title, color = OnBg, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold)
+        }
+        notice.detail?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
     }
 }
 
@@ -437,7 +508,7 @@ internal fun rememberDetailEdits(
     fun mark(watched: Boolean) {
         if (changingWatch) return
         changingWatch = true
-        scope.launch { catchingUnlessCancelled { vm.setWatched(item.id, watched) }; changingWatch = false; onReload() }
+        scope.launch { catchingUnlessCancelled { vm.markWatched(item, watched) }; changingWatch = false; onReload() }
     }
     return DetailEdits(::toggle, ::mark, changingWatch)
 }
@@ -454,13 +525,15 @@ internal fun DetailMorePanel(
     onFile: (() -> Unit)?,
     onClose: () -> Unit,
     extra: List<RemoteChoice> = emptyList(),
+    canMark: Boolean = true,
 ) {
     val item = detail.item
     EncorePanel("More", listOf(EncorePanelTab("More", extra + buildList {
         fun row(key: String, label: String, detail: String? = null, on: Boolean = false, act: () -> Unit) =
             add(RemoteChoice(key, label, on, detail) { act(); RemoteOutcome.Applied })
         val rollup = item.rollup
-        if (rollup != null) {
+        if (!item.capabilities.markWatched || !canMark) Unit
+        else if (rollup != null) {
             if (rollup.leaves > rollup.watched) row("watched", markWatchedLabel(item.kind)) { edits.mark(true) }
             if (rollup.watched > 0) row("unwatched", markUnwatchedLabel(item.kind)) { edits.mark(false) }
         } else if (item.kind != "photo" && !item.isBook) {
@@ -473,7 +546,7 @@ internal fun DetailMorePanel(
         }
         onFile?.let { row("file", "File details", "Video, Dolby Vision, preparation and diagnostics", act = it) }
     }, note = "Nothing more for this title.") { first ->
-        if (item.kind == "movie" || item.kind == "show") Column(if (LocalEncoreTouch.current) first else first.padding(start = 14.dp, end = 14.dp, top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { ItemTagsSection(vm, item.id) }
+        if (item.capabilities.tags && (item.kind == "movie" || item.kind == "show")) Column(if (LocalEncoreTouch.current) first else first.padding(start = 14.dp, end = 14.dp, top = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) { ItemTagsSection(vm, item.id) }
     }), onClose)
 }
 
@@ -481,7 +554,11 @@ internal fun encoreEpisodeCard(episode: Item): String = listOfNotNull(episode.ep
 
 /** Under an episode's card: where the viewer is with it, else how long it is; its binge state when it has one. */
 internal fun encoreEpisodeState(episode: Item, binge: BingeShowState? = null): String {
-    val own = if (episode.watch?.watched == true) "Watched" else encoreRemaining(episode) ?: episode.runtime_ms?.takeIf { it > 0 }?.let(::encoreDuration) ?: episode.air_date.orEmpty()
+    val left = encoreRemaining(episode)
+    val own = when {
+        episode.watch?.watched == true -> left?.let { "Rewatching · $it" } ?: "Watched"
+        else -> left ?: episode.runtime_ms?.takeIf { it > 0 }?.let(::encoreDuration) ?: episode.air_date.orEmpty()
+    }
     val badge = binge?.let { tv.plurx.app.data.bingeBadge(it.status, episode.season_number ?: 0, episode.episode_number ?: 0, episode.id, it.people) }
     return listOfNotNull(own.ifEmpty { null }, badge?.text).joinToString(" · ")
 }
@@ -529,6 +606,7 @@ internal fun TracksPanel(
     onVersion: (Long) -> Unit,
     onReload: () -> Unit,
     onClose: () -> Unit,
+    initialTab: Int = 0,
 ) {
     val generated = remember(file.id, Session.playbackAuthorization().generation) { ItemSubtitleSelection() }
     val (audio, subtitles, versions) = encoreTrackChoices(file, files, tracks, onTracks = { generated.cancel(); onTracks(it) }, onVersion = onVersion)
@@ -543,11 +621,11 @@ internal fun TracksPanel(
         EncorePanelTab("Subtitles", subtitles, note = unread) {
             Column(Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 notice?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodySmall) }
-                if (unread == null && file.video_codec != null) AISubtitleItemSection(vm, file, file.available, tracks, generated, onReload) { onTracks(tracks.copy(subtitle = it)) }
+                if (unread == null && file.video_codec != null && file.sharedFile == null) AISubtitleItemSection(vm, file, file.available, tracks, generated, onReload) { onTracks(tracks.copy(subtitle = it)) }
             }
         },
         EncorePanelTab("Version", versions),
-    ), onClose)
+    ), onClose, initialTab)
 }
 
 /** Everything technical about the file, for whoever asks (GTV-20). */

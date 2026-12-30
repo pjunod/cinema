@@ -10,6 +10,39 @@ use plurx_core::testfixtures;
 
 use crate::fragindex::IndexOutcome;
 
+/// 2026-12-28, Breaking Dawn Part 2: a FEL successor staged at 4810.806 s, the
+/// start of its verified entry 2403, attached at 2402 and spent the switch
+/// margin rendering an entry nobody needed.
+#[test]
+fn a_start_on_an_entry_boundary_names_that_entry() {
+    let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001).expect("film cadence");
+    let plan = grid.plan(6_911_071, 0);
+    assert!(plan.entries.len() > 2_403);
+    for entry in &plan.entries {
+        let start_ms = ticks_to_ms(entry.start_ticks, plan.timescale);
+        assert_eq!(
+            entry_containing(&plan, start_ms as f64 / 1_000.0),
+            entry.index,
+            "a start at {start_ms} ms"
+        );
+        if start_ms > 0 {
+            assert_eq!(
+                vod_serve_delivery::preferred_playlist_start_ms(
+                    start_ms as f64 / 1_000.0,
+                    6_911_071
+                ),
+                Some(start_ms),
+                "the playlist hint names the same entry"
+            );
+            assert_eq!(
+                entry_containing(&plan, (start_ms - 1) as f64 / 1_000.0),
+                entry.index - 1,
+                "a start one millisecond earlier"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn fitted_status_uses_only_the_attached_digest_and_does_not_change_rendition_key() {
     let base = crate::test_tempdir().expect("refit status fixture");
@@ -814,7 +847,9 @@ async fn activate_control_route_with_recipe(
         publication_ready_at_ms: plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
         media_origin_ms: 0,
         now_ms,
-        lease_expires_at_ms: now_ms + 60_000,
+        // A serving node renews this lease; no fixture does. It has to outlive
+        // the whole test, or its later durable writes are refused as unowned.
+        lease_expires_at_ms: now_ms + 900_000,
     };
     store
         .activate_media_session(&activation)

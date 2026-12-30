@@ -24,7 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::peer_transport::{PeerAuthMode, PeerTransport};
+use super::peer_transport::{PeerAuthMode, PeerAuthRefusal, PeerTransport, PeerTransportError};
 use crate::state::AppState;
 
 pub(crate) const PREFIX: &str = "/internal/media/cache-copy/";
@@ -110,7 +110,7 @@ pub(crate) async fn serve(
     if !route_eligible(&path) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let peer = super::internal_media::authorize(&state, &headers, "GET", &path, &[]).await?;
+    let peer = super::internal_media::authorize_read(&state, &headers, &path).await?;
     let (global, peer) = permits(&peer)?;
     let cache = state
         .transcode
@@ -201,11 +201,62 @@ async fn fetch(
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, String> {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(60));
-    let response = tokio::select! {
-        () = cancel.cancelled() => return Err("copy cancelled".into()),
-        response = transport.request_stream(peer, base, reqwest::Method::GET, path, Vec::new(), deadline, PeerAuthMode::ExactRequest) => response.map_err(|error| format!("peer request: {error:?}"))?,
-    };
+    let response = answered(deadline, cancel, || {
+        transport.request_stream(
+            peer,
+            base,
+            reqwest::Method::GET,
+            path,
+            Vec::new(),
+            deadline,
+            PeerAuthMode::ExactRequest,
+        )
+    })
+    .await?;
     receive_body(response, maximum, expected, deadline, cancel).await
+}
+
+/// Whether the holder said "not now" rather than "no". Its limits are shared
+/// with playback and other copies, so meeting one says nothing about the bytes.
+fn busy(answer: &Result<reqwest::Response, PeerTransportError>) -> bool {
+    match answer {
+        Ok(response) => response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS,
+        Err(PeerTransportError::AuthenticationRefused(refusal)) => matches!(
+            refusal,
+            PeerAuthRefusal::RateLimited
+                | PeerAuthRefusal::ReplayCapacity
+                | PeerAuthRefusal::AuthorityUnavailable
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Ask until the holder answers, pausing while it is busy. A copy is hundreds
+/// of requests to the only holder, so abandoning it at the first busy answer
+/// discarded everything already received. Every ask is signed afresh.
+async fn answered<F>(
+    deadline: Instant,
+    cancel: &CancellationToken,
+    mut ask: impl FnMut() -> F,
+) -> Result<reqwest::Response, String>
+where
+    F: std::future::Future<Output = Result<reqwest::Response, PeerTransportError>>,
+{
+    let mut pause = Duration::from_millis(100);
+    loop {
+        let answer = tokio::select! {
+            () = cancel.cancelled() => return Err("copy cancelled".into()),
+            answer = ask() => answer,
+        };
+        if !busy(&answer) || Instant::now() + pause >= deadline {
+            return answer.map_err(|error| format!("peer request: {error:?}"));
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return Err("copy cancelled".into()),
+            () = tokio::time::sleep(pause) => {}
+        }
+        pause = (pause * 2).min(Duration::from_secs(2));
+    }
 }
 
 async fn receive_body(
@@ -221,7 +272,11 @@ async fn receive_body(
             .content_length()
             .is_some_and(|length| length > maximum)
     {
-        return Err("peer refused copy or advertised an oversized object".into());
+        return Err(format!(
+            "peer refused copy or advertised an oversized object: status {}, length {:?}, at most {maximum}",
+            response.status(),
+            response.content_length()
+        ));
     }
     let mut bytes = Vec::with_capacity(maximum.min(64 * 1024) as usize);
     let mut hash = Sha256::new();
@@ -368,12 +423,13 @@ async fn prepare(
         .take(3)
         .collect::<Vec<_>>();
     let mut received: Option<(GenerationManifest, Vec<u8>, usize)> = None;
+    let mut refusal = String::from("no holder is reachable");
     for (index, (source, base)) in holders.iter().enumerate() {
         if cancel.is_cancelled() {
             return Ok(false);
         }
         let path = format!("{PREFIX}{recipe}/{digest}/manifest");
-        if let Ok(encoded) = fetch(
+        let encoded = fetch(
             transport,
             &source.node_id,
             base,
@@ -384,7 +440,8 @@ async fn prepare(
             cancel,
         )
         .await
-        {
+        .map_err(|error| refusal = error);
+        if let Ok(encoded) = encoded {
             if let Ok(manifest) = manifest::decode(&encoded) {
                 if manifest.manifest_digest == digest {
                     received = Some((manifest, encoded, index));
@@ -394,7 +451,7 @@ async fn prepare(
         }
     }
     let (manifest, encoded, mut preferred) =
-        received.ok_or("no verified transcode holder reachable")?;
+        received.ok_or_else(|| format!("no holder supplied the manifest: {refusal}"))?;
     let recipe_version = holders[preferred].0.recipe_version;
     let bytes = manifest
         .objects
@@ -436,6 +493,7 @@ async fn prepare(
         for (index, object) in manifest.objects.iter().enumerate() {
             let path = format!("{PREFIX}{recipe}/{digest}/{index}");
             let mut received = None;
+            let mut refusal = String::new();
             // All candidates advertise the same immutable manifest. A corrupt
             // object on one holder must not hide a healthy copy on another.
             for offset in 0..holders.len() {
@@ -444,7 +502,7 @@ async fn prepare(
                 }
                 let selected = (preferred + offset) % holders.len();
                 let (source, base) = holders[selected];
-                if let Ok(bytes) = fetch(
+                match fetch(
                     transport,
                     &source.node_id,
                     base,
@@ -456,12 +514,16 @@ async fn prepare(
                 )
                 .await
                 {
-                    preferred = selected;
-                    received = Some(bytes);
-                    break;
+                    Ok(bytes) => {
+                        preferred = selected;
+                        received = Some(bytes);
+                        break;
+                    }
+                    Err(error) => refusal = error,
                 }
             }
-            let bytes = received.ok_or("no holder supplied a verified object")?;
+            let bytes =
+                received.ok_or_else(|| format!("no holder supplied object {index}: {refusal}"))?;
             if cancel.is_cancelled() {
                 return Ok(false);
             }
@@ -827,5 +889,82 @@ mod tests {
             "{PREFIX}invalid/{}/manifest",
             "b".repeat(64)
         )));
+    }
+
+    /// A copy reads hundreds of small objects in a row. The exact-request
+    /// class verifies 64 proofs a second for the whole node, so on a fast
+    /// network it refused part of every such copy, and the copy failed.
+    #[test]
+    fn rendition_objects_are_authorized_as_reads_not_as_exact_requests() {
+        let serve = include_str!("transcode_copies.rs")
+            .split_once("pub(crate) async fn serve(")
+            .expect("serving handler")
+            .1
+            .split_once("async fn fetch(")
+            .expect("serving handler end")
+            .0;
+        assert!(serve.contains("internal_media::authorize_read("));
+        assert!(!serve.contains("internal_media::authorize("));
+        let read = include_str!("internal_media.rs")
+            .split_once("pub(crate) async fn authorize_read(")
+            .expect("read authorization")
+            .1
+            .split_once("pub(crate) async fn directory(")
+            .expect("read authorization end")
+            .0;
+        assert!(read.contains(".authorize_read_request("));
+        assert!(!read.contains(".authorize_exact_request("));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_holder_is_asked_again_and_a_refusing_one_is_not() {
+        let status = |code: u16| {
+            reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(code)
+                    .body("")
+                    .expect("response"),
+            )
+        };
+        let refused = PeerTransportError::AuthenticationRefused;
+        let cancel = CancellationToken::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        let mut answers = std::collections::VecDeque::from([
+            Err(refused(PeerAuthRefusal::RateLimited)),
+            Ok(status(429)),
+            Err(refused(PeerAuthRefusal::ReplayCapacity)),
+            Err(refused(PeerAuthRefusal::AuthorityUnavailable)),
+            Ok(status(200)),
+        ]);
+        let response = answered(deadline, &cancel, || {
+            std::future::ready(answers.pop_front().expect("one ask per answer"))
+        })
+        .await
+        .expect("the copy goes on");
+        assert_eq!(response.status(), 200);
+        assert!(answers.is_empty());
+
+        for refusal in [
+            refused(PeerAuthRefusal::InvalidProof),
+            PeerTransportError::Unreachable,
+        ] {
+            let mut asks = 0;
+            let answer = answered(deadline, &cancel, || {
+                asks += 1;
+                std::future::ready(Err(refusal))
+            })
+            .await;
+            assert!(answer.is_err());
+            assert_eq!(asks, 1, "{refusal:?} is an answer");
+        }
+
+        let started = Instant::now();
+        let answer = answered(started + Duration::from_secs(5), &cancel, || {
+            std::future::ready(Err(refused(PeerAuthRefusal::RateLimited)))
+        })
+        .await;
+        assert!(answer.expect_err("still busy").contains("RateLimited"));
+        assert!(started.elapsed() <= Duration::from_secs(5));
     }
 }

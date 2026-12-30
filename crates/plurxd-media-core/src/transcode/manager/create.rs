@@ -2597,9 +2597,10 @@ impl TranscodeManager {
             .as_deref()
             .is_some_and(plurx_core::scan::dv_title::title_scan_rules_out_fel)
         {
-            return Err(
-                "the complete-title scan found no full enhancement layer to reconstruct".into(),
-            );
+            return Err(super::vod_refusal_error(
+                super::NO_FEL_CODE,
+                "The scan found no consistent full enhancement layer to add picture detail.",
+            ));
         }
         let tools = crate::vodencode::dv_runtime::ToolSet::capture()
             .await?
@@ -3114,6 +3115,20 @@ impl TranscodeManager {
         Self::processed_upgrade_gates_with_ask(request, planning, hdr10_intent, ask.as_ref())
     }
 
+    /// Whether the client reports the container and transport of processed
+    /// output. The converted 8.1 copy a reconstruction replaces already
+    /// established the client's Dolby Vision HLS signalling; HDR10-E is new
+    /// HEVC.
+    #[cfg(target_os = "linux")]
+    pub(super) fn client_takes_processed_output(
+        caps: &plurx_core::playback::DeviceCaps,
+        profile81: bool,
+    ) -> bool {
+        (profile81 || caps.accepts_hvc1_fmp4_hls())
+            && caps.containers.iter().any(|container| container == "mp4")
+            && caps.transports.iter().any(|transport| transport == "hls")
+    }
+
     pub fn processed_upgrade_gates_with_ask(
         request: &SessionRequest,
         planning: &plurx_core::store::PlaybackPlanningSnapshot,
@@ -3230,12 +3245,7 @@ impl TranscodeManager {
             let Some(caps) = original.canonical_caps.as_ref() else {
                 return Err("the client did not report its playback capabilities".into());
             };
-            // The converted 8.1 copy this replaces already established the
-            // client's Dolby Vision HLS signalling; HDR10-E is new HEVC.
-            if !profile81 && !caps.accepts_hvc1_fmp4_hls()
-                || !caps.containers.iter().any(|container| container == "mp4")
-                || !caps.transports.iter().any(|transport| transport == "hls")
-            {
+            if !Self::client_takes_processed_output(caps, profile81) {
                 return Err(
                     "the client does not report HLS fMP4 HEVC (hvc1), which processed output needs"
                         .into(),
@@ -3809,7 +3819,7 @@ impl TranscodeManager {
             context.display_target = display_target;
             context.display_target_note = display_target_note;
             context.dv_row_facts = dv_row_facts.clone();
-            context.catalog_query = original.catalog_query.clone();
+            context.catalog_query = Self::processed_trial_query(original, &trial);
             context.bind_canonical_caps(caps.clone());
             context.planning_binding = Some(binding);
             context.planning_snapshot = Some(Arc::new(planning));
@@ -5159,6 +5169,7 @@ impl TranscodeManager {
                         if pending_fel_qualification(&reason).is_some()
                             || Self::is_reconstruction_slot_busy(&reason)
                             || super::vod_refusal(&reason).is_some_and(|(code, _)| code == "processed_worker_capacity"
+                                || code == super::NO_FEL_CODE
                                 || code == plurx_core::transcode::dv_processing::EL_PAIRING_REFUSAL_CODE) { return Err(reason); }
                         return Err(format!("processed window refused: {reason}"));
                     }
@@ -7802,7 +7813,8 @@ impl TranscodeManager {
                         kind,
                         waited_ms,
                         elapsed_ms,
-                        "complete output preparation queued"
+                        queued = job.is_some(),
+                        "complete output preparation enqueue finished"
                     );
                     if let Some((job_id, created)) = job {
                         self.record_queued_output(&work.session_id, job_id, created)

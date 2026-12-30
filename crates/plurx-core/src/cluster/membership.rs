@@ -85,6 +85,7 @@ pub use access::{
 
 pub mod directory;
 pub mod lifecycle;
+pub(crate) mod replica_checks;
 mod sharing_source_schema;
 
 const JOIN_TOKEN_PREFIX: &str = "plxjoin:v1";
@@ -183,6 +184,9 @@ const SHUTDOWN_HANDOFF_WAIT: Duration = crate::cluster::timing::membership::SHUT
 /// the new leader all end by then, so writers on this node wait at most this
 /// long. Inside the handoff's one deadline.
 const PROPOSAL_HOLD_WAIT: Duration = crate::cluster::timing::membership::PROPOSAL_HOLD_WAIT;
+use crate::cluster::timing::membership::{
+    HELD_LEADER_LIMIT, HELD_LEADER_RETRY, HELD_LEADER_VOTE_WAIT,
+};
 /// The share of [`PROPOSAL_HOLD_WAIT`] spent taking the hold. A proposal that
 /// does not finish in it means quorum trouble; the handoff then proceeds
 /// without the hold, and a slow acquisition still leaves the rest for the
@@ -1065,6 +1069,18 @@ const MEMBERSHIP_SCHEMA: &[&str] = &[
          owner_node_id TEXT NOT NULL, \
          leader_term INTEGER NOT NULL, \
          generation INTEGER NOT NULL) STRICT",
+    // The replica content check. Each insert into the first table makes every
+    // node read its database at that log entry and answer in the second.
+    "CREATE TABLE IF NOT EXISTS cluster_replica_checks (\
+         id INTEGER PRIMARY KEY, \
+         requested_at_ms INTEGER NOT NULL, \
+         asked_json TEXT NOT NULL) STRICT",
+    "CREATE TABLE IF NOT EXISTS cluster_replica_check_results (\
+         check_id INTEGER NOT NULL, \
+         node_id TEXT NOT NULL, \
+         applied_index INTEGER NOT NULL, \
+         tables_json TEXT NOT NULL, \
+         PRIMARY KEY (check_id, node_id)) STRICT",
     // Replicated schema guards make the outage lease authoritative even while
     // a previous-release coordinator is still active during upgrade/rollback.
     // Its ordinary heartbeat shape also clears an expired lease, so a full
@@ -1412,7 +1428,8 @@ impl ClusterJobAuthority for MembershipManager {
         if self.may_run_cluster_jobs().await {
             return true;
         }
-        if !kind.permits_artifact_execution()
+        // A learner runs immutable work except AI subtitles (owner, 2026-12-19).
+        if !kind.permits_learner_execution()
             || self.local_maintenance_active()
             || !matches!(
                 self.local_serving_role().await,
@@ -2436,6 +2453,28 @@ impl StartupMembershipAdmission {
     }
 }
 
+/// How a refused Raft membership admission reaches the node that asked.
+///
+/// Only the admission checks below build this error, and Hiqlite runs them
+/// before it hands a membership change to Raft. So a node that receives it
+/// knows that its membership change was never proposed, which no transport
+/// error, timeout or other refusal can tell it. The leader may already have
+/// committed the sharing intent for the change; the same request reuses it.
+pub(super) fn clock_refusal_error(cause: impl std::fmt::Display) -> hiqlite::Error {
+    hiqlite::Error::Error(format!("{}: {cause}", super::clock::CLOCK_REFUSAL_CODE).into())
+}
+
+/// The clock cause of a membership request the leader refused before proposing
+/// it, or `None` for every other failure, whose outcome may be unknown.
+pub(super) fn unproposed_clock_refusal(error: &hiqlite::Error) -> Option<&str> {
+    let hiqlite::Error::Error(message) = error else {
+        return None;
+    };
+    message
+        .strip_prefix(super::clock::CLOCK_REFUSAL_CODE)?
+        .strip_prefix(": ")
+}
+
 struct PreparedStartupMembershipAdmission<'guard> {
     clock: &'guard ClusterClockGuard,
     original: Result<ClockAcquisitionTicket<'guard>, ClockRefusal>,
@@ -2461,9 +2500,7 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission for PreparedRedu
                     "invalid exact reduction reference".into(),
                 ));
             }
-            let captured = self.original.as_ref().map_err(|error| {
-                hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-            })?;
+            let captured = self.original.as_ref().map_err(clock_refusal_error)?;
             let inner = self
                 .policy
                 .removal_owner
@@ -2488,18 +2525,14 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission for PreparedRedu
     }
 
     fn redeem(&self) -> Result<(), hiqlite::Error> {
-        let captured = self.original.as_ref().map_err(|error| {
-            hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-        })?;
+        let captured = self.original.as_ref().map_err(clock_refusal_error)?;
         let proof = self.proof.as_ref().ok_or_else(|| {
             hiqlite::Error::Error("exact reduction proof was not prepared".into())
         })?;
         self.policy
             .clock
             .admit_fenced_removal(captured, proof)
-            .map_err(|error| {
-                hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into())
-            })
+            .map_err(clock_refusal_error)
     }
 }
 
@@ -2514,7 +2547,7 @@ impl hiqlite::membership_admission::PreparedMembershipAdmission
                 .admit_for(ClockDecision::MembershipChange, self.original),
         }
         .map(|_| ())
-        .map_err(|error| hiqlite::Error::Error(format!("cluster_clock_unbounded: {error}").into()))
+        .map_err(clock_refusal_error)
     }
 }
 
@@ -4921,6 +4954,7 @@ struct ReplicatedMembership {
     /// never crosses a process boundary: a successor waits the entire lease
     /// regardless of either host's wall clock.
     artwork_claim_observed_at: Mutex<BTreeMap<i64, (i64, i64, Instant)>>,
+    replica_checks: Mutex<replica_checks::ReplicaCheckCache>,
 }
 
 #[derive(Clone, Copy)]
@@ -5843,6 +5877,7 @@ impl MembershipManager {
                 local_serving_role: AtomicU8::new(LocalServingRole::Fenced.encoded()),
                 local_maintenance: AtomicBool::new(true),
                 artwork_claim_observed_at: Mutex::new(BTreeMap::new()),
+                replica_checks: Mutex::default(),
             })),
         };
         // Both normal construction and pending observation share this exact
@@ -9277,12 +9312,183 @@ impl MembershipManager {
         if metrics.membership_config.voter_ids().count() <= 1 {
             return (ShutdownHandoff::SoleVoter, None);
         }
+        let held = inner
+            .client
+            .local_db_held_entry()
+            .is_ok_and(|held| held.borrow().is_some());
         bounded_shutdown_handoff(async {
+            if held {
+                return self
+                    .handoff_while_held()
+                    .await?
+                    .ok_or(MembershipError::ElectionCandidateUnavailable);
+            }
             let status = self.status().await?;
             self.handoff_leadership(inner.identity.raft_id, &status)
                 .await
         })
         .await
+    }
+
+    /// Move leadership off this node while its own storage refuses a committed
+    /// entry. `None` when there is nothing to move: it does not lead, or no
+    /// other voter exists.
+    ///
+    /// It cannot be [`Self::handoff_leadership`]. This node's rows are frozen
+    /// at the held entry, so every peer's heartbeat there goes stale, and the
+    /// writes it has accepted never finish, so the proposal hold is never
+    /// granted. The Raft core's own replication progress says who has caught
+    /// up; a voter that is held itself refuses the trigger, and the next one
+    /// is asked.
+    async fn handoff_while_held(&self) -> Result<Option<u64>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let local = inner.identity.raft_id;
+        let metrics = inner.client.metrics_db().await?;
+        if metrics.running_state.is_err() || metrics.current_leader != Some(local) {
+            return Ok(None);
+        }
+        let voters = metrics
+            .membership_config
+            .voter_ids()
+            .filter(|raft_id| *raft_id != local)
+            .collect::<BTreeSet<_>>();
+        if voters.is_empty() {
+            return Ok(None);
+        }
+        let voter_nodes = metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .filter(|(raft_id, _)| voters.contains(raft_id))
+            .map(|(raft_id, node)| (*raft_id, node.addr_api.clone()))
+            .collect::<Vec<_>>();
+        // A voter in maintenance or being removed is asked last, not never:
+        // it can still lead better than a node that cannot apply.
+        let leaving = match tokio::time::timeout(HELD_LEADER_VOTE_WAIT, self.status()).await {
+            Ok(Ok(status)) => status
+                .nodes
+                .iter()
+                .filter(|node| node.maintenance || node.removal_pending)
+                .map(|node| node.raft_id)
+                .collect::<BTreeSet<_>>(),
+            _ => BTreeSet::new(),
+        };
+        let mut candidates = voters.iter().copied().collect::<Vec<_>>();
+        candidates.sort_by_key(|raft_id| (leaving.contains(raft_id), *raft_id));
+
+        let deadline = tokio::time::Instant::now() + SURVIVOR_LEADER_WAIT;
+        // An append between the trigger and the vote would put the candidate
+        // behind this node's log, and this node would refuse it.
+        let closed = inner.client.close_local_db_proposals().await?;
+        let deposed = |metrics: &hiqlite::RaftMetricsDb| metrics.current_leader != Some(local);
+        let mut moved = false;
+        while !moved && !candidates.is_empty() {
+            let caught_up = inner
+                .client
+                .wait_local_db_metrics(
+                    deadline.min(tokio::time::Instant::now() + PROPOSAL_HOLD_WAIT),
+                    |metrics| {
+                        deposed(metrics)
+                            || matched_survivor(&candidates, None, metrics.last_log_index, |id| {
+                                matched_index(metrics, id)
+                            })
+                            .is_some()
+                    },
+                )
+                .await
+                .map_err(|_| MembershipError::ElectionCandidateUnavailable)?;
+            if deposed(&caught_up) {
+                moved = true;
+                break;
+            }
+            let candidate = matched_survivor(&candidates, None, caught_up.last_log_index, |id| {
+                matched_index(&caught_up, id)
+            })
+            .ok_or(MembershipError::ElectionCandidateUnavailable)?;
+            candidates.retain(|raft_id| *raft_id != candidate);
+            let api = survivor_api(&voter_nodes, candidate)?;
+            if let Err(error) = trigger_election(api, &inner.secrets.api).await {
+                tracing::info!(
+                    target: "plurx::cluster",
+                    candidate,
+                    %error,
+                    "a voter cannot take leadership from this node; asking the next"
+                );
+                continue;
+            }
+            moved = inner
+                .client
+                .wait_local_db_metrics(
+                    deadline.min(tokio::time::Instant::now() + HELD_LEADER_VOTE_WAIT),
+                    deposed,
+                )
+                .await
+                .is_ok();
+        }
+        if !moved {
+            return Err(MembershipError::ElectionCandidateUnavailable);
+        }
+        // With more than three voters the first candidate can depose this node
+        // and still lose to the others' leader lease. They then elect on their
+        // own timers, and this node campaigns after all of them.
+        let successor = inner
+            .client
+            .wait_local_db_metrics(deadline, |metrics| {
+                metrics.current_leader.is_some_and(|leader| leader != local)
+            })
+            .await
+            .map_err(|_| MembershipError::ElectionCandidateUnavailable)?
+            .current_leader;
+        drop(closed);
+        Ok(successor)
+    }
+
+    /// Keep leadership off this node for as long as its own storage refuses a
+    /// committed entry. A leader answers a write only once it has applied it,
+    /// so a leader that cannot apply stops every write in the cluster.
+    async fn yield_leadership_while_held(&self) {
+        let Some(Ok(mut held)) = self
+            .inner
+            .as_deref()
+            .map(|inner| inner.client.local_db_held_entry())
+        else {
+            return;
+        };
+        loop {
+            let entry = match held.wait_for(Option::is_some).await {
+                Ok(entry) => *entry,
+                Err(_) => return,
+            };
+            let Some(since) = entry.map(|entry| entry.since) else {
+                continue;
+            };
+            if tokio::time::timeout_at(
+                since + HELD_LEADER_LIMIT,
+                held.wait_for(|now| *now != entry),
+            )
+            .await
+            .is_ok()
+            {
+                continue;
+            }
+            match self.handoff_while_held().await {
+                Ok(None) => {}
+                Ok(Some(successor)) => tracing::warn!(
+                    target: "plurx::cluster",
+                    successor,
+                    held_ms = since.elapsed().as_millis(),
+                    "moved leadership off this node: its storage refuses a committed entry"
+                ),
+                Err(error) => tracing::warn!(
+                    target: "plurx::cluster",
+                    %error,
+                    held_ms = since.elapsed().as_millis(),
+                    "this node's storage refuses a committed entry and no other voter took \
+                     leadership; replicated writes wait"
+                ),
+            }
+            let _ = tokio::time::timeout(HELD_LEADER_RETRY, held.wait_for(Option::is_none)).await;
+        }
     }
 
     async fn campaign_without_leader(
@@ -10669,6 +10875,12 @@ impl MembershipManager {
         if self.inner.is_none() {
             return;
         }
+        // Beside the heartbeat, not in it: a held leader's heartbeat waits for
+        // the same entry.
+        tokio::join!(self.beat(), self.yield_leadership_while_held());
+    }
+
+    async fn beat(&self) {
         loop {
             tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             match self.heartbeat().await {
@@ -14519,8 +14731,17 @@ fn voter_storage_durability_probe(root: &Path) -> bool {
         file.write_all(b"plurx voter durability preflight\n")?;
         file.sync_all()?;
         drop(file);
+        // Windows makes the namespace change durable on the move itself.
+        // Exercise that same write-through operation before removing the probe.
+        #[cfg(windows)]
+        {
+            let published = path.with_extension("published");
+            crate::storage::durability::publish_new_file(&path, &published)?;
+            std::fs::remove_file(published)?;
+        }
+        #[cfg(unix)]
         std::fs::remove_file(&path)?;
-        std::fs::File::open(root)?.sync_all()?;
+        crate::storage::durability::directory_barrier(root)?;
         Ok(())
     })();
     if let Err(error) = result {

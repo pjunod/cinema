@@ -158,6 +158,9 @@ pub enum IndexFailureCode {
     IndexVideoShortfall,
     /// The same on reads the pass vouches for: a verdict about the file.
     SourceVideoShort,
+    /// The pass read the whole source and its video holds NAL units that do
+    /// not parse: a verdict about the file.
+    SourceVideoDamaged,
     IndexCompletionUnverified,
     IndexOutputMalformed,
     IndexRetryWindowExpired,
@@ -173,6 +176,7 @@ impl IndexFailureCode {
             Self::IndexProcessFailed => "index_process_failed",
             Self::IndexVideoShortfall => "index_video_shortfall",
             Self::SourceVideoShort => "source_video_short",
+            Self::SourceVideoDamaged => "source_video_damaged",
             Self::IndexCompletionUnverified => "index_completion_unverified",
             Self::IndexOutputMalformed => "index_output_malformed",
             Self::IndexRetryWindowExpired => "index_retry_window_expired",
@@ -188,6 +192,7 @@ impl IndexFailureCode {
             "index_process_failed" => Self::IndexProcessFailed,
             "index_video_shortfall" => Self::IndexVideoShortfall,
             "source_video_short" => Self::SourceVideoShort,
+            "source_video_damaged" => Self::SourceVideoDamaged,
             "index_completion_unverified" => Self::IndexCompletionUnverified,
             "index_output_malformed" => Self::IndexOutputMalformed,
             "index_retry_window_expired" => Self::IndexRetryWindowExpired,

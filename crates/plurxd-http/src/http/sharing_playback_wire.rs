@@ -505,6 +505,7 @@ mod tests {
                 language: Some("eng".into()),
                 title: Some("actual typed audio".into()),
                 default: true,
+                object_audio: Some(plurx_core::domain::ObjectAudio::None),
             }],
             subtitles: vec![super::super::stream::SubTrackDto {
                 source: "embedded",
@@ -700,10 +701,15 @@ mod tests {
             let public = serde_json::to_value(&engine).expect("public decision");
             assert_eq!(public["delivered_hdr10plus"], json!("copied"));
             assert_eq!(public["source"]["hdr10plus_authored"], json!(true));
+            let public_audio = public["audio"][0].clone();
             assert!(DecodedDecision::parse(public, i64::MAX).is_err());
             let peer = super::super::shared_playback::source_decision_payload(engine);
             assert!(peer.get("delivered_hdr10plus").is_none());
             assert!(peer["source"].get("hdr10plus_authored").is_none());
+            // The public decision states each track's object audio; older
+            // receivers refuse a track with that field.
+            assert_eq!(public_audio["object_audio"], json!("none"));
+            assert!(peer["audio"][0].get("object_audio").is_none());
             // The source fact alone, on a payload that otherwise decodes, is
             // refused: clearing it is what keeps older receivers decoding.
             let mut source_only = peer.clone();

@@ -1596,9 +1596,11 @@ pub const OBJECT_RENDER_SAMPLE_RATE: u32 = 48_000;
 /// It needs, like the lossless rank, both halves of its qualification: the
 /// player's declared `object_render_layouts` on a decoded `pcm_s24le` sink,
 /// and the server's `qualified` carrier cell. The sink must also decode 12
-/// channels and its route must reproduce at least 12: a route that folds to
-/// 7.1 or fewer would lose the heights the render exists for, so it keeps
-/// the lossless bed instead.
+/// channels and its route must take at least 12: a route that folds to 7.1 or
+/// fewer would lose the heights the render exists for, so it keeps the
+/// lossless bed instead. Safari on macOS claims 12 on any output of 8 or more:
+/// it cannot tell a display with heights from a plain 7.1 output, where macOS
+/// folds them (`browserHeightSinks`).
 fn object_render(
     source: &AudioStream,
     profile: &DeviceProfile,
@@ -2645,10 +2647,12 @@ mod tests {
     /// claim from one capability document, as a session create does. A row
     /// names what each delivery sends: the source track it copies, or the
     /// codec it encodes. A route may differ from its neighbours only where the
-    /// carrier table gives its packager a different cell.
+    /// carrier table gives its packager a different cell. A direct play has no
+    /// column: it serves the file, so every row must copy its own track there.
     ///
     /// The split column is one rendition per soundtrack, so it never names a
-    /// sibling. The split route decides only whether that rendition copies;
+    /// sibling. The split route decides only whether that rendition copies,
+    /// or a prepared TrueHD rendition does (`admits_split_truehd`);
     /// one that does not is encoded on the lattice, as the media owner does.
     /// The owner keeps the muxed copy when that would replace a copy.
     #[test]
@@ -2674,12 +2678,37 @@ mod tests {
         lossy
             .audio_sinks
             .retain(|s| s.codec != "truehd" && s.codec != "dts");
+        // A receiver that takes the TrueHD and DTS-HD bitstreams.
+        let mut receiver = caps.clone();
+        receiver.hls_truehd_sample_entry = Some("mlpa".into());
+        for sink in &mut receiver.audio_sinks {
+            if sink.codec == "truehd" || sink.codec == "dts" {
+                sink.passthrough = true;
+                let evidence = sink.evidence.as_mut().expect("versioned evidence");
+                evidence.passthrough = true;
+            }
+        }
+        // A client that decodes ALAC.
+        let mut alac = caps.clone();
+        alac.audio.push("alac".into());
+        let mut sink = alac.audio_sinks[0].clone();
+        sink.codec = "alac".into();
+        alac.audio_sinks.push(sink);
 
         let track = |index, codec: &str, channels| AudioStream {
             index,
             ..source(codec, channels)
         };
         let alone = |codec: &str, channels| vec![track(0, codec, channels)];
+        let profiled = |codec: &str, channels, profile: &str| {
+            vec![AudioStream {
+                profile: Some(profile.to_owned()),
+                ..track(0, codec, channels)
+            }]
+        };
+        let atmos = profiled("truehd", 8, "Dolby TrueHD + Dolby Atmos");
+        let joc = profiled("eac3", 6, "Dolby Digital Plus + Dolby Atmos");
+        assert!(atmos[0].object_audio().is_some() && joc[0].object_audio().is_some());
         let paired = |codec: &str| vec![track(0, codec, 8), track(1, "eac3", 6)];
         let same_program = [AudioEquivalence {
             a: 0,
@@ -2744,9 +2773,46 @@ mod tests {
                 alone("truehd", 8),
                 [ENCODE, ENCODE, ENCODE, LATTICE, LATTICE],
             ),
+            (
+                "ALAC the client decodes",
+                &alac,
+                alone("alac", 6),
+                [OWN, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            ("E-AC-3 Atmos", &caps, joc, [OWN; 5]),
+            (
+                "TrueHD Atmos 7.1 its decoder takes",
+                &caps,
+                atmos.clone(),
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "TrueHD Atmos 7.1 its receiver takes",
+                &receiver,
+                atmos,
+                [ENCODE, OWN, ENCODE, OWN, LATTICE],
+            ),
+            (
+                "DTS-HD MA 7.1 its receiver takes",
+                &receiver,
+                profiled("dts", 8, "DTS-HD MA"),
+                [ENCODE, OWN, ENCODE, LATTICE, LATTICE],
+            ),
+            (
+                "TrueHD its receiver takes, with a sibling",
+                &receiver,
+                paired("truehd"),
+                [SIBLING, OWN, SIBLING, OWN, SIBLING],
+            ),
         ];
         for (name, caps, streams, expected) in rows {
             let selected = &streams[0];
+            let direct = direct_play_audio(Some(selected));
+            assert!(
+                matches!(&direct.action, AudioAction::Copy { codec, channels }
+                    if *codec == selected.codec && Some(i64::from(*channels)) == selected.channels),
+                "{name} on direct play: {direct:?}"
+            );
             let equivalence = if streams.len() > 1 {
                 &same_program[..]
             } else {
@@ -2775,7 +2841,13 @@ mod tests {
             let mut encoded = None;
             for (column, route) in routes.into_iter().enumerate() {
                 let mut delivery = resolve(route, 0);
-                if route == AudioRoute::SplitAudio && delivery.transcodes() {
+                if route == AudioRoute::SplitAudio && claim.admits_split_truehd(selected, 0) {
+                    assert!(
+                        !claim.admits_split_truehd(selected, 40),
+                        "{name}: an offset encodes"
+                    );
+                    delivery = direct.clone();
+                } else if route == AudioRoute::SplitAudio && delivery.transcodes() {
                     delivery =
                         resolve_audio(Some(selected), &claim.profile(), AudioRoute::EncodedVod, 0);
                 }
@@ -2808,6 +2880,20 @@ mod tests {
                     assert_eq!(child, expected[column], "{name} beside an encoded picture");
                 } else {
                     assert_eq!(sent, expected[column], "{name} on {route:?}: {delivery:?}");
+                    // A route that encodes what the client could take says
+                    // that its own packager is what refuses the copy.
+                    let takes = caps.audio.contains(&selected.codec);
+                    if route != AudioRoute::SplitAudio && takes && delivery.transcodes() {
+                        let refusal = super::super::carrier::refusal_reason(
+                            route.packager(),
+                            &selected.codec,
+                        )
+                        .expect("only a refused carrier may differ");
+                        assert!(
+                            delivery.reason.starts_with(&refusal),
+                            "{name} on {route:?}: {delivery:?}"
+                        );
+                    }
                     // Where the other routes encode, they encode one recipe.
                     if delivery.transcodes() && route != AudioRoute::SplitAudio {
                         assert!(
@@ -3352,6 +3438,93 @@ mod tests {
             resolve_audio(Some(&truehd), &apple_flac, AudioRoute::RollingHls, 0).codec(),
             Some("eac3")
         );
+    }
+
+    /// The web player's HLS claim in Safari on macOS (`browserAudioSinks`): an
+    /// 8-channel output gets the TrueHD bed as FLAC on the muxed copy. Without
+    /// the declared layouts, or on a stereo output, it keeps the lossy ladder.
+    #[test]
+    fn safari_takes_a_truehd_bed_as_flac_on_the_muxed_copy() {
+        let claim = |channels: u8, declared: bool| {
+            let sink = |codec: &str| {
+                let mut evidence = serde_json::json!({"decode": true, "offload": false,
+                    "passthrough": false, "objects": false});
+                if codec == "flac" && declared {
+                    evidence["lossless_encode_layouts"] = serde_json::json!(["5.1(side)", "7.1"]);
+                }
+                serde_json::json!({"codec": codec, "max_channels": channels,
+                    "passthrough": false, "sample_rates_hz": [44100, 48000], "evidence": evidence})
+            };
+            let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+                "v": 2, "audio": ["aac", "flac", "eac3"], "audio_sink_version": 2,
+                "audio_sinks": [sink("aac"), sink("flac"), sink("eac3")],
+            }))
+            .expect("capability document");
+            AudioClaim::from_caps(&caps)
+                .expect("valid caps")
+                .expect("a claim")
+        };
+        let mut truehd = source("truehd", 8);
+        truehd.channel_layout = Some("7.1".into());
+        truehd.sample_rate = Some(48_000);
+        let codec = |claim: &AudioClaim| {
+            resolve_audio(Some(&truehd), &claim.profile(), claim.muxed_copy_route(), 0)
+                .codec()
+                .map(str::to_owned)
+        };
+        assert_eq!(codec(&claim(8, true)).as_deref(), Some("flac"));
+        assert_eq!(codec(&claim(8, false)).as_deref(), Some("eac3"));
+        assert_ne!(codec(&claim(2, true)).as_deref(), Some("flac"));
+    }
+
+    /// Safari on macOS claims a 12-channel PCM sink for the object render
+    /// alone (`browserHeightSinks`): an Atmos TrueHD gets the render, and a
+    /// PCM or bed-only source keeps the FLAC it had.
+    #[test]
+    fn safari_takes_an_atmos_truehd_as_the_height_render() {
+        let caps: DeviceCaps = serde_json::from_value(serde_json::json!({
+            "v": 2, "audio": ["aac", "flac", "eac3"], "audio_sink_version": 2,
+            "audio_sinks": [
+                {"codec": "flac", "max_channels": 8, "passthrough": false,
+                 "sample_rates_hz": [44100, 48000],
+                 "evidence": {"decode": true, "offload": false, "passthrough": false,
+                    "objects": false, "lossless_encode_layouts": ["5.1(side)", "7.1"]}},
+                {"codec": "pcm_s24le", "max_channels": 12, "passthrough": false,
+                 "sample_rates_hz": [48000],
+                 "evidence": {"decode": true, "offload": false, "passthrough": false,
+                    "objects": false, "decode_max_channels": 12,
+                    "object_render_layouts": ["7.1.4"]}},
+            ],
+        }))
+        .expect("capability document");
+        let claim = AudioClaim::from_caps(&caps)
+            .expect("valid caps")
+            .expect("a claim");
+        let resolve = |codec: &str, profile: Option<&str>, stored: bool| {
+            let mut stream = source(codec, 8);
+            stream.channel_layout = Some("7.1".into());
+            stream.sample_rate = Some(48_000);
+            stream.profile = profile.map(str::to_owned);
+            let device = if stored {
+                claim.profile_without_object_render()
+            } else {
+                claim.profile()
+            };
+            resolve_audio(Some(&stream), &device, claim.muxed_copy_route(), 0)
+        };
+        let atmos = Some("Dolby TrueHD + Dolby Atmos");
+        assert!(resolve("truehd", atmos, false).is_object_render());
+        for delivery in [
+            resolve("truehd", atmos, true),
+            resolve("truehd", Some("Dolby TrueHD"), false),
+            resolve("pcm_s24le", None, false),
+        ] {
+            assert_eq!(
+                delivery.presentation_identity(),
+                Some(("flac", 8)),
+                "{delivery:?}"
+            );
+        }
     }
 
     /// A reworded reason must not orphan a prepared intent or a retained

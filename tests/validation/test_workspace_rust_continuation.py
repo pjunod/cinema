@@ -349,8 +349,8 @@ test deliberately_skipped ... ignored
         self.assertEqual(proof.selected_preflight_projection(current),
                          self.on_current_image(proof.selected_preflight_projection(previous)))
         wal = proof.job_body(current, 'cluster_wal', 'cluster_daemon')
-        self.assertIn(b'    timeout-minutes: 90\n', wal)
-        changed = wal.replace(b'    timeout-minutes: 90\n', b'    timeout-minutes: 91\n')
+        self.assertIn(b'    timeout-minutes: 120\n', wal)
+        changed = wal.replace(b'    timeout-minutes: 120\n', b'    timeout-minutes: 121\n')
         self.assert_independent_change(current, current.replace(wal, changed, 1))
 
     def test_official_daemon_shards_preserve_reviewed_preflight(self):

@@ -61,7 +61,7 @@ class RefusedTunnelingSelectionTest {
 
     /** Whether each of picture and sound is configured tunnelled when [sound] is selected. */
     private fun tunnels(sound: Format, refused: Set<String>): List<Boolean?> {
-        val renderer = RefusedTunnelingAudioRenderer(context, MediaCodecAdapter.Factory.getDefault(context),
+        val renderer = PlurxAudioRenderer(context, MediaCodecAdapter.Factory.getDefault(context),
             MediaCodecSelector.DEFAULT, true, null, null, sink) { it.sampleMimeType in refused }
         val selector = DefaultTrackSelector(context)
         selector.init(TrackSelector.InvalidationListener { }, DefaultBandwidthMeter.Builder(context).build())
@@ -144,6 +144,24 @@ class RefusedTunnelingSelectionTest {
         assertTrue(controller.contains("here = builtPlayer.tunnelingRefusals,"))
         assertTrue(controller.contains("tunnelingRefusals = tunnelingRefusals,"))
         assertTrue(controller.contains("videoDecoderEvidence, tunnelingRefusals)"))
+    }
+
+    /** A quality picked while a tunnelled start is frozen rebuilds the player for the untunnelled retry. */
+    @Test
+    @Config(qualifiers = "television")
+    fun aPlayerRebuiltForTheSamePlaybackKeepsWhatItRefused() {
+        val refusals = TunnelingRefusals()
+        fun recovery() = TunnelingRecovery(remembered = { emptySet() }, proved = { _, _ -> }, here = refusals)
+        recovery().refuse(AudioPathKind.Decoded, TunnelingEvidence.Stall)
+        assertTrue(recovery().refuses(AudioPathKind.Decoded))
+        offeredBy(PlayerRole.Finite, refusals) { offered ->
+            assertEquals(RendererCapabilities.TUNNELING_NOT_SUPPORTED, offered())
+        }
+        val screen = java.io.File("src/main/java/tv/plurx/app/player/PlayerScreen.kt").readText()
+        assertTrue(screen.contains("val tunnelingRefusals = remember(itemId, fileId) { TunnelingRefusals() }"))
+        assertTrue(screen.contains("buildPlayer(context, vm, plan.isAudioOnly, tunnelingRefusals)"))
+        val controller = java.io.File("src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        assertTrue(controller.contains("PlayerRole.Finite, tunnelingRefusals)"))
     }
 
     @Test

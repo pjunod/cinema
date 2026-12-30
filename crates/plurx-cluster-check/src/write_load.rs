@@ -124,6 +124,20 @@ async fn write_lane(
     report
 }
 
+/// One write, given as long as a store gives one. A row an earlier probe left
+/// behind an ambiguous failure counts as written.
+pub(crate) async fn probe(client: &Client, writer: u64, seq: i64) -> Result<()> {
+    let writer = i64::try_from(writer)?;
+    let write = client.execute(
+        "INSERT INTO c2_handoff_load (writer, seq) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        params!(writer, seq),
+    );
+    tokio::time::timeout(Duration::from_secs(3), write)
+        .await
+        .context("the write timed out")??;
+    Ok(())
+}
+
 pub(crate) async fn stop() -> Result<WriteLoadReport> {
     let running = RUNNING
         .lock()

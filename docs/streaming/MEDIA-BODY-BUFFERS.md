@@ -816,6 +816,22 @@ end-to-end ownership controls. No whole-read acknowledgement is introduced.
    as a literal, because a value check cannot tell `4 * 1024` from
    `MEDIA_BODY_READ_BUFFER / 32` while the read is 128 KiB. §5.1.2 has the final-state measurement. To overturn:
    restore `256 * 1024` and that test's expected value. Nothing persists.
+
+   **Rolling remux on Linux.** A counted copy segment owns one native
+   buffer. Every refill journals an operation in the same I/O slot the writer
+   needs to publish the next segment. For that backing alone, charge the
+   lesser of the requested range length and 1 MiB when opening the lease.
+   A 48 MiB segment takes 48 full reads at that size, down from 384. Opening
+   eight readers reserves at most 8 MiB of the session's 128 MiB scratch
+   memory partition for those buffers. Admission checks the available charge
+   before allocating each buffer.
+
+   Each frame holds a slice of the original allocation. The reader waits for
+   the last slice to drop before reusing that allocation, so the pump, channel
+   and body share one resident payload. The first accepted frame reports the
+   whole storage operation's size and elapsed time once. Each poll still
+   acknowledges at most 4 KiB. Local files, finite encodes and ordinary HLS
+   keep their 128 KiB reads.
 2. **Use 1 MiB/s for the slow-read rate.** At that rate a roughly 20 MiB 4K
    segment already takes 20 seconds to read, close to the 30-second no-progress
    budget. The boundary test makes the intended classification explicit;

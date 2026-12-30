@@ -405,7 +405,7 @@ struct DetailBreadcrumb: View {
     }
 
     static func destination(for ancestor: Item) -> Route {
-        .item(ancestor.id)
+        ancestor.route
     }
 }
 
@@ -455,16 +455,18 @@ private struct DetailBreadcrumbLinkStyle: ButtonStyle {
     #endif
 }
 
-private extension View {
-    #if os(tvOS)
+#if os(tvOS)
+extension View {
     /// A title page's action: Encore's rounded button, or the other layouts'.
     @ViewBuilder func tvDetailAction(encore: Bool) -> some View {
         if encore {
             buttonStyle(MarqueeTVPillButtonStyle(height: EncoreTVDetailMetrics.buttonHeight, cornerRadius: 12, restingFill: true))
         } else { buttonStyle(TVReadableButtonStyle(prominent: false)) }
     }
-    #endif
+}
+#endif
 
+private extension View {
     @ViewBuilder
     func breadcrumbButtonStyle() -> some View {
         #if os(tvOS)
@@ -716,6 +718,7 @@ struct DetailViewportFrame<Content: View>: View {
                     .environment(\.detailViewportWidth, viewport.size.width)
                     #if os(iOS)
                     .environment(\.detailSafeArea, viewport.safeAreaInsets)
+                    .environment(\.detailHeight, viewport.size.height)
                     #endif
                     .frame(width: viewport.size.width, alignment: .leading)
             }
@@ -795,6 +798,7 @@ struct DetailView: View {
     /// Lists with a write in flight; a second tap waits for the first.
     @State private var listBusy: Set<String> = []
     @State private var play: PlayContext?
+    @State private var seriesAfterPlayback: Int?
     @State private var episodePlayAttempt = EpisodePlayAttempt()
     private var startingEpisodeID: Int? { episodePlayAttempt.itemID }
     @State private var seriesPlayback: PlayContext?
@@ -842,6 +846,8 @@ struct DetailView: View {
     @State private var pickedSeason: Int?
     /// The seasons beside the one this page is about.
     @State private var siblingSeasons: [Item] = []
+    @State private var tagEditorShown = false
+    @State private var currentTags: [PlurxTag] = []
     @State private var seasonFailed = false
     @State private var seasonAttempt = 0
     @State private var downloadBusy = false
@@ -955,6 +961,7 @@ struct DetailView: View {
         }
         #else
         .sheet(isPresented: $factsPresented, onDismiss: openPendingDetailPanel) { encoreFactsSheet }
+        .sheet(isPresented: $tagEditorShown) { TagChecklist(itemId: itemId, current: currentTags) { currentTags = $0 } }
         .task(id: SeasonKey(id: seasonToShow, attempt: seasonAttempt, watched: detail?.item.rollup?.watched)) { await loadSeason() }
         .task(id: seasonPageShow) {
             guard let seasonPageShow, let show = try? await model.itemDetail(seasonPageShow) else { return }
@@ -1066,6 +1073,16 @@ struct DetailView: View {
             Task { await refreshAfterChange(to: changed) }
         }
         .fullScreenCover(item: $play, onDismiss: {
+            if let show = seriesAfterPlayback {
+                seriesAfterPlayback = nil
+                remoteNavigation.returnToSeries(show, replacing: itemId)
+                if shownItemId == show {
+                    loadAttempt += 1
+                    #if os(iOS)
+                    seasonAttempt += 1
+                    #endif
+                }
+            }
             // Finishing an episode changes Continue Watching and Next Up, and
             // nothing else ever asked the server about it: leaving the player
             // used to return to a dashboard still showing the title just
@@ -1079,7 +1096,7 @@ struct DetailView: View {
                        subtitle: ctx.subtitle, year: ctx.year, airDate: ctx.airDate,
                        overview: ctx.overview,
                        selection: ctx.selection,
-                       onPlayNext: { play = $0 },
+                       onPlayNext: { play = $0 }, onReturnToSeries: { seriesAfterPlayback = $0 },
                        onPlaybackStopped: { positionMs in
                            updateVisibleProgress(
                                itemId: ctx.itemId,
@@ -2792,9 +2809,7 @@ struct DetailView: View {
 
     private static func preferredAudioTrack(_ file: MediaFile) -> AudioTrack? {
         let tracks = file.audioStreams ?? []
-        return tracks.first(where: {
-            $0.title?.localizedCaseInsensitiveContains("atmos") == true
-        }) ?? tracks.first(where: { $0.default }) ?? tracks.first
+        return tracks.first(where: { $0.objectAudioName != nil }) ?? tracks.first(where: { $0.default }) ?? tracks.first
     }
 
     static func itemMetadataBadges(
@@ -3806,7 +3821,7 @@ extension DetailView {
     }
 
     /// The selection line's panel: one segment for each thing there is to choose.
-    private func openEncoreTracks(_ detail: ItemDetail, file: MediaFile) {
+    private func openEncoreTracks(_ detail: ItemDetail, file: MediaFile, initial: String? = nil) {
         let files = detail.files ?? []
         var tabs: [EncorePanelTabs.Tab] = []
         if TrackFacts.audioRows(file).count > 1 { tabs.append(.init(id: "audio", label: "Audio")) }
@@ -3818,10 +3833,10 @@ extension DetailView {
             case "audio": return encoreTrackChoices(file, subtitles: false)
             case "subtitles": return encoreTrackChoices(file, subtitles: true)
             default: return files.map { version in
-                let facts = EncoreTitleFacts.pills(detail.item, file: version).joined(separator: " · ")
+                let facts = EncoreTitleFacts.versionPills(detail.item, file: version).joined(separator: " · ")
                 let name = version.filename ?? "Version \(version.id)"
                 return RemoteChoice(id: String(version.id), label: facts.isEmpty ? name : facts, selected: version.id == file.id,
-                                    detail: facts.isEmpty ? nil : name) { selectedMediaFileID = version.id }
+                                    detail: EncoreTitleFacts.versionDetail(version)) { selectedMediaFileID = version.id }
             }
             }
         }
@@ -3831,7 +3846,7 @@ extension DetailView {
             remoteChoiceTabs = tabs.count > 1 ? EncorePanelTabs(tabs: tabs, selected: id, select: show) : nil
         }
         showPreplayChoices(title: tabs.count == 1 ? first.label : "Audio and subtitles", opener: "detail:selection", choices: [])
-        show(first.id)
+        show(initial.flatMap { id in tabs.first { $0.id == id }?.id } ?? first.id)
     }
 
     /// The same choices, named on one line and described on the next.
@@ -4012,7 +4027,7 @@ extension DetailView {
                            series ? tvSeriesMeta(item, childCount: (detail.children ?? []).count)
                                : EncoreTitleFacts.metadata(item, durationMs: durationMs)]
                     .filter { !$0.isEmpty }.joined(separator: " · "),
-                pills: series ? [] : EncoreTitleFacts.pills(item, file: file),
+                pills: series ? [] : EncoreTitleFacts.pills(item, file: file), sourceFormat: file?.hdrFormat,
                 synopsis: item.overview,
                 progress: progress,
                 artwork: item.backdrop ?? detail.ancestors?.last(where: { $0.backdrop != nil })?.backdrop,
@@ -4282,7 +4297,9 @@ extension DetailView {
         guard !Self.isSeries(item) else { return Playing(file: nil, resumeMs: 0, durationMs: 0) }
         let file = Self.marqueePhoneFile(in: detail, selectedID: selectedMediaFileID)
         let duration = (item.isAudiobook ? item.runtimeMs ?? file?.durationMs : file?.durationMs ?? item.runtimeMs) ?? 0
-        return Playing(file: file, resumeMs: item.watch?.watched == true ? 0 : (item.watch?.positionMs ?? 0), durationMs: duration)
+        let start = shelfStyle.wide && !item.isBook && !item.isAudiobook ? EncoreViewing(item, durationMs: duration).position
+            : item.watch?.watched == true ? 0 : (item.watch?.positionMs ?? 0)
+        return Playing(file: file, resumeMs: start, durationMs: duration)
     }
 
     private static func isSeries(_ item: Item) -> Bool { item.kind == "show" || item.kind == "season" }
@@ -4398,6 +4415,18 @@ extension DetailView {
         var choices = encoreActions(detail).dropFirst(Self.buttonCount).filter(\.enabled).map { action in
             RemoteChoice(id: action.id, label: action.full ?? action.label, selected: false, choose: action.run)
         }
+        if shelfStyle.wide, item.kind == "movie" || item.kind == "show" {
+            choices.append(RemoteChoice(id: "tags", label: "Tags", selected: false, choose: later {
+                Task {
+                    do {
+                        let tags = try await model.requireAPI().itemTags(item.id)
+                        guard shownItemId == item.id else { return }
+                        currentTags = tags
+                        tagEditorShown = true
+                    } catch { actionError = error.localizedDescription }
+                }
+            }))
+        }
         if let current = annotations, item.kind == "movie" || item.kind == "show" {
             let on = current.favorite == true
             choices.append(RemoteChoice(id: "favorite", label: on ? "Remove favorite" : "Add to favorites", selected: false) {
@@ -4442,11 +4471,11 @@ extension DetailView {
         if Self.isSeries(item) ? seriesPlayback != nil : (item.isPlayable && now.file != nil && now.file?.available != false) { keys.append("detail:play") }
         keys += encoreActions(detail).prefix(Self.buttonCount).map { "detail:" + $0.id }
         keys.append("detail:more")
-        if let file = now.file, item.isPlayable, !item.isBook, Self.marqueeHasSelection(file, files: detail.files ?? []) { keys.append("detail:selection") }
+        keys += encoreSelection(detail, file: now.file)?.remoteKeys ?? []
         if Self.isSeries(item) {
             keys += bingeRemoteKeys(detail)
             let seasons = encoreSeasons(detail)
-            if !shelfStyle.wide, seasons.count > EncoreSeasonBrowser.chipLimit { keys.append("detail:season") }
+            if shelfStyle.wide ? seasons.count > 1 : seasons.count > EncoreSeasonBrowser.chipLimit { keys.append("detail:season") }
             else if seasons.count > 1 { keys += seasons.map { "detail:season:\($0.id)" } }
             keys += (encoreEpisodes(detail) ?? []).map { "detail:children:item:\($0.id)" }
         } else {
@@ -4478,16 +4507,18 @@ extension DetailView {
             title: item.kind == "season" ? (show?.title ?? item.title) : EncoreTitleFacts.heading(item),
             logo: item.logo ?? show?.logo,
             metadata: encoreMetadata(detail, durationMs: now.durationMs),
-            pills: EncoreTitleFacts.pills(item, file: now.file),
+            pills: EncoreTitleFacts.pills(item, file: now.file), sourceFormat: now.file?.hdrFormat,
             synopsis: item.overview,
             artwork: item.backdrop ?? detail.ancestors?.last { $0.backdrop != nil }?.backdrop,
             poster: item.kind == "episode" ? (show?.poster ?? item.poster) : item.poster,
             series: series,
+            progress: now.canResume ? EncoreViewing(item, durationMs: now.durationMs) : nil,
             actions: Array(encoreActions(detail).prefix(Self.buttonCount)),
             selection: encoreSelection(detail, file: now.file),
             more: { openEncoreMore(detail) },
             primary: { encorePrimary(detail, now: now) },
             notice: { encoreNotice(detail, file: now.file) },
+            ratings: { if annotations?.ratings?.isEmpty == false { ratingsRow } },
             rows: { encoreTouchRows(detail) }
         )
     }
@@ -4515,9 +4546,27 @@ extension DetailView {
         // A single track is what plays, whether or not the server has said so.
         let only = file.audioStreams?.count == 1 ? file.audioStreams?.first?.index : nil
         let audio = TrackFacts.audioButtonValue(file, chosen: chosen.audioIndex ?? file.playbackDefaults?.audio?.selectedIndex ?? only)
-        let text = EncoreSelectionText.line(audio: file.audioStreams?.isEmpty == false ? (audio == "Default" ? "Default audio" : audio) : nil,
-                                            subtitles: TrackFacts.subtitleButtonValue(file, chosen: chosen.subtitleIndex), version: version)
-        return EncoreSelectionText(text: text, open: Self.marqueeHasSelection(file, files: files) ? { openEncoreTracks(detail, file: file) } : nil)
+        let shownAudio = file.audioStreams?.isEmpty == false ? (audio == "Default" ? "Default audio" : audio) : nil
+        let subtitles = TrackFacts.subtitleButtonValue(file, chosen: chosen.subtitleIndex)
+        let text = EncoreSelectionText.line(audio: shownAudio, subtitles: subtitles, version: version)
+        let open = { openEncoreTracks(detail, file: file) }
+        var selection = EncoreSelectionText(text: text, open: Self.marqueeHasSelection(file, files: files) ? open : nil)
+        if shelfStyle.wide {
+            let multiple = files.count > 1
+            let stats = [version, EncoreTitleFacts.fileStats(file)].compactMap { $0 }.joined(separator: " · ")
+            let versionAction: () -> Void = {
+                if multiple { openEncoreTracks(detail, file: file, initial: "version") }
+                else { factsPresented = true }
+            }
+            selection.options = [
+                .init(id: multiple ? "version" : "file-info", label: multiple ? "Versions" : "File info", value: stats, action: versionAction),
+                .init(id: "audio", label: "Audio", value: shownAudio ?? "—",
+                      action: TrackFacts.audioRows(file).count > 1 ? { openEncoreTracks(detail, file: file, initial: "audio") } : nil),
+                .init(id: "subtitles", label: "Subtitles", value: subtitles,
+                      action: TrackFacts.subtitleRows(file).isEmpty ? nil : { openEncoreTracks(detail, file: file, initial: "subtitles") })
+            ]
+        }
+        return selection
     }
 
     @ViewBuilder
@@ -4537,7 +4586,9 @@ extension DetailView {
                 Text("Cinema cannot read this book format on this device.").font(.subheadline).foregroundStyle(Palette.muted)
             }
         } else if let file = now.file, item.isPlayable, file.available != false {
-            encorePlayButton(Self.encorePlayLabel(item, now.canResume, resumeMs: now.resumeMs, durationMs: now.durationMs)) {
+            let label = shelfStyle.wide ? (now.canResume ? "Resume" : "Play")
+                : Self.encorePlayLabel(item, now.canResume, resumeMs: now.resumeMs, durationMs: now.durationMs)
+            encorePlayButton(label) {
                 play = primaryPlayContext(item: item, file: file, durationMs: now.durationMs, resumeMs: now.resumeMs, canResume: now.canResume)
             }
         }
@@ -4588,13 +4639,14 @@ extension DetailView {
     private func encoreTouchRows(_ detail: ItemDetail) -> some View {
         let item = detail.item
         VStack(alignment: .leading, spacing: 12) {
-            if annotations?.ratings?.isEmpty == false { ratingsRow.pageMargin() }
+            if !shelfStyle.wide, annotations?.ratings?.isEmpty == false { ratingsRow.pageMargin() }
             audiobookContents(detail)
             if Self.isSeries(item) {
                 bingeStrip(detail)
                 EncoreSeasonBrowser(seasons: encoreSeasons(detail), selected: item.kind == "season" ? shownItemId : seasonToShow,
                                     episodes: encoreEpisodes(detail), failed: seasonFailed, badge: bingeEpisodeBadge,
-                                    pick: { pickedSeason = $0 }, openPicker: { openSeasonPicker(detail) }, retry: { retrySeason(detail) })
+                                    pick: { pickedSeason = $0 }, openPicker: { openSeasonPicker(detail) }, retry: { retrySeason(detail) },
+                                    target: seriesPlayback?.itemId)
             } else if let season, let episodes = season.children, !episodes.isEmpty {
                 EncoreEpisodeShelf(season: season.item, episodes: episodes, current: item.id, badge: bingeEpisodeBadge)
             }
@@ -4602,7 +4654,7 @@ extension DetailView {
             if !Self.isSeries(item), let children = detail.children, !children.isEmpty {
                 MediaRow(title: childrenHeading(item.kind), remoteShelf: "detail:children", items: children)
             }
-            tagsSection(item).pageMargin().padding(.top, 8)
+            if !shelfStyle.wide { tagsSection(item).pageMargin().padding(.top, 8) }
         }
     }
 

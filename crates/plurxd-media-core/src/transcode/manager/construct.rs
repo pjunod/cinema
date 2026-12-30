@@ -78,6 +78,10 @@ impl crate::fragment_admission::SubtitleCapacity for TranscodeManager {
         TranscodeManager::admit_background_progressive_speech_queued(self, cancel).await
     }
 
+    fn heavy_turn_is_free(&self) -> bool {
+        self.fragment_worker_may_start()
+    }
+
     async fn speech_capacity_observation(&self) -> (usize, usize, bool) {
         TranscodeManager::speech_capacity_observation(self).await
     }
@@ -178,8 +182,12 @@ impl crate::background_jobs::BackgroundAdmission for TranscodeManager {
         PretranscodeFence::new(job, durable, admission, original_claim)
     }
 
-    fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
-        self.admit_encoded_preparation()
+    async fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
+        TranscodeManager::admit_encoded_preparation(self).await
+    }
+
+    async fn admit_copy_preparation(&self, threads: usize) -> Option<FragmentAdmission> {
+        TranscodeManager::admit_copy_preparation(self, threads).await
     }
 
     async fn admit_fragment(&self, threads: usize) -> Option<FragmentAdmission> {
@@ -734,6 +742,28 @@ impl TranscodeManager {
         self.source_identity.as_ref().map(|identity| {
             identity.request(Arc::clone(&self.store), file, lifetime, incarnation, policy)
         })
+    }
+
+    /// The source request of a rolling session's producer. Each producer it
+    /// opens reads `burst_secs` of film at source speed, and only then settles
+    /// to the transfer epochs. A client that has not declared film telemetry is a
+    /// transfer reader until its first control, which cannot arrive before the
+    /// first playlist does.
+    pub(super) fn rolling_source_request(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        session_id: &str,
+        source_telemetry: bool,
+        burst_secs: f64,
+    ) -> Option<crate::source_custody::SourceRequest> {
+        use plurx_core::store::background_jobs_resources::ForegroundSourcePolicy;
+        let policy = if source_telemetry {
+            ForegroundSourcePolicy::Rolling
+        } else {
+            ForegroundSourcePolicy::RollingOrTransfer
+        };
+        self.foreground_source_request(file, session_id, uuid::Uuid::new_v4(), policy)
+            .map(|request| request.with_startup_burst(burst_secs))
     }
 
     pub fn with_subtitle_jobs(mut self, jobs: Arc<dyn SubtitleJobs>) -> Self {
@@ -2321,6 +2351,29 @@ impl TranscodeManager {
             .await
     }
 
+    /// A copy preparation's turn on the heavy lane. A playback asked for the
+    /// output, so it waits in the lane's FIFO behind the running job. A single
+    /// try loses the lane to every maintenance job that starts first, for as
+    /// long as any is queued. It never asks the running job to yield: a manual
+    /// scan and playback qualification still go first, and foreground work
+    /// found at the turn refuses it.
+    pub(crate) async fn admit_copy_preparation(&self, threads: usize) -> Option<FragmentAdmission> {
+        let heavy = self.output_preparation_turn().await?;
+        let threads = threads.min(self.software_budget().await).max(1);
+        self.admit_source_work_with_heavy(threads, heavy).await
+    }
+
+    /// The turn both output preparations wait for. Like soundtrack preparation
+    /// it leaves the lane to a text translation a viewer is watching: later
+    /// slices only try the lane, and a preparation can hold it for hours.
+    async fn output_preparation_turn(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if self.viewer_text_recent() {
+            return None;
+        }
+        let heavy = self.queued_maintenance_turn().await?;
+        (!self.viewer_text_recent()).then_some(heavy)
+    }
+
     async fn admit_source_work(&self, threads: usize) -> Option<FragmentAdmission> {
         if !self.pretranscode_worker_idle() {
             return None;
@@ -2485,14 +2538,19 @@ impl TranscodeManager {
 
     /// Own the existing heavy-worker lane, not an encoder estimate invented
     /// before exact resolution. The rendition driver admits the real bundle.
-    pub(crate) fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
-        let restart_admission = self.serving_authority.try_restart_admission_now()?;
+    /// Queues for the lane as [`Self::admit_copy_preparation`] does.
+    pub(crate) async fn admit_encoded_preparation(&self) -> Option<EncodedPreparationAdmission> {
+        let heavy = self.output_preparation_turn().await?;
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
+        // As in `admit_source_work_with_heavy`: pictures beside the lane leave
+        // for the job that got it, rather than cost it the turn it waited for.
+        if self.admissions.in_use_beside_companions() != (0, 0) {
+            return None;
+        }
+        let _aside = self.pictures_aside().await;
         if !self.pretranscode_worker_idle() {
             return None;
         }
-        let heavy = Arc::clone(&self.background_heavy)
-            .try_acquire_owned()
-            .ok()?;
         Some(EncodedPreparationAdmission::new(heavy, restart_admission))
     }
 
@@ -2605,7 +2663,7 @@ impl TranscodeManager {
     /// Why background work that holds no admission should not start now:
     /// foreground demand or an offline download, but not another
     /// background job, which it queues behind instead.
-    pub(crate) fn background_yield_reason(&self) -> Option<&'static str> {
+    pub fn background_yield_reason(&self) -> Option<&'static str> {
         self.pretranscode_publication_yield_reason()
     }
 

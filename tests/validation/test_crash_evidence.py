@@ -289,7 +289,7 @@ def remote_actions(text):
 
 class CrashEvidenceWiringTests(unittest.TestCase):
     def test_each_runner_wraps_its_test_programs(self):
-        for runner in ("rust_units.py", "store_shard.py", "fanout/executor.py"):
+        for runner in ("rust_units.py", "workspace_rust_partitions.py", "store_shard.py", "fanout/executor.py"):
             text = (ROOT / "validation" / runner).read_text()
             made, done = text.index("CrashEvidence("), text.index("crashes.finish(")
             self.assertLess(made, done, runner)

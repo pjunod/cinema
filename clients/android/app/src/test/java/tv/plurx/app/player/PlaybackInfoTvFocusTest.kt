@@ -211,6 +211,8 @@ class PlaybackInfoTvFocusTest {
         sourceAudio = SourceAudioTrack(index = 1, codec = "ac3", channels = 6, language = "eng"), playerAudio = "AAC · Stereo",
         subtitles = "Off", encoder = "libx264", decoder = "c2.android.avc.decoder", build = "0.3.0 (65)", transport = "HLS · Android Media3",
         sessionId = "session-1", fileId = 42, frames = "3 dropped of 4,210",
+        // One more missing reading: Data availability must be tall enough to need its own page.
+        sentStreamGap = "Not described",
     )
 
     private fun focusedCount() = compose.onAllNodes(isFocused()).fetchSemanticsNodes().size

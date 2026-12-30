@@ -805,8 +805,10 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
         "active_job"
     ),
     r#">=2 THEN 'user_quota'
-    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND active_job IS NULL
-      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact','subtitle_text_model_operation') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
+    WHEN json_extract(body,'$.payload.kind') = 'subtitle_text_model_operation' AND active_job IS NULL
+      AND (SELECT COUNT(*) FROM background_jobs WHERE kind='subtitle_text_model_operation' AND state IN ('queued','running','cancelling'))>=32 THEN 'queue_full'
     WHEN json_extract(body,'$.payload.kind')='subtitle_transcribe_managed' AND NOT ("#,
     subtitle_managed_admission!(),
     r#") THEN 'producer_fenced'
@@ -1182,15 +1184,16 @@ macro_rules! claim_foreground_admission {
 /// slots. A claimant excludes its own job's prior fences; other jobs
 /// still count those leases through expiry plus grace, so a reader that may
 /// still be running stays charged while its successor starts (a05011f26).
-/// A job a viewer waits for also excludes seek-bar picture reads: nobody waits
-/// for those, they leave at their next look once such a job waits, and counted
-/// here they would hold the one slot kept for it. Other claims count them.
+/// A job a viewer waits for also excludes seek-bar picture reads and the
+/// subtitle promotion hash (`SUBTITLE_PROMOTION_SLOT`): they leave at their next
+/// look once such a job waits, and counted here they would hold the one slot
+/// kept for it. Other claims count them.
 macro_rules! claim_holder_admission {
     ($job:literal) => { concat!(
         "NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key LIKE 'source_io%' AND ",
         claim_source_holders!("required.resource_key", "json_extract($1,'$.node_id')", "json_extract($1,'$.now_ms')",
-            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND held.work_id LIKE 'scrub-read:%' AND ",
+            concat!(" AND NOT (held.owner_kind='job' AND held.work_id=", $job, ") AND NOT (held.owner_kind='lease' AND (held.work_id LIKE 'scrub-read:%' OR held.work_id LIKE 'subtitle-read-attest:%:63') AND ",
                 live_job_interest!($job, "0", "json_extract($1,'$.now_ms')", current), ")")),
         ") AND NOT EXISTS (SELECT 1 FROM background_job_required_resources required WHERE required.job_id=", $job,
         " AND required.resource_key NOT LIKE 'source_io%' AND (SELECT COUNT(*) FROM background_job_reservations held WHERE held.resource_key=required.resource_key AND held.expires_at_ms>json_extract($1,'$.now_ms') AND held.job_id!=background_jobs.id)>=2)") };
@@ -2006,8 +2009,10 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    /// Learners may compute immutable results, but never own catalogue scans
-    /// or provider passes. Every publication still uses its typed transaction.
+    /// Immutable-result kinds: the artifact-only claim interface accepts
+    /// them, and they never own catalogue scans or provider passes. Every
+    /// publication still uses its typed transaction. Which of them a learner
+    /// may run is [`Self::permits_learner_execution`].
     pub const fn permits_artifact_execution(self) -> bool {
         match self {
             Self::TranscodePrepare
@@ -2040,6 +2045,67 @@ impl JobKind {
             // A catalogue graft, like the levels pass.
             Self::AudioEquivalenceScan => false,
         }
+    }
+
+    /// AI subtitle work: speech recognition, translation, and the model
+    /// installs and self-tests behind them. Embedded-track extraction
+    /// (`SubtitleExtract`) demuxes text the file already carries and is not
+    /// AI work.
+    pub const fn is_ai_subtitle(self) -> bool {
+        matches!(
+            self,
+            Self::SubtitleTranscribe
+                | Self::SubtitleTranscribeManaged
+                | Self::SubtitleModelOperation
+                | Self::SubtitleTranslationPrepare
+                | Self::SubtitleTranslationRange
+                | Self::SubtitleTextTranslate
+                | Self::SubtitleTextTranslateArtifact
+                | Self::SubtitleTextModelOperation
+        )
+    }
+
+    /// Whether a committed, ready learner may run this kind: an immutable
+    /// result that is not AI subtitle work. The owner ruled on 2026-12-19
+    /// that the learner, the cluster's slowest and most loaded node, does no
+    /// AI subtitle work; voters own it.
+    pub const fn permits_learner_execution(self) -> bool {
+        self.permits_artifact_execution() && !self.is_ai_subtitle()
+    }
+}
+
+/// A learner never runs AI subtitle work, but every AI subtitle kind stays
+/// claimable through the artifact-only interface on a voter, and the
+/// learner keeps its other immutable work, plain extraction included.
+#[cfg(test)]
+#[test]
+fn learner_execution_excludes_ai_subtitle_kinds_only() {
+    for kind in [
+        JobKind::SubtitleTranscribe,
+        JobKind::SubtitleTranscribeManaged,
+        JobKind::SubtitleModelOperation,
+        JobKind::SubtitleTranslationPrepare,
+        JobKind::SubtitleTranslationRange,
+        JobKind::SubtitleTextTranslate,
+        JobKind::SubtitleTextTranslateArtifact,
+        JobKind::SubtitleTextModelOperation,
+    ] {
+        assert!(kind.is_ai_subtitle(), "{kind:?}");
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
+        assert!(kind.permits_artifact_execution(), "{kind:?}");
+    }
+    for kind in [
+        JobKind::SubtitleExtract,
+        JobKind::FragmentIndexBuild,
+        JobKind::TranscodePrepare,
+        JobKind::ArtifactHydrate,
+        JobKind::MediaProbe,
+    ] {
+        assert!(!kind.is_ai_subtitle(), "{kind:?}");
+        assert!(kind.permits_learner_execution(), "{kind:?}");
+    }
+    for kind in [JobKind::LibraryScan, JobKind::MetadataRefresh] {
+        assert!(!kind.permits_learner_execution(), "{kind:?}");
     }
 }
 
@@ -3952,6 +4018,20 @@ pub trait BackgroundJobStore: Send + Sync {
         claim: &super::analysis_coordination::AnalysisCoordinationClaim,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// Renew a coordination claim and the lease of its open phase. False when
+    /// the claim is no longer this one.
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError>;
+    /// Whether an open phase has used up its turn at a contended reader.
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError>;
     /// The code a head was quarantined with at this exact epoch and blob.
     async fn copy_index_v3_quarantine_code(
         &self,
@@ -4757,6 +4837,13 @@ pub trait BackgroundJobStore: Send + Sync {
         token: super::background_jobs_resources::ForegroundSourceToken,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
+    /// The files among these whose disk a viewer's job or analysis wants, for
+    /// work that would outrank it there.
+    async fn files_viewers_wait_for(
+        &self,
+        file_ids: Vec<i64>,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError>;
     async fn foreground_source_pressure(
         &self,
         file_id: i64,
@@ -5497,6 +5584,21 @@ impl<T: QueueSql> BackgroundJobStore for T {
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::analysis_coordination::retire_claim(self, claim, now_ms).await
+    }
+    async fn renew_analysis_coordination(
+        &self,
+        claim: &super::analysis_coordination::AnalysisCoordinationClaim,
+        now_ms: i64,
+        lease_expires_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::analysis_coordination::renew_claim(self, claim, now_ms, lease_expires_ms).await
+    }
+    async fn analysis_phase_turn_is_over(
+        &self,
+        phase: &super::analysis_coordination::AnalysisPhysicalPhase,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        super::reader_turns::play_slice_over(self, &phase.custody.custody_id, now_ms).await
     }
     async fn copy_index_v3_quarantine_code(
         &self,
@@ -7149,9 +7251,8 @@ LIMIT 1
         if now_ms < 0 {
             return Err(invalid("invalid background maintenance time"));
         }
-        let request = encode(
-            &serde_json::json!({"now_ms": now_ms, "command_id": uuid::Uuid::new_v4().to_string()}),
-        )?;
+        let command_id = uuid::Uuid::new_v4().to_string();
+        let request = encode(&serde_json::json!({"now_ms": now_ms, "command_id": command_id}))?;
         let reconciled = super::background_jobs_subtitle::reconcile(self, &request).await?;
         // A removed node's stale-verdict sweep reopens hold their titles for
         // nobody; cancelling them settles each title again.
@@ -7183,7 +7284,28 @@ LIMIT 1
         {
             return Ok(reconciled || refreshed);
         }
-        self.queue_sql(MAINTENANCE_SQL.to_owned(), request, true, true)
+        let due = self
+            .queue_sql(
+                super::background_queue_upkeep::CANDIDATES_SQL.to_owned(),
+                encode(&super::background_queue_upkeep::candidates_request(
+                    &command_id,
+                    now_ms,
+                ))?,
+                false,
+                false,
+            )
+            .await?;
+        let (command, request) = match due.into_iter().next() {
+            Some(request) => (super::background_queue_upkeep::UPKEEP_SQL, request),
+            None => {
+                // Expected only until this replica has applied the install.
+                tracing::warn!(
+                    "queue maintenance command is not installed as committed; using the slower one"
+                );
+                (MAINTENANCE_SQL, request)
+            }
+        };
+        self.queue_sql(command.to_owned(), request, true, true)
             .await?;
         Ok(true)
     }
@@ -8131,6 +8253,13 @@ LIMIT 1
         now_ms: i64,
     ) -> Result<bool, StoreError> {
         super::background_jobs_resources::release_foreground(self, token, now_ms).await
+    }
+    async fn files_viewers_wait_for(
+        &self,
+        file_ids: Vec<i64>,
+        now_ms: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        super::background_jobs_resources::files_viewers_wait_for(self, file_ids, now_ms).await
     }
     async fn foreground_source_pressure(
         &self,

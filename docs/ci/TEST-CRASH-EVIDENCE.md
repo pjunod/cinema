@@ -44,6 +44,7 @@ because it holds the job's environment.
 | Runner of test programs | Jobs |
 |---|---|
 | `validation.rust_units shard` | unit shards of the requested lane, full promotions and official images; development checks (`compile.yml`) |
+| `validation.workspace_rust_partitions` | default suite of the coverage campaign in `ci.yml` |
 | `validation.store_shard run` | replicated Store shards |
 | `validation.fanout.executor` | fan-out VMs; the text is in the container's log in S3 |
 

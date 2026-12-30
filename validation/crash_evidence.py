@@ -2,8 +2,9 @@
 
 A test program that dies by SIGSEGV leaves one line in the job's log and
 nothing that says where it died. The runners of compiled test programs
-(`rust_units shard`, `store_shard run`, the fan-out
-executor) wrap their run in `CrashEvidence`: it raises the core-dump limit the programs inherit and,
+(`rust_units shard`, `store_shard run`, the coverage campaign's
+`workspace_rust_partitions`, the fan-out executor) wrap their run in
+`CrashEvidence`: it raises the core-dump limit the programs inherit and,
 when one of them was killed by a signal, turns every core into text
 (`core_unwind`) with the test program's own symbols. The text goes into the job's log and into
 `DIRECTORY`, which the job uploads.

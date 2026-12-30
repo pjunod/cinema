@@ -1185,6 +1185,10 @@ async fn every_argument_rejection_names_what_was_wrong() {
             "leader-shutdown-concurrent-load accepts no arguments",
         ),
         (
+            vec!["harness", "held-leader", "bogus"],
+            "unknown held-leader case bogus",
+        ),
+        (
             vec!["harness", "node"],
             "node mode requires its launch JSON",
         ),

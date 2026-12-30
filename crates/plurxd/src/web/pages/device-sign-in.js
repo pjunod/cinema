@@ -91,13 +91,9 @@ function deviceSignInPaint(job){
     ${job.status==="scanned"?'<button type="button" onclick="deviceSignInStart()">New code</button>':""}`;
   deviceSignInDraw(/** @type {HTMLCanvasElement} */(document.getElementById("device-signin-qr")),url);
 }
-// The white quiet zone is part of the code, in every theme.
 function deviceSignInDraw(canvas,text){
   const qr=qrcodegen.QrCode.encodeBinary(Array.from(new TextEncoder().encode(text)),qrcodegen.QrCode.Ecc.MEDIUM);
-  const scale=Math.max(2,Math.floor(440/(qr.size+8))),ctx=canvas.getContext("2d"); if(!ctx) return;
-  canvas.width=canvas.height=(qr.size+8)*scale;
-  ctx.fillStyle="#fff";ctx.fillRect(0,0,canvas.width,canvas.height);ctx.fillStyle="#000";
-  for(let y=0;y<qr.size;y++)for(let x=0;x<qr.size;x++)if(qr.getModule(x,y))ctx.fillRect((x+4)*scale,(y+4)*scale,scale,scale);
+  cinemaQRDraw(canvas,qr.size,(x,y)=>qr.getModule(x,y),Math.max(2,Math.floor(440/(qr.size+8))));
 }
 async function deviceSignInStart(){
   deviceSignInStop();deviceSignInForget();

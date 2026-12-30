@@ -112,6 +112,7 @@ mod shared_receiver_fixture;
 pub(crate) mod shared_receiver_ingress;
 #[allow(dead_code)] // Owner remains unregistered until relay/control qualify.
 pub(crate) mod shared_receiver_playback;
+pub(crate) mod shared_receiver_refusal;
 pub(crate) mod shared_source_assets;
 pub(crate) mod shared_source_playback;
 pub(crate) mod shared_start_qualifier;
@@ -3225,6 +3226,14 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
     // A learner encodes and prepares soundtracks too, so it holds proofs.
     let soundtrack_packets_read =
         method == Method::GET && crate::copy_analysis::packet_peers::peer_route_key(path).is_some();
+    // Artwork a learner prepared is advertised like any other node's, and
+    // `Purpose::Artwork` offers learners as peers. Refused here, a copy of
+    // artwork only a learner holds waited for that learner forever. One name,
+    // no deeper path; the handler checks the proof and the name.
+    let peer_artwork_read = method == Method::GET
+        && path
+            .strip_prefix(images::PEER_PATH_PREFIX)
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'));
     let subtitle_source_read = method == Method::GET
         && path
             .strip_prefix("/internal/media/subtitle-source/")
@@ -3240,6 +3249,7 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         || fragment_index_read
         || copy_index_read
         || soundtrack_packets_read
+        || peer_artwork_read
         || subtitle_source_read
         || (method == Method::GET && path == crate::media_pool::SNAPSHOT_PATH)
         || (method == Method::POST

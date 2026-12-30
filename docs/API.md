@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-25, Cinema has 527 routes declared by the ordinary listener's
+As of 2026-12-26, Cinema has 530 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 527 routes across the registered routers.
+plurx has 530 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -449,7 +449,9 @@ candidate must not attach a saved token, and the answer must carry nothing a
 stranger should not read. The cluster's other ingress origins are therefore
 *not* here — they live behind `GET /api/v1/cluster/ingress` (§19).
 
-Fields: `name`, `version` (bare semver, which is what clients compare), `build`
+Fields: `name` (the configured name; the default `plurx` means nobody chose
+one, so a client must not list or title a server with it: use the announced
+hostname), `version` (bare semver, which is what clients compare), `build`
 (git description), `built_at`, `instance_id`, `node_id`,
 `cluster_advertisement`, `present_nodes` (the replicated
 `cluster.present_nodes` switch, default `false`: whether Plex clients are
@@ -516,6 +518,12 @@ admin can be neither deleted nor demoted**, and **you cannot delete
 yourself**. They surface as 409 `cannot remove admin from the last admin
 account`, 409 `cannot delete the last admin`, and 400 `you cannot delete the
 account you are signed in with`.
+
+Deleting an account also ends its playback. While a server still runs or
+releases one of its adaptive playbacks the account is kept and the answer is
+409 `this account still has playback in progress; stop it and try again in a
+few minutes; a server that played it must be running to finish`. What remains of a deleted account's playback history stays under
+its old ID, and no later account ever gets that ID.
 
 Passwords must be at least 8 characters. A duplicate username is 409. Setting
 a password deletes every token of that user in the same transaction;
@@ -1464,7 +1472,8 @@ its detail screen from:
   { "index": 1,          // index among AUDIO streams (ffmpeg a:{n}), not global
     "codec": "truehd", "channels": 8,
     "language": "eng", "title": "Atmos", "default": true,
-    "sample_entry": "mlpa" }           // ISO-BMFF files only; absent otherwise
+    "sample_entry": "mlpa",            // ISO-BMFF files only; absent otherwise
+    "object_audio": "truehd_atmos" }   // absent when the probe did not say
 ],
 "subtitle_streams": [
   { "index": 2, "codec": "subrip", "language": "eng", "title": "English",
@@ -1488,6 +1497,12 @@ for rows whose label was never recorded, and absent means unknown, never
 "ac-3"` is a Dolby Digital Plus track labelled by its AC-3 core, and the server
 never direct plays a file that holds one ([PLAYBACK.md](PLAYBACK.md)). A client may show the
 label beside the codec; it must not derive a codec from it.
+
+`audio_streams[].object_audio` says what object audio the probe found in the
+stream: `truehd_atmos`, `eac3_joc` (Dolby Atmos in E-AC-3), `dts_x` or `none`.
+Absent means unknown. A client marks Atmos or DTS:X from this field and never
+from `title`, which is whatever the file's author typed. The decision's
+`audio[]` tracks carry the same field, except from a shared server.
 
 `preferred_language_status` is `selected` · `available` · `missing` ·
 `unknown` · `no_tracks`. `available` is deliberately distinct from `selected`,
@@ -1762,17 +1777,21 @@ catalogue, user and file ID in this response is a decimal string so IDs above
 JavaScript's exact-integer range round-trip safely.
 
 Preview is catalogue-only and reports `file_availability: "not_checked"`.
-It selects the oldest `(added_at, id)` show, retains intact disjoint seasons,
-reattaches every file version for overlapping episodes, and discloses complete
-watch-state copies and survivor-wins conflicts. Different known series IDs,
-manual classification overrides, reading/reconciliation state, artwork work,
-channel generations or recipe selectors are blockers rather than inferred
-transfers.
+It keeps the show, season and episode rows carrying the complete known
+provider IDs, preferring the existing parent and oldest row among equally
+identified candidates. Disjoint episodes retain their IDs. Files retain
+their versions. For each viewer, the repair copies progress when the surviving episode has none.
+Different watch states for the same viewer on overlapping episodes block
+the repair, even with `accept_watch_conflicts`: both entries keep their own
+progress, and no merge is offered while they differ. Conflicting provider IDs, incompatible series years, episode
+number mismatches, unsupported references and unrelated releases block
+retirement. Flat aliases without a matching folder title require a common
+verified provider ID on every selected show. A filename or folder alone
+cannot authorize a repair across different directories.
 
-Plans live only on the origin node, are associated with the authenticated
-admin, expire after 15 minutes, and occupy one of eight bounded cache slots.
-Apply requires the returned 64-character fingerprint and
-`accept_watch_conflicts: true` when the preview lists conflicts. It acquires
+Plans live on the originating node, belong to the requesting administrator,
+expire after 15 minutes and occupy one of eight bounded cache slots.
+Apply requires the returned 64-character fingerprint. It acquires
 `scan:library:{id}`, compares the complete relevant preimage inside the fenced
 transaction, performs all moves/copies/deletions atomically, and recognizes an
 already-completed mapping after an uncertain response without repeating watch
@@ -2489,7 +2508,7 @@ existing cache and source budgets. The hint creates no viewer session.
 |---|---|---|---|
 | POST | `/files/{id}/hls/sessions` | bearer | Creates a session; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/startup-decision` | full bearer | Previews local playback using stored evidence; body ≤ 64 KiB |
-| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, the setting that keeps it off, or why this title stays on the Dolby Vision 8.1 conversion), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`; a title the answering node's stored FEL verdict refused is `none` with the reason in `next` and no `ready` stage, because a play of that recipe declines it; the row reads that node's verdict for the title's native output only, so a play at another raster or rate, or on a peer with another encoder class, follows its own verdict), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
+| POST | `/files/{id}/picture` | full bearer | The item window's Picture row for the device whose capabilities are in the body (the decision body; ≤ 64 KiB), planned from stored evidence like `startup-decision`, so opening an item never launches a probe: `{file_id, picture}`, `picture` null for a file without video. `picture` is `now` (what plays: "Dolby Vision 8.1", "HDR10", "SDR, tone-mapped"), `next` (what an enhancement would add, the setting that keeps it off, or why this title stays on the Dolby Vision 8.1 conversion), `state` (`enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`; `none` carries the reason in `next` when Play would decline Full FEL: the answering node's stored FEL verdict refused the recipe this device's play asks for (no `ready` stage), or, with no stages and no `prepare`, the title scan found no full enhancement layer, the node's current encoder cannot rebuild that layer (unless the media pool may place the play on a peer that advertises it), or the device's capabilities admit no such recipe, e.g. a display that lists Dolby Vision without HDR10; a play served by a peer with another encoder class follows that peer's own verdict), `action` (`prepare` when the complete-title scan the enhancement needs is not queued), `setting` (the key, for `off_in_settings`) and `stages[{id (title_scan · qualify_fel · ready), label, state (done · current · todo), detail, job_id}]`. Reads only and starts nothing; the decision route itself carries no Picture row |
 | POST | `/files/{id}/hls/prepare-startup` | full bearer | Accepts fresh VOD create inputs for bounded copy preparation; body ≤ 64 KiB |
 | POST | `/files/{id}/hls/continuous-candidates` | bearer | Read-only continuous-quality pair negotiation; body ≤ 64 KiB (§9.6) |
 | POST | `/files/{id}/hls/continuous-sessions` | bearer | Creates a continuous-quality family session; body ≤ 64 KiB (§9.6) |
@@ -3073,6 +3092,13 @@ Rules a reader can rely on:
   there are no `video` or `audio` objects.
 - `source_index` and `language` identify the selected audio track, so they
   appear for either action.
+- **A copy may carry another track of the same program**, such as a film's own
+  Atmos E-AC-3 in place of its TrueHD. `source_index` still names the selected
+  track; the copy then has `codec` and `channels`, and they describe what is
+  sent.
+- `audio.object_audio` (`truehd_atmos` · `eac3_joc` · `dts_x`) says the sent
+  track carries object audio. Absent means it carries none, as an encode never
+  does, or that the server does not know.
 
 Vocabularies: `packaging` `file | progressive | hls`; `container`
 `fmp4 | mpegts`; `action` `copy | encode`; codecs are ffmpeg names (`h264`,
@@ -3166,7 +3192,11 @@ for the title's quality measurement), `preparing` (the processed trial) or
 `declined`; staged is the `prepare` action and active is
 `effective_processing`, so neither repeats here. A staged successor the server
 takes back before the switch (its capacity was needed, or it expired) is
-reported as `declined` with its reason. `blocking` is
+reported as `declined` with its reason. The reason code `dv_no_full_layer`
+means a complete scan ruled out full-layer reconstruction. The web player
+shows the explanation in Playback info without a decline badge. The layer
+may be minimal or inconsistent. Only `el_kind: "mel"` confirms MEL.
+`blocking` is
 `{type: "job", kind, file_id, job_id?}` (the title scan, named for View job),
 `{type: "slot_trial"}` or `{type: "awaiting_first_frame"}`. It rides its own
 private header, so an older ingress drops it and the response is what it was.
@@ -3470,10 +3500,10 @@ verify automatically after an administrator enables the route.
 |---|---|---|---|
 | GET, PUT | `/api/v1/files/{id}/subtitles/{index}/timing` | bearer with `who` checked for PUT | Read or shift a stored AI track by `offset_ms` within ±15 seconds. The `track_id` query binds the action to the stable track. For a downloaded provider track, GET with `track_id=provider:<id>`, `sync_audio_index` (audio ordinal) and `original_dialogue=true` previews timing against a saved speech transcript of that file revision. Returns `track_id`, `audio_index`, `vtt_sha256` of the original subtitle, `rate`, `offset_ms` and `confidence`. Apply `cue_ms * rate + offset_ms` before manual trim. Missing or inconclusive speech returns 400. A stale track returns 409. The preview never changes shared timing. |
 | GET, PUT | `/api/v1/ai-subtitles/preferences` | bearer | Read or save the current account's subtitle `language` and `mode` (`auto`, `always`, or `off`). Accounts without a saved preference follow the server defaults. |
-| GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
+| GET | `/api/v1/ai-subtitles/settings` | bearer | The document, its `revision` and each node's `readiness` for it. A node's `label` is its hostname for an admin and its node id for anyone else. Before the first save the document is derived from the older text translation, speech translation and managed transcription switches. |
 | PUT | `/api/v1/ai-subtitles/settings` | admin bearer | Replace the document; the body is every field plus `expected_revision`. A stale revision is `409 configuration_conflict`. |
 | GET | `/api/v1/files/{id}/ai-subtitles` | bearer | Describe the existing English track or the available AI route for this file. The optional `target` defaults to `en`. Pass `audio_index` for the soundtrack in the player. |
-| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. A text route whose source track must first be extracted and finds no CPU thread free within a few seconds answers 503 `subtitle_pending` with `Retry-After`; ask again. |
+| POST | `/api/v1/files/{id}/ai-subtitles` | bearer with `who` checked | Start or join work with a stable `request_id`. The `auto` route can return a completed hash-matched download before using text or audio. Specify `text` or `audio` to choose a route. Audio accepts `audio_index`, a `spoken_language` override, and `quality`. Best uses the background model for item requests. A text route whose source track must first be extracted answers at once with `state` `queued` and `reason` `preparing_source`, and extracts it afterwards; keep reading the operation. If that track proves unusable, an `auto` operation changes its `route` to `audio`. |
 | GET | `/api/v1/ai-subtitles/operations/{id}` | bearer | Read the current account’s exact operation, including progress and stored-track identity. |
 | GET | `/api/v1/ai-subtitles/operations/{id}/cues` | bearer | Read up to 90 seconds of accepted cues and report the contiguous coverage around the requested position. |
 | PUT, DELETE | `/api/v1/ai-subtitles/operations/{id}/viewer` | bearer | Update or release this account's playback demand. PUT takes `position_ms`, `playback_rate`, and optional `playback_id`. DELETE takes optional `playback_id` as a query parameter. |
@@ -3505,7 +3535,8 @@ The GET response's `readiness` is `{"nodes":[{"node_id","label","cores",
 node's worker observation is unavailable (`worker_observation_unavailable`) or
 does not report readiness (`readiness_unreported`). `tested_at_ms` is when the
 node last passed a needed model's test in its current boot; `gpu` is `null`
-for now. A node whose settings need nothing is `ready`.
+for now. A node whose settings need nothing is `ready`. A learner is left out:
+it runs no AI subtitle work.
 
 ### Text subtitle translation and shared captions
 
@@ -4723,8 +4754,8 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | DELETE | `/api/v1/cluster/join-tokens/{fingerprint}` | admin | Revokes one unused join token by its eight-hex fingerprint; 404 once it is used, expired or unknown |
 | GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`. Each domain can have an aggregate background source reader limit through `storage_domain_source_readers` on `/api/v1/settings`. Without a domain limit, the per-root limits still apply. Library workers have a separate limit of two per provider. |
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
-| GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `error_code` (exact last error code, `unknown` for none, across every retained row; failures a later run superseded are left out), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, `retry` (`null`, or a failed or cancelled job's newest later run `{job_id, state}`, `state` one of `queued`, `running`, `succeeded`, `failed`, `cancelled`: the same work started again by any path, an administrator retry included), `waiting_on` when a queued row waits on something nameable (a targeted library scan's value as in §6.3, or `output_capacity:<node>`: that node has less room than the `copy_output_prepare` or `encoded_output_prepare` job reserves, by the rule its claim uses; read from the node per request, and absent when the node does not say or is building another output), and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. `settled` is true on a failed row whose last error is a verdict about the file itself (`fragment_index_build` ended `unsupported`, `media_probe` ended `probe_refused`): history, not a failure to act on, with `retry_supported` false. `node_bound` is true when the job's payload names the one node it can run on; such a row carries no `suggested_node`. `waits_for_node` is the node a blocked row waits for: a `node_bound` row whose node takes no work, or a hydration whose artwork holder cannot be reached (blocked as `holder_unreachable` from its first hand-back). Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
-| GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, state_all, groups:[{id, running, queued, blocked, failed_24h, state, paused, drainable, completed_window, pace_window_ms, pace_per_min, eta_ms, churn, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, kind, code, count, retry_count, retrying, request_only, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, waiting_on_nodes:[{node_id, count, bound, unreachable, more, reason}], finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?, scan}], oldest_queued_ms:{all, <group>}, overdue_manual}`. `state` (and `state_all`) is the switch: `running`, `draining` (new work declined, queued work continues) or `paused` (nothing new claimed); `paused` stays for compatibility. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count that can start (blocked left out) at that pace (`null` at zero pace or while the group or all work is paused). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`, for all work and per group. Causes: every retained failure no later run superseded (a later run that succeeded, or that failed and is counted itself, so work that keeps failing counts once), by group and last error code, including failed analysis requests that never had a job (`request_only` of `count`, which the list cannot show) unless running them again could not help (its target node reports a different index engine and no reporting node runs the one it names, its target was removed, its source revision is gone, it was superseded, or it ended `unsupported` or `source_video_short`; a target that reports nothing retires nothing). A failed job whose last error is a verdict about the file (`fragment_index_build` ended `unsupported` or `source_video_short`, `media_probe` ended `probe_refused`) is a settled outcome, no cause and not in `failed_24h`; `kind` is the kind with most of them; `retry_count` is what `retry-cause` acts on now (retryable kinds and request-only analysis failures with no live later run) and `retryable` is `retry_count > 0`. `retrying` is how many of `count` have a queued or running later run: they are being retried, are in neither `retry_count` nor a failure nothing can retry, and a cause whose `retrying` equals its `count` is work in progress (`retryable` is then `false`). `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `waiting_on_nodes` counts the `blocked` rows that carry `waits_for_node`, per node, and exactly those: `count` rows, of which `bound` can only run on that node and `unreachable` copy artwork it holds; `more` when the node may hold more than the rows read; `reason`, why they wait (why the node takes no work, or that it cannot be reached). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. Its `scan` is `{jobs, added, updated, unchanged, removed}` summed over the library scans that finished, and is `null` for other kinds, or when any of those scans has no stored result; `unchanged` is the newest count per scanned path, not a sum over repeat scans. |
+| GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `error_code` (exact last error code, `unknown` for none, across every retained row; failures a later run superseded are left out), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, `retry` (`null`, or a failed or cancelled job's newest later run `{job_id, state}`, `state` one of `queued`, `running`, `succeeded`, `failed`, `cancelled`: the same work started again by any path, an administrator retry included), `waiting_on` when a queued row waits on something nameable (a targeted library scan's value as in §6.3, or `output_capacity:<node>`: that node has less room than the `copy_output_prepare` or `encoded_output_prepare` job reserves, by the rule its claim uses; read from the node per request, and absent when the node does not say or is building another output), and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. `settled` is true on a failed row whose last error is a verdict about the file itself (`fragment_index_build` ended `unsupported`, `source_video_short` or `source_video_damaged`, `media_probe` ended `probe_refused`): history, not a failure to act on, with `retry_supported` false. `node_bound` is true when the job's payload names the one node it can run on; such a row carries no `suggested_node`. `waits_for_node` is the node a blocked row waits for: a `node_bound` row whose node takes no work, or a hydration whose artwork holder cannot be reached (blocked as `holder_unreachable` from its first hand-back). Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
+| GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, state_all, groups:[{id, running, queued, blocked, failed_24h, state, paused, drainable, completed_window, pace_window_ms, pace_per_min, eta_ms, churn, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, kind, code, count, retry_count, retrying, request_only, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, waiting_on_nodes:[{node_id, count, bound, unreachable, more, reason}], finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?, scan}], oldest_queued_ms:{all, <group>}, overdue_manual}`. `state` (and `state_all`) is the switch: `running`, `draining` (new work declined, queued work continues) or `paused` (nothing new claimed); `paused` stays for compatibility. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count that can start (blocked left out) at that pace (`null` at zero pace or while the group or all work is paused). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`, for all work and per group. Causes: every retained failure no later run superseded (a later run that succeeded, or that failed and is counted itself, so work that keeps failing counts once), by group and last error code, including failed analysis requests that never had a job (`request_only` of `count`, which the list cannot show) unless running them again could not help (its target node reports a different index engine and no reporting node runs the one it names, its target was removed, its source revision is gone, it was superseded, or it ended `unsupported`, `source_video_short` or `source_video_damaged`; a target that reports nothing retires nothing). A failed job whose last error is a verdict about the file (`fragment_index_build` ended `unsupported`, `source_video_short` or `source_video_damaged`, `media_probe` ended `probe_refused`) is a settled outcome, no cause and not in `failed_24h`; `kind` is the kind with most of them; `retry_count` is what `retry-cause` acts on now (retryable kinds and request-only analysis failures with no live later run) and `retryable` is `retry_count > 0`. `retrying` is how many of `count` have a queued or running later run: they are being retried, are in neither `retry_count` nor a failure nothing can retry, and a cause whose `retrying` equals its `count` is work in progress (`retryable` is then `false`). `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `waiting_on_nodes` counts the `blocked` rows that carry `waits_for_node`, per node, and exactly those: `count` rows, of which `bound` can only run on that node and `unreachable` copy artwork it holds; `more` when the node may hold more than the rows read; `reason`, why they wait (why the node takes no work, or that it cannot be reached). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. Its `scan` is `{jobs, added, updated, unchanged, removed}` summed over the library scans that finished, and is `null` for other kinds, or when any of those scans has no stored result; `unchanged` is the newest count per scanned path, not a sum over repeat scans. |
 | GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. Each attempt carries `outcome` (`succeeded`, `failed`, `cancelled`; `yielded`: requeued uncharged; `retry`: requeued and charged; `lease_expired`: its owner stopped renewing) and `error_code`, the failure or yield reason (for a yield, why the node gave the job back, such as `node_local_refusal`, `source_changed`, `foreground_preempted` or `library_turn_limit`). `more_waiters` identifies truncation. `job.retry` is the newest later run and `job.waiting_on` the `output_capacity` wait as in the list, and `job.index_diagnostic` is `null` or the bounded index diagnostic an analysis build recorded (`selected_stream`, `expectation_provenance`, `covered_ms`, `expected_ms`, `container_ms`, `fragment_count`, `output_bytes`, `elapsed_ms`, `budget_ms`, `exit_category`, `stderr_tail`, …). Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
 | POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized: true}` on success. A job that is already running answers `{id, prioritized: false, running: true}`: its claim took it off the front and nothing is kept for a later retry. 404 for other work, 409 when the job cannot be prioritized |
 | POST | `/api/v1/cluster/jobs/{id}/cancel` | admin | Idempotent cooperative cancellation; running children retain reservations until joined or expired |
@@ -4918,6 +4949,16 @@ names the same node — otherwise two operators could concurrently prepare two
 different voters. The aggregator never proxies the mutation; it must be sent
 to the named node directly.
 
+`replica_check` is the latest comparison of the nodes' databases, absent
+before the first one: `{check_id, requested_at_ms, state, applied_index,
+compared_nodes[], missing_nodes[], mismatches[], undecided_tables[]}`. `state`
+is `running`, `complete` or `incomplete`. Each mismatch is `{node_id,
+check_id, tables[{table, rows, expected_rows}]}`; an older `check_id` means the
+node has not answered since; equal counts mean different content.
+Findings also appear as the warnings `replica_rows_differ`,
+`replica_rows_undecided` and `replica_check_incomplete`, never as blockers.
+The answer comes from this node's last look, up to 5 minutes old.
+
 **How to read it.** Start at `verdict`. `safe_to_restart_one: true` with a
 candidate and no blockers is the healthy shape; a `mixed_builds` warning
 beside it is expected during a rollout. Then read `nodes[]`: healthy is
@@ -5000,6 +5041,9 @@ same rule the join routes state from the other direction. And it **never
 proxies a second hop**: the handler reads local bytes only, so a filename
 absent everywhere is a bounded 404 instead of a fan-out cycle around the
 cluster. The user-facing image route (§6.7) is the one that races peers.
+
+A non-voting learner answers this route too: it advertises the artwork it
+prepared, and it may be the only node that holds it.
 
 The reserved `variant-{64 lowercase hex artifact key}` name serves a published
 artwork derivative under the same exact-name proof. The response must match
@@ -5167,7 +5211,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/internal/v1/media/quality-candidates` | 64 KiB | Exact-request cluster authentication precedes source access. Returns this worker’s recipe-bound quality candidates for the source stamp, device capabilities, selected tracks, audio offset and presentation. Four concurrent reads and a 2 s deadline bound inspection; no encoder starts. Invalid requests return 400, exhausted read permits 429 and deadline expiry 504. The caller retains the worker identity; unavailable or older workers supply no candidate evidence. |
 | POST | `/internal/v2/media/quality-candidates` | 64 KiB | Exact-request cluster authentication precedes source access. Accepts the catalog request, remaining `budget_ms` and optional expected planning binding. Returns validated candidates, `complete` and typed `causes`; deadline expiry retains validated partial rows with incomplete status. Four read permits are shared with v1; the request bounds inspection to the shorter remaining allowance or 1.5 s. Invalid bodies return 400 and exhausted permits 429. No encoder starts. Protocol 8 workers carry dispatch bindings; v1 fallback is incomplete discovery evidence and cannot dispatch a canonical recipe. |
 | POST | `/api/v1/internal/media/shared-cache-canary` | 1 KiB | Proves shared-cache identity and generation |
-| GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
+| GET | `/internal/media/cache-copy/{recipe}/{digest}/{object}` | — | A signed committed member may fetch the authenticated manifest (`object=manifest`) or one zero-based manifest object from a published local transcode. Each object is authorized as an idempotent signed read (five-second proof, the read budget), because one copy asks for hundreds in a row. Full digest checks, bounded response permits and cache reader pins apply; this never starts an encoder. |
 | GET | `/internal/media/scrub-previews/{file_id}` | — | This node's scrub preview manifest for a file, plus `idle_ms` since its last sheet was written; 404 when it holds none. Signed cluster read request; it never asks a third node |
 | POST | `/internal/media/scrub-previews/{file_id}/make` | empty | Asks this node to make a file's scrub previews because another node's viewer opened it. 202 when it is free, can open the file and puts it first; 409 when not. Signed cluster request |
 | GET | `/internal/media/scrub-previews/{file_id}/{generation}/{sheet}` | — | One of this node's sheets as JPEG. Signed cluster read request; at most four at a time per peer and eight in all, else 429 |
@@ -5345,7 +5389,10 @@ including errors, carries `Cache-Control: no-store`.
 | GET / PUT | `/api/v1/sharing/settings` | Read or save the sharing enabled choice. Saving either choice succeeds independently of readiness. |
 | GET | `/api/v1/sharing/status` | Read this serving node's timestamped listener, certificate, egress and import observations. Unobserved host Serve and node-key state are `unknown`. |
 | GET / PUT | `/api/v1/sharing/endpoints` | Read or replace approved source endpoints with `expected_revision` CAS. |
-| DELETE | `/api/v1/sharing/own-node` | Admin. Docker only (404 elsewhere); `409 sharing_own_node_enabled` while sharing is on. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
+| PUT | `/api/v1/sharing/route` | Admin. Choose the Tailscale that carries this server's sharing: `{"route":"own_node"}` or `{"route":"host"}`. The host keeps carrying sharing until Cinema's own device is ready. `409 sharing_route_container` in a container, `409 sharing_own_node_unavailable` for an installation without the programs, `409 sharing_route_host_unavailable` for `host` on a computer with no Tailscale installed. |
+| POST | `/api/v1/sharing/route/retire` | Admin. After a switch, end the host's old address: unpublish it, remove Cinema's Serve rule and end its device shares. `404 sharing_route_nothing_to_retire`; `409 sharing_route_not_ready`, `sharing_route_last_address` or `sharing_route_host_unavailable`, each leaving the old address to a later try. |
+| POST | `/api/v1/sharing/exports/{id}/device-links` | Admin. Single-use Tailscale links (`shares`) for this Cinema's current devices that the recipient of an existing share has not accepted, and the names they have (`accepted`). An unaccepted earlier link is replaced. The share itself does not change. |
+| DELETE | `/api/v1/sharing/own-node` | Admin. `404 sharing_own_node_absent` where Cinema has no device of its own; `409 sharing_own_node_enabled` while sharing uses it. Deletes Cinema's own Tailscale device with the saved API key where it can and wipes its sign-in state; returns `device_removed` (`false` when no key could delete it). |
 | GET / PUT | `/api/v1/sharing/network-authorization` | Inspect the Tailscale account link and its cleanup facts, or seal a verified user-owned Tailscale API key; never returns the key. In a cluster every member gives the same answer (`scope: "cluster"`), asked of the server that keeps the key (`holder_node_id`, `holder_reachable`, `holder_in_cluster`); `last_error` is why the last pass over ended shares did not finish, with the `last_error_status` and `last_error_message` Tailscale gave; `stranded` lists records Cinema cannot finish, each with a `reason`. GET also returns the key's `tailnet` and, every 30 s, whether each recent device share was `accepted` and `accepted_by` which login (`shares`, `observed_at_ms`, `observation_error`). |
 | DELETE | `/api/v1/sharing/network-authorization/stranded/{invitation}` | Admin. Discard Cinema's record of a share it cannot finish (`reason` `other_account`, `unknown_outcome` or `unreadable`); nothing is changed at Tailscale. `404 sharing_not_found`; `409 sharing_network_not_stranded` when Cinema can act on the record again; `503 sharing_network_holder_unreachable` when the server that keeps the key does not answer. |
 | GET | `/api/v1/sharing/nodes` | Admin. One row per cluster member, this server first: `node_id`, `name`, `is_self`, `reachable`, `holds_key`, `setup_state`, `tailscale_online` and its own Tailscale device (`tailscale`), each asked over the signed internal route. A standalone server returns its own row. |
@@ -5451,7 +5498,13 @@ readiness and does not prove reachability from another Cinema. States distinguis
 `permission_required`, `port_conflict`, `node_sign_in_required`,
 `tailnet_locked`, `native_setup_required` and `unavailable`.
 `native_setup_required` describes a native installation needing its installed
-service or manual private forwarding. In Docker, `own_node: true` marks
+service or manual private forwarding. `route` is `host`, `own_node` or `unresolved` (the saved
+choice could not be read, and nothing is dialled), `container: true` marks a
+container, which has no choice, `own_node_available: true` an installation that
+carries Cinema's own Tailscale, `own_node_kept: true` a server that went back to
+the host's Tailscale and still holds its own device's sign-in, `switching: true` a switch whose new device is
+not ready yet, and `retiring` the host's old address while it is still
+published. `own_node: true` marks
 Cinema's own Tailscale device ([own node](features/SHARING-OWN-NODE.md)):
 `node_sign_in_required` carries an optional `sign_in_url` (only
 `https://login.tailscale.com/` links) when no API key is saved,
@@ -5501,6 +5554,16 @@ extension applies to item details; catalogue pages keep their bounded summary
 records. The web detail page also renders the already-delivered year, genres,
 video, audio and subtitle facts.
 
+An episode's `item` in the Continue Watching and item detail replies carries
+`show_title`, its series' title, under the name Local episodes use. This
+server reads it from the Source as two more metadata batches (the seasons,
+then their shows) on the connection the reply came from, so any deployed
+Source supports it. The field is absent on other kinds, and on an episode
+whose season or show is missing, not shared or in another library, whose
+lookups failed or together took over 1.5 seconds, or which came after the
+reply's 200-item authority check was full. Absence never changes
+`availability`. Catalogue pages, children and `items:batch` do not carry it.
+
 Shared Auto decisions use a supported encoded plan when an HEVC remux has no
 usable HLS index: Shared playback cannot use Local's continuous progressive
 remux fallback. The Source selects the plan before initial preparation, with
@@ -5509,7 +5572,7 @@ retain their copy semantics; H.264 remux can still build its index on demand.
 
 | Method | Absolute path | Operation |
 |---|---|---|
-| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names. Availability is explicitly unverified until the Source is read. |
+| GET | `/api/v1/shared/libraries` | List this viewer's assigned import/library identities and Source names, from this server's own active imports and assignments. No Source is contacted, so one that is away hides nothing. `availability` is always `unverified`: whether a Source is reachable is learned from its own `/shared/imports/{import}/libraries`, which answers 503 while it is away. |
 | GET | `/api/v1/shared/imports/{import}/libraries` | Read current Source libraries visible through this viewer's assignments. |
 | GET | `/api/v1/shared/imports/{import}/libraries/{library}/items` | Read a bounded catalogue page with its Source cursor. Optional `sort` (`title`, `added`, `year`, `resolution`) and `show` (`all`, `unwatched`, `inprogress`, `watched`). Rows carry `resolution` and this viewer's `watch`; the first page also returns `sorts` (the orders this Source offers) and, unfiltered, `total`. `watched` and `inprogress` come from this server's own history (at most 200, newest first). |
 | GET | `/api/v1/shared/imports/{import}/items/{item}/children` | Read a bounded page of children after authorizing the current parent item. |

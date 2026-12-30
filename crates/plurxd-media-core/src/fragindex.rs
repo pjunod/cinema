@@ -1422,6 +1422,10 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
     // and refuse a varying title here rather than mid-playback.
     let mut promotion: Option<PromotionInputs> = None;
     let mut parameter_sets_constant = true;
+    // A copy that keeps its sets because they change is entered by a seek at
+    // any keyframe. One that does not repeat the sets in force there gets them
+    // from this record, written when a generation serves it.
+    let mut entry_sets: Option<fmp4::HevcEntrySetsScan> = None;
     let mut hdr10 = fmp4::Hdr10IndexMetadata::default();
     // Whether the copy this describes promised its in-band parameter sets and
     // no fragment has shown one yet.
@@ -1644,6 +1648,18 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
                         }
                     }
                     let fragment = fragment;
+                    if retains_parameter_sets {
+                        let followed = match entry_sets.as_mut() {
+                            Some(scan) => scan.row(init, &fragment),
+                            None => fmp4::HevcEntrySetsScan::new(init)
+                                .and_then(|scan| entry_sets.insert(scan).row(init, &fragment)),
+                        };
+                        if let Err(error) = followed {
+                            return IndexOutcome::Unsupported(format!(
+                                "following the parameter sets: {error}"
+                            ));
+                        }
+                    }
                     if awaiting_parameter_sets {
                         awaiting_parameter_sets =
                             !fmp4::carries_in_band_parameter_sets(init, &fragment);
@@ -1880,6 +1896,7 @@ async fn index_stream_with_progress<R: AsyncRead + Unpin>(
 
     let mut built = FragmentIndex::new(timescale, rows, init_sha, identity);
     built.promotion = promotion;
+    built.promotion.entry_sets = entry_sets.map(|scan| scan.finish()).unwrap_or_default();
     built.parameter_sets_constant = parameter_sets_constant;
     if fitted {
         built.dv_refit_origin = resolved_refit_origin;
@@ -1964,6 +1981,12 @@ fn identity_for_transform(
             "--plurx-hevc-proof={}",
             plurx_core::hevc_configuration::REVISION
         ));
+        if video.retains_hevc_parameter_sets() {
+            recipe.push(format!(
+                "--plurx-hevc-entry-sets={}",
+                plurx_core::hevc_configuration::ENTRY_SETS_REVISION
+            ));
+        }
     }
     if let (true, Some(transform)) = (video.converts_dolby_vision(), transform) {
         recipe.push(format!("--plurx-output-transform={transform}"));
@@ -4292,6 +4315,14 @@ fn sibling_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd
 /// scan refused for anything but the source's own configuration (a truncated
 /// stream, a parser limit) vouches for nothing either: the plain shortfall
 /// stays, which is not a verdict.
+///
+/// Video content FFmpeg read and could not parse, with no read or demux error
+/// in the pass and an HEVC tap read whole, is `source_video_damaged`: the
+/// units are left out of every index of this file, whether or not it covers
+/// the duration, so that too is a verdict about the file. Only a pass of one
+/// output gives it: the log is the whole child's and does not say which
+/// output's filter spoke, so a shared pass fails as a pass and each identity
+/// then builds alone.
 fn finish_header_scans(
     outcomes: &mut [IndexOutcome],
     hevc: bool,
@@ -4313,6 +4344,13 @@ fn finish_header_scans(
     // corrects), so a truncated or corrupt source no longer fails the child.
     // FFmpeg's own messages for it are matched in the stderr scan instead.
     let fault = faults.as_ref().and_then(|faults| faults.fault());
+    // The tap may refuse the same units it parses for itself, so only its
+    // whole read is asked for, not a sound scan.
+    let content = faults
+        .as_ref()
+        .and_then(|faults| faults.content_fault())
+        .filter(|_| outcomes.len() == 1)
+        .filter(|_| !hevc || matches!(evidence, Some(Ok(_))));
     let version = || expectation.source_object_version.clone();
     let tap_unsound = matches!(&evidence, Some(Ok(scan))
         if scan.refusal().is_some() && !scan.refused_configuration());
@@ -4331,7 +4369,15 @@ fn finish_header_scans(
             }
             _ => continue,
         };
-        if let Some(fault) = fault {
+        if let Some(content) = content {
+            *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
+                IndexFailureCode::SourceVideoDamaged,
+                format!(
+                    "ffmpeg could not parse part of the source's video ({content}) and left it out; the index is incomplete"
+                ),
+                rows,
+            )));
+        } else if let Some(fault) = fault {
             *outcome = IndexOutcome::Failed(Box::new(IndexFailure::new(
                 IndexFailureCode::IndexProcessFailed,
                 format!(

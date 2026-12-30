@@ -31,6 +31,7 @@ enum EncoreSidePanelMetrics {
 /// directly only for a panel whose rows are not choices.
 struct EncoreSidePanel<Tabs: View, Rows: View>: View {
     let title: String
+    var note: String?
     @ViewBuilder let tabs: Tabs
     @ViewBuilder let rows: Rows
 
@@ -43,6 +44,9 @@ struct EncoreSidePanel<Tabs: View, Rows: View>: View {
                 .lineLimit(2)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, 20)
+            if let note {
+                Text(note).font(.system(size: 25)).foregroundStyle(Palette.muted).padding(.horizontal, 20)
+            }
             tabs
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) { rows }
@@ -101,7 +105,7 @@ struct EncoreSidePanelRow: View {
                     Text(detail)
                         .font(.system(size: 25))
                         .opacity(0.72)
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)

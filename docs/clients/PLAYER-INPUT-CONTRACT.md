@@ -219,7 +219,7 @@ _Generated from [`tests/playback/player-input-contract.json`](../../tests/playba
 |---|---|
 | `reveal` | Show chrome; focus the last focused control (initially `play_pause`). No seek. |
 | `focus_row` | Move focus within the current row or to the adjacent row per `controls.rows` order; the platform focus engine does this, the reducer only names the target row. |
-| `focus_marker_or_ignore` | Focus `skip_marker` if present, else nothing. |
+| `focus_marker_or_ignore` | Focus `skip_marker` if present; else, where the client shows a pending-enhancement chip above the timeline as a button (Android TV), that chip; else nothing. |
 | `focus_transport` | Move focus to the transport row, restoring the last transport control (initially `play_pause`). |
 | `activate` | Press the focused control. |
 | `toggle_play` | Play/pause. Chrome reveals if hidden and the hide timer restarts. |
@@ -796,7 +796,6 @@ Session kinds: **D** Direct play: the file is sent as stored. **R** Direct strea
 
 | Row | mini | standard | details | debug | Format | Placement | Available on | Home | Session kinds | Note |
 |---|---|---|---|---|---|---|---|---|---|---|
-| `Source read` | – | – | – | ✓ | text | grid | all | Diagnostics / Data availability | R T C L | Reserved: no client or server measures source read activity today, so every client lists it under Data availability and draws no row. Configured input pacing is not a measurement. |
 | `Ready on server` | – | ✓ | ✓ | ✓ | seconds | grid | all | Playback health | R T C L | Contiguous complete media beginning at the latest accepted absolute playhead or seek anchor. Missing is 0.0 s; unobservable or evicted coverage is no reading, so no row. |
 | `Ready state` | – | – | – | ✓ | text | grid | all | Playback health | R T C L | Folds into `Ready on server`. The server's Ready · Missing · Unavailable, read with Ready on server so unknown is never drawn as zero. |
 | `Ready anchor` | – | – | – | ✓ | millis | grid | all | Diagnostics / Ready window | R T C L |  |

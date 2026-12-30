@@ -491,7 +491,12 @@ pub(crate) async fn clear_pending_snapshot(path_snapshots: &str) -> StorageResul
 }
 
 pub(crate) async fn sync_file(path: &str) -> StorageResult<()> {
-    let file = fs::File::open(path)
+    // Windows FlushFileBuffers needs write access. Reopen the completed
+    // image without truncating it or creating a missing image.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)
         .await
         .map_err(|error| StorageError::IO {
             source: StorageIOError::write_state_machine(&error),
@@ -522,6 +527,29 @@ pub(crate) async fn sync_directory(_path: &str) -> StorageResult<()> {
 #[cfg(test)]
 mod snapshot_metrics_cleanup_contract {
     use super::*;
+
+    #[tokio::test]
+    async fn flushing_the_snapshot_keeps_the_image_and_refuses_a_missing_file() {
+        let root = std::env::temp_dir().join(format!("hiqlite-snapshot-sync-{}", Uuid::now_v7()));
+        fs::create_dir(&root)
+            .await
+            .expect("create snapshot directory");
+        let path = root.join("image.tmp");
+        let name = path.to_str().expect("fixture path");
+        assert!(sync_file(name).await.is_err());
+        assert!(!path.exists());
+        fs::write(&path, b"complete snapshot")
+            .await
+            .expect("stage image");
+        sync_file(name).await.expect("flush staged snapshot");
+        assert_eq!(
+            fs::read(&path).await.expect("reopen image"),
+            b"complete snapshot"
+        );
+        fs::remove_dir_all(root)
+            .await
+            .expect("remove snapshot directory");
+    }
 
     #[tokio::test]
     async fn snapshot_pointer_survives_a_newer_interrupted_publication() {

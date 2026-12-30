@@ -41,6 +41,25 @@ const SOURCE_HTTP_BACKLOG: u32 = 32;
 /// Send buffer of an input with bounded read-ahead. A loopback socket grows
 /// its own to several MiB, all of it read and charged before the child asks.
 const SOURCE_BOUNDED_SEND_BUFFER: usize = 256 * 1024;
+/// The child's half of the same bound. Linux grows a loopback receive buffer
+/// to 6 MiB, and a child too busy to read leaves it full: 2.4 to 6.4 MB
+/// charged and dropped at each seek, against 0.5 to 0.9 MB with this. The
+/// server cannot size its peer's buffer, so the child asks for it.
+const BOUNDED_INPUT_OPTIONS: [&str; 2] = ["-recv_buffer_size", "262144"];
+
+/// Put the child's half of [`SourceInput::bound_read_ahead`] before each
+/// input of an FFmpeg argv whose inputs all read a bounded source.
+pub(crate) fn bound_child_read_ahead<T>(args: &mut Vec<T>)
+where
+    T: AsRef<std::ffi::OsStr> + From<&'static str>,
+{
+    let inputs: Vec<usize> = (0..args.len())
+        .filter(|&index| args[index].as_ref() == "-i")
+        .collect();
+    for index in inputs.into_iter().rev() {
+        args.splice(index..index, BOUNDED_INPUT_OPTIONS.map(T::from));
+    }
+}
 
 struct BoundedSourceListener {
     listener: TcpListener,
@@ -827,11 +846,17 @@ impl SourceInput {
     /// window, and a bounded send buffer on each later connection. Every
     /// issued byte is charged, so on an input with a small sealed ceiling the
     /// megabytes a socket would buffer past a seek can spend it before the
-    /// child has its first packet. Set before passing the URL to a child.
+    /// child has its first packet. Set before passing the URL to a child,
+    /// whose argv takes the other half from [`bound_child_read_ahead`].
     pub(crate) fn bound_read_ahead(&self) {
         self.limit_to_transport_chunk();
         self.bounded_read_ahead
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn has_bounded_read_ahead(&self) -> bool {
+        self.bounded_read_ahead
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn seal_read_ceiling(&self, bytes: u64) -> Result<SealedReadCeiling, String> {
@@ -1237,10 +1262,11 @@ async fn read_source(
                     .map_err(std::io::Error::other)?,
             );
         }
-        if !observer.rolling_policy() && startup_burst_left == 0 {
+        if !observer.rolling_policy() {
             if let Some(grant) = &budget.grant {
                 let now = source_fence::unix_ms();
-                if budget.used >= grant.foreground_bytes && now < grant.expires_at_ms {
+                let spent = startup_burst_left == 0 && budget.used >= grant.foreground_bytes;
+                if spent && now < grant.expires_at_ms {
                     paced_to_grant_expiry = true;
                     observer.idle().await.map_err(std::io::Error::other)?;
                     tokio::select! {biased;
@@ -1249,9 +1275,11 @@ async fn read_source(
                         ()=tokio::time::sleep(std::time::Duration::from_millis((grant.expires_at_ms-now) as u64))=>{},
                     }
                 }
+                // A burst that outlives its epoch renews the grant too. It
+                // spends none of it, but without a published grant background
+                // work on this source is refused instead of sharing it.
                 if !observer.rolling_policy()
-                    && (budget.used >= grant.foreground_bytes
-                        || source_fence::unix_ms() >= grant.expires_at_ms)
+                    && (spent || source_fence::unix_ms() >= grant.expires_at_ms)
                 {
                     observer.refill().await.map_err(std::io::Error::other)?;
                     budget.grant = Some(

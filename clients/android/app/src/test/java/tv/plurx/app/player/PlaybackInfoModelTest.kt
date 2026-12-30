@@ -147,6 +147,33 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun theSharedReportNeverNamesWhatIsPlaying() {
+        for (kind in SessionKind.entries) {
+            val details = rich.copy(
+                kind = kind,
+                title = "Sentinel Programme 7Q\nSentinel Episode 8R",
+                sourceFile = "Sentinel.File.9S.mkv",
+            )
+            val info = buildPlaybackInfo(details)
+            assertEquals("$kind: the panel keeps its title", details.title, info.title)
+            for (part in listOf("Sentinel", "7Q", "8R", "9S")) assertFalse("$kind: ${info.report}", info.report.contains(part))
+            assertEquals("Playback info", info.report.lines().first())
+            assertTrue("$kind: the diagnostics survive", info.report.contains("0.3.0 (65)"))
+        }
+    }
+
+    @Test
+    fun theSharedReportLeavesOutADownloadedSubtitlesReleaseName() {
+        for (kind in SessionKind.entries) {
+            val label = "English · OpenSubtitles · Sentinel.2019 · 7Q\nGRP · Burn-in"
+            val info = buildPlaybackInfo(rich.copy(kind = kind, subtitles = label))
+            for (part in listOf("Sentinel", "7Q", "GRP")) assertFalse("$kind: ${info.report}", info.report.contains(part))
+            assertTrue("$kind: ${info.report}", info.report.contains("English · OpenSubtitles"))
+            assertTrue("$kind: the panel keeps it", info.toString().contains("Sentinel.2019"))
+        }
+    }
+
+    @Test
     fun theOutputRouteQualifierIsANoteNotPartOfTheValue() {
         fun route(note: String?) = buildPlaybackInfo(rich.copy(deviceAudioNote = note)).lines()
             .map { it.second }.filterIsInstance<InfoLine.Pair>().single { it.label == "Output route" }
@@ -304,7 +331,11 @@ class PlaybackInfoModelTest {
         val transcode = buildPlaybackInfo(rich.copy(reasons = emptyList()))
         assertNull("no sentence without the server's reason", transcode.reason)
         assertTrue(transcode.dataAvailability.any { it.first == "Reason" })
-        assertTrue(transcode.dataAvailability.any { it.first == "Source read" })
+        // What nothing can ever measure is not a missing reading of this session.
+        SessionKind.entries.forEach { kind ->
+            val listed = buildPlaybackInfo(rich.copy(kind = kind)).dataAvailability
+            assertTrue("$kind: $listed", listed.none { it.first == "Source read" || it.second == "No measurement exists" })
+        }
         val copy = buildPlaybackInfo(rich.copy(kind = SessionKind.DirectStream, sessionId = null, sentStream = null, sentStreamGap = "Not described"))
         assertTrue(copy.dataAvailability.contains("Sent stream" to "Not described"))
         val live = buildPlaybackInfo(rich.copy(kind = SessionKind.LiveTv, live = LiveReadings(liveEdgeMs = 1_000)))
@@ -517,6 +548,32 @@ class PlaybackInfoModelTest {
         val unknownAudio = unknown.pages.first().groups.first().lines.filterIsInstance<InfoLine.Topic>().firstOrNull { it.title == "Audio" }
         assertNull("no reading, no row", unknownAudio)
         assertFalse(unknown.strip.map { it.text }.toString(), unknown.strip.any { "TrueHD" in it.text || "English" in it.text })
+    }
+
+    @Test
+    fun aCopiedSiblingIsWhatIsSentWithItsObjectAudio() {
+        fun lines(json: String): Map<String, InfoLine.Compare> {
+            val details = PlaybackInfoDetails(
+                kind = SessionKind.DirectStream, title = "Fixture", phase = InfoPhase.Playing,
+                sourceAudio = SourceAudioTrack(index = 0, codec = "truehd", channels = 8, bitrateBps = 4_000_000, language = "eng", objectAudio = "truehd_atmos"),
+                sentStream = SentStream.fromJson(kotlinx.serialization.json.Json.parseToJsonElement(
+                    """{"session":{"kind":"hls","id":"s"},"audio":$json}""")),
+            )
+            return audioComparison(details)!!.group!!.lines.filterIsInstance<InfoLine.Compare>().associateBy { it.label }
+        }
+        fun value(v: String) = """{"value":$v,"basis":"planned"}"""
+        // The film's own Atmos E-AC-3, sent in place of the selected TrueHD.
+        val sibling = lines("""{"action":${value("\"copy\"")},"source_index":${value("0")},"codec":${value("\"eac3\"")},"channels":${value("6")},"object_audio":${value("\"eac3_joc\"")}}""")
+        assertEquals("5.1", sibling.getValue("Channels").sent)
+        assertTrue(sibling.getValue("Codec").changed)
+        assertEquals("Dolby Atmos", sibling.getValue("Object audio").sent)
+        assertFalse(sibling.getValue("Object audio").changed)
+        assertNull("the TrueHD's bitrate is not the sibling's", sibling.getValue("Bitrate").sent)
+        // An encode of an Atmos track carries no objects.
+        val encode = lines("""{"action":${value("\"encode\"")},"source_index":${value("0")},"codec":${value("\"eac3\"")},"channels":${value("6")}}""")
+        assertEquals("Not carried", encode.getValue("Object audio").sent)
+        // A copy of the selected track keeps the source's values.
+        assertEquals("7.1", lines("""{"action":${value("\"copy\"")},"source_index":${value("0")}}""").getValue("Channels").sent)
     }
 
     @Test

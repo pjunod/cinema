@@ -832,13 +832,12 @@ manifest bytes `--raw` returns. `tests/operations/test_contracts.py`'s
 `test_dockerfile_base_images_are_pinned_by_digest` rejects any registry
 `FROM` in `Dockerfile` that carries no digest, and
 `test_base_image_pin_drift_is_reported_weekly_and_gates_nothing` pins the
-drift report onto `rust-audit.yml`'s weekly `scheduled` job, where
+drift report onto `rust-audit.yml`'s weekly `base_image_drift` job, where
 `scripts/image-base-drift` prints each pinned digest beside the current
-upstream one under `continue-on-error` and `if: ${{ !cancelled() }}`. The
-condition was added after review: `continue-on-error` only keeps the step's
-own failure from failing the job and does not make it run after an earlier
-step failed, so without the condition the report was skipped in every week
-the audit it rides on went red. The contract test now asserts it. That step
+upstream one under `continue-on-error`. Until 2026-12-28 the report was a
+step of the `scheduled` audit job and needed `if: ${{ !cancelled() }}` to run
+in the weeks the audit went red. In its own job, with no `needs`, no audit
+result can skip it, and the contract test asserts that. That step
 has **not** been observed
 running on a CI runner; it is non-gating by construction, but the claim here
 is only that it is wired, not that it has reported.

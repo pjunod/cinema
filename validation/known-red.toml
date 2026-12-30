@@ -116,6 +116,13 @@ requires = "Linux disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
 command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_library::tests::sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_scope -- --ignored --exact --nocapture"
 
 [[fixtures]]
+test = "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_continue_and_detail_name_an_episodes_series_from_a_pinned_source"
+owner = "sharing"
+reason = "Naming a shared episode's series reads its season and show from a real pinned Source, which requires a disposable CGNAT namespace."
+requires = "Linux disposable CGNAT namespace; PLURX_SHARING_FIXTURE_IP"
+command = "PLURX_SHARING_FIXTURE_IP=100.127.89.2 cargo test --locked -p plurxd-http --lib http::shared_library::tests::sharing_continue_and_detail_name_an_episodes_series_from_a_pinned_source -- --ignored --exact --nocapture"
+
+[[fixtures]]
 test = "crates/plurxd-http/src/http/shared_library/tests.rs::http::shared_library::tests::sharing_admin_pinned_library_read_bootstraps_empty_matrix_and_fences_connection"
 owner = "sharing"
 reason = "Authenticated Source and B authority requires a real pinned peer in a disposable CGNAT namespace."

@@ -101,11 +101,32 @@ impl NodeResourceRuntime {
         })
     }
 
+    /// Whether any copy role still lacks its known settlement: a live owner, a
+    /// ticket in flight and a queued repair all count. A role held for the
+    /// life of the process is excluded, because no wait can settle it.
+    pub(in crate::adaptive_resources::runtime) fn has_unsettled_copy_inner(&self) -> bool {
+        let Ok(book) = self.operations.lock() else {
+            return true;
+        };
+        book.bundles.values().any(|state| {
+            state.try_lock().map_or(true, |bundle| {
+                bundle.roles.iter().any(|role| {
+                    role.copy_cleanup.is_some()
+                        && !role.refunded
+                        && role
+                            .copy_vod
+                            .as_ref()
+                            .is_none_or(|copy| copy.permanent_hold.is_none())
+                })
+            })
+        })
+    }
+
     pub(in crate::adaptive_resources::runtime) async fn maintain_failed_copy_admissions_inner(
         &self,
         deadline: Instant,
     ) -> Result<usize, OperationError> {
-        let selections = self.retained_preparations()?;
+        let selections = self.select_preparations(|book, id| !book.direct_only(id))?;
         let mut completed = 0usize;
         for preparation in selections {
             if Instant::now() >= deadline {

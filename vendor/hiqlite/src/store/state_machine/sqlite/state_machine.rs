@@ -386,6 +386,12 @@ fn pooled_reads_cannot_turn_off_query_only_or_leave_transaction_state() {
     assert!(reader.is_autocommit());
 }
 
+/// Pauses between attempts at an entry this node's storage refuses, and how
+/// often the wait is logged.
+const APPLY_RETRY_FIRST: Duration = Duration::from_millis(100);
+const APPLY_RETRY_MAX: Duration = Duration::from_secs(5);
+const APPLY_RETRY_REPORT: Duration = Duration::from_secs(30);
+
 impl StateMachineSqlite {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn new(
@@ -580,16 +586,30 @@ impl StateMachineSqlite {
                 Node did not shut down gracefully - needs manual interaction",
                 path_lock_file
             );
-        } else if let Err(err) = fs::File::create(path_lock_file).await {
-            panic!("Error creating lock file {path_lock_file}: {err}");
+        } else {
+            // An older build's clean stop leaves the mark behind; it says
+            // nothing about the image this start opens.
+            let _ = fs::remove_file(Self::path_condemned(path_lock_file)).await;
+            if let Err(err) = fs::File::create(path_lock_file).await {
+                panic!("Error creating lock file {path_lock_file}: {err}");
+            }
         }
     }
 
+    /// The mark of an image that must be rebuilt, beside the lock file.
+    pub(crate) fn path_condemned(path_lock_file: &str) -> String {
+        format!("{path_lock_file}.rebuild")
+    }
+
     pub(crate) fn remove_lock_file(path: &str) -> std::io::Result<()> {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
+        // The lock goes last: without it the next start trusts the image.
+        for path in [Self::path_condemned(path).as_str(), path] {
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
+        Ok(())
     }
 
     pub async fn connect(
@@ -885,6 +905,92 @@ impl StateMachineSqlite {
         .await?;
         replacement.complete();
         Ok(())
+    }
+
+    /// Plurx patch 43: apply one committed entry, however long this node's
+    /// own storage takes to accept it.
+    ///
+    /// The entry is committed and the other nodes apply it, so there is no
+    /// outcome here but applying it too. While a full disk or an I/O error
+    /// lasts, the entry is retried and the applied index stays behind it: the
+    /// node reports lag, and catches up by itself once the storage recovers.
+    /// The error returned instead, when the image is damaged or this node is
+    /// stopping, stops this node's Raft core rather than skip the entry.
+    async fn apply_until_stored<T>(
+        &self,
+        log_id: &LogId<NodeId>,
+        request: impl Fn(oneshot::Sender<Result<T, Error>>) -> WriterRequest,
+    ) -> Result<Result<T, Error>, StorageError<NodeId>> {
+        let stopped = |reason: String| StorageError::IO {
+            source: StorageIOError::apply(*log_id, &std::io::Error::other(reason)),
+        };
+        let started = std::time::Instant::now();
+        let since = time::Instant::now();
+        let mut holding = None;
+        let mut reported: Option<std::time::Instant> = None;
+        let mut delay = APPLY_RETRY_FIRST;
+        loop {
+            let (tx, rx) = oneshot::channel();
+            self.write_tx
+                .send_async(request(tx))
+                .await
+                .map_err(|_| stopped("the SQL writer has stopped".to_owned()))?;
+            let message = match rx
+                .await
+                .map_err(|_| stopped("the SQL writer stopped while applying".to_owned()))?
+            {
+                Err(Error::LocalStorage {
+                    message,
+                    rebuild: true,
+                }) => {
+                    error!(
+                        index = log_id.index,
+                        error = message,
+                        "this node's database is damaged or half-applied; stopping until a \
+                         restart rebuilds it"
+                    );
+                    return Err(stopped(message));
+                }
+                Err(Error::LocalStorage { message, .. }) => message,
+                result => {
+                    if reported.is_some() {
+                        info!(
+                            index = log_id.index,
+                            held_ms = started.elapsed().as_millis(),
+                            "applied the held entry: this node's storage accepts writes again"
+                        );
+                    }
+                    return Ok(result);
+                }
+            };
+            holding.get_or_insert_with(|| {
+                self.storage_owner.hold(crate::HeldEntry {
+                    index: log_id.index,
+                    since,
+                })
+            });
+            if reported.is_none_or(|at| at.elapsed() >= APPLY_RETRY_REPORT) {
+                error!(
+                    index = log_id.index,
+                    held_ms = started.elapsed().as_millis(),
+                    error = message,
+                    "this node cannot store a committed entry; holding it and every later one \
+                     until its storage recovers"
+                );
+                reported = Some(std::time::Instant::now());
+            }
+            // Only between attempts: the entry is not applied here, so a node
+            // that is stopping can leave it for its next start.
+            tokio::select! {
+                () = time::sleep(delay) => {}
+                () = self.storage_owner.held_entries_released() => {
+                    return Err(stopped(format!(
+                        "this node is stopping before its storage accepted the entry: {message}"
+                    )));
+                }
+            }
+            delay = (delay * 2).min(APPLY_RETRY_MAX);
+        }
     }
 
     async fn initialize_snapshot_pointer(&mut self, db_exists: bool) -> StorageResult<()> {
@@ -1285,72 +1391,58 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                 }
 
                 EntryPayload::Normal(QueryWrite::Execute(Query { sql, params })) => {
-                    let (tx, rx) = oneshot::channel();
-                    let query = writer::Query::Execute(writer::SqlExecute {
-                        sql,
-                        params,
-                        last_applied_log_id,
-                        tx,
-                    });
-
-                    self.write_tx
-                        .send_async(WriterRequest::Query(query))
-                        .await
-                        .expect("sql writer to always be listening");
-
-                    let result = rx.await.expect("to always get a response from sql writer");
+                    let result = self
+                        .apply_until_stored(&entry.log_id, |tx| {
+                            WriterRequest::Query(writer::Query::Execute(writer::SqlExecute {
+                                sql: sql.clone(),
+                                params: params.clone(),
+                                last_applied_log_id,
+                                tx,
+                            }))
+                        })
+                        .await?;
                     Response::Execute(ResponseExecute { result })
                 }
 
                 EntryPayload::Normal(QueryWrite::ExecuteReturning(Query { sql, params })) => {
-                    let (tx, rx) = oneshot::channel();
-                    let query = writer::Query::ExecuteReturning(writer::SqlExecuteReturning {
-                        sql,
-                        params,
-                        last_applied_log_id,
-                        tx,
-                    });
-
-                    self.write_tx
-                        .send_async(WriterRequest::Query(query))
-                        .await
-                        .expect("sql writer to always be listening");
-
-                    let result = rx.await.expect("to always get a response from sql writer");
+                    let result = self
+                        .apply_until_stored(&entry.log_id, |tx| {
+                            WriterRequest::Query(writer::Query::ExecuteReturning(
+                                writer::SqlExecuteReturning {
+                                    sql: sql.clone(),
+                                    params: params.clone(),
+                                    last_applied_log_id,
+                                    tx,
+                                },
+                            ))
+                        })
+                        .await?;
                     Response::ExecuteReturning(ResponseExecuteReturning { result })
                 }
 
                 EntryPayload::Normal(QueryWrite::Transaction(queries)) => {
-                    let (tx, rx) = oneshot::channel();
-                    let req = WriterRequest::Query(writer::Query::Transaction(SqlTransaction {
-                        queries,
-                        last_applied_log_id,
-                        tx,
-                    }));
-
-                    self.write_tx
-                        .send_async(req)
-                        .await
-                        .expect("sql writer to always be listening");
-
-                    let result = rx.await.expect("to always get a response from sql writer");
+                    let result = self
+                        .apply_until_stored(&entry.log_id, |tx| {
+                            WriterRequest::Query(writer::Query::Transaction(SqlTransaction {
+                                queries: queries.clone(),
+                                last_applied_log_id,
+                                tx,
+                            }))
+                        })
+                        .await?;
                     Response::Transaction(result)
                 }
 
                 EntryPayload::Normal(QueryWrite::Batch(sql)) => {
-                    let (tx, rx) = oneshot::channel();
-                    let req = WriterRequest::Query(writer::Query::Batch(SqlBatch {
-                        sql,
-                        last_applied_log_id,
-                        tx,
-                    }));
-
-                    self.write_tx
-                        .send_async(req)
-                        .await
-                        .expect("sql writer to always be listening");
-
-                    let result = rx.await.expect("to always get a response from sql writer");
+                    let result = self
+                        .apply_until_stored(&entry.log_id, |tx| {
+                            WriterRequest::Query(writer::Query::Batch(SqlBatch {
+                                sql: sql.clone(),
+                                last_applied_log_id,
+                                tx,
+                            }))
+                        })
+                        .await?;
                     Response::Batch(ResponseBatch { result })
                 }
 
@@ -1382,19 +1474,15 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                 )),
 
                 EntryPayload::Normal(QueryWrite::Migration(migrations)) => {
-                    let (tx, rx) = oneshot::channel();
-                    let req = WriterRequest::Migrate(writer::Migrate {
-                        migrations,
-                        last_applied_log_id,
-                        tx,
-                    });
-
-                    self.write_tx
-                        .send_async(req)
-                        .await
-                        .expect("sql writer to always be listening");
-
-                    let result = rx.await.expect("to always get a response from sql writer");
+                    let result = self
+                        .apply_until_stored(&entry.log_id, |tx| {
+                            WriterRequest::Migrate(writer::Migrate {
+                                migrations: migrations.clone(),
+                                last_applied_log_id,
+                                tx,
+                            })
+                        })
+                        .await?;
                     Response::Migrate(result)
                 }
 
@@ -1807,7 +1895,7 @@ mod snapshot_metrics_contracts {
     use openraft::{CommittedLeaderId, RaftSnapshotBuilder};
     use tokio::io::AsyncWriteExt;
 
-    async fn new_test_state(
+    pub(super) async fn new_test_state(
         root: &str,
         filename: &str,
     ) -> Result<StateMachineSqlite, StorageError<NodeId>> {
@@ -1855,7 +1943,7 @@ mod snapshot_metrics_contracts {
         .expect("write snapshot fixture task");
     }
 
-    async fn shutdown_state(state: &StateMachineSqlite) {
+    pub(super) async fn shutdown_state(state: &StateMachineSqlite) {
         let (shutdown, shutdown_ack) = oneshot::channel();
         state
             .write_tx
@@ -2544,5 +2632,454 @@ mod snapshot_metrics_contracts {
         fs::remove_dir_all(&root)
             .await
             .expect("remove pending recovery root");
+    }
+}
+
+/// Plurx patch 43: what this node does with a committed entry its own storage
+/// refuses, against a genuine `SQLITE_FULL`.
+#[cfg(test)]
+mod held_entry_contracts {
+    use super::snapshot_metrics_contracts::{new_test_state, shutdown_state};
+    use super::*;
+    use openraft::{CommittedLeaderId, RaftSnapshotBuilder};
+
+    fn full_disk_entry(index: u64, payload: QueryWrite) -> Entry {
+        openraft::Entry {
+            log_id: LogId::new(CommittedLeaderId::new(3, 1), index),
+            payload: EntryPayload::Normal(payload),
+        }
+    }
+
+    fn full_disk_query(sql: &'static str) -> Query {
+        Query {
+            sql: sql.into(),
+            params: vec![],
+        }
+    }
+
+    /// Bound the live database to `pages`, so the writer meets a genuine
+    /// `SQLITE_FULL`. Asks the writer itself: the limit is per connection.
+    async fn limit_database_pages(write_tx: &flume::Sender<WriterRequest>, pages: u32) {
+        set_writer_pragma(write_tx, format!("PRAGMA max_page_count={pages}")).await;
+    }
+
+    /// Runs beside the log: the applied index stays where it is.
+    async fn set_writer_pragma(write_tx: &flume::Sender<WriterRequest>, pragma: String) {
+        let (tx, rx) = oneshot::channel();
+        write_tx
+            .send_async(WriterRequest::MetadataRead(tx))
+            .await
+            .unwrap();
+        let applied = rx.await.unwrap().last_applied_log_id;
+        let (tx, rx) = oneshot::channel();
+        write_tx
+            .send_async(WriterRequest::Query(writer::Query::ExecuteReturning(
+                writer::SqlExecuteReturning {
+                    sql: pragma.into(),
+                    params: vec![],
+                    last_applied_log_id: applied,
+                    tx,
+                },
+            )))
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+    }
+
+    async fn full_disk_state(root: &std::path::Path) -> StateMachineSqlite {
+        fs::create_dir_all(root).await.unwrap();
+        let mut state = new_test_state(root.to_str().unwrap(), "full.db")
+            .await
+            .unwrap();
+        state
+            .apply([full_disk_entry(
+                1,
+                QueryWrite::Execute(full_disk_query("CREATE TABLE leases (body BLOB NOT NULL)")),
+            )])
+            .await
+            .unwrap();
+        // SQLite never lowers the limit below the current size: no new page.
+        limit_database_pages(&state.write_tx, 1).await;
+        state
+    }
+
+    fn leases_tables(root: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(root.join("state_machine/db/full.db"))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='leases'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn full_disk_rows(root: &std::path::Path) -> i64 {
+        rusqlite::Connection::open(root.join("state_machine/db/full.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM leases", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// A full disk on one node is that node's problem, not the entry's. The
+    /// entry committed and every other node applied it, so skipping it here
+    /// leaves this replica different for good, with no lag to show for it.
+    #[tokio::test]
+    async fn a_full_disk_holds_the_entry_until_it_applies() {
+        const INSERT: &str = "INSERT INTO leases VALUES (zeroblob(262144))";
+        const RETURNING: &str = "INSERT INTO leases VALUES (zeroblob(262144)) RETURNING 1 AS one";
+        let writes = [
+            ("execute", QueryWrite::Execute(full_disk_query(INSERT))),
+            (
+                "returning",
+                QueryWrite::ExecuteReturning(full_disk_query(RETURNING)),
+            ),
+            (
+                "transaction",
+                QueryWrite::Transaction(vec![full_disk_query("SELECT 1"), full_disk_query(INSERT)]),
+            ),
+            ("batch", QueryWrite::Batch(INSERT.into())),
+            (
+                "batch-unchanged-prefix",
+                QueryWrite::Batch(
+                    format!("CREATE TABLE IF NOT EXISTS leases (body BLOB); {INSERT}").into(),
+                ),
+            ),
+        ];
+        for (name, write) in writes {
+            let root = std::env::temp_dir().join(format!("hiqlite-full-{name}-{}", Uuid::now_v7()));
+            let mut state = full_disk_state(&root).await;
+            let write_tx = state.write_tx.clone();
+            let mark = state.applied_mark.handle();
+            let applying =
+                tokio::spawn(
+                    async move { (state.apply([full_disk_entry(2, write)]).await, state) },
+                );
+            time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                mark.applied_index(),
+                1,
+                "{name}: the index moved past an entry this node did not apply"
+            );
+            assert!(!applying.is_finished(), "{name}: the entry was dropped");
+
+            limit_database_pages(&write_tx, 1_000_000).await;
+            let (replies, state) = time::timeout(Duration::from_secs(20), applying)
+                .await
+                .expect("the entry applies once there is space")
+                .unwrap();
+            assert_eq!(replies.unwrap().len(), 1);
+            assert_eq!(mark.applied_index(), 2, "{name}");
+            assert_eq!(full_disk_rows(&root), 1, "{name}: applied exactly once");
+            shutdown_state(&state).await;
+            drop(state);
+            fs::remove_dir_all(root).await.unwrap();
+        }
+    }
+
+    /// FTS5 counts the index rows it wrote and then rolled back, so the first
+    /// statement of a batch can move the change counter and change nothing.
+    #[tokio::test]
+    async fn a_batch_whose_first_statement_fails_is_held() {
+        const FILL: &str = "INSERT INTO words SELECT printf('%0200d w%d x%d', i, i * 7919, i * 104729) FROM \
+            (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 3000) \
+            SELECT i FROM n)";
+        let root = std::env::temp_dir().join(format!("hiqlite-held-fts-{}", Uuid::now_v7()));
+        let mut state = full_disk_state(&root).await;
+        let write_tx = state.write_tx.clone();
+        limit_database_pages(&write_tx, 1_000_000).await;
+        state
+            .apply([full_disk_entry(
+                2,
+                QueryWrite::Batch("CREATE VIRTUAL TABLE words USING fts5(word)".into()),
+            )])
+            .await
+            .unwrap();
+        limit_database_pages(&write_tx, 40).await;
+        let mark = state.applied_mark.handle();
+        let applying = tokio::spawn(async move {
+            (
+                state
+                    .apply([full_disk_entry(3, QueryWrite::Batch(FILL.into()))])
+                    .await,
+                state,
+            )
+        });
+        time::sleep(Duration::from_millis(500)).await;
+        assert!(!applying.is_finished(), "held, not stopped for a rebuild");
+        assert_eq!(mark.applied_index(), 2);
+        limit_database_pages(&write_tx, 1_000_000).await;
+        let (replies, state) = time::timeout(Duration::from_secs(20), applying)
+            .await
+            .expect("the batch applies once there is space")
+            .unwrap();
+        replies.unwrap();
+        assert_eq!(mark.applied_index(), 3);
+        shutdown_state(&state).await;
+        drop(state);
+        assert!(!root.join("state_machine/lock").exists());
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// A failure every node shares belongs to the entry: it is answered once
+    /// and the log moves on, or one bad statement would stop the cluster.
+    #[tokio::test]
+    async fn a_failure_every_node_shares_is_answered_and_passed() {
+        let root = std::env::temp_dir().join(format!("hiqlite-shared-{}", Uuid::now_v7()));
+        let mut state = full_disk_state(&root).await;
+        for (index, sql) in [
+            (2, "INSERT INTO leases VALUES (NULL)"),
+            (3, "INSERT INTO absent VALUES (1)"),
+        ] {
+            let replies = time::timeout(
+                Duration::from_secs(5),
+                state.apply([full_disk_entry(
+                    index,
+                    QueryWrite::Execute(full_disk_query(sql)),
+                )]),
+            )
+            .await
+            .expect("answered at once")
+            .unwrap();
+            assert!(matches!(
+                &replies[0],
+                Response::Execute(ResponseExecute { result: Err(_) })
+            ));
+            assert_eq!(state.applied_mark.handle().applied_index(), index);
+        }
+        shutdown_state(&state).await;
+        drop(state);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    const HELD_INSERT: &str = "INSERT INTO leases VALUES (zeroblob(262144))";
+
+    /// Stopping a node whose disk is still full must not wait for space, and
+    /// must leave the entry for the next start, on both production teardowns.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_holding_an_entry_still_stops() {
+        for (retained, phase) in [
+            (true, crate::start::StartupPhase::ClockObservation),
+            (false, crate::start::StartupPhase::Normal),
+        ] {
+            let root = std::env::temp_dir().join(format!("hiqlite-held-stop-{}", Uuid::now_v7()));
+            fs::create_dir_all(&root).await.unwrap();
+            let client = held_node(&root, phase).await;
+            client
+                .execute("CREATE TABLE leases (body BLOB NOT NULL)", vec![])
+                .await
+                .unwrap();
+            let raft_db = &client.inner.state.as_ref().unwrap().raft_db;
+            limit_database_pages(&raft_db.sql_writer, 1).await;
+            let applied = raft_db
+                .raft
+                .metrics()
+                .borrow()
+                .last_applied
+                .map(|id| id.index);
+            let writing = client.clone();
+            let write = tokio::spawn(async move { writing.execute(HELD_INSERT, vec![]).await });
+            time::timeout(Duration::from_secs(20), async {
+                while raft_db.raft.metrics().borrow().last_log_index <= applied {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the entry reaches the log");
+            time::sleep(Duration::from_millis(300)).await;
+            assert!(!write.is_finished(), "the entry is held");
+
+            time::timeout(Duration::from_secs(20), async {
+                if retained {
+                    client.shutdown_retained_startup().await
+                } else {
+                    client.shutdown().await
+                }
+            })
+            .await
+            .expect("a held entry does not hold the shutdown")
+            .unwrap();
+            write.abort();
+            let _ = write.await;
+            assert!(!root.join("db/state_machine/lock").exists(), "a clean stop");
+            drop(client);
+
+            let client = held_node(&root, crate::start::StartupPhase::ClockObservation).await;
+            // Healthy means only that there is a leader. This also waits until
+            // the entries before it are applied.
+            let raft = &client.inner.state.as_ref().unwrap().raft_db.raft;
+            time::timeout(Duration::from_secs(20), raft.ensure_linearizable())
+                .await
+                .expect("the waiting entries apply")
+                .unwrap();
+            let leases: i64 = client
+                .query_raw_one("SELECT COUNT(*) AS leases FROM leases", vec![])
+                .await
+                .unwrap()
+                .get("leases");
+            assert_eq!(leases, 1, "the next start applies the entry, once");
+            client.shutdown_retained_startup().await.unwrap();
+            drop(client);
+            fs::remove_dir_all(root).await.unwrap();
+        }
+    }
+
+    async fn held_node(root: &std::path::Path, phase: crate::start::StartupPhase) -> crate::Client {
+        let reserve = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            listener
+        };
+        let (raft, api) = (reserve(), reserve());
+        let config = crate::NodeConfig {
+            node_id: 1,
+            nodes: vec![Node {
+                id: 1,
+                addr_raft: raft.local_addr().unwrap().to_string(),
+                addr_api: api.local_addr().unwrap().to_string(),
+            }],
+            data_dir: root.join("db").to_string_lossy().into_owned().into(),
+            listen_addr_api: "127.0.0.1".into(),
+            listen_addr_raft: "127.0.0.1".into(),
+            secret_raft: "held-entry-raft-secret".into(),
+            secret_api: "held-entry-api-secret".into(),
+            listeners: Some(crate::NodeListeners { raft, api }),
+            ..Default::default()
+        };
+        let client =
+            crate::start::start_node_inner::<crate::empty::Empty>(Box::new(config), None, phase)
+                .await
+                .unwrap();
+        client.wait_until_healthy_db().await;
+        client
+    }
+
+    /// `Raft::new` applies the committed tail inline, so a cancelled startup
+    /// has to end that wait too, or its cleanup never finishes.
+    #[tokio::test]
+    async fn a_cancelled_startup_releases_the_entry_it_holds() {
+        let root = std::env::temp_dir().join(format!("hiqlite-held-start-{}", Uuid::now_v7()));
+        let mut state = full_disk_state(&root).await;
+        let writer = state.write_tx.clone();
+        let producers = state.storage_owner.drain();
+        let wal = hiqlite_wal::LogStore::<TypeConfigSqlite>::start_staged(
+            root.join("wal").to_string_lossy().into_owned(),
+            hiqlite_wal::LogSync::Immediate,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let startup = tokio::spawn(crate::startup_cleanup::construct_db_raft(
+            async move {
+                let error = state
+                    .apply([full_disk_entry(
+                        2,
+                        QueryWrite::Execute(full_disk_query(HELD_INSERT)),
+                    )])
+                    .await
+                    .expect_err("the entry was not applied");
+                Err(openraft::error::Fatal::StorageError(error))
+            },
+            producers,
+            wal.shutdown_handle(),
+            writer.clone(),
+            None,
+        ));
+        time::sleep(Duration::from_millis(300)).await;
+        startup.abort();
+        assert!(startup.await.is_err_and(|error| error.is_cancelled()));
+        time::timeout(Duration::from_secs(20), async {
+            while !writer.is_disconnected() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the cleanup reaches the writer");
+        assert!(!root.join("state_machine/lock").exists());
+        drop(wal);
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// The disk can refuse the applied index itself. The rows are then ahead
+    /// of the recorded index, so the image must not be trusted again.
+    #[tokio::test]
+    async fn a_stop_that_cannot_record_the_index_forces_a_rebuild() {
+        let root = std::env::temp_dir().join(format!("hiqlite-held-index-{}", Uuid::now_v7()));
+        let state = full_disk_state(&root).await;
+        set_writer_pragma(&state.write_tx, "PRAGMA query_only=1".to_owned()).await;
+        shutdown_state(&state).await;
+        drop(state);
+        assert!(root.join("state_machine/lock").exists());
+        assert!(
+            !root.join("state_machine/lock.rebuild").exists(),
+            "the rows are whole: only the index beside them is not"
+        );
+
+        let state = new_test_state(root.to_str().unwrap(), "full.db")
+            .await
+            .unwrap();
+        assert_eq!(leases_tables(&root), 0, "the image was rebuilt");
+        shutdown_state(&state).await;
+        drop(state);
+        assert!(!root.join("state_machine/lock").exists());
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    /// A batch commits each statement, so one that fails part way cannot run
+    /// again. The node stops, and its next start rebuilds the database.
+    #[tokio::test]
+    async fn a_half_applied_batch_stops_the_node_and_forces_a_rebuild() {
+        let root = std::env::temp_dir().join(format!("hiqlite-half-batch-{}", Uuid::now_v7()));
+        let mut state = full_disk_state(&root).await;
+        let error = state
+            .apply([full_disk_entry(
+                2,
+                QueryWrite::Batch(
+                    "INSERT INTO leases VALUES (x'01'); \
+                     INSERT INTO leases VALUES (zeroblob(262144));"
+                        .into(),
+                ),
+            )])
+            .await
+            .expect_err("a half-applied batch is not skipped");
+        assert!(
+            root.join("state_machine/lock.rebuild").exists(),
+            "marked before the failure is known, so a crash cannot lose it"
+        );
+        assert!(error.to_string().contains("full"), "{error}");
+        assert_eq!(state.applied_mark.handle().applied_index(), 1);
+        state
+            .get_snapshot_builder()
+            .await
+            .build_snapshot()
+            .await
+            .expect_err("a half-applied image is never copied");
+        shutdown_state(&state).await;
+        drop(state);
+        assert!(root.join("state_machine/lock").exists());
+
+        let state = new_test_state(root.to_str().unwrap(), "full.db")
+            .await
+            .unwrap();
+        assert_eq!(leases_tables(&root), 0, "the half-applied image is gone");
+        assert!(root.join("state_machine/lock.rebuild").exists());
+        shutdown_state(&state).await;
+        drop(state);
+        assert!(
+            !root.join("state_machine/lock.rebuild").exists(),
+            "a clean stop ends the rebuild"
+        );
+
+        std::fs::write(root.join("state_machine/lock.rebuild"), []).unwrap();
+        let state = new_test_state(root.to_str().unwrap(), "full.db")
+            .await
+            .unwrap();
+        assert!(
+            !root.join("state_machine/lock.rebuild").exists(),
+            "a mark without a lock is stale"
+        );
+        shutdown_state(&state).await;
+        drop(state);
+        fs::remove_dir_all(root).await.unwrap();
     }
 }

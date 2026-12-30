@@ -22,17 +22,22 @@ enum EncoreTitleFacts {
         return "S\(season) · E\(episode)"
     }
 
-    /// `2024 · 52 min`: the one quiet line beside the pills.
-    static func metadata(_ item: Item, durationMs: Int?) -> String {
+    /// `2024 · 52 min`: the one quiet line beside the pills. A genre goes
+    /// between them where the page has one to give.
+    static func metadata(_ item: Item, genre: String? = nil, durationMs: Int?) -> String {
         var parts: [String] = []
         if item.isBook || item.isAudiobook, let author = item.author, !author.isEmpty { parts.append(author) }
         if let year = item.year ?? item.airDate.flatMap({ Int($0.prefix(4)) }) { parts.append(String(year)) }
+        if let genre, !genre.isEmpty { parts.append(genre) }
         if let durationMs, durationMs > 0 { parts.append(DetailView.tvRuntimeLabel(durationMs)) }
         return parts.joined(separator: " · ")
     }
 
     /// `24 min left`, or nil when the title is not part-way through.
     static func timeLeft(_ item: Item) -> String? {
+        #if os(iOS)
+        if item.watch?.watched == true { return EncoreViewing(item).remaining }
+        #endif
         let fraction = progressFraction(item.watch, runtimeMs: item.runtimeMs)
         guard fraction > 0, fraction < 0.98, let position = item.watch?.positionMs,
               let duration = item.watch?.durationMs ?? item.runtimeMs else { return nil }
@@ -51,7 +56,57 @@ enum EncoreTitleFacts {
     /// resolution its list entry already carries.
     static func pills(_ item: Item, file: MediaFile?) -> [String] {
         MarqueeQualityPills.pills(from: DetailView.itemMetadataBadges(
-            item, file: file, durationMs: nil, includeSeries: false))
+            item, file: file, durationMs: nil, includeSeries: false)).map { compact($0, file: file) }
+    }
+
+    /// Only abbreviate display marks. Keep the source metadata and any delivery change intact.
+    static func compact(_ label: String, file: MediaFile? = nil, profileHint: Int? = nil) -> String {
+        guard label.hasPrefix("Dolby Vision") || label == "DV" || label.hasPrefix("DV P") else { return label }
+        let source = file?.hdrFormat ?? label
+        let match = source.range(of: #"(?i)(?<=profile )\d+(?:\.\d+)?|(?<=\bP)\d+(?:\.\d+)?"#, options: .regularExpression)
+        let number = match.map { String(source[$0]) }
+        guard let profile = file?.dvProfile ?? profileHint ?? number.flatMap({ Int($0.prefix { $0 != "." }) }), profile > 0 else { return "DV" }
+        if profile == 8, file?.dvBlCompatId == 1 { return "DVP8.1" }
+        if let number, number.hasPrefix("\(profile).") { return "DVP" + number }
+        return "DVP\(profile)"
+    }
+
+    static func spoken(_ pill: String, sourceFormat: String? = nil) -> String {
+        pill.components(separatedBy: " → ").enumerated().map { index, mark in
+            if index == 0, mark.hasPrefix("DV"), let sourceFormat,
+               sourceFormat.hasPrefix("Dolby Vision"), sourceFormat.localizedCaseInsensitiveContains("compatible") {
+                return sourceFormat
+            }
+            if mark == "DV" { return "Dolby Vision" }
+            guard mark.hasPrefix("DVP") else { return mark }
+            let compatible = mark == "DVP7" || mark == "DVP8.1"
+            return "Dolby Vision Profile " + mark.dropFirst(3) + (compatible ? " (HDR10-compatible)" : "")
+        }.joined(separator: ", playing as ")
+    }
+
+    static func fileStats(_ file: MediaFile) -> String {
+        func value(_ raw: Int?, unit: Double, large: String, small: String) -> String {
+            guard let raw, raw > 0 else { return "—" }
+            let n = Double(raw) / unit
+            return String(format: "%.1f %@", n >= 1 ? n : n * 1000, n >= 1 ? large : small)
+        }
+        return value(file.size, unit: 1e9, large: "GB", small: "MB") + " · "
+            + value(file.bitrate, unit: 1e6, large: "Mb/s", small: "kb/s")
+    }
+
+    static func versionPills(_ item: Item, file: MediaFile, shared: Bool = false) -> [String] {
+        let badges = DetailView.itemMetadataBadges(item, file: file, durationMs: nil, includeSeries: false)
+        var result = badges.filter { $0.kind == .resolution }.map(\.accessibilityLabel)
+        let grade = badges.first { $0.kind == .dynamicRange && $0.accessibilityLabel != "SDR" }
+        if let grade { result.append(compact(grade.accessibilityLabel, file: file)) }
+        else if (file.hdr ?? file.hdrFormat)?.uppercased() == "SDR" { result.append("SDR") }
+        if !shared { result += badges.filter { $0.kind == .audio }.map(\.accessibilityLabel) }
+        return result
+    }
+
+    static func versionDetail(_ file: MediaFile) -> String {
+        [fileStats(file), file.videoCodec?.uppercased(), file.container?.uppercased(), file.filename, file.dvFacts]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     /// The one quality fact a poster carries.
@@ -120,7 +175,12 @@ private struct EncorePosterBadgeModifier: ViewModifier {
         content.overlay(alignment: .top) {
             if encore {
                 HStack(alignment: .top, spacing: 0) {
-                    if item.hasOffloadedLeaves || item.watch?.watched == true { EncorePosterState(item: item) }
+                    #if os(iOS)
+                    let finished = item.watch?.watched == true && EncoreViewing(item).position == 0
+                    #else
+                    let finished = item.watch?.watched == true
+                    #endif
+                    if item.hasOffloadedLeaves || finished { EncorePosterState(item: item) }
                     Spacer(minLength: 0)
                     if let text = EncoreTitleFacts.posterBadge(item) { EncorePosterBadge(text: text) }
                 }
@@ -156,7 +216,12 @@ private struct EncoreProgressLineModifier: ViewModifier {
 
 extension View {
     func encoreProgressLine(_ item: Item) -> some View {
-        modifier(EncoreProgressLineModifier(fraction: progressFraction(item.watch, runtimeMs: item.runtimeMs)))
+        #if os(iOS)
+        let fraction = EncoreViewing(item).fraction
+        #else
+        let fraction = progressFraction(item.watch, runtimeMs: item.runtimeMs)
+        #endif
+        return modifier(EncoreProgressLineModifier(fraction: fraction))
     }
     /// Encore's marks on a poster, resolution at the top trailing corner;
     /// nothing under another layout.

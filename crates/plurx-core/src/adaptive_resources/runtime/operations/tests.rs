@@ -254,6 +254,55 @@ async fn definite_prepare_rejection_refunds_but_keeps_exact_diagnostic_until_ack
     runtime.drain().expect("drain");
 }
 
+/// The journal refuses every prepare behind an uncertain one, whichever
+/// producer it belongs to and whether or not its caller ever comes back.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn maintenance_resolves_an_uncertain_prepare_nobody_is_waiting_for() {
+    let root = crate::test_tempdir().expect("fixture");
+    let runtime = runtime(root.path());
+    runtime
+        .journal
+        .fail_next_commit_for_test(crate::resource_custody::CommitFault::LostAcknowledgement);
+    // No caller ever polls this one: its result is still in the receiver.
+    drop(prepare(&runtime, vec![plan()], deadline()).expect("queued"));
+    let charged = runtime.accounting().expect("charged").used;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while runtime.journal.uncertain_prepares().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the journal records the uncertain commit");
+    runtime.maintain_planning_cleanup(deadline()).await;
+    assert!(runtime.journal.uncertain_prepares().is_empty());
+    assert_eq!(
+        runtime.accounting().expect("still owned").used,
+        charged,
+        "resolving the outcome is not a refund and not a second charge"
+    );
+
+    let retained = runtime
+        .retained_preparations()
+        .expect("same owner book")
+        .pop()
+        .expect("retained owner");
+    runtime
+        .resolve_preparation(&retained, deadline())
+        .await
+        .expect("the original commit is acknowledged");
+    runtime
+        .cancel_preparation(&retained, deadline())
+        .await
+        .expect("durable cancel");
+    assert_eq!(runtime.accounting().expect("refunded once").held, 0);
+    runtime
+        .forget_preparation(retained)
+        .await
+        .expect("forget settled bundle");
+    runtime.drain().expect("drain");
+}
+
 #[cfg(unix)]
 #[test]
 fn expired_enqueue_never_leaves_a_durable_charge_or_owned_queue_command() {

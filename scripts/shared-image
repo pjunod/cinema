@@ -37,7 +37,9 @@ operator usually starts every host at once, when no host has shared anything yet
 so without an order each one compiles. Hosts therefore deploy one after another:
 `turn` waits until no other host holds the `deploy-turn` tag, takes it, and
 leaves a small holder process that refreshes it until the recipe's shell ends,
-however it ends. The next host then finds the finished image. `settle` keeps a
+however it ends. The next host then finds the finished image. A host whose
+`PLURX_DEPLOY_TURN_DELAY` is set to 0 is the one meant to build, so it compiles
+while its claim settles, and stops if another host wins the turn. `settle` keeps a
 cluster member's turn until its container is healthy, so two voters are never
 restarted together. The turn is advice, not a lock: a holder that stops
 refreshing is passed over, and a registry that cannot carry the turn leaves each
@@ -67,6 +69,7 @@ import argparse
 import os
 import random
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -338,8 +341,63 @@ def held(value: str) -> bool:
     return len(value.split()) == 3
 
 
+class EarlyBuild:
+    """The preferred builder's compile, started while its claim settles.
+
+    The recipe still runs its own `docker compose build` afterwards; that one
+    finds every layer cached, and is the only build whose failure counts.
+    """
+
+    def __init__(self) -> None:
+        self.needed, self.process = False, None
+
+    def check(self) -> None:
+        """Before the claim: compile only a shareable commit that no host has shared."""
+        try:
+            self.needed = pull().startswith("share ")
+        except Exception:  # noqa: BLE001 - only a head start is lost, never the turn
+            pass  # the recipe's own `pull` reports it
+
+    def start(self) -> None:
+        if self.needed and self.process is None:
+            note("compiling while the turn settles")
+            # Its own process group: Docker's wrapper does not reliably pass a
+            # signal on to the Compose process that owns the build.
+            try:
+                self.process = subprocess.Popen(["docker", "compose", "build"], cwd=DEPLOY,
+                                                stdin=subprocess.DEVNULL, stdout=sys.stderr,
+                                                start_new_session=True)
+            except OSError as error:
+                self.needed = False  # the turn still counts; the recipe builds
+                note(f"cannot compile early ({error})")
+
+    def cancel(self) -> None:
+        """Another host builds this commit. Never start again: its image is coming."""
+        self.needed = False
+        if self.process is None or self.process.poll() is not None:
+            return
+        note("stopping the early compile")
+        self._signal(signal.SIGTERM)
+        try:
+            self.process.wait(10)
+        except subprocess.TimeoutExpired:
+            pass
+        self._signal(signal.SIGKILL)  # whatever outlived the wrapper
+        self.process.wait()
+
+    def _signal(self, number: int) -> None:
+        try:
+            os.killpg(self.process.pid, number)
+        except (ProcessLookupError, PermissionError):
+            pass  # the group is already gone (macOS says EPERM for one that is exiting)
+
+    def finish(self) -> None:
+        if self.needed and self.process is not None and self.process.wait() != 0:
+            note("the early compile failed; building again")
+
+
 def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
-              clock=time.monotonic) -> float:
+              clock=time.monotonic, early: EarlyBuild | None = None) -> float:
     """Return the age of this host's claim once it holds the turn; raise Skip when turns do not work."""
     errors = 0
     last, changed = None, clock()   # the turn as last seen, and when it last moved
@@ -361,6 +419,8 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
                 sleep(TURN_SLOW_SETTLE)
                 settled = True
                 continue
+            if owner and early:
+                early.cancel()
             if owner != holder:
                 holder, since, looks = owner, clock(), 0
                 if owner:
@@ -374,17 +434,24 @@ def take_turn(registry, me: str, host: str, delay: float, sleep=time.sleep,
             if not waited:
                 # Lets a preferred builder go first, and spreads equal hosts.
                 waited = True
+                if early:
+                    early.check()  # first, so nothing slow sits before the claim
                 sleep(delay + random.uniform(0, TURN_JITTER))
                 continue
             claimed, settled = looked, False
             registry.write(f"{me} 0 {host}")
+            written = clock()
+            if early:
+                early.start()
             # A slow write can land after another host has already read back its
             # own claim and started; that host then rewrites it (hold_turn).
-            sleep(TURN_SETTLE if clock() - looked <= TURN_SLOW else TURN_SLOW_SETTLE)
+            sleep(TURN_SETTLE if written - looked <= TURN_SLOW else TURN_SLOW_SETTLE)
             settled = True
             # The last write wins; every competing host reads the same winner.
             if registry.read().split()[:1] == [me]:
                 return clock() - claimed
+            if early:
+                early.cancel()
             errors, settled = 0, False  # an earlier claim may still land
         except (Skip, subprocess.TimeoutExpired) as error:
             if clock() - since >= TURN_LIMIT:
@@ -450,15 +517,32 @@ def turn(pid: int) -> None:
         except Skip:
             return  # nothing to share and no voters to protect; `pull` says why
     me, host = uuid.uuid4().hex, re.sub(r"[^A-Za-z0-9.-]", "-", socket.gethostname()) or "host"
+    # Only an explicit 0 names the preferred builder. Unset means equal hosts,
+    # which would all compile until the turn is settled.
+    early = EarlyBuild() if setting("PLURX_DEPLOY_TURN_DELAY") and int(raw) == 0 else None
+    # A signal that ends this process must end the compile's own group too.
+    previous = {number: signal.signal(number, lambda got, _frame: sys.exit(128 + got))
+                for number in ((signal.SIGTERM, signal.SIGHUP) if early else ())}
     try:
-        age = take_turn(registry, me, host, int(raw))
-    except Skip as skip:
-        raise Skip(f"{skip}; deploying without taking turns") from skip
-    # Its own session: Ctrl-C ends the deploy, and the holder then frees the turn.
-    subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "hold", "--pid", str(pid), f"--me={me}",
-         f"--host={host}", f"--age={age:.0f}"], start_new_session=True,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            age = take_turn(registry, me, host, int(raw), early=early)
+        except Skip as skip:
+            note(f"{skip}; deploying without taking turns")
+        else:
+            # Its own session: Ctrl-C ends the deploy, and the holder then frees the turn.
+            subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "hold", "--pid", str(pid), f"--me={me}",
+                 f"--host={host}", f"--age={age:.0f}"], start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if early:
+            early.finish()
+    except BaseException:
+        if early:
+            early.cancel()
+        raise
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def settle(sleep=time.sleep, clock=time.monotonic) -> None:

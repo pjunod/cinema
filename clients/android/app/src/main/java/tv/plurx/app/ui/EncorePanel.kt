@@ -68,7 +68,6 @@ import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.ui.draw.clip
 import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
@@ -86,14 +85,15 @@ import tv.plurx.app.ui.theme.SurfaceHi
  */
 
 /**
- * One list of a panel. [note] is what an empty list says instead. [content] is
- * the page's own, under the list; in a panel with nothing to choose, the
+ * One list of a panel. [note] is what an empty list says instead. [header] is
+ * what the choices are about, over the list. [content] is the page's own, under it; in a panel with nothing to choose, the
  * modifier it is given goes on the control that takes the first focus.
  */
 internal class EncorePanelTab(
     val label: String,
     val choices: List<RemoteChoice> = emptyList(),
     val note: String? = null,
+    val header: (@Composable () -> Unit)? = null,
     val content: (@Composable (Modifier) -> Unit)? = null,
 )
 
@@ -183,10 +183,11 @@ internal fun EncorePanel(
                         .padding(top = 2.dp, bottom = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
+                    tabs[tab].header?.invoke()
                     choices.forEachIndexed { index, choice ->
                         androidx.compose.runtime.key(tab, choice.key) {
                             EncoreRow(
-                                choice.label, choice.detail,
+                                choice.label, choice.detail, detailLines = if (choice.key.startsWith("version:")) Int.MAX_VALUE else 2,
                                 onClick = {
                                     menu.physicalInput()
                                     choice.activate()
@@ -263,6 +264,7 @@ internal fun EncoreRow(
     minHeight: androidx.compose.ui.unit.Dp = 52.dp,
     /** How far the row grows in focus; a row inside a card stays within it. */
     scale: Float = 1.03f,
+    detailLines: Int = 2,
     end: (@Composable (focused: Boolean) -> Unit)? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -271,7 +273,6 @@ internal fun EncoreRow(
             .fillMaxWidth()
             .onFocusChanged { focused = it.isFocused }
             .encoreFocusFill(focused, MaterialTheme.shapes.medium, scale = scale)
-            .then(if (LocalEncoreTouch.current) Modifier.clip(MaterialTheme.shapes.medium) else Modifier)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = minHeight)
             .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -280,7 +281,7 @@ internal fun EncoreRow(
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(label, color = encoreInk(focused, if (enabled) OnBg else Muted), fontSize = 15.sp, lineHeight = 19.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            detail?.let { Text(it, color = encoreQuietInk(focused), fontSize = 13.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+            detail?.let { Text(it, color = encoreQuietInk(focused), fontSize = 13.sp, lineHeight = 17.sp, maxLines = detailLines, overflow = TextOverflow.Ellipsis) }
         }
         value?.let { Text(it, color = encoreInk(focused), fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 220.dp)) }
         end?.invoke(focused)
@@ -314,7 +315,6 @@ internal fun EncoreChip(
             .then(if (selected == null) Modifier else Modifier.semantics { this.selected = selected })
             .inFlight(!enabled)
             .encoreFocusFill(focused, CircleShape, rest = if (selected == true) SurfaceHi else SurfaceColor, border = Outline)
-            .then(if (touch) Modifier.clip(CircleShape) else Modifier)
             .clickable(role = Role.Button) { if (enabled) onClick() }
             .height(if (touch) 36.dp else 32.dp)
             .padding(horizontal = if (label == null) 8.dp else if (touch) 14.dp else 12.dp),

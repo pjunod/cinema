@@ -1737,6 +1737,25 @@ fn learner_route_matrix_admits_only_bounded_reads_and_node_local_media() {
         &Method::GET,
         &format!("{packets}/extra")
     ));
+    // The artwork peer directory offers learners, and a learner advertises
+    // the artwork it prepared: a peer's copy of one name must get in.
+    let artwork = images::peer_artwork_url("http://learner.invalid:32400", "variant-0123abcd")
+        .expect("peer artwork URL");
+    assert_eq!(
+        artwork.path(),
+        "/api/v1/cluster/artwork/variant-0123abcd",
+        "the caller and the route matrix name one path"
+    );
+    assert!(learner_route_eligible(&Method::GET, artwork.path()));
+    assert!(!learner_route_eligible(&Method::POST, artwork.path()));
+    for path in [
+        images::PEER_PATH_PREFIX,
+        "/api/v1/cluster/artwork",
+        "/api/v1/cluster/artwork/variant-0123abcd/extra",
+        "/api/v1/cluster/artwork/../settings",
+    ] {
+        assert!(!learner_route_eligible(&Method::GET, path), "{path}");
+    }
     // The prefix admits exactly one key and nothing deeper or emptier.
     for path in [
         crate::fragment_index_cluster::PEER_PATH_PREFIX,
@@ -8099,6 +8118,49 @@ async fn a_signed_in_reader_is_told_the_node_hostname_and_a_label_from_it() {
     assert_eq!(system["display_name"], "Living Room");
 }
 
+/// Settings → Subtitles → Server details called every server "plurx": each
+/// node reported the server name, which they all share. An admin is told the
+/// machine; a household member is told only the node id.
+#[tokio::test]
+async fn ai_subtitle_server_details_name_the_machine_for_an_admin_only() {
+    let mut state = test_state_without_router();
+    state.server_name = "plurx".into();
+    state.node_hostname = Some("lab6".into());
+    let node_id = state.node_id.clone();
+    let app = router(state);
+    let admin = setup_admin(&app).await;
+    let (status, user) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({ "username": "kid", "password": "longenough" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{user}");
+    let (status, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({ "username": "kid", "password": "longenough", "device": "Tablet" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    let kid = login["token"].as_str().expect("kid token");
+
+    for (token, label) in [(admin.as_str(), "lab6"), (kid, node_id.as_str())] {
+        let (status, body) = call(&app, get("/api/v1/ai-subtitles/settings", Some(token))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let nodes = body["readiness"]["nodes"].as_array().expect("nodes");
+        assert_eq!(nodes.len(), 1, "{body}");
+        assert_eq!(nodes[0]["node_id"], node_id.as_str());
+        assert_eq!(nodes[0]["label"], label);
+    }
+}
+
 #[tokio::test]
 async fn setup_then_login_flow() {
     let app = test_app();
@@ -10696,8 +10758,8 @@ async fn retry_cause_never_recreates_a_dead_analysis_failure() {
 #[tokio::test]
 async fn a_file_verdict_is_settled_and_never_retried() {
     // The indexer's refusal of the content, and a video that ends before its
-    // own declared duration on a clean exit.
-    for code in ["unsupported", "source_video_short"] {
+    // own declared duration on a clean exit, or holds units that do not parse.
+    for code in ["unsupported", "source_video_short", "source_video_damaged"] {
         file_verdict_is_settled_and_never_retried(code).await;
     }
 }
@@ -14660,15 +14722,15 @@ async fn authenticated_client_log_stays_bound_to_captured_credential_generation(
         .create_user("paul", &replacement_hash, true)
         .await
         .expect("replacement user");
-    assert_eq!(replacement.id, original.id, "numeric id must be reused");
+    assert_ne!(replacement.id, original.id, "a user id is never reused");
     let same_second_replacement_generation = plurx_core::domain::CredentialGeneration::derive(
-        replacement.id,
+        original.id,
         original.created_at,
         &replacement.password_hash,
     );
     assert_ne!(
         same_second_replacement_generation, original_generation,
-        "the generation must distinguish replacement credentials even at the same second"
+        "the generation must distinguish credentials even at the same id and second"
     );
     let replacement_generation = plurx_core::domain::CredentialGeneration::derive(
         replacement.id,
@@ -15135,9 +15197,7 @@ async fn sharing_connection_probe_reports_failure_preserves_consent_and_does_not
     ));
     // An own node that is not ready must fail closed rather than using an
     // ordinary network route, on every test host.
-    state
-        .sharing
-        .observe_own_node(crate::test_temp_path("sharing-probe-node.sock"));
+    state.sharing.set_route(crate::sharing_route::Saved::OWN);
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let invitation = Invitation {
@@ -15262,9 +15322,25 @@ async fn sharing_pinned_transport_recovers_committed_claim_and_rotation_after_re
         .expect("isolated source listener");
     let port = socket.local_addr().expect("fixture port").port();
     let acceptor = SharingTlsListener::new(socket, tls);
-    let (source_app, source) = test_app_with_state();
+    let source_path = temporary.path().join("source.sqlite");
+    let source_store = SqliteStore::open(&source_path).expect("source store");
+    let source = test_state_with_store(Arc::new(source_store), "test-node".into());
+    let source_app = router(source.clone());
     let source_admin = setup_admin(&source_app).await;
     let seeded = seed_content(&source).await;
+    // A grant can be active while the Source still refuses catalogue reads.
+    // Install the same identity and ordering checks as the catalogue fixture
+    // so the first refresh can discover the libraries to assign.
+    {
+        use plurx_core::store::sharing_catalogue_source::{
+            CANDIDATE_ITEM_IDENTITY_SCHEMA, CANDIDATE_SCHEMA,
+        };
+        let db = rusqlite::Connection::open(&source_path).expect("source catalogue");
+        db.execute_batch(CANDIDATE_ITEM_IDENTITY_SCHEMA)
+            .expect("source item identity");
+        db.execute_batch(CANDIDATE_SCHEMA)
+            .expect("source catalogue order");
+    }
     source
         .store
         .put_setting(plurx_core::store::keys::SHARING_ENABLED, "1")
@@ -15462,7 +15538,13 @@ async fn sharing_pinned_transport_recovers_committed_claim_and_rotation_after_re
         .assignments;
     assert_eq!(assigned.len(), 1, "whoever accepted watches the library");
     assert_eq!(assigned[0].library_id.as_str(), seeded.lib.to_string());
-    assert_eq!(assigned[0].user_ids.len(), 1);
+    let accepter = recipient
+        .store
+        .get_user_by_username("paul")
+        .await
+        .expect("read recipient administrator")
+        .expect("recipient administrator");
+    assert_eq!(assigned[0].user_ids, [accepter.id]);
     let active = load(recipient.clone()).await;
     assert!(
         recipient

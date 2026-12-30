@@ -4,6 +4,7 @@ use crate::async_runtime::AsyncOneshotSendExt;
 use crate::core::notify::Notify;
 use crate::core::raft_msg::ResultSender;
 use crate::core::sm::handle::Handle;
+use crate::core::sm::ApplyRange;
 use crate::core::sm::Command;
 use crate::core::sm::CommandPayload;
 use crate::core::sm::CommandResult;
@@ -13,38 +14,50 @@ use crate::core::ApplyResult;
 use crate::core::ApplyingEntry;
 use crate::display_ext::DisplayOptionExt;
 use crate::entry::RaftPayload;
+use crate::storage::RaftLogReader;
 use crate::storage::RaftStateMachine;
 use crate::type_config::alias::JoinHandleOf;
+use crate::AnyError;
 use crate::AsyncRuntime;
 use crate::RaftLogId;
 use crate::RaftSnapshotBuilder;
 use crate::RaftTypeConfig;
 use crate::Snapshot;
 use crate::StorageError;
+use crate::StorageIOError;
 
-pub(crate) struct Worker<C, SM>
+/// Plurx patch 2: the entries read from the log at once to be applied. The log reader may return
+/// fewer, to bound their size.
+const APPLY_CHUNK_ENTRIES: u64 = 64;
+
+pub(crate) struct Worker<C, SM, LR>
 where
     C: RaftTypeConfig,
     SM: RaftStateMachine<C>,
+    LR: RaftLogReader<C>,
 {
     state_machine: SM,
+
+    log_reader: LR,
 
     cmd_rx: mpsc::UnboundedReceiver<Command<C>>,
 
     resp_tx: mpsc::UnboundedSender<Notify<C>>,
 }
 
-impl<C, SM> Worker<C, SM>
+impl<C, SM, LR> Worker<C, SM, LR>
 where
     C: RaftTypeConfig,
     SM: RaftStateMachine<C>,
+    LR: RaftLogReader<C>,
 {
     /// Spawn a new state machine worker, return a controlling handle.
-    pub(crate) fn spawn(state_machine: SM, resp_tx: mpsc::UnboundedSender<Notify<C>>) -> Handle<C> {
+    pub(crate) fn spawn(state_machine: SM, log_reader: LR, resp_tx: mpsc::UnboundedSender<Notify<C>>) -> Handle<C> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
         let worker = Worker {
             state_machine,
+            log_reader,
             cmd_rx,
             resp_tx,
         };
@@ -117,14 +130,49 @@ where
                     let _ = tx.send(Ok(snapshot_data));
                     // No response to RaftCore
                 }
-                CommandPayload::Apply { entries } => {
-                    let resp = self.apply(entries).await?;
-                    let res = CommandResult::new(cmd.seq, Ok(Response::Apply(resp)));
-                    let _ = self.resp_tx.send(Notify::sm(res));
-                }
+                CommandPayload::Apply { range } => self.apply_range(range).await?,
             };
         }
     }
+
+    /// Plurx patch 2: read and apply a range of committed entries, one bounded chunk at a time.
+    async fn apply_range(&mut self, range: ApplyRange<C::NodeId>) -> Result<(), StorageError<C::NodeId>> {
+        let end = range.upto.index + 1;
+        let mut since = range.since;
+        while since < end {
+            // RaftCore is gone: the entries stay in the log and are applied by the next start.
+            if self.cmd_rx.is_closed() {
+                return Ok(());
+            }
+            let chunk_end = end.min(since + APPLY_CHUNK_ENTRIES);
+            let entries = self.log_reader.limited_get_log_entries(since, chunk_end).await?;
+
+            // An entry the log cannot return must stop this node, never be passed over.
+            let contiguous = entries.iter().zip(since..chunk_end).all(|(entry, i)| entry.get_log_id().index == i);
+            if entries.is_empty() || !contiguous || entries.len() as u64 > chunk_end - since {
+                let err = AnyError::error(format!(
+                    "committed entries [{}, {}) are not in the log: read {} from {:?} to {:?}",
+                    since,
+                    chunk_end,
+                    entries.len(),
+                    entries.first().map(|x| x.get_log_id().index),
+                    entries.last().map(|x| x.get_log_id().index),
+                ));
+                return Err(StorageIOError::read_logs(err).into());
+            }
+
+            let resp = self.apply(entries).await?;
+            since = resp.end;
+            let resp = if since == end {
+                Response::Apply(resp)
+            } else {
+                Response::ApplyPart(resp)
+            };
+            let _ = self.resp_tx.send(Notify::sm(CommandResult::new(range.seq, Ok(resp))));
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(level = "debug", skip_all)]
     async fn apply(&mut self, entries: Vec<C::Entry>) -> Result<ApplyResult<C>, StorageError<C::NodeId>> {
         // TODO: prepare response before apply,

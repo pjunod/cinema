@@ -1821,6 +1821,113 @@ async fn a_waiting_reader_preempts_promotion_and_the_hash_parks_its_prefix() {
     }
 }
 
+/// The hash outranks background jobs, so while it read a finished title a
+/// viewer's captions on the same disk were claimed and refused their bytes
+/// until the whole film was hashed. It must not go on, or start, beside them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promotion_leaves_the_disk_to_a_viewers_captions() {
+    use super::super::read_attestation::{promotion_resource, HashScope, Hashed, Work};
+    let mut f = registered_fixture().await;
+    let (held, _asset) = provisional(&mut f).await;
+    let state = f.state.clone();
+    let waiting = || async {
+        !state
+            .store
+            .files_viewers_wait_for(vec![f.file.id], crate::clock::clock_ms())
+            .await
+            .expect("demand")
+            .is_empty()
+    };
+    assert!(!waiting().await, "the preparation is done");
+
+    // A hash that takes far longer than this test, and nobody waiting.
+    let limits = state.transcode.read_attestation_limits().await;
+    let permit = state
+        .transcode
+        .admit_read_attestation(limits)
+        .expect("read admission");
+    let fence = open_source_playback_fence(&f.file, Some(held.object_version()))
+        .await
+        .expect("independent description");
+    let film_size = 64 << 30;
+    let film = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(f.root.path().join("long-film"))
+        .expect("sparse film");
+    film.set_len(film_size).expect("sparse length");
+    let identity = plurx_core::media_io::identity(&film).await.expect("film");
+    let hash = SourceHash::new(film, identity).expect("source hash");
+    let scope = HashScope {
+        store: Arc::clone(&state.store),
+        transcode: state.transcode.clone(),
+        node_id: state.node_id.clone(),
+        resource: promotion_resource(&state.node_id),
+        file_id: f.file.id,
+        source_size: f.revision.source_size,
+        source_mtime: f.revision.source_mtime,
+        limits,
+        cancel: CancellationToken::new(),
+        shutdown: state.shutdown.clone(),
+        yield_to: None,
+        yield_demand: None,
+    };
+    let lane = state.subtitle_models.translation.reads.hash_lane();
+    let running = tokio::spawn(super::super::read_attestation::custodied_hash(
+        scope,
+        Work { fence, hash },
+        lane,
+        permit,
+    ));
+    let until = tokio::time::Instant::now() + Duration::from_secs(20);
+    while state
+        .store
+        .source_io_holders(crate::clock::clock_ms())
+        .await
+        .expect("holders")
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < until,
+            "the hash took its lease"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!running.is_finished(), "nobody waits, so it reads on");
+
+    // A viewer's preparation is claimed: the hash stops with its prefix.
+    retarget(&mut f, &state).await;
+    match tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the hash leaves")
+        .expect("hash task")
+    {
+        Hashed::Paused(work) => {
+            assert!(work.hash.bytes > 0 && work.hash.bytes < film_size);
+        }
+        _ => panic!("the promotion hash must leave the disk to the viewer"),
+    }
+    // Nor does one start.
+    super::super::promotion::pass(&state.local_worker())
+        .await
+        .expect("promotion pass");
+    assert!(!super::super::promotion::running(
+        &state.subtitle_models.translation
+    ));
+
+    // Its wait is its own: a finished title on another disk may be hashed.
+    let translation = &state.subtitle_models.translation;
+    assert!(super::super::promotion::all_wait(translation));
+    assert!(!super::super::promotion::holds_others(translation));
+
+    // The captions are prepared: the hash runs to its end.
+    assert!(prepare(&mut f).await, "the viewer's preparation bound");
+    let sha256 = file_sha256(&f);
+    promoted_to(&f, &state, &sha256).await;
+}
+
 #[tokio::test]
 async fn promotion_parks_beyond_eight_sources_without_losing_the_long_prefix() {
     let f = registered_fixture().await;
@@ -1935,6 +2042,10 @@ impl super::super::TranslationOwners for NoOwners {
         plurxd_cluster::cluster::ClusterError,
     > {
         Ok(None)
+    }
+
+    async fn learner(&self, _: &str) -> Result<bool, plurxd_cluster::cluster::ClusterError> {
+        Ok(false)
     }
 }
 

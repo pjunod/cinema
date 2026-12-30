@@ -10,7 +10,12 @@ use std::time::Duration;
 use tokio::{task, time};
 use tracing::{debug, error, warn};
 
-pub fn spawn(state: Arc<AppState>, nodes: Vec<Node>, tls: bool, tls_no_verify: bool) {
+pub fn spawn(
+    state: Arc<AppState>,
+    nodes: Vec<Node>,
+    tls: bool,
+    tls_no_verify: bool,
+) -> [task::JoinHandle<()>; 2] {
     let handle = task::spawn(Box::pin(check_split_brain(
         state,
         nodes,
@@ -19,12 +24,14 @@ pub fn spawn(state: Arc<AppState>, nodes: Vec<Node>, tls: bool, tls_no_verify: b
     )));
 
     // TODO just a safety net until everything runs super smooth and stable
-    task::spawn(async move {
+    let worker = handle.abort_handle();
+    let watchdog = task::spawn(async move {
         loop {
             time::sleep(Duration::from_secs(600)).await;
-            assert!(!handle.is_finished())
+            assert!(!worker.is_finished())
         }
     });
+    [watchdog, handle]
 }
 
 async fn check_split_brain(state: Arc<AppState>, nodes: Vec<Node>, tls: bool, tls_no_verify: bool) {

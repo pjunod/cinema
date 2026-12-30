@@ -23,8 +23,9 @@
 //!   VOD start emits the demand here.
 use super::work::{
     coordination_request, forget_settled, publish_source, quarantine_defect, reconcile_demand,
-    reconcile_with_head, recover_demands, work_copy_observations, Attempt, Coordination,
-    CopyIndexCacheOwner, HeadDecision, PendingSources,
+    reconcile_with_head, recover_demands, retire_dropped, settle_failed_claim,
+    work_copy_observations, Attempt, Coordination, CopyIndexCacheOwner, CopyStep, FillCourse,
+    HeadDecision, PendingSources,
 };
 use super::*;
 use crate::playback_cache::{CacheCandidate, CacheOwner};
@@ -120,6 +121,7 @@ fn set_of(init: &Arc<Init>, rows: &[IndexRow], eof: bool) -> CopyObservationSet 
         origin,
         0,
         &promotion,
+        false,
     )
     .expect("an empty set of this source");
     let row_inspections = inspections(rows);
@@ -176,6 +178,7 @@ fn assert_seals_the_muxer_init_promoted_once(
         origin,
         0,
         &head,
+        false,
     )
     .expect("an empty set of this source");
 
@@ -476,6 +479,43 @@ fn observations_contradict_a_published_index_only_where_they_differ() {
     assert_eq!(adopted.source().requested_generation, hex64('9'));
     assert_eq!(adopted.observed_rows(), 2, "the rows stay");
     assert_eq!(adopted.contradiction(&published), None);
+}
+
+/// Rows of a copy that keeps changing parameter sets seal the refusal the
+/// index pass writes for such a film. A proof here would let another recipe
+/// delete those sets.
+#[test]
+fn a_set_that_keeps_changing_parameter_sets_never_seals_a_proof() {
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let source = source();
+    let attestation = physical::VerifiedFullSource::LegacyFull(
+        plurx_core::store::FragmentIndexSourceObservation {
+            node_id: source.origin_node_id.clone(),
+            file_id: source.file_id,
+            object_version: format!(
+                "{}{}",
+                crate::fragment_index_cluster::FULL_COPY_PREFIX,
+                source.object_version
+            ),
+            source_size: source.source_size,
+            source_mtime: source.source_mtime,
+            source_sha256: SOURCE_SHA256.into(),
+            observed_at_ms: NOW,
+        },
+    );
+    for retains in [false, true] {
+        let mut set = set_of(&init, &all, true);
+        set.retains_parameter_sets = retains;
+        let sealed = set.seal(&attestation).expect("a complete set seals");
+        let proof = sealed
+            .index
+            .promotion
+            .hevc_configuration
+            .expect("an HEVC configuration record");
+        assert_eq!(proof.refusal.is_some(), retains);
+        assert_eq!(proof.permits(&source.object_version), !retains);
+    }
 }
 
 /// The head decision of a set of observations, against a real store and the
@@ -1113,6 +1153,72 @@ async fn an_ended_generation_is_told_apart_from_a_busy_one() {
     assert_ne!(replacement.request_id, request.request_id);
 }
 
+/// A title no copy index can hold ends its request, so a later play does not
+/// read the file again. A refusal of the observations alone does not: that
+/// request is queued again, and retired as stranded when its demand is dropped.
+#[tokio::test]
+async fn a_title_no_copy_index_can_hold_is_not_queued_again() {
+    for (attempt, ended) in [
+        (Attempt::Unindexable("copy_target_exceeded"), true),
+        (Attempt::Discard("refused".into()), false),
+    ] {
+        let fixture = store_fixture().await;
+        let source = source();
+        let Coordination::Queued(request) =
+            coordination_request(&fixture.context, &source, uuid::Uuid::new_v4().to_string())
+                .await
+                .expect("coordination")
+        else {
+            panic!("a fresh generation is queued");
+        };
+        let now = crate::clock::clock_ms();
+        let claim = fixture
+            .context
+            .store
+            .claim_analysis_coordination(
+                &request.request_id,
+                source.clone(),
+                NODE,
+                request.fence,
+                now,
+                now + 600_000,
+            )
+            .await
+            .expect("claim")
+            .expect("metadata claim");
+        let claimed = fixture
+            .context
+            .store
+            .analysis_request(&claim.request_id)
+            .await
+            .expect("read")
+            .expect("claimed request");
+        settle_failed_claim(&fixture.context, &claimed, CopyStep::FillGaps, &attempt).await;
+
+        let settled = fixture
+            .context
+            .store
+            .analysis_request(&claim.request_id)
+            .await
+            .expect("read")
+            .expect("settled request");
+        assert_eq!(
+            (settled.state.as_str(), settled.last_error_code.as_str()),
+            if ended {
+                ("failed", "copy_target_exceeded")
+            } else {
+                ("queued", "copy_observation_refused")
+            }
+        );
+        retire_dropped(&fixture.context, vec![claim.request_id.clone()]).await;
+        let again =
+            coordination_request(&fixture.context, &source, uuid::Uuid::new_v4().to_string())
+                .await
+                .expect("coordination");
+        assert_eq!(matches!(again, Coordination::Ended), ended, "{again:?}");
+    }
+}
+
 /// A sealed-init mismatch bans its blob, so the engine that built the
 /// variant does not rebuild it: it would seal the same bytes. Another
 /// engine seals other bytes and adopts the repair generation.
@@ -1599,4 +1705,30 @@ fn a_charged_copy_step_backs_off_and_a_busy_one_does_not() {
         // back before that whatever interval is configured.
         assert_eq!(retry_delay_ms(request, attempts, MAX, MAX, false), 20_000);
     }
+}
+
+/// A fill that gave way has to seek to go on. A film that was read in one go
+/// before must not lose its index because its container cannot be entered
+/// there: it is read from the start, once, and that read is not interrupted.
+#[test]
+fn a_fill_that_cannot_go_on_where_it_gave_way_reads_from_the_start_once() {
+    let whole = plurx_core::segplan::ranges::RangeGap {
+        start: None,
+        end: None,
+    };
+    let tail = plurx_core::segplan::ranges::RangeGap {
+        start: Some(9_000),
+        end: None,
+    };
+    // No fill of ours gave way: the seek is a viewer's gap, as before.
+    let mut course = FillCourse::default();
+    assert!(!course.restarts());
+
+    let mut course = FillCourse::default();
+    course.gave_way();
+    assert_eq!(course.gap(Some(tail)), Some(tail), "a seek is tried first");
+    assert!(course.restarts());
+    assert_eq!(course.gap(Some(tail)), Some(whole));
+    assert_eq!(course.gap(None), None, "a complete set needs no read");
+    assert!(!course.restarts(), "only once");
 }

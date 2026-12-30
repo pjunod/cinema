@@ -7,9 +7,7 @@ doc is the **end-to-end map**: every path a file can take from "press Play" to
 pixels, the choice made at each fork, and *why*. If a delivery path isn't drawn
 here, the player doesn't use it.
 
-The whole thing is built around one belief, stated in ARCHITECTURE and worth
-repeating because every fork below inherits it: **the server's best move is to
-send the file untouched.** Transcoding is the last resort, not the default —
+As ARCHITECTURE explains, **the server's best move is to send the file untouched.** Transcoding is the last resort, not the default —
 and the player says so out loud in `/decision`.
 
 ## What Cinema does today, in short
@@ -45,8 +43,9 @@ and the player says so out loud in `/decision`.
 Copied HEVC normally requires a complete original-header proof showing one
 unchanged VPS/SPS/PPS configuration, bound to the source held by VOD. Removing
 changed headers can alter decoded colors even though the video is copied.
-Unverified or changing configurations return typed errors instead of falling
-back to rolling copy. Progressive and rolling HEVC copy are unverified routes.
+An unverified or changing configuration is a typed refusal of the indexed copy;
+the start then falls back to the rolling copy unless it is index-only or live
+recovery is off. Progressive and rolling HEVC copy are unverified routes.
 
 Settings → Developer → **Enable HEVC copy** provides an unrestricted
 **Enable unverified HEVC copy** override. Readiness is advisory and never
@@ -981,13 +980,13 @@ Three details, each load-bearing:
   segments at exactly the rate they are consumed means the player's runway is
   whatever it fetched before playback began and never grows, so every hiccup
   after that is a stall. Worse on an Apple TV, which wants ~3 segments before
-  it starts at all. Now the session delivers a configurable head start
-  flat-out (`-readrate_initial_burst`, default 90 s, when the ffmpeg build honours
-  it — some builds declare the option but ignore it at runtime, detected by a
-  behavioural probe in `ffmpeg.rs`) and then settles to a small multiple of
-  real time (`-readrate`, default 2×), while the disk is bounded by the
-  ahead-window suspend below instead of by starving the viewer. An ffmpeg older
-  than 5.1 has neither flag and falls back to `-re`.
+  it starts at all. The session now runs flat-out for a configurable
+  head start (`-readrate_initial_burst`, default 90 s), then settles to
+  `-readrate` (default 2×). A probe in `ffmpeg.rs` checks that the build
+  honours the burst flag. Some builds accept it but ignore it. The ahead-window
+  suspend below bounds disk use. FFmpeg before 5.1 lacks both flags and
+  falls back to `-re`.
+  Source reads get the same burst ([why](streaming/STREAMING-PATH-MAP.md)).
 - **The ahead-window suspend.** Once a session is more than
   `playback.hls_ahead_max_secs` (default 180 s) of content ahead of the last
   segment the client fetched, the request-side flow controller SIGSTOPs its

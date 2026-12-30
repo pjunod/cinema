@@ -2,6 +2,7 @@ package tv.plurx.app
 
 import tv.plurx.app.ui.EncoreDiagnostics
 import tv.plurx.app.ui.navigatePrimary
+import tv.plurx.app.ui.returnToSeriesFrom
 import tv.plurx.app.ui.openView
 import tv.plurx.app.ui.encoreIcon
 import tv.plurx.app.ui.isTabRoot
@@ -265,9 +266,15 @@ internal fun MainNav(
         else meridianDestinations(features, television)
     // The back stack decides what a tab press does; selectedPrimary only
     // mirrors it for the tab bar's highlight.
+    val container = if (encore) tv.plurx.app.ui.encoreContainer() else formFactor
+    val encoreRail = encore && container == FormFactor.Expanded
     fun selectPrimary(destination: MeridianDestination) {
-        nav.navigatePrimary(destination.route, destinations.map { it.route }, within = "live-tv".takeIf { encore })
+        nav.navigatePrimary(destination.route, destinations.map { it.route }, within = "live-tv".takeIf { encore && !encoreRail })
         selectedPrimary = destination.id
+    }
+    // A shared library's card. One whose server has not answered has no library to open yet; it offers another try.
+    fun openSharedLibrary(shelf: tv.plurx.app.ui.SharedShelf) {
+        shelf.row?.let { nav.navigate(tv.plurx.app.ui.sharedLibraryRoute(it)) }
     }
     fun selectSource(ids: String, name: String) {
         // Already on this library's page, or on something opened from it. A
@@ -339,15 +346,17 @@ internal fun MainNav(
             previousProfile = profileIdentity
         }
     }
-    LaunchedEffect(currentEntry?.id, route, destinations) {
+    LaunchedEffect(currentEntry?.id, route, destinations, encoreRail) {
         val primary = tv.plurx.app.ui.primaryOf(route, destinations.map { it.route })
-        val tab = if (encore) tv.plurx.app.ui.encoreTabOf(route, destinations, nav.isOver("live-tv")) else destinations.firstOrNull { it.route == primary }
+        val tab = if (encore) tv.plurx.app.ui.encoreTabOf(route, destinations, !encoreRail && nav.isOver("live-tv")) else destinations.firstOrNull { it.route == primary }
         tab?.let { selectedPrimary = it.id }
     }
     // Live TV's switcher asks for one of its views from the Channels page.
     var requestedLiveView by remember { mutableStateOf<tv.plurx.app.ui.LiveTvView?>(null) }
-    val liveTvSwitcher = if (encore) tv.plurx.app.ui.LiveTvSwitcher(tv.plurx.app.ui.liveTvViews(features)) { view ->
+    var requestedDvrChip by remember { mutableStateOf<tv.plurx.app.livetv.DvrChip?>(null) }
+    val liveTvSwitcher = if (encore) tv.plurx.app.ui.LiveTvSwitcher(tv.plurx.app.ui.liveTvViews(features, encoreRail), features.recordings) { view ->
         when {
+            encoreRail && view == tv.plurx.app.ui.LiveTvView.Recordings -> nav.navigatePrimary("recordings", destinations.map { it.route })
             view == tv.plurx.app.ui.LiveTvView.Channels -> nav.openView("library-channels")
             view == tv.plurx.app.ui.LiveTvView.Recordings && !features.live_tv -> nav.openView("recordings")
             else -> { requestedLiveView = view; nav.navigatePrimary("live-tv", destinations.map { it.route }) }
@@ -398,7 +407,6 @@ internal fun MainNav(
     Box(Modifier.fillMaxSize().onGloballyPositioned { remoteNavigation.viewport = it.boundsInWindow() }) {
     CompositionLocalProvider(LocalRemoteClient provides remote, LocalRemoteNavigation provides remoteNavigation, LocalRemoteScope provides entryScope, tv.plurx.app.ui.LocalImmersiveChrome provides immersive) {
     val chromeVisible = tv.plurx.app.ui.shellChromeVisible(primaryShell, immersive.active, route, remoteNavigation.route)
-    val container = if (encore) tv.plurx.app.ui.encoreContainer() else formFactor
     val marqueeInsets = if (marquee && chromeVisible) marqueeContentInsets(container) else MarqueeInsets()
     val shellStart = if (marquee) marqueeInsets.start else if (chromeVisible && formFactor != FormFactor.Compact) (if (formFactor == FormFactor.Television) 88.dp else 208.dp) else 0.dp
     CompositionLocalProvider(
@@ -427,12 +435,16 @@ internal fun MainNav(
         navigation(startDestination = "home", route = "viewer") {
         composable("libraries") { entry ->
             ViewerPage(nav, entry, behindBar = true) {
+            // Encore lists other servers' libraries among its own.
+            LaunchedEffect(encore, features.shared_libraries) { if (encore) vm.loadSharedShelves() }
             MeridianLibraries(
                 home.libraries, sourceNotice, { selectSource(it.id.toString(), it.name) },
                 items = home.libraryItems, totals = home.libraryTotals, loading = home.loading, error = home.error,
                 lastOpened = tv.plurx.app.ui.lastOpenedIds(selectedSource),
                 onOpenItem = { id -> nav.navigate("detail/$id") },
-                onSharedLibraries = if (encore && features.shared_libraries) ({ nav.navigate("shared-libraries") }) else null,
+                shared = if (encore) home.sharedShelves.values.flatten() else emptyList(),
+                onShared = ::openSharedLibrary,
+                onRetryShared = vm::loadSharedShelves,
             )
             }
         }
@@ -455,6 +467,12 @@ internal fun MainNav(
         composable("home") { entry ->
             // Plays the featured title from where it was left, or from its start.
             fun playFeatured(id: Long, startOver: Boolean) {
+                // Another server's title is started by its own page.
+                if (tv.plurx.app.data.SharedItems.isShared(id)) {
+                    vm.startSharedOnArrival(id, startOver)
+                    nav.navigate("detail/$id")
+                    return
+                }
                 val owner = entry.id
                 val authorization = Session.playbackAuthorization()
                 dvrScope.launch {
@@ -594,15 +612,34 @@ internal fun MainNav(
             )
             }
         }
+        composable(tv.plurx.app.ui.SHARED_LIBRARY_ROUTE) { entry ->
+            ViewerPage(nav, entry, behindBar = encore) {
+            if (encore) tv.plurx.app.ui.SharedLibraryScreen(
+                vm = vm,
+                library = remember(entry) { tv.plurx.app.ui.sharedLibraryOf(entry.arguments!!) },
+                onOpenItem = { id -> nav.navigate("detail/$id") },
+                onBack = { back(entry) },
+            ) else SharedLibrariesScreen(onBack = { back(entry) })
+            }
+        }
         composable("shared-libraries") { entry ->
-            ViewerPage(nav, entry) {
+            // Encore's shared libraries are on its Libraries page. This one can be left on the stack by a
+            // change of layout, or be restored with it.
+            if (encore) LaunchedEffect(entry) {
+                nav.navigate("libraries") { popUpTo("shared-libraries") { inclusive = true }; launchSingleTop = true }
+            } else ViewerPage(nav, entry) {
             SharedLibrariesScreen(onBack = { back(entry) })
             }
         }
         composable("sharing-settings") { entry ->
             ViewerPage(nav, entry) {
             SharedSharingSettingsScreen(onBack = { back(entry) },
-                onLibraries = { nav.navigate("shared-libraries") })
+                onLibraries = {
+                    // Encore's shared libraries are on its Libraries page.
+                    val libraries = destinations.firstOrNull { it.id == "libraries" }
+                    // A television with one library of each kind has no tab for the page.
+                    if (encore && libraries != null) selectPrimary(libraries) else nav.navigate(if (encore) "libraries" else "shared-libraries")
+                })
             }
         }
         composable("settings") { entry ->
@@ -636,6 +673,12 @@ internal fun MainNav(
                 dvrController = dvr,
                 initialChannelId = entry.arguments?.getString("channel"),
                 requestedView = requestedLiveView,
+                openRailRecordings = if (encoreRail && features.recordings) ({ chip ->
+                    if (nav.currentBackStackEntry?.id == entry.id) {
+                        requestedDvrChip = chip
+                        nav.navigatePrimary("recordings", destinations.map { it.route })
+                    }
+                }) else null,
                 onRequestedViewShown = { requestedLiveView = null },
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenRecording = { id -> nav.navigate("recording/${Uri.encode(id)}") },
@@ -648,6 +691,8 @@ internal fun MainNav(
             ViewerPage(nav, entry, behindBar = true) {
             DvrRecordingsScreen(
                 controller = dvr,
+                requestedChip = requestedDvrChip,
+                onChipShown = { requestedDvrChip = null },
                 onOpenItem = { id -> nav.navigate("detail/$id") },
                 onOpenRecording = { id -> nav.navigate("recording/${Uri.encode(id)}") },
                 onOpenActivity = { nav.navigate("recording-activity") },
@@ -685,7 +730,8 @@ internal fun MainNav(
                 navArgument("seedTitle") { type = NavType.StringType; nullable = true },
             ),
         ) { entry ->
-            ViewerPage(nav, entry) {
+            // Encore's phone page runs behind the floating bar, as Live TV does.
+            ViewerPage(nav, entry, behindBar = encore && !television) {
             LibraryChannelsScreen(
                 vm = vm,
                 seedItemId = entry.arguments?.getLong("seedId")?.takeIf { it > 0 },
@@ -695,6 +741,7 @@ internal fun MainNav(
                     nav.navigate("player/$itemId/$fileId/0?returnChannel=${Uri.encode(channelId)}")
                 },
                 onBack = { back(entry) },
+                onOpenItem = { id -> nav.navigate("detail/$id") },
             )
             }
         }
@@ -789,6 +836,7 @@ internal fun MainNav(
                     )
                     nav.popBackStack("library-channels", inclusive = false)
                 },
+                onUpNextSeries = { id -> nav.returnToSeriesFrom(entry, id) },
                 onPlayNext = { target ->
                     nav.playNextFrom(entry, target.itemId, "player/${target.itemId}/${target.fileId}/${target.startMs}")
                 },

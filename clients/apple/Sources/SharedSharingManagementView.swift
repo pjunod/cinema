@@ -202,7 +202,7 @@ struct SharedSharingManagementView: View {
         if invitationId != nil, !enteredInvitation.isEmpty {
             let packed = secrets.snapshot()?.packedQR.flatMap { SharedSharingInvitationQR.image(for: $0) }
             if let image = showingOlderQR ? SharedSharingInvitationQR.image(for: enteredInvitation) : packed ?? SharedSharingInvitationQR.image(for: enteredInvitation) {
-                Image(uiImage: image).interpolation(packed != nil && !showingOlderQR ? .high : .none).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 320)
+                Image(uiImage: image).interpolation(.high).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 320)
                     .frame(maxWidth: .infinity)
                     .accessibilityLabel("Sharing invitation QR code")
                 Text("Send this code to the other server's owner. They still need your approval before anything is shared.").font(.caption).foregroundStyle(Palette.muted)

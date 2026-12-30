@@ -1,0 +1,8 @@
+# Left from Watch jumped to the channel beside the button.
+[[fixes]]
+id = "apple.channels-return-focus"
+commits = ["cf38b3b5b0d853c50e06f18689ec5cc694e2ce19"]
+source = "clients/apple/Sources/EncoreChannels.swift"
+source_anchor = "case .action, .retry, .openTitle: break"
+test = "clients/apple/UITests/TVEncoreLiveNavigationTests.swift"
+test_anchor = "press(.left, reaches: row(\"northfield\"), \"Encore Left returns to the same channel\", in: app)"

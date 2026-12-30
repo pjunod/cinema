@@ -595,6 +595,7 @@ impl SourceNativeTracks {
                 &index_data,
                 &[usize::from(index)],
                 span,
+                false,
                 deadline,
                 cancel,
             )

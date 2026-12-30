@@ -16,9 +16,21 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-11-19 · Dolby Vision F+ curve fit (FEL RPU re-fit):** Owner Claude (claude-opus-5-5, from Codex 2026-11-18). Milestones 1–6 landed as #1565 (`8630ee431`) through `scripts/land` with the train off; all 50 Regression-Test lines carried. The nearest-Q12 production RPU passes all 48 native points and controls, and the full lane passed on `f8a7f5ab3`. The landed main merge ran preflight only (`Landed-Untested`, by Paul's order), so the combined tree has no lane run. Not deployed; physical playback and milestone 7 re-encode trials remain. [Ledger](../streaming/FEL-RPU-REFIT-BUILD.md).
 
+## 2026-11-15 · Source leases steps 2–4
+
+- **2026-11-15 · Source leases steps 2–4:** Codex (GPT-6, effort `E-5997836403`) is qualifying [PR #1728](http://forge.lan:3000/noirr/plurx/pulls/1728). SQLite expands and contracts leases at v140/v141 after the published v139 title-scanner migration. The port preserves viewer preparation and previous-reader protection. The requested promotion lane qualifies the final revision before landing. [Plan](../server/SOURCE-LEASE-RELEASE-PLAN.md) · [as built](../server/SOURCE-LEASE-AS-BUILT.md)
+
+## 2026-11-13 · CM4 trim fidelity
+
+- **2026-11-13 · CM4 trim fidelity:** Owner Codex. Implementation and bounded reference qualification complete; delivery PR #1591. Six-vector knots used a fixed BT.2020 palette and L8 MS was ignored. Real-frame and independent synthetic CPU comparisons remove all observed pixels above0.05dE; every worsening coordinate is retained. [Root cause, evidence and remaining work](../streaming/CM4-TRIM-FIDELITY.md).
+
 ## 2026-11-09 · HDR enhancement source budget
 
 - **2026-11-09 · HDR enhancement source budget:** [scope and validation](../streaming/HDR-ENHANCEMENT-SOURCE-BUDGET.md). Owner Codex. Independent current-main port preserves measured Original video budgets and exact backend-bound FEL recipes while retaining current source custody and post-first-frame upgrades. Fresh compiler checks and all 39 focused Rust regressions pass; PR #1477 merged after the applicable current-head fast lane passed. Picture fidelity and deployment remain open.
+
+## 2026-11-07 · Playback start: one engine, index by first play, one clock
+
+Owner Claude (claude-fable-5-1, session 01BCWLA2SJPLAmibeaz9L5xb). [End-to-end review](../reviews/CINEMA-END-TO-END-REVIEW-2026-11-07.md) merged as #1400; [plan and lane status](../streaming/PLAYBACK-START-PLAN.md). On the fleet most starts fall to the rolling engine for `vod_index_pending` (18 of 29 since the last deploy) because the fragment-index queue is starved (13.6k published, 7.7k failed, 3.9k retry-wait, 16 claims in 2.7 days) and engine-keyed; the 16 s first-publication gate is the slow start. Paul ruled 2026-11-07: one copy engine with the first play building the index; source-keyed index; processed DV as an upgrade after the first frame; learners and idle voters index. Plan revision 3 (Fable adversarial review and Astra independent review applied) is the first revision build agents may claim; Phase 1 order H2 → C2 → C3 → C1 → D2 → G1 → R1/H1 → D1 on `effort/playback-start`; the processed-DV switch mechanism is the M6 prepared replacement (Paul, 2026-11-07). Phase 1 build contract: [PLAYBACK-START-BUILD.md](../streaming/PLAYBACK-START-BUILD.md). Nothing deployed.
 
 ## 2026-11-03 · Processed VOD successor root reuse
 

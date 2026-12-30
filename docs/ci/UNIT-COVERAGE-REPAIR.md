@@ -209,7 +209,17 @@ network namespace are required. The command preserves source archives, full
 logs, exact Cargo artifact manifests and coverage receipts outside compiler
 cache directories; cleanup targets only its labelled container and network.
 
-The fixed corpus preflights sharing admission and Store-result auditing, then
+One job cannot run this corpus inside the three hours the runners allow a job:
+run 22930's was killed there. The qualification therefore runs it as the six
+`--part` jobs in `validation/coverage_report.py`'s `PART_CORPUS`. Five split the
+default suite exactly like the uninstrumented official partitions; `store` also
+runs the sharing tests and `daemon-2` the VOD restart check. `augmented` runs the
+replicated feature graph and always the full core suite, because the affected
+subset is sound only beside a default pass in the same job. The report refuses
+unless all six receipts name one commit and the default parts together
+ran every compiled target and daemon case exactly once.
+
+The standalone fixed corpus preflights sharing admission and Store-result auditing, then
 runs the existing ignored sharing tests before the long full default workspace
 suite and replicated feature graph. Both complete artifact
 manifests remain in the report denominator. The augmented core replay uses the
@@ -221,8 +231,8 @@ No corpus phase stops early based on the measured percentage.
 
 A qualification leaves `sharing_daemon_restart` out of the sharing phase,
 because sharing changes its egress inside a container. The campaign receipt
-names it under `left_to_native_workflow`, and the merged coverage receipt
-records the VM run that passed it under `native_restart`. The standalone
+names it under `left_to_native_workflow`. The test adds no coverage data, so
+since 2026-12-29 the report does not wait for its VM run. The standalone
 command still runs the test in the container.
 
 The core execution boundary was re-reviewed for `4805cb6cf` against the prior

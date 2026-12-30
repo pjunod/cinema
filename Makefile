@@ -293,6 +293,34 @@ hiqlite-baseline: # Measure the manual M0 one-voter cost gate on a quiet host
 .PHONY: cluster-wal-check
 cluster-wal-check: override CARGO := scripts/require-test-count $(CARGO_RAW)
 cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_full_disk_holds_the_entry_until_it_applies \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_failure_every_node_shares_is_answered_and_passed \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_batch_whose_first_statement_fails_is_held \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_node_holding_an_entry_still_stops \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_cancelled_startup_releases_the_entry_it_holds \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_stop_that_cannot_record_the_index_forces_a_rebuild \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::held_entry_contracts::a_half_applied_batch_stops_the_node_and_forces_a_rebuild \
+	  --lib -- --exact
 	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  store::state_machine::sqlite::state_machine::apply_diagnostics::tests:: --lib
@@ -360,6 +388,19 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	  --lib -- --exact
 	PLURX_EXPECT_TEST_COUNT=14 $(CARGO) test --locked --manifest-path vendor/openraft/Cargo.toml \
 	  --features serde engine::tests::pre_vote_test:: --lib
+	PLURX_EXPECT_TEST_COUNT=6 $(CARGO) test --locked --manifest-path vendor/openraft/Cargo.toml \
+	  --features serde,storage-v2 core::sm:: --lib
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  proposal_gate::tests::a_closed_gate_admits_nothing_behind_a_proposal_that_never_ends \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  held_entry::tests::entries_refused_one_after_another_are_one_hold \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite-wal/Cargo.toml \
+	  reader::tests::a_byte_limit_ends_the_read_and_the_next_one_continues_behind_it \
+	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::real_tls_tail_backpressure_completes_for_every_payload_direction \
@@ -463,6 +504,18 @@ cluster-wal-check: # Run exact Hiqlite and WAL recovery regressions
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  client::stream::tests::stopping_the_manager_settles_and_joins_its_retired_streams \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::answers_owed_by_a_refusing_proxy_survive_the_proxy_handoff \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::a_refusing_proxy_that_answers_after_its_own_recovery_is_heard \
+	  --lib -- --exact
+	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  client::stream::tests::a_refusing_proxy_that_never_answers_fails_its_requests_at_the_bound \
 	  --lib -- --exact
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
@@ -1793,6 +1846,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/hdr10plus-delivered.test.js
 	# Playback info's page model: applies_to, no placeholder rows, folds, Data availability, sent_stream binding.
 	@node --test tests/web/playback-info-panel.test.js
+	@node --test tests/web/object-audio-badges.test.js
 	# When Playback info says that frames keep dropping: the rule, the sampler and the drawing.
 	@node --test tests/web/frame-drop-finding.test.js
 	@node --test tests/web/hdr-display-peak.test.js
@@ -1806,6 +1860,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# An idle-expired sign-in lands on the login page saying why.
 	@node tests/web/session-expiry.test.js
 	@node tests/web/device-sign-in.test.js
+	@node --test tests/web/qr-code.test.js
 	# The Transcoding backend buttons send objects, not pre-serialized strings.
 	@node --test tests/web/transcoder-backend-requests.test.js tests/web/system-settings.test.js
 	@node tests/web/read-after.test.js
@@ -1970,11 +2025,14 @@ docker-startup-budget-check: # Prove the resolved Compose startup budget before 
 # services resolve through PLURX_IMAGE): that ID is proved and started with
 # --no-build instead of compiling. It prints `share <sha>` when this host
 # should build and then `shared-image push --expect <sha>` the result for the
-# next host. It prints nothing (plain source build, nothing pushed) when the
-# setting is absent, the checkout is dirty, or an overlay pins its own image
-# (the Pi runtime). `shared-image turn` first makes hosts started together go
-# one after another, so the later ones find that image, and `settle` holds a
-# cluster member's turn until it is healthy. No step can fail the deploy.
+# next host, before the replacement, which the cluster may refuse. It prints
+# nothing (plain source build, nothing pushed) when the setting is absent, the
+# checkout is dirty, or an overlay pins its own image (the Pi runtime).
+# `shared-image turn` first makes hosts started together go one after another,
+# so the later ones find that image, and `settle` holds a cluster member's turn
+# until it is healthy. `turn` gets the build's variables because the preferred
+# builder compiles in there while its claim settles; the build below then finds
+# every layer cached. No step can fail the deploy.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
@@ -1984,7 +2042,7 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	  && export COMPOSE_FILE="$$compose_files" COMPOSE_PATH_SEPARATOR=: \
 	  && variant="$$(python3 ../scripts/plurxd-variant --compose)" \
 	  && export PLURXD_VARIANT="$$variant" \
-	  && python3 ../scripts/shared-image turn --pid "$$$$" \
+	  && PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_HEALTH_START_PERIOD="$$period" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" python3 ../scripts/shared-image turn --pid "$$$$" \
 	  && shared="$$(python3 ../scripts/shared-image pull)" \
 	  && case "$$shared" in "use "*) export PLURX_IMAGE="$${shared#use }" ;; esac \
 	  && PLURX_HEALTH_START_PERIOD="$$period" python3 ../scripts/validate-docker-startup-budget \
@@ -1993,8 +2051,8 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	       PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" python3 ../scripts/replace-server --no-build --pull never ;; \
 	     *) \
 	       PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_HEALTH_START_PERIOD="$$period" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" docker compose build \
-	         && PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" python3 ../scripts/replace-server --no-build \
-	         && case "$$shared" in "share "*) python3 ../scripts/shared-image push --expect "$${shared#share }" ;; esac ;; \
+	         && case "$$shared" in "share "*) python3 ../scripts/shared-image push --expect "$${shared#share }" || true ;; esac \
+	         && PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" python3 ../scripts/replace-server --no-build ;; \
 	     esac \
 	  && python3 ../scripts/shared-image settle
 	@echo "up: $(VERSION) ($(BUILD_REF))"

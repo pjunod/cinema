@@ -274,6 +274,11 @@ test("a file verdict is shown as settled, in plain tone, and offers no Retry", (
   assert.match(h.run(`activityJobProgressHtml(${j(short)})`), /Selected video ended early/);
   assert.doesNotMatch(h.run(`activityJobProgressHtml(${j(short)})`), /class="d bad"/);
   assert.doesNotMatch(h.run(`activityJobActions(${j(short)}, true)`), />Retry</);
+  // And a video whose content does not parse: only another file helps.
+  const damaged = {...verdict, id: "v4", error_code: "source_video_damaged"};
+  assert.match(h.run(`activityJobState(${j(damaged)})`), /Settled/);
+  assert.match(h.run(`activityJobProgressHtml(${j(damaged)})`), /video is damaged/);
+  assert.doesNotMatch(h.run(`activityJobActions(${j(damaged)}, true)`), />Retry</);
   assert.match(h.run(`activityJobState(${j(failure)})`), /Failed/);
   assert.match(h.run(`activityJobProgressHtml(${j(failure)})`), /class="d bad"/);
   assert.match(h.run(`activityJobActions(${j(failure)}, false)`), />Retry</);
@@ -634,4 +639,63 @@ test("a queued output its node has no room for says so, by the node's name", () 
   const wait = (job) => h.run(`activityJobWaitText(${j(job)})`);
   assert.equal(wait({waiting_on: `output_capacity:${NODE_B}`, target_node_id: NODE_B}), "Waiting for playback cache space on birch");
   assert.equal(wait({target_node_id: NODE_B}), "Waiting for birch");
+});
+
+test("Needs attention starts folded, keeps counts and acknowledges only the seen occurrence", () => {
+  const h = load({}, {me: {id: "operator", is_admin: true}, overview: overview({overdue_manual: 2})});
+  const now = () => h.run("activityNowHtml()");
+  h.run("var saved = new Map(); var localStorage = {getItem:k=>saved.get(k), setItem:(k,v)=>saved.set(k,v)}");
+  assert.match(now(), /1 warning/);
+  assert.match(now(), /aria-expanded="false"[^>]*>Show details/);
+  assert.doesNotMatch(now(), /manual library jobs waiting/);
+  h.run("activityToggle('lane:attn')");
+  assert.match(now(), /2 manual library jobs waiting/);
+  h.run("activityAcknowledge('attn:manual')");
+  assert.doesNotMatch(now(), /manual library jobs waiting|Show details/);
+  assert.doesNotMatch(now(), /lane:attn/);
+  assert.match(h.run("activityStripHtml(ACTIVITY_DATA.detail)"), /Restore acknowledged.*1 acknowledged/);
+  h.run("activitySeenOwner = ''");
+  assert.doesNotMatch(now(), /lane:attn/, "the saved state survives a reload");
+  h.run("ME.id='another'");
+  assert.match(now(), /1 warning/);
+  h.run("ME.id='operator'; ACTIVITY_DATA.overview.overdue_manual=3");
+  assert.match(now(), /1 warning/, "a changed count needs review");
+  h.run("activityAcknowledge(); activityAcknowledge(null)");
+  assert.match(now(), /3 manual library jobs waiting/);
+  h.run("activityAcknowledge(); ACTIVITY_DATA.overview.overdue_manual=0");
+  assert.doesNotMatch(now(), /lane:attn/);
+  h.run("ACTIVITY_DATA.overview.overdue_manual=3");
+  assert.match(now(), /1 warning/, "an issue that returns is new");
+  assert.equal(h.calls.length, 0);
+});
+
+test("acknowledging one cause leaves the others and a newer failure visible", () => {
+  const cause = {group: "analysis", kind: "x", code: "source_unavailable", count: 2,
+    retry_count: 0, request_only: 0, nodes: [], retryable: false, last_ms: 20};
+  const h = load({}, {overview: overview({causes: [cause], overdue_manual: 2})});
+  const now = () => h.run("activityNowHtml()");
+  assert.match(now(), /1 error · 1 warning/);
+  h.run("activityToggle('lane:attn'); activityAcknowledge('attn:cause:analysis:source_unavailable')");
+  assert.match(now(), /1 warning · 1 acknowledged/);
+  assert.doesNotMatch(now(), /data-alert="attn:cause:/);
+  h.run("ACTIVITY_DATA.overview.causes[0].last_ms++");
+  assert.match(now(), /data-alert="attn:cause:analysis:source_unavailable"/);
+  assert.match(now(), /Show them/);
+});
+
+test("the clock alone cannot bring back an acknowledged queue outage", () => {
+  const h = load({analysis: {available: true, health: {verdict: "dead", claimable: 5, last_ready_at_ms: 100000}}});
+  h.run("var ageLabel = '1 hour ago'; fmtAgo = () => ageLabel; activityNowHtml(); activityAcknowledge(); ageLabel = '2 hours ago'");
+  assert.doesNotMatch(h.run("activityNowHtml()"), /lane:attn/);
+  h.run("ACTIVITY_DATA.detail.analysis.health.last_ready_at_ms++");
+  assert.match(h.run("activityNowHtml()"), /lane:attn/);
+});
+
+test("restoring in another tab is picked up on the next poll", () => {
+  const h = load({}, {me: {id: "admin", is_admin: true}, overview: overview({overdue_manual: 1})});
+  h.run("var memo = new Map(); var localStorage = {getItem:k=>memo.get(k), setItem:(k,v)=>memo.set(k,v)}");
+  h.run("activityNowHtml(); activityAcknowledge()");
+  assert.doesNotMatch(h.run("activityNowHtml()"), /lane:attn/);
+  h.run("memo.clear()");
+  assert.match(h.run("activityNowHtml()"), /1 warning/);
 });

@@ -2698,9 +2698,14 @@ async function main() {
     "a commit may not ride the exchange that ends the session");
   assert.equal(control.validAcknowledgement(ack("failed"), "active"), true);
   assert.equal(control.validAcknowledgement(ack("aborted"), "end"), true,
-    "an abort may ride the end — only `committed` may not");
+    "an abort may ride the end — `committed` and `switched` may not");
+  const switched=ack("switched",{first_frame_unix_ms:1_757_000_000_000});
+  assert.equal(control.validAcknowledgement(switched,"active"),true);
+  assert.equal(control.validAcknowledgement(switched,"end"),false);
+  assert.equal(control.validAcknowledgement(ack("switched"),"active"),false,
+    "switched without the frame it reports is a 400");
   assert.equal(control.validAcknowledgement(ack("prepared"), "active"), false,
-    "there is no sixth state");
+    "there is no seventh state");
   assert.equal(control.validAcknowledgement(
     Object.assign(ack("failed"), { action_id: "nope" }), "active"), false);
 
@@ -2943,6 +2948,7 @@ async function main() {
         shippedSource("preparedSettlementDone"), shippedSource("markPreparedSettlement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("flushPreparedSettlement"), shippedSource("cancelPreparedFirstFrame"),
         shippedSource("endingPlaybackControlSnapshot"),
@@ -3978,6 +3984,7 @@ async function main() {
         shippedSource("preparedSettlementDone"), shippedSource("markPreparedSettlement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("flushPreparedSettlement"), shippedSource("cancelPreparedFirstFrame"),
         shippedSource("endingPlaybackControlSnapshot"),
@@ -4486,6 +4493,7 @@ async function main() {
         shippedSource("streamHasVideo"),
         shippedSource("pendingPlaybackControlAcknowledgement"),
         shippedSource("queuePlaybackControlAcknowledgement"),
+        shippedSource("finishPreparedPredecessor"),
         shippedSource("settlePlaybackControlAcknowledgement"),
         shippedSource("preparedVideoElement"), shippedSource("ensurePreparedVideoElement"),
         shippedSource("preparedState"),
@@ -8772,16 +8780,16 @@ function processedCatalogRefreshFixture(){
     qualityProtocol:"route-v1",qualityCandidateId:processed.id,qualityCandidates:[processed],
     curSub:-1,burnedSub:null,aoffset:0,audio:0,
     abr:{requestedCandidateId:processed.id,catalogSelectionKey:JSON.stringify([0,-1,null,0])}};
-  const h=new Function("PLAYER",[
+  const h=new Function("PLAYER","PlaybackPolicy",[
     "const SERVER={playback_display_aware_auto:true,display_aware_auto_protocol:'route-v1'};",
     "let answer={quality_candidates:PLAYER.qualityCandidates.map(row=>({...row,recipe_digest:[...row.recipe_digest]}))},quality='auto';",
     "function currentCapsDocument(){return {video:[],display:{}};}function selectedAudioIndex(p){return p.audio;}",
     "function playQuality(){return quality;}function qualityForce(){return quality;}function playbackFileContextForPlayer(){return {};}",
     "async function askDecision(){return answer;}function continuousQualityBoundCatalog(rows){return rows;}",
-    ...["qualityCatalogSelectionKey","qualityCatalogSelectionCurrent","playbackControlSelection",
+    ...["qualityCatalogSelectionKey","qualityCatalogSelectionCurrent","installQualityCatalogContext","playbackControlSelection",
       "candidateQualityContext","refreshQualityCandidates"].map(shippedSource),
     "return {player:PLAYER,answer,refresh:()=>refreshQualityCandidates(PLAYER),selection:()=>playbackControlSelection(PLAYER,true),setQuality:value=>quality=value};",
-  ].join("\n"))(player);
+  ].join("\n"))(player,require("../../crates/plurxd/src/web/playback-policy.js"));
   return {...h,processed};
 }
 

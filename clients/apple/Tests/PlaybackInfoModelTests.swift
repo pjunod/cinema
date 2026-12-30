@@ -146,6 +146,8 @@ final class PlaybackInfoModelTests: XCTestCase {
         }
         // The finding is a sentence: without one, nothing is missing.
         XCTAssertFalse(transcode.availability.contains { $0.id == "finding" })
+        // What nothing can ever measure is not a missing reading of this session.
+        XCTAssertFalse((transcode.availability + live.availability).contains { $0.id == "source_read" || $0.reason == "no measurement exists" })
 
         // A pending reading is not listed.
         let pending = PlaybackInfoModel.build(snapshot(.transcode, readings: [], absences: ["stalls": .pending]))
@@ -496,6 +498,34 @@ final class PlaybackInfoModelTests: XCTestCase {
         XCTAssertEqual(PanelStatusPoll.restored(session: "a", latest: nil, lastSample: try status("a"), sampledAt: t0)?.failed, true)
     }
 
+    func testTheSharedReportNeverNamesWhatIsPlaying() {
+        for kind in PlaybackSessionKind.allCases {
+            var input = snapshot(kind)
+            input.title = "Sentinel Programme 7Q\nSentinel Episode 8R"
+            let document = PlaybackInfoModel.build(input)
+            XCTAssertEqual(document.title, input.title, "\(kind): the panel keeps its title")
+            let report = PlaybackInfoModel.report(document)
+            for part in ["Sentinel", "7Q", "8R"] { XCTAssertFalse(report.contains(part), "\(kind): \(part)") }
+            let lines = report.components(separatedBy: "\n")
+            XCTAssertEqual(lines.first, "Playback info", "\(kind)")
+            XCTAssertEqual(lines.dropFirst().first, "\(document.state.word) · \(document.method.label)", "\(kind)")
+            XCTAssertTrue(report.contains("v-build"), "\(kind): the diagnostics survive")
+        }
+    }
+
+    func testTheSharedReportLeavesOutADownloadedSubtitlesReleaseName() {
+        for kind in PlaybackSessionKind.allCases {
+            var input = snapshot(kind)
+            input.readings["subtitles"] = PlaybackInfoReading(value: "OpenSubtitles · Sentinel.2019 · 7Q\nGRP", note: "Drawn by this device")
+            let document = PlaybackInfoModel.build(input)
+            XCTAssertTrue(drawnRows(document).contains { $0.id == "subtitles" && $0.value.contains("Sentinel.2019") },
+                          "\(kind): the panel keeps the track's name")
+            let report = PlaybackInfoModel.report(document)
+            for part in ["Sentinel", "7Q", "GRP"] { XCTAssertFalse(report.contains(part), "\(kind): \(part)") }
+            XCTAssertTrue(report.contains("Track: OpenSubtitles\n"), "\(kind)")
+        }
+    }
+
     // MARK: Review follow-up (2026-12-13)
 
     /// One column headed Source, no empty cells, no provenance line.
@@ -536,6 +566,29 @@ final class PlaybackInfoModelTests: XCTestCase {
         let document = PlaybackInfoModel.build(snapshot(.transcode, sent: accepted))
         assertSourceOnly(document.groups(.audio).compactMap(\.comparison).first, "another soundtrack")
         XCTAssertNotEqual(document.groups(.picture).compactMap(\.comparison).first?.provenance, .sourceOnly)
+    }
+
+    func testACopiedSiblingIsWhatIsSentWithItsObjectAudio() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let source = PlaybackSourceFacts(audioCodec: "truehd", audioChannels: 8, audioBitrateBps: 4_000_000,
+                                         audioLanguage: "eng", audioObjects: "truehd_atmos")
+        func table(_ audio: String) throws -> PlaybackComparison {
+            let wire = #"{"session":{"kind":"hls","id":"s"},"audio":\#(audio)}"#
+            let sent = try decoder.decode(SentStream.self, from: Data(wire.utf8))
+            let accepted = SentStreamKey(kind: "hls", id: "s", audioSourceIndex: 0).accept(sent)
+            return try XCTUnwrap(PlaybackComparison.audio(kind: .directStream, source: source, sent: accepted))
+        }
+        // The film's own Atmos E-AC-3, sent in place of the selected TrueHD.
+        let sibling = try table(#"{"action":{"value":"copy","basis":"planned"},"source_index":{"value":0,"basis":"planned"},"codec":{"value":"eac3","basis":"planned"},"channels":{"value":6,"basis":"planned"},"object_audio":{"value":"eac3_joc","basis":"planned"}}"#)
+        XCTAssertFalse(sibling.originalTrack)
+        XCTAssertEqual(sibling.row("Codec")?.changed, true)
+        XCTAssertEqual(sibling.row("Channels")?.sent, "5.1")
+        XCTAssertNil(sibling.row("Bitrate")?.sent, "the TrueHD's bitrate is not the sibling's")
+        XCTAssertEqual(sibling.row("Object audio")?.sent, "Dolby Atmos")
+        let encode = try table(#"{"action":{"value":"encode","basis":"planned"},"codec":{"value":"eac3","basis":"planned"}}"#)
+        XCTAssertEqual(encode.row("Object audio")?.sent, "Not carried")
+        XCTAssertTrue(try table(#"{"action":{"value":"copy","basis":"planned"}}"#).originalTrack)
     }
 
     func testAFailedPollWithNoSampleLeavesTheAdapterWithoutADescription() {

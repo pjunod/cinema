@@ -621,3 +621,40 @@ live picture in full screen was drawn at 82% (the forced size over the
 real one; the view and surface both measured the whole screen); and once,
 after the emulator's decoder failed, the player crashed while closing in
 `rememberFoldNight`, code this change does not touch.
+
+### Shared libraries and Channels, 2026-12-28
+
+Encore's shared-library and library-channel screens (contract §5.4 and §5.5;
+effort `E-D748CDD69C`,
+[status](../status/2026-12-28-encore-shared-channels.md)). Android and the
+server change are on `claude/encore-shared-channels`; the Apple work is on its
+own branches and two of its tasks were still being written when this entry was.
+
+| Task | Builds | State |
+|---|---|---|
+| X0 | A shared show offers its seasons (the server says `show`) | Built, both platforms |
+| A1 | Shared titles as `Item`s, artwork entry point, id guards | Built |
+| A2–A7 | Android grid, Libraries, Home, title page, player chrome, Search | Built |
+| A8–A10 | Google TV Channels, guide, full screen; phone and tablet Channels | Built |
+| P1–P4, P6 | Apple shared items, Libraries, Home, grid, title page, Search | Built |
+| P5 | Apple shared player chrome | In progress |
+| P7–P9 | Apple Channels on Apple TV, iPhone and iPad | In progress |
+| D1 | These documents and drawings | Written against the code above |
+| J1 | Judging built screens | Android done; Apple not yet |
+
+| Seam | Android | Apple |
+|---|---|---|
+| A title from another server as an `Item` with a negative id, known for one sign-in | `data/SharedItems.kt` | `SharedItems.swift` |
+| Where a library page's titles come from | `ui/LibrarySource.kt` (`LibrarySource`) | `SharedLibraryItemsView` keeps its paging |
+| Shared Continue Watching, shelves and search, each server read apart | `ui/SharedFeeds.kt` | `SharedShelves.swift`, `SharedSearch.swift` |
+| Start, next episode and handoff, moved unchanged out of the shared details page | `ui/SharedTitlePlayback.kt` | `SharedLibraryDetailView` keeps it |
+| Title page | `ui/SharedDetailScreen.kt`, `ui/EncoreDetail.kt`, `ui/EncoreTouchDetail.kt` | `EncoreSharedTitle.swift` |
+| Player | `player/EncorePlayer.kt` | `EncoreSharedPlayer.swift` |
+| Channel row read by Live TV and library channels | `librarychannels/EncoreLibraryChannels.kt` (and `EncoreChannelGuide.kt`, `EncoreChannelFullscreen.kt`) | `EncoreChannelRowModel` in `EncoreLive.swift` |
+
+Two consequences of how sharing works, which no client can change: a title
+page read while the other server is away has only what the card showed (and
+nothing when opened cold), and a shared title is in Continue Watching only
+while its server answers. The series name of a shared episode comes from the
+viewer's own server (`show_title`), so it appears once that server is updated.
+

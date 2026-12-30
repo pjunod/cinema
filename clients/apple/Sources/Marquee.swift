@@ -82,6 +82,7 @@ enum MarqueeQualityPills {
 /// which is dark in every appearance.
 struct MarqueePillRow: View {
     let pills: [String]
+    var sourceFormat: String? = nil
     var onScrim = false
     var fontSize: CGFloat = MarqueeTVMetrics.secondary
     /// Encore's size on a touch screen; its text follows the viewer's size.
@@ -103,7 +104,7 @@ struct MarqueePillRow: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(pills.joined(separator: ", "))
+        .accessibilityLabel(pills.map { EncoreTitleFacts.spoken($0, sourceFormat: sourceFormat) }.joined(separator: ", "))
     }
 }
 
@@ -524,6 +525,7 @@ struct MarqueeTVLandscapeCard: View {
                         .accessibilityHidden(true)
                     }
                 }
+                .encoreSharedMark(item)
             }
             MarqueeTVCardCopy(title: landscapeTitle, detail: landscapeDetail, width: width)
         }
@@ -558,6 +560,7 @@ struct MarqueeTVPosterCard: View {
                     .opacity(item.isOffloaded ? 0.5 : 1)
                     .encorePosterMarks(item)
                     .encoreProgressLine(item)
+                    .encoreSharedMark(item)
             }
             MarqueeTVCardCopy(title: item.title, detail: encore ? EncoreTitleFacts.caption(item) : cardShelfMetadata(item), width: width, titleSize: MarqueeTVMetrics.secondary)
         }
@@ -622,7 +625,7 @@ struct MarqueeTVShelf: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         LazyHStack(alignment: .top, spacing: MarqueeTVMetrics.cardSpacing) {
                             ForEach(items) { item in
-                                NavigationLink(value: Route.item(item.id)) {
+                                NavigationLink(value: item.route) {
                                     if landscape { MarqueeTVLandscapeCard(item: item) }
                                     else { MarqueeTVPosterCard(item: item) }
                                 }
@@ -633,7 +636,7 @@ struct MarqueeTVShelf: View {
                                 .environment(\.marqueeProbeName, item.id == items.first?.id ? "copy:" + shelf : nil)
                                 .id(item.id)
                                 .remoteControl(shelf + ":item:\(item.id)", label: item.title) {
-                                    remoteNavigation.navigate(to: .item(item.id))
+                                    remoteNavigation.navigate(to: item.route)
                                 }
                             }
                         }

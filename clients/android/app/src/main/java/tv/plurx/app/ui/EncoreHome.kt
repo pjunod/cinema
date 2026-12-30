@@ -57,6 +57,7 @@ import tv.plurx.app.remote.remoteAction
 import tv.plurx.app.ui.components.MediaFact
 import tv.plurx.app.ui.components.itemResolutionFact
 import tv.plurx.app.ui.components.qualityFacts
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.theme.Muted
 import tv.plurx.app.ui.theme.OnBg
 import kotlin.math.roundToInt
@@ -203,16 +204,16 @@ internal fun EncoreHome(
     val item = described?.second
     // Text follows focus at once; the picture and the file's facts wait until
     // focus rests, so running along a shelf fetches neither.
-    var art by remember { mutableStateOf(item?.let { it.backdrop ?: it.poster }) }
+    var art by remember { mutableStateOf(item?.wideArt) }
     val known = remember { mutableStateMapOf<Long, List<MediaFact>>() }
     // The page's first subject waits for nothing.
     var settled by remember { mutableStateOf(false) }
     LaunchedEffect(item) {
         val subject = item ?: return@LaunchedEffect
-        val path = subject.backdrop ?: subject.poster
+        val picture = subject.wideArt
         if (settled) delay(ENCORE_BAND_SETTLE_MS)
         settled = true
-        art = path
+        art = picture
         if (subject.id !in known) catchingUnlessCancelled { facts(subject.id) }.getOrNull()?.let { known[subject.id] = it }
     }
     state.Arrive(featured = feature != null, shelves = shelves, ids = arrivalIds)
@@ -235,7 +236,7 @@ internal fun EncoreHome(
                     Text(described.first, color = Muted, style = MaterialTheme.typography.labelMedium.copy(letterSpacing = 0.12.em), fontWeight = FontWeight.SemiBold, maxLines = 1)
                     EncoreHeadline(item.show_title ?: item.title, if (browsing) 32 else 44)
                     encoreEpisodeLine(item)?.let { Text(it, color = OnBg, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    EncoreFactsLine(encoreMeta(item), known[item.id] ?: listOfNotNull(itemResolutionFact(item.resolution)))
+                    EncoreFactsLine(encoreMeta(item), known[item.id] ?: listOfNotNull(itemResolutionFact(item.resolution)), from = item.shared?.serverName)
                     item.overview?.takeIf { it.isNotBlank() }?.let {
                         Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 19.sp), maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 400.dp))
                     }

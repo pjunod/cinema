@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import copy
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -149,13 +150,35 @@ class RegistryProfileTests(unittest.TestCase):
         self.assertIn("lifecycle.cfg", formal.select_configs("full", None))
         self.assertNotIn("lifecycle.cfg", formal.select_configs("smoke", None))
         self.assertEqual(formal.select_configs("smoke", "control-bind-before-work.cfg"), ["control-bind-before-work.cfg"])
-        self.assertEqual(formal.config_timeout("smoke", "smoke.cfg", 60, 170), 60)
+        self.assertEqual(formal.config_timeout("smoke", "smoke.cfg", 300, 410), 300)
+        self.assertEqual(formal.config_timeout("smoke", "smoke.cfg", 900, 410), 300)
+        self.assertEqual(formal.config_timeout("smoke", "smoke.cfg", 300, 100), 100)
         self.assertEqual(formal.config_timeout("smoke", "smoke.cfg", 12, None), 12)
         self.assertEqual(formal.config_timeout("smoke", "smoke.cfg", 12, 8), 8)
-        self.assertEqual(formal.config_timeout("smoke", "recovery.cfg", 900, 170), 30)
+        self.assertEqual(formal.config_timeout("smoke", "recovery.cfg", 900, 170), 60)
         self.assertEqual(formal.config_timeout("smoke", "witness-displacement.cfg", 30, 10), 10)
         with self.assertRaises(formal.RunnerError):
             formal.select_configs("smoke", "witness-time-advance.cfg")
+
+    def test_a_timed_out_smoke_fails_the_run(self) -> None:
+        # The whole path, not only classify(): the profile's limit kills the
+        # model, the receipt says why, and the job's step exits nonzero.
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            java = root / "java"
+            java.write_text("#!/bin/sh\nexec sleep 20\n", encoding="utf-8")
+            java.chmod(0o700)
+            toolchain = {"manifest_sha256": "0" * 64, "java": {"path": str(java)}, "tlc": {"path": "unused.jar"}}
+            args = formal.parser().parse_args(["smoke", "--output-dir", str(root / "out")])
+            with mock.patch.object(formal, "resolve_toolchain", return_value=toolchain), \
+                    mock.patch.object(formal, "durable_output", side_effect=lambda path: path), \
+                    mock.patch.dict(formal.PACKAGES["durable-jobs"]["smoke_config_timeouts"], {"smoke.cfg": 1}), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(formal.run(args), 1)
+            receipt = json.loads(next((root / "out").glob("*/receipt.json")).read_text(encoding="utf-8"))
+        self.assertEqual((receipt["status"], receipt["failure"]), ("failed", "TLC timed out"))
+        self.assertEqual([config["config"] for config in receipt["configs"]], ["smoke.cfg"])
+        self.assertFalse(receipt["configs"][0]["complete"])
 
     def test_only_the_smoke_profile_has_the_smaller_heap(self) -> None:
         self.assertEqual(formal.heap_policy("smoke")["heap_arg"], "-Xmx2560m")

@@ -30,6 +30,48 @@ enum EncoreLiveTouchMetrics {
     }
 }
 
+/// The airing is identified by channel and start time, including when the guide refreshes.
+struct EncoreLiveSelection: Equatable {
+    let channelId: String
+    let start: Int?
+    static func resolve(_ selection: Self?, channels: [LiveTvChannel], guide: LiveTvGuide?,
+                        watching: LiveTvChannel?, now: Int) -> (LiveTvChannel, LiveTvProgramme?)? {
+        guard let channel = channels.first(where: { $0.id == selection?.channelId })
+                ?? channels.first(where: { $0.id == watching?.id }) ?? channels.first else { return nil }
+        let programmes = LiveTvGuideReducer.channel(guide, channel.id)?.programmes ?? []
+        let selected = selection?.channelId == channel.id
+            ? programmes.first(where: { $0.start == selection?.start }) : nil
+        return (channel, selected ?? programmes.first(where: { $0.start <= now && now < $0.end }))
+    }
+}
+
+struct EncoreLiveProgrammeArt: View {
+    let address: String?
+    let channel: LiveTvChannel
+    let logo: String?
+    @State private var loaded: (String, UIImage)?
+    var body: some View {
+        Color.clear.aspectRatio(16 / 9, contentMode: .fit)
+            .overlay {
+                if let address, let loaded, loaded.0 == address {
+                    Image(uiImage: loaded.1).resizable().scaledToFill()
+                } else {
+                    ZStack {
+                        LinearGradient(colors: [Palette.surfaceHi, Palette.bg], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        LiveTvStationChip(name: channel.guideName, logo: logo, width: 104, height: 76)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: EncoreLiveTouchMetrics.radius))
+            .accessibilityHidden(true)
+            .task(id: address) {
+                guard let address, let image = await LiveTvStationLogoLoader.programmeArt.image(for: address),
+                      !Task.isCancelled else { return }
+                loaded = (address, image)
+            }
+    }
+}
+
 enum EncoreLiveInitials {
     /// `Harbor One` is HO and `KQED` is KQ, where a station has no logo.
     static func text(_ name: String) -> String {
@@ -66,12 +108,14 @@ struct EncoreLiveTouchSegmentStyle: ButtonStyle {
     let active: Bool
     /// Four names across a phone.
     var compact = false
+    /// Sharing a phone's row with a count and a button.
+    var tight = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: compact ? 14 : 15, weight: .semibold))
             .lineLimit(1).fixedSize()
             .foregroundStyle(active ? Palette.tint : Palette.muted)
-            .padding(.horizontal, compact ? 12 : 18)
+            .padding(.horizontal, tight ? 9 : compact ? 12 : 18)
             .frame(minHeight: 44)
             .background { if active { Capsule().fill(Palette.surfaceHi) } }
             .contentShape(Capsule())
@@ -84,6 +128,8 @@ struct EncoreLiveTouchSegmentStyle: ButtonStyle {
 struct EncoreLiveTouchActionStyle: ButtonStyle {
     var primary = false
     var stacked = false
+    /// One of a row of buttons that share its width, however many there are.
+    var fill = false
     @Environment(\.isEnabled) private var isEnabled
     func makeBody(configuration: Configuration) -> some View {
         Group {
@@ -92,8 +138,9 @@ struct EncoreLiveTouchActionStyle: ButtonStyle {
                     .frame(maxWidth: .infinity, minHeight: 56)
             } else {
                 configuration.label
-                    .font(.system(size: 16, weight: .semibold)).lineLimit(1).fixedSize()
-                    .padding(.horizontal, 17).frame(minWidth: 48, minHeight: 48)
+                    .font(.system(size: 16, weight: .semibold)).lineLimit(1).minimumScaleFactor(fill ? 0.75 : 1)
+                    .fixedSize(horizontal: !fill, vertical: true)
+                    .padding(.horizontal, fill ? 6 : 17).frame(minWidth: 48, maxWidth: fill ? .infinity : nil, minHeight: stacked ? 56 : 48)
             }
         }
         .foregroundStyle(primary ? Palette.onAccent : Palette.onBg)
@@ -114,13 +161,42 @@ private struct EncoreStackedLabelStyle: LabelStyle {
     }
 }
 
+/// Earlier, Now and Later for a guide drawn in the page.
+struct EncoreTouchGuideTime: View {
+    let canEarlier: Bool
+    let canLater: Bool
+    let earlier: () -> Void
+    let now: () -> Void
+    let later: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: earlier) { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
+                .disabled(!canEarlier)
+                .accessibilityLabel("Earlier")
+            Button(action: now) { Text("Now").font(.subheadline.weight(.semibold)).frame(minWidth: 48, minHeight: 44) }
+                .accessibilityLabel("Guide time, now")
+            Button(action: later) { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
+                .disabled(!canLater)
+                .accessibilityLabel("Later")
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Palette.onBg)
+    }
+}
+
 /// On a page that is playing, or paused.
 struct EncoreLiveTouchBadge: View {
     let paused: Bool
+    /// What a channel made from the library says instead, without the red dot:
+    /// it is a schedule, not a broadcast.
+    var words: String? = nil
     var body: some View {
         HStack(spacing: 6) {
-            Circle().fill(paused ? .white.opacity(0.5) : StatusPalette.color(.danger)).frame(width: 7, height: 7)
-            Text(paused ? "PAUSED" : "LIVE").font(.system(size: 12, weight: .bold))
+            if words == nil {
+                Circle().fill(paused ? .white.opacity(0.5) : StatusPalette.color(.danger)).frame(width: 7, height: 7)
+            }
+            Text(paused ? "PAUSED" : (words ?? "LIVE")).font(.system(size: 12, weight: .bold))
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 9).frame(height: 24)
@@ -132,77 +208,103 @@ struct EncoreLiveTouchBadge: View {
 /// One channel. A phone's row is the width of the screen and carries the time
 /// left; beside an iPad's picture it is narrow and shows the station's tile.
 struct EncoreLiveTouchRow: View {
-    let channel: LiveTvChannel
-    let logo: String?
-    let airing: LiveTvAiring
-    let now: Int
-    let selected: Bool
+    let model: EncoreChannelRowModel
     let tile: Bool
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(channel.guideNumber)
-                .font(.system(size: 15, weight: .bold).monospacedDigit())
-                .foregroundStyle(selected ? Palette.tint : Palette.muted)
-                .lineLimit(1).minimumScaleFactor(0.7)
-                .frame(width: 40, alignment: tile ? .trailing : .leading)
+            switch model.leading {
+            case .number(let number):
+                Text(number)
+                    .font(.system(size: 15, weight: .bold).monospacedDigit())
+                    .foregroundStyle(model.watching ? Palette.tint : Palette.muted)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .frame(width: 40, alignment: tile ? .trailing : .leading)
+            case .artwork(let path):
+                EncoreChannelArtwork(path: path, size: CGSize(width: 36, height: 54), radius: 6)
+            }
             if tile { tileRow } else { phoneRow }
         }
         .padding(.horizontal, 12)
         .frame(minHeight: tile ? 66 : 68)
-        .background(selected ? Palette.surfaceHi : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(model.watching ? Palette.surfaceHi : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .contentShape(Rectangle())
-        .opacity(channel.watchable ? 1 : 0.55)
+        .opacity(model.enabled ? 1 : 0.55)
         .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(model.watching ? .isSelected : [])
     }
 
     private var tileRow: some View {
         Group {
-            LiveTvStationChip(name: EncoreLiveInitials.text(channel.guideName), logo: logo, width: 44, height: 44,
-                              font: .system(size: 15, weight: .bold), cornerRadius: 10, foreground: Palette.onBg)
+            if case .number = model.leading {
+                LiveTvStationChip(name: EncoreLiveInitials.text(model.channel), logo: model.logo, width: 44, height: 44,
+                                  font: .system(size: 15, weight: .bold), cornerRadius: 10, foreground: Palette.onBg)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(programme).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg).lineLimit(1)
+                    Text(model.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg).lineLimit(1)
                     marks
                 }
-                Text(station).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(1)
+                Text(model.enabled ? model.channel : model.line).font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(1)
             }
             Spacer(minLength: 0)
-            if airing.now != nil { LiveTvProgressLine(value: airing.progress ?? 0, height: 3).frame(width: 48) }
+            if model.times != nil { LiveTvProgressLine(value: model.progress ?? 0, height: 3).frame(width: 48) }
         }
     }
 
     private var phoneRow: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(channel.guideName).font(.system(size: 16, weight: .semibold)).foregroundStyle(Palette.onBg).lineLimit(1)
+                Text(model.channel).font(.system(size: 16, weight: .semibold)).foregroundStyle(Palette.onBg).lineLimit(1)
                 marks
                 Spacer(minLength: 8)
-                if let left = airing.now.flatMap({ EncoreLiveText.minutesLeft($0, now: now) }) {
+                if let left = model.timeLeft {
                     Text(left).font(.system(size: 12, weight: .medium)).foregroundStyle(Palette.muted).fixedSize()
                 }
             }
-            Text(channel.watchable ? airing.now?.title ?? "No guide data" : "Protected · not playable")
+            Text(model.programme ?? model.line)
                 .font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted).lineLimit(1)
-            if airing.now != nil { LiveTvProgressLine(value: airing.progress ?? 0, height: 3) }
+            if model.times != nil { LiveTvProgressLine(value: model.progress ?? 0, height: 3) }
         }
     }
 
-    private var programme: String { channel.watchable ? airing.now?.title ?? channel.guideName : channel.guideName }
-    private var station: String { channel.watchable ? channel.guideName : "Protected · not playable" }
-
     @ViewBuilder private var marks: some View {
-        if channel.favorite { Image(systemName: "star.fill").font(.system(size: 11)).foregroundStyle(Palette.muted).accessibilityLabel("Favorite") }
-        if !channel.watchable { Image(systemName: "lock").font(.system(size: 11)).foregroundStyle(Palette.muted).accessibilityHidden(true) }
+        if model.favourite { Image(systemName: "star.fill").font(.system(size: 11)).foregroundStyle(Palette.muted).accessibilityLabel("Favorite") }
+        if model.locked { Image(systemName: "lock").font(.system(size: 11)).foregroundStyle(Palette.muted).accessibilityHidden(true) }
     }
 }
 
 /// The programmes after this one, as equal cards.
 struct EncoreLiveUpNext: View {
     let programmes: [LiveTvProgramme]
+    /// Lines under a rule, one below the other, instead of cards side by side.
+    var stacked = false
     let open: (LiveTvProgramme) -> Void
     var body: some View {
+        if stacked { lines } else { cards }
+    }
+
+    private var lines: some View {
+        VStack(spacing: 0) {
+            ForEach(programmes) { programme in
+                Divider().overlay(Palette.outline)
+                Button { open(programme) } label: {
+                    HStack(spacing: 16) {
+                        Text(liveTvTime(programme.start)).font(.system(size: 14, weight: .medium)).foregroundStyle(Palette.muted)
+                            .frame(width: 72, alignment: .leading)
+                        Text(programme.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(Palette.onBg)
+                        Spacer(minLength: 0)
+                    }
+                    .lineLimit(1)
+                    .frame(minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var cards: some View {
         HStack(spacing: 12) {
             ForEach(programmes) { programme in
                 Button { open(programme) } label: {
