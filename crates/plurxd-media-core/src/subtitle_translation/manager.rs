@@ -1335,7 +1335,8 @@ pub async fn worker_pass(
 pub enum FinishPass {
     /// Nothing to finish.
     Idle,
-    /// A finish waits for a viewer's job, a disk reader or capacity.
+    /// A finish waits for a viewer's job, a disk reader or capacity, or ended
+    /// without progress.
     Blocked,
     /// A finish ran, or its state changed.
     Ran,
@@ -1564,7 +1565,17 @@ async fn finish_on_heavy_turn(
         return Ok(FinishPass::Blocked);
     }
     tracing::info!(job_id = %job.id, outcome = ?ran, "requested subtitle finish ran on its heavy turn");
-    Ok(FinishPass::Ran)
+    Ok(finish_ended(ran))
+}
+
+/// What a finish that reached its claim means for the next pass. One that
+/// ended without a range (refused, displaced, failed) is not retried a second
+/// later: whatever stopped it is usually still there.
+fn finish_ended(ran: Ran) -> FinishPass {
+    match ran {
+        Ran::Progressed => FinishPass::Ran,
+        Ran::Refused | Ran::Settled => FinishPass::Blocked,
+    }
 }
 
 /// Whether a viewer's admission may carry on into its next job: the node is
@@ -2188,6 +2199,13 @@ mod tests {
         .await
         .expect("the finish yields to the viewer");
         assert!(viewer.is_some(), "and the viewer has its turn");
+    }
+
+    #[test]
+    fn a_finish_without_progress_is_not_retried_at_once() {
+        assert_eq!(finish_ended(Ran::Progressed), FinishPass::Ran);
+        assert_eq!(finish_ended(Ran::Settled), FinishPass::Blocked);
+        assert_eq!(finish_ended(Ran::Refused), FinishPass::Blocked);
     }
 
     /// A finish that waits for the node's heavy turn asks for no reader: the
