@@ -3049,7 +3049,6 @@ jobs:
           name: unit-coverage-campaign-failure
           path: |
             target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/campaign.log
-            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/logs/*.log
             target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/run-*/host.json
           if-no-files-found: warn
           overwrite: true
