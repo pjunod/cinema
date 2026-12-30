@@ -68,6 +68,15 @@ internal fun Modifier.playerInputAdapter(
     }
 }
 
+/** A focusable popup has its own window. Leave Back to Popup's dismiss handler. */
+internal fun Modifier.playerPopupEscape(dismiss: () -> Unit): Modifier = onPreviewKeyEvent { event ->
+    val native = event.nativeKeyEvent
+    if (native.keyCode == KeyEvent.KEYCODE_ESCAPE && native.action == KeyEvent.ACTION_UP) {
+        dismiss()
+        true
+    } else false
+}
+
 /** Keys that keep their meaning in the dark: Back leaves at once, volume is the system's. */
 internal fun dimPassesKey(keyCode: Int): Boolean = keyCode == KeyEvent.KEYCODE_BACK ||
     keyCode == KeyEvent.KEYCODE_ESCAPE ||

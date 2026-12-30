@@ -111,6 +111,21 @@ internal fun NavController.playNextFrom(player: NavBackStackEntry, nextItemId: L
     navigate(playerRoute)
 }
 
+/** Cancel autoplay back to the existing show, or replace just the finished episode. */
+internal fun NavController.returnToSeriesFrom(player: NavBackStackEntry, show: Long) {
+    if (currentBackStackEntry?.id != player.id) return
+    val finished = player.arguments?.getLong("itemId")
+    val episode = previousBackStackEntry?.takeIf {
+        it.destination.route == DETAIL_ROUTE && it.arguments?.getLong("id") == finished
+    }
+    val parent = pages().dropLast(if (episode == null) 1 else 2).lastOrNull()
+    if (parent?.destination?.route == DETAIL_ROUTE && parent.arguments?.getLong("id") == show) {
+        popBackStack("detail/$show", inclusive = false)
+    } else {
+        navigate("detail/$show") { popUpTo((episode ?: player).destination.id) { inclusive = true } }
+    }
+}
+
 internal const val DETAIL_ROUTE = "detail/{id}"
 internal const val HOME_ROUTE = "home"
 
