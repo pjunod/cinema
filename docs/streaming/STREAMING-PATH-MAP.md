@@ -279,8 +279,11 @@ Ordered by measured cost.
    fragment requests on the serving build. Six already had work in the
    queue. Two of those six showed a cancellation because a removed node's
    result was newer than another node's live request. Preparation now shows
-   running work first, then waiting work, then the latest outcome for the
-   component. A verified index for every required route still wins.
+   a running request first, then a waiting one, then the latest outcome for
+   the component. A verified index for every required route still wins, and
+   so does a refusal the serving node recorded itself. A request handed to a
+   build job reads as waiting until that build settles, even while the build
+   runs.
 
    The three files without a live build each got a normal index request
    through the file analysis endpoint. One published and the other two
