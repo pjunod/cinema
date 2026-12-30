@@ -21,6 +21,7 @@ pub(crate) use plurxd_app::sharing::{
     asset_wire, control_wire, decision_wire, receiver_presentation, start_decode,
 };
 pub(crate) mod direct_wire;
+pub(crate) mod series_titles;
 
 impl plurxd_app::sharing_client::PeerEgress for SharingManager {
     fn peer_egress(&self) -> PinnedEgress {
@@ -2079,23 +2080,32 @@ impl SharingManager {
     }
 }
 
-/// No waiters are retained: unavailable imports cannot build a metadata queue.
+/// One read per import at a time. A page asks for several of one Source's lists
+/// at once, so a second read waits its turn; it waits only `CATALOGUE_TURN`, and
+/// only `CATALOGUE_WAITERS` may, so an unavailable import cannot build a queue.
 struct CatalogueAdmission {
     imports: Mutex<std::collections::BTreeSet<uuid::Uuid>>,
     global: Arc<tokio::sync::Semaphore>,
+    waiters: tokio::sync::Semaphore,
+    released: tokio::sync::Notify,
 }
+/// Longer than a healthy Source takes over the reads one page asks for.
+const CATALOGUE_TURN: Duration = Duration::from_secs(3);
+const CATALOGUE_WAITERS: usize = 32;
 impl Default for CatalogueAdmission {
     fn default() -> Self {
         Self {
             imports: Mutex::new(Default::default()),
             global: Arc::new(tokio::sync::Semaphore::new(4)),
+            waiters: tokio::sync::Semaphore::new(CATALOGUE_WAITERS),
+            released: tokio::sync::Notify::new(),
         }
     }
 }
 struct CataloguePermit {
     admission: Arc<CatalogueAdmission>,
     import: uuid::Uuid,
-    _global: tokio::sync::OwnedSemaphorePermit,
+    global: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Drop for CataloguePermit {
     fn drop(&mut self) {
@@ -2104,6 +2114,9 @@ impl Drop for CataloguePermit {
             .lock()
             .expect("catalogue admission")
             .remove(&self.import);
+        // Both are free before a waiter looks again.
+        drop(self.global.take());
+        self.admission.released.notify_waiters();
     }
 }
 impl CatalogueAdmission {
@@ -2131,8 +2144,37 @@ impl CatalogueAdmission {
         Ok(CataloguePermit {
             admission: self.clone(),
             import,
-            _global: global,
+            global: Some(global),
         })
+    }
+
+    /// Takes the import's turn, waiting for the read that has it.
+    async fn turn(
+        self: &Arc<Self>,
+        import: uuid::Uuid,
+    ) -> Result<CataloguePermit, crate::sharing_client::PeerError> {
+        let busy = match self.acquire(import) {
+            Err(busy) => busy,
+            permit => return permit,
+        };
+        let Ok(_waiter) = self.waiters.try_acquire() else {
+            return Err(busy);
+        };
+        tokio::time::timeout(CATALOGUE_TURN, async {
+            loop {
+                // Listening starts before the look, so a release between the
+                // two is not missed.
+                let released = self.released.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                if let Ok(permit) = self.acquire(import) {
+                    return permit;
+                }
+                released.await;
+            }
+        })
+        .await
+        .map_err(|_| busy)
     }
 }
 
@@ -2160,6 +2202,22 @@ pub(crate) enum CatalogueReply {
     Batch(plurx_core::sharing_catalogue::CataloguePeerBatch),
     Item(plurx_core::sharing_catalogue_details::SourceItemDetails),
 }
+impl CatalogueReply {
+    fn items(&self) -> Vec<&plurx_core::sharing_catalogue::SourceCatalogueItem> {
+        match self {
+            Self::Libraries(_) => vec![],
+            Self::Item(details) => vec![&details.item],
+            Self::Page(page) => page.items.iter().collect(),
+            Self::Batch(batch) => batch
+                .items
+                .iter()
+                .filter_map(|entry| entry.item.as_ref())
+                .collect(),
+        }
+    }
+}
+/// The whole of one receiver catalogue read, connection included.
+const CATALOGUE_DEADLINE: Duration = Duration::from_secs(8);
 // Bytes are boxed in an Arc, so the charged payload has no spare Vec capacity.
 // Cache hits never substitute for a fresh Source read or receiver authority.
 const CATALOGUE_CACHE_BYTES: usize = 32 * 1024 * 1024;
@@ -2687,9 +2745,51 @@ impl SharingManager {
         (plurx_core::sharing::ImportSummary, CatalogueReply),
         crate::sharing_client::PeerError,
     > {
+        let (summary, reply, _) = self
+            .read_catalogue_within(CATALOGUE_DEADLINE, state, import_id, user, request, false)
+            .await?;
+        Ok((summary, reply))
+    }
+    /// [`Self::read_catalogue`] for a batch or an item, plus the series title
+    /// of each episode in it. The titles have their own time on top of the
+    /// read's, so looking for them never costs the reply its deadline.
+    pub async fn read_catalogue_with_series(
+        &self,
+        state: &AppState,
+        import_id: uuid::Uuid,
+        user: i64,
+        request: CatalogueRead,
+    ) -> Result<
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
+        crate::sharing_client::PeerError,
+    > {
+        let deadline = CATALOGUE_DEADLINE + series_titles::SERIES_TITLE_BUDGET;
+        self.read_catalogue_within(deadline, state, import_id, user, request, true)
+            .await
+    }
+    async fn read_catalogue_within(
+        &self,
+        deadline: Duration,
+        state: &AppState,
+        import_id: uuid::Uuid,
+        user: i64,
+        request: CatalogueRead,
+        series: bool,
+    ) -> Result<
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
+        crate::sharing_client::PeerError,
+    > {
         tokio::time::timeout(
-            Duration::from_secs(8),
-            self.read_catalogue_inner(state, import_id, user, request),
+            deadline,
+            self.read_catalogue_inner(state, import_id, user, request, series),
         )
         .await
         .map_err(|_| {
@@ -2703,8 +2803,13 @@ impl SharingManager {
         import_id: uuid::Uuid,
         user: i64,
         request: CatalogueRead,
+        series: bool,
     ) -> Result<
-        (plurx_core::sharing::ImportSummary, CatalogueReply),
+        (
+            plurx_core::sharing::ImportSummary,
+            CatalogueReply,
+            series_titles::SeriesTitles,
+        ),
         crate::sharing_client::PeerError,
     > {
         use crate::sharing_client::{PeerConnection, PeerError};
@@ -2712,7 +2817,7 @@ impl SharingManager {
         if user <= 0 {
             return Err(PeerError::Authentication);
         }
-        let _permit = self.catalogue_admission.acquire(import_id)?;
+        let _permit = self.catalogue_admission.turn(import_id).await?;
         let import = tokio::time::timeout(
             Duration::from_secs(1),
             state.store.sharing_import(import_id),
@@ -2828,6 +2933,20 @@ impl SharingManager {
                 elapsed_ms = request_started.elapsed().as_millis() as u64,
                 "shared catalogue request failed");
         })?;
+        // Read before the authority checks below, so they cover the titles too.
+        let titles = if series {
+            series_titles::series_titles(
+                &mut series_titles::PeerParents {
+                    peer: &mut peer,
+                    credential: &credentials.credential,
+                },
+                &reply.items(),
+                &assigned,
+            )
+            .await
+        } else {
+            series_titles::SeriesTitles::new()
+        };
         let current = state
             .store
             .sharing_import(import_id)
@@ -2890,17 +3009,7 @@ impl SharingManager {
                 }
             }
         }
-        let art_items: Vec<&plurx_core::sharing_catalogue::SourceCatalogueItem> = match &reply {
-            CatalogueReply::Libraries(_) => vec![],
-            CatalogueReply::Item(details) => vec![&details.item],
-            CatalogueReply::Page(page) => page.items.iter().collect(),
-            CatalogueReply::Batch(batch) => batch
-                .items
-                .iter()
-                .filter_map(|entry| entry.item.as_ref())
-                .collect(),
-        };
-        for item in art_items {
+        for item in reply.items() {
             for art in &item.art {
                 let resource = art
                     .resource
@@ -2946,7 +3055,7 @@ impl SharingManager {
         } else {
             cache.remember(cache_key, bytes, now);
         }
-        Ok((import.summary, reply))
+        Ok((import.summary, reply, titles))
     }
 }
 
@@ -3175,6 +3284,48 @@ mod catalogue_cancellation_tests {
         assert!(task.await.expect_err("cancelled fixture").is_cancelled());
         assert_eq!(admission.global.available_permits(), 4);
         drop(admission.acquire(import).expect("released import"));
+    }
+
+    /// Play reads a title while the page's own lists are still being read. The
+    /// second read was refused at once and the viewer was told the server was
+    /// offline or busy.
+    #[tokio::test]
+    async fn sharing_catalogue_second_read_takes_its_turn_when_the_first_ends() {
+        let admission = Arc::new(CatalogueAdmission::default());
+        let import = uuid::Uuid::new_v4();
+        let first = admission.acquire(import).expect("first read");
+        let mut second = Box::pin(admission.turn(import));
+        tokio::select! {
+            biased;
+            _ = second.as_mut() => panic!("the first read still has the turn"),
+            () = std::future::ready(()) => {}
+        }
+        drop(first);
+        let second = second.await.expect("its turn");
+        assert!(admission.acquire(import).is_err(), "still one at a time");
+        drop(second);
+        assert_eq!(admission.global.available_permits(), 4);
+        assert_eq!(admission.waiters.available_permits(), CATALOGUE_WAITERS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sharing_catalogue_turn_is_bounded_in_time_and_number() {
+        let admission = Arc::new(CatalogueAdmission::default());
+        let import = uuid::Uuid::new_v4();
+        let _first = admission.acquire(import).expect("a read that hangs");
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            admission.turn(import).await,
+            Err(crate::sharing_client::PeerError::Busy { .. })
+        ));
+        assert_eq!(started.elapsed(), CATALOGUE_TURN);
+        let _full = admission
+            .waiters
+            .try_acquire_many(CATALOGUE_WAITERS as u32)
+            .expect("every place");
+        let started = tokio::time::Instant::now();
+        assert!(admission.turn(import).await.is_err());
+        assert_eq!(started.elapsed(), Duration::ZERO, "no place, no wait");
     }
 }
 

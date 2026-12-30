@@ -3,6 +3,7 @@
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use anyerror::AnyError;
@@ -234,6 +235,8 @@ pub struct Config {
 pub(crate) struct RuntimeConfig {
     pub(crate) enable_heartbeat: AtomicBool,
     pub(crate) enable_elect: AtomicBool,
+    /// Plurx patch 3: how much later than its election timeout this node campaigns, in ms.
+    pub(crate) elect_delay_ms: AtomicU64,
 }
 
 impl RuntimeConfig {
@@ -241,6 +244,7 @@ impl RuntimeConfig {
         Self {
             enable_heartbeat: AtomicBool::from(config.enable_heartbeat),
             enable_elect: AtomicBool::from(config.enable_elect),
+            elect_delay_ms: AtomicU64::new(0),
         }
     }
 }

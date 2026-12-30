@@ -22,6 +22,14 @@ object Net {
         explicitNulls = false
     }
 
+    /** The last word on a shared title's id: no request for one of this
+     * server's items or files leaves with it, whatever screen, image or
+     * player built the address. */
+    private val localIdsOnly = okhttp3.Interceptor { chain ->
+        SharedItems.requireLocalPath(chain.request().url.encodedPath)
+        chain.proceed(chain.request())
+    }
+
     val client: OkHttpClient = authenticatedClient()
 
     /** Production keeps Android's suspend-aware monotonic clock. JVM HTTP
@@ -39,6 +47,7 @@ object Net {
         // First, so that each attempt at another node binds its own token and
         // read-after receipt below.
         .addInterceptor(ClusterNodeInterceptor(attaches = true))
+        .addInterceptor(localIdsOnly)
         .addInterceptor { chain ->
             val captured = Session.readAfterAuthorization()
             val token = captured.token
@@ -123,6 +132,7 @@ object Net {
             )
         }
         .addInterceptor(ClusterNodeInterceptor(attaches = false))
+        .addInterceptor(localIdsOnly)
         .build()
 
     /** Opt in only clients that already captured and fence the full account

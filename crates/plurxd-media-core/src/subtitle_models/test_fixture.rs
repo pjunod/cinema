@@ -26,18 +26,13 @@ pub(crate) struct SubtitleWorkerFixture {
     pub(crate) shutdown: CancellationToken,
     pub(crate) subtitle_models: Arc<Runtime>,
     pub(crate) transcode: Arc<TranscodeManager>,
-    server_name: String,
+    node_name: String,
     cluster: Cluster,
     authority: Arc<dyn ClusterJobAuthority>,
 }
 
 impl SubtitleWorkerFixture {
-    pub(crate) fn new(
-        root: &Path,
-        store: Arc<dyn Store>,
-        node_id: &str,
-        server_name: &str,
-    ) -> Self {
+    pub(crate) fn new(root: &Path, store: Arc<dyn Store>, node_id: &str, node_name: &str) -> Self {
         let cluster = Cluster::compose(
             ClusterParts::standalone(),
             &plurx_core::store::AppliedView::authority(Arc::clone(&store)),
@@ -71,7 +66,7 @@ impl SubtitleWorkerFixture {
             shutdown: CancellationToken::new(),
             subtitle_models: Arc::new(Runtime::new(Path::new(""))),
             transcode,
-            server_name: server_name.to_owned(),
+            node_name: node_name.to_owned(),
             cluster,
             authority,
         }
@@ -92,7 +87,7 @@ impl SubtitleWorkerFixture {
         LocalWorker {
             store: &self.store,
             node_id: &self.node_id,
-            server_name: &self.server_name,
+            node_name: &self.node_name,
             models: &self.subtitle_models,
             transcode: self.transcode.as_ref(),
             reads: self.transcode.clone(),

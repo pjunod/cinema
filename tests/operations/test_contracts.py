@@ -3955,10 +3955,10 @@ assert.equal(context.ACT_TIMER, null);
         jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         package = jobs["package_smoke"]
         self.assertIn("timeout-minutes: ${{ matrix.timeout_minutes }}", package)
-        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +timeout_minutes: 90$")
+        self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +timeout_minutes: 120$")
         self.assertRegex(package, r"(?m)^ +\- arch: arm64\n +timeout_minutes: 150$")
-        self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["90", "150"])
-        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_wal", 90)):
+        self.assertEqual(re.findall(r"(?m)^ +timeout_minutes: (\d+)$", package), ["120", "150"])
+        for name, minutes in (("preflight", 30), ("check", 240), ("cluster_wal", 120)):
             with self.subTest(job=name):
                 self.assertRegex(jobs[name], rf"(?m)^    timeout-minutes: {minutes}$")
         unit = workflow_step_blocks(jobs["check"])

@@ -101,6 +101,53 @@ refused different layer reorderings with typed exit 4
 The case where EL begins before its first random-access picture instead
 failed on decoder send with exit 1.
 
+## A missing reference during a title scan
+
+The full F+ pass has a separate failure path. If an invalid base picture
+stops codec submission, the helper can replay up to 512 packets
+(64 MiB of coded payload). It looks for a shared closed IDR, a single
+interior base presentation slot missing before the next closed IDR and
+a full group of the same duration after that. Both later enhancement IDRs
+must arrive exactly one coded packet after their base IDRs. Reordered
+presentation times are checked as a set. The helper re-reads the failing
+packet from the last shared IDR. Its coded bytes, presentation time and
+file position must match the original, and its layer picture orders must differ.
+The base POC must match every occupied time slot. The independently parsed
+EL group must contain every POC including the missing one exactly once.
+Only this combination with a rejected BL submission yields exit 4. The
+check covers single-slice groups of at most 32 slots with no leading pictures.
+
+An unrelated decoder failure, a single independent restart or unavailable
+timing stays on the ordinary failure path. A serving window does no diagnostic
+read ahead. The title record explains the lost pairing and grants no
+authority to shift metadata or to discard the enhancement layer. The
+later group must still prove its own alignment before any recovery.
+
+### Reproduce the decoder error and replay
+
+Run with the helper's FFmpeg, libplacebo and libdovi headers. The control
+muxes its own temporary Matroska files. It splits both layers with
+`dovi_split`, seeks the demuxer, submits BL pictures to the HEVC decoder
+and checks the helper's exit in child processes. The malformed case loses
+the POC 4 reference. One and four frame workers must both yield exit 4.
+An intact group, incomplete group, failure before the loss, changed source
+position, memory error or bounded window must keep exit 1.
+
+```sh
+set -eu
+work=$(mktemp -d "${TMPDIR:?}/refit-drift.XXXXXX")
+ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=64x64:rate=25 \
+  -frames:v 24 -c:v libx265 -pix_fmt yuv420p10le \
+  -x265-params pools=none:frame-threads=1:bframes=3:b-pyramid=0:b-adapt=0:keyint=8:min-keyint=8:open-gop=0:scenecut=0:log-level=error:repeat-headers=0 \
+  "$work/c.mkv"
+gc=-Wl,--gc-sections
+if [ "$(uname -s)" = Darwin ]; then gc=-Wl,-dead_strip; fi
+cc -std=c11 -O2 -ffunction-sections -fdata-sections "$gc" \
+  -Iclients/linux-player/packaging tools/dv_processing/controls/test_refit_drift.c \
+  $(pkg-config --cflags --libs libavformat libavcodec libavutil libplacebo) -o "$work/test"
+"$work/test" "$work/c.mkv" "$work/drift.mkv"
+```
+
 ## The methods
 
 | Method | What it is |
