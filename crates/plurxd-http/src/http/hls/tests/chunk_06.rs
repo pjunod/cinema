@@ -872,6 +872,17 @@ fn d6_unknown_aspect_fallback_lands_below_the_starved_rung_instead_of_refusing()
     assert_eq!(kept(reopen(route, false, Some(720)), false), Some((720, Sdr)));
     assert_eq!(kept(reopen(route, false, Some(900)), false), None);
     assert_eq!(kept(reopen(route, false, None), false), None);
+    // The intent alone names the height, and outranks an older body height.
+    for body_height in [None, Some(480)] {
+        let mut named = reopen(route, false, body_height);
+        named.intent = serde_json::from_value(serde_json::json!({
+            "lifetime_id":"viewer","recipe_revision":1,"destination_revision":1,
+            "transport_revision":1,"selection":{"quality":{"mode":"auto","height":720},
+            "codec":"auto","dynamic_range":"auto","audio_track":null,"audio_offset_ms":0,
+            "subtitles":{"mode":"off"}}}))
+        .expect("intent");
+        assert_eq!(kept(named, true), Some((720, Hdr10)));
+    }
     assert_eq!(kept(reopen(route, true, Some(720)), false), None);
     assert_eq!(kept(reopen(None, false, Some(720)), false), None);
     let mut stale_processed = row(1080, CandidateRoute::Encode);

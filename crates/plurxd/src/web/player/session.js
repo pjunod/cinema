@@ -152,6 +152,21 @@ function qualityCandidateNameable(p,candidate,audioSinks){
     ? p.abr.catalogAacClaimKey===PlaybackPolicy.aacClaimKey(audioSinks)
     : p.abr.catalogAudioClaimKey===PlaybackPolicy.audioSinkClaimKey(audioSinks);
 }
+// The height and grade of the encode this player shows now, for a reopen that
+// must keep the picture. The server states both for the session: at attach, on a
+// prepared commit and in every control answer. A quality being tried, a stale
+// catalogue key and `requestHdr10` say nothing about it. A continuous family
+// changes rows inside one session, and a rolled-back switch waits for its next
+// answer; there the row the player recorded as shown answers. A processed Dolby
+// Vision encode is an HDR10 row, though the server says what it delivers.
+function playingEncodePicture(p){
+  if(!p||p.copyHls) return null;
+  const row=(p.qualityCandidates||[]).find(candidate=>candidate.id===p.qualityCandidateId&&candidate.route==='encode');
+  const said=p.deliveredSelection?.sessionId===p.sessionId?p.deliveredSelection.selection:null;
+  if(said?.height>0&&!(row&&p.continuousQualityPresented&&p.continuousQuality&&!p.continuousQuality.closed))
+    return {height:said.height,hdr10:['hdr10','dolby_vision'].includes(said.dynamic_range||p.deliveredRange)};
+  return row?{height:row.target_height,hdr10:row.grade==='hdr10'}:null;
+}
 function playbackControlSelection(p,ownerBound=false){
   const retained=p&&p.qualityRetainedSelection;
   if(retained&&(p.controlIntentGeneration||0)===retained.intentGeneration

@@ -1627,7 +1627,8 @@ pub(crate) fn auto_encode_fallback<'a>(
 
 /// The encode a reopen for another audio output continues with. The new output
 /// can move the id of the row that was playing, so the client cannot name it.
-/// Only the audio changed: the picture keeps its height and grade. With no such
+/// Only the audio changed: the picture keeps its height and grade. The Auto
+/// intent names the height; a body height is the older statement. With no such
 /// row the ordinary Auto choice applies.
 pub(super) fn route_reopen_encode_candidate<'a>(
     catalog: &'a [plurx_core::playback::candidate::QualityCandidate],
@@ -1638,7 +1639,11 @@ pub(super) fn route_reopen_encode_candidate<'a>(
     {
         return None;
     }
-    let height = body.height?;
+    let height = match body.intent.as_ref().map(|intent| intent.selection.quality) {
+        Some(plurx_core::playback::DesiredQuality::Auto { height, .. }) => height,
+        _ => None,
+    }
+    .or(body.height)?;
     catalog
         .iter()
         .filter(|candidate| !candidate.processed_dv || candidate.playable())

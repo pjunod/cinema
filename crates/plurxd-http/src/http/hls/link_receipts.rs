@@ -2768,6 +2768,8 @@ mod tests {
             }))
             .expect("web create");
             if route {
+                // The web player names the picture in the Auto intent alone.
+                body.height = None;
                 body.previous_session_id = Some(uuid::Uuid::new_v4().to_string());
                 body.reopen_reason = Some(crate::transcode::ReopenReason::Route);
             }
