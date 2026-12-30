@@ -226,6 +226,7 @@ and on control (`400 invalid_control`).
 | `sharing_start_conflict` | 409 | The same `request_id` is starting, or was used for another request |
 | `sharing_start_capacity` | 429 | The import already plays its two transcodes, or the Plex server is busy |
 | `sharing_start_unavailable` | 503 | The Plex server, the import or the viewer's authority is unavailable; the file changed |
+| `sharing_start_receiver_refused` | 503 | This server refused before it asked Plex: the import is absent or inactive, the Plex switch is off (`reason` `plex_source_disabled`), or its locator key or grant is missing. Carries `step` `admission` and a `reason` |
 
 **Playing account (T4b).** On an owned server, the account that imported it
 plays under the import's token. Any other viewer whose own linked Plex

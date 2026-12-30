@@ -5619,7 +5619,9 @@ fetched token), `409 sharing_plex_token_rejected` (the server rejected the
 import's token, or the importing account unlinked; an administrator refreshes
 the import) and `503
 sharing_plex_account_unavailable` (plex.tv unreachable), `422 sharing_start_unsupported`, `409 sharing_start_conflict`, `429
-sharing_start_capacity` and `503 sharing_start_unavailable`. A dead import token answers the decision as well as the Start with `409
+sharing_start_capacity` and `503 sharing_start_unavailable`. A refusal before
+Plex is asked (no active import, or the Plex switch off) is `503
+sharing_start_receiver_refused` with `step` and `reason`. A dead import token answers the decision as well as the Start with `409
 sharing_plex_token_rejected`; its `message` tells an administrator what to do
 and anyone else whom to ask. Its `/decision`
 is answered from the Plex catalogue without a transcoder call: always
