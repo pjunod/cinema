@@ -82,16 +82,20 @@ import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
+import tv.plurx.app.data.capabilities
 import tv.plurx.app.player.PreplayTracks
 import tv.plurx.app.remote.RemoteChoice
+import tv.plurx.app.remote.RemoteDeferredEffect
 import tv.plurx.app.remote.RemoteOrder
 import tv.plurx.app.remote.RemoteOutcome
 import tv.plurx.app.remote.remoteAction
+import tv.plurx.app.ui.components.ItemArt
+import tv.plurx.app.ui.components.ItemArtwork
 import tv.plurx.app.ui.components.MediaRow
-import tv.plurx.app.ui.components.NetworkImage
-import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.qualityFacts
 import tv.plurx.app.ui.components.safeDisplayInsets
+import tv.plurx.app.ui.components.tallArt
+import tv.plurx.app.ui.components.wideArt
 import tv.plurx.app.ui.theme.Accent
 import tv.plurx.app.ui.theme.Bg
 import tv.plurx.app.ui.theme.Muted
@@ -162,11 +166,17 @@ internal fun EncoreTouchDetail(
     tabletop: DetailTabletop?,
     media: (@Composable () -> Unit)?,
     modifier: Modifier = Modifier,
+    shared: SharedPage? = null,
+    /** The companion remote's way to start a shared title: from the beginning, or where the main action would. */
+    remoteStart: ((fromStart: Boolean) -> RemoteDeferredEffect?)? = null,
 ) {
     val item = detail.item
     val side = pageSide()
     val scope = rememberCoroutineScope()
-    val video = best?.takeIf { item.isPlayableVideo }
+    val blocked = shared?.notice
+    val video = best?.takeIf { item.isPlayableVideo && blocked == null }
+    val busy = shared?.busy == true
+    LaunchedEffect(Unit) { shared?.onArrived?.invoke() }
     val edits = rememberDetailEdits(vm, item, annotations, onAnnotations, listedId, onReload)
     val download = rememberDetailDownload(vm, item, file.takeIf { item.isPlayable || item.isBook })
     var panel by remember(item.id) { mutableStateOf<DetailPanel?>(null) }
@@ -182,7 +192,7 @@ internal fun EncoreTouchDetail(
     LaunchedEffect(detail) {
         if (item.kind == "show") seasons = detail.children.filter { it.kind == "season" }
         else if (showId != null && (item.kind == "season" || item.kind == "episode"))
-            catchingUnlessCancelled { vm.itemDetail(showId) }.getOrNull()?.let { show -> seasons = show.children.filter { it.kind == "season" } }
+            catchingUnlessCancelled { vm.titleChildren(showId) }.getOrNull()?.let { children -> seasons = children.filter { it.kind == "season" } }
     }
     // A show opens on the season Play is in, once that is known.
     val season = picked ?: if (pending || seasons.isEmpty()) null
@@ -192,7 +202,7 @@ internal fun EncoreTouchDetail(
     LaunchedEffect(detail, season, attempt) {
         val id = season ?: return@LaunchedEffect
         refused = false
-        val children = if (id == item.id) detail.children else catchingUnlessCancelled { vm.itemDetail(id) }.getOrNull()?.children
+        val children = if (id == item.id) detail.children else catchingUnlessCancelled { vm.titleChildren(id) }.getOrNull()
         if (children == null) refused = id !in loaded else loaded = loaded + (id to children.filter { it.kind == "episode" })
     }
     // The page's own episodes: a season's, or those of a show without seasons.
@@ -219,8 +229,9 @@ internal fun EncoreTouchDetail(
 
     @Composable
     fun Facts() {
-        best?.let(::qualityFacts)?.takeIf { it.isNotEmpty() }?.let { EncoreFactsLine("", it) }
-        annotations?.ratings?.takeIf { it.isNotEmpty() && listedId == item.id }?.let { ratings ->
+        val from = item.shared?.serverName
+        pageFacts(best, detail).takeIf { it.isNotEmpty() || from != null }?.let { EncoreFactsLine("", it, from = from) }
+        (annotations?.ratings?.takeIf { listedId == item.id } ?: shared?.ratings)?.takeIf { it.isNotEmpty() }?.let { ratings ->
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { ratings.forEach { RatingChip(it) } }
         }
     }
@@ -228,27 +239,28 @@ internal fun EncoreTouchDetail(
     val watched = item.rollup?.let { it.leaves > 0 && it.watched >= it.leaves } ?: (item.watch?.watched == true)
     // Three at most, the likeliest first; More has the rest.
     val secondary = buildList<@Composable (Modifier) -> Unit> {
-        fun action(key: String, label: String, icon: ImageVector, busy: Boolean = false, press: () -> Unit) = add { at ->
+        fun action(key: String, label: String, icon: ImageVector, busy: Boolean = false, deferred: (() -> RemoteDeferredEffect?)? = null, press: () -> Unit) = add { at ->
             EncoreButton(
                 label, { if (!busy) press() }, icon = icon, busy = busy, compact = true,
-                modifier = at.remoteAction("detail:$key", label, enabled = !busy) { press(); RemoteOutcome.Applied },
+                modifier = at.remotePress("detail:$key", label, enabled = !busy, deferred = deferred, press = press),
             )
         }
-        onStartOver?.let { action("start-over", "Start over", Icons.Filled.Refresh, press = it) }
+        onStartOver?.takeIf { blocked == null }?.let { action("start-over", "Start over", Icons.Filled.Refresh, busy = busy, deferred = remoteStart?.let { start -> { start(true) } }, press = it) }
         if (listedId != null) action("watchlist", if (annotations?.watchlist == true) "On watchlist" else "Watchlist", if (annotations?.watchlist == true) Icons.Filled.Check else Icons.Filled.Add, busy = annotations == null) { edits.toggle("watchlist") }
         download?.let { action("download", it.label, Icons.Filled.Download, busy = !it.enabled, press = it.press) }
-        if (item.kind == "show") action("favorite", if (annotations?.favorite == true) "Favorited" else "Favorite", if (annotations?.favorite == true) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, busy = annotations == null) { edits.toggle("favorite") }
-        if (item.kind != "photo" && !item.isBook) action("watched", if (watched) "Mark unwatched" else "Mark watched", if (watched) Icons.Filled.Refresh else Icons.Filled.CheckCircle, busy = edits.marking) { edits.mark(!watched) }
+        if (item.kind == "show" && item.capabilities.lists) action("favorite", if (annotations?.favorite == true) "Favorited" else "Favorite", if (annotations?.favorite == true) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder, busy = annotations == null) { edits.toggle("favorite") }
+        if (item.kind != "photo" && !item.isBook && item.capabilities.markWatched && shared?.canMark != false) action("watched", if (watched) "Mark unwatched" else "Mark watched", if (watched) Icons.Filled.Refresh else Icons.Filled.CheckCircle, busy = edits.marking) { edits.mark(!watched) }
     }.take(3)
 
     @Composable
     fun Actions() {
-        primary.takeIf { it != null || pending }.let { action ->
+        blocked?.let { SharedNoticeLines(it) }
+        (if (blocked != null) "Try again" to shared.onRetry else primary).takeIf { it != null || pending }.let { action ->
             if (action != null || pending) EncoreButton(
-                action?.first ?: "Play", { action?.second?.invoke() }, primary = true, busy = action == null,
-                icon = if (item.kind == "photo") Icons.Filled.Image else if (item.isBook) Icons.AutoMirrored.Filled.MenuBook else Icons.Filled.PlayArrow,
+                action?.first ?: "Play", { if (!busy) action?.second?.invoke() }, primary = true, busy = action == null || busy,
+                icon = if (blocked != null) Icons.Filled.Refresh else if (item.kind == "photo") Icons.Filled.Image else if (item.isBook) Icons.AutoMirrored.Filled.MenuBook else Icons.Filled.PlayArrow,
                 modifier = Modifier.fillMaxWidth().focusRequester(primaryFocus)
-                    .remoteAction("detail:play", action?.first ?: "Play", enabled = action != null) { action?.second?.invoke(); RemoteOutcome.Applied },
+                    .remotePress("detail:play", action?.first ?: "Play", enabled = action != null && !busy, deferred = remoteStart?.let { start -> { start(false) } }) { action?.second?.invoke() },
             )
         }
         notice?.let { Text(it, color = Muted, style = MaterialTheme.typography.bodyMedium) }
@@ -302,6 +314,8 @@ internal fun EncoreTouchDetail(
                 add(DetailPart("detail-episode:${episode.id}") {
                     TouchEpisodeRow(
                         episode, stills, side, listOfNotNull(episode.runtime_ms?.takeIf { it > 0 && episode.watch?.watched == true }?.let(::encoreDuration), encoreEpisodeState(episode, binge).ifEmpty { null }).joinToString(" · "), starting = startingEpisodeId == episode.id,
+                        // Its file is not known here; the start takes the first that can be played, as a press does.
+                        remotePlay = shared?.let { page -> { page.remotePlay(episode.id, null, resumableStartMs(episode.watch?.position_ms ?: 0L, episode.watch?.duration_ms ?: episode.runtime_ms), PreplayTracks.NONE) } },
                         onPlay = { onPlayEpisode(episode) }, onOpen = if (episode.id == item.id) null else ({ onOpenItem(episode.id) }),
                     )
                 })
@@ -331,8 +345,9 @@ internal fun EncoreTouchDetail(
 
         RemoteOrder((buildList {
             add("detail:back"); add("detail:more")
-            if (primary != null) add("detail:play")
-            if (onStartOver != null) add("detail:start-over")
+            if (primary != null || blocked != null) add("detail:play")
+            if (onStartOver != null && blocked == null) add("detail:start-over")
+            if (shared?.canMark == true) add("detail:watched")
             if (listedId != null) add("detail:watchlist")
             if (download != null) add("detail:download")
             if (video != null) add("detail:selection")
@@ -348,7 +363,7 @@ internal fun EncoreTouchDetail(
         @Composable
         fun Header(titles: Boolean, clamp: Int?) {
             Box {
-                if (titles) TouchArtwork(item.backdrop ?: item.poster, art)
+                if (titles) TouchArtwork(item.wideArt, art)
                 Column(
                     Modifier.fillMaxWidth().padding(horizontal = side).padding(top = if (titles) art - 76.dp else 12.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -394,7 +409,7 @@ internal fun EncoreTouchDetail(
             ) {
                 if (about) item("about") {
                     Row(Modifier.padding(horizontal = side), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        NetworkImage(imageUrl(item.poster ?: item.backdrop), Modifier.padding(top = 24.dp).width(160.dp).aspectRatio(2f / 3f).clip(encoreCorner(8.dp)))
+                        ItemArtwork(item.tallArt, Modifier.padding(top = 24.dp).width(160.dp).aspectRatio(2f / 3f).clip(encoreCorner(8.dp)))
                         Column(Modifier.weight(1f).padding(top = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             EncoreHeading("About")
                             Text(synopsis ?: "No description yet.", color = Muted, style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp))
@@ -412,8 +427,8 @@ internal fun EncoreTouchDetail(
         DetailPanel.Tracks -> video?.let { TracksPanel(vm, it, detail.files, tracks, onTracks, onVersion, onReload, closePanel) }
         DetailPanel.More -> DetailMorePanel(
             vm, detail, annotations, listedId, edits, onOpenItem,
-            onFile = if (video != null) ({ next = DetailPanel.File }) else null, onClose = closePanel,
-            extra = if (item.kind in setOf("movie", "show", "episode")) listOf(RemoteChoice("channel", "Make a channel", false, "A channel that plays this and titles like it") { onMakeChannel(item); RemoteOutcome.Applied }) else emptyList(),
+            onFile = if (video != null && item.capabilities.fileDetails) ({ next = DetailPanel.File }) else null, onClose = closePanel, canMark = shared?.canMark != false,
+            extra = if (item.capabilities.makeChannel && item.kind in setOf("movie", "show", "episode")) listOf(RemoteChoice("channel", "Make a channel", false, "A channel that plays this and titles like it") { onMakeChannel(item); RemoteOutcome.Applied }) else emptyList(),
         )
         DetailPanel.File -> video?.let { DetailFilePanel(vm, it, closePanel) }
     }
@@ -427,9 +442,9 @@ internal fun watchedLine(episodes: List<Item>): String {
 }
 
 @Composable
-private fun TouchArtwork(art: String?, height: Dp) {
+private fun TouchArtwork(art: ItemArt?, height: Dp) {
     Box(Modifier.fillMaxWidth().height(height)) {
-        NetworkImage(imageUrl(art), Modifier.fillMaxSize())
+        ItemArtwork(art, Modifier.fillMaxSize())
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
             0f to Bg.copy(alpha = 0.45f), 0.3f to Bg.copy(alpha = 0f), 0.45f to Bg.copy(alpha = 0f), 0.82f to Bg.copy(alpha = 0.8f), 1f to Bg,
         )))
@@ -518,17 +533,17 @@ private fun Synopsis(text: String, lines: Int) {
 
 /** An episode: its still plays it, its words open its own page. */
 @Composable
-private fun TouchEpisodeRow(episode: Item, still: Dp, side: Dp, state: String, starting: Boolean, onPlay: () -> Unit, onOpen: (() -> Unit)?) {
+private fun TouchEpisodeRow(episode: Item, still: Dp, side: Dp, state: String, starting: Boolean, remotePlay: (() -> RemoteDeferredEffect?)?, onPlay: () -> Unit, onOpen: (() -> Unit)?) {
     val title = if (episode.episode_number != null) "${episode.episode_number}. ${episode.title}" else episode.title
     val watched = episode.watch?.watched == true
     Row(Modifier.fillMaxWidth().padding(horizontal = side, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier.width(still).aspectRatio(16f / 9f).clip(encoreCorner(8.dp)).background(SurfaceHi)
-                .remoteAction("detail-episode:${episode.id}", title, enabled = !starting) { onPlay(); RemoteOutcome.Applied }
+                .remotePress("detail-episode:${episode.id}", title, enabled = !starting, deferred = remotePlay, press = onPlay)
                 .clickable(enabled = !starting, role = Role.Button, onClick = onPlay)
                 .semantics { contentDescription = "Play $title" },
         ) {
-            NetworkImage(imageUrl(episode.backdrop ?: episode.poster), Modifier.fillMaxSize())
+            ItemArtwork(episode.wideArt, Modifier.fillMaxSize())
             Box(Modifier.align(Alignment.Center).size(32.dp).background(VideoChrome.background.copy(alpha = 0.62f), CircleShape), contentAlignment = Alignment.Center) {
                 if (starting) CircularProgressIndicator(Modifier.size(20.dp), color = VideoChrome.text, strokeWidth = 2.dp)
                 else Icon(Icons.Filled.PlayArrow, contentDescription = null, tint = VideoChrome.text, modifier = Modifier.size(20.dp))

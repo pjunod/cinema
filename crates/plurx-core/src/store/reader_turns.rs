@@ -52,9 +52,10 @@ pub(crate) use reader_turn_group;
 
 /// The group a job kind records its wants for: [`reader_turn_group!`], and
 /// [`SOUNDTRACK_GROUP`] for the whole-file soundtrack checks a viewer's start
-/// queued. That group is not in the installed triggers, so it is never
-/// charged, and the checks' claims are never refused. The copy index a
-/// viewer's start asked for joins it ([`want_for_coordination`]).
+/// queued. That group is not in the installed triggers, so the checks are
+/// never charged and their claims never refused. The copy index a viewer's
+/// start asked for joins it ([`want_for_coordination`]), and its reads are
+/// charged to it ([`play_charge`]).
 macro_rules! reader_want_group {
     ($kind:literal) => {
         concat!(
@@ -68,7 +69,7 @@ macro_rules! reader_want_group {
 }
 pub(crate) use reader_want_group;
 
-/// The uncharged group of the whole-file reads a viewer's start asked for
+/// The group of the whole-file reads a viewer's start asked for
 /// (soundtrack checks and copy indexes), as an SQL literal. The name is in
 /// stored rows and older binaries, so it stays.
 pub(crate) const SOUNDTRACK_GROUP: &str = "'soundtracks'";
@@ -108,8 +109,10 @@ pub(crate) fn other_groups_turn(key: &str, group: &str, now: &str) -> String {
 
 /// Output preparation has no turns of its own and learns of work only when a
 /// reader is free, so one preparation after another could keep a disk from a
-/// read a viewer's start asked for. It leaves `$key` alone while such a read
-/// wants it. `$kind` and `$now` are SQL expressions.
+/// read a viewer's start asked for. It leaves `$key` alone while it is the
+/// turn of such a read, and not while that read waits for groups that were
+/// served less: a row of plays would then never let a preparation start.
+/// `$kind` and `$now` are SQL expressions.
 macro_rules! output_waits_for_start {
     ($kind:literal, $key:literal, $now:literal) => {
         concat!(
@@ -121,7 +124,9 @@ macro_rules! output_waits_for_start {
             $key,
             " AND start_read.grp='soundtracks' AND start_read.wanted_at_ms>",
             $now,
-            "-60000))"
+            "-60000) AND NOT ",
+            $crate::store::reader_turns::claim_reader_turn!($key, "'soundtracks'", $now),
+            ")"
         )
     };
 }
@@ -379,17 +384,127 @@ pub(crate) fn starts_uncharged_wait(key: &str, group: &str, now: &str) -> String
 fn join_level_sql() -> String {
     format!(
         "INSERT INTO reader_turn_service(resource_key,grp,served_ms)
-         SELECT json_extract(join_.value,'$.key'),json_extract(join_.value,'$.grp'),COALESCE(
+         SELECT json_extract(join_.value,'$.key'),json_extract(join_.value,'$.grp'),{}
+         FROM json_each($1,'$.joins') join_ WHERE 1
+         ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=MAX(reader_turn_service.served_ms,excluded.served_ms)",
+        join_level(
+            "json_extract(join_.value,'$.key')",
+            "json_extract(join_.value,'$.grp')",
+            "json_extract($1,'$.now_ms')"
+        )
+    )
+}
+
+/// The charge at which `group` joins the groups that wait on `key`.
+fn join_level(key: &str, group: &str, now: &str) -> String {
+    format!(
+        "COALESCE(
            (SELECT MIN(COALESCE(other.served_ms,0)) FROM reader_turn_wants want
               LEFT JOIN reader_turn_service other ON other.resource_key=want.resource_key AND other.grp=want.grp
-              WHERE want.resource_key=json_extract(join_.value,'$.key') AND want.grp!=json_extract(join_.value,'$.grp')
-                AND want.wanted_at_ms>json_extract($1,'$.now_ms')-{WANT_MS}),
+              WHERE want.resource_key={key} AND want.grp!={group} AND want.wanted_at_ms>{now}-{WANT_MS}),
            (SELECT MAX(served_ms) FROM reader_turn_service other
-              WHERE other.resource_key=json_extract(join_.value,'$.key') AND other.grp!=json_extract(join_.value,'$.grp')),
-           0)
-         FROM json_each($1,'$.joins') join_ WHERE 1
-         ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=excluded.served_ms"
+              WHERE other.resource_key={key} AND other.grp!={group} AND other.grp NOT IN ({PLAY_MS},{PLAY_ANALYSIS})),
+           0)"
     )
+}
+
+/// Rows that live only inside [`play_charge`]'s transaction: the time to
+/// charge a play's index on a key, and what `analysis` had been charged there.
+const PLAY_MS: &str = "'play#ms'";
+const PLAY_ANALYSIS: &str = "'play#analysis'";
+
+/// The statements before and after a write that starts or renews the lease of
+/// a play's index. The triggers charge that lease to `analysis`, whose
+/// ordinary builds would pay for it, and their text is fixed. These put
+/// `analysis` back and charge the group the play waits in. They must share
+/// one transaction with the write.
+///
+/// `keys` is a query of `(resource_key, ms)`, the keys the write charges and
+/// the time, evaluated before the write; it finds none when the write will
+/// change nothing. Every statement reads `$1`, the request all of them are
+/// given: a store refuses a parameter a statement does not name. Time is charged only while another group waits, as the
+/// triggers do, but here `analysis` is another group.
+pub(super) fn play_charge(keys: &str, now: &str) -> ([String; 2], [String; 4]) {
+    let before = [
+        format!(
+            "INSERT INTO reader_turn_service(resource_key,grp,served_ms)
+             SELECT charged.resource_key,{PLAY_MS},CASE WHEN EXISTS(SELECT 1 FROM reader_turn_wants want
+                 WHERE want.resource_key=charged.resource_key AND want.grp!={SOUNDTRACK_GROUP}
+                   AND want.wanted_at_ms>{now}-{WANT_MS}) THEN charged.ms ELSE 0 END
+             FROM ({keys}) charged WHERE charged.resource_key LIKE 'source_io:%'
+             ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=excluded.served_ms"
+        ),
+        format!(
+            "INSERT INTO reader_turn_service(resource_key,grp,served_ms)
+             SELECT was.resource_key,{PLAY_ANALYSIS},was.served_ms FROM reader_turn_service was
+             WHERE json_valid($1) AND was.grp={ANALYSIS_GROUP} AND EXISTS(SELECT 1 FROM reader_turn_service play
+               WHERE play.resource_key=was.resource_key AND play.grp={PLAY_MS})
+             ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=excluded.served_ms"
+        ),
+    ];
+    let after = [
+        format!(
+            "UPDATE reader_turn_service SET served_ms=(SELECT was.served_ms FROM reader_turn_service was
+               WHERE was.resource_key=reader_turn_service.resource_key AND was.grp={PLAY_ANALYSIS})
+             WHERE json_valid($1) AND grp={ANALYSIS_GROUP} AND EXISTS(SELECT 1 FROM reader_turn_service was
+               WHERE was.resource_key=reader_turn_service.resource_key AND was.grp={PLAY_ANALYSIS})"
+        ),
+        format!(
+            "DELETE FROM reader_turn_service WHERE json_valid($1) AND grp={ANALYSIS_GROUP}
+               AND EXISTS(SELECT 1 FROM reader_turn_service play
+                 WHERE play.resource_key=reader_turn_service.resource_key AND play.grp={PLAY_MS})
+               AND NOT EXISTS(SELECT 1 FROM reader_turn_service was
+                 WHERE was.resource_key=reader_turn_service.resource_key AND was.grp={PLAY_ANALYSIS})"
+        ),
+        format!(
+            "INSERT INTO reader_turn_service(resource_key,grp,served_ms)
+             SELECT play.resource_key,{SOUNDTRACK_GROUP},play.served_ms+{}
+             FROM reader_turn_service play WHERE play.grp={PLAY_MS} AND play.served_ms>0
+             ON CONFLICT(resource_key,grp) DO UPDATE SET served_ms=reader_turn_service.served_ms
+               +(SELECT play.served_ms FROM reader_turn_service play
+                 WHERE play.resource_key=excluded.resource_key AND play.grp={PLAY_MS})",
+            join_level("play.resource_key", SOUNDTRACK_GROUP, now)
+        ),
+        format!("DELETE FROM reader_turn_service WHERE json_valid($1) AND grp IN ({PLAY_MS},{PLAY_ANALYSIS})"),
+    ];
+    (before, after)
+}
+
+/// Another group than the one reads a viewer's start asked for wait in wants
+/// `key` now.
+pub(crate) fn others_want(key: &str, now: &str) -> String {
+    format!(
+        "({key} LIKE 'source_io:%' AND EXISTS(SELECT 1 FROM reader_turn_wants waiting WHERE waiting.resource_key={key}
+          AND waiting.grp!={SOUNDTRACK_GROUP} AND waiting.wanted_at_ms>{now}-{WANT_MS}))"
+    )
+}
+
+/// Whether the read of a play's index should give its reader up: the phase
+/// has held it for [`SLICE_MS`] and it is another group's turn on a key.
+pub(super) async fn play_slice_over<T: QueueSql + ?Sized>(
+    store: &T,
+    lease_id: &str,
+    now_ms: i64,
+) -> Result<bool, StoreError> {
+    if lease_id.is_empty() || now_ms < 0 {
+        return Err(StoreError::Task("invalid reader turn query".into()));
+    }
+    let now = "json_extract($1,'$.now_ms')";
+    let turn = other_groups_turn("held_key.value", SOUNDTRACK_GROUP, now);
+    let rows = store
+        .queue_sql(
+            format!(
+                "SELECT 'true' AS result_json WHERE EXISTS(SELECT 1 FROM source_leases held,json_each(held.resource_keys_json) held_key
+                  WHERE held.owner_kind='analysis' AND held.lease_id=json_extract($1,'$.lease_id')
+                    AND held.phase='active' AND held.expires_at_ms>{now}
+                    AND held.started_at_ms<={now}-{SLICE_MS} AND {turn})"
+            ),
+            encode(&serde_json::json!({"lease_id": lease_id, "now_ms": now_ms}))?,
+            false,
+            false,
+        )
+        .await?;
+    Ok(!rows.is_empty())
 }
 
 #[derive(serde::Deserialize)]
