@@ -1035,6 +1035,8 @@ mod tests {
         client.wait_until_healthy_db().await;
         assert!(client.has_retained_startup_resources());
         let state = client.inner.state.as_ref().unwrap();
+        let pool = state.raft_db.read_pool.clone();
+        let reader = pool.get().await.expect("hold a read lease across shutdown");
         let wal = state.raft_db.wal_status.clone();
         let membership = client
             .local_db_raft_metrics()
@@ -1108,6 +1110,15 @@ mod tests {
         );
         release.send(()).unwrap();
         drop(pending_tls);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while pool.status().size > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle readers drained while the final lease is still checked out");
+        assert!(probe.try_lock().is_err(), "borrowed SQLite reader still owns storage");
+        drop(reader);
         tokio::time::timeout(Duration::from_secs(15), drained)
             .await
             .unwrap()
@@ -1121,6 +1132,8 @@ mod tests {
             state.raft_db.sql_writer.is_disconnected(),
             "SQL writer must be terminal before lease release"
         );
+        assert!(pool.is_closed(), "a retained client cannot reuse the old image");
+        assert_eq!(pool.status().size, 0, "no staged SQLite handle may survive");
         assert!(!client.has_retained_startup_resources());
         probe.try_lock().unwrap();
         let _raft = TcpListener::bind(raft).unwrap();
