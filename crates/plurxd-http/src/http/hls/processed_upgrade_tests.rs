@@ -405,7 +405,9 @@ fn a_scan_without_full_layer_detail_has_a_distinct_status() {
     assert_eq!(status.reason_code.as_deref(), Some("dv_no_full_layer"));
     assert_eq!(status.reason.as_deref(), Some(message));
     assert_eq!(
-        processing_skip(&session, &generation).unwrap().reason,
+        processing_skip(&session, &generation)
+            .expect("the scan explains the unused layer")
+            .reason,
         message
     );
 }
