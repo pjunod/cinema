@@ -278,6 +278,10 @@ class SharedTitlePageTest {
 
     /** Lets calls in flight come back. */
     private fun awaits(text: String) = until(text) { rig.shows(text) }
+    /** The seasons and episodes arrive after the title, so a row to scroll to may not be there yet. */
+    private fun scrollsTo(text: String) = until("a row with $text") {
+        try { compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText(text, substring = true)); true } catch (_: AssertionError) { false }
+    }
     private fun until(what: String, condition: () -> Boolean) = try { compose.waitUntil(10_000) { rig.settle(); condition() } } catch (late: Throwable) { throw AssertionError("$what; asked $asked; shown ${words()}", late) }
 
     /** Set PLURX_SHARED_CAPTURE_DIR to keep a picture of the whole screen. */
@@ -614,9 +618,9 @@ class SharedTitlePageTest {
         open("124", tab = true)
         awaits("Resume S2 · E4")
         listOf("Harbor Lights", "24 min left", "Start over", "Mark watched", "From Juniper").forEach { assertTrue("$it in ${words()}", rig.shows(it)) }
-        compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Season 2", substring = true))
+        scrollsTo("Season 2")
         assertTrue(rig.shows("Season 1"))
-        compose.onNode(hasTestTag("encore-detail")).performScrollToNode(hasText("Slack Tide", substring = true))
+        scrollsTo("Slack Tide")
         assertEquals(emptyList<String>(), decisions)
         keep("and-tab-shared-title")
     }
