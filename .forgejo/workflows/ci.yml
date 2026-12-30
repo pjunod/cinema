@@ -1039,7 +1039,8 @@ jobs:
 
   cluster_transport_recovery_contracts:
     name: cluster transport recovery contracts
-    if: ${{ false }}
+    if: github.server_url != 'https://github.com' && (true)
+    # A one-job CI Fleet VM of the heavy label class.
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:0bceeb18293884dc3dd0fb4a8b1516d8083f69bdde97f7ad779c81d2945b34bc
@@ -1122,11 +1123,15 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery_voter:
-    if: ${{ false }}
     name: cluster transport recovery voter role
     # Cost gate, not data: no output or artifact of the contracts job is read.
     # A 30 min contract failure stops two 225 min role campaigns, each
     # holding a heavy VM, from starting for nothing.
+    needs: [cluster_transport_recovery_contracts]
+    if: >-
+      github.server_url != 'https://github.com' && (
+      true &&
+      needs.cluster_transport_recovery_contracts.result == 'success' )
     # A one-job CI Fleet VM of the heavy label class.
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
@@ -1235,11 +1240,15 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery_learner:
-    if: ${{ false }}
     name: cluster transport recovery learner role
     # Cost gate, not data: no output or artifact of the contracts job is read.
     # A 30 min contract failure stops two 225 min role campaigns, each
     # holding a heavy VM, from starting for nothing.
+    needs: [cluster_transport_recovery_contracts]
+    if: >-
+      github.server_url != 'https://github.com' && (
+      true &&
+      needs.cluster_transport_recovery_contracts.result == 'success' )
     # A one-job CI Fleet VM of the heavy label class.
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
@@ -1348,8 +1357,12 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_transport_recovery:
-    if: ${{ false }}
     name: cluster transport recovery campaign
+    needs:
+      - cluster_transport_recovery_contracts
+      - cluster_transport_recovery_voter
+      - cluster_transport_recovery_learner
+    if: github.server_url != 'https://github.com' && (always() && true)
     # A one-job CI Fleet VM of the heavy label class.
     runs-on: [ci-fleet-plurx-heavy-v1]
     container:
@@ -1497,7 +1510,7 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_wal:
-    if: github.server_url != 'https://github.com'
+    if: ${{ false }}
     name: replicated WAL recovery contracts
     # Retained outcomes still require compiling the large current native targets.
     # A one-job CI Fleet VM of the heavy label class.
