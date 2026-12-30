@@ -90,6 +90,10 @@ final class EncoreChannelChange: ObservableObject {
     /// Whether the picture is still another channel's than the one named.
     func waits(watching: String?) -> Bool { target.map { $0.id != watching } ?? false }
 
+    /// Whether Pause has to wait. It also does while the channel on screen is
+    /// started again, since the picture coming would undo it.
+    func pauseWaits(watching: String?, busy: Bool) -> Bool { waits(watching: watching) || (target != nil && busy) }
+
     /// The channel that needs no start when it is chosen: the one on screen,
     /// unless another is being joined or its picture has broken off.
     static func playing(watching: String?, busy: Bool, failed: Bool) -> String? { busy || failed ? nil : watching }
@@ -583,7 +587,7 @@ struct EncoreChannelFullScreen: View {
         let row = EncoreChannelControl.row(controller.resolved?.capabilities, changing: changing)
         return HStack(spacing: 20) {
             ForEach(row, id: \.self) { control in
-                Button { press(control) } label: { label(control).opacity(control == .playPause && changing ? 0.4 : 1) }
+                Button { press(control) } label: { label(control).opacity(control == .playPause && pauseWaits ? 0.4 : 1) }
                     .focused(focus, equals: .control(control))
                     .modifier(controlInput(control, row: row, focus: focus))
                     .accessibilityIdentifier("channel-player-" + Self.identifier(control))
@@ -684,9 +688,10 @@ struct EncoreChannelFullScreen: View {
         EncoreChannelChange.playing(watching: controller.watching?.id, busy: controller.busy, failed: failure != nil)
     }
     private var changing: Bool { change.waits(watching: controller.watching?.id) }
+    private var pauseWaits: Bool { change.pauseWaits(watching: controller.watching?.id, busy: controller.busy) }
 
     /// Pause is about the picture, which while the channel changes is another's.
-    private func togglePause() { if !changing { Task { await controller.togglePause() } } }
+    private func togglePause() { if !pauseWaits { Task { await controller.togglePause() } } }
 
     private func watch(_ target: LibraryChannel) async { await state.watch(target, controller: controller) }
 

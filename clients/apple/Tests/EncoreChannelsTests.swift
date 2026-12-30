@@ -269,6 +269,18 @@ final class EncoreChannelsTests: XCTestCase {
         XCTAssertTrue(EncoreChannelControl.row(nil, changing: true).contains(.playPause), "it keeps its place, and focus")
     }
 
+    func testPauseWaitsWhileTheChannelOnScreenIsStartedAgain() async {
+        let change = EncoreChannelChange(pause: Waits().wait)
+        XCTAssertFalse(change.pauseWaits(watching: "a", busy: false))
+        change.select(channel(id: "a"), playing: nil) { _ in }
+        XCTAssertFalse(change.waits(watching: "a"), "the picture is no other channel's")
+        XCTAssertTrue(change.pauseWaits(watching: "a", busy: true))
+        XCTAssertFalse(change.pauseWaits(watching: "a", busy: false), "it plays, still named for a moment")
+        change.select(channel(id: "b"), playing: "a") { _ in }
+        XCTAssertTrue(change.pauseWaits(watching: "a", busy: false))
+        await settle()
+    }
+
     func testARebuiltScheduleReplacesTheOldOneOnlyWhereTheyOverlap() {
         let schedule = EncoreChannelsSchedule(now: Int(start / 1_000))
         schedule.merge([programme("Old", item: 1, minutes: 60), programme("Kept", item: 2, minutes: 60, from: 60),
