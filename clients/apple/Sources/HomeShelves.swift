@@ -97,7 +97,8 @@ extension AppModel {
     /// Home's sections in the server's order, without library rows and a
     /// Shortcuts row that have nothing to show.
     var homeSections: [HomeSection] {
-        HomeSectionOrder.sections(rows: homeRows).filter { section in
+        HomeSectionOrder.sections(rows: homeRows,
+                                  fallbackLibraries: homeRowsFailed ? libraries.map(\.id) : []).filter { section in
             switch section {
             case .library, .shared: return homeShelf(section) != nil
             case .shortcuts: return !homeTiles.isEmpty

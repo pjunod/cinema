@@ -294,6 +294,8 @@ struct CustomizeHomeView: View {
                Up / Down move between libraries   the Shortcuts row (right):
                Left / Right change the place      each tile, Add a shortcut
                Down from the last reaches Set all libraries to.
+               Right from a library at Row moves into the Shortcuts
+               row; Left there returns to that library.
    Rows        [ name ] [ Shown ]                 Select on a name picks the row
                Up / Down move between rows        up; Up / Down then move it, and
                                                   Select or Menu puts it down.
@@ -319,6 +321,8 @@ struct CustomizeHomeView: View {
     @State private var held: String?
     @State private var adding = false
     @State private var editingShortcut: String?
+    /// The library the remote last left, for Left from the Shortcuts panel.
+    @State private var lastLibrary: String?
     @FocusState private var focus: Focus?
 
     var body: some View {
@@ -436,9 +440,12 @@ struct CustomizeHomeView: View {
         .focused($focus, equals: .library(key))
         .onMoveCommand { direction in
             let at = keys.firstIndex(of: key) ?? 0
+            lastLibrary = key
             switch direction {
             case .up: focus = at > 0 ? .library(keys[at - 1]) : .tab(.libraries)
             case .down: focus = at + 1 < keys.count ? .library(keys[at + 1]) : .setAll(.off)
+            case .right where place == .row:
+                focus = panelKeys.first ?? .library(key)
             case .left, .right:
                 editor.draft.setPlace(place.stepped(by: direction == .left ? -1 : 1), for: key)
                 focus = .library(key)
@@ -447,6 +454,24 @@ struct CustomizeHomeView: View {
         }
         .accessibilityLabel("\(editor.title(key)), \(place.label)")
         .accessibilityIdentifier("customize-library-" + key)
+    }
+
+    /// The Shortcuts panel's focusable items, top to bottom.
+    private var panelKeys: [Focus] {
+        editor.draft.shortcuts.map(Focus.shortcut) + (editor.additions(model.features).isEmpty ? [] : [.add])
+    }
+
+    private func movePanelFocus(from item: Focus, _ direction: MoveCommandDirection) {
+        let items = panelKeys
+        let at = items.firstIndex(of: item) ?? 0
+        switch direction {
+        case .up: focus = at > 0 ? items[at - 1] : .tab(.libraries)
+        case .down: focus = at + 1 < items.count ? items[at + 1] : item
+        case .left:
+            let keys = editor.document?.libraries.map(\.key) ?? []
+            focus = (lastLibrary ?? keys.first).map(Focus.library) ?? .tab(.libraries)
+        default: focus = item
+        }
     }
 
     private func shortcutPanel(_ document: HomeLayoutDocument) -> some View {
@@ -464,12 +489,14 @@ struct CustomizeHomeView: View {
                         Text(editor.title(key)).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .focused($focus, equals: .shortcut(key))
+                    .onMoveCommand { movePanelFocus(from: .shortcut(key), $0) }
                 }
                 if !editor.additions(model.features).isEmpty {
                     Button { adding = true } label: {
                         Label("Add a shortcut", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .focused($focus, equals: .add)
+                    .onMoveCommand { movePanelFocus(from: .add, $0) }
                 }
                 Text(customizeHomeShortcutHelp).font(.system(size: 22)).foregroundStyle(Palette.muted)
             }

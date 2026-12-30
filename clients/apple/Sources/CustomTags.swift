@@ -152,11 +152,12 @@ enum HomeSectionOrder {
     ]
 
     /// Sections to draw. `nil` (no answer, 404, or an error) is the standard
-    /// Home. `libraries`, which older apps draw, and unknown keys are ignored;
-    /// built-ins missing from `layout` are hidden; a `row:N` entry whose body is
-    /// absent is dropped.
-    static func sections(rows: HomeRows?) -> [HomeSection] {
-        guard let rows else { return standard }
+    /// Home, followed by a row for each of `fallbackLibraries`: this server's,
+    /// once the read has failed, and none while it is still loading. `libraries`,
+    /// which older apps draw, and unknown keys are ignored; built-ins missing
+    /// from `layout` are hidden; a `row:N` entry whose body is absent is dropped.
+    static func sections(rows: HomeRows?, fallbackLibraries: [Int] = []) -> [HomeSection] {
+        guard let rows else { return standard + fallbackLibraries.map(HomeSection.library) }
         var out: [HomeSection] = []
         for entry in rows.layout {
             switch entry.key {

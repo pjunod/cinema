@@ -131,8 +131,10 @@ function homeRegions(p,libraryRow){
       out+=slot("rows",key,row?homeRowRail(id,row):"");
     }
   }
-  const libraries=p.previewsPending?`<div class="empty">Loading library previews…</div>`
-    :p.previewsError?`<div class="empty">Library previews are unavailable right now.</div>`
+  // Previews only matter to someone who has a library on Home as a row.
+  const placed=homeOrder(p).some(key=>key.startsWith("library:"));
+  const libraries=placed&&p.previewsPending?`<div class="empty">Loading library previews…</div>`
+    :placed&&p.previewsError?`<div class="empty">Library previews are unavailable right now.</div>`
     :p.libs.length?""
     :`<div class="empty">No libraries yet.${ME&&ME.is_admin?' Add one in <a href="#/settings/libraries">Settings</a>.':""}</div>`;
   return out+slot("previews","status",libraries);

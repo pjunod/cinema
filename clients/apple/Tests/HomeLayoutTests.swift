@@ -145,4 +145,22 @@ final class HomeLayoutTests: XCTestCase {
         XCTAssertEqual(tiles.map(\.title), ["Live TV", "Date night"])
         XCTAssertEqual(tiles.last?.target, .route(.customRow(12, title: "Date night")))
     }
+
+    @MainActor
+    func testOnlyAFailedReadDrawsEveryLocalLibraryAsARow() {
+        let model = AppModel(startServices: false)
+        model.libraries = [Library(id: 1, name: "Movies", kind: "movie"), Library(id: 4, name: "Home videos", kind: "homevideos")]
+        let items = [Item(id: 90, kind: "movie", title: "Fixture film")]
+        model.libraryPreviews = [1: items, 4: items]
+
+        // Still loading, with no earlier answer.
+        XCTAssertEqual(model.homeSections, HomeSectionOrder.standard)
+
+        model.homeRowsFailed = true
+        XCTAssertEqual(model.homeSections, HomeSectionOrder.standard + [.library(1), .library(4)])
+
+        // An answer already held outlives a failed refresh.
+        model.homeRows = HomeRows(layout: [HomeLayoutEntry(key: "next_up", kind: "builtin", rowId: nil)], rows: [:])
+        XCTAssertEqual(model.homeSections, [.nextUp])
+    }
 }

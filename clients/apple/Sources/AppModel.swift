@@ -26,8 +26,11 @@ final class AppModel: ObservableObject {
     @Published var authError: String?
 
     @Published var hubs = Hubs()
-    /// The reader's Home order and custom rows; nil leaves Home as it was.
+    /// The reader's Home order and custom rows; nil is the standard Home.
     @Published var homeRows: HomeRows?
+    /// The last read of them failed. With none held, every local library is a
+    /// row; a read still in flight draws none, so an Off library never flashes.
+    @Published var homeRowsFailed = false
     private var homeRowsTask: Task<Void, Never>?
     /// The reader's lists, newest first; empty hides their Home rows.
     @Published var watchlist: [Item] = []
@@ -729,13 +732,15 @@ final class AppModel: ObservableObject {
             // started with the other two rather than after them: it is never
             // required for first paint, and waiting for it delayed the shelves.
             // home/rows runs beside them and applies when it lands; it never
-            // gates the first paint, and any failure leaves Home as it was.
+            // gates the first paint, and a failure keeps the rows already shown,
+            // or falls back to the standard Home.
             homeRowsTask?.cancel()
             homeRowsTask = Task { [weak self] in
                 let rows = try? await api.homeRows()
                 guard let self, !Task.isCancelled, self.ownsHomeLoadIgnoringCancel(owner) else { return }
                 // A failed refresh keeps the order already shown; only a
                 // Home that never loaded one stays on the default.
+                self.homeRowsFailed = rows == nil
                 if let rows {
                     self.homeRows = rows
                     await self.loadHomeShared(rows)
@@ -899,6 +904,7 @@ final class AppModel: ObservableObject {
         hubs = Hubs()
         homeRowsTask?.cancel(); homeRowsTask = nil
         homeRows = nil
+        homeRowsFailed = false
         homeShared = [:]
         // A person's lists are theirs: never shown to whoever signs in next.
         showWatchlist([])
