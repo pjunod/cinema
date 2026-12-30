@@ -110,6 +110,15 @@ pub enum PeerError {
         /// [`crate::sharing::start_decode::SOURCE_START_STAGES`].
         stage: Option<&'static str>,
     },
+    /// Any other answer that ended a Start: its status, with the code and
+    /// stage it named when they are this build's own. Never the peer's prose.
+    SourceFailed {
+        status: StatusCode,
+        /// One of [`crate::sharing::start_decode::SOURCE_START_FAILURE_CODES`]
+        /// or `SOURCE_START_REFUSAL_CODES`, else `SOURCE_START_UNRECOGNIZED`.
+        code: &'static str,
+        stage: Option<&'static str>,
+    },
     /// A Source's typed 503 `startup_timeout` to a Start that carried the
     /// viewer's start clock: its owned work goes on, and the same request
     /// rejoins it. Distinct from `Busy` (429: no capacity right now), which
@@ -121,7 +130,7 @@ pub enum PeerError {
     /// of [`SourceFailure`]'s neutral reasons, never a product's own word.
     /// Raised by Source kinds this server reads directly (a Plex import);
     /// a Cinema peer's failures keep their own variants.
-    SourceFailed {
+    DirectSourceFailed {
         reason: SourceFailure,
         credential: SourceCredential,
     },
@@ -1959,6 +1968,15 @@ fn source_start_refusal(
         #[serde(default)]
         stage: Option<String>,
     }
+    // A stage outside the closed set is dropped, never relayed: the code
+    // alone still says why.
+    let known_stage = |stage: Option<&str>| {
+        let stage = stage?;
+        crate::sharing::start_decode::SOURCE_START_STAGES
+            .iter()
+            .copied()
+            .find(|known| *known == stage)
+    };
     if let Some(retry_after) = budgeted {
         let retry_after_secs = peer_retry_after_secs(retry_after);
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1996,23 +2014,19 @@ fn source_start_refusal(
                     .iter()
                     .find(|code| **code == refusal.code)
                 {
-                    // A stage outside the closed set is dropped, never
-                    // relayed: the code alone still says why.
-                    let stage = refusal.stage.as_deref().and_then(|stage| {
-                        crate::sharing::start_decode::SOURCE_START_STAGES
-                            .iter()
-                            .copied()
-                            .find(|known| *known == stage)
-                    });
+                    let stage = known_stage(refusal.stage.as_deref());
                     return PeerError::SourceRefused { code, stage };
                 }
             }
         }
     }
-    // The receiver's viewer is told only "unresolved" for this answer. Keep
-    // the Source's closed code here: an identifier, never its prose.
-    let source_code = serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
+    // Everything else ended this attempt. An answer may carry more fields
+    // than a refusal of the title, so only its code and stage are read. The
+    // log keeps the Source's own identifier even when this build has no name
+    // for it; the error carries closed names only.
+    let answer = serde_json::from_slice::<serde_json::Value>(bytes).ok();
+    let source_code = answer
+        .as_ref()
         .and_then(|value| value.get("code")?.as_str().map(str::to_owned))
         .filter(|code| {
             (1..=64).contains(&code.len())
@@ -2022,7 +2036,21 @@ fn source_start_refusal(
         })
         .unwrap_or_else(|| "unrecognized".to_owned());
     tracing::warn!(target: "plurx::sharing", operation = "start", stage = "source_refusal", error_class = "rejected", http_status = status.as_u16(), source_code = %source_code, "receiver Source exchange refused");
-    PeerError::Rejected(status)
+    let code = crate::sharing::start_decode::SOURCE_START_FAILURE_CODES
+        .iter()
+        .chain(crate::sharing::start_decode::SOURCE_START_REFUSAL_CODES)
+        .copied()
+        .find(|known| *known == source_code)
+        .unwrap_or(crate::sharing::start_decode::SOURCE_START_UNRECOGNIZED);
+    PeerError::SourceFailed {
+        status,
+        code,
+        stage: known_stage(
+            answer
+                .as_ref()
+                .and_then(|value| value.get("stage")?.as_str()),
+        ),
+    }
 }
 
 /// The one classification of a peer's non-success answer for every receiver
@@ -2081,7 +2109,10 @@ mod source_start_refusal_tests {
         ));
         assert!(matches!(
             source_start_refusal(StatusCode::SERVICE_UNAVAILABLE, body, None),
-            PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+            PeerError::SourceFailed {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            }
         ));
     }
     #[test]
@@ -2122,7 +2153,7 @@ mod source_start_refusal_tests {
         ] {
             assert!(matches!(
                 source_start_refusal(status, body, budgeted),
-                PeerError::Rejected(rejected) if rejected == status
+                PeerError::SourceFailed { status: rejected, .. } if rejected == status
             ));
         }
         let unknown_field =
@@ -2133,7 +2164,10 @@ mod source_start_refusal_tests {
                 unknown_field,
                 Some(Some(&oversized_wait)),
             ),
-            PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+            PeerError::SourceFailed {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            }
         ));
     }
 
@@ -2171,13 +2205,73 @@ mod source_start_refusal_tests {
         ));
         assert!(matches!(
             source_start_refusal(StatusCode::SERVICE_UNAVAILABLE, body, None),
-            PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+            PeerError::SourceFailed {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            }
         ));
         let unknown = br#"{"code":"some_future_code","message":"x"}"#;
         assert!(matches!(
             source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, unknown, None),
-            PeerError::Rejected(StatusCode::UNPROCESSABLE_ENTITY)
+            PeerError::SourceFailed {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            }
         ));
+    }
+
+    /// AC-10: an answer that ended the attempt keeps its closed code and
+    /// stage as the receiver's reason. Unknown words, extra fields and prose
+    /// never cross.
+    #[test]
+    fn a_source_failure_keeps_its_closed_code_and_stage() {
+        let decoded = |status, body: &[u8]| match source_start_refusal(status, body, None) {
+            PeerError::SourceFailed {
+                status: kept,
+                code,
+                stage,
+            } => {
+                assert_eq!(kept, status);
+                (code, stage)
+            }
+            other => panic!("{other:?}"),
+        };
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        for code in crate::sharing::start_decode::SOURCE_START_FAILURE_CODES {
+            let body =
+                serde_json::json!({"code": code, "message": "x", "stage": "activation_write"});
+            assert_eq!(
+                decoded(unavailable, body.to_string().as_bytes()),
+                (*code, Some("activation_write"))
+            );
+        }
+        assert_eq!(
+            decoded(
+                StatusCode::CONFLICT,
+                br#"{"code":"source_rescan_required","message":"x","later":[1]}"#
+            ),
+            ("source_rescan_required", None)
+        );
+        assert_eq!(
+            decoded(
+                unavailable,
+                br#"{"code":"sharing_start_unresolved","message":"x","stage":"not_a_stage"}"#
+            ),
+            ("sharing_start_unresolved", None)
+        );
+        for body in [
+            &br#"{"code":"some_future_code","message":"x"}"#[..],
+            &br#"{"message":"x"}"#[..],
+            &b"<html>bad gateway</html>"[..],
+        ] {
+            assert_eq!(
+                decoded(StatusCode::BAD_GATEWAY, body),
+                (
+                    crate::sharing::start_decode::SOURCE_START_UNRECOGNIZED,
+                    None
+                )
+            );
+        }
     }
 
     #[test]
@@ -2190,7 +2284,10 @@ mod source_start_refusal_tests {
         ));
         assert!(matches!(
             source_start_refusal(StatusCode::SERVICE_UNAVAILABLE, body, None),
-            PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+            PeerError::SourceFailed {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                ..
+            }
         ));
         assert!(matches!(
             source_start_refusal(
@@ -2198,11 +2295,17 @@ mod source_start_refusal_tests {
                 br#"{"code":"something_else","message":"detail"}"#,
                 None
             ),
-            PeerError::Rejected(StatusCode::UNPROCESSABLE_ENTITY)
+            PeerError::SourceFailed {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            }
         ));
         assert!(matches!(
             source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, b"not json", None),
-            PeerError::Rejected(StatusCode::UNPROCESSABLE_ENTITY)
+            PeerError::SourceFailed {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                ..
+            }
         ));
     }
 
@@ -2264,7 +2367,7 @@ mod source_start_refusal_tests {
         ] {
             assert!(matches!(
                 source_start_refusal(status, body, None),
-                PeerError::Rejected(rejected) if rejected == status
+                PeerError::SourceFailed { status: rejected, .. } if rejected == status
             ));
         }
         // Budgeted but not retryable: another 503 code, or prose that is not
@@ -2277,7 +2380,10 @@ mod source_start_refusal_tests {
             assert!(
                 matches!(
                     source_start_refusal(StatusCode::SERVICE_UNAVAILABLE, body, Some(Some(&two))),
-                    PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+                    PeerError::SourceFailed {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        ..
+                    }
                 ),
                 "{}",
                 String::from_utf8_lossy(body)

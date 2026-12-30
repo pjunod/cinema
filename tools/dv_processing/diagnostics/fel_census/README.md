@@ -103,3 +103,26 @@ the excerpt. The table above records the original whole-title runs.
 The worker test `a_proven_layer_gap_survives_publication_as_a_pairing_refusal`
 replays the same exit and diagnostic through the store and checks the
 recipe's title record. The test uses a private SQLite fixture.
+
+### Where the layers belong after the gap
+
+Later on December 30 we measured the displacement on the film itself. With
+the enhancement picture and metadata taken one access unit later, the first
+two closed groups after the gap matched the independent reference composer
+on all 48 pictures. Agreement between composers does not identify a picture,
+so a second check compared where each base picture has detail with where the
+enhancement pictures three units either side have it. The pass rule was
+fixed before the run.
+
+| Footage | Four-second spans | Shift chosen | Pictures choosing it |
+|---|---|---|---|
+| Before the gap | 3 | 0 | 282 of 304 |
+| After the gap, to 9500 s | 4 | +1 | 346 of 417 |
+
+This supports a constant displacement of one unit in the spans sampled. It
+does not prove every picture. Metadata identity rests on shot cuts, and no
+recovery is built.
+
+A served window is refused at its start when the base layer restarts there
+and the enhancement layer does not (exit 4, before either decoder receives a packet). A
+window that contains the lost base picture still fails as a decode error.

@@ -1586,7 +1586,7 @@ fn peer_failure(error: crate::sharing_client::PeerError) -> ApiError {
         use crate::plex_source::account::ViewerAccountAnswer as _;
         return refusal.answer();
     }
-    if let crate::sharing_client::PeerError::SourceFailed { reason, credential } = error {
+    if let crate::sharing_client::PeerError::DirectSourceFailed { reason, credential } = error {
         return source_failed(
             StatusCode::SERVICE_UNAVAILABLE,
             "sharing_source_unavailable",

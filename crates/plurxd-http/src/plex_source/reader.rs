@@ -304,7 +304,7 @@ pub(crate) fn peer(import: uuid::Uuid, error: PmsError, credential: SourceCreden
         PmsError::Protocol(_) => "plex_protocol",
     };
     tracing::warn!(target: "plurx::sharing", %import, reason, ?credential, %error, "Plex catalogue read failed");
-    let failed = |reason| PeerError::SourceFailed { reason, credential };
+    let failed = |reason| PeerError::DirectSourceFailed { reason, credential };
     match error {
         PmsError::Status(429 | 503) => PeerError::Busy {
             retry_after_secs: 2,
@@ -1741,7 +1741,7 @@ mod tests {
                 assert!(
                     matches!(
                         failed(error, credential),
-                        PeerError::SourceFailed { reason: r, credential: c } if r == reason && c == credential
+                        PeerError::DirectSourceFailed { reason: r, credential: c } if r == reason && c == credential
                     ),
                     "{reason:?} {credential:?}"
                 );

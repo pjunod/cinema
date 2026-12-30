@@ -12,8 +12,10 @@ async fn exact_route(
         .store
         .media_session_route_by_incarnation(&tuple.incarnation_id.to_string())
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .map_err(|_| ReceiverStartError::Refused(ReceiverStartReason::StoreUnavailable))?
+        .ok_or(ReceiverStartError::Refused(
+            ReceiverStartReason::AuthorityAbsent,
+        ))?;
     if route.session_id != tuple.session_id.to_string()
         || route.owner_node_id != tuple.owner_node_id
         || route.owner_epoch != tuple.owner_epoch
@@ -32,7 +34,7 @@ pub(super) async fn validate_owner(
         .sharing
         .receiver_starts
         .by_session(tuple.session_id)
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .ok_or(ReceiverStartReason::Stopped)?;
     let _lease_observation = actor.0.lease_observation.lock().await;
     validate_owner_locked(state, tuple).await
 }
@@ -41,7 +43,7 @@ pub(super) async fn validate_owner_locked(
     tuple: &ReceiverForwardTuple,
 ) -> Result<ReceiverStartActor, ReceiverStartError> {
     if tuple.owner_node_id != state.node_id {
-        return Err(ReceiverStartError::Unavailable);
+        return Err(ReceiverStartReason::BindingMismatch.into());
     }
     tracing::debug!(target: "plurx::sharing", stage = "exact_route", "receiver ingress registration progress");
     let route = exact_route(state, tuple).await?;
@@ -49,7 +51,7 @@ pub(super) async fn validate_owner_locked(
         .sharing
         .receiver_starts
         .by_session(tuple.session_id)
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .ok_or(ReceiverStartReason::Stopped)?;
     if actor.0.intent.recipe.source_request_id != tuple.incarnation_id {
         return Err(ReceiverStartError::Conflict);
     }
@@ -60,7 +62,9 @@ pub(super) async fn validate_owner_locked(
         .expect("receiver owner")
         .owner
         .clone()
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .ok_or(ReceiverStartError::Refused(
+            ReceiverStartReason::AuthorityAbsent,
+        ))?;
     if owner.incarnation_id != tuple.incarnation_id
         || owner.session_id != tuple.session_id
         || owner.owner_node_id != tuple.owner_node_id
@@ -72,7 +76,7 @@ pub(super) async fn validate_owner_locked(
         .store
         .receiver_ingress_snapshot(&route)
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartError::Refused(ReceiverStartReason::StoreUnavailable))?;
     if let Some(snapshot) = snapshot {
         if snapshot.owner_identity != tuple.owner_identity {
             return Err(ReceiverStartError::Conflict);
@@ -82,8 +86,10 @@ pub(super) async fn validate_owner_locked(
             .store
             .receiver_relay_read_authority(&route)
             .await
-            .map_err(|_| ReceiverStartError::Unresolved)?
-            .ok_or(ReceiverStartError::Unavailable)?;
+            .map_err(|_| ReceiverStartError::Refused(ReceiverStartReason::StoreUnavailable))?
+            .ok_or(ReceiverStartError::Refused(
+                ReceiverStartReason::AuthorityAbsent,
+            ))?;
         if proof.owner_identity() != tuple.owner_identity {
             return Err(ReceiverStartError::Conflict);
         }
@@ -105,21 +111,25 @@ pub(super) async fn validate_forward_ingress(
         .store
         .receiver_relay_read_authority(&route)
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .map_err(|_| ReceiverStartError::Refused(ReceiverStartReason::StoreUnavailable))?
+        .ok_or(ReceiverStartError::Refused(
+            ReceiverStartReason::AuthorityAbsent,
+        ))?;
     if proof.owner_identity() != tuple.owner_identity {
         return Err(ReceiverStartError::Conflict);
     }
     let registration = ingress
         .registration
         .as_ref()
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .ok_or(ReceiverStartReason::RecordInvalid)?;
     let snapshot = state
         .store
         .receiver_ingress_snapshot(&route)
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .map_err(|_| ReceiverStartError::Refused(ReceiverStartReason::StoreUnavailable))?
+        .ok_or(ReceiverStartError::Refused(
+            ReceiverStartReason::AuthorityAbsent,
+        ))?;
     if snapshot.state.is_sealed()
         || snapshot.owner_identity != tuple.owner_identity
         || !snapshot
@@ -127,7 +137,9 @@ pub(super) async fn validate_forward_ingress(
             .open()
             .any(|slot| slot.same_driver(registration))
     {
-        return Err(ReceiverStartError::Unavailable);
+        return Err(ReceiverStartError::Refused(
+            ReceiverStartReason::AuthorityAbsent,
+        ));
     }
     Ok(())
 }
@@ -143,7 +155,7 @@ pub(super) async fn register_owner(
         .sharing
         .receiver_starts
         .by_session(tuple.session_id)
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .ok_or(ReceiverStartReason::Stopped)?;
     tracing::debug!(target: "plurx::sharing", stage = "lease_gate waiting", "receiver ingress registration progress");
     #[cfg(test)]
     eprintln!("B Register stage=lease_gate waiting");
@@ -174,9 +186,9 @@ pub(super) async fn register_owner(
             tracing::warn!(target: "plurx::sharing", stage = "proof_read", error_class = "operation_refused", "receiver ingress registration refused");
             #[cfg(test)]
             eprintln!("B Register stage=proof_read StoreError={_error:?}");
-            ReceiverStartError::Unresolved
+            ReceiverStartError::Refused(ReceiverStartReason::StoreUnavailable)
         })?
-        .ok_or(ReceiverStartError::Unavailable)
+        .ok_or(ReceiverStartError::Refused(ReceiverStartReason::AuthorityAbsent))
         .inspect_err(|_error| {
             tracing::warn!(target: "plurx::sharing", stage = "proof_read", error_class = "authority_absent", "receiver ingress registration refused");
             #[cfg(test)]
@@ -195,7 +207,7 @@ pub(super) async fn register_owner(
     {
         let mut owned = actor.0.state.lock().expect("receiver owner");
         if owned.retirement_started || owned.retired {
-            return Err(ReceiverStartError::Unavailable);
+            return Err(ReceiverStartReason::Stopped.into());
         }
         if owned
             .ingress_owner_identity
@@ -222,9 +234,9 @@ pub(super) async fn register_owner(
                     tracing::warn!(target: "plurx::sharing", stage = "members", error_class = "operation_refused", "receiver ingress registration refused");
                     #[cfg(test)]
                     eprintln!("B Register stage=members error={_error:?}");
-                    ReceiverStartError::Unresolved
+                    ReceiverStartError::Refused(ReceiverStartReason::StoreUnavailable)
                 })?
-                .ok_or(ReceiverStartError::Unavailable)
+                .ok_or(ReceiverStartError::Refused(ReceiverStartReason::AuthorityAbsent))
                 .inspect_err(|_error| {
                     tracing::warn!(target: "plurx::sharing", stage = "members", error_class = "authority_absent", "receiver ingress registration refused");
                     #[cfg(test)]
@@ -237,7 +249,7 @@ pub(super) async fn register_owner(
     let registration = ingress
         .registration
         .as_ref()
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .ok_or(ReceiverStartReason::RecordInvalid)?;
     #[cfg(test)]
     eprintln!("B Register stage=CoreCAS begin members={} registration_valid={} registered_closed={} local_boot_equal={} registration_node_equal_owner={}", members.is_some(), registration.valid(), registration.closed_confirmation.is_some(), registration.boot_id==state.sharing.accepted_drivers.boot_id(), registration.node_id==tuple.owner_node_id);
     tracing::debug!(target: "plurx::sharing", stage = "core_cas", "receiver ingress registration progress");
@@ -254,7 +266,7 @@ pub(super) async fn register_owner(
             tracing::warn!(target: "plurx::sharing", stage = "CoreCAS", error_class = "operation_refused", "receiver ingress registration refused");
             #[cfg(test)]
             eprintln!("B Register stage=CoreCAS StoreError={_error:?}");
-            ReceiverStartError::Unresolved
+            ReceiverStartError::Refused(ReceiverStartReason::StoreUnavailable)
         })?;
     tracing::debug!(target: "plurx::sharing", stage = "core_cas", outcome = ?result, "receiver ingress registration outcome");
     // A refused CAS may race another accepted write. It cannot discharge an
@@ -262,7 +274,7 @@ pub(super) async fn register_owner(
     #[cfg(test)]
     eprintln!("B Register stage=CoreCAS result={result:?}");
     if result == CustodyMutation::Refused {
-        return Err(ReceiverStartError::Unresolved);
+        return Err(ReceiverStartReason::WriteRefused.into());
     }
     Ok(result)
 }
@@ -638,7 +650,9 @@ pub(super) async fn receiver_forward_admit(
                     permit.complete();
                     Ok(())
                 }
-                _ => Err(ReceiverStartError::Unresolved),
+                Ok(_) => Err(ReceiverStartError::Unresolved),
+                // This server's own owner names why it refused.
+                Err(error) => Err(error),
             };
             drop(registration_guard);
             *monitored
@@ -975,7 +989,7 @@ async fn reconcile_principal(
                             .discharged
                             .store(true, std::sync::atomic::Ordering::Release);
                     } else {
-                        result = Err(ReceiverStartError::Unresolved);
+                        result = Err(reply.err().unwrap_or(ReceiverStartError::Unresolved));
                     }
                 } else if !matches!(
                     *entry.admitted.lock().expect("receiver ingress admission"),
@@ -1004,7 +1018,7 @@ async fn reconcile_principal(
                         *entry.admitted.lock().expect("receiver ingress admission") = Some(Ok(()));
                         entry.changed.notify_waiters();
                     } else {
-                        result = Err(ReceiverStartError::Unresolved);
+                        result = Err(reply.err().unwrap_or(ReceiverStartError::Unresolved));
                     }
                 }
             }

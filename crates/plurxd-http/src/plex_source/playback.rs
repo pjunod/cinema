@@ -168,11 +168,11 @@ fn reader_failure(error: PeerError, viewer_admin: bool) -> ApiError {
     use crate::sharing_client::{SourceCredential, SourceFailure};
     match error {
         PeerError::Busy { .. } => capacity(),
-        PeerError::SourceFailed {
+        PeerError::DirectSourceFailed {
             reason: SourceFailure::CredentialsRejected,
             credential: SourceCredential::Import,
         } => super::account::token_rejected(viewer_admin),
-        PeerError::SourceFailed {
+        PeerError::DirectSourceFailed {
             reason: SourceFailure::CredentialsRejected,
             credential: SourceCredential::Viewer,
         } => super::account::viewer_token_rejected(),

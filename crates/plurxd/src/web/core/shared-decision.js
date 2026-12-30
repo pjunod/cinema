@@ -15,9 +15,15 @@ const SHARED_DECISION=(()=>{
     const messages={sharing_source_unavailable:"Cinema could not reach the sharing host to load this file. Check that it is awake and connected, then try again.",
       sharing_metadata_capacity:"The sharing host is busy loading library details. Try again shortly.",
       sharing_start_unresolved:"The sharing host could not confirm playback preparation.",
+      // This server names which side stopped a Start; `step` and `reason` beside
+      // the code say where, for the network view and the server log.
+      sharing_start_receiver_refused:"This server could not finish preparing shared playback.",
+      sharing_start_source_failed:"The sharing host could not finish preparing playback.",
+      sharing_start_source_invalid:"The sharing host answered in a way this server could not use.",
+      sharing_start_stopped:"Shared playback stopped before it was ready. Try again.",
       sharing_start_unavailable:"The sharing host is unavailable for playback.",
       sharing_start_deadline:"The sharing host took too long to prepare playback.",
-      sharing_start_capacity:"The sharing host is busy. Try again shortly.",
+      sharing_start_capacity:"This server is busy with other shared playback. Try again shortly.",
       sharing_start_conflict:"This shared playback request changed. Reopen the item and try again.",
       sharing_start_unsupported:"This shared playback change is not available yet.",
       // An older sharing host, or a Profile 5 title it would have to

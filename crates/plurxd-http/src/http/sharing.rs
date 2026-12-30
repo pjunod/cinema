@@ -1176,6 +1176,7 @@ pub(crate) fn peer_error_code(error: &crate::sharing_client::PeerError) -> &'sta
         | PeerError::DolbyVisionUnsupported
         | PeerError::SourceRefused { .. }
         | PeerError::SourceFailed { .. }
+        | PeerError::DirectSourceFailed { .. }
         | PeerError::ViewerAccount(_) => "sharing_peer_unavailable",
     }
 }

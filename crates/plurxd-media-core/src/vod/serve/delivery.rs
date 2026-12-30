@@ -2157,7 +2157,9 @@ pub(super) async fn read_child_init(
 /// seekable, and PRECISE=NO lets the reader begin at the preceding segment;
 /// the player's ordinary ownership-fenced seek still establishes alignment.
 pub(super) fn preferred_playlist_start_ms(start_seconds: f64, duration_ms: i64) -> Option<i64> {
-    let milliseconds = start_seconds * 1_000.0;
+    // Rounded like `entry_containing`: a floored hint can fall one
+    // millisecond before the entry the producer starts at.
+    let milliseconds = (start_seconds * 1_000.0).round();
     if !start_seconds.is_finite()
         || !milliseconds.is_finite()
         || milliseconds < 1.0
@@ -2166,7 +2168,7 @@ pub(super) fn preferred_playlist_start_ms(start_seconds: f64, duration_ms: i64) 
     {
         return None;
     }
-    Some(milliseconds.floor() as i64)
+    Some(milliseconds as i64)
 }
 
 pub(super) fn playlist_with_preferred_start(playlist: &[u8], start_ms: Option<i64>) -> Vec<u8> {

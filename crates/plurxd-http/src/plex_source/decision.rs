@@ -51,11 +51,11 @@ impl DecisionInput<'_> {
     fn peer(&self, error: PeerError) -> Refusal {
         use crate::sharing_client::{SourceCredential, SourceFailure};
         match error {
-            PeerError::SourceFailed {
+            PeerError::DirectSourceFailed {
                 reason: SourceFailure::CredentialsRejected,
                 credential: SourceCredential::Import,
             } => Refusal::Typed(super::account::token_rejected(self.viewer_admin)),
-            PeerError::SourceFailed {
+            PeerError::DirectSourceFailed {
                 reason: SourceFailure::CredentialsRejected,
                 credential: SourceCredential::Viewer,
             } => Refusal::Typed(super::account::viewer_token_rejected()),

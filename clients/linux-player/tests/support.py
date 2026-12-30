@@ -16,6 +16,7 @@ import time
 import unittest
 import urllib.parse
 import uuid
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -102,6 +103,9 @@ class FakePlurx:
         self.control_status = 200
         self.control_error = None
         self.create_status = []
+        self.caption_status = []  # one per caption request; 200 once used up
+        self.caption_gate = threading.Event()  # cleared: the server is still reading the film
+        self.caption_gate.set()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.daemon_threads = True
         self.httpd.fake = self
@@ -210,6 +214,10 @@ class FakePlurx:
                                    "next_exchange_ms": 5000, "lease_timeout_ms": 60000}}
             self.sessions.append(created)
             return 200, created
+        caption = re.fullmatch(rf"/api/v1/files/{self.current_file_id}/subs/(\d+)", path)
+        if caption and method == "GET":
+            status = self.caption_status.pop(0) if self.caption_status else 200
+            return status, {"cues": caption[1]} if status == 200 else {"code": "subtitle_pending"}
         if path == f"/api/v1/items/{self.current_item_id}/progress" and method == "POST":
             return 200, {"position_ms": body.get("position_ms")}
         if path == "/api/v1/client-log" and method == "POST":
@@ -246,6 +254,9 @@ class _Handler(BaseHTTPRequestHandler):
                   "headers": dict(self.headers), "body": body, "at": fake.clock()}
         with fake.lock:
             fake.requests.append(record)
+        if "/subs/" in parts.path:
+            fake.caption_gate.wait(20)
+        with fake.lock:
             status, payload = fake.route(self.command, parts.path, self.headers, body)
         data = b"" if payload is None else json.dumps(payload).encode()
         self.send_response(status)
@@ -256,6 +267,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     do_GET = do_POST = do_DELETE = _serve
+
+
+class InlineThread:
+    """A background fetch that is done at once, so virtual time cannot outrun it."""
+
+    def __init__(self, target, **_):
+        self.start = target
 
 
 class FakeClock:
@@ -351,6 +369,9 @@ class LauncherCase(unittest.TestCase):
     trusted = True
 
     def setUp(self):
+        self.inline_captions = mock.patch("plurx_player.captions.Thread", InlineThread)
+        self.inline_captions.start()
+        self.addCleanup(mock.patch.stopall)
         self.tmp = tempfile.mkdtemp(prefix="plurx-player-test-")
         self.config = os.path.join(self.tmp, "config", "plurx-player")
         # The runtime dir the launcher is given must leave room for mpv's
@@ -403,6 +424,13 @@ class LauncherCase(unittest.TestCase):
                     session_environment=lambda: session_environment,
                     audio_routes=lambda: self.routes, output_chain=lambda displays: self.chain if displays else None)
         return main([url or self.server.url(), "--mpv", self.wrapper, *extra], deps)
+
+    def assert_caption_attached(self, index):
+        """mpv gets a finished local file: a server address could hold its control socket."""
+        added = [c for c in self.mpv.commands() if c[0] == "sub-add"]
+        self.assertEqual([c[2:] for c in added], [["select", "plurx"]])
+        self.assertRegex(added[0][1], rf"^{self.runtime}/.+/captions-[0-9a-f]+-{index}\.vtt$")
+        self.assertEqual(len(self.server.calls("GET", f"/api/v1/files/{FILE_ID}/subs/{index}")), 1)
 
     def close_at(self, when):
         self.clock.at(when, self.mpv.close)

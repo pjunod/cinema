@@ -47,7 +47,7 @@ fn decision_upstream_failure(error: crate::sharing_client::PeerError) -> ApiErro
         },
         // A Source's own server, read by this one: the same code, with its
         // neutral reason and sentence.
-        crate::sharing_client::PeerError::SourceFailed { reason, credential } => {
+        crate::sharing_client::PeerError::DirectSourceFailed { reason, credential } => {
             shared_library::source_failed(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "sharing_decision_unavailable",

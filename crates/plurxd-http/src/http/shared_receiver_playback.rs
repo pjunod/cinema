@@ -30,6 +30,10 @@ pub(crate) mod forwarding;
 mod ingress_custody;
 #[path = "shared_receiver_successor.rs"]
 pub(crate) mod successor;
+pub(crate) use super::shared_receiver_refusal::peer_failure;
+use super::shared_receiver_refusal::{
+    ReceiverSourceStartError, ReceiverStartReason, ReceiverStartStep,
+};
 use direct::receiver_direct_actor;
 use ingress_custody::{
     ack_owner, receiver_forward_admit, receiver_forward_cleanup_tuple,
@@ -53,7 +57,11 @@ pub(crate) enum ReceiverStartError {
     Unavailable,
     Capacity,
     Conflict,
+    /// A custody, control or cleanup exchange with no confirming answer. A
+    /// Start never ends on it: see `as_start_result`.
     Unresolved,
+    /// A named, affirmative refusal: what a Start's failed step answers.
+    Refused(ReceiverStartReason),
     /// The store could not answer (a read erred or timed out), or answered
     /// absent for a time or lease term: an outage of this node, resolved
     /// through `UnknownSpan`, never a revocation.
@@ -78,15 +86,6 @@ pub(crate) enum ReceiverStartError {
         retry_after_secs: u64,
     },
 }
-/// A Source that could not be reached or was busy is unavailable, not a
-/// refusal; anything the Source affirmatively answered stays unresolved.
-pub(crate) fn peer_failure(error: crate::sharing_client::PeerError) -> ReceiverStartError {
-    match error {
-        crate::sharing_client::PeerError::Unavailable
-        | crate::sharing_client::PeerError::Busy { .. } => ReceiverStartError::PeerUnavailable,
-        _ => ReceiverStartError::Unresolved,
-    }
-}
 /// Why an exact receiver read came back empty. Inside this owner's own lease
 /// only a non-temporal fact can make it empty (a revoked grant, a logout, a
 /// removed import or a replaced owner): affirmative. Once the lease has
@@ -99,7 +98,7 @@ pub(crate) fn absence(
     if owner.now_ms >= owner.lease_expires_at_ms {
         ReceiverStartError::Unknown
     } else {
-        ReceiverStartError::Unresolved
+        ReceiverStartReason::AuthorityAbsent.into()
     }
 }
 /// [`absence`] while a renewal may have committed unseen: the route may carry
@@ -166,6 +165,33 @@ pub(super) fn resource_busy_response(retry_after_secs: u64) -> super::error::Api
         retry_after_seconds: retry_after_secs,
     }
 }
+/// One line for a Start that ended: by its owner, or as a viewer was told.
+/// One that was stopped (the viewer left, or started something else), or that
+/// was told "not yet", is expected and is not a warning.
+pub(super) fn log_start_refusal(
+    answered: &'static str,
+    step: ReceiverStartStep,
+    error: ReceiverStartError,
+) {
+    let (source_status, source_code, source_stage) = match error {
+        ReceiverStartError::Refused(ReceiverStartReason::SourceFailed {
+            status,
+            code,
+            stage,
+        }) => (Some(status), Some(code), stage),
+        ReceiverStartError::SourceRefused(code) => (Some(422), Some(code), None),
+        _ => (None, None, None),
+    };
+    let (step, reason) = (step.name(), error.reason());
+    if matches!(
+        error,
+        ReceiverStartError::Refused(ReceiverStartReason::Stopped) | ReceiverStartError::NotYet(_)
+    ) {
+        tracing::info!(target: "plurx::sharing", answered, step, reason, "receiver Start ended");
+    } else {
+        tracing::warn!(target: "plurx::sharing", answered, step, reason, source_status, source_code, source_stage, "receiver Start refused");
+    }
+}
 fn log_source_status_peer_failure(stage: &'static str, error: crate::sharing_client::PeerError) {
     log_source_peer_failure("status", stage, error);
 }
@@ -180,7 +206,7 @@ fn log_source_peer_failure(
     use crate::sharing_client::PeerError;
     // The Source's failing stage, a closed identifier, when it named one.
     let source_stage = match &error {
-        PeerError::SourceRefused { stage, .. } => *stage,
+        PeerError::SourceRefused { stage, .. } | PeerError::SourceFailed { stage, .. } => *stage,
         _ => None,
     };
     let (error_class, http_status) = match error {
@@ -190,12 +216,13 @@ fn log_source_peer_failure(
         PeerError::Authentication => ("authentication", None),
         PeerError::InvalidResponse => ("invalid_response", None),
         PeerError::Rejected(status) => ("rejected", Some(status.as_u16())),
+        PeerError::SourceFailed { status, code, .. } => (code, Some(status.as_u16())),
         PeerError::Busy { .. } => ("busy", Some(429)),
         PeerError::DolbyVisionUnsupported => ("dolby_vision_unsupported", None),
         PeerError::SourceRefused { code, .. } => (code, Some(422)),
         PeerError::StartNotYet { .. } => ("start_not_yet", Some(503)),
         PeerError::StartNotPrepared { .. } => ("source_not_prepared", Some(503)),
-        PeerError::SourceFailed { reason, .. } => (reason.reason(), None),
+        PeerError::DirectSourceFailed { reason, .. } => (reason.reason(), None),
         PeerError::ViewerAccount(refusal) => (refusal.reason(), None),
     };
     tracing::warn!(target: "plurx::sharing", operation, stage, error_class, http_status, source_stage, "receiver Source exchange refused");
@@ -279,6 +306,8 @@ enum ReceiverClaimStage {
 #[derive(Default)]
 struct ReceiverStartState {
     claim: ReceiverClaimStage,
+    /// The Start step its owner is at; it stays where a failure stopped it.
+    step: ReceiverStartStep,
     start: Option<Result<ReceiverPublished, ReceiverStartError>>,
     // Never discarded on publication failure or loss of the original login.
     source: Option<ReceiverSourceAttachment>,
@@ -346,7 +375,11 @@ impl ReceiverStartInner {
             return Err(crate::sharing_client::PeerError::Unavailable);
         }
         owner.dispatched = Some(Arc::new(dispatched));
+        owner.step = ReceiverStartStep::SourceExchange;
         Ok(())
+    }
+    fn enter(&self, step: ReceiverStartStep) {
+        self.state.lock().expect("receiver owner").step = step;
     }
 }
 struct DispatchedSource {
@@ -524,16 +557,17 @@ impl ReceivedSource {
                 response
                     .control
                     .as_ref()
-                    .ok_or(ReceiverStartError::Unresolved)?
+                    .ok_or(ReceiverStartReason::SourceAnswerInvalid)?
                     .control_epoch,
             ),
             ReceivedStart::Direct(direct) => (
                 direct.session_id.as_str(),
-                u64::try_from(direct.control_epoch).map_err(|_| ReceiverStartError::Unresolved)?,
+                u64::try_from(direct.control_epoch)
+                    .map_err(|_| ReceiverStartReason::SourceAnswerInvalid)?,
             ),
         };
         Ok((
-            Uuid::parse_str(session).map_err(|_| ReceiverStartError::Unresolved)?,
+            Uuid::parse_str(session).map_err(|_| ReceiverStartReason::SourceAnswerInvalid)?,
             epoch,
         ))
     }
@@ -823,7 +857,22 @@ impl ReceiverStartRegistry {
                 } else {
                     plurx_core::sharing_receiver_retirement::ReceiverRetirementReason::Revoked
                 };
-                owner.state.lock().expect("receiver owner").start = Some(Err(error));
+                // The one place a Start's failure is kept, so the one place it
+                // is named: which step stopped, and why. A published session
+                // ending (a normal End among them) is not a Start's failure.
+                let error = if published {
+                    error
+                } else {
+                    error.as_start_result()
+                };
+                let step = {
+                    let mut owned = owner.state.lock().expect("receiver owner");
+                    owned.start = Some(Err(error));
+                    owned.step
+                };
+                if !published {
+                    log_start_refusal("owner", step, error);
+                }
                 owner.changed.notify_waiters();
                 if outage && !owner.awaiting_commit() {
                     ReceiverStartActor(owner).begin_outage_retirement(state);
@@ -908,7 +957,7 @@ impl ReceiverStartRegistry {
         {
             return Err(
                 if previous.fingerprint == fingerprint && previous.login_hash == intent.login_hash {
-                    ReceiverStartError::Unresolved
+                    ReceiverStartReason::RequestSettled.into()
                 } else {
                     ReceiverStartError::Conflict
                 },
@@ -1048,7 +1097,7 @@ impl ReceiverStartActor {
             .prepare_receiver_session_authority(self.0.intent.clone())
             .await
             .map_err(|_| ReceiverStartError::Unknown)?
-            .ok_or(ReceiverStartError::Unresolved)?;
+            .ok_or(ReceiverStartReason::AuthorityAbsent)?;
         let mut snapshot = state
             .store
             .receiver_source_binding(&authority, &attachment.owner)
@@ -1081,7 +1130,7 @@ impl ReceiverStartActor {
             || a.source_session_id != b.source_session_id
             || a.source_incarnation_id != b.source_incarnation_id
         {
-            return Err(ReceiverStartError::Unresolved);
+            return Err(ReceiverStartReason::BindingMismatch.into());
         }
         let local = state
             .store
@@ -1100,10 +1149,10 @@ impl ReceiverStartActor {
                 &b.capability_envelope,
             )
             .map_err(|_| ReceiverStartError::Unknown)?;
-        let capsule: UpstreamCapsule =
-            serde_json::from_str(opened.expose()).map_err(|_| ReceiverStartError::Unresolved)?;
+        let capsule: UpstreamCapsule = serde_json::from_str(opened.expose())
+            .map_err(|_| ReceiverStartReason::RecordInvalid)?;
         if !current_capsule_matches_received(&self.0.intent, b, &capsule, &received)? {
-            return Err(ReceiverStartError::Unresolved);
+            return Err(ReceiverStartReason::BindingMismatch.into());
         }
         attachment.binding = b.clone();
         let hash = plurx_core::auth::hash_token(&attachment.owner.session_id.to_string());
@@ -1134,7 +1183,7 @@ impl ReceiverStartActor {
                 || retained.owner.owner_node_id != attachment.owner.owner_node_id
                 || retained.owner.owner_epoch != attachment.owner.owner_epoch
             {
-                return Err(ReceiverStartError::Unresolved);
+                return Err(ReceiverStartReason::BindingMismatch.into());
             }
             retained.binding = attachment.binding.clone();
             if let Some(lease) = adopted {
@@ -1361,46 +1410,58 @@ impl ReceiverStartActor {
                 .map_err(|_| ReceiverStartError::Unresolved)?;
         }
     }
+    /// Why a response could not be handed over. Once the attempt is ending,
+    /// what the check itself saw is only its cleanup: the reason is the one
+    /// its owner ended on, or that it was stopped.
+    fn ended_as(
+        &self,
+        owned: &ReceiverStartState,
+        error: ReceiverStartError,
+    ) -> ReceiverStartError {
+        if let Some(Err(ended)) = &owned.start {
+            return ended.as_start_result();
+        }
+        if owned.retirement_started || self.0.stop.is_cancelled() {
+            return ReceiverStartReason::Stopped.into();
+        }
+        error
+    }
+    /// Hand the ready response to its accepted writer. Every check here is
+    /// this one response's, so its failure names its own step, not the
+    /// owner's.
     pub(crate) async fn protect_start_response(
         &self,
         state: Arc<AppState>,
         connection: &crate::SharingConnectionCancellation,
         response: axum::response::Response,
-    ) -> Result<axum::response::Response, ReceiverStartError> {
+    ) -> Result<axum::response::Response, (ReceiverStartStep, ReceiverStartError)> {
         use futures_util::StreamExt;
+        let at = |step| {
+            move |error| {
+                let owned = self.0.state.lock().expect("receiver owner");
+                (step, self.ended_as(&owned, error))
+            }
+        };
         self.current_delivery_attachment(&state)
             .await
-            .inspect_err(|error| {
-                tracing::warn!(target: "plurx::sharing", stage = "initial_attachment", error_class = ?error, "protected receiver Start refused");
-                #[cfg(test)]
-                eprintln!("B protected Start stage=initial_attachment error={error:?}");
-            })?;
+            .map_err(at(ReceiverStartStep::ResponseAttachment))?;
         self.current_source_status(&state)
             .await
-            .inspect_err(|error| {
-                tracing::warn!(target: "plurx::sharing", stage = "source_status", error_class = ?error, "protected receiver Start refused");
-                #[cfg(test)]
-                eprintln!("B protected Start stage=source_status error={error:?}");
-            })?;
+            .map_err(at(ReceiverStartStep::ResponseSourceStatus))?;
         self.current_delivery_attachment(&state)
             .await
-            .inspect_err(|error| {
-                tracing::warn!(target: "plurx::sharing", stage = "attachment_recheck", error_class = ?error, "protected receiver Start refused");
-                #[cfg(test)]
-                eprintln!("B protected Start stage=attachment_recheck error={error:?}");
-            })?;
+            .map_err(at(ReceiverStartStep::ResponseRecheck))?;
         let guard = self
             .retain_delivery_connection(state, connection)
             .await
-            .inspect_err(|error| {
-                tracing::warn!(target: "plurx::sharing", stage = "accepted_ingress", error_class = ?error, "protected receiver Start refused");
-                #[cfg(test)]
-                eprintln!("B protected Start stage=accepted_ingress error={error:?}");
-            })?;
+            .map_err(at(ReceiverStartStep::ResponseIngress))?;
         {
             let mut owned = self.0.state.lock().expect("receiver owner");
             if owned.abandonment_claimed || owned.retirement_started || owned.dispatch_closed {
-                return Err(ReceiverStartError::Unresolved);
+                return Err((
+                    ReceiverStartStep::ResponseClaim,
+                    self.ended_as(&owned, ReceiverStartError::Ending),
+                ));
             }
             owned.start_response_claimed = true;
         }
@@ -1426,14 +1487,14 @@ impl ReceiverStartActor {
                 .store
                 .media_session_route_by_incarnation(&incarnation.to_string())
                 .await
-                .map_err(|_| ReceiverStartError::Unresolved)?
-                .ok_or(ReceiverStartError::Unavailable)?;
+                .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+                .ok_or(ReceiverStartReason::AuthorityAbsent)?;
             let proof = state
                 .store
                 .receiver_relay_read_authority(&route)
                 .await
-                .map_err(|_| ReceiverStartError::Unresolved)?
-                .ok_or(ReceiverStartError::Unavailable)?;
+                .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+                .ok_or(ReceiverStartReason::AuthorityAbsent)?;
             (route, proof)
         };
         let ingress = receiver_forward_admit(
@@ -1677,7 +1738,7 @@ impl ReceiverStartActor {
                 tracing::warn!(target: "plurx::sharing", stage = "authority_read", error_class = "store", operation = "status", "receiver Source exchange refused");
                 ReceiverStartError::Unknown
             })?
-            .ok_or(ReceiverStartError::Unresolved)
+            .ok_or(ReceiverStartError::from(ReceiverStartReason::AuthorityAbsent))
             .inspect_err(|_| {
                 tracing::warn!(target: "plurx::sharing", stage = "authority_read", error_class = "authority_absent", operation = "status", "receiver Source exchange refused");
             })?;
@@ -1688,7 +1749,7 @@ impl ReceiverStartActor {
             .expect("receiver owner")
             .received
             .clone()
-            .ok_or(ReceiverStartError::Unresolved)
+            .ok_or(ReceiverStartError::from(ReceiverStartReason::SourceHandleAbsent))
             .inspect_err(|_| {
                 tracing::warn!(target: "plurx::sharing", stage = "retained_received", error_class = "absent", operation = "status", "receiver Source exchange refused");
             })?;
@@ -1712,7 +1773,7 @@ impl ReceiverStartActor {
             .lineage()
             .map_err(|_| {
                 tracing::warn!(target: "plurx::sharing", stage = "lineage", error_class = "invalid", operation = "status", "receiver Source exchange refused");
-                ReceiverStartError::Unresolved
+                ReceiverStartError::from(ReceiverStartReason::SourceAnswerInvalid)
             })?;
         peer.file_status(
             &received.credential,
@@ -1862,6 +1923,10 @@ impl ReceiverStartActor {
         let response = self.wait_ready(deadline, retryable).await?;
         Ok((response, waiter))
     }
+    /// Where this attempt's owner is, or where its failure stopped it.
+    pub(crate) fn step(&self) -> ReceiverStartStep {
+        self.0.state.lock().expect("receiver owner").step
+    }
     /// Wait for this attempt's outcome until `deadline`. With `retryable`
     /// (the viewer sent its start clock), the wait ending first, or a fresh
     /// Source "not yet" arriving during it, answers [`ReceiverStartError::NotYet`]
@@ -1899,7 +1964,7 @@ impl ReceiverStartActor {
             // result: before it, the Source's own refusal of the title was
             // answered as "unresolved".
             if self.0.stop.is_cancelled() {
-                return Err(ReceiverStartError::Unresolved);
+                return Err(ReceiverStartReason::Stopped.into());
             }
             if tokio::time::timeout_at(deadline.into(), changed)
                 .await
@@ -1943,13 +2008,15 @@ async fn run_owner(
         user_id: intent.user_id,
     };
     let incarnation = intent.recipe.source_request_id;
+    entry.enter(ReceiverStartStep::Authority);
     let now = clock_ms();
     let _authority = state
         .store
         .prepare_receiver_session_authority(intent.clone())
         .await
-        .map_err(|_| ReceiverStartError::Unavailable)?
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .ok_or(ReceiverStartReason::AuthorityAbsent)?;
+    entry.enter(ReceiverStartStep::RequestClaim);
     entry.state.lock().expect("receiver owner").claim = ReceiverClaimStage::Claiming;
     match state
         .store
@@ -1963,7 +2030,7 @@ async fn run_owner(
             now + 30_000,
         )
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
     {
         MediaSessionRequestClaim::Acquired { incarnation_id }
             if incarnation_id == incarnation.to_string() =>
@@ -1973,14 +2040,17 @@ async fn run_owner(
         // A durable reply or missing process-local actor is never producer proof.
         MediaSessionRequestClaim::InFlight { .. } | MediaSessionRequestClaim::Resolved(_) => {
             entry.state.lock().expect("receiver owner").claim = ReceiverClaimStage::NotAcquired;
-            return Err(ReceiverStartError::Unresolved);
+            return Err(ReceiverStartReason::RequestClaimed.into());
         }
         MediaSessionRequestClaim::Conflict | MediaSessionRequestClaim::Overloaded => {
             entry.state.lock().expect("receiver owner").claim = ReceiverClaimStage::NotAcquired;
             return Err(ReceiverStartError::Conflict);
         }
-        MediaSessionRequestClaim::Acquired { .. } => return Err(ReceiverStartError::Unresolved),
+        MediaSessionRequestClaim::Acquired { .. } => {
+            return Err(ReceiverStartReason::RequestClaimed.into())
+        }
     }
+    entry.enter(ReceiverStartStep::OwnerAssignment);
     entry.state.lock().expect("receiver owner").claim =
         ReceiverClaimStage::Assigning(state.node_id.clone());
     if !state
@@ -1993,9 +2063,9 @@ async fn run_owner(
             clock_ms(),
         )
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
     {
-        return Err(ReceiverStartError::Unresolved);
+        return Err(ReceiverStartReason::WriteRefused.into());
     }
     entry.state.lock().expect("receiver owner").claim =
         ReceiverClaimStage::Assigned(state.node_id.clone());
@@ -2003,6 +2073,7 @@ async fn run_owner(
     // the resume travels only in the client's complete request, and the
     // Source's declared `media_origin_ms` (a seeked copy's landing) reaches
     // the client in the Start response unchanged.
+    entry.enter(ReceiverStartStep::Activation);
     let now = clock_ms();
     let activation = MediaSessionActivation {
         incarnation_id: incarnation.to_string(),
@@ -2028,8 +2099,8 @@ async fn run_owner(
         .store
         .prepare_receiver_session_authority(intent.clone())
         .await
-        .map_err(|_| ReceiverStartError::Unavailable)?
-        .ok_or(ReceiverStartError::Unavailable)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .ok_or(ReceiverStartReason::AuthorityAbsent)?;
     // Retain the planned immutable tuple before the activation await so an
     // unknown commit cannot erase the metadata cleanup obligation.
     entry
@@ -2041,13 +2112,13 @@ async fn run_owner(
         .store
         .activate_receiver_media_session(&authority, &activation)
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
         .ok_or(ReceiverStartError::Conflict)?
         .route;
     entry.state.lock().expect("receiver owner").owner = Some(ReceiverSourceOwner {
         incarnation_id: incarnation,
         session_id: Uuid::parse_str(&route.session_id)
-            .map_err(|_| ReceiverStartError::Unresolved)?,
+            .map_err(|_| ReceiverStartReason::RecordInvalid)?,
         owner_node_id: state.node_id.clone(),
         owner_epoch: route.owner_epoch,
         request_id: entry.request_id.clone(),
@@ -2081,7 +2152,13 @@ async fn run_owner(
                     .and_then(serde_json::Value::as_bool)
             })
             == Some(true);
-    let connection_lifetime: Arc<dyn Send + Sync> = entry.bodies.reserve()?;
+    entry.enter(ReceiverStartStep::SourceConnect);
+    // Nothing else holds this attempt's bodies yet, so the only refusal is a
+    // registry its retirement already closed.
+    let connection_lifetime: Arc<dyn Send + Sync> = entry
+        .bodies
+        .reserve()
+        .map_err(|_| ReceiverStartReason::Stopped)?;
     let start = state.sharing.start_file_source(
         &state,
         intent,
@@ -2125,26 +2202,35 @@ async fn run_owner(
     let result = loop {
         tokio::select! {
             result = &mut start => break result.map_err(|error| match error {
-                crate::sharing_client::PeerError::DolbyVisionUnsupported => ReceiverStartError::DolbyVisionUnsupported,
-                crate::sharing_client::PeerError::SourceRefused { code, .. } => {
-                    log_source_peer_failure("start", "start_exchange", error);
-                    ReceiverStartError::SourceRefused(code)
-                }
-                error @ (crate::sharing_client::PeerError::StartNotPrepared { .. }
+                ReceiverSourceStartError::Local(reason) => reason.into(),
+                ReceiverSourceStartError::Peer(error) => match error {
+                    crate::sharing_client::PeerError::DolbyVisionUnsupported => ReceiverStartError::DolbyVisionUnsupported,
+                    crate::sharing_client::PeerError::SourceRefused { code, .. } => {
+                        log_source_peer_failure("start", "start_exchange", error);
+                        ReceiverStartError::SourceRefused(code)
+                    }
+                    error @ (crate::sharing_client::PeerError::StartNotPrepared { .. }
+                        | crate::sharing_client::PeerError::StartNotYet { .. }
+                        | crate::sharing_client::PeerError::Busy { .. }) if processed_successor => {
+                        ReceiverStartError::NotYet(crate::sharing_client::StartRetry::from_peer(error)
+                            .expect("typed processed Start refusal"))
+                    },
+                    // A retryable answer that escaped the re-post loop: the
+                    // attempt was stopped, or the viewer's whole window is
+                    // spent and nobody is left to retry.
+                    crate::sharing_client::PeerError::StartNotPrepared { .. }
                     | crate::sharing_client::PeerError::StartNotYet { .. }
-                    | crate::sharing_client::PeerError::Busy { .. }) if processed_successor => {
-                    ReceiverStartError::NotYet(crate::sharing_client::StartRetry::from_peer(error)
-                        .expect("typed processed Start refusal"))
+                    | crate::sharing_client::PeerError::Busy { .. } if entry.stop.is_cancelled() => {
+                        ReceiverStartReason::Stopped.into()
+                    }
+                    crate::sharing_client::PeerError::StartNotPrepared { .. }
+                    | crate::sharing_client::PeerError::StartNotYet { .. }
+                    | crate::sharing_client::PeerError::Busy { .. } => ReceiverStartError::Deadline,
+                    other => {
+                        log_source_peer_failure("start", "start_exchange", other);
+                        peer_failure(other)
+                    }
                 },
-                // A retryable answer that escaped the re-post loop: the
-                // viewer's whole window is spent, and nobody is left to retry.
-                crate::sharing_client::PeerError::StartNotPrepared { .. }
-                | crate::sharing_client::PeerError::StartNotYet { .. }
-                | crate::sharing_client::PeerError::Busy { .. } => ReceiverStartError::Deadline,
-                other => {
-                    log_source_peer_failure("start", "start_exchange", other);
-                    ReceiverStartError::Unresolved
-                }
             })?,
             _ = entry.stop.cancelled(), if pending_authorized => pending_authorized = false,
             _ = tokio::time::sleep_until(rejoin_window.unwrap_or_else(tokio::time::Instant::now)), if rejoin_open => {
@@ -2154,11 +2240,11 @@ async fn run_owner(
             _ = timer.tick(), if pending_authorized => {
                 let renewed = async {
                     let authority = state.store.prepare_receiver_session_authority(intent.clone()).await
-                        .map_err(|_| ReceiverStartError::Unresolved)?.ok_or(ReceiverStartError::Unresolved)?;
+                        .map_err(|_| ReceiverStartReason::StoreUnavailable)?.ok_or(ReceiverStartReason::AuthorityAbsent)?;
                     pending.now_ms = clock_ms();
                     pending.lease_expires_at_ms = pending.now_ms + 30_000;
                     state.store.renew_pending_receiver_session(&authority, &pending).await
-                        .map_err(|_| ReceiverStartError::Unresolved)
+                        .map_err(|_| ReceiverStartError::from(ReceiverStartReason::StoreUnavailable))
                 }.await;
                 if renewed != Ok(true) {
                     // Losing B authority cannot cancel an already-sent Source
@@ -2191,8 +2277,9 @@ async fn run_owner(
     });
     entry.state.lock().expect("receiver owner").received = Some(received.clone());
     if entry.stop.is_cancelled() {
-        return Err(ReceiverStartError::Unresolved);
+        return Err(ReceiverStartReason::Stopped.into());
     }
+    entry.enter(ReceiverStartStep::Presentation);
     // The presentation received must be the one this recipe asked for, and
     // an HDR grade must be one the viewer's own retained caps present.
     if entry.direct != received.direct().is_some()
@@ -2209,14 +2296,15 @@ async fn run_owner(
             )
         })
     {
-        return Err(ReceiverStartError::Unresolved);
+        return Err(ReceiverStartReason::PresentationMismatch.into());
     }
     let (source_session, source_epoch) = received.source_tuple()?;
+    entry.enter(ReceiverStartStep::CapabilitySeal);
     let local = state
         .store
         .sharing_identity(clock_ms())
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?;
     let capability = plurx_core::secrets::Secret::from_cleartext(
         serde_json::to_string(&UpstreamCapsuleOut {
             version: 1,
@@ -2231,7 +2319,7 @@ async fn run_owner(
             endpoint: &received.endpoint,
             credential: received.credential.expose(),
         })
-        .map_err(|_| ReceiverStartError::Unresolved)?,
+        .map_err(|_| ReceiverStartReason::RecordInvalid)?,
     );
     let envelope = state
         .sharing
@@ -2242,18 +2330,18 @@ async fn run_owner(
             intent.scope.import_id,
             capability.expose(),
         )
-        .map_err(|_| ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartReason::RecordInvalid)?;
     let current = state
         .store
         .media_session_route_by_incarnation(&route.incarnation_id)
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
-        .ok_or(ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .ok_or(ReceiverStartReason::AuthorityAbsent)?;
     let mut attachment = ReceiverSourceAttachment {
         owner: ReceiverSourceOwner {
             incarnation_id: incarnation,
             session_id: Uuid::parse_str(&route.session_id)
-                .map_err(|_| ReceiverStartError::Unresolved)?,
+                .map_err(|_| ReceiverStartReason::RecordInvalid)?,
             owner_node_id: state.node_id.clone(),
             owner_epoch: route.owner_epoch,
             request_id: entry.request_id.clone(),
@@ -2272,14 +2360,16 @@ async fn run_owner(
     };
     // Retain the received physical lineage before any authority or Store await.
     entry.state.lock().expect("receiver owner").source = Some(attachment.clone());
+    entry.enter(ReceiverStartStep::SourceStatus);
     let source_status = ReceiverStartActor(entry.clone())
         .current_source_status_owned(&state, connection_lifetime.clone())
         .await?;
+    entry.enter(ReceiverStartStep::Projection);
     let projected = match (received.direct(), source_status.response()) {
         (Some(direct), None) => {
             // Status must still name the received direct session exactly.
             if source_status.direct() != Some(direct) {
-                return Err(ReceiverStartError::Unresolved);
+                return Err(ReceiverStartReason::SourceAnswerInvalid.into());
             }
             ReceiverPublished::Direct(
                 direct::project_direct_start(&state, intent, attachment.owner.session_id, direct)
@@ -2298,35 +2388,37 @@ async fn run_owner(
                         &intent.recipe.request_json,
                     ),
             )
-            .map_err(|_| ReceiverStartError::Unresolved)?,
+            .map_err(|_| ReceiverStartReason::SourceAnswerInvalid)?,
         )),
-        _ => return Err(ReceiverStartError::Unresolved),
+        _ => return Err(ReceiverStartReason::SourceAnswerInvalid.into()),
     };
+    entry.enter(ReceiverStartStep::Attachment);
     let authority = state
         .store
         .prepare_receiver_session_authority(intent.clone())
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
-        .ok_or(ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .ok_or(ReceiverStartReason::AuthorityAbsent)?;
     if state
         .store
         .attach_receiver_source(&authority, &attachment)
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
         == ReceiverSourceWrite::Refused
     {
-        return Err(ReceiverStartError::Unresolved);
+        return Err(ReceiverStartReason::WriteRefused.into());
     }
+    entry.enter(ReceiverStartStep::Publication);
     let response_json = serde_json::to_string(
-        &serde_json::to_value(&projected).map_err(|_| ReceiverStartError::Unresolved)?,
+        &serde_json::to_value(&projected).map_err(|_| ReceiverStartReason::RecordInvalid)?,
     )
-    .map_err(|_| ReceiverStartError::Unresolved)?;
+    .map_err(|_| ReceiverStartReason::RecordInvalid)?;
     let authority = state
         .store
         .prepare_receiver_session_authority(intent.clone())
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
-        .ok_or(ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .ok_or(ReceiverStartReason::AuthorityAbsent)?;
     attachment.owner.now_ms = clock_ms();
     if state
         .store
@@ -2338,23 +2430,24 @@ async fn run_owner(
             },
         )
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
         == ReceiverSourceWrite::Refused
     {
-        return Err(ReceiverStartError::Unresolved);
+        return Err(ReceiverStartReason::WriteRefused.into());
     }
+    entry.enter(ReceiverStartStep::DeliveryGrant);
     // The actual B session UUID remains its bearer capability; persist only
     // its hash and a finite deadline under fresh original-login authority.
     let authority = state
         .store
         .prepare_receiver_session_authority(intent.clone())
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
-        .ok_or(ReceiverStartError::Unresolved)?;
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
+        .ok_or(ReceiverStartReason::AuthorityAbsent)?;
     attachment.owner.now_ms = clock_ms();
     let deadline_ms = authority
         .receiver_delivery_deadline(attachment.owner.lease_expires_at_ms)
-        .ok_or(ReceiverStartError::Unresolved)?;
+        .ok_or(ReceiverStartReason::AuthorityAbsent)?;
     let delivery = plurx_core::sharing_receiver_delivery::ReceiverDeliveryGrant {
         token_hash: plurx_core::auth::hash_token(&attachment.owner.session_id.to_string()),
         deadline_ms,
@@ -2363,21 +2456,22 @@ async fn run_owner(
         .store
         .issue_receiver_delivery(&authority, &attachment, &delivery)
         .await
-        .map_err(|_| ReceiverStartError::Unresolved)?
+        .map_err(|_| ReceiverStartReason::StoreUnavailable)?
         == plurx_core::sharing_receiver_delivery::ReceiverDeliveryWrite::Refused
     {
-        return Err(ReceiverStartError::Unresolved);
+        return Err(ReceiverStartReason::WriteRefused.into());
     }
     {
         let mut owned = entry.state.lock().expect("receiver owner");
         if owned.dispatch_closed {
-            return Err(ReceiverStartError::Unresolved);
+            return Err(ReceiverStartReason::Stopped.into());
         }
         // Source dispatch may have extended the pending lease. Retain the
         // exact lease used by attachment/publication before readers can run.
         owned.owner = Some(attachment.owner.clone());
         owned.source = Some(attachment.clone());
         owned.start = Some(Ok(projected));
+        owned.step = ReceiverStartStep::Published;
     }
     entry.changed.notify_waiters();
     // Published: only now may this session replace the one its player is
@@ -2397,8 +2491,8 @@ async fn run_owner(
     renewal.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = entry.stop.cancelled() => return Err(ReceiverStartError::Unresolved),
-            () = state.shutdown.cancelled() => return Err(ReceiverStartError::Unresolved),
+            _ = entry.stop.cancelled() => return Err(ReceiverStartReason::Stopped.into()),
+            () = state.shutdown.cancelled() => return Err(ReceiverStartReason::Stopped.into()),
             // Source readiness can arrive in a retry gap. Keep the same
             // deadline until an accepted Start writer claims that result.
             _ = tokio::time::sleep_until(rejoin_window.unwrap_or_else(tokio::time::Instant::now)), if rejoin_open => {
@@ -2433,7 +2527,7 @@ async fn run_owner(
                 .prepare_receiver_session_authority(intent.clone())
                 .await
                 .map_err(|_| ReceiverStartError::Unknown)?
-                .ok_or(ReceiverStartError::Unresolved)?;
+                .ok_or(ReceiverStartReason::AuthorityAbsent)?;
             attachment.owner.now_ms = clock_ms();
             let new_lease = attachment.owner.now_ms + 30_000;
             let renewal = ReceiverSourceRenewal {
@@ -2445,7 +2539,9 @@ async fn run_owner(
                 .renew_receiver_source_session(&authority, &renewal)
                 .await
             {
-                Ok(ReceiverSourceWrite::Refused) => return Err(ReceiverStartError::Unresolved),
+                Ok(ReceiverSourceWrite::Refused) => {
+                    return Err(ReceiverStartReason::WriteRefused.into())
+                }
                 Ok(_) => {}
                 // The answer was lost, not necessarily the write: adopt the new
                 // lease if the route now carries it for this exact owner.
@@ -3201,7 +3297,9 @@ mod tests {
                 "player",
                 &wrapper(&request)
             ),
-            Err(ReceiverStartError::Unresolved)
+            Err(ReceiverStartError::Refused(
+                ReceiverStartReason::RequestSettled
+            ))
         ));
     }
     #[tokio::test(start_paused = true)]
@@ -3233,7 +3331,9 @@ mod tests {
                 "player",
                 &wrapper(&request)
             ),
-            Err(ReceiverStartError::Unresolved)
+            Err(ReceiverStartError::Refused(
+                ReceiverStartReason::RequestSettled
+            ))
         ));
         assert!(!registry.confirmed_end(unknown));
     }
@@ -3661,7 +3761,9 @@ mod tests {
                 "player",
                 &wrapper(&first)
             ),
-            Err(ReceiverStartError::Unresolved)
+            Err(ReceiverStartError::Refused(
+                ReceiverStartReason::RequestSettled
+            ))
         ));
     }
 
@@ -3705,7 +3807,9 @@ mod tests {
                 "player",
                 &wrapper(&request)
             ),
-            Err(ReceiverStartError::Unresolved)
+            Err(ReceiverStartError::Refused(
+                ReceiverStartReason::RequestSettled
+            ))
         ));
     }
 
@@ -4133,6 +4237,10 @@ mod outage_policy_tests {
             delivery_observation::<()>(&Err(ReceiverStartError::Unresolved)),
             SharingObservation::Revoked
         );
+        assert_eq!(
+            delivery_observation::<()>(&Err(ReceiverStartReason::AuthorityAbsent.into())),
+            SharingObservation::Revoked
+        );
     }
 
     /// A6 M3: the connection monitor's time term. A lapsed deadline wakes a
@@ -4173,7 +4281,7 @@ mod outage_policy_tests {
         };
         assert_eq!(
             absence(&owner(1_000, 30_000)),
-            ReceiverStartError::Unresolved
+            ReceiverStartError::Refused(ReceiverStartReason::AuthorityAbsent)
         );
         assert_eq!(absence(&owner(30_000, 30_000)), ReceiverStartError::Unknown);
         assert_eq!(absence(&owner(31_000, 30_000)), ReceiverStartError::Unknown);
@@ -4192,7 +4300,10 @@ mod outage_policy_tests {
             lease_expires_at_ms: 30_000,
             now_ms: 1_000,
         };
-        assert_eq!(absence_given(&owner, None), ReceiverStartError::Unresolved);
+        assert_eq!(
+            absence_given(&owner, None),
+            ReceiverStartError::Refused(ReceiverStartReason::AuthorityAbsent)
+        );
         assert_eq!(
             absence_given(&owner, Some(40_000)),
             ReceiverStartError::Unknown
@@ -4223,11 +4334,15 @@ mod outage_policy_tests {
         );
         assert_eq!(
             peer_failure(PeerError::Rejected(axum::http::StatusCode::GONE)),
-            ReceiverStartError::Unresolved
+            ReceiverStartError::Refused(ReceiverStartReason::SourceFailed {
+                status: 410,
+                code: crate::sharing::start_decode::SOURCE_START_UNRECOGNIZED,
+                stage: None,
+            })
         );
         assert_eq!(
             peer_failure(PeerError::Authentication),
-            ReceiverStartError::Unresolved
+            ReceiverStartError::Refused(ReceiverStartReason::SourceAuthentication)
         );
     }
 
@@ -4235,6 +4350,80 @@ mod outage_policy_tests {
         let from = source.find(start).expect(start);
         let to = from + source[from..].find(end).expect(end);
         &source[from..to]
+    }
+
+    /// An owner that fails after publishing ends the response still being
+    /// handed over: that answer names the owner's reason, not the cleanup
+    /// the response ran into, and only an attempt nothing failed is "stopped".
+    #[tokio::test]
+    async fn a_response_ended_by_its_owner_names_the_owners_reason() {
+        let registry = ReceiverStartRegistry::default();
+        let request = super::tests::player_intent("attempt", "player", 7);
+        let wrapper = super::tests::wrapper(&request);
+        let (entry, _) = registry
+            .register(request, "attempt".into(), "player", &wrapper)
+            .expect("owned attempt");
+        let actor = ReceiverStartActor(entry.clone());
+        let ended = |error| {
+            let owned = entry.state.lock().expect("owner");
+            actor.ended_as(&owned, error)
+        };
+        assert_eq!(
+            ended(ReceiverStartError::Capacity),
+            ReceiverStartError::Capacity
+        );
+        entry.stop.cancel();
+        assert_eq!(
+            ended(ReceiverStartError::Capacity),
+            ReceiverStartReason::Stopped.into()
+        );
+        entry.state.lock().expect("owner").start =
+            Some(Err(ReceiverStartReason::WriteRefused.into()));
+        assert_eq!(
+            ended(ReceiverStartError::Ending),
+            ReceiverStartReason::WriteRefused.into()
+        );
+        entry.state.lock().expect("owner").start = Some(Err(ReceiverStartError::Unknown));
+        assert_eq!(
+            ended(ReceiverStartError::Ending),
+            ReceiverStartReason::StoreUnavailable.into()
+        );
+    }
+
+    /// AC-10: the Start owner names every failure. Its body has no unnamed
+    /// "unresolved", and it enters every step of its own, in order, so a
+    /// failure's step is the one it stopped at.
+    #[test]
+    fn the_start_owner_names_every_failure_and_enters_every_step() {
+        let owner = between(
+            include_str!("shared_receiver_playback.rs"),
+            "async fn run_owner(",
+            "let mut renewal = tokio::time::interval(",
+        );
+        assert!(!owner.contains("ReceiverStartError::Unresolved"));
+        assert!(!owner.contains("ReceiverStartError::Unavailable"));
+        let mut from = 0;
+        for step in [
+            "Authority",
+            "RequestClaim",
+            "OwnerAssignment",
+            "Activation",
+            "SourceConnect",
+            "Presentation",
+            "CapabilitySeal",
+            "SourceStatus",
+            "Projection",
+            "Attachment",
+            "Publication",
+            "DeliveryGrant",
+        ] {
+            let entered = format!("entry.enter(ReceiverStartStep::{step});");
+            assert_eq!(owner.matches(&entered).count(), 1, "{step}");
+            let at = owner.find(&entered).expect("entered step");
+            assert!(at >= from, "{step} is entered out of order");
+            from = at;
+        }
+        assert!(owner[from..].contains("owned.step = ReceiverStartStep::Published;"));
     }
 
     /// The receiver monitor, the owner loop and the Source body monitor all
@@ -4504,11 +4693,11 @@ pub(crate) mod relay_log {
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     None
                 )),
-                super::super::ReceiverStartError::Unresolved
+                super::super::ReceiverStartError::Refused(_)
             ));
             assert!(matches!(
                 super::super::peer_failure(PeerError::InvalidResponse),
-                super::super::ReceiverStartError::Unresolved
+                super::super::ReceiverStartError::Refused(_)
             ));
         }
 

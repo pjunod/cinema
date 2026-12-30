@@ -140,7 +140,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Title logos: the item page's and Home's authority fallbacks and the
     // backfill page: three more.
     // The audio sample-entry backfill's candidate page: one more.
-    ("hiqlite_media.rs", 86),
+    // Series identity: the scanner's candidate shows by provider ID or title,
+    // read before it creates one: one more.
+    ("hiqlite_media.rs", 87),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.

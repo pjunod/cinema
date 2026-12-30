@@ -4813,8 +4813,11 @@ async fn sharing_source_failures_carry_a_neutral_reason_and_cinema_failures_none
             "source_protocol",
         ),
     ] {
-        let (status, value) =
-            body(peer_failure(PeerError::SourceFailed { reason, credential })).await;
+        let (status, value) = body(peer_failure(PeerError::DirectSourceFailed {
+            reason,
+            credential,
+        }))
+        .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(value["code"], "sharing_source_unavailable");
         assert_eq!(value["reason"], wire);

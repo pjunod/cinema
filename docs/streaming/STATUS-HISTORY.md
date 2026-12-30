@@ -16,6 +16,10 @@ merged-pull-request rule it held in `STATUS.md`.
 
 - **2026-11-19 · Dolby Vision F+ curve fit (FEL RPU re-fit):** Owner Claude (claude-opus-5-5, from Codex 2026-11-18). Milestones 1–6 landed as #1565 (`8630ee431`) through `scripts/land` with the train off; all 50 Regression-Test lines carried. The nearest-Q12 production RPU passes all 48 native points and controls, and the full lane passed on `f8a7f5ab3`. The landed main merge ran preflight only (`Landed-Untested`, by Paul's order), so the combined tree has no lane run. Not deployed; physical playback and milestone 7 re-encode trials remain. [Ledger](../streaming/FEL-RPU-REFIT-BUILD.md).
 
+## 2026-11-15 · Source leases steps 2–4
+
+- **2026-11-15 · Source leases steps 2–4:** Codex (GPT-6, effort `E-5997836403`) is qualifying [PR #1728](http://forge.lan:3000/noirr/plurx/pulls/1728). SQLite expands and contracts leases at v140/v141 after the published v139 title-scanner migration. The port preserves viewer preparation and previous-reader protection. The requested promotion lane qualifies the final revision before landing. [Plan](../server/SOURCE-LEASE-RELEASE-PLAN.md) · [as built](../server/SOURCE-LEASE-AS-BUILT.md)
+
 ## 2026-11-13 · CM4 trim fidelity
 
 - **2026-11-13 · CM4 trim fidelity:** Owner Codex. Implementation and bounded reference qualification complete; delivery PR #1591. Six-vector knots used a fixed BT.2020 palette and L8 MS was ignored. Real-frame and independent synthetic CPU comparisons remove all observed pixels above0.05dE; every worsening coordinate is retained. [Root cause, evidence and remaining work](../streaming/CM4-TRIM-FIDELITY.md).

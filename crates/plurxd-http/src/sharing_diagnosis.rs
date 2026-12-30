@@ -380,12 +380,21 @@ fn clone_error(error: &PeerError) -> PeerError {
         PeerError::Authentication => PeerError::Authentication,
         PeerError::InvalidResponse => PeerError::InvalidResponse,
         PeerError::Rejected(status) => PeerError::Rejected(*status),
+        PeerError::SourceFailed {
+            status,
+            code,
+            stage,
+        } => PeerError::SourceFailed {
+            status: *status,
+            code,
+            stage: *stage,
+        },
         PeerError::DolbyVisionUnsupported => PeerError::DolbyVisionUnsupported,
         PeerError::SourceRefused { code, stage } => PeerError::SourceRefused {
             code,
             stage: *stage,
         },
-        PeerError::SourceFailed { reason, credential } => PeerError::SourceFailed {
+        PeerError::DirectSourceFailed { reason, credential } => PeerError::DirectSourceFailed {
             reason: *reason,
             credential: *credential,
         },

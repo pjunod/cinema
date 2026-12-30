@@ -4,7 +4,8 @@ use super::{
     error::ApiError,
     extract::{AuthUser, RawToken},
     hls::CreateSession,
-    shared_receiver_playback::ReceiverStartError,
+    shared_receiver_playback::{log_start_refusal, ReceiverStartError},
+    shared_receiver_refusal::{ReceiverStartReason, ReceiverStartStep},
 };
 use crate::state::AppState;
 use axum::{
@@ -43,10 +44,6 @@ fn invalid() -> ApiError {
     let code = "sharing_invalid_request";
     ApiError::typed(StatusCode::BAD_REQUEST, code, viewer_sentence(code))
 }
-fn unavailable() -> ApiError {
-    let code = "sharing_start_unavailable";
-    ApiError::typed(StatusCode::SERVICE_UNAVAILABLE, code, viewer_sentence(code))
-}
 /// The sentence a viewer reads for each shared decision and Start code. The
 /// native players show the `message` they are answered verbatim, and the web
 /// shows its own closed table (`web/core/shared-decision.js` `refusal`); this
@@ -55,9 +52,13 @@ fn unavailable() -> ApiError {
 /// server's literal: a Source's refusal reaches here as a closed code only.
 pub(crate) const VIEWER_SENTENCES: &[(&str, &str)] = &[
     ("sharing_start_unresolved", "The sharing host could not confirm playback preparation."),
+    ("sharing_start_receiver_refused", "This server could not finish preparing shared playback."),
+    ("sharing_start_source_failed", "The sharing host could not finish preparing playback."),
+    ("sharing_start_source_invalid", "The sharing host answered in a way this server could not use."),
+    ("sharing_start_stopped", "Shared playback stopped before it was ready. Try again."),
     ("sharing_start_unavailable", "The sharing host is unavailable for playback."),
     ("sharing_start_deadline", "The sharing host took too long to prepare playback."),
-    ("sharing_start_capacity", "The sharing host is busy. Try again shortly."),
+    ("sharing_start_capacity", "This server is busy with other shared playback. Try again shortly."),
     ("sharing_start_conflict", "This shared playback request changed. Reopen the item and try again."),
     ("sharing_start_unsupported", "This shared playback change is not available yet."),
     ("sharing_start_dolby_vision_unsupported", "The sharing host cannot prepare this Dolby Vision title yet."),
@@ -91,9 +92,14 @@ pub(crate) fn viewer_sentence(code: &str) -> &'static str {
         .map_or(VIEWER_FALLBACK_SENTENCE, |(_, sentence)| sentence)
 }
 /// The viewer's answer for a failed Start: its code, and this server's own
-/// sentence for that code, never a Source's text.
+/// sentence for that code, never a Source's text. A Start ends on a named
+/// reason (`as_start_result`), so none is answered as "unresolved"; that code
+/// is still in the tables because an older server answers it.
 pub(crate) fn actor_error(error: ReceiverStartError) -> ApiError {
-    let (status, code) = match error {
+    let (status, code) = match error.as_start_result() {
+        ReceiverStartError::Refused(reason) => {
+            (StatusCode::SERVICE_UNAVAILABLE, reason.viewer_code())
+        }
         ReceiverStartError::Unsupported => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "sharing_start_unsupported",
@@ -107,14 +113,14 @@ pub(crate) fn actor_error(error: ReceiverStartError) -> ApiError {
         ReceiverStartError::Conflict => (StatusCode::CONFLICT, "sharing_start_conflict"),
         ReceiverStartError::Capacity => (StatusCode::TOO_MANY_REQUESTS, "sharing_start_capacity"),
         ReceiverStartError::Deadline => (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_deadline"),
-        ReceiverStartError::Unresolved => {
-            (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_unresolved")
-        }
-        ReceiverStartError::Unknown | ReceiverStartError::PeerUnavailable => {
-            (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_unavailable")
-        }
-        ReceiverStartError::Ending => (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_unresolved"),
-        ReceiverStartError::Unavailable => {
+        // The first three are `as_start_result`'s: never a Start's result.
+        ReceiverStartError::Unresolved
+        | ReceiverStartError::Unknown
+        | ReceiverStartError::Ending => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ReceiverStartReason::Unconfirmed.viewer_code(),
+        ),
+        ReceiverStartError::Unavailable | ReceiverStartError::PeerUnavailable => {
             (StatusCode::SERVICE_UNAVAILABLE, "sharing_start_unavailable")
         }
         ReceiverStartError::ResourceBusy { retry_after_secs } => {
@@ -127,6 +133,79 @@ pub(crate) fn actor_error(error: ReceiverStartError) -> ApiError {
         }
     };
     ApiError::typed(status, code, viewer_sentence(code))
+}
+/// The same answer naming where the Start stopped and why. A client reads
+/// only `code` and `message`; `step`, `reason` and the Source's own closed
+/// code and stage are for whoever is asked why it failed.
+fn named(answer: ApiError, step: &'static str, reason: &'static str) -> ApiError {
+    let (status, code, message, mut detail) = match answer {
+        ApiError::Typed {
+            status,
+            code,
+            message,
+        } => (status, code, message, serde_json::Map::new()),
+        ApiError::TypedDetail {
+            status,
+            code,
+            message,
+            detail,
+        } => (status, code, message, detail),
+        answer => return answer,
+    };
+    detail.insert("step".into(), step.into());
+    detail.insert("reason".into(), reason.into());
+    ApiError::TypedDetail {
+        status,
+        code,
+        message,
+        detail,
+    }
+}
+/// Answer one viewer's Start with its failure, and log what was answered. A
+/// typed "not yet" is not a refusal: the attempt lives on.
+fn refuse(step: ReceiverStartStep, error: ReceiverStartError) -> ApiError {
+    let error = error.as_start_result();
+    if !matches!(
+        error,
+        ReceiverStartError::NotYet(_) | ReceiverStartError::ResourceBusy { .. }
+    ) {
+        log_start_refusal("viewer", step, error);
+    }
+    let mut answer = named(actor_error(error), step.name(), error.reason());
+    if let (
+        ApiError::TypedDetail { detail, .. },
+        ReceiverStartError::Refused(ReceiverStartReason::SourceFailed {
+            status,
+            code,
+            stage,
+        }),
+    ) = (&mut answer, error)
+    {
+        detail.insert("source_status".into(), status.into());
+        detail.insert("source_code".into(), code.into());
+        if let Some(stage) = stage {
+            detail.insert("source_stage".into(), stage.into());
+        }
+    }
+    answer
+}
+/// A Start refused before an attempt exists: what this server looked for and
+/// did not find. Nothing was asked of the sharing host, so it is not blamed.
+fn refuse_unadmitted(reason: &'static str) -> ApiError {
+    let step = "admission";
+    tracing::warn!(target: "plurx::sharing", answered = "viewer", step, reason, "receiver Start refused");
+    let code = ReceiverStartReason::AuthorityAbsent.viewer_code();
+    named(
+        ApiError::typed(StatusCode::SERVICE_UNAVAILABLE, code, viewer_sentence(code)),
+        step,
+        reason,
+    )
+}
+/// A Start whose request this server cannot verify.
+fn refuse_request(answer: ApiError, reason: &'static str) -> ApiError {
+    let step = "request";
+    tracing::warn!(target: "plurx::sharing", answered = "viewer", step, reason, "receiver Start refused");
+    named(answer, step, reason)
 }
 struct RetainedRequest {
     value: Value,
@@ -296,37 +375,52 @@ async fn start(
     // none (today's native players) keeps the fixed bounds and refusals.
     let clock =
         super::hls::startup_allowance(&headers).map(crate::media_pool::CreateStartupBudget::new);
-    let import_id = Uuid::parse_str(&import).map_err(|_| invalid())?;
+    let unverified = |reason| move || refuse_request(invalid(), reason);
+    let store_failed = |error: plurx_core::error::StoreError| {
+        tracing::warn!(target: "plurx::sharing", %error, "receiver Start store read failed");
+        refuse_unadmitted(ReceiverStartReason::StoreUnavailable.name())
+    };
+    let import_id = Uuid::parse_str(&import).map_err(|_| unverified("import_id")())?;
     if import_id.is_nil() || import_id.to_string() != import {
-        return Err(invalid());
+        return Err(unverified("import_id")());
     }
     let import = state
         .store
         .sharing_import(import_id)
-        .await?
-        .ok_or_else(unavailable)?;
-    if import.summary.state != "active"
-        || !crate::sharing::kind_enabled(state.store.as_ref(), import.summary.kind).await?
+        .await
+        .map_err(store_failed)?
+        .ok_or_else(|| refuse_unadmitted("import_absent"))?;
+    if import.summary.state != "active" {
+        return Err(refuse_unadmitted("import_inactive"));
+    }
+    if !crate::sharing::kind_enabled(state.store.as_ref(), import.summary.kind)
+        .await
+        .map_err(store_failed)?
     {
-        return Err(unavailable());
+        return Err(refuse_unadmitted(match import.summary.kind {
+            plurx_core::sharing::ImportKind::Cinema => "sharing_disabled",
+            plurx_core::sharing::ImportKind::Plex => "plex_source_disabled",
+        }));
     }
     let key = super::shared_artwork::receiver_key(&state)
-        .await?
-        .ok_or_else(unavailable)?;
+        .await
+        .map_err(|_| refuse_unadmitted("locator_key_unavailable"))?
+        .ok_or_else(|| refuse_unadmitted("locator_key_absent"))?;
     let reference = key
         .verify(&locator, import_id, import.summary.lifecycle_generation)
-        .map_err(|_| invalid())?;
+        .map_err(|_| unverified("locator")())?;
     let bytes = tokio::time::timeout(Duration::from_secs(15), to_bytes(body, 128 * 1024))
         .await
-        .map_err(|_| invalid())?
-        .map_err(|_| invalid())?;
-    let request = parse_request(&bytes)?;
-    let scope = receiver_scope(&import, &reference.item.library_id).ok_or_else(unavailable)?;
+        .map_err(|_| unverified("body_timeout")())?
+        .map_err(|_| unverified("body")())?;
+    let request = parse_request(&bytes).map_err(|answer| refuse_request(answer, "shape"))?;
+    let scope = receiver_scope(&import, &reference.item.library_id)
+        .ok_or_else(|| refuse_unadmitted("grant_absent"))?;
     // Plex imports play through the `plex_source` producer, never through
     // Cinema's receiver actor (Plex plan §7, playback §4); the locator,
     // request and scope above are the same.
     if import.summary.kind == plurx_core::sharing::ImportKind::Plex {
-        initial_request(&request)?;
+        initial_request(&request).map_err(|answer| refuse_request(answer, "recipe"))?;
         return crate::plex_source::playback::start(
             &state,
             crate::plex_source::playback::StartInput {
@@ -352,14 +446,17 @@ async fn start(
         user.id,
         plurx_core::auth::hash_token(&token),
         &request,
-    )?;
+    )
+    .map_err(|answer| refuse_request(answer, "recipe"))?;
     // AuthUser can be revoked while the body is being read. This fresh opaque
     // proof is B metadata authority only; Source checks revision before work.
     let _authority = state
         .store
         .prepare_receiver_session_authority(intent.clone())
-        .await?
-        .ok_or_else(unavailable)?;
+        .await
+        .map_err(store_failed)?
+        .ok_or_else(|| refuse_unadmitted("authority_absent"))?;
+    let connection = connection.ok_or_else(|| refuse_unadmitted("connection_absent"))?;
     let shared_state = Arc::new(state.clone());
     let actor = state
         .sharing
@@ -372,7 +469,7 @@ async fn start(
             wrapper,
             clock.clone(),
         )
-        .map_err(actor_error)?;
+        .map_err(|error| refuse(ReceiverStartStep::Registered, error))?;
     let answer_by = clock.as_ref().map_or_else(
         || Instant::now() + Duration::from_secs(305),
         |clock| clock.deadline.into_std(),
@@ -380,8 +477,7 @@ async fn start(
     let (response, _waiter) = actor
         .wait_published(&shared_state, answer_by, clock.is_some())
         .await
-        .map_err(actor_error)?;
-    let connection = connection.ok_or_else(unavailable)?;
+        .map_err(|error| refuse(actor.step(), error))?;
     actor
         .protect_start_response(
             Arc::new(state),
@@ -389,7 +485,7 @@ async fn start(
             ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response(),
         )
         .await
-        .map_err(actor_error)
+        .map_err(|(step, error)| refuse(step, error))
 }
 
 #[cfg(test)]
@@ -420,9 +516,9 @@ mod tests {
 
     fn answer(error: &ApiError) -> (&'static str, &str) {
         match error {
-            ApiError::Typed { code, message, .. } | ApiError::TypedRetry { code, message, .. } => {
-                (code, message)
-            }
+            ApiError::Typed { code, message, .. }
+            | ApiError::TypedRetry { code, message, .. }
+            | ApiError::TypedDetail { code, message, .. } => (code, message),
             other => panic!("untyped viewer answer {other:?}"),
         }
     }
@@ -469,6 +565,7 @@ mod tests {
             ReceiverStartError::Unsupported,
             ReceiverStartError::DolbyVisionUnsupported,
         ];
+        failures.extend(ReceiverStartReason::ALL.map(ReceiverStartError::from));
         for retry in [
             crate::sharing_client::StartRetryCode::StartupTimeout,
             crate::sharing_client::StartRetryCode::Overloaded,
@@ -494,16 +591,97 @@ mod tests {
                 "{code} has no sentence of its own"
             );
         }
-        // The answers that are not an actor failure: Start's unavailable and
+        // The answers that are not an actor failure: a Start refused before an attempt, its
         // invalid request, and the decision's invalid request.
         for (route, refused) in [
-            ("start unavailable", unavailable()),
             ("start invalid", invalid()),
+            ("start unadmitted", refuse_unadmitted("import_absent")),
+            ("start unverified", refuse_request(invalid(), "shape")),
             ("decision invalid", super::super::shared_playback::invalid()),
         ] {
             let (code, message) = answer(&refused);
             assert_eq!(message, viewer_sentence(code), "{route}");
             assert_ne!(message, VIEWER_FALLBACK_SENTENCE, "{route}");
+        }
+    }
+
+    /// AC-10: whatever step a Start stops at and whatever stopped it, the
+    /// viewer's answer names both, and is never "unresolved".
+    #[tokio::test]
+    async fn every_start_refusal_answers_its_step_and_reason_and_none_is_unresolved() {
+        let mut errors = vec![
+            ReceiverStartError::Unavailable,
+            ReceiverStartError::Capacity,
+            ReceiverStartError::Conflict,
+            ReceiverStartError::Unresolved,
+            ReceiverStartError::Unknown,
+            ReceiverStartError::PeerUnavailable,
+            ReceiverStartError::Ending,
+            ReceiverStartError::Deadline,
+            ReceiverStartError::Unsupported,
+            ReceiverStartError::DolbyVisionUnsupported,
+            ReceiverStartError::SourceRefused("copy_range_input_limit"),
+        ];
+        errors.extend(ReceiverStartReason::ALL.map(ReceiverStartError::from));
+        let mut steps = std::collections::BTreeSet::new();
+        for step in ReceiverStartStep::ALL {
+            assert!(steps.insert(step.name()), "{step:?} shares a name");
+            for error in &errors {
+                let response = refuse(step, *error).into_response();
+                let body = to_bytes(response.into_body(), 16_384).await.expect("body");
+                let body: Value = serde_json::from_slice(&body).expect("typed body");
+                assert_eq!(body["step"], step.name());
+                assert_eq!(body["reason"], error.as_start_result().reason());
+                assert_ne!(body["reason"], "unresolved");
+                assert_ne!(body["code"], "sharing_start_unresolved", "{error:?}");
+                assert_ne!(body["message"], VIEWER_FALLBACK_SENTENCE, "{error:?}");
+            }
+        }
+    }
+
+    /// A refusal that already carries its own detail keeps it beside the step.
+    #[test]
+    fn a_refused_request_keeps_its_own_detail_and_names_its_step() {
+        let answer = refuse_request(
+            ApiError::typed_detail(
+                StatusCode::BAD_REQUEST,
+                "invalid_capabilities",
+                "too many",
+                serde_json::json!({"clause": "video_entries"}),
+            ),
+            "recipe",
+        );
+        let ApiError::TypedDetail { code, detail, .. } = answer else {
+            panic!("untyped {answer:?}");
+        };
+        assert_eq!(code, "invalid_capabilities");
+        assert_eq!(detail["clause"], "video_entries");
+        assert_eq!(detail["step"], "request");
+        assert_eq!(detail["reason"], "recipe");
+    }
+
+    /// The Source's own closed code, stage and status travel beside this
+    /// server's code; a Source that named none adds only what it did say.
+    #[tokio::test]
+    async fn a_source_failure_carries_its_code_stage_and_status_to_the_viewer() {
+        let failed = |stage| ReceiverStartReason::SourceFailed {
+            status: 503,
+            code: "sharing_start_unresolved",
+            stage,
+        };
+        for stage in [Some("activation_write"), None] {
+            let (head, body) = refuse(ReceiverStartStep::SourceExchange, failed(stage).into())
+                .into_response()
+                .into_parts();
+            assert_eq!(head.status, StatusCode::SERVICE_UNAVAILABLE);
+            let body = to_bytes(body, 16_384).await.expect("body");
+            let body: Value = serde_json::from_slice(&body).expect("typed body");
+            assert_eq!(body["code"], "sharing_start_source_failed");
+            assert_eq!(body["step"], "source_exchange");
+            assert_eq!(body["reason"], "source_failed");
+            assert_eq!(body["source_status"], 503);
+            assert_eq!(body["source_code"], "sharing_start_unresolved");
+            assert_eq!(body.get("source_stage").and_then(Value::as_str), stage);
         }
     }
 
@@ -867,7 +1045,10 @@ mod tests {
             .expect("login");
         let id = super::super::plex_import_test_fixture(&state, user.id).await;
         let app = start_router().with_state(state.clone());
-        for enabled in ["false", "true"] {
+        for (enabled, reason) in [
+            ("false", "plex_source_disabled"),
+            ("true", "locator_key_absent"),
+        ] {
             state
                 .store
                 .put_setting(plurx_core::store::keys::PLEX_SOURCE_ENABLED, enabled)
@@ -887,9 +1068,13 @@ mod tests {
                         .extensions()
                         .get::<super::super::error::ApiErrorCode>()
                         .map(|code| code.code()),
-                    Some("sharing_start_unavailable"),
+                    Some("sharing_start_receiver_refused"),
                     "{enabled} {suffix}"
                 );
+                let body = to_bytes(response.into_body(), 16_384).await.expect("body");
+                let body: Value = serde_json::from_slice(&body).expect("typed body");
+                assert_eq!(body["step"], "admission", "{enabled} {suffix}");
+                assert_eq!(body["reason"], reason, "{enabled} {suffix}");
             }
         }
     }
