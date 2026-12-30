@@ -2698,6 +2698,36 @@ fn join_snapshot_runs_outside_the_startup_deadline_on_an_image_sized_budget() {
 
 #[cfg(feature = "hiqlite-store")]
 #[test]
+fn readdress_flushes_the_copied_database_and_the_reset_state_machine() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "CREATE TABLE _metadata (id INTEGER PRIMARY KEY);
+         INSERT INTO _metadata VALUES (1);
+         CREATE TABLE records (id INTEGER PRIMARY KEY);
+         INSERT INTO records VALUES (42);",
+    )
+    .unwrap();
+    drop(db);
+
+    let incoming = dir.path().join("incoming");
+    let state = incoming.join("state_machine/db/plurx.db");
+    let telemetry = incoming.join("telemetry.db");
+    snapshot_hiqlite_state_machine(&source, &state).unwrap();
+    snapshot_sqlite_file(&source, &telemetry).unwrap();
+    for (path, expected) in [(&state, 0), (&telemetry, 1), (&source, 1)] {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        assert_eq!(
+            restored_count(&db, "SELECT count(*) FROM _metadata"),
+            expected
+        );
+        assert_eq!(restored_count(&db, "SELECT id FROM records"), 42);
+    }
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[test]
 fn readdress_completion_waits_for_a_transferable_database_snapshot() {
     let source = include_str!("../migration.rs");
     let open = source
