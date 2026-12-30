@@ -63,9 +63,9 @@ class DvHelperOwnershipTests(unittest.TestCase):
         self.assertIn("COPY tools/dv_processing /build-inputs/dv_processing", helpers)
         build = [line for line in helpers if line.startswith("RUN ")]
         # The bundle build, then the active-area, closed-form golden,
-        # libdovi unknown-level, scanner segment-endpoint, refit pairing-exit
-        # and base-renderer controls.
-        self.assertEqual(len(build), 7)
+        # libdovi unknown-level, RPU padding, scanner segment-endpoint, refit
+        # pairing-exit and base-renderer controls.
+        self.assertEqual(len(build), 8)
         pairing = next(line for line in build if "test_refit_pairing_exit.py" in line)
         self.assertIn("LD_LIBRARY_PATH=/opt/dv-bundle/lib", pairing)
         self.assertIn("--helper /opt/dv-bundle/bin/segment_decode_render", pairing)
@@ -198,6 +198,32 @@ class DvHelperOwnershipTests(unittest.TestCase):
         self.assertIn("if (fabs(got[c] - golden[k].g[c]) > 2e-6) bad = 1;", source)
         self.assertIn('if (bad) { fprintf(stderr, "golden values moved\\n"); return 1; }', source)
 
+    def test_application_build_runs_the_rpu_padding_control(self):
+        """The helpers' FFmpeg takes one whole zero alignment byte, as the
+        managed FFmpeg does, and still refuses malformed RPUs."""
+        tools = ROOT / "tools/dv_processing"
+        self.assertEqual((tools / "dovi-full-alignment-byte.patch").read_bytes(),
+                         (ROOT / "scripts/linux-video-ffmpeg-patches/"
+                          "0009-skip-full-dovi-alignment-byte.patch").read_bytes())
+        recipe = (tools / "build-dependencies.sh").read_text(encoding="utf-8")
+        for name in ("dovi-full-alignment-byte.patch", "dovi-strip-zero-padding.patch"):
+            self.assertIn(f'-p1 < "$source_dir/{name}"\n', recipe)
+        helpers = instructions(stage(DOCKERFILE.read_text(encoding="utf-8"), "dv-processing-helpers"))
+        control = [line for line in helpers if "test_rpu_padding" in line]
+        self.assertEqual(len(control), 1)
+        run = control[0]
+        self.assertTrue(run.startswith("RUN "))
+        self.assertIn("-Wall -Wextra -Werror", run)
+        # The published static decoder, never the image's FFmpeg.
+        self.assertIn("PKG_CONFIG_PATH=/opt/dv-dependencies/ffmpeg/lib/pkgconfig", run)
+        self.assertTrue(run.rstrip().endswith("--decoder /build-inputs/test_rpu_padding"))
+        self.assertNotIn("||", run)
+        self.assertNotIn(";", run)
+        # The control decodes as the renderer does.
+        strict = "err_recognition = AV_EF_CAREFUL | AV_EF_EXPLODE"
+        for name in ("segment_decode_render.c", "controls/test_rpu_padding.c"):
+            self.assertIn(strict, (tools / name).read_text(encoding="utf-8"), name)
+
     def test_application_build_runs_the_scanner_segment_endpoint_controls(self):
         helpers = instructions(stage(DOCKERFILE.read_text(encoding="utf-8"), "dv-processing-helpers"))
         control = [line for line in helpers if "test_scan_segment_endpoint" in line]
@@ -308,15 +334,18 @@ class DvHelperOwnershipTests(unittest.TestCase):
                                       (source / name).read_text(encoding="utf-8")):
                 self.assertTrue((source / include).is_file(), f"{name} includes {include}")
                 pending.append(include)
-        # The decoder patch is compiled into the published FFmpeg, and is the
-        # one identity input that is not a helper source.
-        self.assertEqual(set(PACKAGING["INPUTS"]), compiled | {"hevc-rasl-frame-thread.patch"})
+        # The decoder patches are compiled into the published FFmpeg, and are
+        # the only identity inputs that are not helper sources.
+        self.assertEqual(set(PACKAGING["INPUTS"]), compiled | {
+            "dovi-full-alignment-byte.patch", "dovi-strip-zero-padding.patch", "hevc-rasl-frame-thread.patch"})
         self.assertEqual({name for name, _ in daemon_identity_inputs()}, set(PACKAGING["INPUTS"]))
 
     def test_a_helper_only_change_selects_the_daemon_suite_and_the_image_builds(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         for path in ("tools/dv_processing/dv_dm.h", "tools/dv_processing/mux_rgb.c",
                      "tools/dv_processing/hevc-rasl-frame-thread.patch",
+                     "tools/dv_processing/dovi-full-alignment-byte.patch",
+                     "tools/dv_processing/dovi-strip-zero-padding.patch",
                      "tools/dv_processing/dovi_tool.Cargo.lock",
                      "vendor/dolby_vision/src/rpu/extension_metadata/mod.rs"):
             scope = scope_for_paths(catalog, (path,))

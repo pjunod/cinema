@@ -320,6 +320,14 @@ fn renderer_source_identity() -> String {
             include_bytes!("../../../tools/dv_processing/dm_pq_tables.h"),
         ),
         (
+            "dovi-full-alignment-byte.patch",
+            include_bytes!("../../../tools/dv_processing/dovi-full-alignment-byte.patch"),
+        ),
+        (
+            "dovi-strip-zero-padding.patch",
+            include_bytes!("../../../tools/dv_processing/dovi-strip-zero-padding.patch"),
+        ),
+        (
             "dv_dm.h",
             include_bytes!("../../../tools/dv_processing/dv_dm.h"),
         ),

@@ -177,6 +177,18 @@ RUN cc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
         || exit 1; \
     done \
     && rm /build-inputs/test_libdovi_unknown_levels /build-inputs/libdovi-*.hevc
+# The helpers' FFmpeg must take the whole zero byte some encoders add before
+# the RPU CRC, and zeros after its terminator, and keep refusing malformed
+# RPUs: a refused RPU leaves the picture without the metadata the renderer
+# requires. Original samples through the renderer's decoder settings, CPU only.
+COPY tests/operations/dovi_rpu_samples.py /build-inputs/tests/operations/
+COPY crates/plurxd/fixtures/linux-dolby/p5_4k24_fresh.mp4 /build-inputs/
+RUN cc -std=c11 -O2 -Wall -Wextra -Werror /build-inputs/dv_processing/controls/test_rpu_padding.c \
+        $(PKG_CONFIG_PATH=/opt/dv-dependencies/ffmpeg/lib/pkgconfig pkg-config --static --cflags --libs libavformat libavcodec libavutil) \
+        -lm -lpthread -ldl -o /build-inputs/test_rpu_padding \
+    && python3 -B /build-inputs/dv_processing/controls/test_rpu_padding.py \
+        --samples /build-inputs/tests/operations --clip /build-inputs/p5_4k24_fresh.mp4 \
+        --decoder /build-inputs/test_rpu_padding
 # The title scanner's untagged-Matroska completeness controls run the scanner
 # just built over byte-edited copies of a committed fixture. Demux only, so
 # CPU only: a failing case fails the image.
