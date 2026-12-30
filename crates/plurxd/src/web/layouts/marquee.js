@@ -345,9 +345,13 @@ function marqueeRailArrows(box,focused){
   if(focused!==right&&focused!==left)return;
   const canLeft=box.classList.contains("can-l"),canRight=box.classList.contains("can-r");
   if(!canLeft&&!canRight){
-    // A wider viewport can remove both arrows. Keep the next Tab in this rail.
-    const poster=/** @type {HTMLElement|null} */(box.querySelector(".poster"));
-    if(poster)poster.focus({preventScroll:true});
+    // A rail may start with an unlinked Coming soon title. Prefer its
+    // first live control. A wholly informational row can still keep focus.
+    const strip=/** @type {HTMLElement|null} */(box.querySelector(".rowscroll"));
+    if(!strip)return;
+    const item=/** @type {HTMLElement|null} */(strip.querySelector('a[href],button:enabled,[tabindex="0"]'));
+    if(!item)strip.tabIndex=-1;
+    (item||strip).focus({preventScroll:true});
   }else if(focused===right&&!canRight)left.focus({preventScroll:true});
   else if(focused===left&&!canLeft)right.focus({preventScroll:true});
 }

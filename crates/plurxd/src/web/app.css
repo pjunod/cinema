@@ -5022,6 +5022,8 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
    narrows and scrolls rather than running under the trailing controls. */
 /* Remote Up uses nearest-edge scrolling. Exclude the sticky pill (48px
    tabs plus 12px inset) and the header padding from the document scrollport. */
+/* The TV outline and offset need seven pixels inside the clipped strip. */
+[data-layout=marquee] [data-marquee-surface=tv] .settabs{padding:8px;margin:-8px -8px -4px;scroll-padding-inline:8px}
 html[data-layout=marquee][data-marquee-surface=tv]{scroll-padding-top:108px}
 html[data-layout=marquee][data-marquee-surface=tv]:has(.mq-shell.mq-search-open){scroll-padding-top:180px}
 [data-layout=marquee] [data-marquee-surface=tv] .mq-top{position:sticky;top:0;z-index:31;display:flex;flex-wrap:nowrap;align-items:center;column-gap:24px;padding:32px 64px 16px;background:var(--bg);border:0;min-height:0}

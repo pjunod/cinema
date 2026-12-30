@@ -169,9 +169,13 @@ test("Marquee Home reaches rail arrows by Tab and hands off focus at each limit"
   await page.locator('.mq-home [data-home-slot="continue_watching"] .poster').last().focus();
   await page.keyboard.press("Tab");
   await checkFocus(page,arrow);
+  // A Coming soon row can mix unlinked entries with actual destinations.
+  await page.locator(short+" .poster").first().evaluate(el=>{
+   const info=document.createElement("div");info.className="poster";info.textContent="Coming soon";el.replaceWith(info);
+  });
   await page.setViewportSize({width:1800,height:844});
   await arrow.waitFor({state:"hidden"});
-  await checkFocus(page,short+" .poster:first-child");
+  await checkFocus(page,short+" .poster:nth-child(2)");
   assertClean(errors);
  }finally{await browser.close();}
 });
@@ -198,6 +202,15 @@ test("Marquee resize keeps a focused poster and settings tab visible across 1200
     await checkFocus(page,focused);
    }
   }
+  const tv=await fixture(browser,{tv:true,admin:true,viewport:{width:1280,height:720}});
+  await tv.page.goto("http://marquee.test/#/settings/cluster");
+  await tv.page.waitForSelector("#cluster-nodes .clnodetable");
+  await tv.page.keyboard.press("Tab");
+  const tabs=tv.page.locator(".settabs .settab");
+  await tabs.first().focus();
+  await checkFocus(tv.page,tabs.first());
+  assertClean(tv.errors);
+  await tv.page.close();
   assertClean(errors);
  }finally{await browser.close();}
 });
