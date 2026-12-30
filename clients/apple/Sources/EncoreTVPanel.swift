@@ -105,7 +105,7 @@ struct EncoreSidePanelRow: View {
                     Text(detail)
                         .font(.system(size: 25))
                         .opacity(0.72)
-                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             Spacer(minLength: 0)
