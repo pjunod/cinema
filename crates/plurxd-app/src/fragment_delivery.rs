@@ -1,0 +1,121 @@
+//! What a fragment-index delivery does when no holder could supply its copy.
+
+use plurx_core::store::background_jobs::{EnqueueOutcome, JobState, FRAGMENT_REPAIR_WINDOW_MS};
+
+/// While a repair is queued or running.
+const REPAIR_POLL_MS: i64 = 30_000;
+/// While no repair can be asked for: a holder may still come back.
+const HOLDER_POLL_MS: i64 = 5 * 60_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AfterRepair {
+    /// Something can still supply the copy, so no attempt is spent.
+    Wait { until_ms: i64 },
+    /// The repair cannot supply this copy.
+    Charge { code: &'static str },
+}
+
+/// `prior` is the state of the repair an `Existing` outcome names.
+///
+/// One repair is admitted per artifact and clock hour. Once it has settled,
+/// every later request that hour is answered with it, and a copy lost again
+/// has to wait for the next hour. Spending attempts on that wait ended the
+/// delivery for good within minutes. The wait is still finite: a replaced
+/// artifact, a changed source and a failed repair are all charged.
+pub(super) fn after_repair(
+    outcome: &EnqueueOutcome,
+    prior: Option<JobState>,
+    now_ms: i64,
+) -> AfterRepair {
+    let wait = |ms: i64| AfterRepair::Wait {
+        until_ms: now_ms.saturating_add(ms),
+    };
+    match outcome {
+        EnqueueOutcome::Accepted { .. }
+        | EnqueueOutcome::QueueFull
+        | EnqueueOutcome::JobCancelling { .. } => wait(REPAIR_POLL_MS),
+        EnqueueOutcome::Existing { .. } => match prior {
+            Some(JobState::Queued | JobState::Running | JobState::Cancelling) => {
+                wait(REPAIR_POLL_MS)
+            }
+            Some(JobState::Failed) => AfterRepair::Charge {
+                code: "artifact_repair_failed",
+            },
+            Some(JobState::Succeeded | JobState::Cancelled) | None => {
+                let next_window = FRAGMENT_REPAIR_WINDOW_MS - now_ms % FRAGMENT_REPAIR_WINDOW_MS;
+                wait(next_window.min(HOLDER_POLL_MS))
+            }
+        },
+        EnqueueOutcome::Conflict => AfterRepair::Charge {
+            code: "artifact_superseded",
+        },
+        EnqueueOutcome::DomainTerminal => AfterRepair::Charge {
+            code: "artifact_repair_failed",
+        },
+        _ => AfterRepair::Charge {
+            code: "artifact_unavailable",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn existing() -> EnqueueOutcome {
+        EnqueueOutcome::Existing {
+            job_id: "repair".into(),
+            receipt_expires_ms: 1,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn a_repair_already_settled_this_hour_does_not_spend_delivery_attempts() {
+        let hour = 10 * FRAGMENT_REPAIR_WINDOW_MS;
+        for prior in [Some(JobState::Succeeded), Some(JobState::Cancelled), None] {
+            assert_eq!(
+                after_repair(&existing(), prior, hour + 1_000),
+                AfterRepair::Wait {
+                    until_ms: hour + 1_000 + HOLDER_POLL_MS
+                }
+            );
+        }
+        // Never past the moment a new repair can be asked for.
+        assert_eq!(
+            after_repair(
+                &existing(),
+                Some(JobState::Succeeded),
+                hour + FRAGMENT_REPAIR_WINDOW_MS - 1_000
+            ),
+            AfterRepair::Wait {
+                until_ms: hour + FRAGMENT_REPAIR_WINDOW_MS
+            }
+        );
+        assert_eq!(
+            after_repair(&existing(), Some(JobState::Running), hour),
+            AfterRepair::Wait {
+                until_ms: hour + REPAIR_POLL_MS
+            }
+        );
+    }
+
+    #[test]
+    fn a_copy_no_repair_can_supply_is_charged_with_its_reason() {
+        for (outcome, prior, code) in [
+            (existing(), Some(JobState::Failed), "artifact_repair_failed"),
+            (
+                EnqueueOutcome::DomainTerminal,
+                None,
+                "artifact_repair_failed",
+            ),
+            (EnqueueOutcome::Conflict, None, "artifact_superseded"),
+            (EnqueueOutcome::SourceChanged, None, "artifact_unavailable"),
+        ] {
+            assert_eq!(
+                after_repair(&outcome, prior, 1),
+                AfterRepair::Charge { code }
+            );
+        }
+    }
+}

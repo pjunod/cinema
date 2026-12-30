@@ -19,7 +19,9 @@ use super::background_jobs_delivery::{DELIVERIES_SQL, WAITERS_SQL};
 pub use super::background_jobs_domain::BindLibraryJob;
 use super::background_jobs_fragment::PUBLISH_FRAGMENT_SQL;
 pub use super::background_jobs_fragment::{FragmentJobFailure, PublishFragmentJob};
-pub use super::background_jobs_fragment_admission::EnqueueFragmentJob;
+pub use super::background_jobs_fragment_admission::{
+    EnqueueFragmentJob, FRAGMENT_REPAIR_WINDOW_MS,
+};
 pub use super::background_jobs_library::{
     CompleteLibraryWork, LibraryWorkQuery, LibraryWorkRecord, NewLibraryWork,
 };

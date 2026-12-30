@@ -2776,6 +2776,32 @@ impl ClusterFragmentIndexStore for SqliteStore {
         .await
     }
 
+    async fn release_cluster_fragment_index_location(
+        &self,
+        cache_key: &str,
+        node_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let cache_key = cache_key.to_owned();
+        let node_id = node_id.to_owned();
+        self.with_conn(move |conn| {
+            if conn.execute(
+                crate::store::fragment_index_cluster::RELEASE_FRAGMENT_LOCATION,
+                params![cache_key, node_id, now_ms],
+            )? == 1
+            {
+                return Ok(true);
+            }
+            Ok(!conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM cluster_fragment_index_locations
+                  WHERE cache_key = ?1 AND node_id = ?2)",
+                params![cache_key, node_id],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .await
+    }
+
     async fn prune_cluster_fragment_indexes(
         &self,
         older_than_ms: i64,

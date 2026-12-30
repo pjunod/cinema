@@ -209,18 +209,21 @@ impl crate::playback_cache::CacheOwner for FragmentCacheOwner {
         if key.is_none() && !name.ends_with(".tmp") {
             return Ok(false);
         }
-        match tokio::fs::remove_file(&candidate.path).await {
-            Ok(()) => {
-                if let Some(key) = key {
-                    // The global artifact remains valid on other holders;
-                    // only this node's disposable local copy is retired.
-                    self.store
-                        .forget_cluster_fragment_index_location(key, &self.node)
-                        .await
-                        .map_err(std::io::Error::other)?;
-                }
-                Ok(true)
+        if let Some(key) = key {
+            // A copy built for another node is never read here, so it is
+            // always among the oldest. The last one stays until that node has
+            // it. The row goes first: an unanswered Store keeps the bytes.
+            if !self
+                .store
+                .release_cluster_fragment_index_location(key, &self.node, unix_ms())
+                .await
+                .map_err(std::io::Error::other)?
+            {
+                return Ok(false);
             }
+        }
+        match tokio::fs::remove_file(&candidate.path).await {
+            Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         }
@@ -951,6 +954,11 @@ async fn hydrate_inner(
             transport.preference(&location.node_id, base, PEER_DEADLINE)
         })
     });
+    let holders = locations.len();
+    let reachable = locations
+        .iter()
+        .filter(|location| peers.contains_key(&location.node_id))
+        .count();
     let deadline = tokio::time::Instant::now() + PEER_DEADLINE;
     let requests = locations.into_iter().filter_map(|location| {
         let (base, _) = peers.get(&location.node_id)?;
@@ -968,7 +976,18 @@ async fn hydrate_inner(
                     PeerAuthMode::ExactRequest,
                 )
                 .await;
-            let Ok(response) = response else { return None };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::info!(cache_key = artifact.cache_key, holder = location.node_id, %error,
+                        "fragment-index holder did not answer");
+                    return None;
+                }
+            };
+            if !response.status.is_success() {
+                tracing::info!(cache_key = artifact.cache_key, holder = location.node_id,
+                    status = response.status.as_u16(), "fragment-index holder refused its copy");
+            }
             let forget = if response.status == reqwest::StatusCode::NOT_FOUND {
                 Some(store_result::Operation::ForgetMissingPeerIndex)
             } else if response.status.is_success()
@@ -1006,6 +1025,12 @@ async fn hydrate_inner(
         }
         return decode_artifact(&body, artifact).map(Some);
     }
+    tracing::info!(
+        cache_key = artifact.cache_key,
+        holders,
+        reachable,
+        "no holder supplied this fragment index"
+    );
     Ok(None)
 }
 
@@ -1144,6 +1169,144 @@ pub(crate) mod tests {
             Some(root.join("aa").join(format!("{key}.idx")))
         );
         assert!(cache_path(root, "../escape").is_none());
+    }
+
+    #[tokio::test]
+    async fn cache_pressure_keeps_the_last_copy_another_node_is_owed() {
+        use crate::playback_cache::{CacheCandidate, CacheOwner};
+        use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary};
+        use plurx_core::store::background_jobs::{
+            ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest, PublishFragmentJob,
+        };
+        let store: std::sync::Arc<dyn Store> =
+            std::sync::Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Films".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/films".into()],
+                anime: false,
+            })
+            .await
+            .expect("library");
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "Owed".into(),
+                year: None,
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .expect("item");
+        let file_id = store
+            .upsert_file(item, "/films/owed.mkv", 10_000, 1, &Default::default())
+            .await
+            .expect("file");
+        let (source, pipeline) = ("a".repeat(64), "b".repeat(64));
+        let owed =
+            plurx_core::store::cluster_fragment_index_key(file_id, 10_000, 1, &source, &pipeline)
+                .expect("key");
+        let now = super::unix_ms();
+        let job_id = uuid::Uuid::new_v4().to_string();
+        store
+            .enqueue_job(EnqueueJob {
+                id: job_id.clone(),
+                payload: JobPayload::FragmentIndexBuild {
+                    file_id,
+                    source_generation: owed.clone(),
+                    source_size: 10_000,
+                    source_mtime: 1,
+                    source_sha256: source.clone(),
+                    cache_key: owed.clone(),
+                    pipeline_digest: pipeline.clone(),
+                },
+                dedupe_key: format!("fragment:{owed}"),
+                priority: 2,
+                not_before_ms: now,
+                now_ms: now,
+                request: JobRequest {
+                    scope: "user:1".into(),
+                    request_id: "owed".into(),
+                    request_digest: "c".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: "owed".into(),
+                    target_node_id: Some("receiver".into()),
+                    deadline_ms: None,
+                    retain_identity: true,
+                },
+            })
+            .await
+            .expect("enqueue");
+        let ClaimOutcome::Claimed { job } = store
+            .claim_job(ClaimJob {
+                job_id,
+                expected_revision: 0,
+                node_id: "builder".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::FragmentIndexBuild,
+                payload_version: 1,
+                now_ms: now,
+                dispatched_at_ms: now,
+            })
+            .await
+            .expect("claim")
+        else {
+            panic!("build not claimed")
+        };
+        let artifact = plurx_core::store::ClusterFragmentIndexArtifact {
+            cache_key: owed.clone(),
+            file_id,
+            source_size: 10_000,
+            source_mtime: 1,
+            source_sha256: source,
+            pipeline_sha256: pipeline,
+            blob_sha256: "d".repeat(64),
+            bytes: 4,
+            built_by_node_id: "builder".into(),
+            built_at_ms: now,
+        };
+        store
+            .publish_fragment_job(PublishFragmentJob {
+                token: job.token.expect("token"),
+                artifact: artifact.clone(),
+                now_ms: now,
+            })
+            .await
+            .expect("publish");
+
+        let cache = tempfile::tempdir().expect("cache");
+        let root = super::cache_root(cache.path());
+        let owner = super::FragmentCacheOwner {
+            root: root.clone(),
+            store: std::sync::Arc::clone(&store),
+            node: "builder".into(),
+        };
+        let blob = |key: &str| CacheCandidate {
+            path: cache_path(&root, key).expect("path"),
+            last_used: std::time::SystemTime::now(),
+        };
+        let unowed = "e".repeat(64);
+        for key in [&owed, &unowed] {
+            let path = blob(key).path;
+            std::fs::create_dir_all(path.parent().expect("prefix")).expect("prefix");
+            std::fs::write(path, b"blob").expect("blob");
+        }
+
+        assert!(!owner.evict(&blob(&owed)).await.expect("owed copy"));
+        assert!(blob(&owed).path.exists());
+        assert!(owner.evict(&blob(&unowed)).await.expect("unowed copy"));
+        assert!(!blob(&unowed).path.exists());
+
+        // Once the receiver holds it, this copy is disposable again.
+        super::publish_location(store.as_ref(), "receiver", &artifact)
+            .await
+            .expect("delivered");
+        assert!(owner.evict(&blob(&owed)).await.expect("delivered copy"));
+        assert!(!blob(&owed).path.exists());
     }
 
     #[tokio::test]
