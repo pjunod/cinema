@@ -1313,10 +1313,10 @@ pub struct TargetedOptions {
     /// the *offloaded* item carrying them first, and only then by the title
     /// and folder lookups: a re-acquired title keeps its item and watch
     /// history whatever its release is named.
+    pub offload_hints: HashMap<PathBuf, OffloadHint>,
     /// A legacy single import can name a file or its release folder without
     /// an expected-file manifest. Resolve it only for a single walked leaf.
     pub single_series_tmdb: Option<i64>,
-    pub offload_hints: HashMap<PathBuf, OffloadHint>,
 }
 
 /// The offloaded item a hint resolved to earlier in one pass, keyed by the
