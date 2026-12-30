@@ -3029,13 +3029,13 @@ before you restart the node.
    index matches its last log index. Read any recorded unclean start or recovery
    result; a recovered old event is evidence, while a current WAL error is a
    blocker.
-4. Confirm recent snapshot build/install outcomes are successful when present.
-   "None observed" is not by itself corruption; pair it with Raft/WAL state and
+4. Confirm recent snapshot build/install outcomes are successful.
+   "None observed" alone is not corruption; pair it with Raft/WAL state and
    the snapshot counters in `/metrics`.
 5. Check [**Database comparison**](cluster/REPLICA-CONTENT-CHECK.md#reports)
-   is recent and equal; lag is no proof.
-6. Confirm active owned media sessions and the proxy's direct-play connection
-   count are understood before maintenance.
+   is recent and equal.
+6. Account for active owned media sessions and the proxy's direct-play
+   connection count before maintenance.
 
 When the admin page cannot load:
 
