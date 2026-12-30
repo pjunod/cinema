@@ -163,6 +163,17 @@ class PlaybackInfoModelTest {
     }
 
     @Test
+    fun theSharedReportLeavesOutADownloadedSubtitlesReleaseName() {
+        for (kind in SessionKind.entries) {
+            val label = "English · OpenSubtitles · Sentinel.2019 · 7Q\nGRP · Burn-in"
+            val info = buildPlaybackInfo(rich.copy(kind = kind, subtitles = label))
+            for (part in listOf("Sentinel", "7Q", "GRP")) assertFalse("$kind: ${info.report}", info.report.contains(part))
+            assertTrue("$kind: ${info.report}", info.report.contains("English · OpenSubtitles"))
+            assertTrue("$kind: the panel keeps it", info.toString().contains("Sentinel.2019"))
+        }
+    }
+
+    @Test
     fun theOutputRouteQualifierIsANoteNotPartOfTheValue() {
         fun route(note: String?) = buildPlaybackInfo(rich.copy(deviceAudioNote = note)).lines()
             .map { it.second }.filterIsInstance<InfoLine.Pair>().single { it.label == "Output route" }

@@ -923,6 +923,13 @@ internal const val PLAYBACK_INFO_REPORT_HEADING = "Playback info"
 
 private val REPORT_WITHHELD = setOf("source_file")
 
+/**
+ * The server titles a downloaded subtitle "OpenSubtitles · <release name>", and
+ * a release name says which film it is. The panel shows it; a report must not.
+ */
+private fun reportedSubtitle(value: String): String =
+    if ("OpenSubtitles · " in value) value.substringBefore("OpenSubtitles · ") + "OpenSubtitles" else value
+
 internal fun playbackInfoReport(
     details: PlaybackInfoDetails,
     rows: List<InfoRow>,
@@ -936,7 +943,11 @@ internal fun playbackInfoReport(
         appendLine(page.label)
         pageRows.forEach { row ->
             // One line a row: the surface history is drawn on several.
-            val text = details.surfaceHistoryRecord.takeIf { row.id == "surface_history" } ?: row.value
+            val text = when (row.id) {
+                "surface_history" -> details.surfaceHistoryRecord ?: row.value
+                "subtitles" -> row.value?.let(::reportedSubtitle)
+                else -> row.value
+            }
             append(row.label).append(": ").append(text?.replace("\n", "  |  "))
             row.note?.let { append(" (").append(it.replace('\n', ' ')).append(')') }
             appendLine()

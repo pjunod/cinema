@@ -858,3 +858,15 @@ test("a copied report never names what is playing; the panel still does", () => 
       /Sentinel Programme 7Q/, `${kind}: the panel keeps its title`);
   }
 });
+
+test("a copied report leaves out a downloaded subtitle's release name; the panel keeps it", () => {
+  for (const kind of KINDS) {
+    const reading = everything(kind);
+    reading.values.subtitles = "English · OpenSubtitles · Sentinel.2019 · 7Q\nGRP · burned in";
+    const model = pi.playbackInfoModel(reading);
+    const report = pi.playbackInfoReport(model);
+    assert.doesNotMatch(report, /Sentinel|7Q|GRP/, `${kind}: no release name in the report`);
+    assert.match(report, /^  Track: English · OpenSubtitles( \(|$)/m, `${kind}: the track is still described`);
+    assert.match(pi.playbackInfoPanelHtml(model, "audio", "sheet"), /Sentinel\.2019/, `${kind}: the panel keeps it`);
+  }
+});

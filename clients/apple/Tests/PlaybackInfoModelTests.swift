@@ -513,6 +513,19 @@ final class PlaybackInfoModelTests: XCTestCase {
         }
     }
 
+    func testTheSharedReportLeavesOutADownloadedSubtitlesReleaseName() {
+        for kind in PlaybackSessionKind.allCases {
+            var input = snapshot(kind)
+            input.readings["subtitles"] = PlaybackInfoReading(value: "OpenSubtitles · Sentinel.2019 · 7Q\nGRP", note: "Drawn by this device")
+            let document = PlaybackInfoModel.build(input)
+            XCTAssertTrue(drawnRows(document).contains { $0.id == "subtitles" && $0.value.contains("Sentinel.2019") },
+                          "\(kind): the panel keeps the track's name")
+            let report = PlaybackInfoModel.report(document)
+            for part in ["Sentinel", "7Q", "GRP"] { XCTAssertFalse(report.contains(part), "\(kind): \(part)") }
+            XCTAssertTrue(report.contains("Track: OpenSubtitles\n"), "\(kind)")
+        }
+    }
+
     // MARK: Review follow-up (2026-12-13)
 
     /// One column headed Source, no empty cells, no provenance line.
