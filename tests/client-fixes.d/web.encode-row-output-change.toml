@@ -1,0 +1,8 @@
+# After an output change the player named an encode row by the old AAC layout, which the create's catalogue no longer held.
+[[fixes]]
+id = "web.encode-row-output-change"
+commits = ["ebbaab4c361d5cf3f15696f0f9ea436be0fc2d89"]
+source = "crates/plurxd/src/web/player/session.js"
+source_anchor = "p.abr.catalogAacClaimKey===PlaybackPolicy.aacClaimKey(audioSinks)"
+test = "tests/playback/web-policy.test.js"
+test_anchor = "an output change plans another encode"
