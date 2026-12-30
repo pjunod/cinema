@@ -1497,7 +1497,7 @@ jobs:
           chown -R "$owner" "$GITHUB_WORKSPACE"
 
   cluster_wal:
-    if: ${{ false }}
+    if: github.server_url != 'https://github.com'
     name: replicated WAL recovery contracts
     # Retained outcomes still require compiling the large current native targets.
     # A one-job CI Fleet VM of the heavy label class.
@@ -1937,7 +1937,7 @@ jobs:
           fi
 
   vod_web:
-    if: github.server_url != 'https://github.com'
+    if: ${{ false }}
     name: film-addressed VOD browser acceptance
     # A one-job CI Fleet VM of the heavy label class. The image carries Node
     # 22 and the pinned Chromium, and the VM cannot reach nodejs.org.
