@@ -10,7 +10,7 @@ test_anchor = "fun whileAChannelIsJoinedTheControlsAreAboutThatOne()"
 # A waiting channel step could start after another channel was chosen by name.
 [[fixes]]
 id = "apple.encore-channel-last-choice-starts"
-commits = ["fd14a88c6c3478d1acaae908734dde55fdd9f4f0"]
+commits = ["fd14a88c6c3478d1acaae908734dde55fdd9f4f0", "b4497e9646ae9a77410ef65fb0a29506159259a5"]
 source = "clients/apple/Sources/EncoreChannelsWatch.swift"
 source_anchor = "start(channel, turn: begin(channel), join: join)"
 test = "clients/apple/Tests/EncoreChannelsTests.swift"
