@@ -1,1 +1,0 @@
-- **2026-12-30 · Shared playback End refused forever:** Claude owns E-156EA5C0B9. A receiver kept ending a shared start that the Source had never admitted, and the Source answered 503 every time. The Source now fences such a request and settles its End. Review and landing checks are in progress. [Custody rules](../features/SHARED-LIBRARIES-INGRESS-CUSTODY.md)
