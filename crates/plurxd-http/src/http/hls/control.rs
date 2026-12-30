@@ -4546,7 +4546,8 @@ async fn control_local_with_observation(
                 | crate::playback_control::RenderState::Stalled
         );
     if incumbent_waiting {
-        // Cold and voluntary preparation must release spare capacity. A sealed,
+        // Cold and voluntary preparation must release spare capacity, except the
+        // viewer's own change while the incumbent has its media loaded. A sealed,
         // exact cached Auto recovery holds no encoder and may resolve this wait.
         // Its liveness/intent check never awaits. Unknown preserves only an
         // existing unexpired witness; it never mints or renews one. The
@@ -4640,7 +4641,10 @@ async fn control_local_with_observation(
     };
     // A cancelled intent is never a fresh preparation because the owner
     // restarted or its reporter sent another ordinary exchange.
-    let preparation_purpose = (!incumbent_waiting && !quality_intent_cancelled)
+    // During a wait, only the change that same wait keeps may start.
+    let change_may_start = !incumbent_waiting
+        || crate::playback_control::change_to_keep_through_wait(&request).is_some();
+    let preparation_purpose = (change_may_start && !quality_intent_cancelled)
         .then(|| {
             planned_relocation
                 .map(PreparationPurpose::PlannedRelocation)
@@ -4652,7 +4656,10 @@ async fn control_local_with_observation(
                         .filter(|_| !continuous_family_owns_quality(&recipe, &request.selection))
                 })
         })
-        .flatten();
+        .flatten()
+        .filter(|purpose| {
+            !incumbent_waiting || matches!(purpose, PreparationPurpose::SelectionChange)
+        });
     // Work this session will do once its own handoff settles. The client is
     // told `staging` below and keeps asking: `none` would end the change, and
     // the reopen some changes fall back to is refused until this same handoff
