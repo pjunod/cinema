@@ -48,10 +48,45 @@ struct PlurxTag: Codable, Identifiable, Hashable {
 
 struct TagListResponse: Decodable { var tags: [PlurxTag] = [] }
 
+/// One entry of Home, or one tile of its Shortcuts row. A local library's id is
+/// a number; a shared library's two ids are opaque strings.
 struct HomeLayoutEntry: Decodable, Hashable {
     let key: String
     var kind: String? = nil
     var rowId: Int? = nil
+    var libraryId: Int? = nil
+    var importId: String? = nil
+    var sharedLibraryId: String? = nil
+    var sourceName: String? = nil
+    var title: String? = nil
+
+    /// Set for another server's library.
+    var shared: HomeSharedRef? {
+        guard key.hasPrefix("shared:"), let importId, let sharedLibraryId else { return nil }
+        return HomeSharedRef(key: key, importId: importId, libraryId: sharedLibraryId)
+    }
+}
+
+extension HomeLayoutEntry {
+    private enum CodingKeys: String, CodingKey { case key, kind, rowId, libraryId, importId, sourceName, title }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        kind = try? c.decode(String.self, forKey: .kind)
+        rowId = try? c.decode(Int.self, forKey: .rowId)
+        libraryId = try? c.decode(Int.self, forKey: .libraryId)
+        importId = try? c.decode(String.self, forKey: .importId)
+        sharedLibraryId = try? c.decode(String.self, forKey: .libraryId)
+        sourceName = try? c.decode(String.self, forKey: .sourceName)
+        title = try? c.decode(String.self, forKey: .title)
+    }
+}
+
+/// Another server's library, as a Home entry names it.
+struct HomeSharedRef: Hashable {
+    let key: String
+    let importId: String
+    let libraryId: String
 }
 
 struct HomeRowBody: Decodable {
@@ -73,6 +108,7 @@ struct HomeRowBody: Decodable {
 struct HomeRows: Decodable {
     var layout: [HomeLayoutEntry] = []
     var rows: [String: HomeRowBody] = [:]
+    var shortcuts: [HomeLayoutEntry] = []
 
     private static let decoder: JSONDecoder = {
         let d = JSONDecoder()
@@ -80,6 +116,17 @@ struct HomeRows: Decodable {
         return d
     }()
     static func decode(_ data: Data) throws -> HomeRows { try decoder.decode(HomeRows.self, from: data) }
+}
+
+extension HomeRows {
+    private enum CodingKeys: String, CodingKey { case layout, rows, shortcuts }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        layout = try c.decode([HomeLayoutEntry].self, forKey: .layout)
+        rows = try c.decode([String: HomeRowBody].self, forKey: .rows)
+        // A server without the Shortcuts row does not send this.
+        shortcuts = try c.decodeIfPresent([HomeLayoutEntry].self, forKey: .shortcuts) ?? []
+    }
 }
 
 struct RowItemsPage: Decodable {
@@ -93,6 +140,9 @@ struct RowItemsPage: Decodable {
 enum HomeSection: Hashable {
     case continueWatching, nextUp, binging, watchlist, favorites, recentlyAdded, comingSoon
     case row(Int)
+    case library(Int)
+    case shared(HomeSharedRef)
+    case shortcuts
 }
 
 enum HomeSectionOrder {
@@ -101,10 +151,10 @@ enum HomeSectionOrder {
         .continueWatching, .nextUp, .binging, .watchlist, .favorites, .recentlyAdded, .comingSoon,
     ]
 
-    /// Sections to draw. `nil` (no answer, 404, or an error) is today's Home.
-    /// Built-ins the app does not draw (`libraries`) and unknown keys are
-    /// ignored; built-ins missing from `layout` are hidden; a `row:N` entry
-    /// whose body is absent is dropped.
+    /// Sections to draw. `nil` (no answer, 404, or an error) is the standard
+    /// Home. `libraries`, which older apps draw, and unknown keys are ignored;
+    /// built-ins missing from `layout` are hidden; a `row:N` entry whose body is
+    /// absent is dropped.
     static func sections(rows: HomeRows?) -> [HomeSection] {
         guard let rows else { return standard }
         var out: [HomeSection] = []
@@ -117,11 +167,15 @@ enum HomeSectionOrder {
             case "favorites": out.append(.favorites)
             case "recently_added": out.append(.recentlyAdded)
             case "coming_soon": out.append(.comingSoon)
+            case "shortcuts": if !rows.shortcuts.isEmpty { out.append(.shortcuts) }
             default:
-                guard entry.key.hasPrefix("row:"),
-                      let id = entry.rowId ?? Int(entry.key.dropFirst(4)),
-                      rows.rows[String(id)] != nil else { continue }
-                out.append(.row(id))
+                if let shared = entry.shared { out.append(.shared(shared)) }
+                else if entry.key.hasPrefix("library:"), let id = entry.libraryId ?? Int(entry.key.dropFirst(8)) {
+                    out.append(.library(id))
+                } else if entry.key.hasPrefix("row:"), let id = entry.rowId ?? Int(entry.key.dropFirst(4)),
+                          rows.rows[String(id)] != nil {
+                    out.append(.row(id))
+                }
             }
         }
         return out

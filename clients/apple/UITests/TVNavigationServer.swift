@@ -262,7 +262,19 @@ final class TVNavigationServer: @unchecked Sendable {
                        ["index": 2, "codec": "aac", "channels": 2, "language": "fre", "default": false]] : []
     }
 
+    /// Each library's preview, from the same pages its own route serves.
+    private func homePreviews() -> Data {
+        func read(_ target: String) -> Any { try! JSONSerialization.jsonObject(with: response(target, requestBody: [:])) }
+        let libraries = read("/api/v1/libraries") as? [[String: Any]] ?? []
+        let previews = libraries.map { library -> [String: Any] in
+            let page = read("/api/v1/libraries/\(library["id"]!)/items?sort=added&limit=24") as? [String: Any] ?? [:]
+            return ["library": library, "items": page["items"] ?? [], "total": page["total"] ?? 0]
+        }
+        return try! JSONSerialization.data(withJSONObject: ["libraries": previews])
+    }
+
     private func response(_ target: String, requestBody: [String: Any]) -> Data {
+        if URLComponents(string: "http://fixture" + target)!.path == "/api/v1/home/previews" { return homePreviews() }
         let url = URLComponents(string: "http://fixture" + target)!
         let path = url.path
         let user: [String: Any] = ["id": 1, "username": "fixture"]

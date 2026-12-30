@@ -60,12 +60,15 @@ struct EncoreTVHomeRow: Identifiable {
         case custom(rowId: Int, HomeRowBody)
         case binging([BingeRailCard], notice: BingeNotice?)
         case comingSoon([ComingSoonEntry])
+        /// A library's row, whose last card opens the library.
+        case library(HomeShelf)
+        case shortcuts([HomeTile])
     }
     let id: String
     let title: String
     let content: Content
 
-    static let seeAll = -1
+    static let seeAll = MarqueeTVSeeAllCard.focusID
 
     var focusIDs: [Int] {
         switch content {
@@ -73,6 +76,8 @@ struct EncoreTVHomeRow: Identifiable {
         case .custom(_, let body): return body.items.map(\.id) + (body.total > body.items.count ? [Self.seeAll] : [])
         case .binging(let cards, _): return Array(cards.indices)
         case .comingSoon(let entries): return Array(entries.indices)
+        case .library(let library): return library.items.map(\.id) + [Self.seeAll]
+        case .shortcuts(let tiles): return Array(tiles.indices)
         }
     }
 
@@ -82,6 +87,8 @@ struct EncoreTVHomeRow: Identifiable {
         case .custom(_, let body): return body.items.first { $0.id == id }.map { EncoreTVSubject($0) }
         case .binging(let cards, _): return cards.indices.contains(id) ? EncoreTVSubject(cards[id].item) : nil
         case .comingSoon(let entries): return entries.indices.contains(id) ? EncoreTVSubject(entries[id]) : nil
+        case .library(let library): return library.items.first { $0.id == id }.map { EncoreTVSubject($0) }
+        case .shortcuts: return nil
         }
     }
 }
@@ -109,6 +116,7 @@ struct EncoreTVHome<Recovery: View>: View {
     let rows: [EncoreTVHomeRow]
     @ObservedObject var presentation: HomeFeaturePresentation
     let openBinge: (BingeRailCard) -> Void
+    let customize: () -> Void
     @ViewBuilder let recovery: Recovery
 
     @StateObject private var details = EncoreTVDetails()
@@ -124,7 +132,8 @@ struct EncoreTVHome<Recovery: View>: View {
     private var small: Bool { browsing || feature == nil }
     private var subject: EncoreTVSubject? {
         if small, let followed { return followed }
-        return feature.map { EncoreTVSubject($0.item) } ?? rows.first.flatMap { row in row.focusIDs.first.flatMap(row.subject) }
+        return feature.map { EncoreTVSubject($0.item) }
+            ?? rows.lazy.compactMap { row in row.focusIDs.first.flatMap(row.subject) }.first
     }
     private var motion: Animation? { reduceMotion ? nil : .easeOut(duration: 0.28) }
 
@@ -349,6 +358,8 @@ struct EncoreTVHome<Recovery: View>: View {
                 VStack(alignment: .leading, spacing: MarqueeTVMetrics.rowSpacing) {
                     recovery
                     ForEach(rows) { row in shelf(row).id(row.id) }
+                    // Out of the way, after the last row.
+                    CustomizeHomeButton(action: customize).focusSection()
                 }
                 .scrollTargetLayout()
                 .padding(.bottom, 60)
@@ -376,9 +387,7 @@ struct EncoreTVHome<Recovery: View>: View {
                 }
                 if body.total > body.items.count {
                     NavigationLink { CustomRowGrid(rowId: rowId, title: body.title) } label: {
-                        EncoreTVPosterShape(title: "See all", detail: "\(body.total) titles") {
-                            Image(systemName: "chevron.right").font(.system(size: 48, weight: .semibold)).foregroundStyle(Palette.muted)
-                        }
+                        MarqueeTVSeeAllCard(total: body.total)
                     }
                     .encoreTVCard($card, .init(shelf: row.id, item: EncoreTVHomeRow.seeAll))
                     .accessibilityIdentifier("custom-row-see-all-\(rowId)")
@@ -388,6 +397,20 @@ struct EncoreTVHome<Recovery: View>: View {
             EncoreTVRail(row: row, focus: $card, remembered: last, notice: notice?.text) {
                 ForEach(Array(cards.enumerated()), id: \.element.id) { index, plan in bingeCard(plan, .init(shelf: row.id, item: index)) }
             }
+        case .library(let library):
+            EncoreTVRail(row: row, focus: $card, remembered: last,
+                         from: library.shared.map { SharedLibraryCopy.sourceName($0.sourceName) }) {
+                ForEach(library.items) { item in
+                    NavigationLink(value: item.route) { MarqueeTVPosterCard(item: item) }
+                        .encoreTVCard($card, .init(shelf: row.id, item: item.id))
+                        .titleQuickActions(item)
+                }
+                NavigationLink(value: library.route) { MarqueeTVSeeAllCard(total: library.total) }
+                    .encoreTVCard($card, .init(shelf: row.id, item: EncoreTVHomeRow.seeAll))
+                    .accessibilityIdentifier("library-open-" + library.seeAllKey)
+            }
+        case .shortcuts(let tiles):
+            MarqueeTVShortcutsShelf(tiles: tiles, focus: $card, remembered: last)
         case .comingSoon(let entries):
             EncoreTVRail(row: row, focus: $card, remembered: last) {
                 ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in soonCard(entry, .init(shelf: row.id, item: index)) }
@@ -461,14 +484,19 @@ private struct EncoreTVRail<Cards: View>: View {
     let focus: FocusState<MarqueeCardFocus?>.Binding
     let remembered: Int?
     var notice: String? = nil
+    /// Another server's library says whose it is.
+    var from: String? = nil
     @ViewBuilder let cards: Cards
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            Text(row.title)
-                .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
-                .foregroundStyle(Palette.onBg)
-                .accessibilityAddTraits(.isHeader)
+            HStack(alignment: .firstTextBaseline, spacing: 24) {
+                Text(row.title)
+                    .font(.system(size: MarqueeTVMetrics.section, weight: .semibold))
+                    .foregroundStyle(Palette.onBg)
+                    .accessibilityAddTraits(.isHeader)
+                if let from { EncoreFrom(serverName: from, quiet: true) }
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(alignment: .top, spacing: MarqueeTVMetrics.cardSpacing) { cards }
                     .padding(.vertical, 24)
@@ -546,6 +574,9 @@ struct EncoreTVMessage: View {
     var key = ""
     /// False where the viewer may be typing: the button is one Down away.
     var takesFocus = true
+    /// Home offers its editor here: every row may have been turned off. A
+    /// view, not a closure, so a trailing closure stays `action`.
+    var customize: CustomizeHomeButton? = nil
     var action: () -> Void = {}
     @FocusState private var focused: Bool
 
@@ -570,6 +601,7 @@ struct EncoreTVMessage: View {
                     .remoteControl(key, label: button, observesPhysicalActivation: false, activate: action)
                     .padding(.top, 12)
             }
+            customize
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
